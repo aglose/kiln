@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Kiln: less waiting for Gradle's setup, on the project's own Gradle build. Run `kiln --help`."""
 import sys
+sys.dont_write_bytecode = True
 if sys.version_info < (3, 9):
     sys.exit("kiln needs Python 3.9 or later")
 from pathlib import Path

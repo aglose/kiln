@@ -6,21 +6,26 @@ description: Try Kiln on a Gradle or Android project for the first time and repo
 
 Goal: in one sitting, a measured answer to "is this worth porting, and what is in the way?" The project itself is not changed: everything runs on a copy.
 
-You need: the project as a git checkout that builds on this machine, Python 3.9 or later (3.11 for version catalogues), about twice the project's size in free disk. `KILN` below is the folder this file's repository is in.
+You need: the project as a git checkout that builds on this machine, Python 3.9 or later (3.11 for version catalogues), about twice the project's size in free disk, and about 5 minutes per command (longer with `--real`). `KILN` below is the folder this file's repository is in.
 
 1. **Look.** `KILN/kiln doctor -p PROJECT`. It reads files only. If it prints STOP, report that and end here.
-2. **Pick commands.** From the CI commands doctor lists, choose the pull-request job people wait for most, and one unit-test or lint job. Replace CI variables such as `${{ ... }}` with the values a pull request has. Leave out release, signing, publishing and device jobs.
-3. **Baseline.** Run the first command once in the project with `--dry-run`. If plain Gradle fails, stop: fix that or choose another command. Kiln cannot help a build that does not work.
-4. **Measure setup.** `KILN/kiln spike -p PROJECT --out NEW-FOLDER -- COMMAND`. Close other heavy programs first. Do it for each command, one after the other, never at the same time.
-5. **Read `REPORT.md`** in the results folder:
+2. **Pick commands.** Doctor lists the Gradle commands in the CI files and what starts them. Choose the pull-request job people wait for most, and one unit-test or lint job. Several steps of one job are separate commands: spike the slowest. COMMAND below is what comes after `./gradlew`, without `./gradlew`. Extra arguments (`-I`, `--no-scan`) go there too; environment variables are set as usual before `kiln`. Check that a unit-test command covers the app: with flavours, `testDebugUnitTest` leaves out modules that only have tasks like `testFossDebugUnitTest`. Look at what the CI job sets up first (JDK, a copied `gradle.properties`) and use the same. Replace CI variables such as `${{ ... }}` with the values a pull request has. Leave out release, signing, publishing and device jobs.
+3. **Measure setup.** `KILN/kiln spike -p PROJECT --out NEW-FOLDER -- COMMAND`. Close other heavy programs first. Do it for each command, one after the other, never at the same time. It first runs plain Gradle on the copy; if that fails, it says why and stops. Past changes are read from the main branch; `--ref BRANCH` picks another.
+4. **Read `REPORT.md`** in the results folder:
    - "The saved setup was reused": the main thing works here.
    - "NOT reused: REASON": go to the kiln-config-cache skill with that reason, fix it on a branch, commit there, and run the spike again.
    - A failed run: open the named log and read from "What went wrong". `Configuration cache problems` also leads to the kiln-config-cache skill.
-6. **Measure real work**, only if step 4 looks good and there is time: add `--real`. The first run fills the build cache and can take as long as a full build.
+5. **Measure real work**, only if step 3 looks good and there is time: add `--real`. The first run fills the build cache and can take as long as a full build.
+
+6. **Other tools.** If the project uses greenlight, axiom or apksim, or a later CI step reads files the Gradle command made, read the kiln-tools skill before proposing to skip anything.
+
+## Is it worth porting?
+
+A rule of thumb, not a law. Yes, when the setup was reused and the time saved is at least a tenth of the job, in at least half of the past changes. Not yet, when it was not reused: the work is then the configuration cache, and that is worth estimating separately. No, when most changes touch build files.
 
 ## Report to the person
 
-Use the numbers from REPORT.md, never estimates. Say, in this order: time per new machine with and without Kiln; what share of past changes would have reused the setup, needed only part of the work, or started nothing; what blocks each remaining job; what to do first. Also say what was not tested. If Kiln was slower or not reused, say that first.
+Use the numbers from REPORT.md, never estimates. Say, in this order: time per new machine with and without Kiln; what share of past changes would have reused the setup, needed only part of the work, or started nothing; what is known to block the other jobs (doctor's findings; say which jobs were not tried); what to do first. Also say what was not tested. If Kiln was slower or not reused, say that first.
 
 `share.json` holds numbers only. REPORT.md and the logs hold file and module names: ask before sending them anywhere.
 

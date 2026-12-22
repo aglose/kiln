@@ -49,11 +49,12 @@ if (gradle.parent == null) {
         if (index.containsKey(n)) { r << index[n]; return r }
         if (n.class.name.contains("TaskInAnotherBuild")) { def t = target(n); if (t != null && index.containsKey(t)) r << index[t]; return r }
         n.hardSuccessors.each { r.addAll(through(it)) }; r }
+      def ends = new IdentityHashMap(); local.each { f -> f.finalizingSuccessors.each { if (index.containsKey(it)) ends.computeIfAbsent(it, { new TreeSet() }) << index[f] } } // which tasks run after which, whatever happens. Read from the plan: asking a task is refused under isolated projects
       def libs = { p -> def r = new TreeSet() // the outside libraries a module names itself, also through convention plugins: a version bump reaches the modules that name it, and their users
-        p.configurations.each { c -> c.dependencies.each { d -> if (d.group && !(d instanceof ProjectDependency)) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name }; c.resolutionStrategy.forcedModules.each { d -> r << d.group + ":" + d.name } }; r }
+        p.configurations.each { c -> c.dependencies.each { d -> if (!(d instanceof ProjectDependency) && d.group) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name }; c.resolutionStrategy.forcedModules.each { d -> r << d.group + ":" + d.name } }; r }
       def logic = { b -> def at = b.identityPath.toString() // a build that supplies plugins, or that this job takes nothing from
         at != ":" && (at.endsWith(":buildSrc") || b.metaClass.respondsTo(b, "isPluginBuild") && b.isPluginBuild() || !local.any { it.owningProject?.gradle?.is(b.mutableModel) }) }
-      def classpath = { p -> def r = new TreeSet(); p.buildscript.configurations.each { c -> c.dependencies.each { d -> if (d.group) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name } }; r }
+      def classpath = { p -> def r = new TreeSet(); p.buildscript.configurations.each { c -> c.dependencies.each { d -> if (!(d instanceof ProjectDependency) && d.group) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name } }; r }
       def q = { String s -> groovy.json.JsonOutput.toJson(s) }
       tmp.withWriter("UTF-8") { w ->
         w << '{"format":5,"gradle":' << q(gradle.gradleVersion) << ',"root":' << q(registry.rootBuild.buildRootDir.path) << ',"builds":[\n'
@@ -62,7 +63,7 @@ if (gradle.parent == null) {
         w << '],"tasks":[\n'
         boolean first = true
         local.each { n -> def deps = new TreeSet(); n.hardSuccessors.each { deps.addAll(through(it)) }
-          w << (first ? "" : ",\n") << '[' << q(n.task.identityPath.toString()) << ',' << q(n.owningProject.identityPath.toString()) << ',' << (n.task.hasTaskActions() ? 1 : 0) << ',[' << deps.join(",") << '],[' << n.task.finalizedBy.getDependencies(n.task).collect { index[nodeOf[it]] }.findAll { it != null }.join(",") << ']]'; first = false }
+          w << (first ? "" : ",\n") << '[' << q(n.task.identityPath.toString()) << ',' << q(n.owningProject.identityPath.toString()) << ',' << (n.task.hasTaskActions() ? 1 : 0) << ',[' << deps.join(",") << '],[' << (ends[n] ?: []).join(",") << ']]'; first = false }
         w << ']}\n' }
       java.nio.file.Files.move(tmp.toPath(), new File(dir, "graph.json").toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
       if (new File(dir, "running").exists()) new File(dir, "pending").text = ""

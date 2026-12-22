@@ -1,5 +1,5 @@
 """`kiln run`: one CI job. Bring back the saved setup, skip what the change cannot affect, let Gradle do the rest."""
-import fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
+import fcntl, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 from .core import INIT, Graph, KilnError, changed_files, decide, git, settings, setup_print
 
@@ -21,6 +21,36 @@ def default_store(root):
 def job_id(args, name=None):
     h = hashlib.sha256("\0".join(args).encode()).hexdigest()[:10]
     return (re.sub(r"[^A-Za-z0-9_.-]", "_", name) + "-" if name else "") + h
+
+
+def init_print(root, args):
+    """Contents of the init scripts on the command line. They can change without a trace in git, for example when another tool writes them."""
+    h, take = hashlib.sha256(), False
+    for a in args:
+        f = a if take else a.split("=", 1)[1] if a.startswith("--init-script=") else a[2:] if a.startswith("-I") and len(a) > 2 else None
+        take = a in ("-I", "--init-script")
+        if f:
+            try:
+                h.update(hashlib.sha256((Path(root) / f).read_bytes()).digest())
+            except OSError:
+                h.update(b"missing")
+    return h.hexdigest()
+
+
+def build_env(hide):
+    """The environment Gradle gets. `hide` holds patterns for variables the build does not need; "!NAME" keeps one that a pattern would hide."""
+    keep = [p[1:] for p in hide if p.startswith("!")]; hide = ["_", "OLDPWD", "SHLVL"] + [p for p in hide if not p.startswith("!")]  # the first three are the shell's own
+    m = lambda k, ps: any(fnmatch.fnmatchcase(k, p) for p in ps)
+    return {k: v for k, v in os.environ.items() if not m(k, hide) or m(k, keep)}
+
+
+def safe_list(args):
+    """A command line without the values of its properties, which can be secret, in every way Gradle lets them be written."""
+    return re.sub(r"((?:^|\0)(?:-[PD]|--(?:project|system)-prop)(?:=|\0)?[^=\0]+=)[^\0]*", r"\1...", "\0".join(args)).split("\0")
+
+
+def safe_args(args):
+    return " ".join(safe_list(args))
 
 
 def say(msg):
@@ -56,7 +86,15 @@ def _blank_scripts(root):
     return sorted(out)
 
 
-def save(root, job, store, since):
+def _stored(jdir, cc, since):
+    """The configuration cache entries of this job alone. What other commands stored may hold passwords that a pull request must not get."""
+    lst = jdir / "entries.txt"
+    if since:
+        lst.write_text("\n".join(str(p.relative_to(cc)) for p in cc.rglob("*") if p.is_file() and (p.parent == cc or p.stat().st_mtime >= since)) if cc.is_dir() else "")
+    return [cc / n for n in lst.read_text().split("\n") if n and (cc / n).is_file()] if lst.exists() else []
+
+
+def save(root, job, store, args):
     root, jdir = Path(root), Path(root) / ".gradle/kiln" / job
     cc = root / ".gradle/configuration-cache"
     if not (cc.is_dir() and (jdir / "graph.json").exists()):
@@ -65,7 +103,11 @@ def save(root, job, store, since):
         return "not saved: set GRADLE_ENCRYPTION_KEY (a secret, the same on every machine; make one with `openssl rand -base64 16`), or no other machine can read it"
     data = json.loads((jdir / "graph.json").read_text(encoding="utf-8"))
     top = Path((git(root, "rev-parse", "--show-toplevel", ok=True) or str(root)).strip())
-    keep = [p for p in cc.iterdir() if p.is_file() or any(f.stat().st_mtime >= since for f in p.rglob("*"))] or list(cc.iterdir())  # leave out what other commands stored
+    keep = _stored(jdir, cc, 0)
+    if not any(p.name == "entry.bin" for p in keep):
+        return "not saved: Gradle reused a configuration that Kiln did not see being stored. Save from a clean checkout"
+    if len({p.parent for p in keep if p.name == "entry.bin"}) > 1 or len({p.parent for p in keep if p.parent != cc and p.name != "candidates.bin"}) > 1:
+        return "not saved: another Gradle command stored its setup in this checkout at the same time"
     builds = [Path(d) / "build" for b in data["builds"] if b["logic"] for d in (b["projects"].values() or [b["dir"]])]
     for b in data["builds"]:
         if b["logic"] and Path(b["dir"]) / "build" not in builds:
@@ -80,7 +122,7 @@ def save(root, job, store, since):
         for p in [*keep, jdir / "graph.json", *builds]:
             if p.exists():
                 t.add(p, arcname=os.path.relpath(p, top))
-    meta = dict(format=2, root=str(root), top=str(top), home=str(user_home()), setup=setup_print(root, "HEAD", Graph(data)), blank=_blank_scripts(root), needs=sorted(_home_parts(user_home())))
+    meta = dict(format=3, command=safe_args(args), inits=init_print(root, args), root=str(root), top=str(top), home=str(user_home()), setup=setup_print(root, "HEAD", Graph(data)), blank=_blank_scripts(root), needs=sorted(_home_parts(user_home())))
     (out / "meta.json").write_text(json.dumps(meta))
     shutil.copyfile(jdir / "graph.json", out / "graph.json")
     os.replace(tmp, out / "setup.tar")
@@ -95,8 +137,14 @@ def restore(root, job, store):
     try:
         meta = json.loads((src / "meta.json").read_text())
     except (OSError, ValueError):
+        near = [p for p in Path(store).glob(re.sub(r"[0-9a-f]{10}$", "*", job) + "/meta.json")] if len(job) > 10 else []
+        for p in near[:1]:
+            try:
+                return "a setup fits one exact command line, and the one saved for this job is another: " + json.loads(p.read_text())["command"]
+            except (OSError, ValueError, KeyError):
+                pass
         return "nothing saved for this job yet"
-    if meta.get("format") != 2 or not (src / "setup.tar").exists():
+    if meta.get("format") != 3 or not (src / "setup.tar").exists():
         return "saved by another version of Kiln"
     if not os.environ.get("GRADLE_ENCRYPTION_KEY"):
         return "GRADLE_ENCRYPTION_KEY is not set"
@@ -122,22 +170,44 @@ def restore(root, job, store):
 
 # ---- one run
 
-def _still_fits(root, saved):
+def _still_fits(root, saved, args):
     """Gradle reused the saved setup, so it also describes this commit. -> None when that had to be written down, otherwise a note."""
     meta = json.loads((saved / "meta.json").read_text()); now = setup_print(root, "HEAD", Graph.load(saved / "graph.json"))
-    if meta["setup"] == now:
+    os.utime(saved / "meta.json")
+    if (meta["setup"], meta["inits"]) == (now, init_print(root, args)):
         return "already saved"
-    meta.update(setup=now, blank=_blank_scripts(root)); (saved / "meta.tmp").write_text(json.dumps(meta)); os.replace(saved / "meta.tmp", saved / "meta.json")
+    meta.update(setup=now, inits=init_print(root, args), blank=_blank_scripts(root)); (saved / "meta.tmp").write_text(json.dumps(meta)); os.replace(saved / "meta.tmp", saved / "meta.json")
     return None
 
 
-def graph_fits(root, saved, fork, graph):
+def graph_fits(root, saved, fork, graph, args):
     """Does the saved graph describe the commit this change starts from? Only then may Kiln answer without starting Gradle."""
     try:
-        was = json.loads((saved / "meta.json").read_text())["setup"]
+        meta = json.loads((saved / "meta.json").read_text()); was = meta["setup"]
+        if meta["inits"] != init_print(root, args):
+            return False
     except (OSError, ValueError, KeyError):
         return False
     return bool(was and fork) and was == setup_print(root, fork, graph)
+
+
+def init_changed(root, saved, args):
+    """Is an init script on the command line another one than when the setup was saved?"""
+    try:
+        return json.loads((saved / "meta.json").read_text())["inits"] != init_print(root, args)
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def publish(store):
+    """Put the store where the CI cache picks it up at the end of the job, without commands nobody has used for two weeks."""
+    to = os.environ.get("KILN_PUBLISH")
+    if not to:
+        return
+    shutil.rmtree(to, ignore_errors=True)
+    for m in Path(store).glob("*/meta.json"):
+        if time.time() - m.stat().st_mtime < 14 * 86400:
+            shutil.copytree(m.parent, Path(to) / m.parent.name)
 
 
 def write_skip(jdir, graph, d):
@@ -157,12 +227,13 @@ def describe(graph, d, files):
 OUTCOME = re.compile(r"^> Task (:\S+)(?: (UP-TO-DATE|FROM-CACHE|NO-SOURCE|SKIPPED|FAILED))?\s*$")
 
 
-def run(root, args, name=None, base=None, store=None, do_save=False, shadow=False, report=None, retry=False):
+def run(root, args, name=None, base=None, store=None, do_save=False, shadow=False, report=None, retry=False, prepare=False):
+    """`prepare`: save the setup of a command without doing its work."""
     root = Path(root); t0 = time.time()
     if not args:
         raise KilnError("no Gradle tasks given. Put them after --, for example: kiln run --base origin/main -- test")
     job = job_id(args, name); store = Path(store) if store else default_store(root)
-    jdir = root / ".gradle/kiln" / job; conf = settings(root); ver = gradle_version(root)
+    jdir = root / ".gradle/kiln" / job; conf = settings(root, name); ver = gradle_version(root)
     out = dict(job=job, args=args, gradle=".".join(map(str, ver)))
     if ver < (8, 5):
         raise KilnError(f"Gradle {out['gradle']} is too old; Kiln needs 8.5 or later")
@@ -171,6 +242,10 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
         files, problem, fork = changed_files(root, base)
         if problem:
             say(f"{problem}, so everything runs")
+        elif init_changed(root, store / job, args):
+            files = None; say("an init script on the command line has changed, so everything runs")
+    if prepare:
+        do_save, shadow, files = True, False, None
     jdir.mkdir(parents=True, exist_ok=True)
     lock = open(jdir / "lock", "w")  # held until this function returns
     try:
@@ -179,8 +254,29 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
         raise KilnError("another kiln run of this command is working in this checkout") from None
     for n in ("skip.txt", "pending", "error.txt"):
         (jdir / n).unlink(missing_ok=True)
+    cc, aside = root / ".gradle/configuration-cache", jdir / "aside"
+    def back():
+        if aside.exists():
+            for p in aside.iterdir():
+                if not (cc / p.name).exists():
+                    cc.mkdir(exist_ok=True); os.replace(p, cc / p.name)
+            shutil.rmtree(aside, ignore_errors=True)
+    back(); old = {}  # a run that was killed may have left it
+    if prepare:
+        old = {s: signal.signal(s, lambda n, f: sys.exit(128 + n)) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        if prepare and cc.exists():  # what this checkout stored so far, perhaps with the main branch's passwords, waits elsewhere
+            os.replace(cc, aside); (jdir / "graph.json").unlink(missing_ok=True)
+        return _run(root, args, name, base, store, do_save, shadow, report, retry, prepare, t0, job, jdir, conf, ver, out, files, fork, lock)
+    finally:
+        back()
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
+def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare, t0, job, jdir, conf, ver, out, files, fork, lock):
     here = (root / ".gradle/configuration-cache").exists() and Graph.load(jdir / "graph.json", root)
-    graph = here or Graph.load(store / job / "graph.json", root) or Graph.load(jdir / "graph.json", root); d = None
+    stored = Graph.load(store / job / "graph.json", root); graph = here or stored or Graph.load(jdir / "graph.json", root); d = None
 
     def choose(g):
         nonlocal d
@@ -188,9 +284,16 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
         say(describe(g, d, files))
         if not d["all"] and not shadow:
             write_skip(jdir, g, d)
+    nothing = lambda g: write_skip(jdir, g, dict(run=()))
+    if graph and prepare:
+        nothing(graph)
     if graph and files is not None:
-        choose(graph)
-        if not d["all"] and not d["run"] and not do_save and not shadow and graph_fits(root, store / job, fork, graph):
+        # only the graph that came with the saved setup is known to describe the commit this change starts from; one left here may be another branch's
+        q = decide(stored, files, conf, root, fork) if stored and not do_save and not shadow and graph_fits(root, store / job, fork, stored, args) else None
+        if not q or q["all"] or q["run"]:
+            choose(graph)
+        else:
+            d, graph = q, stored; say(describe(graph, d, files))
             say(f"nothing in this job is affected; Gradle not started ({time.time() - t0:.2f} s)")
             out.update(gradle_started=False, seconds=round(time.time() - t0, 2), exit=0); _report(root, out, d, graph, report)
             return 0
@@ -207,12 +310,14 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
     stamp = _stamp(jdir / "graph.json")
     cmd = ["bash", "./gradlew"] if not os.access(root / "gradlew", os.X_OK) else ["./gradlew"]
     cmd += ["-I", str(INIT), "-Dkiln.job=" + job]
-    if ver >= (9, 1) and not do_save and os.environ.get("CI"):
+    cmd.append("-Dorg.gradle.configuration-cache.entries-per-key=1")  # graph.json describes one stored setup, so there must not be two to choose from
+    throwaway = ver >= (9, 1) and not do_save and bool(os.environ.get("CI")); before = (jdir / "graph.json").read_bytes() if (jdir / "graph.json").exists() else None
+    if throwaway:
         cmd.append("-Dorg.gradle.configuration-cache.read-only=true")  # a machine that is about to be thrown away need not write it
     (jdir / "running").write_text(str(os.getpid()))
     quiet = sys.stdout.isatty() and not shadow
-    lines = []; t1 = time.time()
-    p = subprocess.Popen(cmd + args + ([] if quiet or any(a.startswith("--console") for a in args) else ["--console=plain"]), cwd=root, stdout=None if quiet else subprocess.PIPE, stderr=None if quiet else subprocess.STDOUT)
+    lines, errs = [], []; t1 = time.time()
+    p = subprocess.Popen(cmd + args + ([] if quiet or any(a.startswith("--console") for a in args) else ["--console=plain"]), cwd=root, stdout=None if quiet else subprocess.PIPE, stderr=None if quiet else subprocess.PIPE, env=build_env(conf.get("hide-env", []) + os.environ.get("KILN_HIDE_ENV", "").split()))
     old = {s: signal.signal(s, lambda n, f: p.send_signal(n)) for s in (signal.SIGTERM, signal.SIGHUP)}
     old[signal.SIGINT] = signal.signal(signal.SIGINT, lambda n, f: None)  # the terminal sends it to Gradle as well
     done = threading.Event()
@@ -222,7 +327,9 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
             if (jdir / "pending").exists():
                 g = Graph.load(jdir / "graph.json")
                 try:
-                    if g and files is not None:
+                    if g and prepare:
+                        nothing(g)
+                    elif g and files is not None:
                         (jdir / "skip.txt").unlink(missing_ok=True); choose(g)
                     else:
                         (jdir / "skip.txt").unlink(missing_ok=True)
@@ -230,11 +337,13 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
                     (jdir / "skip.txt").unlink(missing_ok=True); say(f"could not choose ({e}), so everything runs")
                 (jdir / "pending").unlink(missing_ok=True)
             done.wait(0.02)
+    def copy(src, dst, keep):  # the two outputs stay apart, so a script can still read a value from the first
+        for raw in src:
+            dst.buffer.write(raw); dst.buffer.flush(); keep.append(raw.decode(errors="replace").rstrip("\n"))
     th = threading.Thread(target=gate, daemon=True); th.start()
     try:
         if not quiet:
-            for raw in p.stdout:
-                sys.stdout.buffer.write(raw); sys.stdout.buffer.flush(); lines.append(raw.decode(errors="replace").rstrip("\n"))
+            er = threading.Thread(target=copy, args=(p.stderr, sys.stderr, errs), daemon=True); er.start(); copy(p.stdout, sys.stdout, lines); er.join()
         code = p.wait()
     finally:
         done.set(); th.join()
@@ -242,8 +351,8 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
             signal.signal(s, h)
         for n in ("skip.txt", "pending", "running"):
             (jdir / n).unlink(missing_ok=True)
-    text = "\n".join(lines)
-    hit = stamp is not None and stamp == _stamp(jdir / "graph.json") and (quiet or "Reusing configuration cache" in text)
+    text = "\n".join(lines + errs)
+    hit = stamp is not None and stamp == _stamp(jdir / "graph.json") and "Calculating task graph" not in text
     out.update(gradle_started=True, reused=hit, retried=retry, exit=code, gradle_s=round(time.time() - t1, 2))
     m = re.search(r"configuration cache cannot be reused because (.*)", text)
     if m:
@@ -252,12 +361,16 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
     if code and out["restored"] and hit and not retry and re.search(r"Could not load the value|ClassNotFoundException|NoClassDefFoundError|" + re.escape(str(user_home() / "caches")) + r"\S*.{0,40}(does not exist|No such file)", wrong):
         say("the saved setup looks broken here; once more without it")
         shutil.rmtree(root / ".gradle/configuration-cache", ignore_errors=True); lock.close()
-        return run(root, args, name, base, store, do_save, shadow, report, retry=True)
+        return run(root, args, name, base, store, do_save, shadow, report, True, prepare)
     if shadow and d and not d["all"]:
         out["shadow"] = check_shadow(Graph.load(jdir / "graph.json"), d, lines)
+    if not hit and not throwaway:
+        _stored(jdir, root / ".gradle/configuration-cache", t1)
     if do_save and code == 0:
         try:
-            note = _still_fits(root, store / job) if hit and out["restored"] else save(root, job, store, t1 if not hit else 0)
+            note = _still_fits(root, store / job, args) if hit and out["restored"] else save(root, job, store, args)
+            if note is None:
+                publish(store)
         except (OSError, tarfile.TarError) as e:
             note = f"not saved: {e}"
             for f in (store / job).glob("setup.*.tmp"):
@@ -266,6 +379,11 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
     out["seconds"] = round(time.time() - t0, 2)
     say(f"{out['seconds']:.1f} s in all; Gradle's setup was " + ("reused" if hit else "worked out from scratch"))
     _report(root, out, d, Graph.load(jdir / "graph.json"), report)
+    if throwaway and not hit:  # Gradle worked out another graph and did not keep the setup that goes with it
+        if before is None:
+            (jdir / "graph.json").unlink(missing_ok=True)
+        else:
+            (jdir / "graph.json").write_bytes(before)
     return code
 
 
@@ -291,12 +409,20 @@ def _stamp(p):
 
 
 def _report(root, out, d, graph, path):
+    out["affected"], out["skipped"] = True, []
+    if d and graph and not d["all"] and "shadow" not in out:  # what later steps may look for and not find: the tasks that were asked for, as far as they were skipped
+        used = {x for ds in graph.deps for x in ds}; named = {a for a in out["args"] if not a.startswith("-")}
+        out["affected"] = bool(d["run"]); out["skipped"] = [t for i, t in enumerate(graph.tasks) if i not in d["run"] and (i not in used or t in named or t.rsplit(":", 1)[-1] in named)]
     if d and graph:
         out["tasks"] = sum(graph.acts); out["needed"] = sum(graph.acts[i] for i in d["run"]) if max(d["run"], default=0) < len(graph.tasks) else None
         out["everything_because"] = [list(x) for x in d["why"][:20]]; out["modules_changed"] = d["modules"]
-    if path:
-        Path(path).write_text(json.dumps(out, indent=1) + "\n")
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a") as f:
-            f.write(f"**Kiln** `{' '.join(out['args'])}`: {out['seconds']} s. " + ("Nothing affected, Gradle not started." if not out.get("gradle_started") else f"Setup {'reused' if out.get('reused') else 'from scratch' + (' because ' + out['miss'] if out.get('miss') else '')}." + (f" {out['needed']} of {out['tasks']} tasks needed." if out.get("needed") is not None else "")) + "\n\n")
+    try:
+        if path:
+            Path(path).parent.mkdir(parents=True, exist_ok=True); Path(path).write_text(json.dumps(dict(out, args=safe_list(out["args"])), indent=1) + "\n")
+    except OSError as e:
+        say(f"the report could not be written ({e})")
+    try:
+        with open(os.environ.get("GITHUB_STEP_SUMMARY") or os.devnull, "a") as f:
+            f.write(f"**Kiln** `{safe_args(out['args'])}`: {out['seconds']} s. " + ("Nothing affected, Gradle not started." if not out.get("gradle_started") else f"Setup {'reused' if out.get('reused') else 'from scratch' + (' because ' + out['miss'] if out.get('miss') else '')}." + (f" {out['needed']} of {out['tasks']} tasks needed." if out.get("needed") is not None else "")) + "\n\n")
+    except OSError as e:
+        say(f"the summary could not be written ({e})")

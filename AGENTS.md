@@ -7,6 +7,7 @@ Kiln makes Gradle builds start faster, without changing them. The recipes are sk
 | try it on a project, say whether it is worth it | `.claude/skills/kiln-spike/SKILL.md` |
 | fix "the saved setup was not reused" or turn on the configuration cache | `.claude/skills/kiln-config-cache/SKILL.md` |
 | add it to CI | `.claude/skills/kiln-ci/SKILL.md` |
+| use it next to greenlight, axiom, apksim, or any step that reads what Gradle made | `.claude/skills/kiln-tools/SKILL.md` |
 | understand or tune what is skipped | `.claude/skills/kiln-affected/SKILL.md` |
 | take it out again | `.claude/skills/kiln-rollback/SKILL.md` |
 

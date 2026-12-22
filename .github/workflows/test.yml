@@ -1,0 +1,109 @@
+name: Test
+on:
+  push: { branches: [main] }
+  pull_request:
+  workflow_dispatch:
+permissions: { contents: read }
+
+env:
+  # Not a secret: it protects the setup of example/, a public project. In your own project this is a repository secret.
+  EXAMPLE_KEY: MDEyMzQ1Njc4OWFiY2RlZg==
+  # Everything that differs from run to run. axiom 0.11 reads the whole environment; see .claude/skills/kiln-tools.
+  HIDE: "GITHUB_* ACTIONS_* RUNNER_* INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_* ImageVersion"
+  COMPILE: testClasses
+  EXPORT: axiomExportClasspath
+
+jobs:
+  checks:
+    name: Gradle ${{ matrix.gradle }} ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        gradle: ["8.6", "8.14.3", "9.0.0", "9.9.4"]
+        part: [--main, --extras]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          curl -fsSL -o gradle.zip "https://services.gradle.org/distributions/gradle-${{ matrix.gradle }}-bin.zip"
+          unzip -q gradle.zip -d "$RUNNER_TEMP" && rm gradle.zip
+          python3 tests/run.py ${{ matrix.part }} "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
+
+  # The real thing: one machine saves, another one that has never seen the project must reuse it.
+  save:
+    name: Save on the main branch
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs: { image: "${{ steps.image.outputs.version }}" }
+    steps:
+      - id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 2 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v6
+        with: { cache-cleanup: never }
+      - name: Kiln runs a command
+        uses: ./
+        with: { job: example, project: example, tasks: test, encryption-key: "${{ env.EXAMPLE_KEY }}" }
+      - name: Kiln only sets up
+        uses: ./
+        with: { job: example-axiom, project: example, save: prepare, encryption-key: "${{ env.EXAMPLE_KEY }}", hide-env: "${{ env.HIDE }}" }
+      - uses: aglose/axiom@v0.11.0
+        with: { mode: install }
+      - name: Record the tests, as axiom's guide says
+        working-directory: example
+        run: |
+          ./gradlew -Daxiom.home="$AXIOM_HOME" -I "$(axiom path shadow-init)" -Daxiom.witness.dir="$PWD/.axiom/witness" test --no-build-cache --rerun-tasks
+          axiom snapshot --repo . --witness-dir .axiom/witness --out golden.axg
+          axiom pack --golden golden.axg --out .axiom/golden.axb
+      - uses: actions/cache/save@v5
+        with: { path: example/.axiom/golden.axb, key: "golden-${{ github.sha }}-${{ github.run_attempt }}" }
+      - name: Save the setup of the command only pull requests run
+        working-directory: example
+        run: kiln prepare --job example-axiom --axiom-compile="$COMPILE" --axiom-export="$EXPORT"
+
+  reuse:
+    name: Reuse on another machine
+    needs: save
+    if: ${{ !cancelled() && needs.save.result != 'failure' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 2 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: gradle/actions/setup-gradle@v6
+        with: { cache-cleanup: never, cache-read-only: true }   # so it takes what the save job just stored
+      - id: kiln
+        uses: ./
+        with: { job: example, project: example, tasks: test, save: false, skip: true, encryption-key: "${{ env.EXAMPLE_KEY }}" }
+      - name: It was reused
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'   # a pull request may change Kiln itself or the build
+        env: { REUSED: "${{ steps.kiln.outputs.reused }}", SAVED_ON: "${{ needs.save.outputs.image }}" }
+        run: if [ "$SAVED_ON" = "$ImageVersion" ]; then test "$REUSED" = true; else echo "the two machines have different images, $SAVED_ON and $ImageVersion"; fi
+      - uses: ./
+        with: { job: example-axiom, project: example, save: false, encryption-key: "${{ env.EXAMPLE_KEY }}", hide-env: "${{ env.HIDE }}" }
+      - id: golden
+        uses: actions/cache/restore@v5
+        with: { path: example/.axiom/golden.axb, key: "golden-${{ github.sha }}-${{ github.run_attempt }}", restore-keys: golden- }
+      - name: Change one module, as a pull request would
+        run: sed -i 's/return 1;/return Math.abs(-1);/' example/feature/src/main/java/feature/Feature.java
+      - name: axiom with Kiln underneath
+        if: github.event_name != 'pull_request' || steps.golden.outputs.cache-matched-key != ''
+        uses: aglose/axiom@v0.11.0
+        with: { mode: pr, repo: example, golden: example/.axiom/golden.axb, gradle-command: kilnw, compile-tasks: "${{ env.COMPILE }}", export-tasks: "${{ env.EXPORT }}" }
+      - name: axiom chose the changed module's test, and the setup was reused
+        if: github.event_name != 'pull_request' || steps.golden.outputs.cache-matched-key != ''
+        env: { SAVED_ON: "${{ needs.save.outputs.image }}" }
+        run: |
+          cat .axiom/selected.txt; grep -q 'feature.FeatureTest#one' .axiom/selected.txt
+          if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_REF" != refs/heads/main ]; then exit 0; fi
+          if grep -q CoreTest .axiom/selected.txt; then echo "axiom chose too much"; exit 1; fi
+          if [ "$SAVED_ON" = "$ImageVersion" ]; then grep -q '"reused": true' "$KILN_REPORT"; fi

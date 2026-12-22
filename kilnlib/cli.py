@@ -1,4 +1,4 @@
-import argparse, json, os, shlex, sys, time
+import argparse, json, os, shlex, subprocess, sys, time
 from .core import HOME, Graph, KilnError, changed_files, decide, find_root, settings
 from . import doctor, run as R
 from .deps import reach, snapshot, unused, why as why_dep
@@ -19,12 +19,14 @@ def main():
     p = cmd("run", "run a Gradle command: reuse the saved setup, skip what the change cannot affect. Example: kiln run --base origin/main -- test"); job(p)
     p.add_argument("--base", help="compare with this branch or commit, and skip what is not affected"); p.add_argument("--save", action="store_true", help="save the setup for other machines (on the main branch)")
     p.add_argument("--shadow", action="store_true", help="run everything, and report whether skipping would have hidden anything"); p.add_argument("--report", help="write a JSON report here")
+    p = cmd("prepare", "save the setup of a command without doing its work: for a command that only pull requests run. Example: kiln prepare --job unit -- compileDebugUnitTestSources"); job(p)
+    p.add_argument("--report", help="write a JSON report here"); p.add_argument("--axiom-compile", metavar="TASKS", help="the compile-tasks of axiom's action, mode pr: prepares the exact command that action runs"); p.add_argument("--axiom-export", metavar="TASKS", default="axiomExportClasspath", help="its export-tasks"); p.add_argument("--axiom-gradle-args", metavar="ARGS", default="", help="its gradle-args")
     p = cmd("affected", "say whether a job is affected, without starting Gradle. Example: kiln affected --base origin/main -- test"); job(p)
     p.add_argument("--base", required=True); p.add_argument("--json", action="store_true"); p.add_argument("--github", metavar="NAME", help="write NAME=true or NAME=false to $GITHUB_OUTPUT")
     p = cmd("doctor", "look at the build files and CI files, and list what slows setup down or blocks Kiln. Changes nothing, starts no Gradle"); p.add_argument("--json", action="store_true")
     p = cmd("spike", "measure Kiln on a throwaway copy, against the same command without it. Example: kiln spike -- :app:assembleDebug")
-    p.add_argument("--out", help="new folder for the results (default: ~/kiln-results/TIME)"); p.add_argument("--real", action="store_true", help="really run the tasks instead of only setting up"); p.add_argument("--rounds", type=int, default=2); p.add_argument("--keep", action="store_true", help="keep the copy")
-    p = cmd("replay", "how often would Kiln have helped in the last changes? Reads git and a saved task graph"); job(p); p.add_argument("--count", type=int, default=300); p.add_argument("--json", action="store_true")
+    p.add_argument("--out", help="new folder for the results (default: ~/kiln-results/TIME)"); p.add_argument("--real", action="store_true", help="really run the tasks instead of only setting up"); p.add_argument("--rounds", type=int, default=2); p.add_argument("--keep", action="store_true", help="keep the copy"); p.add_argument("--ref", help="branch whose past changes are replayed (default: the main branch)")
+    p = cmd("replay", "how often would Kiln have helped in the last changes? Reads git and a saved task graph"); job(p); p.add_argument("--count", type=int, default=300); p.add_argument("--ref", help="branch (default: the main branch)"); p.add_argument("--json", action="store_true")
     p = cmd("deps", "answer dependency questions from a snapshot; Gradle runs only after a build file changed"); p.add_argument("question", nargs="*", help="nothing: overview | users X | why A B | unused [MODULE]"); p.add_argument("--fresh", action="store_true")
     if argv[:1] == ["try"]:  # the build that stays open, for the edit loop; it has its own options
         return os.spawnv(os.P_WAIT, sys.executable, [sys.executable, str(HOME / "hold/kiln-try.py"), *argv[1:], *(["--", *rest] if rest else [])])
@@ -36,6 +38,8 @@ def main():
         root = find_root(a.project)
         if a.cmd == "run":
             return R.run(root, rest, a.job, a.base, a.store, a.save, a.shadow, a.report)
+        if a.cmd == "prepare":
+            return R.run(root, axiom_command(root, a) if a.axiom_compile else rest, a.job, store=a.store, report=a.report, prepare=True)
         if a.cmd == "affected":
             return affected(root, a, rest)
         if a.cmd == "doctor":
@@ -43,16 +47,27 @@ def main():
         if a.cmd == "spike":
             if not rest:
                 raise KilnError("give the Gradle command after --, for example: kiln spike -- :app:assembleDebug")
-            return spike(root, rest, a.out or os.path.expanduser(time.strftime("~/kiln-results/spike-%Y%m%d-%H%M%S")), a.real, a.keep, a.rounds)
+            return spike(root, rest, a.out or os.path.expanduser(time.strftime("~/kiln-results/spike-%Y%m%d-%H%M%S")), a.real, a.keep, a.rounds, a.ref)
         if a.cmd == "replay":
             jid = R.job_id(rest, a.job); g = load(root, a, jid)
             if not g:
                 raise KilnError("no saved task graph for this command yet; run it once with `kiln run --save`")
-            r = replay(root, g, settings(root), a.count); print(json.dumps(r, indent=1)); return 0
+            r = replay(root, g, settings(root, a.job), a.count, a.ref); print(json.dumps(r, indent=1)); return 0
         if a.cmd == "deps":
             return deps(root, a, rest)
     except KilnError as e:
         print("kiln: " + str(e), file=sys.stderr); return 2
+
+
+def axiom_command(root, a):
+    """What aglose/axiom's action, mode pr, hands to its gradle-command, in the same order. If a release changes that, the saved setup is not found and Gradle sets up normally."""
+    def path(what):
+        r = subprocess.run(["axiom", "path", what], capture_output=True, text=True)
+        if r.returncode:
+            raise KilnError("axiom is not on the PATH; run its action with `mode: install` first")
+        return r.stdout.strip()
+    ws = os.path.realpath(os.environ.get("GITHUB_WORKSPACE") or root); (R.Path(ws) / ".axiom").mkdir(exist_ok=True)
+    return ["-I", path("build-status-init"), f"-Daxiom.buildStatus={ws}/.axiom/build-status.txt", *a.axiom_gradle_args.split(), *a.axiom_compile.split(), "-I", path("export-init"), f"-Daxiom.manifest={ws}/.axiom/classpaths.tsv", *a.axiom_export.split()]
 
 
 def load(root, a, jid):
@@ -63,11 +78,11 @@ def affected(root, a, rest):
     t = time.time(); jid = R.job_id(rest, a.job); g = load(root, a, jid)
     files, why, fork = changed_files(root, a.base); d = None
     if g and files is not None:
-        d = decide(g, files, settings(root), root, fork); text = R.describe(g, d, files)
+        d = decide(g, files, settings(root, a.job), root, fork); text = R.describe(g, d, files)
     else:
         text = "everything can be affected: " + (why or "no saved task graph for this job yet; run it once with `kiln run --save`")
     yes = d is None or d["all"] or bool(d["run"])
-    if not yes and not R.graph_fits(root, (R.Path(a.store) if a.store else R.default_store(root)) / jid, fork, g):
+    if not yes and not R.graph_fits(root, (R.Path(a.store) if a.store else R.default_store(root)) / jid, fork, g, rest):
         yes, d, text = True, None, "the build has changed since the task graph was saved, so only Gradle can tell"
     if a.github:
         with open(os.environ["GITHUB_OUTPUT"], "a") as f:

@@ -6,7 +6,7 @@ HOME = Path(__file__).resolve().parent.parent
 INIT = HOME / "gradle" / "kiln.init.gradle"
 
 # Files outside every module that cannot change what a build does. Everything else outside a module means "run everything".
-HARMLESS = ["*.md", "LICENSE*", "NOTICE*", "AUTHORS*", "CODEOWNERS", ".gitignore", ".gitattributes", ".github/*.md", ".github/ISSUE_TEMPLATE/*", ".github/CODEOWNERS", "docs/*", "fastlane/metadata/*", ".idea/*", ".vscode/*"]
+HARMLESS = ["*.md", "LICENSE*", "NOTICE*", "AUTHORS*", "CODEOWNERS", ".gitignore", ".gitattributes", ".github/*.md", ".github/ISSUE_TEMPLATE/*", ".github/CODEOWNERS", "docs/*", "fastlane/metadata/*", ".greenlight/*", ".idea/*", ".vscode/*"]
 # A module's own build script normally describes only that module. One that reaches into others means "run everything".
 REACHES_OUT = re.compile(r"\b(subprojects|allprojects|gradle\.(projectsEvaluated|taskGraph|beforeProject|afterProject)|configure\s*\(\s*(subprojects|allprojects))\b")
 
@@ -15,6 +15,10 @@ REACHES_OUT = re.compile(r"\b(subprojects|allprojects|gradle\.(projectsEvaluated
 READS_ALL = {"com.lemonappdev:konsist"}
 # Tasks a plugin adds to the root project that read none of the project's files.
 IDLE_ROOT_TASKS = {"checkKotlinGradlePluginConfigurationErrors"}
+
+
+# Tasks another tool uses to read what every module compiled to. A module that was skipped looks to that tool as if its code had been deleted.
+READ_BY_OTHERS = {"axiomExportClasspath", "axiomPrepareTests"}
 
 
 class KilnError(Exception):
@@ -44,12 +48,23 @@ def find_root(start):
     raise KilnError(f"no Gradle project (gradlew and settings.gradle) in {p} or above it")
 
 
-def settings(root):
+def settings(root, job=None):
+    """kiln.json. What it says under "jobs" for this job is added to what holds for all."""
     f = Path(root) / "kiln.json"
     try:
-        return json.loads(f.read_text()) if f.exists() else {}
+        conf = json.loads(f.read_text()) if f.exists() else {}
     except ValueError as e:
         raise KilnError(f"{f} is not valid JSON: {e}")
+    jobs = conf.pop("jobs", {}) if isinstance(conf, dict) else None
+    own = jobs.get(job, {}) if isinstance(jobs, dict) else None
+    if not isinstance(own, dict):
+        raise KilnError(f'{f}: the file, "jobs" and each job in it must be objects')
+    bad = [k for k, v in [*conf.items(), *own.items()] if k not in ("ignore", "everything", "always", "keep", "hide-env") or not (isinstance(v, list) and all(isinstance(x, str) for x in v))]
+    if bad:
+        raise KilnError(f"{f}: {bad[0]} is not known or not a list of texts")
+    for k, v in own.items():
+        conf[k] = conf.get(k, []) + v
+    return conf
 
 
 def changed_files(root, base):
@@ -152,12 +167,14 @@ def _texts(root, f, fork, at=None):
 
 def setup_print(root, commit, graph):
     """A fingerprint of everything Gradle reads to set the build up, at a commit. Equal prints mean a saved task graph still describes that commit."""
-    tree = git(root, "ls-tree", "-r", "-z", commit, ok=True)
+    tree = git(root, "ls-tree", "-r", "-z", "--full-tree", commit, ok=True)
     if tree is None:
         return None
-    h = hashlib.sha256()
+    h = hashlib.sha256(); pre = (git(root, "rev-parse", "--show-prefix", ok=True) or "").strip()  # the project may be a folder of the repository, and its build logic elsewhere in it
+    logic = tuple(os.path.normpath(os.path.join(pre, d)) + "/" for d in graph.logic if d != ".")
     for ln in tree.split("\0"):
-        if "\t" in ln and is_setup(ln.split("\t", 1)[1], graph):
+        p = ln.split("\t", 1)[-1]
+        if "\t" in ln and (p.startswith(logic) or is_setup(p, graph)):
             h.update(ln.encode(errors="surrogateescape") + b"\0")
     return h.hexdigest()
 
@@ -197,7 +214,10 @@ def catalog_change(root, f, fork, graph, at=None):
 
 def decide(graph, files, conf, root, fork=None, at=None):
     """`fork` is the commit to compare with and `at` a past commit to look at instead of the files on disk. -> dict(all=bool, why=[..], modules=[..], run=set(indexes)). `files` changed; anything not understood means everything."""
-    ignore, always = conf.get("ignore", []), conf.get("everything", [])
+    ignore, always, keep = conf.get("ignore", []), conf.get("everything", []), conf.get("keep", [])
+    reader = next((t for t in graph.tasks if t.rsplit(":", 1)[-1] in READ_BY_OTHERS), None)
+    if reader:
+        return dict(all=True, why=[(reader, "axiom reads the classes of every module and chooses the tests itself")], modules=[], run=set(range(len(graph.tasks))))
     why, seeds, anything = [], {}, False
     parents = {m: [q for e, q, _ in graph.dirs if q != m and (e == "." or d.startswith(e + "/"))] for d, m, _ in graph.dirs}
     holders = {q for ps in parents.values() for q in ps}
@@ -227,7 +247,7 @@ def decide(graph, files, conf, root, fork=None, at=None):
         mod, d = graph.owner(f)
         if mod is None:
             if not _match(f, HARMLESS):
-                why.append((f, "not inside any module"))
+                why.append((f, "not inside any module; if no build reads it, list it under \"ignore\" in kiln.json"))
             continue
         name = f.rsplit("/", 1)[-1]
         if name.startswith("settings.gradle") or name.endswith(".versions.toml"):
@@ -283,5 +303,10 @@ def decide(graph, files, conf, root, fork=None, at=None):
             run.add(i); todo += graph.deps[i] + graph.after[i]
     if not any(graph.acts[i] for i in hit):
         run = set()
+    todo = [i for i, t in enumerate(graph.tasks) if keep and (_match(t, keep) or _match(t.rsplit(":", 1)[-1], keep))]
+    while todo:  # what kiln.json says a later step always needs
+        i = todo.pop()
+        if i not in run:
+            run.add(i); todo += graph.deps[i] + graph.after[i]
     return dict(all=False, why=[], modules=sorted(seeds), affected=sorted({graph.module[i] for i in hit if graph.acts[i]}), run=run)
 

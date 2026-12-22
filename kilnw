@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Use this in place of ./gradlew: same arguments, same result, with the setup carried over from the main branch.
+It runs every task. Only with KILN_BASE set does it skip what a change cannot affect.
+Settings: KILN_JOB, KILN_STORE, KILN_SAVE=true (main branch), KILN_BASE, KILN_HIDE_ENV. Whatever goes wrong with Kiln, plain ./gradlew runs."""
+import os, sys
+sys.dont_write_bytecode = True
+args = sys.argv[1:]
+PLAIN = {"--stop", "--status", "--version", "-v", "-V", "--show-version", "--help", "-h", "-?", "--no-configuration-cache", "--continuous", "-t", "-p", "--project-dir", "--write-verification-metadata", "-M", "init", "wrapper", "help"}
+
+
+def plain():
+    cmd = ["./gradlew"] if os.access("gradlew", os.X_OK) else ["bash", "./gradlew"]
+    os.execvp(cmd[0], cmd + args)
+
+
+if sys.version_info < (3, 9) or not args or PLAIN & {a.split("=")[0] for a in args} or not any(os.path.exists(s) for s in ("settings.gradle", "settings.gradle.kts")):
+    plain()
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from kilnlib.core import KilnError
+from kilnlib.run import run
+try:
+    code = run(Path.cwd(), args, os.environ.get("KILN_JOB"), os.environ.get("KILN_BASE") or None, do_save=os.environ.get("KILN_SAVE") == "true", report=os.environ.get("KILN_REPORT"))
+except KilnError as e:
+    print(f"kiln: {e}; plain Gradle runs", file=sys.stderr, flush=True); plain()
+sys.exit(code)

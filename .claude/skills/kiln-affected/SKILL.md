@@ -13,7 +13,8 @@ Kiln takes the task graph Gradle itself worked out. Changed files belong to modu
    - Nobody in this job reads it (scripts for other jobs, store texts, screenshots): add it to `ignore` in `kiln.json` in the project's root.
    - One module reads it: move it into that module.
    - Everything reads it: leave it.
-3. "a build script that configures other modules": move that setup into a convention plugin.
+3. The Gradle project is a folder of a larger repository: add what lies beside it to `ignore`, such as `"../backend/*"`.
+4. "a build script that configures other modules": move that setup into a convention plugin.
 
 ```json
 { "ignore": ["fastlane/*", "scripts/release/*"], "everything": ["config/*"], "always": [":quality:repo-checks"] }

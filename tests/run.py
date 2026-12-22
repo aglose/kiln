@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end checks on a small composite build, with real Gradle. usage: tests/run.py GRADLE_FOLDER [GRADLE_FOLDER ...]   (unpacked distributions, 8.6 or later)
 The main check: after Kiln ran only what it believes a change needs, a full Gradle run must find nothing left to do."""
-import json, os, re, shutil, subprocess, sys, tempfile, zipfile
+import json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, zipfile
 from pathlib import Path
 
 KILN = Path(__file__).resolve().parent.parent / "kiln"
@@ -146,14 +146,64 @@ class Check:
         r = self.sh(sys.executable, str(KILN), "deps", "unused"); self.ok("deps unused", ":data -> :core" not in r.stdout, r.stdout)
         self.sh("./gradlew", "--stop")
 
+    def extras(self):
+        """What other tools rely on: the drop-in, preparing a command, and what a skipped task tells later steps."""
+        W = str(KILN.parent / "kilnw"); K = [sys.executable, str(KILN)]; J = "// x\n"
+        def kw(*a, **e):
+            old = dict(self.env); self.env.update(e); r = self.sh(sys.executable, W, *a); self.env = old; r.all = r.stdout + r.stderr; return r
+        self.fresh(); r = kw("check2", KILN_JOB="w", KILN_SAVE="true"); self.ok("kilnw saves", r.returncode == 0 and "setup saved" in r.stderr, r.all)
+        self.fresh(); r = kw("check2", KILN_JOB="w"); self.ok("kilnw reuses and runs everything", r.returncode == 0 and "setup was reused" in r.stderr and "> Task :lonely:check2\n" in r.stdout, r.all)
+        r = kw("check2", "-q", KILN_JOB="w"); self.ok("kilnw -q: only the build's own output on stdout", r.returncode == 0 and set(r.stdout.split()) <= {"checked"}, repr(r.stdout))
+        r = kw("--version"); self.ok("kilnw --version is plain Gradle", r.returncode == 0 and "Gradle " in r.stdout and "kiln:" not in r.all, r.all)
+        r = kw("no-such-task", KILN_JOB="w"); self.ok("kilnw passes a failure on", r.returncode != 0 and "no-such-task" in r.stderr, r.all)
+        r = kw("check2", KILN_JOB="w", KILN_STORE="/proc/no"); self.ok("kilnw without a usable store still builds", r.returncode == 0, r.all)
+        r = kw("check2", KILN_JOB="w", KILN_REPORT="/proc/no/r.json"); self.ok("a report that cannot be written does not fail the build", r.returncode == 0 and "could not be written" in r.stderr, r.all)
+        r = kw("check2", "-Pa=hunter2", "-P", "b=hunter2", "--project-prop=c=hunter2", KILN_JOB="w", KILN_REPORT=str(self.t / "r.json")); self.ok("no property values in the report", r.returncode == 0 and "hunter2" not in (self.t / "r.json").read_text(), r.all)
+        w(self.p / "kiln.json", '{"jobs": {"w": {"keep": "check2"}}}'); r = kw("check2", KILN_JOB="w"); self.ok("kilnw with a wrong kiln.json: plain Gradle", r.returncode == 0 and "plain Gradle runs" in r.stderr, r.all); (self.p / "kiln.json").unlink()
+        # a checkout that is kept: what another branch left there must not decide for this one
+        self.fresh(); self.sh(*K, "run", "--job", "kept", "--save", "--", ":app:check2"); self.sh("git", "clean", "-qffdx")
+        B = [*K, "run", "--job", "kept", "--base", "HEAD", "--", ":app:check2"]
+        self.sub("app/build.gradle", "  api project(':ui')\n", ""); self.sub("app/src/main/java/p/app/App.java", "p.ui.Ui.v() + ", ""); r = self.sh(*B); self.ok("branch A drops a module", r.returncode == 0, r.stdout + r.stderr)
+        self.sh("git", "checkout", "-q", "."); self.sub("ui/src/main/java/p/ui/Ui.java", '"ui"', '"ui2"'); r = self.sh(*B)
+        self.ok("branch B changes it: its tasks run", r.returncode == 0 and {"> Task :ui:compileJava", "> Task :app:check2"} <= set(r.stdout.splitlines()), r.stdout + r.stderr); self.sh("git", "checkout", "-q", ".")
+        # a command only pull requests run
+        self.fresh(); r = self.sh(*K, "prepare", "--job", "pr", "--", "check2", "testClasses"); self.ok("prepare saves", r.returncode == 0 and "setup saved" in r.stderr, r.stdout + r.stderr)
+        self.ok("prepare does no work", not re.search(r"^> Task (?!:build-logic)(:\S+)$", r.stdout, re.M) and not (self.p / "core/build/classes").exists(), r.stdout)
+        self.sh("git", "clean", "-qffdx", "-e", ".gradle"); r = self.sh(*K, "prepare", "--job", "pr", "--", "check2", "testClasses"); self.ok("prepare again, same checkout", r.returncode == 0 and not (self.p / "core/build/classes").exists(), r.stdout + r.stderr)
+        self.fresh(); r = kw("check2", "testClasses", KILN_JOB="pr"); self.ok("and the pull request reuses it, doing all the work", r.returncode == 0 and "setup was reused" in r.stderr and "> Task :lonely:check2\n" in r.stdout, r.all)
+        r = kw("check2", "classes", KILN_JOB="pr"); self.ok("another command under the same name: says so", "the one saved for this job is another" in r.stderr or "already has its own" in r.stderr, r.all)
+        # what an earlier plain run stored, perhaps with the main branch's passwords, stays out of the saved setup
+        self.fresh(); self.sh("./gradlew", "check2", "-Psecret=hunter2"); time.sleep(0.05); start = time.time()
+        r = self.sh(*K, "prepare", "--job", "clean", "--", "check2"); tar = next((self.t / "store").glob("clean-*/setup.tar"), None)
+        files = {n.name: n.mtime for t in ([tarfile.open(tar)] if tar else []) for n in t.getmembers() if n.isfile() and n.name.startswith(".gradle/configuration-cache/") and n.name.count("/") > 2}
+        self.ok("only its own setup is saved", any(n.endswith("/entry.bin") for n in files) and min(files.values()) >= start - 0.02, r.stdout + r.stderr + str(sorted(files)))
+        # init scripts written by another tool
+        self.fresh(); ini = self.t / "x.gradle"; ini.write_text("// 1\n"); self.kiln("--save", "--job", "i", tasks=("check2", "-I", str(ini)))
+        self.fresh(); self.add("README.md", "m\n"); r = self.kiln("--job", "i", "--base", "HEAD", tasks=("check2", "-I", str(ini))); self.ok("same init script: Gradle not started", r.rep.get("gradle_started") is False and r.rep["affected"] is False and ":app:check2" in r.rep["skipped"], r.all)
+        ini.write_text("println 'two'\n"); r = self.kiln("--job", "i", "--base", "HEAD", tasks=("check2", "-I", str(ini))); self.ok("changed init script: everything runs", r.returncode == 0 and ":lonely:check2" in r.done and r.rep["skipped"] == [], r.all)
+        # settings for one job, and the list of skipped tasks
+        self.fresh(); self.kiln("--save", "--job", "k", tasks=("check2",)); self.fresh(); w(self.p / "kiln.json", json.dumps({"ignore": ["kiln.json"], "jobs": {"k": {"keep": [":lonely:check2"], "ignore": ["config/*"]}}})); self.add("config/rules.txt", "z\n"); self.add("ui/src/main/java/p/ui/Ui.java", J)
+        r = self.kiln("--job", "k", "--base", "HEAD", tasks=("check2",)); self.ok("kept task runs, others are listed as skipped", r.returncode == 0 and ":lonely:check2" in r.done and ":data:check2" in r.rep["skipped"] and ":lonely:check2" not in r.rep["skipped"] and ":app:check2" not in r.rep["skipped"], str(r.rep) + r.all)
+        # a tool that reads every module's classes
+        self.fresh(); ini.write_text("allprojects { tasks.register('axiomExportClasspath') { dependsOn { project.tasks.matching { it.name == 'testClasses' } }; doLast { println 'exported' } } }\n"); cmd = ("axiomExportClasspath", "-I", str(ini)); self.kiln("--save", "--job", "ax", tasks=cmd)
+        self.fresh(); self.add("README.md", "m\n"); r = self.kiln("--job", "ax", "--base", "HEAD", tasks=cmd); self.ok("axiom's export is never skipped", r.returncode == 0 and r.rep["reused"] and ":lonely:axiomExportClasspath" in r.done and ":lonely:compileJava" in r.done, r.all)
+        # a variable that differs on every machine
+        ini.write_text("gradle.beforeProject { System.getenv('RUN_ID') }\n"); cmd = ("check2", "-I", str(ini)); self.fresh(); self.env["RUN_ID"] = "1"; self.kiln("--save", "--job", "e", tasks=cmd); self.fresh(); self.env["RUN_ID"] = "2"; r = self.kiln("--job", "e", tasks=cmd); self.ok("a changed variable: set up again", r.returncode == 0 and not r.rep["reused"], r.all)
+        self.fresh(); self.env.update(KILN_HIDE_ENV="RUN_* !RUN_X"); self.kiln("--save", "--job", "h", tasks=cmd); self.fresh(); self.env["RUN_ID"] = "3"; r = self.kiln("--job", "h", tasks=cmd); self.ok("a hidden variable: reused", r.returncode == 0 and r.rep["reused"], r.all); del self.env["KILN_HIDE_ENV"], self.env["RUN_ID"]
+        if self.v < (8, 14):  # older versions reject this small build under isolated projects without Kiln, too
+            return
+        iso = "-Dorg.gradle.unsafe.isolated-projects=true"; self.fresh(); r = self.kiln("--save", "--job", "iso", tasks=("check2", iso)); self.ok("isolated projects: saved", "setup saved" in r.all, r.all)
+        self.fresh(); self.sub("data/src/main/java/p/data/Data.java", '"data"', '"data!"'); r = self.kiln("--job", "iso", "--base", "HEAD", tasks=("check2", iso)); self.ok("isolated projects: reused, and the right tasks", r.returncode == 0 and r.rep["reused"] and ":data:check2" in r.done and ":lonely:check2" not in r.done, r.all)
+
 
 def main():
     fail = 0
-    for g in sys.argv[1:]:
+    part = [a for a in ("--main", "--extras") if a in sys.argv] or ["--main", "--extras"]  # two halves that can run side by side
+    for g in [a for a in sys.argv[1:] if not a.startswith("-")]:
         t = tempfile.mkdtemp(prefix="kiln-test-")
         try:
             c = Check(Path(g).resolve(), Path(t).resolve())
-            c.all(); print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
+            [(c.all if x == "--main" else c.extras)() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
         finally:
             shutil.rmtree(t, ignore_errors=True)
     return 1 if fail else 0

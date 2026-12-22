@@ -3,7 +3,16 @@ import collections, os, re
 from .core import decide, git, is_setup
 
 
-def replay(root, graph, conf, count=300, ref="HEAD"):
+def main_ref(root):
+    """The branch pull requests go to. What is checked out may be a release branch, whose history looks quite different."""
+    for r in ("origin/HEAD", "origin/main", "origin/master", "origin/develop", "main", "master"):
+        if git(root, "rev-parse", "--verify", "-q", r + "^{commit}", ok=True):
+            return (git(root, "rev-parse", "--abbrev-ref", r, ok=True) or r).strip() or r
+    return "HEAD"
+
+
+def replay(root, graph, conf, count=300, ref=None):
+    ref = ref or main_ref(root)
     top = git(root, "rev-parse", "--show-toplevel").strip()
     prefix = os.path.relpath(root, top)
     log = git(root, "log", "--first-parent", "-m", "--no-renames", "--name-only", f"-{count}", "--format=%x01%H %P", ref, "--")
@@ -22,5 +31,5 @@ def replay(root, graph, conf, count=300, ref="HEAD"):
         shares.append(0.0 if kind == "nothing" else 1.0 if kind == "everything" else sum(graph.acts[i] for i in d["run"]) / max(acts, 1))
     shares.sort()
     n = max(res["changes"], 1)
-    return dict(changes=res["changes"], nothing=res["nothing"], part=res["part"], everything=res["everything"], setup_reused=res["setup reused"], setup_again=res["setup again"],
+    return dict(ref=ref, asked=count, shallow=(git(root, "rev-parse", "--is-shallow-repository", ok=True) or "").strip() == "true", changes=res["changes"], nothing=res["nothing"], part=res["part"], everything=res["everything"], setup_reused=res["setup reused"], setup_again=res["setup again"],
                 median_share_of_tasks=round(shares[len(shares) // 2], 3) if shares else None, mean_share_of_tasks=round(sum(shares) / n, 3), why_everything=causes.most_common(12))

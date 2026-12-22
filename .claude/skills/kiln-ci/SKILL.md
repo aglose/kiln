@@ -12,32 +12,43 @@ Order matters: first carry the setup over, then watch in shadow mode, only then 
 - Every machine for one job has the same checkout path, Gradle user home path and JDK.
 - The Gradle user home is already cached (setup-gradle does this). Kiln does not carry downloads; it checks that they are there and otherwise lets Gradle work normally.
 - The configuration cache is on in `gradle.properties`, or `--configuration-cache` is part of the command. Kiln does not turn it on.
-- The kind of job: build, unit tests, lint, static analysis. Leave out release, signing, publishing and device jobs.
+- The kind of job: build, unit tests, lint, static analysis. Leave out release, signing and publishing jobs.
+
+- No later step reads what this command makes, or skipping stays off for it. With greenlight, axiom or apksim in the job, use the kiln-tools skill.
+- Secrets: the run that saves must see only what pull requests see. `kiln doctor` lists the ones it recognises; compare the `env` of both runs yourself as well. The kiln-tools skill has the way around it.
 
 ## GitHub Actions
 
 ```yaml
-- uses: actions/checkout@v4
-  with: { fetch-depth: 2 }          # HEAD^1 is what the pull request is compared with
-- uses: actions/setup-java@v4
+- uses: actions/checkout@v6
+- uses: actions/setup-java@v5
   with: { distribution: temurin, java-version: 21 }
 - uses: gradle/actions/setup-gradle@v6
   with: { cache-cleanup: never }    # its cleanup removes files the saved setup expects
-- uses: OWNER/kiln@COMMIT           # this repository, at a fixed commit
+- uses: OWNER/kiln@COMMIT
+  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
+- run: kilnw testDebugUnitTest --continue        # was ./gradlew
+```
+
+Give `job` another value in every matrix entry, and use one such step per job. To watch or skip, hand the command to the action instead, which also needs `fetch-depth: 2` on the checkout (`HEAD^1` is what a pull request is compared with):
+
+```yaml
+- id: kiln
+  uses: OWNER/kiln@COMMIT
   with:
     job: unit-tests
     tasks: testDebugUnitTest --continue
     encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
-    shadow: true                    # step 2 below; remove it in step 3
+    shadow: true                    # step 2 below; in step 3 it becomes skip: true
 ```
 
-The workflow must also run on pushes to the main branch: that run saves the setup. Set `main:` if the branch has another name. Do not give the checkout step a `ref`: Kiln compares with the first parent of the pull request's merge commit. Never use the action on pull-request code under `pull_request_target`, `issue_comment` or `workflow_run`.
+Outputs: `affected`, `skipped`, `reused`. The workflow must also run on pushes to the main branch: that run saves the setup. It is the default branch unless you set `main:`. Do not give the checkout step a `ref`: Kiln compares with the first parent of the pull request's merge commit. Never use the action on pull-request code under `pull_request_target`, `issue_comment` or `workflow_run`. A reusable workflow gets no secret by itself: declare `GRADLE_ENCRYPTION_KEY` there and pass it on.
 
 ## Any other CI
 
 1. Put this repository on the machine at a fixed path and version.
 2. Restore a folder, `KILN_STORE`, from the CI system's cache (newest from the main branch).
-3. Pull requests: `kiln run --job NAME --base origin/main -- COMMAND`. The checkout must reach the commit where the branch started.
+3. Pull requests: `kiln run --job NAME -- COMMAND`, or set `KILN_JOB` and call `kilnw`. Add `--base origin/main` only to skip; the checkout must then reach the commit where the branch started.
 4. Main branch: `kiln run --job NAME --save -- COMMAND`, then put `KILN_STORE` back in the cache.
 5. Set `CI=1`, `GRADLE_ENCRYPTION_KEY`, and the same command text in both: another command is another job.
 
@@ -45,8 +56,8 @@ To avoid even starting a machine: a small first job runs `kiln affected --job NA
 
 ## Steps
 
-1. **Setup only.** Use it without `--base`. Check in the log of a pull request: `Gradle's setup was reused`. If not, the reason is printed; use the kiln-config-cache skill.
-2. **Shadow.** Add the base and `shadow: true`. Everything still runs. Collect at least 50 pull requests. Any line `SHADOW: ... failed tasks would have been skipped` means Kiln would have hidden a failure: use the kiln-affected skill before going on.
-3. **Skip.** Remove `shadow`. Keep the full job on the main branch and every night, so anything missed is found within a day.
+1. **Setup only.** `kilnw`, or the action without `skip`. Check in the log of a pull request: `Gradle's setup was reused`. If not, the reason is printed; use the kiln-config-cache skill.
+2. **Shadow.** `shadow: true`. Everything still runs. Collect at least 50 pull requests. Any line `SHADOW: ... failed tasks would have been skipped` means Kiln would have hidden a failure: use the kiln-affected skill before going on.
+3. **Skip.** Only if no later step reads the files: `skip: true` instead of `shadow`. Keep the full job on the main branch and every night, so anything missed is found within a day.
 
 Report the times before and after from real runs, with the number of runs.

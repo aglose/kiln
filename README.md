@@ -2,14 +2,14 @@
 
 Less waiting for Gradle on CI, without changing your build.
 
-A new CI machine spends 40 to 110 seconds only setting Gradle up before it does any work on the Android apps tested here. Kiln does that once on the main branch, carries the result to the other machines, and skips the tasks a pull request cannot affect. When nothing is affected, Gradle does not start. The work itself is still done by your own Gradle, plugins and tasks.
+A new CI machine spends 17 to 58 seconds only setting Gradle up before it does any work on the Android apps tested here. Kiln does that once on the main branch, carries the result to the other machines, and, where you allow it, skips the tasks a pull request cannot affect. When nothing is affected, Gradle then does not start. The work itself is still done by your own Gradle, plugins and tasks.
 
 ## Try it on your project
 
-Python 3.9 or later (3.11 to understand version catalogues), git, and a project on Gradle 8.6 or later. Your project is only read: measuring happens on a copy.
+You need Python 3.9 or later (3.11 to understand version catalogues), git, and a project on Gradle 8.6 or later. Your project is only read: measuring happens on a copy. The build runs as it does on your machine; set `CI=1` yourself to measure its CI settings, but then it may also fill a shared cache or publish scans, as CI does.
 
 ```sh
-git clone THIS-REPOSITORY kiln
+git clone https://github.com/OWNER/kiln
 kiln/kiln doctor -p ~/work/my-app                                # what is in the way; takes a second, starts no Gradle
 kiln/kiln spike  -p ~/work/my-app -- :app:assembleDebug          # setup time with and without Kiln, on a copy
 kiln/kiln spike  -p ~/work/my-app --real -- testDebugUnitTest    # the same with real work; as long as several full runs
@@ -19,11 +19,44 @@ The results folder has a `REPORT.md` for you and a `share.json` with numbers onl
 
 With an AI agent, open this repository next to yours and say: *"Follow the kiln-spike recipe on ~/work/my-app."* The recipes are in [AGENTS.md](AGENTS.md).
 
+## Use it in CI
+
+```yaml
+- uses: gradle/actions/setup-gradle@v6
+  with: { cache-cleanup: never }
+- uses: OWNER/kiln@main                    # better: a fixed commit
+  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
+- run: kilnw testDebugUnitTest --continue   # was ./gradlew
+```
+
+`kilnw` takes the place of `./gradlew`: same arguments, same result, every task runs. If anything is wrong with Kiln, it runs plain Gradle. The main branch must run the same command, or [`kiln prepare`](.claude/skills/kiln-tools/SKILL.md) it. Skipping is a separate step you turn on per job; the [CI recipe](.claude/skills/kiln-ci/SKILL.md) goes through it, also for CI systems other than GitHub.
+
+## With greenlight, axiom and apksim
+
+They work unchanged. In their jobs Kiln only carries the setup over and skips nothing.
+
+| | What to change |
+|---|---|
+| [greenlight](https://github.com/aglose/greenlight) | nothing for `greenlight check`; `kilnw` for the lint hand-off |
+| [axiom](https://github.com/aglose/axiom), mode `pr` | `gradle-command: kilnw`, and one `kiln prepare` line on the main branch |
+| [apksim](https://github.com/aglose/apksim) | `kilnw` for the command that builds the APKs |
+
+Details and traps, such as passwords that only the main branch has: [kiln-tools](.claude/skills/kiln-tools/SKILL.md).
+
 ## Measured
 
-@@TABLE@@
+Only getting Gradle ready (`--dry-run`), with today's Gradle and with Kiln:
 
-One 4-core Linux machine, simulating a new CI machine: clean checkout, no running Gradle, downloads and build cache in place. Fetching the saved setup (12 to 54 MB) is not included. The build cache was full, so Gradle was not redoing unchanged work either.
+| Project and command | Gradle | Kiln | Kiln, nothing affected |
+|---|---|---|---|
+| DuckDuckGo `:app:assemblePlayDebug` | 57.9 s | 10.4 s | 0.4 s |
+| Element X `:app:assembleFdroidDebug` | 38.1 s | 11.2 s | 0.8 s |
+| Thunderbird `:app-thunderbird:assembleFossDebug` | 36.7 s | 10.5 s | 0.7 s |
+| A Kotlin Multiplatform app, Gradle 9.9, isolated projects, `testAndroidHostTest` | 17.0 s | 6.1 s | 0.2 s |
+
+The whole command, with a filled build cache (the second of two runs each): Element X 68.8 s and 38.8 s, Thunderbird 52.0 s and 31.4 s. So the gain is the setup, and the work takes as long as before.
+
+One 4-core Linux machine, simulating a new CI machine: clean checkout, no running Gradle, downloads in place. Middle of three runs. Fetching the saved setup (5 to 48 MB before compression) is not included.
 
 Kiln does **not** make these faster: changes to build files (Gradle has to set up again), compiling, and running the tests that are needed.
 
@@ -33,7 +66,9 @@ Kiln does **not** make these faster: changes to build files (Gradle has to set u
 |---|---|
 | `kiln doctor` | lists what slows setup down or blocks Kiln |
 | `kiln spike -- TASKS` | measures it on a copy |
+| `kilnw ARGS` | in place of `./gradlew ARGS`: reuse the setup, run everything |
 | `kiln run --save -- TASKS` | on the main branch: run, and save the setup |
+| `kiln prepare -- TASKS` | save the setup of a command only pull requests run, without doing its work |
 | `kiln run --base origin/main -- TASKS` | on a pull request: reuse the setup, skip what is not affected |
 | `kiln run --base origin/main --shadow -- TASKS` | run everything and report what skipping would have hidden |
 | `kiln affected --base origin/main -- TASKS` | is this job affected at all? Answers in milliseconds |
@@ -41,7 +76,13 @@ Kiln does **not** make these faster: changes to build files (Gradle has to set u
 | `kiln deps`, `deps users X`, `deps why A B`, `deps unused` | dependency questions from a snapshot |
 | `kiln try PROJECT TASK` | an experiment for the edit loop: a build that stays open ([details](hold/README.md)) |
 
-For CI, `action.yml` makes this repository a GitHub Action; the [CI recipe](.claude/skills/kiln-ci/SKILL.md) also covers other systems.
+`kiln.json` in the project's root is optional. Every list also works per job:
+
+```json
+{ "ignore": ["pull.log"], "jobs": { "lint": { "keep": ["lintDebug"], "everything": ["config/greenlight/*"], "hide-env": ["GITHUB_*"] } } }
+```
+
+`ignore`: files no build reads. `everything`: files that make every task run. `always`: modules that always count as changed. `keep`: tasks that are never skipped. `hide-env`: variables the build does not get.
 
 ## How it stays right
 
@@ -49,10 +90,10 @@ For CI, `action.yml` makes this repository a GitHub Action; the [CI recipe](.cla
 - What runs: every task of a changed module, everything that waits for those, and everything they need. A changed version in a catalogue counts for the modules that name that library.
 - A file Kiln cannot place, a changed Gradle plugin, build logic, a missing or damaged graph, an unknown base commit: everything runs.
 - Root-project tasks and Konsist tests look at all modules without telling Gradle, so they run on every change.
-- Tested with `tests/run.py`: after each of 12 kinds of edit, Kiln runs its selection, and then a full Gradle build must find nothing left to do. @@TESTS@@
+- Tested with `tests/run.py`: after each of 18 kinds of edit, Kiln runs its selection, and then a full Gradle build must find nothing left to do. All checks pass on Gradle 8.6, 8.7, 8.14.3, 9.0.0, 9.3.1, 9.7.0 and 9.9.4.
 
 Known limits are in [GAPS.md](GAPS.md). Please read them before planning around this.
 
 ## Safety
 
-The saved setup can contain whatever build scripts read, including passwords. Gradle encrypts it with `GRADLE_ENCRYPTION_KEY`; Kiln refuses to save it without that key. Keep the key in your CI's secrets, and do not give it to pull requests from forks. Kiln sends nothing anywhere.
+The saved setup can contain whatever build scripts read, including passwords. **Save only from a run that sees nothing your pull requests may not see**: `kiln doctor` lists the secrets it recognises, but no finding is no proof: compare the `env` of both runs yourself. Gradle encrypts it with `GRADLE_ENCRYPTION_KEY`; Kiln refuses to save it without that key. Keep the key in your CI's secrets, and do not give it to pull requests from forks. Kiln sends nothing anywhere.
