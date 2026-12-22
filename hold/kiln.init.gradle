@@ -1,0 +1,230 @@
+// Kiln prototype. Experimental: for measuring, not for shipping builds. Started by kiln-try.py.
+// "Held build" host. The project's own Gradle configures itself once, runs the requested tasks, then stays open and
+// re-runs single tasks on demand with all of Gradle's real services alive. No project file is changed.
+//   -Dhold.dir=DIR : requests are files DIR/req-N (one task path per line, or "FILE <path>" = a source file that changed);
+//                    replies are DIR/res-N (JSON). A file DIR/stop ends the build normally.
+initscript { dependencies { classpath files(System.getProperty("hold.jar")) } }
+import groovy.json.JsonOutput
+import org.gradle.api.internal.GradleInternal
+import org.gradle.api.internal.tasks.NodeExecutionContext
+import org.gradle.execution.plan.LocalTaskNode
+import org.gradle.internal.vfs.FileSystemAccess
+import org.gradle.internal.work.WorkerLeaseService
+import org.gradle.internal.resources.ProjectLeaseRegistry
+import org.gradle.internal.Factory
+
+if (gradle.parent == null) {
+  def dir = new File(System.getProperty("hold.dir"))
+  def field = { Object o, String n -> Class k = o.class; while (k != null) { try { def f = k.getDeclaredField(n); f.accessible = true; return f } catch (NoSuchFieldException e) { k = k.superclass } }; throw new NoSuchFieldException(o.class.name + "." + n) }
+  def set = { Object o, String n, Object v -> field(o, n).set(o, v) }
+  def get = { Object o, String n -> field(o, n).get(o) }
+
+  def cfgFiles = Collections.synchronizedSet(new HashSet()), cfgDirs = Collections.synchronizedSet(new HashSet()); def obtained = Collections.synchronizedList([]); boolean configuring = true
+  def runFiles = Collections.synchronizedSet(new HashSet()), runDirs = Collections.synchronizedSet(new HashSet()); def envRead = Collections.synchronizedMap([:]); def procs = Collections.synchronizedList([])
+  def cls = { String... names -> for (n in names) { try { return Class.forName(n, false, org.gradle.api.Task.classLoader) } catch (ClassNotFoundException e) { } }; throw new ClassNotFoundException(names.join(" / ")) }
+  def II = cls("org.gradle.internal.configuration.inputs.InstrumentedInputs", "org.gradle.internal.classpath.Instrumented"), IL = cls("org.gradle.internal.configuration.inputs.InstrumentedInputsListener", 'org.gradle.internal.classpath.Instrumented$Listener') // moved after 8.5
+  // Reads while a task's own action runs are left out: Gradle does not count undeclared ones either. What remains are values worked out from files, such as provider { file.text }.
+  def walker = StackWalker.instance; def inAction = { -> walker.walk({ st -> st.anyMatch { fr -> fr.className == "org.gradle.api.internal.tasks.execution.TaskExecution" && fr.methodName.startsWith("executeAction") || fr.className.startsWith("org.gradle.workers.internal.") } } as java.util.function.Function) }
+  def sawFile = { f, c -> if (configuring) cfgFiles << f.path else if (!runFiles.contains(f.path) && !inAction()) runFiles << f.path }
+  def fileListener = ([fileOpened: sawFile, fileObserved: sawFile, fileSystemEntryObserved: sawFile, directoryContentObserved: { f, c -> if (configuring) cfgDirs << f.path else if (!runDirs.contains(f.path) && !inAction()) runDirs << f.path },
+    systemPropertyQueried: { a, b, c -> }, systemPropertyChanged: { a, b, c -> }, systemPropertyRemoved: { a, b -> }, systemPropertiesCleared: { a -> }, envVariableQueried: { a, b, c -> if (configuring) envRead[a] = b }, externalProcessStarted: { a, b -> if (configuring) procs << a }, startParameterProjectPropertiesObserved: { -> }].asType(IL)); II.setListener(fileListener)
+  boolean again = false; gradle.taskGraph.beforeTask { if (!again) { again = true; II.setListener(fileListener) } } // Gradle 9 drops it after configuring
+  gradle.buildFinished { II.discardListener() } // whatever happens, leave nothing behind in a daemon that may be the person's own
+  def vsf = ((GradleInternal) gradle).services.get(org.gradle.api.internal.provider.ValueSourceProviderFactory); def VL = org.gradle.api.internal.provider.ValueSourceProviderFactory.ValueListener
+  if (vsf.metaClass.respondsTo(vsf, "addValueListener")) vsf.addValueListener([valueObtained: { ov, src -> obtained << [ov, configuring] }].asType(VL)) // up to 9.6 or so
+  else { def oldListener = get(vsf, "valueListener"); set(vsf, "valueListener", [valueObtained: { ov, src -> obtained << [ov, configuring]; oldListener.valueObtained(ov, src) }].asType(VL)) }
+
+  def created = { b -> b.metaClass.respondsTo(b, "isProjectsCreated") ? b.projectsCreated : b.projectsLoaded }
+  def nodeOfTask = new IdentityHashMap() // up to 9.2 or so a stand-in for a task in another build knows the task, not its node
+  def targetOf = { n -> n.metaClass.respondsTo(n, "getTargetNode") ? n.targetNode : nodeOfTask[n.task] }
+  def allNodes = { svc -> // every build of a composite has its own plan; included builds first, so a producer always precedes its consumers
+    def nodes = []; def builds = []; svc.get(org.gradle.internal.build.BuildStateRegistry).visitBuilds { builds << it }
+    (builds.findAll { it.identityPath.toString() != ":" } + builds.findAll { it.identityPath.toString() == ":" }).each { b ->
+      if (!created(b)) return
+      def ep = get(b.mutableModel.taskGraph, "executionPlan"); if (ep == null) return
+      try { nodes.addAll(ep.contents.scheduledNodes.scheduledNodes) } catch (Throwable e) { println "HOLD: no plan for ${b.identityPath}: $e" }
+    }
+    nodes }
+  def captured = []; def walk = new kiln.Walk(); long walkMs = 0; def pluginRoots = []
+  gradle.projectsEvaluated { gradle.taskGraph.whenReady { // registered late, so that it sees what every other whenReady listener has set
+    configuring = false; def svc = ((GradleInternal) gradle).services
+    def raw = allNodes(svc); raw.each { if (it instanceof LocalTaskNode) nodeOfTask[it.task] = it }
+    // one order over all builds: a node comes after everything it has to wait for, in whichever build that is
+    def mark = new IdentityHashMap(); def known = Collections.newSetFromMap(new IdentityHashMap()); known.addAll(raw)
+    raw.each { r -> def st = new ArrayDeque(); if (!mark.containsKey(r)) st.push([r, null]); while (!st.empty) { def top = st.peek(); def n = top[0]
+      if (top[1] == null) { mark[n] = 1; top[1] = (n.hardSuccessors.toList() + (n.class.name.contains("TaskInAnotherBuild") ? [targetOf(n)] : [])).iterator() }
+      if (top[1].hasNext()) { def m = top[1].next(); if (known.contains(m)) { if (mark[m] == null) st.push([m, null]) else if (mark[m] == 1) throw new IllegalStateException("HOLD: cycle at $m") } } else { mark[n] = 2; captured << n; st.pop() } } }
+    svc.get(org.gradle.internal.build.BuildStateRegistry).visitBuilds { b -> if (b.identityPath.toString() != ":" && (b.metaClass.respondsTo(b, "isPluginBuild") && b.isPluginBuild() || !created(b) || get(b.mutableModel.taskGraph, "executionPlan") == null || !raw.any { it.owningProject?.gradle?.is(b.mutableModel) })) pluginRoots << b.buildRootDir.path + "/" }
+    long t = System.nanoTime(); captured.collect { it.owningProject }.findAll { it != null }.toSet().each { p -> get(p.services.get(org.gradle.api.internal.artifacts.DependencyResolutionServices), "services").get(org.gradle.api.internal.artifacts.VariantTransformRegistry).registrations.each { def tr = it.transformStep.transform; if (tr.metaClass.respondsTo(tr, "getIsolatedParameters")) walk.addContainer(tr.isolatedParameters) } }
+    walk.capture(captured.findAll { it instanceof LocalTaskNode && it.task.name != "kilnHold" }.collect { it.task }); walkMs = (System.nanoTime() - t) / 1e6
+    println "HOLD captured in ${walkMs} ms: $walk"
+  } }
+
+  gradle.rootProject { rp ->
+    rp.tasks.register("kilnHold") { t ->
+      t.outputs.upToDateWhen { false }
+      t.doLast {
+        GradleInternal gi = (GradleInternal) gradle
+        def svc = gi.services
+        def nodes = captured.findAll { !(it.class.name.contains('OrdinalNode')) }
+        // each project remembers finished transforms for the rest of the build; forget them before every request so they are checked again
+        def projs = nodes.collect { it.owningProject }.findAll { it != null } as Set
+        def memos = projs.collect { get(it.services.get(org.gradle.api.internal.artifacts.transform.MutableTransformWorkspaceServices).identityCache, 'map') }
+        def n0 = nodes[0]
+        def isCross = { it.class.name.contains("TaskInAnotherBuild") }
+        def psvc = new java.util.concurrent.ConcurrentHashMap()
+        def ctxFor = { proj -> psvc.computeIfAbsent(proj ?: rp) { p -> def PES = org.gradle.execution.ProjectExecutionServices; def es = PES.methods.any { it.name == 'create' && it.parameterCount == 1 && it.parameterTypes[0].simpleName == 'ProjectInternal' } ? PES.create(p) : PES.newInstance(p); new NodeExecutionContext() { Object getService(Class c) { es.get(c) }; boolean isPartOfExecutionGraph() { true } } } }
+        def fsa = svc.get(FileSystemAccess); def canForget = fsa.metaClass.respondsTo(fsa, "invalidate"); def forgetFiles = { fs -> if (canForget) fsa.invalidate(fs) else fsa.write(fs, {} as Runnable) } // 8.5 and older have only the second
+        def ensureProps = { n -> if (n.taskProperties == null) { def ps = n.task.project.services; set(n, "taskProperties", org.gradle.api.internal.tasks.properties.DefaultTaskProperties.resolve(ps.get(org.gradle.internal.properties.bean.PropertyWalker), ps.get(org.gradle.api.internal.file.FileCollectionFactory), n.task)) } } // up to 8.11 or so nothing works them out on demand
+        def leases = svc.get(WorkerLeaseService)
+        def byPath = [:]; nodes.each { if (it instanceof LocalTaskNode) byPath[it.task.identityPath.toString()] = it }
+        long epoch = System.nanoTime()
+        def isTransform = { it.class.name.contains("TransformStepNode") }
+        def csClass = null
+        // Gradle drops a transform's recipe once it has run; build it again the way the node's own constructor does
+        def cf = svc.get(org.gradle.internal.model.CalculatedValueContainerFactory); def recipeOf = new java.util.concurrent.ConcurrentHashMap()
+        def resetTransform = { n -> def k = recipeOf.computeIfAbsent(n.class) { c -> def inner = c.declaredClasses.find { it.simpleName in ["TransformInitialArtifact", "TransformPreviousArtifacts"] }.declaredConstructors[0]; inner.accessible = true; inner }
+          kiln.Walk.reset(n.transformedArtifacts, k.newInstance(n, svc.get(k.parameterTypes[1])), get(cf, "projectLeaseRegistry"), get(cf, "globalContext")); "reset" }
+        // transforms that no plan contains: Gradle runs them the moment some task asks for the files (Kotlin's classpath snapshots are the important case)
+        def planned = Collections.newSetFromMap(new IdentityHashMap()); planned.addAll(nodes)
+        def variantMaps = projs.collect { get(get(it.services.get(org.gradle.api.internal.artifacts.DependencyResolutionServices), "services").get(org.gradle.api.internal.artifacts.transform.TransformedVariantFactory), "variants") }
+        def resetUnplanned = { -> int c = 0; variantMaps.each { m -> m.values().findAll { it.class.simpleName == "TransformedProjectArtifactSet" }.each { s -> get(s, "transformedArtifacts").each { n -> while (n != null && !planned.contains(n)) { if (n.transformedArtifacts.finalized) { resetTransform(n); c++ }; n = n.class.simpleName.startsWith("Chained") ? n.previousTransformStepNode : null } } } }; c }
+        def services = []; svc.get(org.gradle.internal.build.BuildStateRegistry).visitBuilds { b -> if (created(b)) services << b.mutableModel.services.get(org.gradle.api.services.internal.BuildServiceRegistryInternal) }
+        // a new request is a new build as far as any plugin can tell: no build service, frozen value or finished transform carries over
+        def freshen = { -> int s = 0; services.each { r -> r.registrations.toList().each { g -> def p = g.service; if (p.class.simpleName == "RegisteredBuildServiceProvider" && get(p, "instance") != null) { p.maybeStop(); s++ } } }; memos*.clear(); byPath.values().each { set(it, "taskProperties", null) }; [services: s, values: walk.restore(), transforms: resetUnplanned()] }
+        def lockOf = { n -> n.metaClass.respondsTo(n, 'getResourceToLock') ? n.resourceToLock : n.projectToLock } // renamed after Gradle 9.7
+        def opRef = org.gradle.internal.operations.CurrentBuildOperationRef.instance(); def parentOp = opRef.get()
+        def pool = java.util.concurrent.Executors.newFixedThreadPool(leases.maxWorkerCount)
+        try {
+        def onWorker = { n, Runnable body -> // the thread set-up a Gradle worker has: a parent operation, a worker lease and the node's locks
+          opRef.set(parentOp); Throwable err = null
+          try { leases.runAsWorkerThread({ def l = ([lockOf(n)] + n.resourcesToLock).findAll { it != null }; if (l) leases.withLocks(l, body) else body.run() } as Runnable) } catch (Throwable e) { err = e } finally { opRef.clear() }
+          err }
+        def nodeExec = null; try { nodeExec = get(gi.taskGraph, 'nodeExecutor') } catch (NoSuchFieldException e) { }
+        def nodeExecs = null; if (nodeExec == null) try { nodeExecs = get(gi.taskGraph, 'nodeExecutors') } catch (NoSuchFieldException e) { }
+        def invoke = { n -> def c = ctxFor(n.owningProject); if (nodeExec != null) nodeExec.execute(n, c) else if (nodeExecs != null) { if (!nodeExecs.any { it.execute(n, c) }) throw new IllegalStateException("nothing can run $n") } else n.execute(c) } // a list up to 9.2 or so, one up to 9.8, none from 9.9
+        // what a task left on disk, by content; decides whether anything downstream has to run
+        def outputsHash = { tk -> def fs = tk.outputs.files.files; fs.empty ? null : fs.collect { f -> f.path + '=' + fsa.read(f.path).hash } }
+        def why = { Throwable e -> Throwable z = e; while (z.cause != null && z.cause != z) z = z.cause; (e.toString().take(200) + ' <- ' + z + ' @ ' + z.stackTrace.take(14).collect { it.className.tokenize('.').last() + '.' + it.methodName + ':' + it.lineNumber }.join(' < ')).take(1800) }
+        def ownErr = { tk -> try { tk.outputs.hasOutput } catch (Throwable e) { true } }
+        def runNode = { n ->
+          boolean isTask = n instanceof LocalTaskNode; def s = isTask ? n.task.state : null; def how = null
+          if (isTask) { set(s, "outcome", null); set(s, "failure", null); set(s, "didWork", false); set(s, "skipReasonMessage", null) } else how = resetTransform(n)
+          long b = 0, c = 0; def before = null, after = null
+          Throwable err = onWorker(n, { b = System.nanoTime(); if (isTask) ensureProps(n); if (isTask) before = outputsHash(n.task); try { if (!isTask) n.transformStep.isolateParametersIfNotAlready(); invoke(n); if (isTask) after = outputsHash(n.task) } finally { c = System.nanoTime() } } as Runnable)
+          if (err == null) err = isTask ? s.failure : n.nodeFailure
+          [path: isTask ? n.task.identityPath.toString() : "transform " + n.transformStep.displayName + " " + n.inputArtifact.id.displayName, s: (b - epoch) / 1e6, ms: (c - b) / 1e6,
+           outcome: isTask ? String.valueOf(s.outcome) : how, didWork: isTask ? s.didWork : true, changed: isTask ? (after == null ? s.didWork : before != after) : true, error: err == null ? null : why(err)]
+        }
+        // Runs what is needed, in dependency order and in parallel. A node runs if it was named, if all were asked for, or if something upstream did real work.
+        // Work a failure left undone stays owed until it succeeds, whatever the next request names.
+        def owed = Collections.newSetFromMap(new java.util.concurrent.ConcurrentHashMap())
+        def custom = nodes.findAll { it instanceof LocalTaskNode && it.task.name != "kilnHold" && !it.task.taskActions.empty }.findAll { n -> def o = n.task.outputs; !o.hasOutput || !o.upToDateSpec.empty || n.task.reasonNotToTrackState.present }
+        def alwaysNow = { -> custom.findAll { n -> def o = n.task.outputs; try { !o.hasOutput || !o.upToDateSpec.isSatisfiedBy(n.task) || n.task.reasonNotToTrackState.present } catch (Throwable e) { true } }.collect { it.task.identityPath.toString() } as Set }
+        def sweep = { Set seeds, boolean all ->
+          def dirty = java.util.concurrent.ConcurrentHashMap.newKeySet(); def out = Collections.synchronizedList([]); def fut = new IdentityHashMap(); def failed = java.util.concurrent.ConcurrentHashMap.newKeySet(); def ran = java.util.concurrent.ConcurrentHashMap.newKeySet()
+          nodes.each { n ->
+            def before = (n.hardSuccessors.findAll { planned.contains(it) } + (isCross(n) ? [targetOf(n)] : [])).collect { def f = fut[it]; if (f == null) throw new IllegalStateException("$n is ordered before $it"); f }
+            fut[n] = java.util.concurrent.CompletableFuture.allOf(before as java.util.concurrent.CompletableFuture[]).thenRunAsync({
+              def ds = isCross(n) ? [targetOf(n)] : n.dependencySuccessors
+              if (n instanceof LocalTaskNode && n.task.name == "kilnHold" || new File(dir, "stop").exists()) return // asked to stop: finish what is running, start nothing new
+              if (ds.any { failed.contains(it) }) { failed << n; owed << n; return }
+              boolean up = ds.any { dirty.contains(it) } || owed.contains(n) || (n instanceof LocalTaskNode && n.finalizingSuccessors.any { ran.contains(it) })
+              if (n instanceof LocalTaskNode) {
+                if (n.task.name == "kilnHold" || !(all || up || seeds.contains(n.task.identityPath.toString()))) return
+                if (n.task.taskActions.empty) { owed.remove(n); if (up || all) dirty << n; return } // a grouping task: nothing to run, just pass the signal on
+                def r = runNode(n); out << r; ran << n; if (r.error) { failed << n; owed << n } else { owed.remove(n); if (r.changed) dirty << n }
+              } else if (isTransform(n)) { if (up || all) { def r = runNode(n); out << r; if (r.error) { failed << n; owed << n } else { owed.remove(n); dirty << n } } } else if (up) { owed.remove(n); dirty << n }
+            } as Runnable, pool)
+          }
+          java.util.concurrent.CompletableFuture.allOf(fut.values() as java.util.concurrent.CompletableFuture[]).get()
+          out }
+        // file -> tasks: every declared input and output location inside the repository, recorded in Gradle's own location index
+        def self = byPath.find { it.key.endsWith(":kilnHold") }.value
+        def home = rp.rootDir.path + "/", repos = [rp.rootDir.path]; def addRepo = { String d -> if (!repos.any { d == it || d.startsWith(it + "/") }) { repos.removeAll { it.startsWith(d + "/") }; repos << d } }; svc.get(org.gradle.internal.build.BuildStateRegistry).visitBuilds { b -> addRepo(b.buildRootDir.path) }; projs.each { addRepo(it.projectDir.path) }
+        def inRepo = { String f -> repos.any { f == it || f.startsWith(it + "/") || it.startsWith(f.endsWith("/") ? f : f + "/") } } // a composite can join repositories that sit side by side, a module can live outside its root, and a task can read a whole repository
+        leases.withoutLocks(leases.currentProjectLocks + [lockOf(self), leases.currentWorkerLease].findAll { it != null }, { // from here on this task holds nothing, so every other task can run
+        long ix = System.nanoTime(); def H = org.gradle.execution.plan.ExecutionNodeAccessHierarchy; def hs = svc.get(org.gradle.execution.plan.ExecutionNodeAccessHierarchies)
+        def inputs = H.constructors[0].newInstance(get(hs, 'caseSensitivity'), get(hs, 'stat')); def outputs = H.constructors[0].newInstance(get(hs, 'caseSensitivity'), get(hs, 'stat'))
+        int nIn = 0, nBad = 0; def unindexed = [] as Set; def one = H.methods.any { it.name == 'recordNodeAccessingLocation' }; def record = { h, n, String f -> if (one) h.recordNodeAccessingLocation(n, f) else h.recordNodeAccessingLocations(n, [f]) }
+        byPath.each { path, n -> if (path.endsWith(":kilnHold")) return
+          def bad = pool.submit({ onWorker(n, { ->
+            def seen = new HashSet()
+            n.taskProperties.inputFileProperties.each { ip -> ip.propertyFiles.visitStructure(new org.gradle.api.internal.file.FileCollectionStructureVisitor() {
+              void visitCollection(org.gradle.api.internal.file.FileCollectionInternal.Source src, Iterable<File> files) { files.each { f -> if (inRepo(f.path) && seen.add(f.path)) { record(inputs, n, f.path); nIn++ } } }
+              void visitFileTree(File root, org.gradle.api.tasks.util.PatternSet patterns, org.gradle.api.internal.file.FileTreeInternal tree) { if (inRepo(root.path)) { inputs.recordNodeAccessingFileTree(n, root.path, patterns.asSpec); nIn++ } }
+              void visitFileTreeBackedByFile(File file, org.gradle.api.internal.file.FileTreeInternal tree, org.gradle.api.internal.file.collections.FileSystemMirroringFileTree src) { if (inRepo(file.path) && seen.add(file.path)) { record(inputs, n, file.path); nIn++ } }
+            }) }
+            n.task.outputs.files.files.each { f -> record(outputs, n, f.path) }
+          } as Runnable) } as java.util.concurrent.Callable).get(); if (bad != null) { unindexed << path; if (nBad++ < 5) println "HOLD index: $path ${why(bad)}" }
+        }
+        def consumers = { String f -> (inputs.getNodesAccessing(f) + outputs.getNodesAccessing(f)).collect { it.task.identityPath.toString() } as Set }
+        // Which changed files make the configured build itself out of date, and which can never matter. Anything else unknown goes back to real Gradle.
+        // Gradle's own rule for what was looked at while configuring: a file read must be unchanged, a folder listed must list the same names, a path looked for must still be there or still be missing
+        def listed = cfgDirs.collectEntries { [it, (new File(it).list() ?: []) as Set] }; def looked = (cfgFiles + cfgDirs).collectEntries { [it, new File(it).exists()] }
+        def projDirs = projs.collect { it.projectDir.path + "/" }.findAll { it != home }
+        def buildFile = { String f -> def x = new File(f), nm = x.name; if (f in cfgFiles && !x.directory) return "read while configuring"
+          for (def d = x; d.parentFile != null; d = d.parentFile) { def l = listed[d.parent]; if (l != null && l.contains(d.name) != d.exists()) return "${d.path} was added to or removed from a folder listed while configuring" }
+          for (def d = x; d != null; d = d.parentFile) { def was = looked[d.path]; if (was != null && was != d.exists()) return "the build scripts looked for ${d.path}, which has appeared or gone" }
+          if (nm.endsWith(".gradle") || nm.endsWith(".gradle.kts") || nm in ["gradle.properties", "local.properties", "gradle-wrapper.properties"] || nm.endsWith(".versions.toml") || f.contains("/buildSrc/")) return "build file"
+          pluginRoots.any { f.startsWith(it) } ? "source of a plugin build" : null }
+        // a source file that has appeared or gone, or that some code read without declaring it: the index cannot be trusted for it, so every task gets Gradle's own check
+        def present = Collections.synchronizedSet(new HashSet()); repos.each { present.addAll(kiln.Walk.files(new File(it))) }
+        def unsure = { String f -> def x = new File(f); boolean was = f in present; if (x.file) present << f else present.removeAll { it == f || it.startsWith(f + "/") }
+          if (x.file != was) return "new or deleted"; if (f in runFiles || x.parent in runDirs) return "read by code that does not declare it"; consumers(f).empty ? "not known to be used by any task" : null }
+        def gitHead = { -> try { def g = new File(home, ".git"); if (g.file) g = rp.rootDir.toPath().resolve(g.text.trim().substring("gitdir: ".length())).normalize().toFile() // a linked worktree has a file here that points elsewhere
+            def h = new File(g, "HEAD").text.trim(); if (!h.startsWith("ref: ")) return h
+            def cd = new File(g, "commondir"), name = h.substring(5); def common = cd.file ? g.toPath().resolve(cd.text.trim()).normalize().toFile() : g; def loose = new File(common, name), packed = new File(common, "packed-refs")
+            h + " " + (loose.file ? loose.text.trim() : packed.file ? packed.readLines().find { it.endsWith(" " + name) } : "") } catch (IOException e) { "" } }; def head0 = gitHead()
+        def ignorable = { String f -> !(f in runFiles) && !(f in cfgFiles) && consumers(f).empty && (f.contains("/.git/") || f.contains("/.idea/") || f.contains("/.gradle/") || f.endsWith(".md")) }
+        def same = { a, b -> a.successful && b.successful && a.get() == b.get() || !a.successful && !b.successful }
+        // values that are not files: ask each source again, as Gradle's configuration cache does at the start of every build
+        def staleValues = { -> def uniq = new LinkedHashMap(); obtained.toList().each { ov, c -> uniq[[ov.valueSourceType, System.identityHashCode(ov.valueSourceParameters)]] = [ov, c || (uniq[[ov.valueSourceType, System.identityHashCode(ov.valueSourceParameters)]]?.getAt(1) ?: false)] }
+          obtained.clear(); obtained.addAll(uniq.values())
+          uniq.values().toList().collect { e -> pool.submit({ -> def now = org.gradle.internal.Try.ofFailable({ -> vsf.instantiateValueSource(e[0].valueSourceType, e[0].valueSourceParametersType, e[0].valueSourceParameters).obtain() } as java.util.concurrent.Callable); same(now, e[0].value) ? null : e } as java.util.concurrent.Callable) }.collect { it.get() }.findAll { it != null } }
+        dir.mkdirs(); new File(dir, "ready.tmp").text = JsonOutput.toJson([repos: repos, buildDirs: projs.collect { it.layout.buildDirectory.get().asFile.path }, gradle: gradle.gradleVersion, builds: nodes.collect { it.owningProject?.gradle }.findAll { it != null }.toSet().size(), tasks: byPath.size(), transforms: nodes.count(isTransform), always: alwaysNow().size(), customUpToDate: custom.size(), envRead: envRead.size(), processes: procs.size(), walkMs: walkMs, configFiles: cfgFiles.size(), configDirs: cfgDirs.size(), valueSources: obtained.size(), pluginRoots: pluginRoots, cross: nodes.count(isCross), projects: projs.size(), indexed: nIn, indexErrors: nBad, indexMs: ((System.nanoTime() - ix) / 1e6) as int, heapMB: ((Runtime.runtime.totalMemory() - Runtime.runtime.freeMemory()) / 1048576) as int])
+        new File(dir, "groups").text = byPath.findAll { k, n -> n.task.taskActions.empty }.keySet().join("\n")
+        new File(dir, "ready.tmp").renameTo(new File(dir, "ready"))
+        def stuck = [] // once the configured build is out of date it stays so until a restart
+        println "HOLD ready: ${byPath.size()} tasks"
+        int i = 1
+        def owner = System.getProperty("hold.owner"); long looked1 = System.nanoTime(); def ownerGone = { -> if (owner == null || System.nanoTime() - looked1 < 2_000_000_000L) return false; looked1 = System.nanoTime(); !ProcessHandle.of(owner as long).map { it.alive }.orElse(false) }
+        while (!new File(dir, "stop").exists() && !ownerGone()) { // also ends by itself if the program that started it has gone
+          def rq = new File(dir, "req-$i")
+          if (!rq.exists()) { Thread.sleep(2); continue }
+          long t0 = System.nanoTime(); def lines = rq.readLines(); def out = []; def note = [:]
+          try {
+            def files = lines.findAll { it.startsWith("FILE ") }.collect { it.substring(5) }
+            if (files) forgetFiles(files)
+            if (lines.contains("FORGET")) forgetFiles(repos) // drop everything Gradle remembers about files in this checkout, as if nobody had said what changed
+            long t1 = System.nanoTime(); def stale = staleValues(); long t2 = System.nanoTime(); def fr = freshen(); long t3 = System.nanoTime()
+            stuck += files.collect { f -> def w = buildFile(f); w == null ? null : [f, w] }.findAll { it != null } + stale.findAll { it[1] }.collect { [it[0].valueSourceType.simpleName, "a value read while configuring has changed"] }
+            stuck += files.findAll { new File(it).name ==~ /.*\.(jar|aar|so|klib)/ && consumers(it).empty }.collect { [it, "a library no task declares"] }
+            def env = lines.findAll { it.startsWith("ENV ") }.collectEntries { def s = it.substring(4), k = s.indexOf("="); [s.substring(0, k), s.substring(k + 1)] }
+            if (env) { def want = new HashMap(envRead); obtained.toList().findAll { it[0].valueSourceType.simpleName.startsWith("EnvironmentVariableValueSource") }.each { def k = it[0].valueSourceParameters.variableName.get(); want[k] = System.getenv(k) }
+              stuck += want.findAll { k, v -> env[k] != v }.collect { k, v -> ["environment variable " + k, "differs from when the build was configured"] } }
+            if (procs && gitHead() != head0) stuck << [".git/HEAD", "a commit or branch change, and the build scripts ran another program while configuring"]
+            files = files.findAll { !ignorable(it) }
+            def doubt = stuck ? [] : files.collect { f -> def w = unsure(f); w == null ? null : [f, w] }.findAll { it != null } + stale.collect { [it[0].valueSourceType.simpleName, "a value read by a task has changed"] }
+            note = [prep: [inputsMs: (t2 - t1) / 1e6, freshMs: (t3 - t2) / 1e6] + fr, handback: stuck, checkedAll: doubt, owedBefore: owed.size()]
+            epoch = System.nanoTime(); def seeds = lines.findAll { it.startsWith(":") } as Set
+            boolean auto = lines.contains("AUTO") || files || env
+            if (stuck) { } // the configured build itself is out of date: do nothing and say so
+            else if (lines.contains("ALL") || (doubt && auto)) {
+              def roots = nodes.findAll { it instanceof LocalTaskNode }.collect { it.task.project.layout.buildDirectory.get().asFile } as Set
+              if (lines.contains("CLEAN")) { roots.each { it.deleteDir() }; forgetFiles(roots*.path) }
+              out = sweep([] as Set, true)
+            } else if (auto) { def always = alwaysNow() + unindexed // a task whose files could not be listed is checked every time
+               files.each { f -> def c = consumers(f); seeds.addAll(c); out << [path: "changed file -> " + c.join(" "), ms: 0] }; seeds.addAll(always); out.addAll(sweep(seeds, false)) }
+            else seeds.each { p -> def n = byPath[p]; if (n == null) { out << [path: p, error: "not in graph"]; return }; def r = pool.submit({ runNode(n) } as java.util.concurrent.Callable).get(); out << r; if (r.error) owed << n else owed.remove(n); if (r.changed || r.error) owed.addAll(n.dependencyPredecessors.findAll { planned.contains(it) && !(it instanceof LocalTaskNode && it.task.name == "kilnHold") }) }
+          } catch (Throwable e) { def sw = new StringWriter(); e.printStackTrace(new PrintWriter(sw)); out << [error: sw.toString().take(3000)]; owed.addAll(nodes) }
+          def tmp = new File(dir, "tmp-$i"); tmp.text = JsonOutput.toJson([ms: (System.nanoTime() - t0) / 1e6, run: out, owed: owed.size()] + note); tmp.renameTo(new File(dir, "res-$i")); i++
+        }
+        } as Runnable)
+        } finally { pool.shutdownNow(); II.discardListener() }
+      }
+    }
+    rp.gradle.projectsEvaluated { def last = rp.tasks.named("kilnHold"); def req = System.getProperty("hold.after"), part = req.tokenize(":"); def inc = part.size() > 1 && rp.findProject(":" + part[0]) == null ? rp.gradle.includedBuilds.find { it.name == part[0] } : null
+      last.configure { if (inc != null) it.dependsOn(inc.task(":" + part.drop(1).join(":"))) else { it.mustRunAfter(req); it.dependsOn(req) } } }
+  }
+}

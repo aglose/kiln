@@ -1,0 +1,56 @@
+name: Kiln
+description: Run a Gradle command with its setup carried over from the main branch, and skip what the change cannot affect.
+inputs:
+  tasks: { description: "The Gradle command line, without ./gradlew. Example: test --continue", required: true }
+  job: { description: "A short name for this job. Give every matrix entry its own.", required: true }
+  encryption-key: { description: "The GRADLE_ENCRYPTION_KEY secret. Without it the setup cannot be carried over.", required: false, default: "" }
+  base: { description: "What a pull request is compared with. The default fits actions/checkout with fetch-depth 2 on pull_request.", required: false, default: "HEAD^1" }
+  main: { description: "The branch that saves the setup", required: false, default: main }
+  project: { description: "Folder of the Gradle project", required: false, default: "." }
+  shadow: { description: "true: run everything, and only report what would have been skipped", required: false, default: "false" }
+runs:
+  using: composite
+  steps:
+    - id: key
+      shell: bash
+      env:
+        KILN_TASKS: ${{ inputs.tasks }}
+      run: echo "tasks=$(printf %s "$KILN_TASKS" | git hash-object --stdin | cut -c1-12)" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@v4
+      with:
+        path: ~/.cache/kiln-store
+        key: kiln-${{ inputs.job }}-${{ runner.os }}-${{ steps.key.outputs.tasks }}-${{ github.sha }}
+        restore-keys: kiln-${{ inputs.job }}-${{ runner.os }}-${{ steps.key.outputs.tasks }}-
+    - id: run
+      shell: bash
+      working-directory: ${{ inputs.project }}
+      env:
+        GRADLE_ENCRYPTION_KEY: ${{ inputs.encryption-key }}
+        KILN_TASKS: ${{ inputs.tasks }}
+        KILN_JOB: ${{ inputs.job }}
+        KILN_BASE: ${{ inputs.base }}
+        KILN_SHADOW: ${{ inputs.shadow }}
+        KILN_SAVE: ${{ github.ref_name == inputs.main && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) }}
+        KILN_PR: ${{ github.event_name == 'pull_request' }}
+      run: |
+        export KILN_STORE="$HOME/.cache/kiln-store"
+        [ -n "$GRADLE_ENCRYPTION_KEY" ] || unset GRADLE_ENCRYPTION_KEY
+        opts=(--job "$KILN_JOB")
+        if [ "$KILN_SAVE" = true ]; then opts+=(--save); fi
+        if [ "$KILN_PR" = true ]; then
+          if [ "$KILN_BASE" = 'HEAD^1' ] && [ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]; then
+            echo "kiln: this checkout is not the pull request's merge commit, so everything runs. Remove 'ref' from the checkout step, or set 'base'."
+          else
+            opts+=(--base "$KILN_BASE")
+          fi
+        fi
+        if [ "$KILN_SHADOW" = true ]; then opts+=(--shadow); fi
+        report="$RUNNER_TEMP/kiln-$KILN_JOB.json"; rm -f "$report"; code=0
+        "$GITHUB_ACTION_PATH/kiln" run "${opts[@]}" --report "$report" --tasks "$KILN_TASKS" || code=$?
+        if [ -f "$report" ] && python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); sys.exit("save_note" not in r or r["save_note"] is not None)' "$report"; then echo "saved=true" >> "$GITHUB_OUTPUT"; fi
+        exit $code
+    - if: steps.run.outputs.saved == 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.cache/kiln-store
+        key: kiln-${{ inputs.job }}-${{ runner.os }}-${{ steps.key.outputs.tasks }}-${{ github.sha }}

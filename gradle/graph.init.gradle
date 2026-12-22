@@ -1,0 +1,29 @@
+// Writes down what Gradle knows about the modules of this build: folders, project dependencies (also those added by convention plugins), task names, and every file read while configuring.
+// Used by `kiln graph`. Changes nothing in the project. One part file per build of a composite; kiln merges them.
+import groovy.json.JsonOutput
+import org.gradle.api.internal.GradleInternal
+import org.gradle.api.artifacts.ProjectDependency
+import org.gradle.api.artifacts.ModuleDependency
+
+def out = new File(System.getProperty("kiln.out"))
+def cls = { String... names -> for (n in names) try { return Class.forName(n, false, org.gradle.api.Task.classLoader) } catch (ClassNotFoundException e) { }; null }
+if (gradle.parent == null) { // the listener sees every build of the composite
+  def files = Collections.synchronizedSet(new TreeSet()), dirs = Collections.synchronizedSet(new TreeSet()), env = Collections.synchronizedSet(new TreeSet()), props = Collections.synchronizedSet(new TreeSet())
+  def II = cls("org.gradle.internal.configuration.inputs.InstrumentedInputs", "org.gradle.internal.classpath.Instrumented"), IL = cls("org.gradle.internal.configuration.inputs.InstrumentedInputsListener", 'org.gradle.internal.classpath.Instrumented$Listener')
+  if (II != null && IL != null) {
+    II.setListener([fileOpened: { f, c -> files << f.path }, fileObserved: { f, c -> files << f.path }, fileSystemEntryObserved: { f, c -> }, directoryContentObserved: { f, c -> dirs << f.path },
+      systemPropertyQueried: { a, b, c -> props << a.toString() }, systemPropertyChanged: { a, b, c -> }, systemPropertyRemoved: { a, b -> }, systemPropertiesCleared: { a -> }, envVariableQueried: { a, b, c -> env << a }, externalProcessStarted: { a, b -> }, startParameterProjectPropertiesObserved: { -> }].asType(IL))
+    gradle.buildFinished { II.discardListener() }
+  }
+  gradle.taskGraph.whenReady { out.mkdirs(); new File(out, "inputs.json").text = JsonOutput.toJson([files: files, dirs: dirs, env: env, gradle: gradle.gradleVersion]) }
+}
+gradle.projectsEvaluated { g ->
+  def id = g.identityPath.toString(); def sets = [:], root = g.rootProject
+  def modules = root.allprojects.collectEntries { p ->
+    def deps = new TreeSet(), ext = new TreeSet(), code = new TreeSet()
+    p.configurations.each { c -> c.dependencies.each { d ->
+      if (d instanceof ProjectDependency) { def path = d.metaClass.respondsTo(d, "getPath") ? d.path : d.dependencyProject.path; deps << path; if (c.name ==~ /(?i).*(api|implementation|compileOnly|runtimeOnly)/) code << path } else if (d.group) ext << d.group + ":" + d.name } }
+    def names = p.tasks.names as TreeSet; def k = sets.size(); def at = sets.computeIfAbsent(names) { k }
+    [p.path, [dir: p.projectDir.path, script: p.buildFile.exists() ? p.buildFile.path : null, group: p.group.toString(), name: p.name, deps: deps - p.path, code: code - p.path, ext: ext, tasks: at]] }
+  out.mkdirs(); new File(out, "build-" + id.replaceAll("[^A-Za-z0-9_.-]", "_") + ".json").text = JsonOutput.toJson([build: id, root: root.projectDir.path, plugins: g.parent != null, modules: modules, taskSets: sets.keySet()])
+}

@@ -1,0 +1,72 @@
+// Kiln, the part that runs inside Gradle. It changes no project file and must stay byte-for-byte the same on every machine: Gradle's configuration cache includes it.
+//  1. When Gradle has worked out the task graph, it is written to graph.json (which task waits for which, and where each module lives).
+//  2. Every task gets one extra condition: skip when skip.txt names it. The file is read while the build runs, so one saved configuration serves any selection of tasks.
+// Each job (one Gradle command line) has its own folder, .gradle/kiln/<kiln.job>. Without the `kiln` command there is no skip.txt, and this does nothing.
+import org.gradle.api.artifacts.ProjectDependency
+import org.gradle.api.internal.GradleInternal
+import org.gradle.execution.plan.LocalTaskNode
+import org.gradle.internal.build.BuildStateRegistry
+
+class KilnSkip implements org.gradle.api.specs.Spec<Task> {
+  private static volatile Set names; private static volatile String stamp = ""
+  String dir, id
+  boolean isSatisfiedBy(Task t) {
+    def file = new File(dir, "skip.txt"), pending = new File(dir, "pending")
+    for (int i = 0; pending.exists() && i < 1200; i++) Thread.sleep(25) // the graph was worked out again: kiln is choosing from the new one
+    if (pending.exists() || !file.exists()) return true // when in doubt, run
+    def now = file.path + file.lastModified() + ":" + file.length()
+    if (stamp != now) synchronized (KilnSkip) { if (stamp != now) { names = new HashSet(file.readLines()); stamp = now } }
+    !names.contains(id)
+  }
+}
+
+def job = System.getProperty("kiln.job", "none")
+def registry = ((GradleInternal) gradle).services.get(BuildStateRegistry)
+def here = ((GradleInternal) gradle).identityPath.toString(); if (here == ":") here = ""
+if (here != ":buildSrc") {
+  gradle.settingsEvaluated {
+    def dir = new File(registry.rootBuild.buildRootDir, ".gradle/kiln/" + job).path, at = here
+    def attach = { p -> def pre = at + (p.path == ":" ? ":" : p.path + ":"); p.tasks.configureEach { t -> t.onlyIf("Kiln: nothing it depends on has changed", new KilnSkip(dir: dir, id: pre + t.name)) } }
+    if (gradle.metaClass.respondsTo(gradle, "getLifecycle")) gradle.lifecycle.beforeProject(attach) else gradle.beforeProject(attach)
+  }
+}
+
+if (gradle.parent == null) {
+  def get = { Object o, String n -> Class k = o.class; while (k != null) { try { def f = k.getDeclaredField(n); f.accessible = true; return f.get(o) } catch (NoSuchFieldException e) { k = k.superclass } }; throw new NoSuchFieldException(o.class.name + "." + n) }
+  def created = { b -> b.metaClass.respondsTo(b, "isProjectsCreated") ? b.projectsCreated : b.projectsLoaded }
+  gradle.taskGraph.whenReady {
+    def dir = new File(registry.rootBuild.buildRootDir, ".gradle/kiln/" + job); dir.mkdirs(); def tmp = new File(dir, "graph.tmp")
+    try {
+      def builds = []; registry.visitBuilds { builds << it }
+      def nodes = []
+      builds.each { b -> if (created(b)) { def ep = get(b.mutableModel.taskGraph, "executionPlan"); def work = ep?.contents?.scheduledNodes; if (work != null && !work.class.name.contains('QueryableExecutionPlan$1')) nodes.addAll(work.scheduledNodes) } } // that one is the empty plan
+      def local = nodes.findAll { it instanceof LocalTaskNode }; def nodeOf = new IdentityHashMap(); local.each { nodeOf[it.task] = it }
+      def index = new IdentityHashMap(); local.eachWithIndex { n, i -> index[n] = i }
+      def target = { n -> n.metaClass.respondsTo(n, "getTargetNode") ? n.targetNode : nodeOf[n.task] }
+      def memo = new IdentityHashMap()
+      def through // other kinds of node (transforms, file preparation) are followed to the tasks behind them
+      through = { n -> def r = memo[n]; if (r != null) return r; r = new TreeSet(); memo[n] = r
+        if (index.containsKey(n)) { r << index[n]; return r }
+        if (n.class.name.contains("TaskInAnotherBuild")) { def t = target(n); if (t != null && index.containsKey(t)) r << index[t]; return r }
+        n.hardSuccessors.each { r.addAll(through(it)) }; r }
+      def libs = { p -> def r = new TreeSet() // the outside libraries a module names itself, also through convention plugins: a version bump reaches the modules that name it, and their users
+        p.configurations.each { c -> c.dependencies.each { d -> if (d.group && !(d instanceof ProjectDependency)) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name }; c.resolutionStrategy.forcedModules.each { d -> r << d.group + ":" + d.name } }; r }
+      def logic = { b -> def at = b.identityPath.toString() // a build that supplies plugins, or that this job takes nothing from
+        at != ":" && (at.endsWith(":buildSrc") || b.metaClass.respondsTo(b, "isPluginBuild") && b.isPluginBuild() || !local.any { it.owningProject?.gradle?.is(b.mutableModel) }) }
+      def classpath = { p -> def r = new TreeSet(); p.buildscript.configurations.each { c -> c.dependencies.each { d -> if (d.group) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name } }; r }
+      def q = { String s -> groovy.json.JsonOutput.toJson(s) }
+      tmp.withWriter("UTF-8") { w ->
+        w << '{"format":5,"gradle":' << q(gradle.gradleVersion) << ',"root":' << q(registry.rootBuild.buildRootDir.path) << ',"builds":[\n'
+        w << builds.collect { b -> def ps = created(b) ? b.projects.allProjects : []
+          '{"path":' + q(b.identityPath.toString()) + ',"dir":' + q(b.buildRootDir.path) + ',"logic":' + logic(b) + ',"projects":{' + ps.collect { q(it.identityPath.toString()) + ":" + q(it.projectDir.path) }.join(",") + '},"libs":{' + ps.collect { q(it.identityPath.toString()) + ":[" + libs(it.mutableModel).collect(q).join(",") + "]" }.join(",") + '},"scripts":{' + ps.collect { q(it.identityPath.toString()) + ":" + q(it.mutableModel.buildFile.path) }.join(",") + '},"classpath":[' + ps.collectMany { classpath(it.mutableModel) }.toSet().sort().collect(q).join(",") + ']}' }.join(",\n")
+        w << '],"tasks":[\n'
+        boolean first = true
+        local.each { n -> def deps = new TreeSet(); n.hardSuccessors.each { deps.addAll(through(it)) }
+          w << (first ? "" : ",\n") << '[' << q(n.task.identityPath.toString()) << ',' << q(n.owningProject.identityPath.toString()) << ',' << (n.task.hasTaskActions() ? 1 : 0) << ',[' << deps.join(",") << '],[' << n.task.finalizedBy.getDependencies(n.task).collect { index[nodeOf[it]] }.findAll { it != null }.join(",") << ']]'; first = false }
+        w << ']}\n' }
+      java.nio.file.Files.move(tmp.toPath(), new File(dir, "graph.json").toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE)
+      if (new File(dir, "running").exists()) new File(dir, "pending").text = ""
+    } catch (Throwable e) { // never break the build: with no graph, kiln runs everything
+      new File(dir, "graph.json").delete(); new File(dir, "skip.txt").delete(); new File(dir, "error.txt").text = e.toString() + "\n" + e.stackTrace.take(12).join("\n"); println "Kiln: could not read the task graph, so nothing will be skipped ($e)" }
+  }
+}

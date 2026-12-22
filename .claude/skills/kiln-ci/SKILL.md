@@ -1,0 +1,52 @@
+---
+name: kiln-ci
+description: Add Kiln to a project's CI, one job at a time, starting in shadow mode. Use after a spike shows the setup is reused, or when someone asks to port CI jobs to Kiln.
+---
+# Port CI to Kiln
+
+Order matters: first carry the setup over, then watch in shadow mode, only then skip work. Open a pull request per step, never push to the main branch.
+
+## Before the first job
+
+- A secret `GRADLE_ENCRYPTION_KEY` in the CI system, made with `openssl rand -base64 16`. Ask the person to create it; do not print it or put it in a file. The saved setup can contain passwords that build scripts read, so it must be encrypted and must not be shared with pull requests from forks.
+- Every machine for one job has the same checkout path, Gradle user home path and JDK.
+- The Gradle user home is already cached (setup-gradle does this). Kiln does not carry downloads; it checks that they are there and otherwise lets Gradle work normally.
+- The configuration cache is on in `gradle.properties`, or `--configuration-cache` is part of the command. Kiln does not turn it on.
+- The kind of job: build, unit tests, lint, static analysis. Leave out release, signing, publishing and device jobs.
+
+## GitHub Actions
+
+```yaml
+- uses: actions/checkout@v4
+  with: { fetch-depth: 2 }          # HEAD^1 is what the pull request is compared with
+- uses: actions/setup-java@v4
+  with: { distribution: temurin, java-version: 21 }
+- uses: gradle/actions/setup-gradle@v6
+  with: { cache-cleanup: never }    # its cleanup removes files the saved setup expects
+- uses: OWNER/kiln@COMMIT           # this repository, at a fixed commit
+  with:
+    job: unit-tests
+    tasks: testDebugUnitTest --continue
+    encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+    shadow: true                    # step 2 below; remove it in step 3
+```
+
+The workflow must also run on pushes to the main branch: that run saves the setup. Set `main:` if the branch has another name. Do not give the checkout step a `ref`: Kiln compares with the first parent of the pull request's merge commit. Never use the action on pull-request code under `pull_request_target`, `issue_comment` or `workflow_run`.
+
+## Any other CI
+
+1. Put this repository on the machine at a fixed path and version.
+2. Restore a folder, `KILN_STORE`, from the CI system's cache (newest from the main branch).
+3. Pull requests: `kiln run --job NAME --base origin/main -- COMMAND`. The checkout must reach the commit where the branch started.
+4. Main branch: `kiln run --job NAME --save -- COMMAND`, then put `KILN_STORE` back in the cache.
+5. Set `CI=1`, `GRADLE_ENCRYPTION_KEY`, and the same command text in both: another command is another job.
+
+To avoid even starting a machine: a small first job runs `kiln affected --job NAME --base ... --github OUTPUT -- COMMAND` with the same store, and the real job depends on its answer.
+
+## Steps
+
+1. **Setup only.** Use it without `--base`. Check in the log of a pull request: `Gradle's setup was reused`. If not, the reason is printed; use the kiln-config-cache skill.
+2. **Shadow.** Add the base and `shadow: true`. Everything still runs. Collect at least 50 pull requests. Any line `SHADOW: ... failed tasks would have been skipped` means Kiln would have hidden a failure: use the kiln-affected skill before going on.
+3. **Skip.** Remove `shadow`. Keep the full job on the main branch and every night, so anything missed is found within a day.
+
+Report the times before and after from real runs, with the number of runs.
