@@ -9,7 +9,7 @@ A new CI machine spends 17 to 58 seconds only setting Gradle up before it does a
 You need Python 3.9 or later (3.11 to understand version catalogues), git, and a project on Gradle 8.6 or later. Your project is only read: measuring happens on a copy. The build runs as it does on your machine; set `CI=1` yourself to measure its CI settings, but then it may also fill a shared cache or publish scans, as CI does.
 
 ```sh
-git clone https://github.com/OWNER/kiln
+git clone https://github.com/aglose/kiln
 kiln/kiln doctor -p ~/work/my-app                                # what is in the way; takes a second, starts no Gradle
 kiln/kiln spike  -p ~/work/my-app -- :app:assembleDebug          # setup time with and without Kiln, on a copy
 kiln/kiln spike  -p ~/work/my-app --real -- testDebugUnitTest    # the same with real work; as long as several full runs
@@ -24,7 +24,7 @@ With an AI agent, open this repository next to yours and say: *"Follow the kiln-
 ```yaml
 - uses: gradle/actions/setup-gradle@v6
   with: { cache-cleanup: never }
-- uses: OWNER/kiln@main                    # better: a fixed commit
+- uses: aglose/kiln@main                    # better: a fixed commit
   with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - run: kilnw testDebugUnitTest --continue   # was ./gradlew
 ```

@@ -11,7 +11,7 @@ One rule covers all of them: **these tools decide what to check or test. Next to
 ```yaml
 - uses: gradle/actions/setup-gradle@v6
   with: { cache-cleanup: never }            # keep the project's other inputs
-- uses: OWNER/kiln@COMMIT
+- uses: aglose/kiln@COMMIT
   with: { job: device-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - run: kilnw :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace      # was ./gradlew
 ```

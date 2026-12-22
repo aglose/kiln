@@ -25,16 +25,18 @@ Order matters: first carry the setup over, then watch in shadow mode, only then 
   with: { distribution: temurin, java-version: 21 }
 - uses: gradle/actions/setup-gradle@v6
   with: { cache-cleanup: never }    # its cleanup removes files the saved setup expects
-- uses: OWNER/kiln@COMMIT
+- uses: aglose/kiln@COMMIT
   with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - run: kilnw testDebugUnitTest --continue        # was ./gradlew
 ```
+
+While the Kiln repository is private, only repositories of the same owner can use it as an action, and only after its Settings > Actions > General > Access allows them. Elsewhere, make it public, keep a copy under that owner, or check it into the project and write `uses: ./path/to/kiln`.
 
 Give `job` another value in every matrix entry, and use one such step per job. To watch or skip, hand the command to the action instead, which also needs `fetch-depth: 2` on the checkout (`HEAD^1` is what a pull request is compared with):
 
 ```yaml
 - id: kiln
-  uses: OWNER/kiln@COMMIT
+  uses: aglose/kiln@COMMIT
   with:
     job: unit-tests
     tasks: testDebugUnitTest --continue
