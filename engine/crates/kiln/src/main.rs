@@ -1,4 +1,7 @@
+#[allow(dead_code)] mod reach;
+#[allow(dead_code)] mod sched;
 mod shape;
+#[allow(dead_code)] mod worker;
 use std::{fs, io::Write, path::Path};
 
 /// For now only what the measurements need: `kiln classes FOLDER…` prints name, shape, declared and mentioned classes of every class file; `kiln shape FILE…` prints what generators can see of a Kotlin file.
