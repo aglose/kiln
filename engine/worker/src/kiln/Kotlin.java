@@ -49,19 +49,24 @@ final class Kotlin {
             op.set(JvmCompilationOperation.INCREMENTAL_COMPILATION, new JvmSnapshotBasedIncrementalCompilationConfiguration(ic,
                 known ? new SourcesChanges.Known(in.files("modified"), in.files("removed")) : SourcesChanges.Unknown.INSTANCE, in.paths("snapshot"), ic.resolve("libs.bin"), o));
         }
+        var names = in.m.containsKey("names") ? new Names() : null;
+        if (names != null) op.set(JvmCompilationOperation.LOOKUP_TRACKER, names);
         try (var session = kt.createBuildSession()) {
             var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
         }
+        if (names != null) { var all = new HashSet<String>(in.all("source")); names.save(Path.of(in.one("names")), in.m.containsKey("ic") && in.one("changes").equals("known"), all); }
     }
-    /** What others can see of a jar or class folder: `to` receives Kotlin's own description of it, `abi` a hash of it. */
+    /** What others can see of a jar or class folder: the folder `to` receives Kotlin's own description of it as `file`, `abi` is a hash of it. */
     static void snapshot(Msg in, Msg out, Log log) throws Exception {
         var kt = chain(in); var op = JvmPlatformToolchain.from(kt).createClasspathSnapshottingOperation(Path.of(in.one("entry")));
         op.set(JvmClasspathSnapshottingOperation.GRANULARITY, in.on("members") ? ClassSnapshotGranularity.CLASS_MEMBER_LEVEL : ClassSnapshotGranularity.CLASS_LEVEL);
         op.set(JvmClasspathSnapshottingOperation.PARSE_INLINED_LOCAL_CLASSES, true);
         try (var session = kt.createBuildSession()) {
             var s = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
-            var to = Path.of(in.one("to")); Files.createDirectories(to.getParent()); s.saveSnapshot(to.toFile());
+            // Named after its content: Kotlin remembers these files by name and would not notice a new content.
+            var dir = Path.of(in.one("to")); Files.createDirectories(dir); var tmp = Files.createTempFile(dir, "new", null); s.saveSnapshot(tmp.toFile());
+            var sum = java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(tmp)); var to = dir.resolve(HexFormat.of().formatHex(sum, 0, 16) + ".snap"); Files.move(tmp, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); out.put("file", to.toString());
             long h = 1469598103934665603L;
             for (var e : new TreeMap<>(s.getClassSnapshots()).entrySet()) if (e.getValue() instanceof AccessibleClassSnapshot a) { h = (h ^ e.getKey().hashCode()) * 1099511628211L; h = (h ^ a.getClassAbiHash()) * 1099511628211L; h ^= h >>> 29; }
             out.put("abi", Long.toHexString(h));

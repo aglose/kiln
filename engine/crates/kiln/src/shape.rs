@@ -140,12 +140,71 @@ fn attr(h: &mut Hasher, name: &[u8], d: &[u8], utf: &[&[u8]], konst: &dyn Fn(&mu
     Ok(())
 }
 fn annotation(h: &mut Hasher, r: &mut R, utf: &[&[u8]], konst: &dyn Fn(&mut Hasher, u16)) -> Result<(), String> {
-    konst(h, r.u2()?); let n = r.u2()?; h.update(&n.to_be_bytes()); for _ in 0..n { konst(h, r.u2()?); element(h, r, utf, konst)?; } Ok(())
+    let t = r.u2()?;
+    // Kotlin's line tables: they change with every edit in the same file.
+    if utf.get(t as usize) == Some(&&b"Lkotlin/jvm/internal/SourceDebugExtension;"[..]) { let mut none = Hasher::new(); for _ in 0..r.u2()? { r.u2()?; element(&mut none, r, utf, konst)?; } return Ok(()); }
+    konst(h, t); let n = r.u2()?; h.update(&n.to_be_bytes()); for _ in 0..n { konst(h, r.u2()?); element(h, r, utf, konst)?; } Ok(())
 }
 fn element(h: &mut Hasher, r: &mut R, utf: &[&[u8]], konst: &dyn Fn(&mut Hasher, u16)) -> Result<(), String> {
     let t = r.u1()?; h.update(&[t]);
     match t { b'e' => { konst(h, r.u2()?); konst(h, r.u2()?); } b'@' => annotation(h, r, utf, konst)?, b'[' => { let n = r.u2()?; h.update(&n.to_be_bytes()); for _ in 0..n { element(h, r, utf, konst)?; } } _ => konst(h, r.u2()?) }
     Ok(())
+}
+
+/// What a class file says about other classes.
+#[derive(Default)]
+pub struct Refs { pub name: String, /// Classes in its declarations: supertypes, types of members, annotations and their values. Code generators walk along these.
+    pub declared: Vec<String>, /// Every text in it that could be the name of a class, also those in code and in annotation values.
+    pub mentioned: Vec<String> }
+pub fn refs(b: &[u8]) -> Result<Refs, String> {
+    let mut r = R { b, i: 8 }; let n = r.u2()? as usize; let mut utf: Vec<&[u8]> = vec![&[]; n]; let mut class = vec![0u16; n]; let mut k = 1;
+    while k < n {
+        match r.u1()? { 1 => { let l = r.u2()? as usize; utf[k] = r.take(l)?; } 3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4)?; } 5 | 6 => { r.take(8)?; k += 1; } 7 => class[k] = r.u2()?, 8 | 16 | 19 | 20 => { r.take(2)?; } 15 => { r.take(3)?; } t => return Err(format!("unknown constant {t}")) }
+        k += 1;
+    }
+    let text = |i: u16| utf.get(i as usize).map_or("".into(), |x| String::from_utf8_lossy(x).into_owned());
+    let named = |i: u16| class.get(i as usize).map_or(String::new(), |&c| text(c));
+    let mut out = Refs::default(); r.u2()?; out.name = named(r.u2()?); let mut d = vec![named(r.u2()?)];
+    for _ in 0..r.u2()? { d.push(named(r.u2()?)); }
+    let mut seen = vec![];
+    for _ in 0..2 { for _ in 0..r.u2()? { r.u2()?; r.u2()?; seen.push(r.u2()?); for _ in 0..r.u2()? { let a = r.u2()?; let l = r.u4()? as usize; attr_refs(utf.get(a as usize).copied().unwrap_or(&[]), r.take(l)?, &mut seen, &class)?; } } }
+    for _ in 0..r.u2()? { let a = r.u2()?; let l = r.u4()? as usize; attr_refs(utf.get(a as usize).copied().unwrap_or(&[]), r.take(l)?, &mut seen, &class)?; }
+    for i in seen { names_in(&text(i), &mut d); }
+    d.sort(); d.dedup(); out.declared = d;
+    let mut m = vec![]; for u in &utf { if let Ok(t) = std::str::from_utf8(u) { if t.len() < 4096 { names_in(t, &mut m); if !t.is_empty() && t.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '/' | '.' | '-')) { m.push(t.replace('.', "/")); } } } }
+    m.sort(); m.dedup(); out.mentioned = m; Ok(out)
+}
+/// The classes in a descriptor or generic signature: `Lcom/a/B<Lc/D;>.E;` holds com/a/B, com/a/B$E and c/D.
+fn names_in(t: &str, out: &mut Vec<String>) {
+    let b = t.as_bytes(); let mut stack: Vec<String> = vec![]; let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'L' if i == 0 || matches!(b[i - 1], b'(' | b')' | b'[' | b';' | b'<' | b'>' | b':' | b'+' | b'-' | b'*' | b'^') || (b[i - 1].is_ascii_uppercase()) => {
+                let e = b[i + 1..].iter().position(|c| matches!(c, b';' | b'<' | b'.')).map_or(b.len(), |p| i + 1 + p); let n = t.get(i + 1..e).unwrap_or("").to_string();
+                if n.is_empty() || !n.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '/' | '-')) { i += 1; continue; }
+                if e < b.len() { out.push(n.clone()); if b[e] != b';' { stack.push(n); } } i = e; if e < b.len() && b[e] != b'.' { i += 1 }
+            }
+            b'.' if !stack.is_empty() => { let e = b[i + 1..].iter().position(|c| matches!(c, b';' | b'<' | b'.')).map_or(b.len(), |p| i + 1 + p); let n = format!("{}${}", stack.pop().unwrap(), t.get(i + 1..e).unwrap_or("")); out.push(n.clone()); if e < b.len() && b[e] != b';' { stack.push(n); } i = e.max(i + 1); if e < b.len() && b[e] != b'.' { i = e + 1 } }
+            b'>' if b.get(i + 1) == Some(&b';') => { stack.pop(); i += 2; }
+            _ => i += 1,
+        }
+    }
+}
+fn attr_refs(name: &[u8], d: &[u8], out: &mut Vec<u16>, class: &[u16]) -> Result<(), String> {
+    let mut r = R { b: d, i: 0 };
+    match name {
+        b"Signature" => out.push(r.u2()?),
+        b"Exceptions" | b"PermittedSubclasses" => for _ in 0..r.u2()? { let c = r.u2()? as usize; out.push(class.get(c).copied().unwrap_or(0)); },
+        b"RuntimeVisibleAnnotations" | b"RuntimeInvisibleAnnotations" => for _ in 0..r.u2()? { ann_refs(&mut r, out)?; },
+        b"RuntimeVisibleParameterAnnotations" | b"RuntimeInvisibleParameterAnnotations" => for _ in 0..r.u1()? { for _ in 0..r.u2()? { ann_refs(&mut r, out)?; } },
+        b"AnnotationDefault" => el_refs(&mut r, out)?,
+        _ => {}
+    }
+    Ok(())
+}
+fn ann_refs(r: &mut R, out: &mut Vec<u16>) -> Result<(), String> { out.push(r.u2()?); for _ in 0..r.u2()? { r.u2()?; el_refs(r, out)?; } Ok(()) }
+fn el_refs(r: &mut R, out: &mut Vec<u16>) -> Result<(), String> {
+    match r.u1()? { b'e' => { out.push(r.u2()?); r.u2()?; } b'c' => out.push(r.u2()?), b'@' => ann_refs(r, out)?, b'[' => for _ in 0..r.u2()? { el_refs(r, out)?; }, _ => { r.u2()?; } } Ok(())
 }
 struct R<'a> { b: &'a [u8], i: usize }
 impl<'a> R<'a> {
@@ -166,6 +225,12 @@ mod tests {
         same("fun a() { list.forEach { return@forEach } }", "fun a() { }");
         same("fun <T> a(\n x: T,\n): Map<A,\n B>\n where T : X,\n T : Y\n{ 1 }", "fun <T> a(\n x: T,\n): Map<A,\n B>\n where T : X,\n T : Y\n{ 2 }");
         same("fun a() { val c = Foo::class }", "fun a() { }");
+    }
+    #[test] fn names_in_signatures() {
+        let f = |t: &str| { let mut v = vec![]; super::names_in(t, &mut v); v };
+        assert_eq!(f("(ILa/B;[Lc/D;J)Le/F;"), ["a/B", "c/D", "e/F"]);
+        assert_eq!(f("<T:La/B;>La/M<Lb/K;+[Lc/V;>.In<Ld/E;>;Lx/Y<TT;>;"), ["a/B", "a/M", "b/K", "c/V", "a/M$In", "d/E", "x/Y"]);
+        assert_eq!(f("La/O.I;Lb/C;"), ["a/O", "a/O$I", "b/C"]);
     }
     #[test] fn everything_else_counts() {
         differs("fun a(): Int { return 1 }", "fun a(): Long { return 1 }");
