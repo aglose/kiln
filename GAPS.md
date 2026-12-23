@@ -10,7 +10,7 @@ In the order they are likely to matter on a large Android monorepo.
    The warm Gradle goes further: it uses internals of Gradle (tested on 8.14 to 9.9) and the CRaC feature of Azul's JDK. A release of either can end it, and then Gradle starts the normal way.
 6. **Reads that Gradle does not know about.** If a test reads another module's files without declaring it, Kiln cannot know. Tasks of the root project and Konsist tests always run for this reason; anything else has to be found in shadow mode.
 7. **Size.** The largest build tried has 363 modules, and the only build made of several builds is the small test project.
-8. **Downloads are not carried.** Keep using what you have for the Gradle user home and the build cache.
+8. **Downloads are not carried with the setup.** On GitHub, `aglose/kiln/restore` brings them back faster than actions/cache. It asks GitHub's cache service in a way that GitHub does not document; if that changes, actions/cache takes over. Elsewhere, keep using what you have. The same goes for the build cache.
 9. **Dependency analysis is only partly covered.** `kiln deps` answers who uses what, and why, from a snapshot. Its list of unused dependencies is a hint from reading the sources; it does not replace `buildHealth`.
-10. **macOS and Windows are untested.**
+10. **macOS is untested, and Windows does not work.** Tests for a Mac are there, but GitHub has not given them a machine yet.
 11. **It is not a replacement for Gradle.** The plugins, tasks and compilers are still Gradle's. That is also why nothing has to be converted.

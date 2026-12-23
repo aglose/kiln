@@ -80,16 +80,16 @@ With a [warm Gradle](#faster-still-a-warm-gradle), measured the same way (averag
 | DuckDuckGo, Android tests | 75.9 s | 10.7 s | 2.2 s | 83 MB |
 | The Kotlin Multiplatform app, five CI jobs | 19.6 to 21.7 s | 7.8 to 8.9 s | 1.1 to 1.6 s | about 53 MB |
 
-On GitHub's own machines, DuckDuckGo's unit tests. Six machines, each did all four ways in another order; averages, from an empty `~/.gradle` until everything is set up:
+On GitHub's own machines, DuckDuckGo's unit tests, from an empty machine to the first task, with installing Java. Six machines, each did all four ways in different orders; averages:
 
-| | Restore Gradle's downloads (1 GB) | Then wait for Kiln's step | Set up | Together |
-|---|---|---|---|---|
-| Gradle | 11.8 s | | 68.6 s | 80.6 s |
-| Kiln | 11.7 s | 2.0 s | 11.3 s | 25.1 s |
-| Kiln, warm | 13.0 s | 3.0 s | 4.3 s | 20.4 s |
-| Kiln, warm, fetched in the background | 13.5 s | 0.1 s | 2.9 s | 16.5 s |
+| | Kiln's steps | Install Java | Restore Gradle's downloads (1 GB) | Set up | Together |
+|---|---|---|---|---|---|
+| Gradle, with setup-gradle | | 0.2 s | 11.3 s | 72.5 s | 84.1 s |
+| Kiln with a warm Gradle, actions/cache | 0.5 s | 7.1 s | 12.6 s | 3.0 s | 23.2 s |
+| The same with [`aglose/kiln/restore`](.claude/skills/kiln-ci/SKILL.md) | 0.5 s | 7.2 s | 5.7 s | 3.1 s | 16.4 s |
+| The same, restored in the background | 1.6 s | 10.3 s | 0.1 s | 3.0 s | 14.9 s |
 
-Fetching in the background seems to slow the restore a little. The machines differ (five kinds of processor, 64 to 113 s for Gradle alone), and one warm run took 12 s instead of about 3 for no reason we found; it is in the average.
+A warm Gradle needs a JDK that GitHub's machines do not have, so it is downloaded; the usual one is already there. In the background, the two downloads slow each other down. The machines differ (71 to 94 s for Gradle, 12.5 to 16.2 s for the last way). In an earlier measurement the restore was no faster on one machine out of six.
 
 A full Android build of that app without a build cache took 280 and 282 s with Gradle, and 276 and 258 s with a warm Gradle, with the same 24,750 files as a result: where the work takes minutes, the setup hardly matters.
 
