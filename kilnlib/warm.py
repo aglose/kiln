@@ -85,13 +85,12 @@ def clean(env):
 
 def start_print(root, home, env):
     """All that decides which Gradle is started, and how. A process that is brought back has these from the main branch."""
-    h = hmac.new(_keys()[1], b"start", "sha256")  # with the key, because passwords can be among it
+    key = _keys()[1]; mac = lambda *v: hmac.new(key, "\0".join(["start", *map(str, v)]).encode(errors="surrogateescape"), "sha256").hexdigest()  # with the key, because passwords can be among it
+    kiln = Path(__file__).resolve().parent.parent; files = []
     for f in (Path(root) / "gradle/wrapper/gradle-wrapper.properties", Path(root) / "gradle.properties", Path(root) / "gradle/gradle-daemon-jvm.properties", Path(home) / "gradle.properties"):
-        h.update(hashlib.sha256(f.read_bytes() if f.exists() else b"-").digest())
-    for k in ("TZ", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "PATH"):  # Java looks programs up in the PATH it had first
-        h.update(f"{k}={env.get(k)}\0".encode(errors="surrogateescape"))
-    h.update("\0".join(_once(env)).encode(errors="surrogateescape"))
-    return h.hexdigest()
+        files.append(hashlib.sha256(f.read_bytes() if f.exists() else b"-").hexdigest())
+    path = [p for p in env.get("PATH", "").split(os.pathsep) if not p or Path(os.path.realpath(p)) != kiln]  # Java looks programs up in the PATH it had first. Where Kiln is in it depends on the order of the CI steps, and does not matter
+    return {"the Gradle version, or gradle.properties": mac(*files), "the language, the time zone or HOME": mac(*(f"{k}={env.get(k)}" for k in ("TZ", "LANG", "LC_ALL", "LC_CTYPE", "HOME"))), "PATH (it has other folders, or in another order; run the same CI steps, such as setup-java and setup-node, in the same order on both)": mac(*path), "the Java options": mac(*_once(env))}
 
 
 def _write(folder, args, env):
@@ -121,7 +120,7 @@ def fits(src, root, home, env):
     """Is there one already, started the same way, and without a variable that this run no longer has? It may have been taken away because it is secret."""
     try:
         meta = json.loads((src / "warm.json").read_text()); jh = java_home()
-        return jh is not None and meta["format"] == 2 and (meta["java_home"], meta["java"], meta["start"]) == (str(jh), _java_print(jh), start_print(root, home, env)) and set(meta["names"]) <= {_name(n) for n in env}
+        return jh is not None and meta["format"] == 3 and (meta["java_home"], meta["java"], meta["start"]) == (str(jh), _java_print(jh), start_print(root, home, env)) and set(meta["names"]) <= {_name(n) for n in env}
     except (OSError, ValueError, KeyError):
         return False
 
@@ -212,7 +211,7 @@ def _save(root, jdir, out, graph, args, env, home):
                 z.stdin.close()
                 if z.wait() or c.wait():
                     return "it could not be packed"
-        meta = dict(format=2, start=start_print(root, home, env), names=sorted(map(_name, env)), ivs=ivs, step=step, java=_java_print(jh), java_home=str(jh), engine=(t / "image/engine").read_text(), size=size, sums=[_sum(out / n, iv) for n, iv in zip(names, ivs)])
+        meta = dict(format=3, start=start_print(root, home, env), names=sorted(map(_name, env)), ivs=ivs, step=step, java=_java_print(jh), java_home=str(jh), engine=(t / "image/engine").read_text(), size=size, sums=[_sum(out / n, iv) for n, iv in zip(names, ivs)])
         (out / "warm.json").write_text(json.dumps(dict(meta, sum=_sum(None, json.dumps(meta, sort_keys=True)))))
     finally:
         shutil.rmtree(t, ignore_errors=True); lock.close()
@@ -245,10 +244,11 @@ class Unpack:
         meta = json.loads((self.src / "warm.json").read_text()); given = meta.pop("sum"); jh = java_home()
         if not jh or str(jh) != meta["java_home"] or _java_print(jh) != meta["java"]:
             return "it was made with another JDK"
-        if meta["format"] != 2 or not hmac.compare_digest(given, _sum(None, json.dumps(meta, sort_keys=True))):
+        if meta["format"] != 3 or not hmac.compare_digest(given, _sum(None, json.dumps(meta, sort_keys=True))):
             return "its signature is wrong"
-        if meta["start"] != start_print(*self.given):
-            return "the Gradle version, the properties it starts with, or the language settings have changed"
+        now = start_print(*self.given); other = [k for k in now if meta["start"].get(k) != now[k]]
+        if other:
+            return "since it was saved, something has changed: " + "; ".join(other)
         base = os.environ.get("KILN_WARM_DIR") or ("/dev/shm" if os.path.isdir("/dev/shm") and shutil.disk_usage("/dev/shm").free > 3 * meta["size"] else os.environ.get("RUNNER_TEMP"))
         self.dir, self.lock = _folder(base); (self.dir / "engine").write_text(meta["engine"]); img = self.dir / "core.img"; img.touch(0o600); os.truncate(img, meta["size"])
 

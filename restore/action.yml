@@ -1,0 +1,32 @@
+name: Kiln, fast restore
+description: Takes the place of actions/cache/restore, for large entries such as Gradle's downloads. Same inputs, same entries, several times as fast.
+inputs:
+  path: { description: "The same as in the step that saves the entry, character by character", required: true }
+  key: { description: "As for actions/cache/restore", required: true }
+  restore-keys: { description: "As for actions/cache/restore", required: false, default: "" }
+  fail-on-cache-miss: { description: "As for actions/cache/restore", required: false, default: "false" }
+  lookup-only: { description: "As for actions/cache/restore", required: false, default: "false" }
+  enableCrossOsArchive: { description: "As for actions/cache/restore", required: false, default: "false" }
+  background: { description: "true: the step ends at once, and the first `kilnw` waits for the rest and puts it in place. Only for Gradle's own folder, in jobs that run Gradle with kilnw, and on Linux. Other commands, such as ./gradlew, do not see the files.", required: false, default: "false" }
+outputs:
+  cache-hit: { description: "As for actions/cache/restore", value: "${{ steps.fast.outputs.hit || steps.plain.outputs.cache-hit }}" }
+  cache-primary-key: { description: "As for actions/cache/restore", value: "${{ inputs.key }}" }
+  cache-matched-key: { description: "As for actions/cache/restore", value: "${{ steps.fast.outputs.matched || steps.plain.outputs.cache-matched-key }}" }
+runs:
+  using: composite
+  steps:
+    - id: fast
+      if: inputs.lookup-only != 'true'
+      continue-on-error: true
+      uses: actions/github-script@v8
+      env:
+        KILN_ACTION: ${{ github.action_path }}
+        KILN_PATH: ${{ inputs.path }}
+        KILN_KEY: ${{ inputs.key }}
+        KILN_RESTORE_KEYS: ${{ inputs.restore-keys }}
+        KILN_LATER: ${{ inputs.background }}
+      with: { script: "return await require(process.env.KILN_ACTION + '/../scripts/restore.js')({ core })" }
+    - id: plain
+      if: steps.fast.outputs.result != 'true'
+      uses: actions/cache/restore@v5
+      with: { path: "${{ inputs.path }}", key: "${{ inputs.key }}", restore-keys: "${{ inputs.restore-keys }}", fail-on-cache-miss: "${{ inputs.fail-on-cache-miss }}", lookup-only: "${{ inputs.lookup-only }}", enableCrossOsArchive: "${{ inputs.enableCrossOsArchive }}" }

@@ -32,7 +32,36 @@ Order matters: first carry the setup over, then watch in shadow mode, only then 
 
 If your organisation only allows listed actions, allow `actions/cache` and `actions/github-script` too: Kiln uses both.
 
-While the Kiln repository is private, only repositories of the same owner can use it as an action, and only after its Settings > Actions > General > Access allows them. Elsewhere, make it public, keep a copy under that owner, or check it into the project and write `uses: ./path/to/kiln`.
+`COMMIT` is a release, such as `v0.1.0`, or better the full commit id of one: a tag can be moved. If your organisation does not allow actions of other owners, keep a copy under yours, or check Kiln into the project and write `uses: ./path/to/kiln`.
+
+### Gradle's downloads, faster
+
+With Kiln, bringing back Gradle's downloads is what a job waits for longest. `aglose/kiln/restore` reads the entries of `actions/cache`, several times as fast. It takes the place of setup-gradle, so the main branch has to save the entry itself:
+
+```yaml
+- uses: actions/checkout@v6
+- uses: aglose/kiln@COMMIT
+  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
+- id: downloads
+  uses: aglose/kiln/restore@COMMIT
+  with:
+    path: ~/.gradle
+    key: gradle-unit-tests-${{ hashFiles('**/gradle-wrapper.properties', '**/*.versions.toml', '**/*.gradle', '**/*.gradle.kts') }}
+    restore-keys: ${{ github.ref_name != 'main' && 'gradle-unit-tests-' || '' }}   # main starts empty when a version changes, so the entry does not grow for ever
+    background: true                # setup-java runs meanwhile. Only when every Gradle command of the job is kilnw
+- uses: actions/setup-java@v5
+  with: { distribution: temurin, java-version: 21 }
+- run: kilnw testDebugUnitTest --continue
+- if: github.ref_name == 'main' && steps.downloads.outputs.cache-hit != 'true'
+  run: |                            # nothing may write there while it is packed
+    ./gradlew --stop; for i in $(seq 50); do pgrep -f GradleDaemon > /dev/null || break; sleep 0.2; done
+    rm -rf ~/.gradle/daemon ~/.gradle/caches/build-cache-*
+- if: github.ref_name == 'main' && steps.downloads.outputs.cache-hit != 'true'
+  uses: actions/cache/save@v5
+  with: { path: ~/.gradle, key: "${{ steps.downloads.outputs.cache-primary-key }}" }
+```
+
+`path` must be the same text in both steps. If the project uses Gradle's own build cache in `~/.gradle`, and not a remote one, keep setup-gradle or leave `build-cache-*` in the entry. GitHub keeps 10 GB per repository unless you pay for more: one entry for several jobs is fine if one job on the main branch downloads what all of them need. Compare the times of a few real runs before and after.
 
 Give `job` another value in every matrix entry, and use one such step per job. To watch or skip, hand the command to the action instead. That step then runs Gradle itself, so it takes the place of the `kilnw` line, **after** setup-java and setup-gradle. It also needs `fetch-depth: 2` on the checkout (`HEAD^1` is what a pull request is compared with):
 

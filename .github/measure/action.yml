@@ -1,0 +1,44 @@
+name: One way to get Gradle ready
+description: Everything a job does between its checkout and its first task, from an empty machine. Prints one RESULT line.
+inputs: { how: { description: "gradle, before, fast or background", required: true } }
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        pkill java || true; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
+        rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live "$RUNNER_TOOL_CACHE"/Java_Zulu*; git -C app clean -qfdx; sync; sleep 3
+        echo "T0=$(date +%s%N)" >> "$GITHUB_ENV"
+    - if: inputs.how != 'gradle'
+      uses: ./kiln
+      with: { job: unit, project: app, save: false, warm: true, encryption-key: "${{ env.GRADLE_ENCRYPTION_KEY }}", hide-env: "${{ env.KILN_HIDE_ENV }}" }
+    - if: inputs.how == 'background'
+      uses: ./kiln/restore
+      with: { path: "~/.gradle", key: "home-${{ github.run_id }}", fail-on-cache-miss: true, background: true }
+    - shell: bash
+      run: echo "T1=$(date +%s%N)" >> "$GITHUB_ENV"
+    - if: inputs.how != 'gradle'
+      uses: actions/setup-java@v5
+      with: { distribution: zulu, java-version: 21, java-package: jdk+crac }
+    - if: inputs.how == 'gradle'
+      uses: actions/setup-java@v5
+      with: { distribution: temurin, java-version: 21 }
+    - shell: bash
+      run: echo "T2=$(date +%s%N)" >> "$GITHUB_ENV"
+    - if: inputs.how == 'before'
+      uses: actions/cache/restore@v5
+      with: { path: "~/.gradle", key: "home-${{ github.run_id }}", fail-on-cache-miss: true }
+    - if: inputs.how == 'fast'
+      uses: ./kiln/restore
+      with: { path: "~/.gradle", key: "home-${{ github.run_id }}", fail-on-cache-miss: true }
+    - if: inputs.how == 'gradle'
+      uses: gradle/actions/setup-gradle@v6
+      with: { cache-read-only: true, add-job-summary: never }
+    - shell: bash
+      working-directory: app
+      env: { HOW: "${{ inputs.how }}" }
+      run: |
+        t=$(date +%s%N); c=0
+        case $HOW in gradle) ./gradlew $CMD --console=plain;; *) KILN_JOB=unit ../kiln/kilnw $CMD;; esac > ../log 2>&1 || c=$?
+        e=$(date +%s%N); grep -E "^kiln|onfiguration cache" ../log | head; du -sm ~/.gradle; ls -d ~/.kiln-home-* 2> /dev/null || true
+        echo "RESULT $HOW all $(((e-T0)/1000000)) begin $(((T1-T0)/1000000)) java $(((T2-T1)/1000000)) home $(((t-T2)/1000000)) run $(((e-t)/1000000)) exit $c"; exit $c

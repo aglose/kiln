@@ -2,6 +2,7 @@
 import fcntl, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 from . import warm as W
+from .home import arrive
 from .core import INIT, Graph, KilnError, changed_files, decide, git, settings, setup_print
 
 
@@ -294,7 +295,7 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
     root = Path(root); t0 = time.time()
     if not args:
         raise KilnError("no Gradle tasks given. Put them after --, for example: kiln run --base origin/main -- test")
-    job = job_id(args, name); store = Path(store) if store else default_store(root)
+    arrive(say, user_home()); job = job_id(args, name); store = Path(store) if store else default_store(root)
     jdir = root / ".gradle/kiln" / job; conf = settings(root, name); ver = gradle_version(root)
     out = dict(job=job, args=args, gradle=".".join(map(str, ver)))
     if ver < (8, 5):
@@ -374,7 +375,7 @@ def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare,
     if warmth and not quiet and look not in (None, "plain"):
         warmth = False; say("no warm Gradle with --console=" + look)
     warmth = warmth and bool(os.environ.get("GRADLE_ENCRYPTION_KEY")); begun = jdir / "start"  # how the Gradle was started that wrote graph.json, which holds its Java options
-    start = W.start_print(root, user_home(), env) if warmth and do_save else None
+    start = json.dumps(W.start_print(root, user_home(), env)) if warmth and do_save else None
     if start is None or not begun.exists() or begun.read_text() != start:  # Gradle would reuse the setup, but a warm Gradle made from it would still have the old options
         begun.unlink(missing_ok=True)
         if start and (root / ".gradle/configuration-cache").exists():
