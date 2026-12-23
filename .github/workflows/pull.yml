@@ -1,0 +1,44 @@
+name: Pull experiment
+on: { push: { branches: [home] } }
+permissions: { contents: read }
+jobs:
+  save:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with: { repository: duckduckgo/Android, ref: 3c9e5c6db7f7f9ef2452558cc6ec74ca3e9dc765, path: app }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - working-directory: app
+        run: |
+          ./gradlew jvm_tests -Dpts.enabled=true --no-scan --dry-run --console=plain > ../log 2>&1 || { tail -50 ../log; exit 1; }
+          ./gradlew --stop; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; rm -rf ~/.gradle/daemon ~/.gradle/caches/build-cache-*; du -sm ~/.gradle
+      - uses: actions/cache/save@v5
+        with: { path: "~/.gradle", key: "pull-${{ github.run_id }}" }
+  measure:
+    needs: save
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3, 4, 5, 6] } }
+    steps:
+      - uses: actions/checkout@v6
+      - run: echo "T0=$(date +%s%N)" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v5
+        with: { path: "~/.gradle", key: "pull-${{ github.run_id }}", fail-on-cache-miss: true }
+      - run: echo "RESULT actions/cache $((($(date +%s%N)-T0)/1000000)) ms"
+      - uses: actions/github-script@v8
+        with:
+          script: |
+            const e = process.env, version = require('crypto').createHash('sha256').update(['~/.gradle', 'zstd-without-long', '1.0'].join('|')).digest('hex')
+            const r = await fetch(new URL('/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL', e.ACTIONS_RESULTS_URL), { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + e.ACTIONS_RUNTIME_TOKEN }, body: JSON.stringify({ key: 'pull-${{ github.run_id }}', restore_keys: [], version }) })
+            const j = await r.json(); console.log(r.status, Object.keys(j), j.ok, j.matched_key)
+            core.setSecret(j.signed_download_url); require('fs').writeFileSync(e.RUNNER_TEMP + '/url', j.signed_download_url + '\n')
+      - run: |
+          n=${{ matrix.n }}; lscpu | grep "Model name"; df -h ~ | tail -1; clean() { rm -rf ~/.gradle; sync; sleep 2; }
+          c=(8 16 32 64); for k in 0 1 2 3; do CONNS=${c[$(((k+n)%4))]} python3 kilnlib/pull.py "$RUNNER_TEMP/url" -; done
+          for k in 0 1 2; do clean; CONNS=${c[$(((k+n)%3))]} python3 kilnlib/pull.py "$RUNNER_TEMP/url" "$GITHUB_WORKSPACE"; du -sm ~/.gradle; done
+      - run: rm -rf ~/.gradle; sync; sleep 2; echo "T0=$(date +%s%N)" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@v5
+        with: { path: "~/.gradle", key: "pull-${{ github.run_id }}", fail-on-cache-miss: true }
+      - run: echo "RESULT actions/cache $((($(date +%s%N)-T0)/1000000)) ms"
