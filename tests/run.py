@@ -206,6 +206,12 @@ class Check:
         for n in ("GRADLE_OPTS", "KILN_PUBLISH"):
             self.env.pop(n)
 
+    def folders(self):
+        """A plugin makes an empty folder while Gradle sets itself up, as the baseline profile plugin does. A task makes one too, which is its own business."""
+        ini = self.t / "made.gradle"; ini.write_text("gradle.beforeProject { p -> if (p.path == ':lonely') { def d = new File(p.projectDir, 'src/x/made'); d.mkdirs(); p.fileTree(d).files; d.listFiles(); p.tasks.register('own') { def o = new File(p.projectDir, 'src/y/own'); doLast { o.mkdirs() } } } }\n"); T = ("own", "lonely:check2", "-I", str(ini)); made, own = self.p / "lonely/src/x/made", self.p / "lonely/src/y/own"
+        self.fresh(); a = self.kiln("--save", "--job", "made", tasks=T); both = made.is_dir() and own.is_dir(); meta = json.loads(next((self.t / "store").glob("made-*/meta.json")).read_text()); self.fresh(); gone = not made.exists(); r = self.kiln("--job", "made", tasks=T)
+        self.ok("an empty folder that a plugin made is brought along", both and gone and r.rep["reused"] and made.is_dir() and meta["empty"] == ["lonely/src/x/made"], str(meta["empty"]) + a.all + r.all)
+
     def fetching(self):
         """The CI step fetches in the background; actions/cache is played by a small script."""
         if not shutil.which("node"):
@@ -295,7 +301,7 @@ def main():
         t = tempfile.mkdtemp(prefix="kiln-test-")
         try:
             c = Check(Path(g).resolve(), Path(t).resolve())
-            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving(), c.fetching()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
+            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving(), c.folders(), c.fetching()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
         finally:
             shutil.rmtree(t, ignore_errors=True)
     return 1 if fail else 0
