@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end checks on a small composite build, with real Gradle. usage: tests/run.py GRADLE_FOLDER [GRADLE_FOLDER ...]   (unpacked distributions, 8.6 or later)
 The main check: after Kiln ran only what it believes a change needs, a full Gradle run must find nothing left to do."""
-import json, os, re, shutil, subprocess, sys, tarfile, tempfile, time, zipfile
+import json, os, re, shutil, subprocess, sys, tarfile, tempfile, threading, time, zipfile
 from pathlib import Path
 
 KILN = Path(__file__).resolve().parent.parent / "kiln"
@@ -206,6 +206,33 @@ class Check:
         for n in ("GRADLE_OPTS", "KILN_PUBLISH"):
             self.env.pop(n)
 
+    def fetching(self):
+        """The CI step fetches in the background; actions/cache is played by a small script."""
+        if not shutil.which("node"):
+            print("  no node, so fetching in the background is not tested"); return
+        T = ("lonely:check2",); self.fresh(); self.kiln("--save", "--job", "f", tasks=T); there, late = self.t / "store", self.t / "late"; fake = self.t / "work/_actions/actions/cache/v5/dist/restore-only/index.js"; envf = self.t / "github.env"; js = KILN.parent / "scripts/fetch.js"; release = self.t / "release"
+        def begin(script):
+            fake.parent.mkdir(parents=True, exist_ok=True); fake.write_text(script); envf.write_text(""); shutil.rmtree(late, ignore_errors=True)
+            e = dict(os.environ, RUNNER_WORKSPACE=str(self.t / "work/repo"), RUNNER_TEMP=str(self.t), GITHUB_ENV=str(envf), KILN_PATH=str(late), KILN_KEY="k", KILN_RESTORE_KEYS="k-", FROM=str(there), TO=str(late), RELEASE=str(release))
+            r = subprocess.run(["node", "-e", f"require('{js}')({{ core: {{ info: console.error, exportVariable: (k, v) => require('fs').appendFileSync(process.env.GITHUB_ENV, k + '=' + v) }} }}).then(r => console.log(r))"], env=e, capture_output=True, text=True, timeout=30); self.env["KILN_FETCH"] = envf.read_text().partition("=")[2]; return r, not late.exists()
+        def go():
+            old = self.env.get("KILN_STORE"); live = self.t / "live"; shutil.rmtree(live, ignore_errors=True); live.mkdir(); self.env.update(KILN_STORE=str(live), KILN_PUBLISH=str(late)); self.fresh(); threading.Timer(4, release.touch).start(); r = self.kiln("--job", "f", tasks=T); self.env["KILN_STORE"] = old; self.env.pop("KILN_PUBLISH"); return r
+        copy = "if (process.env['INPUT_RESTORE-KEYS'] !== 'k-' || process.env.INPUT_PATH !== process.env.TO || process.env.GITHUB_ENV === undefined) process.exit(1); const fs = require('fs'), t = setInterval(() => { if (fs.existsSync(process.env.RELEASE)) { clearInterval(t); fs.cpSync(process.env.FROM, process.env.TO, { recursive: true }) } }, 50)"  # it arrives when the test says so, not after a time
+        b, early = begin(copy); r = go(); self.ok("fetched in the background: the step ends before it has arrived, and kiln waits for it", b.stdout.strip() == "true" and early and r.returncode == 0 and r.rep["reused"] and "for the saved setup to arrive" in r.all, b.stdout + b.stderr + r.all)
+        # a store of two commands, unpacked slowly, while the scripts of the action run
+        act = lambda s, **e: subprocess.run(["bash", str(KILN.parent / "scripts" / s)], env=dict({k: v for k, v in os.environ.items() if not k.startswith("KILN_")}, HOME=str(self.t / "h"), RUNNER_TEMP=str(self.t), GITHUB_ACTION_PATH=str(KILN.parent), GITHUB_PATH=str(self.t / "gp"), GITHUB_ENV=str(self.t / "ge"), GITHUB_OUTPUT=str(self.t / "go"), GRADLE_ENCRYPTION_KEY="", KILN_KEY="any", **{f"KILN_{k}": "" for k in "TASKS PR SKIP SHADOW BASE HIDE_ENV SAVE SAVES".split()}, KILN_JOB="f", KILN_WARM="false", **e), capture_output=True, text=True, timeout=30)
+        for f in ("gp", "ge", "go"): (self.t / f).write_text("")
+        keep, late = late, self.t / "h/.cache/kiln-store-any"; late.parent.mkdir(parents=True, exist_ok=True); live = late.parent / "kiln-live"
+        slow = "const fs = require('fs'), d = process.env.TO; let i = 0; const f = () => { fs.mkdirSync(d + '/c' + i, { recursive: true }); fs.writeFileSync(d + '/c' + i + '/x', ''); if (++i < 20) setTimeout(f, 100) }; f()"
+        b, _ = begin(slow); time.sleep(0.5); a = act("action.sh", KILN_FETCHING="true"); code = f"import sys; sys.path.insert(0, {str(KILN.parent)!r}); from kilnlib import run; print(run.default_store('x'))"
+        look = lambda: subprocess.run([sys.executable, "-c", code], env=dict(os.environ, KILN_FETCH=self.env["KILN_FETCH"], KILN_STORE=str(live), KILN_PUBLISH=str(late)), capture_output=True, text=True); p = look()
+        self.ok("the step ends in the middle of unpacking: nothing is lost", a.returncode == 0 and p.stdout.strip() == str(live) and len(list(live.iterdir())) == 20 and not late.exists(), a.stdout + a.stderr + p.stdout + p.stderr)
+        b, _ = begin(slow); time.sleep(0.5); a = act("key.sh", KILN_FETCH=self.env["KILN_FETCH"]); time.sleep(0.5); self.ok("a second step takes the place of a fetch that still runs", a.returncode == 0 and not late.exists() and "tasks=any" in (self.t / "go").read_text(), a.stdout + a.stderr)
+        b, _ = begin("setTimeout(() => 0, 30000)"); os.utime(self.env["KILN_FETCH"] + ".started", (1, 1)); q = time.time(); p = look(); self.ok("a fetch that hangs is not waited for again and again", time.time() - q < 20 and p.stdout.strip().endswith(".none"), p.stdout + p.stderr); late = keep
+        b, _ = begin("process.exit(1)"); r = go(); self.ok("it could not be fetched: works from scratch", b.stdout.strip() == "true" and r.returncode == 0 and not r.rep["restored"], b.stderr + r.all)
+        shutil.rmtree(self.t / "work"); (self.t / "x").write_text(""); e = dict(os.environ, RUNNER_WORKSPACE=str(self.t / "work/repo"), GITHUB_ENV=str(envf))
+        b = subprocess.run(["node", "-e", f"require('{js}')({{ core: {{ info: console.error, exportVariable: () => process.exit(9) }} }}).then(r => console.log(r))"], env=e, capture_output=True, text=True); self.ok("no actions/cache: the step fetches the normal way", b.stdout.strip() == "false", b.stdout + b.stderr); self.env.pop("KILN_FETCH")
+
     def warm(self):
         """A Gradle that was saved warm and brought back. Needs a JDK with CRaC as JAVA_HOME."""
         if self.v < (8, 14):
@@ -268,7 +295,7 @@ def main():
         t = tempfile.mkdtemp(prefix="kiln-test-")
         try:
             c = Check(Path(g).resolve(), Path(t).resolve())
-            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
+            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving(), c.fetching()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
         finally:
             shutil.rmtree(t, ignore_errors=True)
     return 1 if fail else 0

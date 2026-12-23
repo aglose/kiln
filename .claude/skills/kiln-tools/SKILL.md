@@ -9,10 +9,10 @@ One rule covers all of them: **these tools decide what to check or test. Next to
 `kilnw` takes the place of `./gradlew`, with the same arguments. One setup step per job, then change that word:
 
 ```yaml
-- uses: gradle/actions/setup-gradle@v6
-  with: { cache-cleanup: never }            # keep the project's other inputs
 - uses: aglose/kiln@COMMIT
   with: { job: device-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
+- uses: gradle/actions/setup-gradle@v6
+  with: { cache-cleanup: never }            # keep the project's other inputs
 - run: kilnw :app:assembleDebug :app:assembleDebugAndroidTest --stacktrace      # was ./gradlew
 ```
 

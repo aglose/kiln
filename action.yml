@@ -1,7 +1,7 @@
 name: Kiln
 description: Run Gradle with its setup carried over from the main branch. Optionally skip what a pull request cannot affect.
 inputs:
-  tasks: { description: "The Gradle command line, without ./gradlew. Example: test --continue. Leave it out to only set Kiln up: later steps then use `kilnw` in place of ./gradlew.", required: false, default: "" }
+  tasks: { description: "The Gradle command line, without ./gradlew. Example: test --continue. They run in this step, so put it after the ones that set up Java and Gradle. Leave it out to only set Kiln up: later steps then use `kilnw` in place of ./gradlew.", required: false, default: "" }
   job: { description: "A short name for this job. Give every matrix entry its own.", required: true }
   encryption-key: { description: "The GRADLE_ENCRYPTION_KEY secret. Without it the setup cannot be carried over.", required: false, default: "" }
   skip: { description: "true: on a pull request, skip the tasks it cannot affect. Needs `tasks`, and is only for jobs whose files (APKs, classes, reports) no later step reads.", required: false, default: "false" }
@@ -9,6 +9,7 @@ inputs:
   base: { description: "What a pull request is compared with, for skip and shadow. The default needs actions/checkout with fetch-depth 2.", required: false, default: "HEAD^1" }
   save: { description: "What saves on the main branch. true: every kilnw. prepare: only `kiln prepare`; use this where main gives the build secrets that pull requests must not see. false: nothing.", required: false, default: "true" }
   warm: { description: "true: the main branch also saves a running, warmed-up Gradle, and other machines bring it back instead of starting one. Linux, and a JDK with CRaC (actions/setup-java: distribution zulu, java-package jdk+crac). Adds about 100 MB per job to the cache.", required: false, default: "false" }
+  background: { description: "true: without `tasks`, on Linux, the saved setup is fetched while the next steps run, and `kilnw` waits for the rest of it. So put this step before slow ones, such as gradle/actions/setup-gradle.", required: false, default: "true" }
   hide-env: { description: "Environment variables the build does not need, as patterns. Example: GITHUB_* ACTIONS_*", required: false, default: "" }
   main: { description: "The branch that saves the setup. Left out: the default branch of the repository.", required: false, default: "" }
   project: { description: "Folder of the Gradle project", required: false, default: "." }
@@ -25,10 +26,7 @@ runs:
       env:
         KILN_TASKS: ${{ inputs.tasks }}
         KILN_SAVE: ${{ inputs.save != 'false' && github.ref_name == (inputs.main || github.event.repository.default_branch || 'main') && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) }}
-      run: |
-        if [ -n "$KILN_TASKS" ]; then tasks="$(printf %s "$KILN_TASKS" | git hash-object --stdin | cut -c1-12)"; else tasks=any; fi
-        rm -rf "$HOME/.cache/kiln-store-$tasks"  # one folder per kind of step, and nothing left from another step of this job
-        { echo "tasks=$tasks"; echo "save=$KILN_SAVE"; echo "kilnw=$GITHUB_ACTION_PATH/kilnw"; } >> "$GITHUB_OUTPUT"
+      run: bash "$GITHUB_ACTION_PATH/scripts/key.sh"
     # Set up only, on the main branch: this step saves the folder by itself when the job ends. The folder is moved away below and comes back only when there is something new to save.
     - if: inputs.tasks == '' && steps.key.outputs.save == 'true'
       uses: actions/cache@v5
@@ -36,7 +34,17 @@ runs:
         path: ~/.cache/kiln-store-${{ steps.key.outputs.tasks }}
         key: kiln-${{ inputs.job }}-${{ runner.os }}-${{ steps.key.outputs.tasks }}-${{ github.sha }}-${{ github.run_attempt }}
         restore-keys: kiln-${{ inputs.job }}-${{ runner.os }}-${{ steps.key.outputs.tasks }}-
-    - if: inputs.tasks != '' || steps.key.outputs.save != 'true'
+    - id: fetch
+      if: inputs.tasks == '' && steps.key.outputs.save != 'true' && inputs.background == 'true' && runner.os == 'Linux'
+      continue-on-error: true
+      uses: actions/github-script@v8
+      env:
+        KILN_ACTION: ${{ github.action_path }}
+        KILN_PATH: ~/.cache/kiln-store-${{ steps.key.outputs.tasks }}
+        KILN_KEY: kiln-${{ inputs.job }}-${{ runner.os }}-${{ steps.key.outputs.tasks }}-${{ github.sha }}-${{ github.run_attempt }}
+        KILN_RESTORE_KEYS: kiln-${{ inputs.job }}-${{ runner.os }}-${{ steps.key.outputs.tasks }}-
+      with: { script: "return await require(process.env.KILN_ACTION + '/scripts/fetch.js')({ core })" }
+    - if: (inputs.tasks != '' || steps.key.outputs.save != 'true') && steps.fetch.outputs.result != 'true'
       uses: actions/cache/restore@v5
       with:
         path: ~/.cache/kiln-store-${{ steps.key.outputs.tasks }}
@@ -57,6 +65,7 @@ runs:
         KILN_WARM: ${{ inputs.warm }}
         KILN_SAVE: ${{ steps.key.outputs.save }}
         KILN_SAVES: ${{ inputs.save }}
+        KILN_FETCHING: ${{ steps.fetch.outputs.result }}
         KILN_PR: ${{ github.event_name == 'pull_request' }}
       run: bash "$GITHUB_ACTION_PATH/scripts/action.sh"
     - if: steps.run.outputs.saved == 'true'

@@ -21,20 +21,23 @@ Order matters: first carry the setup over, then watch in shadow mode, only then 
 
 ```yaml
 - uses: actions/checkout@v6
+- uses: aglose/kiln@COMMIT          # here, because it fetches the saved setup while the next steps run
+  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - uses: actions/setup-java@v5
   with: { distribution: temurin, java-version: 21 }
 - uses: gradle/actions/setup-gradle@v6
   with: { cache-cleanup: never }    # its cleanup removes files the saved setup expects
-- uses: aglose/kiln@COMMIT
-  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - run: kilnw testDebugUnitTest --continue        # was ./gradlew
 ```
 
+If your organisation only allows listed actions, allow `actions/cache` and `actions/github-script` too: Kiln uses both.
+
 While the Kiln repository is private, only repositories of the same owner can use it as an action, and only after its Settings > Actions > General > Access allows them. Elsewhere, make it public, keep a copy under that owner, or check it into the project and write `uses: ./path/to/kiln`.
 
-Give `job` another value in every matrix entry, and use one such step per job. To watch or skip, hand the command to the action instead, which also needs `fetch-depth: 2` on the checkout (`HEAD^1` is what a pull request is compared with):
+Give `job` another value in every matrix entry, and use one such step per job. To watch or skip, hand the command to the action instead. That step then runs Gradle itself, so it takes the place of the `kilnw` line, **after** setup-java and setup-gradle. It also needs `fetch-depth: 2` on the checkout (`HEAD^1` is what a pull request is compared with):
 
 ```yaml
+# checkout, setup-java and setup-gradle come first
 - id: kiln
   uses: aglose/kiln@COMMIT
   with:
