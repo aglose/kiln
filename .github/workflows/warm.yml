@@ -31,7 +31,9 @@ jobs:
           kilnw $CMD > ../log 2>&1 || { tail -50 ../log; exit 1; }
           grep ^kiln ../log; ls -l ~/.cache/kiln-store-any/*; test -f ~/.cache/kiln-store-any/*/warm.json
           mv ~/.cache/kiln-store-any ~/all; cp -r ~/all ~/.cache/kiln-store-any; rm ~/.cache/kiln-store-any/*/warm.*
-      - run: rm -rf ~/.gradle/daemon ~/.gradle/caches/build-cache-*
+      - run: |   # nothing may write there while it is packed
+          pkill java || true; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
+          rm -rf ~/.gradle/daemon ~/.gradle/caches/build-cache-*
       - uses: actions/cache/save@v5
         with: { path: "~/.gradle", key: "home-${{ github.run_id }}" }
       - uses: actions/cache/save@v5   # the same without the warm Gradle
@@ -58,13 +60,14 @@ jobs:
       - *java
       # what a job does between its checkout and its first task, once for each way
       - run: |
-          pkill -f 'GradleDaemo[n]' || true; rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
+          pkill java || true; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
+          rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
           echo "T0=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.a == 'beside'
         uses: ./kiln
         with: { job: unit, project: app, save: false, warm: true, encryption-key: "${{ env.GRADLE_ENCRYPTION_KEY }}", hide-env: "${{ env.KILN_HIDE_ENV }}" }
       - uses: actions/cache/restore@v5
-        with: { path: "~/.gradle", key: "home-${{ github.run_id }}" }
+        with: { path: "~/.gradle", key: "home-${{ github.run_id }}", fail-on-cache-miss: true }
       - run: echo "T1=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.a == 'warm'
         uses: ./kiln
@@ -83,13 +86,14 @@ jobs:
       - if: matrix.a == 'home'
         run: echo "RESULT home all $(((T1-T0)/1000000)) home $(((T1-T0)/1000000)) kiln-step 0 run 0 exit 0"
       - run: |
-          pkill -f 'GradleDaemo[n]' || true; rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
+          pkill java || true; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
+          rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
           echo "T0=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.b == 'beside'
         uses: ./kiln
         with: { job: unit, project: app, save: false, warm: true, encryption-key: "${{ env.GRADLE_ENCRYPTION_KEY }}", hide-env: "${{ env.KILN_HIDE_ENV }}" }
       - uses: actions/cache/restore@v5
-        with: { path: "~/.gradle", key: "home-${{ github.run_id }}" }
+        with: { path: "~/.gradle", key: "home-${{ github.run_id }}", fail-on-cache-miss: true }
       - run: echo "T1=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.b == 'warm'
         uses: ./kiln
@@ -108,13 +112,14 @@ jobs:
       - if: matrix.b == 'home'
         run: echo "RESULT home all $(((T1-T0)/1000000)) home $(((T1-T0)/1000000)) kiln-step 0 run 0 exit 0"
       - run: |
-          pkill -f 'GradleDaemo[n]' || true; rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
+          pkill java || true; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
+          rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
           echo "T0=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.c == 'beside'
         uses: ./kiln
         with: { job: unit, project: app, save: false, warm: true, encryption-key: "${{ env.GRADLE_ENCRYPTION_KEY }}", hide-env: "${{ env.KILN_HIDE_ENV }}" }
       - uses: actions/cache/restore@v5
-        with: { path: "~/.gradle", key: "home-${{ github.run_id }}" }
+        with: { path: "~/.gradle", key: "home-${{ github.run_id }}", fail-on-cache-miss: true }
       - run: echo "T1=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.c == 'warm'
         uses: ./kiln
@@ -133,13 +138,14 @@ jobs:
       - if: matrix.c == 'home'
         run: echo "RESULT home all $(((T1-T0)/1000000)) home $(((T1-T0)/1000000)) kiln-step 0 run 0 exit 0"
       - run: |
-          pkill -f 'GradleDaemo[n]' || true; rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
+          pkill java || true; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
+          rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
           echo "T0=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.d == 'beside'
         uses: ./kiln
         with: { job: unit, project: app, save: false, warm: true, encryption-key: "${{ env.GRADLE_ENCRYPTION_KEY }}", hide-env: "${{ env.KILN_HIDE_ENV }}" }
       - uses: actions/cache/restore@v5
-        with: { path: "~/.gradle", key: "home-${{ github.run_id }}" }
+        with: { path: "~/.gradle", key: "home-${{ github.run_id }}", fail-on-cache-miss: true }
       - run: echo "T1=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.d == 'warm'
         uses: ./kiln
@@ -158,13 +164,14 @@ jobs:
       - if: matrix.d == 'home'
         run: echo "RESULT home all $(((T1-T0)/1000000)) home $(((T1-T0)/1000000)) kiln-step 0 run 0 exit 0"
       - run: |
-          pkill -f 'GradleDaemo[n]' || true; rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
+          pkill java || true; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
+          rm -rf ~/.gradle ~/.cache/kiln-store-any ~/.cache/kiln-live; git -C app clean -qfdx; sync; sleep 3
           echo "T0=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.e == 'beside'
         uses: ./kiln
         with: { job: unit, project: app, save: false, warm: true, encryption-key: "${{ env.GRADLE_ENCRYPTION_KEY }}", hide-env: "${{ env.KILN_HIDE_ENV }}" }
       - uses: actions/cache/restore@v5
-        with: { path: "~/.gradle", key: "home-${{ github.run_id }}" }
+        with: { path: "~/.gradle", key: "home-${{ github.run_id }}", fail-on-cache-miss: true }
       - run: echo "T1=$(date +%s%N)" >> "$GITHUB_ENV"
       - if: matrix.e == 'warm'
         uses: ./kiln
