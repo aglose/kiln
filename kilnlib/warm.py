@@ -1,6 +1,6 @@
 """A warm Gradle that travels: on the main branch a Gradle process is warmed up and saved to disk; elsewhere it is brought back instead of starting Gradle cold.
 Needs a JDK with CRaC (Azul Zulu, `java-package: jdk+crac` with actions/setup-java) on Linux. Whenever something does not fit, the caller starts Gradle the normal way."""
-import ctypes, fcntl, hashlib, hmac, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading
+import ctypes, fcntl, hashlib, hmac, json, mmap, os, re, shlex, shutil, struct, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from .core import HOME
@@ -42,6 +42,29 @@ def _once(env):
 
 # What every x86-64-v3 server has (AVX2, AES, BMI, FMA). Machines of one CI service differ, and a process can only come back where all it uses is there.
 COMMON = (0x21021801fcfbd7, 0xdcc0000000000000)
+
+
+# The C library chooses its string functions when a process starts, by the processor it finds, and a process that is brought back keeps them. So it must not choose what other processors lack.
+GLIBC = "glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512CD,-AVX512DQ,-RTM,-Prefer_No_VZEROUPPER"
+
+
+def _portable(img):
+    """The image holds the registers of every thread as the kernel wrote them down, laid out for this processor. Another one would refuse them, or drop half of an AVX register without a word. Write them the way every processor with AVX reads them. -> why not"""
+    first, last = struct.pack("<I", 0x46505853), struct.pack("<I", 0x46505845)  # the kernel's own marks: FP_XSTATE_MAGIC1 and 2
+    with open(img, "r+b") as f, mmap.mmap(f.fileno(), 0) as m:
+        at = -1; n = 0
+        while (at := m.find(first, at + 1)) >= 0:
+            top = at - 464
+            if top < 0 or top % 64 or at + 20 > len(m):
+                continue
+            _, _, have, size = struct.unpack_from("<IIQI", m, at)
+            if not 832 <= size <= 16384 or m[top + size:top + size + 4] != last:
+                continue
+            used, packed = struct.unpack_from("<QQ", m, top + 512)
+            if used & 0xe0 or packed:
+                return "something in this Gradle uses AVX-512, which other machines may not have"
+            struct.pack_into("<IIQI", m, at, 0x46505853, 836, have & 7, 832); struct.pack_into("<Q", m, top + 512, used & 7); m[top + 832:top + 836] = last; n += 1
+    return None if n else "its registers were not found"
 
 
 def _cpu(jh, env):
@@ -98,7 +121,7 @@ def fits(src, root, home, env):
     """Is there one already, started the same way, and without a variable that this run no longer has? It may have been taken away because it is secret."""
     try:
         meta = json.loads((src / "warm.json").read_text()); jh = java_home()
-        return jh is not None and (meta["java_home"], meta["java"], meta["start"]) == (str(jh), _java_print(jh), start_print(root, home, env)) and set(meta["names"]) <= {_name(n) for n in env}
+        return jh is not None and meta["format"] == 2 and (meta["java_home"], meta["java"], meta["start"]) == (str(jh), _java_print(jh), start_print(root, home, env)) and set(meta["names"]) <= {_name(n) for n in env}
     except (OSError, ValueError, KeyError):
         return False
 
@@ -161,12 +184,12 @@ def _save(root, jdir, out, graph, args, env, home):
         if r.returncode:
             return "it does not know this version of Gradle: " + next((ln for ln in r.stderr.splitlines() if "error:" in ln), r.stderr[:200])
         folder = jdir / "warm"; _write(folder, args, env); (jdir / "running").write_text("1")
-        cmd = [str(jh / "bin/java"), *jvm, f"-javaagent:{agent}", f"-Djdk.crac.resource-policies={HOME / 'warm/policies.yaml'}", f"-XX:CRaCCheckpointTo={t / 'image'}", "-XX:CPUFeatures=" + (os.environ.get("KILN_WARM_CPU") or _cpu(jh, env)),
+        cmd = [str(jh / "bin/java"), *jvm, f"-javaagent:{agent}", f"-Djdk.crac.resource-policies={HOME / 'warm/policies.yaml'}", f"-XX:CRaCCheckpointTo={t / 'image'}", "-XX:CPUFeatures=" + (os.environ.get("KILN_WARM_CPU") or _cpu(jh, env)), "-XX:UseAVX=2",
                "-cp", f"{t / 'classes'}:{cp}", "KilnBoot", gradle, str(t / "classes"), str(folder), os.environ.get("KILN_WARM_ROUNDS") or "16", str(home)]
         libc = ctypes.CDLL(None)
         with open(folder / "log", "w") as log:
             try:
-                subprocess.run(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=300, start_new_session=True, preexec_fn=lambda: libc.prctl(1, 9))  # when Kiln is killed, it goes as well
+                subprocess.run(cmd, cwd=root, env=dict(env, GLIBC_TUNABLES=":".join(filter(None, [env.get("GLIBC_TUNABLES"), GLIBC])), **({"KILN_ENV_GLIBC_TUNABLES": env["GLIBC_TUNABLES"]} if "GLIBC_TUNABLES" in env else {})), stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=300, start_new_session=True, preexec_fn=lambda: libc.prctl(1, 9))  # when Kiln is killed, it goes as well
             except subprocess.TimeoutExpired:
                 return "it took too long"
             finally:
@@ -177,6 +200,9 @@ def _save(root, jdir, out, graph, args, env, home):
             return "Gradle could not be saved while running: " + (said[-1][:300] if said else "see " + str(folder / "log"))
         if (jdir / "graph.json").stat().st_mtime_ns != before:
             return "Gradle did not reuse the setup while warming up"
+        why = _portable(img)
+        if why:
+            return why
         size = img.stat().st_size; step = (size // PARTS // 4096 + 1) * 4096; ivs = [os.urandom(8).hex() for _ in range(PARTS)]; names = [f"warm.{i}.bin" for i in range(PARTS)]
         for n, iv, at in zip(names, ivs, range(0, PARTS * step, step)):  # in parts, so that every processor can help to unpack
             with open(img, "rb") as f, open(out / n, "wb") as o:
@@ -186,7 +212,7 @@ def _save(root, jdir, out, graph, args, env, home):
                 z.stdin.close()
                 if z.wait() or c.wait():
                     return "it could not be packed"
-        meta = dict(format=1, start=start_print(root, home, env), names=sorted(map(_name, env)), ivs=ivs, step=step, java=_java_print(jh), java_home=str(jh), engine=(t / "image/engine").read_text(), size=size, sums=[_sum(out / n, iv) for n, iv in zip(names, ivs)])
+        meta = dict(format=2, start=start_print(root, home, env), names=sorted(map(_name, env)), ivs=ivs, step=step, java=_java_print(jh), java_home=str(jh), engine=(t / "image/engine").read_text(), size=size, sums=[_sum(out / n, iv) for n, iv in zip(names, ivs)])
         (out / "warm.json").write_text(json.dumps(dict(meta, sum=_sum(None, json.dumps(meta, sort_keys=True)))))
     finally:
         shutil.rmtree(t, ignore_errors=True); lock.close()
@@ -219,7 +245,7 @@ class Unpack:
         meta = json.loads((self.src / "warm.json").read_text()); given = meta.pop("sum"); jh = java_home()
         if not jh or str(jh) != meta["java_home"] or _java_print(jh) != meta["java"]:
             return "it was made with another JDK"
-        if meta["format"] != 1 or not hmac.compare_digest(given, _sum(None, json.dumps(meta, sort_keys=True))):
+        if meta["format"] != 2 or not hmac.compare_digest(given, _sum(None, json.dumps(meta, sort_keys=True))):
             return "its signature is wrong"
         if meta["start"] != start_print(*self.given):
             return "the Gradle version, the properties it starts with, or the language settings have changed"
