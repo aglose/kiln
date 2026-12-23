@@ -209,7 +209,7 @@ class Check:
     def folders(self):
         """A plugin makes an empty folder while Gradle sets itself up, as the baseline profile plugin does. A task makes one too, which is its own business."""
         ini = self.t / "made.gradle"; ini.write_text("gradle.beforeProject { p -> if (p.path == ':lonely') { def d = new File(p.projectDir, 'src/x/made'); d.mkdirs(); p.fileTree(d).files; d.listFiles(); p.tasks.register('own') { def o = new File(p.projectDir, 'src/y/own'); doLast { o.mkdirs() } } } }\n"); T = ("own", "lonely:check2", "-I", str(ini)); made, own = self.p / "lonely/src/x/made", self.p / "lonely/src/y/own"
-        self.fresh(); a = self.kiln("--save", "--job", "e", tasks=T); both = made.is_dir() and own.is_dir(); meta = json.loads(next((self.t / "store").glob("e-*/meta.json")).read_text()); self.fresh(); gone = not made.exists(); r = self.kiln("--job", "e", tasks=T)
+        self.fresh(); a = self.kiln("--save", "--job", "made", tasks=T); both = made.is_dir() and own.is_dir(); meta = json.loads(next((self.t / "store").glob("made-*/meta.json")).read_text()); self.fresh(); gone = not made.exists(); r = self.kiln("--job", "made", tasks=T)
         self.ok("an empty folder that a plugin made is brought along", both and gone and r.rep["reused"] and made.is_dir() and meta["empty"] == ["lonely/src/x/made"], str(meta["empty"]) + a.all + r.all)
 
     def fetching(self):

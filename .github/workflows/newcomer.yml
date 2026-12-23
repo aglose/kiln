@@ -1,4 +1,5 @@
-# What someone does who tries Kiln for the first time, on a public app that Kiln was not made for.
+# What someone does who tries Kiln for the first time, on a public app that Kiln was not made for. And Kiln's own tests on a Mac.
+# Not part of Test: GitHub has few Macs, and a job can wait for hours or never get one.
 name: Newcomer
 on:
   workflow_dispatch:
@@ -22,3 +23,16 @@ jobs:
       - run: kiln/kiln spike -p app --out results-tests -- testDemoDebugUnitTest
       - if: ${{ !cancelled() }}
         run: cat results/REPORT.md results-tests/REPORT.md || true
+  mac:
+    name: Gradle 9.9.4 ${{ matrix.part }} on a Mac
+    runs-on: macos-15
+    timeout-minutes: 30
+    strategy: { fail-fast: false, matrix: { part: [--main, --extras] } }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          curl -fsSL -o gradle.zip "https://services.gradle.org/distributions/gradle-9.9.4-bin.zip"
+          unzip -q gradle.zip -d "$RUNNER_TEMP" && rm gradle.zip
+          python3 tests/run.py ${{ matrix.part }} "$RUNNER_TEMP/gradle-9.9.4"

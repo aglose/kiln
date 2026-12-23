@@ -15,17 +15,14 @@ env:
 
 jobs:
   checks:
-    name: Gradle ${{ matrix.gradle }} ${{ matrix.part }}${{ matrix.on && ' on a Mac' || '' }}
-    runs-on: ${{ matrix.on || 'ubuntu-24.04' }}
+    name: Gradle ${{ matrix.gradle }} ${{ matrix.part }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         gradle: ["8.6", "8.14.3", "9.0.0", "9.9.4"]
         part: [--main, --extras]
-        include:
-          - { gradle: "9.9.4", part: --main, on: macos-15 }
-          - { gradle: "9.9.4", part: --extras, on: macos-15 }
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
