@@ -5,6 +5,8 @@ inputs:
   key: { description: "As for actions/cache/restore", required: true }
   restore-keys: { description: "As for actions/cache/restore", required: false, default: "" }
   fail-on-cache-miss: { description: "As for actions/cache/restore", required: false, default: "false" }
+  lookup-only: { description: "As for actions/cache/restore", required: false, default: "false" }
+  enableCrossOsArchive: { description: "As for actions/cache/restore", required: false, default: "false" }
   background: { description: "true: the step ends at once, and the first `kilnw` waits for the rest and puts it in place. Only for Gradle's own folder, in jobs that run Gradle with kilnw, and on Linux. Other commands, such as ./gradlew, do not see the files.", required: false, default: "false" }
 outputs:
   cache-hit: { description: "As for actions/cache/restore", value: "${{ steps.fast.outputs.hit || steps.plain.outputs.cache-hit }}" }
@@ -14,6 +16,7 @@ runs:
   using: composite
   steps:
     - id: fast
+      if: inputs.lookup-only != 'true'
       continue-on-error: true
       uses: actions/github-script@v8
       env:
@@ -26,4 +29,4 @@ runs:
     - id: plain
       if: steps.fast.outputs.result != 'true'
       uses: actions/cache/restore@v5
-      with: { path: "${{ inputs.path }}", key: "${{ inputs.key }}", restore-keys: "${{ inputs.restore-keys }}", fail-on-cache-miss: "${{ inputs.fail-on-cache-miss }}" }
+      with: { path: "${{ inputs.path }}", key: "${{ inputs.key }}", restore-keys: "${{ inputs.restore-keys }}", fail-on-cache-miss: "${{ inputs.fail-on-cache-miss }}", lookup-only: "${{ inputs.lookup-only }}", enableCrossOsArchive: "${{ inputs.enableCrossOsArchive }}" }

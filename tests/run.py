@@ -237,13 +237,13 @@ class Check:
         """restore/action.yml: an entry of the GitHub cache, fetched in pieces. Both the cache and its storage are played by a small server."""
         if not all(map(shutil.which, ("node", "zstd"))):
             print("  no node or no zstd, so the fast restore is not tested"); return
-        import hashlib, http.server
+        import fcntl, hashlib, http.server, io, tarfile
         h = self.t / "hm"; ws = h / "work/r/r"; src = h / ".gradle"; ws.mkdir(parents=True); files = {f"caches/modules-2/m{i}/a b.jar": os.urandom(700_000 + i) for i in range(30)}; files["caches/ü/empty"] = b""
         def fill():
             for n, d in files.items(): (src / n).parent.mkdir(parents=True, exist_ok=True); (src / n).write_bytes(d)
             (src / "caches/link").symlink_to("ü"); os.utime(src / "caches/ü/empty", (1e9, 1e9))
         fill(); subprocess.run(["bash", "-c", "tar -cf ../../../a.tar -P -C . ../../../.gradle && zstd -q ../../../a.tar"], cwd=ws, check=True); data = (h / "a.tar.zst").read_bytes(); shutil.rmtree(src)
-        mode = {"m": "", "n": 0}; gate = threading.Event()
+        mode = {"m": "", "n": 0, "d": data}; gate = threading.Event()
         class S(http.server.BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
             def log_message(self, *a): pass
@@ -253,8 +253,9 @@ class Check:
                 q = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); good = q["version"] == hashlib.sha256(b"~/.gradle|zstd-without-long|1.0").hexdigest() and self.headers["Authorization"] == "Bearer tok" and (q["key"] == "g-1" or "g-" in q["restore_keys"])
                 self.send(200, json.dumps({"ok": True, "signed_download_url": f"http://127.0.0.1:{srv.server_port}/x?sig=hunter9", "matched_key": "g-1"} if good else {"ok": False}).encode())
             def do_GET(self):
-                a, b = map(int, self.headers["Range"][6:].split("-")); mode["n"] += 1; d = data[a:b + 1]
+                a, b = map(int, self.headers["Range"][6:].split("-")); mode["n"] += 1; data = mode["d"]; d = data[a:b + 1]
                 if mode["m"] == "wait" and b: gate.wait(20)
+                if mode["m"] == "closed": return self.send(503, b"")
                 if mode["m"] == "flaky" and b and mode["n"] % 4 == 0: return self.send(503, b"")
                 if mode["m"] == "broken" and a > 8 << 20: return self.send(500, b"")
                 if mode["m"] == "damaged" and a <= 9_000_000 <= b: d = d[:9_000_000 - a] + b"xxxx" + d[9_000_004 - a:]
@@ -272,13 +273,38 @@ class Check:
         w(src / "init.d/x.gradle", "mine"); w(src / "caches/ü/empty", "old"); (src / "caches/link").unlink(); r = go(key="g-2", keep=True); mine = (src / "init.d/x.gradle").read_text() == "mine"; shutil.rmtree(src / "init.d"); self.ok("into a folder that has files, by a restore key", r.ok and mine and same() and r.out["hit"] == "false", r.all)
         for m in ("broken", "damaged"): r = go(m); self.ok(f"{m}: nothing is left behind, and actions/cache does it", r.stdout.strip().endswith("=false") and not src.exists() and clean() and "hunter9" not in r.all, r.all)
         r = go(key="none", KILN_RESTORE_KEYS=""); a = go(ACTIONS_CACHE_SERVICE_V2=""); self.ok("not found, or another cache: actions/cache does it", r.stdout.strip().endswith("=false") and a.stdout.strip().endswith("=false") and not src.exists(), r.all + a.all)
+        def pack(up, **e):
+            """An entry with other contents: names from /, with `up` times ../ in front. A str is a link, None a folder that cannot be written to."""
+            b = io.BytesIO()
+            with tarfile.open(fileobj=b, mode="w", format=tarfile.GNU_FORMAT) as t:
+                for n, v in e.items():
+                    i = tarfile.TarInfo("../" * up + str(self.t / n).lstrip("/")); i.mtime = 1e9; i.mode = 0o644
+                    if v is None: i.type, i.mode = tarfile.DIRTYPE, 0o555
+                    elif isinstance(v, str): i.type, i.linkname = tarfile.SYMTYPE, v
+                    else: i.size = len(v)
+                    t.addfile(i, io.BytesIO(v) if isinstance(v, bytes) else None)
+            return subprocess.run(["zstd", "-q", "-c"], input=b.getvalue(), stdout=subprocess.PIPE, check=True).stdout
+        deep = len(ws.parts) - 1; o = self.t / "opt"; (o / "v1").mkdir(parents=True); (o / "now").symlink_to("v1"); mode["d"] = pack(deep, **{"opt/v2/f": b"2", "opt/now": "v2", "opt/ro": None, "opt/ro/f": b"r"}); r = go(); a = go()
+        self.ok("links are replaced, not followed, and folders that cannot be written to arrive", r.ok and a.ok and os.readlink(o / "now") == "v2" and not list((o / "v1").iterdir()) and (o / "ro/f").read_bytes() == b"r" and (o / "ro").stat().st_mode & 0o777 == 0o555 and clean(), r.all + a.all)
+        mode["d"] = pack(deep + 3, **{"opt/deep/f": b"d"}); r = go(); self.ok("saved in a deeper workspace: the same place", r.ok and (o / "deep/f").read_bytes() == b"d" and clean() and not (h / "opt").exists(), r.all); mode["d"] = data
+        shm = Path("/dev/shm")
+        if shm.is_dir() and shm.stat().st_dev != h.stat().st_dev:
+            top = Path(tempfile.mkdtemp(dir=shm)); d = top / "g"; d.mkdir(); src.symlink_to(d); r = go(keep=True); self.ok("Gradle's folder is a link to another disk", r.ok and src.is_symlink() and same() and clean() and [p.name for p in d.iterdir()] == ["caches"] and [p.name for p in top.iterdir()] == ["g"], r.all); src.unlink(); src.mkdir(); (src / "caches").symlink_to(d / "caches"); r = go(keep=True); self.ok("its parts are on several disks: actions/cache does it", not r.ok and "moved" in r.all and clean(), r.all); shutil.rmtree(src); shutil.rmtree(top)
+        old = h / ".kiln-home-old"; (old / "tree/x").mkdir(parents=True); (old / "tree/x").chmod(0o555); os.utime(old, (1e9, 1e9)); r = go(); self.ok("what an earlier job left is cleared away", r.ok and same() and clean(), r.all)
         if sys.platform == "linux":
             code = f"import sys; sys.path.insert(0, {str(KILN.parent)!r}); from kilnlib.home import arrive; arrive(print, {str(src)!r}, *map(int, sys.argv[1:]))"
             take = lambda r, *a: subprocess.Popen([sys.executable, "-c", code, *a], env=dict(os.environ, KILN_HOME=r.out["KILN_HOME"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
             gate.clear(); r = go("wait", later="true"); early = not src.exists(); two = [take(r), take(r)]; threading.Timer(1, gate.set).start(); o = "".join(p.communicate(timeout=60)[0] for p in two); self.ok("in the background: the step ends first, and two kilnw at once find all of it", r.ok and early and same() and clean() and "waited" in o and "not" not in o, r.all + o)
             r = go("broken", later="true"); o = take(r).communicate(timeout=60)[0]; self.ok("in the background, broken: nothing is left behind, and kilnw says so", r.ok and not src.exists() and clean() and "could not be fetched" in o and "hunter9" not in o, o)
             r = go(later="true"); (src / "caches/modules-2/x").mkdir(parents=True); o = take(r).communicate(timeout=60)[0]; self.ok("another Gradle ran meanwhile: its folder stays as it is", "not used" in o and [p.name for p in (src / "caches").iterdir()] == ["modules-2"] and clean(), o)
-            gate.clear(); r = go("wait", later="true"); o = take(r, "1").communicate(timeout=60)[0]; gate.set(); self.ok("it does not arrive: kilnw goes on", "not arrived after 1 s" in o and not src.exists(), o)
+            r = go("closed", later="true"); self.ok("in the background, no answer at all: the step says so", r.stdout.strip().endswith("=false") and "KILN_HOME" not in r.out and clean(), r.all)
+            r = go(later="true"); w(src / "caches/ü/empty", "newer"); o = take(r).communicate(timeout=60)[0]; kept = (src / "caches/ü/empty").read_text(); w(src / "caches/ü/empty", ""); os.utime(src / "caches/ü/empty", (1e9, 1e9)); self.ok("in the background: what a step has written since is kept", kept == "newer" and same() and clean(), o)
+            r = go(keep=True, later="true"); self.ok("Gradle's folder is already there: not left to the background", r.ok and "KILN_HOME" not in r.out and same() and clean(), r.all)
+            r = go(later="true"); mode["d"] = pack(deep, **{"hm/.gradle/wrapper/w": b"w"}); r = go(keep=True, later="true", KILN_HOME=r.out["KILN_HOME"]); mode["d"] = data; two = [take(r), take(r)]; o = "".join(p.communicate(timeout=60)[0] for p in two); there = (src / "wrapper/w").exists() and (src / "wrapper/w").read_bytes() == b"w"; shutil.rmtree(src / "wrapper", ignore_errors=True); self.ok("two steps in the background, and two kilnw", r.ok and there and same() and clean() and "not" not in o, r.all + o)
+            r = go(later="true"); d = Path(r.out["KILN_HOME"]); q = time.time()
+            while not (d / "done").exists() and time.time() < q + 30: time.sleep(0.02)
+            os.utime(d / "started", (1e9, 1e9)); hold = open(d / "lock"); fcntl.flock(hold, fcntl.LOCK_EX); p = take(r); time.sleep(1); busy = p.poll() is None and not src.exists(); hold.close(); o = p.communicate(timeout=60)[0]; self.ok("long after the step: a kilnw still waits for another one that is putting it in place", busy and same() and clean() and "not" not in o, o)
+            gate.clear(); r = go("wait", later="true"); o = take(r, "1").communicate(timeout=60)[0]; gate.set(); self.ok("it does not arrive: kilnw goes on", "not there after 1 s" in o and not src.exists() and clean(), o)
         srv.shutdown()
 
     def warm(self):
@@ -293,6 +319,7 @@ class Check:
         def go(**e):
             old = dict(self.env); self.env.pop("ONLY_MAIN", None); self.env.update(e); self.fresh(); r = self.kiln("--job", "s", tasks=T); self.env = old; return r
         r = go(RUN_ID="two", GRADLE_OPTS="-Dmy.prop=two"); self.ok("it comes back, with this machine's environment", r.returncode == 0 and r.rep["warm"] and r.rep["reused"] and f"env=two only=null tool=-Dx=y x=y prop=two dir={self.p}" in r.stdout and f"child=two only=. tool=-Dx=y. in {self.p}" in r.stdout and re.search(r"BUILD SUCCESSFUL.*Configuration cache entry reused", r.stdout, re.S) and ":lonely:check2" in r.done and "warp:" not in r.all, r.all)
+        P = self.env.get("PATH") or os.environ["PATH"]; r = go(PATH=f"{P}:{KILN.parent}"); self.ok("Kiln's own place in PATH does not matter", r.rep["warm"] and r.rep["reused"], r.all); r = go(PATH=f"{self.t}:{P}"); self.ok("another PATH: says so, and Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"] and r.rep["reused"] and "something has changed: PATH" in r.all and "Java options" not in r.all, r.all)
         self.fresh(); self.sub("lonely/src/main/java/p/lonely/Lonely.java", "return", "retrun"); r = self.kiln("--job", "s", tasks=T); self.ok("a broken change fails, once", r.returncode == 1 and r.rep["warm"] and r.all.count("BUILD FAILED") == 1, r.all)
         for f in ("warm.1.bin", "warm.json"):
             good = (d / f).read_bytes(); (d / f).write_bytes(good[:200] + bytes([good[200] ^ 1]) + good[201:]); r = go(); (d / f).write_bytes(good); self.ok(f"damaged {f}: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"] and r.rep["reused"], r.all)

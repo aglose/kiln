@@ -17,15 +17,31 @@ module.exports = async ({ core }) => {
   } catch (x) { return no('The cache could not be asked (' + x.name + ')') }
   if (!found.ok || !found.signed_download_url) return no('Nothing was found')
   core.setSecret(found.signed_download_url)
-  const later = e.KILN_LATER === 'true' && process.platform === 'linux', stage = fs.mkdtempSync(path.join(os.homedir(), '.kiln-home-'))
+  const home = e.GRADLE_USER_HOME || path.join(os.homedir(), '.gradle'), real = p => path.resolve(e.GITHUB_WORKSPACE, p.replace(/^~(?=\/|$)/, os.homedir()).replace(/[*?[].*$/, '')), used = fs.existsSync(path.join(home, 'caches/modules-2')) // files of an earlier job, or step: then the new ones are added now, as actions/cache does
+  if (e.KILN_LATER === 'true' && used) core.info('Gradle has already run here, so this is not left to the background')
+  const later = e.KILN_LATER === 'true' && process.platform === 'linux' && !used
+  // It is unpacked next to where it belongs, and then only renamed. So look for a folder from which that works: not across disks, nor across the mounts of a container
+  const there = p => { while (!fs.existsSync(p)) p = path.dirname(p); return fs.realpathSync(p) }
+  const at = lines(e.KILN_PATH).filter(p => !p.startsWith('!')).map(real), goals = [...new Set(at.flatMap(p => [p, path.join(p, 'caches'), path.join(p, 'wrapper')]).map(there))]
+  let stage
+  for (const d of [fs.existsSync(at[0]) ? path.dirname(there(at[0])) : there(at[0]), there(at[0]), os.homedir()]) {
+    let s
+    try {
+      s = fs.mkdtempSync(path.join(d, '.kiln-home-')); const probe = path.join(s, 'probe'); fs.mkdirSync(probe)
+      for (const g of goals) { const x = path.join(g, path.basename(s) + '-probe'); fs.renameSync(probe, x); fs.renameSync(x, probe) }
+      if (!(later && s.includes(':'))) { stage = s; break } // KILN_HOME is a list
+    } catch { }
+    if (s) fs.rmSync(s, { recursive: true, force: true })
+  }
+  if (!stage) return no('It cannot simply be moved to where it belongs')
   const args = ['-I', path.join(__dirname, '../kilnlib/home.py'), stage, e.GITHUB_WORKSPACE, later ? 'later' : 'now'], url = found.signed_download_url + '\n'
-  const drop = () => fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 })
+  const drop = () => { try { spawnSync('chmod', ['-R', 'u+rwX', stage]); fs.rmSync(stage, { recursive: true, force: true, maxRetries: 3 }) } catch { } }
   if (later) {
     let dead = false; const log = fs.openSync(path.join(stage, 'log'), 'w'), p = spawn('python3', args, { detached: true, stdio: ['pipe', log, log] })
     p.on('error', () => { dead = true }); p.on('exit', () => { dead = true }); p.stdin.on('error', () => { }); p.stdin.end(url)
-    for (let i = 0; i < 500 && !dead && !fs.existsSync(path.join(stage, 'started')); i++) await new Promise(r => setTimeout(r, 10))
+    for (let i = 0; i < 1500 && !dead && !fs.existsSync(path.join(stage, 'started')); i++) await new Promise(r => setTimeout(r, 10))
     if (!fs.existsSync(path.join(stage, 'started'))) { try { process.kill(-p.pid, 'SIGKILL') } catch { } drop(); return no('It could not be started') }
-    p.unref(); core.exportVariable('KILN_HOME', stage)
+    p.unref(); core.exportVariable('KILN_HOME', e.KILN_HOME ? e.KILN_HOME + ':' + stage : stage)
   } else {
     const p = spawnSync('python3', args, { input: url, encoding: 'utf8', timeout: 600000 }); core.info((p.stdout || '').trim()); drop()
     if (p.status !== 0) return no('That did not work')

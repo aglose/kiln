@@ -360,7 +360,7 @@ def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare,
     if warmth and not quiet and look not in (None, "plain"):
         warmth = False; say("no warm Gradle with --console=" + look)
     warmth = warmth and bool(os.environ.get("GRADLE_ENCRYPTION_KEY")); begun = jdir / "start"  # how the Gradle was started that wrote graph.json, which holds its Java options
-    start = W.start_print(root, user_home(), env) if warmth and do_save else None
+    start = json.dumps(W.start_print(root, user_home(), env)) if warmth and do_save else None
     if start is None or not begun.exists() or begun.read_text() != start:  # Gradle would reuse the setup, but a warm Gradle made from it would still have the old options
         begun.unlink(missing_ok=True)
         if start and (root / ".gradle/configuration-cache").exists():
