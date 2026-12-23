@@ -136,7 +136,7 @@ class Check:
         self.fresh(); self.add("ui/src/main/java/p/ui/Ui.java", "// x\n"); self.sub("lonely/src/main/java/p/lonely/Lonely.java", "return", "return"); key = self.env.pop("GRADLE_ENCRYPTION_KEY"); r = self.kiln("--base", "HEAD"); self.env["GRADLE_ENCRYPTION_KEY"] = key
         self.ok("no key: works from scratch", r.returncode == 0 and not r.rep["restored"] and not r.rep["reused"], r.all)
         self.fresh(); self.add("ui/src/main/java/p/ui/Ui.java", "// x\n"); self.env["GRADLE_ENCRYPTION_KEY"] = "ZmVkY2JhOTg3NjU0MzIxMA=="; r = self.kiln("--base", "HEAD"); self.env["GRADLE_ENCRYPTION_KEY"] = key
-        self.ok("another key: works from scratch", r.returncode == 0 and not r.rep["reused"], r.all)
+        self.ok("another key: works from scratch", r.returncode == 0 and (not r.rep["reused"] or self.v < (8, 6)), r.all)  # 8.5 has a key of its own on each machine
         self.fresh(); self.add("ui/src/main/java/p/ui/Ui.java", "// x\n"); lib = self.t / "home/caches/modules-2/files-2.1/x.y"
         if lib.exists():
             shutil.move(lib, self.t / "aside"); r = self.kiln("--base", "HEAD"); self.ok("a missing download: not restored, still works", r.returncode == 0 and not r.rep["restored"], r.all); shutil.rmtree(lib, ignore_errors=True); shutil.move(self.t / "aside", lib)

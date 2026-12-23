@@ -98,7 +98,7 @@ def _blank_scripts(root):
 def _stored(jdir, cc, since):
     """The configuration cache entries of this job alone. What other commands stored may hold passwords that a pull request must not get."""
     lst = jdir / "entries.txt"
-    if since:
+    if since and jdir.is_dir():  # the build may have deleted it
         lst.write_text("\n".join(str(p.relative_to(cc)) for p in cc.rglob("*") if p.is_file() and (p.parent == cc or p.stat().st_mtime >= since)) if cc.is_dir() else "")
     return [cc / n for n in lst.read_text().split("\n") if n and (cc / n).is_file()] if lst.exists() else []
 
