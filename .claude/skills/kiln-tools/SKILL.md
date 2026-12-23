@@ -46,7 +46,7 @@ The saved setup holds what the build scripts read, and pull requests can open it
   ```
 
   The axiom release must be the same on both sides. When it does not fit, Kiln prints both command lines.
-- **axiom 0.6 to 0.11 reads the whole environment while Gradle sets up**, so every new run number discards the setup. Until axiom changes that, hide what differs per run, on both sides: `hide-env: GITHUB_* ACTIONS_* RUNNER_* !RUNNER_OS INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_* ImageVersion`. First check that no build script reads one of these. If the log then says `environment variable 'X' has changed`, add X. Version 0.4.3 is not affected.
+- **axiom 0.6 to 0.11 reads the whole environment while Gradle sets up**, so every new run number discards the setup. Until axiom changes that, hide what differs per run, on both sides: `hide-env: GITHUB_* ACTIONS_* RUNNER_* !RUNNER_OS INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_* ImageVersion SGX_AESM_ADDR`. First check that no build script reads one of these. If the log then says `environment variable 'X' has changed`, add X. Version 0.4.3 is not affected.
 - Modes `promote` and `apksim-promote`: leave on `./gradlew`. Their paths differ on every run.
 - `scoped-prep`: leave it off, because it changes the command line per pull request.
 - Do not put `kiln affected` in front of an axiom job: axiom also reruns tests that failed before.
