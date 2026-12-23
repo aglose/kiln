@@ -1,0 +1,24 @@
+# What someone does who tries Kiln for the first time, on a public app that Kiln was not made for.
+name: Newcomer
+on:
+  workflow_dispatch:
+  push: { branches: [portable] }
+permissions: { contents: read }
+jobs:
+  try:
+    name: ${{ matrix.on }}
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { on: [ubuntu-24.04, macos-15] } }
+    steps:
+      - uses: actions/checkout@v6
+        with: { path: kiln }
+      - uses: actions/checkout@v6
+        with: { repository: android/nowinandroid, path: app, fetch-depth: 300 }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: kiln/kiln doctor -p app
+      - run: kiln/kiln spike -p app --out results -- :app:assembleDemoDebug
+      - run: kiln/kiln spike -p app --out results-tests -- testDemoDebugUnitTest
+      - if: ${{ !cancelled() }}
+        run: cat results/REPORT.md results-tests/REPORT.md || true
