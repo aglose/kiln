@@ -22,7 +22,7 @@ With an AI agent, open this repository next to yours and say: *"Follow the kiln-
 ## Use it in CI
 
 ```yaml
-- uses: aglose/kiln@main                    # better: a fixed commit. Right after the checkout: it fetches while the next steps run
+- uses: aglose/kiln@v0.1.0                  # right after the checkout: it fetches while the next steps run
   with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - uses: gradle/actions/setup-gradle@v6
   with: { cache-cleanup: never }
@@ -36,7 +36,7 @@ With an AI agent, open this repository next to yours and say: *"Follow the kiln-
 With `warm: true` the main branch also starts a Gradle, lets it set the job up 16 times so that Java has compiled what it needs, and saves the running process. Other machines bring that process back instead of starting Gradle. Everything else stays the same: Gradle checks the saved setup, and runs the tasks.
 
 ```yaml
-- uses: aglose/kiln@main
+- uses: aglose/kiln@v0.1.0
   with: { job: unit-tests, warm: true, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - uses: actions/setup-java@v5
   with: { distribution: zulu, java-version: 21, java-package: jdk+crac }   # a JDK that can save a running process
@@ -132,3 +132,7 @@ Known limits are in [GAPS.md](GAPS.md). Please read them before planning around 
 ## Safety
 
 The saved setup can contain whatever build scripts read, including passwords. **Save only from a run that sees nothing your pull requests may not see**: `kiln doctor` lists the secrets it recognises, but no finding is no proof: compare the `env` of both runs yourself. Gradle encrypts it with `GRADLE_ENCRYPTION_KEY`; Kiln refuses to save it without that key. Keep the key in your CI's secrets, and do not give it to pull requests from forks. With `warm`, everything in the environment of the saving run and in its `~/.gradle/gradle.properties` is in the file as well, whether or not the build reads it. After a secret was in there by mistake: replace the secret, and delete the caches. Kiln sends nothing anywhere.
+
+## Licence
+
+[Apache 2.0](LICENSE)

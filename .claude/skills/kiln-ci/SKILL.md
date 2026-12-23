@@ -32,7 +32,7 @@ Order matters: first carry the setup over, then watch in shadow mode, only then 
 
 If your organisation only allows listed actions, allow `actions/cache` and `actions/github-script` too: Kiln uses both.
 
-While the Kiln repository is private, only repositories of the same owner can use it as an action, and only after its Settings > Actions > General > Access allows them. Elsewhere, make it public, keep a copy under that owner, or check it into the project and write `uses: ./path/to/kiln`.
+`COMMIT` is a release, such as `v0.1.0`, or better the full commit id of one: a tag can be moved. If your organisation does not allow actions of other owners, keep a copy under yours, or check Kiln into the project and write `uses: ./path/to/kiln`.
 
 ### Gradle's downloads, faster
 
