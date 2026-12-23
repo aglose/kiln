@@ -1,0 +1,40 @@
+project {
+  name "small"
+  defaultVariant "demoDebug"
+  tools { kotlin :libs.versions.kotlin, androidBuildTools "36.0.0" }
+
+  defaults [
+    Module { java 17 },
+    Android {
+      compileSdk 37
+      minSdk 24
+      desugaring :libs.desugar
+      flavors { put [demo: { dimension :content }, prod: { dimension :content }] }
+    },
+    androidLibrary {
+      resourcePrefix :fromModulePath
+      kotlin { optIn { append ["a.B"] }, compilerArguments { append ["-Xfoo"] } }
+    },
+    Compose {
+      stabilityFiles { append ["stable.conf"] }
+      dependencies {
+        implementation { append [{ platform :libs.compose.bom }, :libs.compose.preview] }
+      }
+    },
+    HiltAndroid {
+      dependencies {
+        implementation { append [:libs.hilt.android] }
+        ksp { append [:libs.hilt.compiler] }
+      }
+    },
+  ]
+
+  presets [
+    screen: androidLibrary {
+      compose {}
+      hilt {}
+      dependencies { implementation { append [:projects.core.data] } }
+      testDependencies { unit { implementation { append [:libs.truth] } } }
+    },
+  ]
+}

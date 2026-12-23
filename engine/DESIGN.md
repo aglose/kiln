@@ -1,0 +1,180 @@
+# Kiln engine: a build system for Android and Kotlin that does not run Gradle
+
+Status, 23 December 2026: every compile step of Now in Android runs without Gradle and gives the same files. There is no installable app yet, so whether a full replacement is realistic is still open. See [The test that decides](#the-test-that-decides).
+
+## What it is
+
+- **One Rust program**, `kiln`. It knows the build graph, finds what a change can reach, and runs only that.
+- **Compilers stay loaded** in one JVM it drives: Kotlin, KSP, javac, D8, L8, the manifest merger, Hilt, class changes.
+- **The build file says what a module is**, not how to build it. It is data: no functions, no conditions.
+- **Gradle is used to move over, and to check** that both give the same app. Never for a build.
+- Kiln writes to `.kiln/`, never to `build/`, so it does not disturb Gradle.
+
+## The build file
+
+The language is [XDL](https://github.com/gradle/xdl), the open data language that replaced Declarative Gradle's own on 17 December 2026. Kiln has its own parser in Rust and its own schema, published as a real `kiln.xdls`. Files are named `kiln.xdl`, so a project can keep its Gradle files while it tries Kiln.
+
+What modules share is in the root file. This is what convention plugins do in `build-logic`:
+
+```
+project {
+  name "nowinandroid"
+  repositories [:google, :mavenCentral]
+  defaults [
+    Android {
+      compileSdk 37
+      minSdk 24
+      java 11
+    },
+  ]
+  presets [
+    featureImpl: androidLibrary {
+      compose {}
+      hilt {}
+      dependencies {
+        implementation { append [:projects.core.ui, :projects.core.designsystem] }
+      }
+    },
+  ]
+}
+```
+
+A module writes the preset's name where it would write the kind of module:
+
+```
+featureImpl {
+  namespace "com.google.samples.apps.nowinandroid.feature.topic.impl"
+  dependencies {
+    implementation [
+      :projects.core.data,
+      :projects.feature.topic.api,
+      :libs.androidx.compose.material3.adaptive.navigation3,
+    ]
+  }
+}
+```
+
+- **Shared lists must say `append`.** In XDL a plain list replaces the one below it, so the module above would silently lose the preset's libraries. Kiln refuses a plain list of dependencies in defaults and presets.
+- `:libs.…` reads the project's `gradle/libs.versions.toml`. `:projects.core.data` is the module in the folder `core/data`; a map in the root file covers names that differ from folders.
+- Values from outside have a short, closed list of sources: `{ localProperty "BACKEND_URL", otherwise "http://example.com" }`, also `property`, `env` and `gitRevision`. They are read when a step runs and count as its input.
+- Kiln supports a stated part of XDL (one root file, one file per module; defaults, presets, `append`, `prepend`, `remove`, `reset`). Anything else is an error that says so.
+
+`kiln.lock` lists every resolved library with its checksum, one per line, so a review shows exactly what an update changed.
+
+## For agents, and for people in a hurry
+
+Every command has `--json`, with the same facts in both forms. `build`, `check`, `show`, `edit`, `fmt`, `import` and `stop` exist; `test`, `run` and `why` do not yet. `check` so far only checks the build files.
+
+| Command | Does |
+|---|---|
+| `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
+| `kiln test :core:data --only Class.method` | Runs tests |
+| `kiln run :app` | Installs and starts the app |
+| `kiln why :core:data` | Why it was rebuilt, or why it was not: the changed name and who uses it |
+| `kiln show :app` | Every value in effect and the line it comes from |
+| `kiln edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
+| `kiln check` | Builds with Gradle and Kiln and compares the two apps |
+
+A step Kiln does not know is a small declared program: inputs, outputs, command, and one of a closed list of places where it attaches (generated sources, resources, manifest, classes, assets, a check of the APK).
+
+## Where the speed comes from
+
+1. **No configuration.** Reading a few hundred small data files takes milliseconds.
+2. **Fewer steps.** Gradle ran 551 tasks for this app. Most copy, merge or bundle files for the next one.
+3. **Compilers that are warm**, and one JVM for all of them instead of one for Gradle, one for Kotlin and workers.
+4. **Run only what a change can reach** (next section).
+5. **No dex merging in debug builds.** Android 7 and later load many dex files, so a library is converted once and put in the app as it is.
+6. **Longest chain first**, with a limit on memory as well as on cores.
+
+A cache of finished work comes last, and only for what can never change for a given input: the dex of a library, L8, global synthetics.
+
+What Kiln cannot remove is the Kotlin compiler's own work.
+
+## What a change can reach
+
+"Something below changed" is the usual reason to rebuild a module, and it is usually wrong. Kiln asks two sharper questions. Both answer "yes" when in doubt.
+
+**Kotlin and Java modules.** While it compiles, the Kotlin compiler reports every name it looks up, found or not. Kiln keeps them, as hashes. When a module's classes change, Kotlin's own comparison says which names changed, including members of subclasses. A module above runs only if it looked up one of them. This is the test Kotlin's incremental compiler makes after it has been started for a module; Kiln makes it before.
+
+**Code generators** (KSP, Dagger, Hilt's component). They also see things nobody looks up by name: annotations, constructors, the types of members, one class after another. So Kiln hashes what is visible of each class, annotations included, and walks from the classes a module uses along their declarations. The generator runs if the walk meets a changed class, or a name made from one (`Repo_Factory`). For generators that Kiln does not know, any change below is reason enough.
+
+A snapshot file is named after its content, because Kotlin remembers such files by name.
+
+## Measured
+
+Whole builds from the command to the signed APK, as a person types it. The same edits for both tools, one tool at a time on a quiet machine with 4 cores and 16 GB, five rounds, the middle value. Gradle 9.7.1 with its configuration cache and its daemon, build cache off; the libraries were already downloaded and converted for both. Kiln ran with a `kiln.lock` that Gradle's own resolution had filled.
+
+| | Small app, Gradle | Kiln | Now in Android, Gradle | Kiln |
+|---|---|---|---|---|
+| Clean, nothing running (3 and 4 rounds) | 25.6 s | 9.4 s | 105.5 s | 75.3 s |
+| Clean, warm | 7.4 s | 1.4 s | 44.7 s | 28.1 s |
+| No change | 1.09 s | 0.02 s | 1.78 s | 0.08 s |
+| Inside a function of a screen | 2.18 s | 0.95 s | 4.11 s | 1.30 s |
+| Inside a function of a core module | | | 2.45 s | 0.57 s |
+| New function | 1.93 s | 0.79 s | 10.94 s | 0.80 s |
+| New property on a class that many modules use | | | 15.66 s | **12.50 s** |
+| Changed text | 1.47 s | 0.18 s | 2.37 s | 0.45 s |
+| New string | 1.53 s | 0.26 s | 4.51 s | 0.67 s |
+| Most memory | 3.7 GB | 1.5 GB | 10.6 GB | 4.0 GB |
+
+The project's own settings let Gradle and the Kotlin daemon take 4 GB each; Kiln's one JVM may take 3 GB.
+
+**Weak spots**: a change that many modules really use is only a fifth faster, and in a JVM that is not warm yet it can take longer than a clean build. A clean build with nothing running, which is what CI does, is 1.4 times as fast for the larger app.
+
+### Is it the same app?
+
+Against Gradle's clean build: the same 629 entries (108 for the small app), no class of a library or of the app missing, nothing referred to that is not there. What differs:
+
+- 177 compiled XML files and the resource table: the same trees and the same resources, stored in another order.
+- Helper classes that D8 makes for old Android versions. Kiln converts each library alone, so they have other names and there are about 150 more of them. 118 library classes differ through that.
+- One class of the app: two compiler plugins ran in another order, so two fields are set in another order.
+
+Against Kiln's own clean build: 27 edits, one after the other, each compared with a clean build in another folder. Every output file and the APK were equal byte for byte. In the small app the same holds after builds that were killed at 15 different moments, two builds at once, a changed signing key, a changed environment value and a removed feature.
+
+The app has not been started on a device yet.
+
+## Steps of an Android debug build
+
+| Step | Done by |
+|---|---|
+| Resources: compile, link | aapt2, kept running |
+| R classes, BuildConfig, small generated resources | Rust |
+| Manifest | Google's manifest merger, in the JVM |
+| Protobuf | protoc |
+| KSP | KSP 2, in the JVM |
+| Kotlin | Kotlin's Build Tools API, in the JVM, incremental |
+| Java | javac, in the JVM |
+| Hilt | Aggregation, then a second javac for the component |
+| Class changes | Hilt entry points (own classes), then Firebase Performance and JaCoCo (**all** classes, libraries too) |
+| Dex | D8: per class for modules, once per library |
+| Desugared Java library, global synthetics | L8 and D8, once per machine and version |
+| Java resources, native libraries, assets | Rust |
+| Duplicate classes | Rust, from sorted lists; without merging, Android would silently take the first |
+| Package and sign | Rust; unchanged entries keep their compressed bytes |
+
+A library's dex depends on more than its jar: the class changes, the libraries it is desugared against, `minSdk`, the desugaring settings and D8's version are all part of its key.
+
+## Moving over
+
+`kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. The files are then evaluated and must give each module exactly what Gradle gave it. What could not be carried over is a list with a reason for each.
+
+During a trial, one side is the truth:
+
+- **Follow**: Gradle is. `kiln.xdl` and `kiln.lock` are generated and carry a hash of Gradle's files. If those change, Kiln imports again or stops; it never builds from an old copy. `kiln edit` refuses and names the Gradle file.
+- **Lead**: `kiln.xdl` is. For Android Studio, `kiln studio` writes a small Gradle project with only modules, source folders and libraries. Untested; Compose Preview is the doubtful part.
+
+## The test that decided
+
+Now in Android's demo debug app without Gradle: at least 70% of the time on the longest chain of steps without Gradle, and an app whose contents match. If that had failed, a full replacement would not have been realistic.
+
+It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Gradle is still needed once to fill `kiln.lock`, and again when libraries change.
+
+Next: libraries without Gradle, tests, a start on a device, a large app (DuckDuckGo), release builds with R8.
+
+## Known hard parts
+
+- **Changes that many modules really use.** Skipping does not help there; the steps themselves have to be faster.
+- **The first build in a new JVM** is about three times slower than a warm one. On Linux a saved JVM may fix that (Kiln does it for Gradle); not tried for the compilers yet.
+- **Plugins that change classes or resources.** Each needs a step, or blocks the modules that apply it.
+- **Resolving libraries without Gradle**: rules for versions, platforms, variants. Until that works, `kiln import` writes the lock file.
+- **Android Studio only knows Gradle.**

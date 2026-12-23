@@ -1,0 +1,397 @@
+//! A small project of its own: loading, Kiln's own checks, values with their origins, and edits.
+
+use kiln_xdl::edit::{plan, Op, Plan, Refusal};
+use kiln_xdl::outside::Given;
+use kiln_xdl::project::*;
+use std::path::Path;
+
+const CATALOG: &str = r#"
+[versions]
+kotlin = "2.3.0"
+hilt = "2.59"
+[libraries]
+junit = "junit:junit:4.13.2"
+hilt-android = { module = "com.google.dagger:hilt-android", version.ref = "hilt" }
+hilt-core = { module = "com.google.dagger:hilt-core", version.ref = "hilt" }
+hilt-compiler = { module = "com.google.dagger:hilt-compiler", version.ref = "hilt" }
+compose-bom = { module = "androidx.compose:compose-bom", version = "2025.09.01" }
+compose-ui = { module = "androidx.compose.ui:ui" }
+compose-tooling = { module = "androidx.compose.ui:ui-tooling" }
+okhttp = "com.squareup.okhttp3:okhttp:4.12.0"
+"#;
+
+const ROOT: &str = r#"project {
+  name "small"
+  tools { kotlin :libs.versions.kotlin }
+
+  defaults [
+    Module { java 11 },
+    // Every Android module.
+    Android { compileSdk 37, minSdk 24 },
+    androidLibrary {
+      resourcePrefix :fromModulePath
+      flavors { put [demo: { dimension :content }, prod: { dimension :content }] }
+      testDependencies { unit { implementation { append [:libs.junit] } } }
+    },
+    Compose {
+      dependencies { implementation { append [{ platform :libs.compose.bom }, :libs.compose.ui] } }
+      buildTypes {
+        put [debug: { dependencies { implementation { append [:libs.compose.tooling] } } }]
+      }
+    },
+    HiltAndroid {
+      dependencies {
+        implementation { append [:libs.hilt.android] }
+        ksp { append [:libs.hilt.compiler] }
+      }
+    },
+    HiltJvm {
+      dependencies {
+        implementation { append [:libs.hilt.core] }
+        ksp { append [:libs.hilt.compiler] }
+      }
+    },
+  ]
+
+  presets [
+    feature: androidLibrary {
+      hilt {}
+      dependencies { implementation { append [:projects.core.data] } }
+    },
+    screen: feature { compose {} },
+  ]
+}
+"#;
+
+const APP: &str = r#"androidApplication {
+  applicationId "org.example.app"
+  namespace "org.example.app"
+  versionCode 3
+
+  flavors [demo: { dimension :content, applicationIdSuffix ".demo" }, prod: { dimension :content }]
+  buildTypes [
+    release: { minify { property "minify", otherwise true }, keepRules [:androidOptimize, "r.pro"] },
+    staging: { like :release, fallbacks [:release], debuggable true },
+  ]
+  buildConfig [
+    URL: { localProperty "URL", otherwise "http://example.com" },
+    LIMIT: 5,
+    BIG: { type "long", value "3L" },
+  ]
+
+  compose {}
+  hilt {}
+
+  dependencies {
+    implementation [
+      :projects.feature.home, // the first screen
+      { library :libs.okhttp, exclude ["org.jetbrains.kotlin"] },
+    ]
+  }
+}
+"#;
+
+const DATA: &str = "androidLibrary {\n  namespace \"org.example.data\"\n\n  dependencies { api [:projects.core.model-types] }\n}\n";
+const MODEL: &str = "jvmLibrary {\n  java 17\n\n  hilt {}\n}\n";
+const HOME: &str = "screen { namespace \"org.example.home\" }\n";
+
+fn sources_with(root: &str, change: &[(&str, &str)]) -> Result<Sources, Vec<kiln_xdl::diag::Diag>> {
+    let mut files = vec![("app", APP), ("core/data", DATA), ("core/model-types", MODEL), ("feature/home", HOME)];
+    for (dir, text) in change {
+        files.retain(|f| f.0 != *dir);
+        files.push((dir, text));
+    }
+    Sources::parse(Path::new("."), root.into(), Some(CATALOG), files.into_iter().map(|(d, t)| (d.into(), t.into())).collect())
+}
+
+fn sources() -> Sources {
+    sources_with(ROOT, &[]).unwrap()
+}
+
+fn errors(root: &str, change: &[(&str, &str)]) -> String {
+    let all = match sources_with(root, change) {
+        Ok(s) => Evaluated::new(&s).project().err().unwrap_or_default(),
+        Err(e) => e,
+    };
+    all.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn the_fixture_is_canonical() {
+    for (name, text) in [("root", ROOT), ("app", APP), ("data", DATA), ("model", MODEL), ("home", HOME)] {
+        assert_eq!(kiln_xdl::format::format(name, text).unwrap(), text, "{name}");
+    }
+}
+
+#[test]
+fn modules_are_fully_evaluated() {
+    let s = sources();
+    let p = Evaluated::new(&s).project().unwrap();
+    assert_eq!((p.name.as_str(), p.kotlin_version.as_str()), ("small", "2.3.0"));
+    assert_eq!(p.modules.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), [":app", ":core:data", ":core:model-types", ":feature:home"]);
+
+    let deps = |path: &str| -> Vec<String> {
+        p.module(path).unwrap().dependencies.iter().map(|d| {
+            let on = match &d.on {
+                On::Module(m) => m.clone(),
+                On::Library(l) => l.to_string(),
+                On::Platform(l) => format!("BOM {l}"),
+                On::File(f) => f.clone(),
+            };
+            format!("{} {on} {} {}", d.configuration(), d.from, d.via.unwrap_or("-"))
+        }).collect()
+    };
+    assert_eq!(deps(":feature:home"), [
+        "implementation :core:data kiln.xdl:37 -",
+        "testImplementation junit:junit:4.13.2 kiln.xdl:12 -",
+        "implementation BOM androidx.compose:compose-bom:2025.09.01 kiln.xdl:15 compose",
+        "implementation androidx.compose.ui:ui kiln.xdl:15 compose",
+        "debugImplementation androidx.compose.ui:ui-tooling kiln.xdl:17 compose",
+        "implementation com.google.dagger:hilt-android:2.59 kiln.xdl:22 hilt",
+        "ksp com.google.dagger:hilt-compiler:2.59 kiln.xdl:23 hilt",
+        "api org.jetbrains.kotlin:kotlin-stdlib:2.3.0 feature/home/kiln.xdl:1 kotlin",
+    ]);
+    assert!(deps(":core:model-types").contains(&"implementation com.google.dagger:hilt-core:2.59 kiln.xdl:28 hilt".to_string()));
+
+    let home = p.module(":feature:home").unwrap();
+    assert_eq!(home.preset.as_deref(), Some("screen"));
+    assert_eq!((home.java, p.module(":core:model-types").unwrap().java), (11, 17));
+    assert_eq!(home.android.as_ref().unwrap().resource_prefix.as_deref(), Some("feature_home_"));
+    assert!(home.features.compose.is_some() && home.features.hilt.as_ref().unwrap().aggregate);
+    assert_eq!(home.variants().iter().map(|v| v.name.as_str()).collect::<Vec<_>>(), ["demoDebug", "demoRelease", "prodDebug", "prodRelease"]);
+    let debug = &home.variants()[0];
+    assert_eq!(home.dependencies_in(Scope::Main, debug).count(), 7);
+
+    let app = p.module(":app").unwrap();
+    let a = app.android.as_ref().unwrap();
+    assert_eq!(app.dependencies[1].exclude, [("org.jetbrains.kotlin".to_string(), None)]);
+    let Some(Given::From(minify)) = &a.build_types[1].minify else { panic!() };
+    assert_eq!((minify.name.as_str(), minify.otherwise.as_deref(), minify.at.as_str()), ("minify", Some("true"), "app/kiln.xdl:8"));
+    let staging = &a.build_types[2];
+    assert!(staging.name == "staging" && staging.debuggable && staging.minify.is_some());
+    assert_eq!(staging.keep_rules, [KeepRules::Sdk("proguard-android-optimize.txt"), KeepRules::File("r.pro".into())]);
+    let c: Vec<_> = a.build_config.as_ref().unwrap().iter().map(|c| (c.name.as_str(), c.java_type.as_str())).collect();
+    assert_eq!(c, [("URL", "String"), ("LIMIT", "int"), ("BIG", "long")]);
+}
+
+#[test]
+fn errors_say_what_and_where() {
+    let one = |change: &[(&str, &str)]| errors(ROOT, change);
+    assert_eq!(one(&[]), "");
+    // A plain list in a rule would throw away what other rules add.
+    let plain = ROOT.replace("implementation { append [:projects.core.data] }", "implementation [:projects.core.data]");
+    let e = errors(&plain, &[]);
+    assert!(e.starts_with("kiln.xdl:37:"), "{e}");
+    assert!(e.contains("append"), "{e}");
+    let e = one(&[("core/data", "androidLibrary {\n  namespase \"x\"\n}\n")]);
+    assert!(e.contains("core/data/kiln.xdl:2:3") && e.contains("did you mean 'namespace'"), "{e}");
+    let e = one(&[("core/data", "androidLibrary {\n}\n")]);
+    assert!(e.contains("core/data/kiln.xdl:1") && e.contains("'namespace'"), "{e}");
+    let data = |d: &str| one(&[("core/data", &format!("androidLibrary {{\n  namespace \"x\"\n  dependencies {{ api [{d}] }}\n}}\n"))]);
+    assert_eq!(data(":projects.core.modelTypes"), "core/data/kiln.xdl:3:23: there is no module :projects.core.modelTypes; did you mean ':projects.core.model-types'?\n  fix: a module is a folder with a kiln.xdl, here core/modelTypes/kiln.xdl");
+    assert_eq!(data(":libs.okhtp"), "core/data/kiln.xdl:3:23: :libs.okhtp is not in gradle/libs.versions.toml; did you mean ':libs.okhttp'?\n  fix: a library is :libs.name, a module is :projects.folder");
+    assert_eq!(data(":projects.app").lines().next().unwrap(), "core/data/kiln.xdl:3:1: modules depend on each other in a circle: :app -> :feature:home -> :core:data -> :app");
+    assert_eq!(data("\"okhttp\"").lines().next().unwrap(), "core/data/kiln.xdl:3:23: \"okhttp\" is not a library");
+    // Modules that do not fit each other.
+    let e = one(&[("core/model-types", "jvmLibrary { dependencies { api [:projects.core.data] } }")]);
+    assert!(e.contains(":core:model-types has no Android, so it cannot use the Android module :core:data"), "{e}");
+    let e = one(&[("app", &APP.replace("  flavors [demo: { dimension :content, applicationIdSuffix \".demo\" }, prod: { dimension :content }]\n", ""))]);
+    assert!(e.contains(":feature:home has the flavors demo, prod in 'content', and :app does not say which one it takes\n  fix: write `missingDimensions [content: [:demo]]` in app/kiln.xdl"), "{e}");
+    let e = one(&[("app", &APP.replace("fallbacks [:release], ", ""))]);
+    assert!(e.contains(":app has build type 'staging', and :feature:home has none of that name"), "{e}");
+    let e = one(&[("app", &APP.replace("like :release", "like :relaese"))]);
+    assert!(e.contains("did you mean 'release'"), "{e}");
+}
+
+#[test]
+fn every_value_knows_its_place() {
+    let s = sources();
+    let e = Evaluated::new(&s);
+    let all = e.shown(s.find(":feature:home").unwrap());
+    let get = |p: &str| all.iter().find(|v| v.path == p).map(|v| format!("{} {}:{} {}", v.value, v.file, v.line, v.by)).unwrap_or_default();
+    assert_eq!(get("namespace"), "\"org.example.home\" feature/home/kiln.xdl:1 file");
+    assert_eq!(get("java"), "11 kiln.xdl:6 default trait Module");
+    assert_eq!(get("compose"), "{} kiln.xdl:39 preset screen");
+    assert_eq!(get("dependencies.implementation[0]"), ":projects.core.data kiln.xdl:37 preset feature");
+    assert_eq!(get("hilt.dependencies.ksp[0]"), ":libs.hilt.compiler kiln.xdl:23 default extension hilt");
+    assert_eq!(get("flavors[\"demo\"].dimension"), ":content kiln.xdl:11 default root androidLibrary");
+    assert!(get("hilt.aggregate").ends_with(" schema"));
+    let json = e.json();
+    assert_eq!(json["errors"].as_array().unwrap().len(), 0);
+    assert_eq!(json["modules"][3]["preset"], "screen");
+    assert_eq!(json["project"][0]["value"], "small");
+}
+
+fn edited(file: &str, ops: &str) -> Plan {
+    plan(&sources(), file, &Op::read(ops).unwrap(), None).unwrap_or_else(|e| panic!("{e}"))
+}
+
+fn refused(file: &str, ops: &str) -> String {
+    plan(&sources(), file, &Op::read(ops).unwrap(), None).err().map(|e| e.to_string()).unwrap_or_default()
+}
+
+/// The lines that an edit adds and takes away.
+fn lines(p: &Plan) -> Vec<&str> {
+    p.diff.lines().skip(2).filter(|l| l.starts_with(['+', '-'])).collect()
+}
+
+#[test]
+fn set() {
+    let p = edited(":app", r#"{"op": "set", "node": "versionCode", "literal": "4"}"#);
+    assert_eq!(lines(&p), ["-  versionCode 3", "+  versionCode 4"]);
+    assert_eq!(p.changed.len(), 1);
+    assert_eq!((p.changed[0].values[0].before.as_deref(), p.changed[0].values[0].after.as_deref()), (Some("3"), Some("4")));
+    // Not written yet: it goes to its place in the order of the schema, with the blocks around it.
+    let p = edited("app", r#"[{"op": "set", "node": "minSdk", "literal": "26"}, {"op": "set", "node": "testing.device.runner", "literal": "\"r.R\""}]"#);
+    assert_eq!(lines(&p), ["+  minSdk 26", "+  testing { device { runner \"r.R\" } }"]);
+    // A default has flavors, so the file adds to them.
+    let p = edited(":core:data", r#"{"op": "set", "node": "flavors[demo].dependencies.implementation", "literal": "[:libs.okhttp]"}"#);
+    assert_eq!(lines(&p), ["+  flavors { put [demo: { dependencies { implementation [:libs.okhttp] } }] }"]);
+    let p = edited(":app", r#"{"op": "set", "node": "buildConfig[NEW]", "literal": "true"}"#);
+    assert_eq!(lines(&p), ["+    NEW: true,"]);
+    let p = edited(":core:data", r#"{"op": "set", "node": "hilt", "literal": "{}"}"#);
+    assert_eq!(lines(&p), ["+  hilt {}"]);
+    assert!(p.changed[0].values.iter().any(|v| v.path == "hilt.dependencies.implementation"));
+
+    assert!(refused(":app", r#"{"op": "set", "node": "minSdk", "literal": "\"26\""}"#).contains("would break the build file"));
+    assert!(refused(":app", r#"{"op": "set", "node": "minSdc", "literal": "26"}"#).contains("did you mean 'minSdk'"));
+    // A later operation may complete an earlier one.
+    let two = r#"[{"op": "set", "node": "protobuf.lite", "literal": "true"}, {"op": "set", "node": "protobuf.protoc", "literal": "\"a:b:1\""}]"#;
+    assert!(edited(":core:model-types", two).text.contains("protobuf { protoc \"a:b:1\", lite true }"));
+    assert!(refused(":core:model-types", r#"{"op": "set", "node": "protobuf.lite", "literal": "true"}"#).contains("missing required property 'protoc'"));
+    // All or nothing.
+    assert!(refused(":app", r#"[{"op": "set", "node": "minSdk", "literal": "26"}, {"op": "set", "node": "java", "literal": "x"}]"#).starts_with("operation 2"));
+}
+
+#[test]
+fn add_element() {
+    let p = edited(":app", r#"{"op": "addElement", "node": "dependencies.implementation", "literal": ":projects.core.data"}"#);
+    assert_eq!(lines(&p), ["+      :projects.core.data,"]);
+    let p = edited(":core:data", r#"{"op": "addElement", "node": "dependencies.api", "literal": ":libs.okhttp"}"#);
+    assert_eq!(lines(&p), ["-  dependencies { api [:projects.core.model-types] }", "+  dependencies { api [:projects.core.model-types, :libs.okhttp] }"]);
+    // Inherited elements stay.
+    let p = edited(":feature:home", r#"{"op": "addElement", "node": "dependencies.implementation", "literal": ":libs.okhttp"}"#);
+    assert!(p.text.contains("dependencies { implementation { append [:libs.okhttp] } }"), "{}", p.text);
+    assert_eq!(p.changed[0].values[0].after.as_deref(), Some("[:projects.core.data, :libs.okhttp]"));
+    assert!(refused(":feature:home", r#"{"op": "addElement", "node": "dependencies.implementation", "literal": ":projects.core.data"}"#).contains("already there"));
+    assert!(refused(":core:data", r#"{"op": "addElement", "node": "dependencies.api", "literal": ":projects.app"}"#).contains("in a circle"));
+}
+
+#[test]
+fn remove_element() {
+    let p = edited(":app", r#"{"op": "removeElement", "node": "dependencies.implementation[1]"}"#);
+    assert_eq!(lines(&p), ["-      { library :libs.okhttp, exclude [\"org.jetbrains.kotlin\"] },"]);
+    // With its comment.
+    let p = edited(":app", r#"{"op": "removeElement", "node": "dependencies.implementation", "literal": ":projects.feature.home"}"#);
+    assert_eq!(lines(&p), ["-      :projects.feature.home, // the first screen"]);
+    let p = edited(":core:data", r#"{"op": "removeElement", "node": "dependencies.api[0]"}"#);
+    assert_eq!(lines(&p)[1], "+  dependencies { api [] }");
+    let p = edited(":feature:home", r#"{"op": "removeElement", "node": "dependencies.implementation[0]"}"#);
+    assert!(p.text.contains("implementation { remove [:projects.core.data] }"), "{}", p.text);
+    let p = edited(":feature:home", r#"{"op": "removeElement", "node": "compose.dependencies.implementation[0]"}"#);
+    assert!(p.text.contains("compose { dependencies { implementation { remove [{ platform :libs.compose.bom }] } } }"), "{}", p.text);
+    // There and back again.
+    let ops = r#"[{"op": "addElement", "node": "dependencies.ksp", "literal": "\"a:b:1\""}, {"op": "removeElement", "node": "dependencies.ksp[0]"}]"#;
+    assert_eq!(edited(":app", ops).changed.len(), 1);
+    let ops = r#"[{"op": "addElement", "node": "dependencies.implementation", "literal": "\"a:b:1\""}, {"op": "removeElement", "node": "dependencies.implementation[1]"}]"#;
+    let p = edited(":feature:home", ops);
+    assert!(p.changed.is_empty() && !p.text.contains("append"), "{}", p.text);
+}
+
+#[test]
+fn apply_preset() {
+    // `screen` would make :core:data depend on itself.
+    assert!(refused(":core:data", r#"{"op": "applyPreset", "node": "", "preset": "screen"}"#).contains(":core:data depends on itself"));
+    assert!(refused(":app", r#"{"op": "applyPreset", "node": "", "preset": "screen"}"#).contains("the preset is for androidLibrary"));
+    assert!(refused(":app", r#"{"op": "applyPreset", "node": "", "preset": "scren"}"#).contains("did you mean 'screen'"));
+    let other = "androidLibrary { namespace \"x\" }\n";
+    let s = sources_with(ROOT, &[("other", other)]).unwrap();
+    let p = plan(&s, "other", &Op::read(r#"{"op": "applyPreset", "node": "", "preset": "screen"}"#).unwrap(), None).unwrap();
+    assert_eq!(p.text, "screen { namespace \"x\" }\n");
+    assert!(p.changed[0].values.iter().any(|v| v.path == "dependencies.implementation" && v.before.is_none()));
+}
+
+#[test]
+fn edits_of_the_project_reach_the_modules() {
+    let p = edited("kiln.xdl", r#"{"op": "set", "node": "defaults[Android].minSdk", "literal": "26"}"#);
+    assert_eq!(lines(&p), ["-    Android { compileSdk 37, minSdk 24 },", "+    Android { compileSdk 37, minSdk 26 },"]);
+    assert_eq!(p.changed.iter().map(|m| m.module.as_str()).collect::<Vec<_>>(), [":app", ":core:data", ":feature:home"]);
+    let p = edited("kiln.xdl", r#"{"op": "addElement", "node": "presets[feature].dependencies.implementation", "literal": ":libs.okhttp"}"#);
+    assert_eq!(p.changed.iter().map(|m| m.module.as_str()).collect::<Vec<_>>(), [":feature:home"]);
+    let p = edited("kiln.xdl", r#"{"op": "set", "node": "defaults[HiltAndroid].aggregate", "literal": "false"}"#);
+    assert_eq!(p.changed.iter().map(|m| m.module.as_str()).collect::<Vec<_>>(), [":app", ":feature:home"]);
+    let p = edited("kiln.xdl", r#"{"op": "removeElement", "node": "defaults[2].testDependencies.unit.implementation[0]"}"#);
+    assert_eq!(p.changed.len(), 2);
+    let p = edited("kiln.xdl", r#"{"op": "set", "node": "defaultVariant", "literal": "\"demoDebug\""}"#);
+    assert_eq!(lines(&p), ["+  defaultVariant \"demoDebug\""]);
+}
+
+#[test]
+fn an_edit_changes_nothing_else() {
+    // Not in canonical form: odd spaces, commas and comments stay.
+    let odd = "androidLibrary {\n    namespace   \"x\" ,\n  // why\n  dependencies {\n      api [ :projects.core.model-types ,\n         \"a:b:1\", // last\n      ]\n  }\n}";
+    let s = sources_with(ROOT, &[("core/data", odd)]).unwrap();
+    let one = |ops: &str| plan(&s, ":core:data", &Op::read(ops).unwrap(), None).unwrap().text;
+    assert_eq!(one(r#"{"op": "set", "node": "namespace", "literal": "\"y\""}"#), odd.replace("\"x\"", "\"y\""));
+    assert_eq!(one(r#"{"op": "addElement", "node": "dependencies.api", "literal": "\"c:d:1\""}"#), odd.replace("// last\n", "// last\n         \"c:d:1\",\n"));
+    assert_eq!(one(r#"{"op": "removeElement", "node": "dependencies.api[1]"}"#), odd.replace("         \"a:b:1\", // last\n", ""));
+    assert_eq!(one(r#"{"op": "set", "node": "minSdk", "literal": "30"}"#), odd.replace("\"x\" ,\n", "\"x\" ,\n    minSdk 30\n"));
+}
+
+#[test]
+fn a_changed_file_is_refused() {
+    let s = sources();
+    let ops = Op::read(r#"{"op": "set", "node": "java", "literal": "21"}"#).unwrap();
+    let first = plan(&s, ":app", &ops, None).unwrap();
+    assert!(plan(&s, ":app", &ops, Some(&first.before)).is_ok());
+    assert!(matches!(plan(&s, ":app", &ops, Some(&first.after)), Err(Refusal::Stale { .. })));
+}
+
+/// Every value in effect can be set to what it is, and every element of a list taken out, each without a side effect.
+/// `KILN_XDL_PROJECT=<folder>` does it with a real project.
+#[test]
+fn every_value_can_be_edited() {
+    let s = std::env::var("KILN_XDL_PROJECT").map_or_else(|_| sources(), |d| Sources::read(Path::new(&d)).unwrap());
+    let e = Evaluated::new(&s);
+    let (mut set, mut removed, mut refusals) = (0, 0, std::collections::BTreeMap::<String, u32>::new());
+    for (i, m) in s.modules.iter().enumerate() {
+        for v in e.shown(i) {
+            let element = v.path.ends_with(']') && v.path.rsplit('[').next().is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()));
+            if !element && v.path.contains("[0]") || v.path.contains("].") && v.path.contains("implementation[") {
+                continue;
+            }
+            if element {
+                let list = &v.path[..v.path.rfind('[').unwrap()];
+                match plan(&s, &m.path, &[Op::RemoveElement { node: v.path.clone(), literal: None }], None) {
+                    Ok(p) => {
+                        assert_eq!(p.changed.len(), 1, "{} {}", m.path, v.path);
+                        let c = &p.changed[0].values;
+                        assert!(c.len() == 1 && c[0].path == list, "{} {}: {c:?}", m.path, v.path);
+                        assert_eq!(kiln_xdl::format::format("x", &p.text).unwrap(), p.text);
+                        // Adding it again gives the same elements, in a new order.
+                        let back = [Op::RemoveElement { node: v.path.clone(), literal: None }, Op::AddElement { node: list.into(), literal: v.value.clone() }];
+                        if let Err(e) = plan(&s, &m.path, &back, None) {
+                            panic!("{} {}: {e}", m.path, v.path);
+                        }
+                        removed += 1;
+                    }
+                    Err(e) => *refusals.entry(e.to_string().lines().next().unwrap().rsplit(": ").next().unwrap().to_string()).or_default() += 1,
+                }
+            } else if !matches!(v.value.as_str(), "{}" | "[]" | "[:]") {
+                let p = match plan(&s, &m.path, &[Op::Set { node: v.path.clone(), literal: v.value.clone() }], None) {
+                    Ok(p) => p,
+                    // One part of `{ property "x", otherwise 1 }` on its own does not say which record it is.
+                    Err(e) if e.to_string().contains("ambiguous record value") => {
+                        *refusals.entry("ambiguous record".into()).or_default() += 1;
+                        continue;
+                    }
+                    Err(e) => panic!("{} {}: {e}", m.path, v.path),
+                };
+                assert!(p.changed.is_empty(), "{} {}: {:?}", m.path, v.path, p.changed);
+                set += 1;
+            }
+        }
+    }
+    println!("{set} values set, {removed} elements removed and added again, refused: {refusals:?}");
+    assert!(set > 20 && removed > 5);
+}

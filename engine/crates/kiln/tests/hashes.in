@@ -1,0 +1,6 @@
+[
+    ("a.b", "C", 0x3e6c0fb622565188u64),
+    ("", "x", 0x7f4f4e09b251596bu64),
+    ("com.example.Größe", "läuft", 0x156a579afdc2b1e1u64),
+    ("p", "emoji😀", 0x18ce3793dba13078u64),
+]

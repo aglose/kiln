@@ -1,0 +1,121 @@
+//! From a small model of a Gradle project to build files and back to the same values.
+
+use kiln_xdl::catalog::Catalog;
+use kiln_xdl::compare::compare;
+use kiln_xdl::convert::convert;
+use kiln_xdl::project::{Evaluated, Sources};
+use serde_json::{json, Value};
+use std::path::Path;
+
+const CATALOG: &str = r#"
+[versions]
+kotlin = "2.3.0"
+[libraries]
+compose-bom = { module = "androidx.compose:compose-bom", version = "2025.09.01" }
+compose-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
+hilt-android = { module = "com.google.dagger:hilt-android", version = "2.59" }
+hilt-compiler = { module = "com.google.dagger:hilt-compiler", version = "2.59" }
+desugar = { module = "com.android.tools:desugar_jdk_libs", version = "2.1.4" }
+truth = { module = "com.google.truth:truth", version = "1.4" }
+[plugins]
+kotlin = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+"#;
+
+const COMPOSE: &str = "org.jetbrains.kotlin.compose.compiler.gradle.ComposeCompilerGradleSubplugin";
+const HILT: &str = "dagger.hilt.android.plugin.HiltGradlePlugin";
+
+/// A library module; `more` is on top of what all have.
+fn library(path: &str, plugins: &[&str], more: &[(&str, Value)], stability: bool) -> Value {
+    let dir = path[1..].replace(':', "/");
+    let mut declared = json!({
+        "api": [{"lib": "org.jetbrains.kotlin:kotlin-stdlib:2.3.0"}],
+        "coreLibraryDesugaring": [{"lib": "com.android.tools:desugar_jdk_libs:2.1.4"}],
+        "androidJdkImage": [{"files": ["/sdk/core.jar"]}],
+        "implementation": [],
+    });
+    for (c, d) in more {
+        let list = declared.as_object_mut().unwrap().entry(*c).or_insert(json!([]));
+        list.as_array_mut().unwrap().push(d.clone());
+    }
+    if plugins.contains(&COMPOSE) && stability {
+        declared["implementation"].as_array_mut().unwrap().extend([json!({"lib": "androidx.compose:compose-bom:2025.09.01", "bom": true}), json!({"lib": "androidx.compose.ui:ui-tooling-preview"})]);
+    }
+    if plugins.contains(&HILT) {
+        declared["implementation"].as_array_mut().unwrap().push(json!({"lib": "com.google.dagger:hilt-android:2.59"}));
+        declared["ksp"] = json!([{"lib": "com.google.dagger:hilt-compiler:2.59"}]);
+    }
+    let mut free = vec!["-opt-in=a.B", "-Xfoo"];
+    if plugins.contains(&COMPOSE) {
+        free.push("-Xallow-unstable-dependencies");
+    }
+    let options = |on: bool| if on { json!({
+        "dagger.fastInit": "enabled", "dagger.hilt.android.internal.disableAndroidSuperclassValidation": "true",
+        "dagger.hilt.android.internal.projectType": "LIBRARY", "dagger.hilt.internal.useAggregatingRootProcessor": "false",
+    }) } else { json!({}) };
+    json!({
+        "path": path, "dir": dir, "kind": "androidLibrary", "plugins": plugins, "declared": declared,
+        "android": {
+            "namespace": format!("org.example{}", path.replace(':', ".")), "compileSdk": 37, "minSdk": 24, "buildTools": "36.0.0", "desugar": true,
+            "resourcePrefix": format!("{}_", path[1..].replace(':', "_")), "features": {"compose": plugins.contains(&COMPOSE)}, "flavors": [
+                {"name": "demo", "dimension": "content"}, {"name": "prod", "dimension": "content"},
+            ], "buildTypes": [
+                {"name": "debug", "debuggable": true, "minify": false, "coverage": false}, {"name": "release", "debuggable": false, "minify": false, "coverage": false},
+            ], "packaging": {"excludes": [], "pickFirsts": [], "merges": []},
+        },
+        "tasks": {
+            "java": {"source": "17", "target": "17"},
+            "kotlin": {"free": free, "jvmTarget": "17", "optIn": [], "pluginOptions": if stability { vec!["x:stabilityConfigurationPath=/p/stable.conf"] } else { vec![] }},
+            "ksp": {"options": options(plugins.contains(&HILT))},
+        },
+    })
+}
+
+fn model() -> Value {
+    let truth = ("testImplementation", json!({"lib": "com.google.truth:truth:1.4"}));
+    let data = ("implementation", json!({"module": ":core:data"}));
+    let screen = ["ScreenConventionPlugin", COMPOSE, HILT];
+    let mut modules = vec![
+        library(":core:data", &["com.example.OddPlugin"], &[truth.clone()], false),
+        // The compiler plugin without the libraries.
+        library(":core:keys", &[COMPOSE], &[("prodImplementation", json!({"lib": "a:b:1", "exclude": ["c:d"]}))], false),
+        library(":home", &screen, &[data.clone(), truth.clone()], true),
+        library(":search", &screen, &[data.clone(), data.clone(), truth.clone()], true),
+        library(":settings", &[COMPOSE, HILT], &[truth.clone()], true),
+    ];
+    modules.push(json!({"path": ":core", "dir": "core", "kind": "none"}));
+    json!({"name": "small", "root": "/p", "variant": "demoDebug", "modules": modules})
+}
+
+#[test]
+fn the_files_say_what_the_model_says() {
+    let model = model();
+    let done = convert(&model, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let root = file("kiln.xdl");
+    assert_eq!(root, include_str!("convert/root.xdl"), "{root}");
+    assert_eq!(file("home/kiln.xdl"), "screen {\n  namespace \"org.example.home\"\n}\n");
+    assert_eq!(
+        file("core/keys/kiln.xdl"),
+        "androidLibrary {\n  namespace \"org.example.core.keys\"\n  flavors { put [prod: { dependencies { implementation [{ library \"a:b:1\", exclude [\"c:d\"] }] } }] }\n\n  compose { stabilityFiles { remove [\"stable.conf\"] }, addLibraries false }\n}\n"
+    );
+    assert_eq!(done.notes, [
+        ":core:data: Kiln has no word for the plugin OddPlugin",
+        ":search: :projects.core.data is twice in implementation; once is enough",
+        "the version of ksp is not in the catalog; write it in `tools`",
+    ]);
+
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), root.into(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let lines = compare(&model, &p);
+    let unexplained: Vec<_> = lines.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
+    assert!(lines.len() > 100 && unexplained.is_empty(), "{unexplained:#?}");
+
+    // What is wrong is found.
+    let mut other = model.clone();
+    other["modules"][2]["android"]["minSdk"] = json!(26);
+    other["modules"][3]["declared"]["api"].as_array_mut().unwrap().push(json!({"lib": "x:y:1"}));
+    let more: Vec<_> = compare(&other, &p).into_iter().filter(|l| !lines.contains(l)).map(|l| (l.module, l.what, l.gradle, l.kiln)).collect();
+    let text = |t: &str| Some(t.to_string());
+    assert_eq!(more, [(":home".into(), "minSdk".into(), text("26"), text("24")), (":search".into(), "dependency".into(), text("api: x:y:1"), None)]);
+}
