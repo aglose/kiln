@@ -24,7 +24,34 @@ def user_home():
 
 
 def default_store(root):
+    fetch = os.environ.get("KILN_FETCH")
+    if fetch and not _arrived(fetch):
+        return Path(fetch + ".none")  # the other folder may still be filled while it is read
+    if fetch and os.environ.get("KILN_PUBLISH"):
+        try:
+            os.replace(os.environ["KILN_PUBLISH"], os.environ["KILN_STORE"])  # as action.sh does when it has not to wait. Works only onto an empty folder
+        except (OSError, KeyError):
+            pass
     return Path(os.environ.get("KILN_STORE") or Path.home() / ".cache/kiln" / Path(root).name)
+
+
+def _arrived(lock, limit=120):
+    """The CI step fetches the saved setup in the background (scripts/fetch.js). It holds this lock until it is done, or dead."""
+    t = time.time()
+    try:
+        with open(lock) as f:
+            while True:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB); break
+                except BlockingIOError:
+                    if time.time() - t > limit:
+                        say(f"the saved setup has not arrived after {limit} s"); return False
+                    time.sleep(0.01)
+    except OSError:
+        pass  # nothing is being fetched here
+    if time.time() - t > 0.1:
+        say(f"waited {time.time() - t:.1f} s for the saved setup to arrive")
+    return True
 
 
 def job_id(args, name=None):
@@ -48,7 +75,7 @@ def init_print(root, args):
 
 def build_env(hide):
     """The environment Gradle gets. `hide` holds patterns for variables the build does not need; "!NAME" keeps one that a pattern would hide."""
-    keep = [p[1:] for p in hide if p.startswith("!")]; hide = ["_", "OLDPWD", "SHLVL"] + [p for p in hide if not p.startswith("!")]  # the first three are the shell's own
+    keep = [p[1:] for p in hide if p.startswith("!")]; hide = ["_", "OLDPWD", "SHLVL", "KILN_FETCH"] + [p for p in hide if not p.startswith("!")]  # the first three are the shell's own, and the last differs on every machine
     m = lambda k, ps: any(fnmatch.fnmatchcase(k, p) for p in ps)
     return {k: v for k, v in os.environ.items() if not m(k, hide) or m(k, keep)}
 

@@ -21,12 +21,12 @@ Order matters: first carry the setup over, then watch in shadow mode, only then 
 
 ```yaml
 - uses: actions/checkout@v6
+- uses: aglose/kiln@COMMIT          # here, because it fetches the saved setup while the next steps run
+  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - uses: actions/setup-java@v5
   with: { distribution: temurin, java-version: 21 }
 - uses: gradle/actions/setup-gradle@v6
   with: { cache-cleanup: never }    # its cleanup removes files the saved setup expects
-- uses: aglose/kiln@COMMIT
-  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - run: kilnw testDebugUnitTest --continue        # was ./gradlew
 ```
 

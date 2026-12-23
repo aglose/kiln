@@ -24,6 +24,7 @@ if [ -z "$KILN_TASKS" ]; then  # only set up: later steps call kilnw
   live="$HOME/.cache/kiln-live"; rm -rf "$live"; mkdir -p "$live"
   if [ -d "$store" ]; then rmdir "$live"; mv "$store" "$live"; fi
   if [ "$KILN_SHADOW" = true ] || [ "$KILN_SKIP" = true ]; then base=""; note "skip and shadow need 'tasks'; everything runs."; fi
+  if [ "${KILN_FETCHING:-}" != true ] && [ -n "${KILN_FETCH:-}" ]; then echo "KILN_FETCH=" >> "$GITHUB_ENV"; fi  # an earlier step's
   echo "$GITHUB_ACTION_PATH" >> "$GITHUB_PATH"
   {
     echo "KILN_STORE=$live"; echo "KILN_PUBLISH=$store"; echo "KILN_JOB=$KILN_JOB"; echo "KILN_SAVE=$KILN_SAVE"; echo "KILN_BASE=$base"; echo "KILN_HIDE_ENV=$KILN_HIDE_ENV"; echo "KILN_WARM=$KILN_WARM"; echo "KILN_REPORT=$report"
@@ -32,7 +33,7 @@ if [ -z "$KILN_TASKS" ]; then  # only set up: later steps call kilnw
   exit 0
 fi
 
-export KILN_STORE="$store" KILN_PUBLISH=  # an earlier set-up step of this job may have set the second
+export KILN_STORE="$store" KILN_PUBLISH= KILN_FETCH=  # an earlier set-up step of this job may have set the second
 opts=(--job "$KILN_JOB")
 if [ "$KILN_SAVE" = true ]; then opts+=(--save); fi
 if [ -n "$base" ]; then opts+=(--base "$base"); fi

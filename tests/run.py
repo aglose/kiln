@@ -206,6 +206,23 @@ class Check:
         for n in ("GRADLE_OPTS", "KILN_PUBLISH"):
             self.env.pop(n)
 
+    def fetching(self):
+        """The CI step fetches in the background; actions/cache is played by a small script."""
+        if not shutil.which("node"):
+            print("  no node, so fetching in the background is not tested"); return
+        T = ("lonely:check2",); self.fresh(); self.kiln("--save", "--job", "f", tasks=T); there, late = self.t / "store", self.t / "late"; fake = self.t / "work/_actions/actions/cache/v5/dist/restore-only/index.js"; envf = self.t / "github.env"; js = KILN.parent / "scripts/fetch.js"
+        def begin(script):
+            fake.parent.mkdir(parents=True, exist_ok=True); fake.write_text(script); envf.write_text(""); shutil.rmtree(late, ignore_errors=True)
+            e = dict(os.environ, RUNNER_WORKSPACE=str(self.t / "work/repo"), RUNNER_TEMP=str(self.t), GITHUB_ENV=str(envf), KILN_PATH=str(late), KILN_KEY="k", KILN_RESTORE_KEYS="k-", FROM=str(there), TO=str(late)); t = time.time()
+            r = subprocess.run(["node", "-e", f"require('{js}')({{ core: {{ info: console.error, exportVariable: (k, v) => require('fs').appendFileSync(process.env.GITHUB_ENV, k + '=' + v) }} }}).then(r => console.log(r))"], env=e, capture_output=True, text=True, timeout=30); self.env["KILN_FETCH"] = envf.read_text().partition("=")[2]; return r, time.time() - t
+        def go():
+            old = self.env.get("KILN_STORE"); live = self.t / "live"; shutil.rmtree(live, ignore_errors=True); live.mkdir(); self.env.update(KILN_STORE=str(live), KILN_PUBLISH=str(late)); self.fresh(); r = self.kiln("--job", "f", tasks=T); self.env["KILN_STORE"] = old; self.env.pop("KILN_PUBLISH"); return r
+        copy = "if (process.env['INPUT_RESTORE-KEYS'] !== 'k-' || process.env.INPUT_PATH !== process.env.TO || process.env.GITHUB_ENV === undefined) process.exit(1); setTimeout(() => require('fs').cpSync(process.env.FROM, process.env.TO, { recursive: true }), 6000)"
+        b, took = begin(copy); r = go(); self.ok("fetched in the background: the step ends at once, and kiln waits for it", b.stdout.strip() == "true" and took < 3 and r.returncode == 0 and r.rep["reused"] and "for the saved setup to arrive" in r.all, b.stdout + b.stderr + r.all)
+        b, _ = begin("process.exit(1)"); r = go(); self.ok("it could not be fetched: works from scratch", b.stdout.strip() == "true" and r.returncode == 0 and not r.rep["restored"], b.stderr + r.all)
+        shutil.rmtree(self.t / "work"); (self.t / "x").write_text(""); e = dict(os.environ, RUNNER_WORKSPACE=str(self.t / "work/repo"), GITHUB_ENV=str(envf))
+        b = subprocess.run(["node", "-e", f"require('{js}')({{ core: {{ info: console.error, exportVariable: () => process.exit(9) }} }}).then(r => console.log(r))"], env=e, capture_output=True, text=True); self.ok("no actions/cache: the step fetches the normal way", b.stdout.strip() == "false", b.stdout + b.stderr); self.env.pop("KILN_FETCH")
+
     def warm(self):
         """A Gradle that was saved warm and brought back. Needs a JDK with CRaC as JAVA_HOME."""
         if self.v < (8, 14):
@@ -268,7 +285,7 @@ def main():
         t = tempfile.mkdtemp(prefix="kiln-test-")
         try:
             c = Check(Path(g).resolve(), Path(t).resolve())
-            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
+            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving(), c.fetching()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
         finally:
             shutil.rmtree(t, ignore_errors=True)
     return 1 if fail else 0

@@ -22,10 +22,10 @@ With an AI agent, open this repository next to yours and say: *"Follow the kiln-
 ## Use it in CI
 
 ```yaml
+- uses: aglose/kiln@main                    # better: a fixed commit. Right after the checkout: it fetches while the next steps run
+  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - uses: gradle/actions/setup-gradle@v6
   with: { cache-cleanup: never }
-- uses: aglose/kiln@main                    # better: a fixed commit
-  with: { job: unit-tests, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
 - run: kilnw testDebugUnitTest --continue   # was ./gradlew
 ```
 
@@ -36,10 +36,10 @@ With an AI agent, open this repository next to yours and say: *"Follow the kiln-
 With `warm: true` the main branch also starts a Gradle, lets it set the job up 16 times so that Java has compiled what it needs, and saves the running process. Other machines bring that process back instead of starting Gradle. Everything else stays the same: Gradle checks the saved setup, and runs the tasks.
 
 ```yaml
-- uses: actions/setup-java@v5
-  with: { distribution: zulu, java-version: 21, java-package: jdk+crac }   # a JDK that can save a running process
 - uses: aglose/kiln@main
   with: { job: unit-tests, warm: true, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
+- uses: actions/setup-java@v5
+  with: { distribution: zulu, java-version: 21, java-package: jdk+crac }   # a JDK that can save a running process
 ```
 
 Elsewhere, set `KILN_WARM=true`. It needs Linux, Gradle 8.14 or later, `zstd` and `openssl`. It costs the main branch 20 to 100 seconds each time the setup changes, and 50 to 190 MB of cache per job. If the process does not fit (another Gradle version, JDK, `PATH`, Java options or language) or does not come back, Gradle starts the normal way. While the main branch warms up, no task runs, and no other Gradle command may work in that checkout. A build that does something whenever it ends, such as sending a build scan or a message, would do it 16 times more: Kiln then saves no warm Gradle, unless the command has `--no-scan` or you set `KILN_WARM_REPEAT=true`. The file holds **the whole environment of the run that saved it**, so the rule under [Safety](#safety) matters even more; Kiln encrypts and signs it with the same key.
