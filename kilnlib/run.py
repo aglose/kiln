@@ -2,6 +2,7 @@
 import fcntl, fnmatch, hashlib, json, os, re, shutil, signal, subprocess, sys, tarfile, threading, time
 from pathlib import Path
 from . import warm as W
+from .home import arrive
 from .core import INIT, Graph, KilnError, changed_files, decide, git, settings, setup_print
 
 
@@ -279,7 +280,7 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
     root = Path(root); t0 = time.time()
     if not args:
         raise KilnError("no Gradle tasks given. Put them after --, for example: kiln run --base origin/main -- test")
-    job = job_id(args, name); store = Path(store) if store else default_store(root)
+    arrive(say, user_home()); job = job_id(args, name); store = Path(store) if store else default_store(root)
     jdir = root / ".gradle/kiln" / job; conf = settings(root, name); ver = gradle_version(root)
     out = dict(job=job, args=args, gradle=".".join(map(str, ver)))
     if ver < (8, 5):

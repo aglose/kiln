@@ -233,6 +233,54 @@ class Check:
         shutil.rmtree(self.t / "work"); (self.t / "x").write_text(""); e = dict(os.environ, RUNNER_WORKSPACE=str(self.t / "work/repo"), GITHUB_ENV=str(envf))
         b = subprocess.run(["node", "-e", f"require('{js}')({{ core: {{ info: console.error, exportVariable: () => process.exit(9) }} }}).then(r => console.log(r))"], env=e, capture_output=True, text=True); self.ok("no actions/cache: the step fetches the normal way", b.stdout.strip() == "false", b.stdout + b.stderr); self.env.pop("KILN_FETCH")
 
+    def homing(self):
+        """restore/action.yml: an entry of the GitHub cache, fetched in pieces. Both the cache and its storage are played by a small server."""
+        if not all(map(shutil.which, ("node", "zstd"))):
+            print("  no node or no zstd, so the fast restore is not tested"); return
+        import hashlib, http.server
+        h = self.t / "hm"; ws = h / "work/r/r"; src = h / ".gradle"; ws.mkdir(parents=True); files = {f"caches/modules-2/m{i}/a b.jar": os.urandom(700_000 + i) for i in range(30)}; files["caches/ü/empty"] = b""
+        def fill():
+            for n, d in files.items(): (src / n).parent.mkdir(parents=True, exist_ok=True); (src / n).write_bytes(d)
+            (src / "caches/link").symlink_to("ü"); os.utime(src / "caches/ü/empty", (1e9, 1e9))
+        fill(); subprocess.run(["bash", "-c", "tar -cf ../../../a.tar -P -C . ../../../.gradle && zstd -q ../../../a.tar"], cwd=ws, check=True); data = (h / "a.tar.zst").read_bytes(); shutil.rmtree(src)
+        mode = {"m": "", "n": 0}; gate = threading.Event()
+        class S(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            def log_message(self, *a): pass
+            def send(self, code, d, **k):
+                self.send_response(code); [self.send_header(a.replace("_", "-"), b) for a, b in k.items()]; self.send_header("Content-Length", str(len(d))); self.end_headers(); self.wfile.write(d)
+            def do_POST(self):
+                q = json.loads(self.rfile.read(int(self.headers["Content-Length"]))); good = q["version"] == hashlib.sha256(b"~/.gradle|zstd-without-long|1.0").hexdigest() and self.headers["Authorization"] == "Bearer tok" and (q["key"] == "g-1" or "g-" in q["restore_keys"])
+                self.send(200, json.dumps({"ok": True, "signed_download_url": f"http://127.0.0.1:{srv.server_port}/x?sig=hunter9", "matched_key": "g-1"} if good else {"ok": False}).encode())
+            def do_GET(self):
+                a, b = map(int, self.headers["Range"][6:].split("-")); mode["n"] += 1; d = data[a:b + 1]
+                if mode["m"] == "wait" and b: gate.wait(20)
+                if mode["m"] == "flaky" and b and mode["n"] % 4 == 0: return self.send(503, b"")
+                if mode["m"] == "broken" and a > 8 << 20: return self.send(500, b"")
+                if mode["m"] == "damaged" and a <= 9_000_000 <= b: d = d[:9_000_000 - a] + b"xxxx" + d[9_000_004 - a:]
+                self.send(206, d, Content_Range=f"bytes {a}-{b}/{len(data)}")
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), S); srv.handle_error = lambda *a: None; threading.Thread(target=srv.serve_forever, daemon=True).start()
+        def go(m="", key="g-1", later="false", keep=False, **e):
+            if not keep: shutil.rmtree(src, ignore_errors=True)
+            mode.update(m=m, n=0); out = h / "out"; out.write_text(""); env = {k: v for k, v in os.environ.items() if k.lower() != "https_proxy"}
+            env.update(HOME=str(h), GITHUB_WORKSPACE=str(ws), ACTIONS_RESULTS_URL=f"http://127.0.0.1:{srv.server_port}/", ACTIONS_RUNTIME_TOKEN="tok", ACTIONS_CACHE_SERVICE_V2="true", KILN_PATH="~/.gradle", KILN_KEY=key, KILN_RESTORE_KEYS="other-\ng-", KILN_LATER=later, OUT=str(out)); env.update(e)
+            r = subprocess.run(["node", "-e", f"const w = (k, v) => require('fs').appendFileSync(process.env.OUT, k + '=' + v + '\\n'); require('{KILN.parent}/scripts/restore.js')({{ core: {{ info: console.log, setSecret: () => 0, setOutput: w, exportVariable: w }} }}).then(r => console.log('=' + r))"], env=env, capture_output=True, text=True, timeout=60)
+            r.all = r.stdout + r.stderr; r.ok = r.stdout.strip().endswith("=true"); r.out = dict(x.split("=", 1) for x in out.read_text().splitlines()); return r
+        same = lambda: src.is_dir() and {str(p.relative_to(src)): p.read_bytes() for p in src.rglob("*") if p.is_file() and "link" not in p.parts} == files and os.readlink(src / "caches/link") == "ü" and (src / "caches/ü/empty").stat().st_mtime == 1e9
+        clean = lambda: not list(h.glob(".kiln-home-*"))
+        r = go("flaky"); self.ok("fast restore, with a server that often says no", r.ok and same() and clean() and r.out == {"matched": "g-1", "hit": "true"} and "hunter9" not in r.all, r.all)
+        w(src / "init.d/x.gradle", "mine"); w(src / "caches/ü/empty", "old"); (src / "caches/link").unlink(); r = go(key="g-2", keep=True); mine = (src / "init.d/x.gradle").read_text() == "mine"; shutil.rmtree(src / "init.d"); self.ok("into a folder that has files, by a restore key", r.ok and mine and same() and r.out["hit"] == "false", r.all)
+        for m in ("broken", "damaged"): r = go(m); self.ok(f"{m}: nothing is left behind, and actions/cache does it", r.stdout.strip().endswith("=false") and not src.exists() and clean() and "hunter9" not in r.all, r.all)
+        r = go(key="none", KILN_RESTORE_KEYS=""); a = go(ACTIONS_CACHE_SERVICE_V2=""); self.ok("not found, or another cache: actions/cache does it", r.stdout.strip().endswith("=false") and a.stdout.strip().endswith("=false") and not src.exists(), r.all + a.all)
+        if sys.platform == "linux":
+            code = f"import sys; sys.path.insert(0, {str(KILN.parent)!r}); from kilnlib.home import arrive; arrive(print, {str(src)!r}, *map(int, sys.argv[1:]))"
+            take = lambda r, *a: subprocess.Popen([sys.executable, "-c", code, *a], env=dict(os.environ, KILN_HOME=r.out["KILN_HOME"]), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            gate.clear(); r = go("wait", later="true"); early = not src.exists(); two = [take(r), take(r)]; threading.Timer(1, gate.set).start(); o = "".join(p.communicate(timeout=60)[0] for p in two); self.ok("in the background: the step ends first, and two kilnw at once find all of it", r.ok and early and same() and clean() and "waited" in o and "not" not in o, r.all + o)
+            r = go("broken", later="true"); o = take(r).communicate(timeout=60)[0]; self.ok("in the background, broken: nothing is left behind, and kilnw says so", r.ok and not src.exists() and clean() and "could not be fetched" in o and "hunter9" not in o, o)
+            r = go(later="true"); (src / "caches/modules-2/x").mkdir(parents=True); o = take(r).communicate(timeout=60)[0]; self.ok("another Gradle ran meanwhile: its folder stays as it is", "not used" in o and [p.name for p in (src / "caches").iterdir()] == ["modules-2"] and clean(), o)
+            gate.clear(); r = go("wait", later="true"); o = take(r, "1").communicate(timeout=60)[0]; gate.set(); self.ok("it does not arrive: kilnw goes on", "not arrived after 1 s" in o and not src.exists(), o)
+        srv.shutdown()
+
     def warm(self):
         """A Gradle that was saved warm and brought back. Needs a JDK with CRaC as JAVA_HOME."""
         if self.v < (8, 14):
@@ -295,7 +343,7 @@ def main():
         t = tempfile.mkdtemp(prefix="kiln-test-")
         try:
             c = Check(Path(g).resolve(), Path(t).resolve())
-            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving(), c.fetching()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
+            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving(), c.homing(), c.fetching()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
         finally:
             shutil.rmtree(t, ignore_errors=True)
     return 1 if fail else 0

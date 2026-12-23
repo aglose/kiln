@@ -9,6 +9,10 @@ PLAIN = {"--stop", "--status", "--version", "-v", "-V", "--show-version", "--hel
 
 
 def plain():
+    if os.environ.get("KILN_HOME") and sys.version_info >= (3, 9):  # Gradle's downloads, from an earlier step
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        from kilnlib.home import arrive
+        arrive(lambda m: print("kiln: " + m, file=sys.stderr, flush=True), os.environ.get("GRADLE_USER_HOME") or os.path.expanduser("~/.gradle"))
     cmd = ["./gradlew"] if os.access("gradlew", os.X_OK) else ["bash", "./gradlew"]
     os.execvp(cmd[0], cmd + args)
 
