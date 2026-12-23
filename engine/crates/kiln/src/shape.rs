@@ -155,7 +155,8 @@ fn element(h: &mut Hasher, r: &mut R, utf: &[&[u8]], konst: &dyn Fn(&mut Hasher,
 #[derive(Default)]
 pub struct Refs { pub name: String, /// Classes in its declarations: supertypes, types of members, annotations and their values. Code generators walk along these.
     pub declared: Vec<String>, /// Every text in it that could be the name of a class, also those in code and in annotation values.
-    pub mentioned: Vec<String> }
+    pub mentioned: Vec<String>, /// Its superclass and interfaces.
+    pub supers: Vec<String> }
 pub fn refs(b: &[u8]) -> Result<Refs, String> {
     let mut r = R { b, i: 8 }; let n = r.u2()? as usize; let mut utf: Vec<&[u8]> = vec![&[]; n]; let mut class = vec![0u16; n]; let mut k = 1;
     while k < n {
@@ -166,6 +167,7 @@ pub fn refs(b: &[u8]) -> Result<Refs, String> {
     let named = |i: u16| class.get(i as usize).map_or(String::new(), |&c| text(c));
     let mut out = Refs::default(); r.u2()?; out.name = named(r.u2()?); let mut d = vec![named(r.u2()?)];
     for _ in 0..r.u2()? { d.push(named(r.u2()?)); }
+    out.supers = d.clone();
     let mut seen = vec![];
     for _ in 0..2 { for _ in 0..r.u2()? { r.u2()?; r.u2()?; seen.push(r.u2()?); for _ in 0..r.u2()? { let a = r.u2()?; let l = r.u4()? as usize; attr_refs(utf.get(a as usize).copied().unwrap_or(&[]), r.take(l)?, &mut seen, &class)?; } } }
     for _ in 0..r.u2()? { let a = r.u2()?; let l = r.u4()? as usize; attr_refs(utf.get(a as usize).copied().unwrap_or(&[]), r.take(l)?, &mut seen, &class)?; }

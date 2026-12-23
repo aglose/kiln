@@ -1,0 +1,68 @@
+//! Which steps an application needs, and the order they may run in.
+use crate::{engine::{Engine, Res}, sched::{self, Limits, Step}};
+use kiln_xdl::project::{Module, ModuleKind};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::PathBuf, time::Duration};
+
+type Do<'a> = Box<dyn Fn() -> Res + Sync + 'a>;
+#[derive(Default)]
+struct Plan<'a> { steps: Vec<Step>, run: Vec<Do<'a>>, at: HashMap<String, usize> }
+impl<'a> Plan<'a> {
+    fn add(&mut self, e: &Engine, name: String, after: impl IntoIterator<Item = String>, guess: f32, memory: u32, run: impl Fn() -> Res + Sync + 'a) {
+        // A step that is not in the plan has nothing to wait for, for example the resources of a module without Android.
+        let after = after.into_iter().filter_map(|a| self.at.get(&a).copied()).collect(); let cost = e.took(&name).unwrap_or(guess); self.at.insert(name.clone(), self.steps.len()); self.steps.push(Step { name, after, cost, memory }); self.run.push(Box::new(run));
+    }
+}
+/// What a build did.
+pub struct Built { pub apk: PathBuf, pub planned: usize, /// In the order they started; only those that worked.
+    pub ran: Vec<Worked> }
+pub struct Worked { pub step: String, pub start: f32, pub took: f32, pub why: String }
+
+impl Engine {
+    /// The modules a module compiles against, directly or through others, each after those it uses.
+    fn closure<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> {
+        fn go<'a>(e: &'a Engine, m: &'a Module, way: &mut Vec<&'a str>, out: &mut Vec<&'a Module>, seen: &mut BTreeSet<&'a str>) -> Res {
+            if way.contains(&m.path.as_str()) { return Err(format!("these modules use each other: {} -> {}", way.join(" -> "), m.path)); } if !seen.insert(&m.path) { return Ok(()); }
+            way.push(&m.path); for n in e.lock.list("compile", &m.path).iter().filter(|n| n.starts_with(':')) { go(e, e.module(n)?, way, out, seen)?; } way.pop(); out.push(m); Ok(())
+        }
+        let (mut out, mut seen) = (vec![], BTreeSet::new()); for m in of { go(self, m, &mut vec![], &mut out, &mut seen)?; } Ok(out)
+    }
+    /// An error comes with the step that failed; `kiln` stands for what happens before the first one.
+    pub fn build(&self, app: &str) -> Result<Built, Vec<(String, String)>> { self.go(app).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
+    fn go(&self, app: &str) -> Res<Built> {
+        let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?; if app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
+        if self.lock.list("runtime", &app.path).is_empty() { return Err(format!("{} has no class path for {}: run `kiln import`", crate::lock::FILE, app.path)); }
+        let (used, libs) = self.parts(app)?; let mut roots = used.clone(); roots.push(app); let all = self.closure(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
+        let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.lock.list("compile", &m.path).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
+        let from: Vec<&str> = from.into_iter().collect(); kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
+
+        let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}"); let mut snaps: BTreeMap<PathBuf, String> = BTreeMap::new();
+        for m in &all { let m: &Module = m; for j in self.class_path(m, "compile")?.libs { if !snaps.contains_key(&j) { let k = n(&j.to_string_lossy(), "snapshot"); let f = j.clone(); p.add(self, k.clone(), [], 0.3, 200, move || self.library_snapshot(&f).map(|_| ())); snaps.insert(j, k); } } }
+        let common = std::sync::Arc::new(self.libraries_dex(app)?); for l in &libs {
+            let x = self.library(l)?; let l: &str = l; if x.1.as_ref().is_some_and(|a| a.res.is_some()) { p.add(self, n(l, "res"), [], 0.1, 50, move || self.library_resources(l).map(|_| ())); }
+            let size = x.0.iter().filter_map(|j| std::fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() as f32 / 1e6; if !x.0.is_empty() { let c = common.clone(); p.add(self, n(l, "dex"), [], size * 2.5, 100 + (size * 60.0).min(1200.0) as u32, move || self.library_dex(app, l, &c).map(|_| ())); }
+        }
+        p.add(self, n(&app.path, "fixed dex"), [], 5.0, 400, move || self.fixed_dex(app).map(|_| ()));
+        for m in all.iter().copied() {
+            let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.lock.list("compile", a).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
+            p.add(self, n(a, "generate"), [], 0.0, 0, move || self.generate(m));
+            if m.android.is_some() { p.add(self, n(a, "resources"), [], 0.2, 20, move || self.resources(m)); if used.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); } }
+            // A module that had these steps and lost them must still clean up; the steps see that by themselves.
+            if self.has_ksp(m) { p.add(self, n(a, "ksp"), wait.clone(), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
+            wait.extend(self.class_path(m, "compile")?.libs.iter().map(|j| snaps[j].clone()));
+            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m)); p.add(self, n(a, "javac"), [n(a, "generate"), n(a, "ksp"), n(a, "kotlin")], 0.3, 150, move || self.javac(m));
+        }
+        let every = |k: &'static str| -> Vec<String> { all.iter().map(|m| n(&m.path, k)).collect() }; let a = app.path.as_str();
+        p.add(self, n(a, "manifest"), every("manifest"), 0.5, 50, move || self.manifest(app));
+        p.add(self, n(a, "link"), every("resources").into_iter().chain([n(a, "manifest")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(app)); p.add(self, n(a, "R dex"), [n(a, "link")], 0.5, 200, move || self.r_dex(app));
+        if app.features.hilt.is_some() { p.add(self, n(a, "hilt"), every("kotlin").into_iter().chain(every("javac")), 3.0, 600, move || self.hilt(app)); }
+        for m in all.iter().copied().filter(|m| used.contains(m.path.as_str()) || m.path == app.path) {
+            let mut below = self.closure(&[m])?; below.pop(); p.add(self, n(&m.path, "dex"), [n(&m.path, "kotlin"), n(&m.path, "javac")].into_iter().chain((m.path == app.path).then(|| n(a, "hilt"))), 0.4, 250, move || self.dex(app, m, &below));
+        }
+        let before: Vec<String> = p.steps.iter().map(|s| s.name.clone()).collect(); p.add(self, n(a, "apk"), before, 0.5, 100, move || self.apk(app).map(|_| ()));
+
+        let limits = Limits { at_once: self.threads, memory: 2600 }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let saved = self.save();
+        let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
+        let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step).cloned().or_else(|| (r.took > Duration::from_millis(200)).then(|| "not yet on this machine".into()))?, step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
+        Ok(Built { apk: self.at(&app.path).join(format!("{}-{}.apk", app.path.rsplit(':').next().unwrap(), self.v.name)), planned: p.steps.len(), ran })
+    }
+}

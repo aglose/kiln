@@ -9,7 +9,7 @@ def attempt = { Closure c -> try { c() } catch (Throwable t) { null } }
 def rel = { root, f -> def r = root.toPath(), p = f.toPath(); p.startsWith(r) ? r.relativize(p).toString() : p.toString() }
 
 // A classpath in Gradle's own order: modules of the build by path and variant, libraries by their name and file.
-def classpath = { p, name ->
+def classpath = { p, name, kind = "android-classes-jar" ->
   def c = p.configurations.findByName(name); if (c == null || !c.canBeResolved) return null
   def files = [:]; def order = []
   def view = c.incoming.artifactView { it.lenient = true; it.componentFilter { !(it instanceof ProjectComponentIdentifier) } }.artifacts
@@ -27,7 +27,12 @@ def classpath = { p, name ->
     }
   }
   files.findAll { !(it.key instanceof ModuleComponentIdentifier) }.each { order << [lib: it.key.displayName, files: it.value, local: true] }
-  order
+  // The graph above is in the order it was walked. The compilers and the manifest merger get Gradle's order: whoever uses something before what it uses.
+  def rank = [:]; def type = org.gradle.api.attributes.Attribute.of("artifactType", String)
+  (p.extensions.findByName("android") != null && kind != "jar" ? [kind, "jar"] : ["jar"]).each { t ->
+    attempt { c.incoming.artifactView { it.lenient = true; it.attributes.attribute(type, t) }.artifacts.artifacts.each { a -> def i = a.id.componentIdentifier; rank.putIfAbsent(i instanceof ProjectComponentIdentifier ? i.projectPath : i.displayName, rank.size()) } }
+  }
+  order.collect { it + [rank: rank[it.module ?: it.lib]] }
 }
 def declared = { p ->
   def out = [:]
@@ -64,7 +69,7 @@ def tasksOf = { p, v ->
   out
 }
 def describe = { p ->
-  def a = p.extensions.findByName("android"); def m = [path: p.path, dir: rel(p.rootDir, p.projectDir), plugins: p.plugins.collect { it.class.name }.unique()]
+  def a = p.extensions.findByName("android"); def m = [path: p.path, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: rel(p.rootDir, p.projectDir), plugins: p.plugins.collect { it.class.name }.unique()]
   if (a == null && !p.extensions.findByName("java")) return m + [kind: "none"]
   m.declared = declared(p)
   if (a != null) {
@@ -79,14 +84,16 @@ def describe = { p ->
       buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resValues: attempt { b.resValues.collectEntries { k, f -> [k, [f.type, f.value]] } }, placeholders: attempt { b.manifestPlaceholders }] },
       placeholders: attempt { a.defaultConfig.manifestPlaceholders }, packaging: attempt { [excludes: a.packagingOptions.resources.excludes, pickFirsts: a.packagingOptions.resources.pickFirsts, merges: a.packagingOptions.resources.merges, legacyJni: a.packagingOptions.jniLibs.useLegacyPackaging] },
       sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
-    m.variant = V
+    m.variant = V; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
     m.compile = classpath(p, "${V}CompileClasspath"); m.runtime = app ? classpath(p, "${V}RuntimeClasspath") : null
-    m.desugarLib = classpath(p, "coreLibraryDesugaring")
+    // The order for the manifests, which is also that of resources, from strong to weak.
+    if (app) m.manifests = classpath(p, "${V}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
+    m.desugarLib = classpath(p, "coreLibraryDesugaring", "jar")
   } else {
     m.kind = "jvmLibrary"; m.compile = classpath(p, "compileClasspath")
     m.sourceSets = [main: [java: p.sourceSets.main.java.srcDirs*.path, kotlin: attempt { p.sourceSets.main.kotlin.srcDirs*.path }, resources: p.sourceSets.main.resources.srcDirs*.path]]
   }
-  m.processors = classpath(p, "ksp${cap(V)}KotlinProcessorClasspath") ?: classpath(p, "kspKotlinProcessorClasspath")
+  m.processors = classpath(p, "ksp${cap(V)}KotlinProcessorClasspath", "jar") ?: classpath(p, "kspKotlinProcessorClasspath", "jar")
   m.tasks = tasksOf(p, V)
   m
 }

@@ -22,7 +22,7 @@ fn plain(v: &str) -> String {
 /// What a step reported besides its answer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Note { pub error: bool, pub text: String }
-pub struct Answer { pub msg: Msg, pub ms: u64, pub notes: Vec<Note> }
+pub struct Answer { pub msg: Msg, pub notes: Vec<Note> }
 /// The step said no; the notes say why.
 pub struct Failed(pub Vec<Note>);
 
@@ -47,7 +47,6 @@ impl Worker {
         });
         Ok(Worker { child: Mutex::new(child), input, waiting, next: Default::default() })
     }
-    pub fn pid(&self) -> u32 { self.child.lock().unwrap().id() }
     pub fn call(&self, m: Msg) -> Result<Answer, Failed> {
         let gone = || Failed(vec![Note { error: true, text: "the compiler process ended unexpectedly; its last words are in .kiln/worker.log".into() }]);
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let (tx, rx) = mpsc::channel(); let mut b = vec![]; m.write(id, &mut b);
@@ -57,7 +56,7 @@ impl Worker {
         let mut notes: Vec<Note> = vec![];
         for l in msg.get("log").unwrap_or("").lines() { match l.split_at_checked(3) { Some(("e: ", t)) => notes.push(Note { error: true, text: t.into() }), Some(("w: ", t)) => notes.push(Note { error: false, text: t.into() }), _ => if let Some(n) = notes.last_mut() { n.text.push('\n'); n.text.push_str(l) } } }
         if msg.get("ok") != Some("true") { return Err(Failed(notes)); }
-        Ok(Answer { ms: msg.get("ms").and_then(|x| x.parse().ok()).unwrap_or(0), msg, notes })
+        Ok(Answer { msg, notes })
     }
 }
 impl Drop for Worker { fn drop(&mut self) { let mut c = self.child.lock().unwrap(); let _ = c.kill(); let _ = c.wait(); } }

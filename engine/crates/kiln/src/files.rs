@@ -1,0 +1,97 @@
+//! Files and their content: hashes that are remembered, and the store of files that come from outside.
+use blake3::Hash;
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, fs, io, os::unix::fs::MetadataExt, path::{Path, PathBuf}, sync::Mutex, time::{Duration, SystemTime}};
+
+pub fn sha256(p: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?; let mut h = Sha256::new(); io::copy(&mut f, &mut h).map_err(|e| format!("{}: {e}", p.display()))?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+pub fn err(p: &Path) -> impl Fn(io::Error) -> String + '_ { move |e| format!("{}: {e}", p.display()) }
+/// Written beside its place and then moved there, so that a reader never sees half a file.
+pub fn write(p: &Path, b: &[u8]) -> Result<(), String> {
+    if let Some(d) = p.parent() { fs::create_dir_all(d).map_err(err(d))?; }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let t = p.with_file_name(format!(".{}-{}.new", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))); fs::write(&t, b).map_err(err(&t))?; fs::rename(&t, p).map_err(err(p))
+}
+/// Writes only when the content differs, so that the time of the file says something.
+pub fn put(p: &Path, b: &[u8]) -> Result<bool, String> { if fs::read(p).is_ok_and(|o| o == b) { return Ok(false); } write(p, b).map(|()| true) }
+pub fn remove(d: &Path) -> Result<(), String> {
+    let r = match fs::symlink_metadata(d) { Ok(m) if m.is_dir() => fs::remove_dir_all(d), Ok(_) => fs::remove_file(d), Err(_) => return Ok(()) };
+    r.map_err(err(d))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Stamp { time: i128, size: u64, node: u64 }
+fn stamp(m: &fs::Metadata) -> Stamp { Stamp { time: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128, size: m.size(), node: m.ino() } }
+
+/// Hashes of files, remembered as long as time, size and number of the file stay the same.
+#[derive(Default)]
+pub struct Hashes(Mutex<HashMap<PathBuf, (Stamp, Hash)>>);
+impl Hashes {
+    pub fn of(&self, p: &Path) -> Result<Hash, String> {
+        let m = fs::metadata(p).map_err(err(p))?; let s = stamp(&m);
+        if let Some((o, h)) = self.0.lock().unwrap().get(p) { if *o == s { return Ok(*h); } }
+        let h = blake3::hash(&fs::read(p).map_err(err(p))?);
+        // A file changed twice within one tick of the clock would look unchanged, so a very young one is not remembered.
+        let old = m.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|d| d > Duration::from_millis(30));
+        if old { self.0.lock().unwrap().insert(p.into(), (s, h)); }
+        Ok(h)
+    }
+    /// All files below a folder with their hashes, by their path below it. A folder that is not there is empty.
+    pub fn tree(&self, d: &Path) -> Result<Vec<(String, Hash)>, String> { list(d, &|_| true).into_iter().map(|p| Ok((below(&p, d), self.of(&p)?))).collect() }
+}
+pub fn below(p: &Path, d: &Path) -> String { p.strip_prefix(d).unwrap_or(p).to_string_lossy().into_owned() }
+/// The files below a folder that are wanted, sorted. Hidden ones are left out.
+pub fn list(d: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    fn go(d: &Path, want: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            let n = e.file_name(); let n = n.to_string_lossy(); if n.starts_with('.') { continue; }
+            // `file_type` does not follow links; only for those is a second look needed.
+            let dir = e.file_type().is_ok_and(|t| if t.is_symlink() { e.path().is_dir() } else { t.is_dir() });
+            if dir { go(&e.path(), want, out) } else if want(&n) { out.push(e.path()) }
+        }
+    }
+    let mut v = vec![]; go(d, want, &mut v); v.sort(); v
+}
+
+/// Files from outside, and what was made from them once for all projects on this machine.
+pub struct Store { pub dir: PathBuf, gradle: PathBuf, sums: Mutex<HashMap<PathBuf, bool>> }
+impl Store {
+    pub fn open() -> Store {
+        let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(); let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
+        Store { dir: var("KILN_STORE").unwrap_or_else(|| home.join(".cache/kiln")), gradle: var("GRADLE_USER_HOME").unwrap_or_else(|| home.join(".gradle")).join("caches/modules-2/files-2.1"), sums: Default::default() }
+    }
+    /// The file with this checksum: in Kiln's store, or in Gradle's cache.
+    pub fn find(&self, library: &str, file: &str, sum: &str) -> Result<PathBuf, String> {
+        let own = self.dir.join("files").join(sum).join(file); if own.is_file() { return Ok(own); }
+        for p in self.in_gradle(library, |f| f == file) {
+            // Checked once for each content; a mark in the store remembers it, so that a new process need not read everything again.
+            let m = fs::metadata(&p).map_err(err(&p))?; let s = stamp(&m); let mark = self.dir.join("checked").join(blake3::hash(format!("{} {} {} {} {sum}", p.display(), s.time, s.size, s.node).as_bytes()).to_hex().as_str());
+            if *self.sums.lock().unwrap().get(&p).unwrap_or(&false) || mark.exists() { return Ok(p); }
+            if sha256(&p)? == sum { write(&mark, b"")?; self.sums.lock().unwrap().insert(p.clone(), true); return Ok(p); }
+        }
+        Err(format!("{library}: {file} with the checksum in kiln.lock is neither in {} nor in Gradle's cache ({}). Kiln does not download yet: build once with Gradle, or run `kiln import`", self.dir.display(), self.gradle.display()))
+    }
+    fn in_gradle(&self, library: &str, want: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+        let mut p = library.split(':'); let (Some(g), Some(n), Some(v)) = (p.next(), p.next(), p.next()) else { return vec![] };
+        fs::read_dir(self.gradle.join(g).join(n).join(v)).into_iter().flatten().flatten().flat_map(|d| fs::read_dir(d.path()).into_iter().flatten().flatten()).filter(|f| want(&f.file_name().to_string_lossy())).map(|f| f.path()).collect()
+    }
+    /// A tool by `group:name:version[:classifier][@extension]`; a version may end with `*`. Gives its exact name and file.
+    pub fn locate(&self, n: &str) -> Result<(String, PathBuf), String> {
+        let (n, ext) = n.split_once('@').unwrap_or((n, "jar")); let p: Vec<&str> = n.split(':').collect(); let (g, a, mut v) = (p[0], p[1], p[2].to_string());
+        if let Some(start) = p[2].strip_suffix('*') { v = fs::read_dir(self.gradle.join(g).join(a)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|x| x.starts_with(start)).max().unwrap_or_else(|| p[2].into()); }
+        let name = p.get(3).map_or(format!("{g}:{a}:{v}"), |c| format!("{g}:{a}:{v}:{c}")); let file = p.get(3).map_or(format!("{a}-{v}.{ext}"), |c| format!("{a}-{v}-{c}.{ext}"));
+        let f = self.in_gradle(&format!("{g}:{a}:{v}"), |x| x == file).into_iter().next().ok_or_else(|| format!("{name} is not in Gradle's cache ({})", self.gradle.display()))?; Ok((name, f))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn a_changed_file_has_a_new_hash() {
+        let d = std::env::temp_dir().join(format!("kiln-files-{}", std::process::id())); let f = d.join("a/b"); let h = Hashes::default();
+        write(&f, b"1").unwrap(); let a = h.of(&f).unwrap(); assert!(!put(&f, b"1").unwrap()); assert!(put(&f, b"2").unwrap()); assert_ne!(a, h.of(&f).unwrap());
+        write(&d.join("a/.hidden"), b"x").unwrap(); assert_eq!(h.tree(&d).unwrap(), [("a/b".to_string(), blake3::hash(b"2"))]); assert!(h.tree(&d.join("none")).unwrap().is_empty()); remove(&d).unwrap(); remove(&d).unwrap();
+    }
+}
