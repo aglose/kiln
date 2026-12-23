@@ -63,7 +63,7 @@ featureImpl {
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms.
+Every command has `--json`, with the same facts in both forms. `build`, `check`, `show`, `edit`, `fmt`, `import` and `stop` exist; `test`, `run` and `why` do not yet. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
@@ -100,32 +100,38 @@ What Kiln cannot remove is the Kotlin compiler's own work.
 
 A snapshot file is named after its content, because Kotlin remembers such files by name.
 
-## Measured so far
+## Measured
 
-Now in Android, demo debug, 4 cores. **Gradle's numbers are whole builds; Kiln's are only the compile steps**, using a few files that Gradle generated (R classes, BuildConfig, protobuf, Hilt's list of entry points). They cannot be divided by each other yet.
+Whole builds from the command to the signed APK, as a person types it. The same edits for both tools, one tool at a time on a quiet machine with 4 cores and 16 GB, five rounds, the middle value. Gradle 9.7.1 with its configuration cache and its daemon, build cache off; the libraries were already downloaded and converted for both. Kiln ran with a `kiln.lock` that Gradle's own resolution had filled.
 
-| | Gradle 9.7.1 | Kiln, compile steps |
-|---|---|---|
-| Clean, warm | 50–51 s | 16–20 s |
-| Clean, new JVM | not measured | 65–68 s |
-| Peak memory | 10.0 GB (first build) | 3.4 GB |
+| | Small app, Gradle | Kiln | Now in Android, Gradle | Kiln |
+|---|---|---|---|---|
+| Clean, nothing running (3 and 4 rounds) | 25.6 s | 9.4 s | 105.5 s | 75.3 s |
+| Clean, warm | 7.4 s | 1.4 s | 44.7 s | 28.1 s |
+| No change | 1.09 s | 0.02 s | 1.78 s | 0.08 s |
+| Inside a function of a screen | 2.18 s | 0.95 s | 4.11 s | 1.30 s |
+| Inside a function of a core module | | | 2.45 s | 0.57 s |
+| New function | 1.93 s | 0.79 s | 10.94 s | 0.80 s |
+| New property on a class that many modules use | | | 15.66 s | **12.50 s** |
+| Changed text | 1.47 s | 0.18 s | 2.37 s | 0.45 s |
+| New string | 1.53 s | 0.26 s | 4.51 s | 0.67 s |
+| Most memory | 3.7 GB | 1.5 GB | 10.6 GB | 4.0 GB |
 
-All 1,057 class files, generated sources and generated resources equal Gradle's, byte for byte.
+The project's own settings let Gradle and the Kotlin daemon take 4 GB each; Kiln's one JVM may take 3 GB.
 
-Nine edits in a row, each followed by a comparison with a clean build: every file equal, every time. Steps that ran, of 63:
+**Weak spots**: a change that many modules really use is only a fifth faster, and in a JVM that is not warm yet it can take longer than a clean build. A clean build with nothing running, which is what CI does, is 1.4 times as fast for the larger app.
 
-| Edit | Steps |
-|---|---|
-| Inside a function of `core:model` | 1 |
-| New public function that nobody uses | 1 (45 without the test above) |
-| Body of an inline function that one module uses | 3 |
-| New function that takes over a call in another module | 3 |
-| `@Inject` constructor changed | 4 |
-| Only an annotation on a member changed | 4 |
-| Hilt module added, then deleted | 4 each |
-| New property on a class that many modules use | 31 |
+### Is it the same app?
 
-These edits were not timed: other work was using the machine.
+Against Gradle's clean build: the same 629 entries (108 for the small app), no class of a library or of the app missing, nothing referred to that is not there. What differs:
+
+- 177 compiled XML files and the resource table: the same trees and the same resources, stored in another order.
+- Helper classes that D8 makes for old Android versions. Kiln converts each library alone, so they have other names and there are about 150 more of them. 118 library classes differ through that.
+- One class of the app: two compiler plugins ran in another order, so two fields are set in another order.
+
+Against Kiln's own clean build: 27 edits, one after the other, each compared with a clean build in another folder. Every output file and the APK were equal byte for byte. In the small app the same holds after builds that were killed at 15 different moments, two builds at once, a changed signing key, a changed environment value and a removed feature.
+
+The app has not been started on a device yet.
 
 ## Steps of an Android debug build
 
@@ -157,18 +163,18 @@ During a trial, one side is the truth:
 - **Follow**: Gradle is. `kiln.xdl` and `kiln.lock` are generated and carry a hash of Gradle's files. If those change, Kiln imports again or stops; it never builds from an old copy. `kiln edit` refuses and names the Gradle file.
 - **Lead**: `kiln.xdl` is. For Android Studio, `kiln studio` writes a small Gradle project with only modules, source folders and libraries. Untested; Compose Preview is the doubtful part.
 
-## The test that decides
+## The test that decided
 
-Now in Android's demo debug app without Gradle: at least 70% of the time on the longest chain of steps without Gradle, and an app whose contents match. If that fails, a full replacement is not realistic, and we say so.
+Now in Android's demo debug app without Gradle: at least 70% of the time on the longest chain of steps without Gradle, and an app whose contents match. If that had failed, a full replacement would not have been realistic.
 
-Then, as wall time and peak memory, against Gradle in the same state: nothing cached; libraries cached and all project code built; one-line edits. The second is the honest one: with a cold library cache, dexing about 200 libraries is most of a build, and leaving that out would make any tool look good.
+It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Gradle is still needed once to fill `kiln.lock`, and again when libraries change.
 
-After it: unit tests, a large app (DuckDuckGo), release builds with R8.
+Next: libraries without Gradle, tests, a start on a device, a large app (DuckDuckGo), release builds with R8.
 
 ## Known hard parts
 
 - **Changes that many modules really use.** Skipping does not help there; the steps themselves have to be faster.
-- **The first build in a new JVM** is about four times slower than a warm one. On Linux a saved JVM may fix that (Kiln does it for Gradle); not tried for the compilers yet.
+- **The first build in a new JVM** is about three times slower than a warm one. On Linux a saved JVM may fix that (Kiln does it for Gradle); not tried for the compilers yet.
 - **Plugins that change classes or resources.** Each needs a step, or blocks the modules that apply it.
 - **Resolving libraries without Gradle**: rules for versions, platforms, variants. Until that works, `kiln import` writes the lock file.
 - **Android Studio only knows Gradle.**
