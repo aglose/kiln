@@ -18,9 +18,11 @@ if sys.version_info < (3, 9) or not args or PLAIN & {a.split("=")[0] for a in ar
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kilnlib.core import KilnError
-from kilnlib.run import run
+from kilnlib.run import run, started
 try:
     code = run(Path.cwd(), args, os.environ.get("KILN_JOB"), os.environ.get("KILN_BASE") or None, do_save=os.environ.get("KILN_SAVE") == "true", report=os.environ.get("KILN_REPORT"))
-except KilnError as e:
+except Exception as e:
+    if started() and not isinstance(e, KilnError):
+        raise  # never run twice
     print(f"kiln: {e}; plain Gradle runs", file=sys.stderr, flush=True); plain()
 sys.exit(code)

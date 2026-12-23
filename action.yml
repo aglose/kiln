@@ -8,6 +8,7 @@ inputs:
   shadow: { description: "true: run everything, and only report what skipping would have left out", required: false, default: "false" }
   base: { description: "What a pull request is compared with, for skip and shadow. The default needs actions/checkout with fetch-depth 2.", required: false, default: "HEAD^1" }
   save: { description: "What saves on the main branch. true: every kilnw. prepare: only `kiln prepare`; use this where main gives the build secrets that pull requests must not see. false: nothing.", required: false, default: "true" }
+  warm: { description: "true: the main branch also saves a running, warmed-up Gradle, and other machines bring it back instead of starting one. Linux, and a JDK with CRaC (actions/setup-java: distribution zulu, java-package jdk+crac). Adds about 100 MB per job to the cache.", required: false, default: "false" }
   hide-env: { description: "Environment variables the build does not need, as patterns. Example: GITHUB_* ACTIONS_*", required: false, default: "" }
   main: { description: "The branch that saves the setup. Left out: the default branch of the repository.", required: false, default: "" }
   project: { description: "Folder of the Gradle project", required: false, default: "." }
@@ -53,6 +54,7 @@ runs:
         KILN_SKIP: ${{ inputs.skip }}
         KILN_SHADOW: ${{ inputs.shadow }}
         KILN_HIDE_ENV: ${{ inputs.hide-env }}
+        KILN_WARM: ${{ inputs.warm }}
         KILN_SAVE: ${{ steps.key.outputs.save }}
         KILN_SAVES: ${{ inputs.save }}
         KILN_PR: ${{ github.event_name == 'pull_request' }}

@@ -1,6 +1,6 @@
 // Kiln, the part that runs inside Gradle. It changes no project file and must stay byte-for-byte the same on every machine: Gradle's configuration cache includes it.
 //  1. When Gradle has worked out the task graph, it is written to graph.json (which task waits for which, and where each module lives).
-//  2. Every task gets one extra condition: skip when skip.txt names it. The file is read while the build runs, so one saved configuration serves any selection of tasks.
+//  2. Then every task gets one extra condition, after all the project has to say about it: skip when skip.txt names it. The file is read while the build runs, so one saved configuration serves any selection of tasks.
 // Each job (one Gradle command line) has its own folder, .gradle/kiln/<kiln.job>. Without the `kiln` command there is no skip.txt, and this does nothing.
 import org.gradle.api.artifacts.ProjectDependency
 import org.gradle.api.internal.GradleInternal
@@ -11,6 +11,12 @@ class KilnSkip implements org.gradle.api.specs.Spec<Task> {
   private static volatile Set names; private static volatile String stamp = ""
   String dir, id
   boolean isSatisfiedBy(Task t) {
+    if (new File(dir, "warming").exists()) return false // a Gradle is being warmed up: whatever happens, no work is done
+    if (!wanted()) return false
+    if (new File(dir, "warm/up").exists()) try { new File(dir, "ran").createNewFile() } catch (IOException e) { } // work has begun, so kiln must not start Gradle a second time
+    true
+  }
+  private boolean wanted() {
     def file = new File(dir, "skip.txt"), pending = new File(dir, "pending")
     for (int i = 0; pending.exists() && i < 1200; i++) Thread.sleep(25) // the graph was worked out again: kiln is choosing from the new one
     if (pending.exists() || !file.exists()) return true // when in doubt, run
@@ -22,14 +28,6 @@ class KilnSkip implements org.gradle.api.specs.Spec<Task> {
 
 def job = System.getProperty("kiln.job", "none")
 def registry = ((GradleInternal) gradle).services.get(BuildStateRegistry)
-def here = ((GradleInternal) gradle).identityPath.toString(); if (here == ":") here = ""
-if (here != ":buildSrc") {
-  gradle.settingsEvaluated {
-    def dir = new File(registry.rootBuild.buildRootDir, ".gradle/kiln/" + job).path, at = here
-    def attach = { p -> def pre = at + (p.path == ":" ? ":" : p.path + ":"); p.tasks.configureEach { t -> t.onlyIf("Kiln: nothing it depends on has changed", new KilnSkip(dir: dir, id: pre + t.name)) } }
-    if (gradle.metaClass.respondsTo(gradle, "getLifecycle")) gradle.lifecycle.beforeProject(attach) else gradle.beforeProject(attach)
-  }
-}
 
 if (gradle.parent == null) {
   def get = { Object o, String n -> Class k = o.class; while (k != null) { try { def f = k.getDeclaredField(n); f.accessible = true; return f.get(o) } catch (NoSuchFieldException e) { k = k.superclass } }; throw new NoSuchFieldException(o.class.name + "." + n) }
@@ -56,8 +54,13 @@ if (gradle.parent == null) {
         at != ":" && (at.endsWith(":buildSrc") || b.metaClass.respondsTo(b, "isPluginBuild") && b.isPluginBuild() || !local.any { it.owningProject?.gradle?.is(b.mutableModel) }) }
       def classpath = { p -> def r = new TreeSet(); p.buildscript.configurations.each { c -> c.dependencies.each { d -> if (!(d instanceof ProjectDependency) && d.group) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name } }; r }
       def q = { String s -> groovy.json.JsonOutput.toJson(s) }
+      local.each { n -> n.task.onlyIf("Kiln: nothing it depends on has changed", new KilnSkip(dir: dir.path, id: n.task.identityPath.toString())) }
+      def given = java.lang.management.ManagementFactory.runtimeMXBean.inputArguments
+      def ending = new TreeSet() // what the build does when it ends, whether or not a task ran: a report to somewhere, for example
+      try { builds.each { b -> if (created(b)) get(b.mutableModel.services.get(org.gradle.api.flow.FlowScope), "state").pendingActions.each { ending << it.type.name } } } catch (Throwable e) { ending << "unknown" }
+      try { if (["com.gradle.develocity", "com.gradle.enterprise"].any { gradle.settings.pluginManager.hasPlugin(it) }) ending << "com.gradle.develocity" } catch (Throwable e) { ending << "unknown" }
       tmp.withWriter("UTF-8") { w ->
-        w << '{"format":5,"gradle":' << q(gradle.gradleVersion) << ',"root":' << q(registry.rootBuild.buildRootDir.path) << ',"builds":[\n'
+        w << '{"format":5,"gradle":' << q(gradle.gradleVersion) << ',"home":' << q(gradle.gradleHomeDir?.path) << ',"jvm":' << groovy.json.JsonOutput.toJson(given.findAll { it =~ /^(-X(?!run|X:(CRaC|HeapDumpPath))|--add-|--enable-|-e[an]|-d[as]|-es|-D(file.encoding|user.language|user.country|user.variant|java.io.tmpdir)=)/ }) << ',"agents":' << given.any { it =~ /^(-javaagent|-agent|-Xrun)/ && !it.contains("gradle-instrumentation-agent") } << ',"ending":' << groovy.json.JsonOutput.toJson(ending) << ',"java":' << q(System.getProperty("java.home")) << ',"root":' << q(registry.rootBuild.buildRootDir.path) << ',"builds":[\n'
         w << builds.collect { b -> def ps = created(b) ? b.projects.allProjects : []
           '{"path":' + q(b.identityPath.toString()) + ',"dir":' + q(b.buildRootDir.path) + ',"logic":' + logic(b) + ',"projects":{' + ps.collect { q(it.identityPath.toString()) + ":" + q(it.projectDir.path) }.join(",") + '},"libs":{' + ps.collect { q(it.identityPath.toString()) + ":[" + libs(it.mutableModel).collect(q).join(",") + "]" }.join(",") + '},"scripts":{' + ps.collect { q(it.identityPath.toString()) + ":" + q(it.mutableModel.buildFile.path) }.join(",") + '},"classpath":[' + ps.collectMany { classpath(it.mutableModel) }.toSet().sort().collect(q).join(",") + ']}' }.join(",\n")
         w << '],"tasks":[\n'

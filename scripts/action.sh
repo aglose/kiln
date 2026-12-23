@@ -26,7 +26,7 @@ if [ -z "$KILN_TASKS" ]; then  # only set up: later steps call kilnw
   if [ "$KILN_SHADOW" = true ] || [ "$KILN_SKIP" = true ]; then base=""; note "skip and shadow need 'tasks'; everything runs."; fi
   echo "$GITHUB_ACTION_PATH" >> "$GITHUB_PATH"
   {
-    echo "KILN_STORE=$live"; echo "KILN_PUBLISH=$store"; echo "KILN_JOB=$KILN_JOB"; echo "KILN_SAVE=$KILN_SAVE"; echo "KILN_BASE=$base"; echo "KILN_HIDE_ENV=$KILN_HIDE_ENV"; echo "KILN_REPORT=$report"
+    echo "KILN_STORE=$live"; echo "KILN_PUBLISH=$store"; echo "KILN_JOB=$KILN_JOB"; echo "KILN_SAVE=$KILN_SAVE"; echo "KILN_BASE=$base"; echo "KILN_HIDE_ENV=$KILN_HIDE_ENV"; echo "KILN_WARM=$KILN_WARM"; echo "KILN_REPORT=$report"
     [ -z "${GRADLE_ENCRYPTION_KEY:-}" ] || echo "GRADLE_ENCRYPTION_KEY=$GRADLE_ENCRYPTION_KEY"
   } >> "$GITHUB_ENV"
   exit 0

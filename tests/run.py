@@ -84,6 +84,7 @@ class Check:
             self.ok(f"{name}: runs {t}", t in r.done, r.all)
         for t in not_runs:
             self.ok(f"{name}: leaves {t}", t not in r.done and f"> Task {t} SKIPPED" in r.stdout, r.all)
+        self.ok(name + ": the warm Gradle did it", not WARM or r.rep.get("warm") is True or "was empty before" in str(r.rep["restore_note"]), r.all)
         self.ok(name + f": everything = {everything}", bool(r.rep.get("everything_because")) == everything, r.all)
         left = self.leftover(); self.ok(name + f": nothing left to do {sorted(left) or str()}", not left, r.all)
         return r
@@ -127,7 +128,7 @@ class Check:
         self.sub("lonely/build.gradle", "// deps", "// deps!"); self.sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "main moves on"); self.add("README.md", "more\n")
         r = self.kiln("--base", "HEAD", tasks=("check2",)); self.ok("saved graph older than the branch: Gradle is asked", r.returncode == 0 and r.rep["gradle_started"], r.all); a = self.sh(sys.executable, str(KILN), "affected", "--base", "HEAD", "--", "check2"); self.ok("affected says the same", a.stdout.startswith("affected"), a.stdout + a.stderr)
         self.sh("git", "reset", "-q", "--hard", "HEAD^")
-        tar = next(p for p in (self.t / "store").glob("*/setup.tar") if "scan" in (p.parent / "graph.json").read_text()); good = tar.read_bytes(); tar.write_bytes(good[:len(good) // 2]); self.fresh(); self.add("ui/src/main/java/p/ui/Ui.java", "// x\n"); r = self.kiln("--base", "HEAD"); tar.write_bytes(good)
+        tar = next(p for p in (self.t / "store").glob("*/setup.tar") if "scan" in (p.parent / "graph.json").read_text()); good = tar.read_bytes(); tar.write_bytes(good[:len(good) // 2 // 512 * 512]); self.fresh(); self.add("ui/src/main/java/p/ui/Ui.java", "// x\n"); r = self.kiln("--base", "HEAD"); tar.write_bytes(good)
         self.ok("damaged setup: works from scratch", r.returncode == 0 and not r.rep["restored"] and ":ui:compileJava" in r.done, r.all)
         r = self.kiln("--base", "no-such-branch"); self.ok("unknown base: everything runs", r.returncode == 0 and ":lonely:compileJava" in r.done, r.all)
         self.fresh(); self.sub("ui/src/main/java/p/ui/Ui.java", "return", "retrun"); r = self.kiln("--base", "HEAD"); self.ok("a broken change fails", r.returncode == 1 and r.rep["reused"], r.all)
@@ -135,7 +136,7 @@ class Check:
         self.fresh(); self.add("ui/src/main/java/p/ui/Ui.java", "// x\n"); self.sub("lonely/src/main/java/p/lonely/Lonely.java", "return", "return"); key = self.env.pop("GRADLE_ENCRYPTION_KEY"); r = self.kiln("--base", "HEAD"); self.env["GRADLE_ENCRYPTION_KEY"] = key
         self.ok("no key: works from scratch", r.returncode == 0 and not r.rep["restored"] and not r.rep["reused"], r.all)
         self.fresh(); self.add("ui/src/main/java/p/ui/Ui.java", "// x\n"); self.env["GRADLE_ENCRYPTION_KEY"] = "ZmVkY2JhOTg3NjU0MzIxMA=="; r = self.kiln("--base", "HEAD"); self.env["GRADLE_ENCRYPTION_KEY"] = key
-        self.ok("another key: works from scratch", r.returncode == 0 and not r.rep["reused"], r.all)
+        self.ok("another key: works from scratch", r.returncode == 0 and (not r.rep["reused"] or self.v < (8, 6)), r.all)  # 8.5 has a key of its own on each machine
         self.fresh(); self.add("ui/src/main/java/p/ui/Ui.java", "// x\n"); lib = self.t / "home/caches/modules-2/files-2.1/x.y"
         if lib.exists():
             shutil.move(lib, self.t / "aside"); r = self.kiln("--base", "HEAD"); self.ok("a missing download: not restored, still works", r.returncode == 0 and not r.rep["restored"], r.all); shutil.rmtree(lib, ignore_errors=True); shutil.move(self.t / "aside", lib)
@@ -196,14 +197,78 @@ class Check:
         self.fresh(); self.sub("data/src/main/java/p/data/Data.java", '"data"', '"data!"'); r = self.kiln("--job", "iso", "--base", "HEAD", tasks=("check2", iso)); self.ok("isolated projects: reused, and the right tasks", r.returncode == 0 and r.rep["reused"] and ":data:check2" in r.done and ":lonely:check2" not in r.done, r.all)
 
 
+    def saving(self):
+        """Nothing that goes wrong while saving may change the build's result, and what is published is whole."""
+        T = ("lonely:check2",); pub = self.t / "pub"; pub.mkdir(); (pub / "old").mkdir(); (self.t / "link").symlink_to(pub); self.env.update(GRADLE_OPTS="-Dteam=Bob's", KILN_PUBLISH=str(self.t / "link") + "/")
+        self.fresh(); r = self.kiln("--save", "--job", "p", tasks=T); self.ok("an odd quote in GRADLE_OPTS, a link and a slash: saved and published", r.returncode == 0 and r.rep["save_note"] is None and not (pub / "old").exists() and len(list(pub.glob("p-*/setup.tar"))) == 1 and not list(pub.glob("*.tmp")), r.all)
+        ini = self.t / "wipe.gradle"; ini.write_text("rootProject { def d = file('.gradle/kiln'); tasks.register('wipe') { doLast { d.deleteDir() } }; tasks.register('after') { dependsOn 'wipe'; doLast { println 'went on' } } }\n")
+        self.fresh(); r = self.kiln("--job", "w", tasks=("after", "-I", str(ini))); self.ok("a build that deletes Kiln's folder goes on", r.returncode == 0 and "went on" in r.stdout, r.all)
+        for n in ("GRADLE_OPTS", "KILN_PUBLISH"):
+            self.env.pop(n)
+
+    def warm(self):
+        """A Gradle that was saved warm and brought back. Needs a JDK with CRaC as JAVA_HOME."""
+        if self.v < (8, 14):
+            print("  no warm Gradle before 8.14"); return
+        shm = self.t / "shm"; shm.mkdir(); self.env["KILN_WARM_DIR"] = str(shm); T = ("check2", "say", "-I", str(self.t / "say.gradle")); ini = self.t / "say.gradle"
+        ini.write_text("rootProject { tasks.register('say') { doLast { println 'env=' + System.getenv('RUN_ID') + ' only=' + System.getenv('ONLY_MAIN') + ' tool=' + System.getenv('JDK_JAVA_OPTIONS') + ' x=' + System.getProperty('x') + ' prop=' + System.getProperty('my.prop') + ' dir=' + new File('.').absoluteFile.parent; def o = new ByteArrayOutputStream(); def p = ['sh', '-c', 'echo child=$RUN_ID only=$ONLY_MAIN. tool=$JDK_JAVA_OPTIONS. in $PWD'].execute(); p.waitForProcessOutput(o, o); println o.toString().trim() } } }\n")
+        self.env.update(RUN_ID="one", GRADLE_OPTS="-Dmy.prop=one", SECRET="hunter2hunter2", ONLY_MAIN="yes", JDK_JAVA_OPTIONS="-Dx=y"); w(self.t / "home/gradle.properties", "org.gradle.jvmargs=-Xmx512m -Djavax.net.ssl.keyStorePassword=hunter3hunter3\n"); r = self.kiln("--save", "--job", "s", tasks=T); d = next(p.parent for p in (self.t / "store").glob("s-*/setup.tar"))
+        self.ok("saved with a warm Gradle", r.returncode == 0 and r.rep.get("warm_note", 0) is None and (d / "warm.json").exists(), r.all); self.ok("what the build made is still there", (self.p / "lonely/build/classes").is_dir() and not list((self.p / ".gradle").glob("kiln/*/made")), r.all)
+        packed = b"".join(p.read_bytes() for p in d.glob("warm*")); self.ok("no secret can be read in the store", b"hunter3" not in b"".join(p.read_bytes() for p in d.iterdir())); self.ok("no secret can be read in it", b"hunter2hunter2" not in packed and b"RUN_ID" not in packed)
+        def go(**e):
+            old = dict(self.env); self.env.pop("ONLY_MAIN", None); self.env.update(e); self.fresh(); r = self.kiln("--job", "s", tasks=T); self.env = old; return r
+        r = go(RUN_ID="two", GRADLE_OPTS="-Dmy.prop=two"); self.ok("it comes back, with this machine's environment", r.returncode == 0 and r.rep["warm"] and r.rep["reused"] and f"env=two only=null tool=-Dx=y x=y prop=two dir={self.p}" in r.stdout and f"child=two only=. tool=-Dx=y. in {self.p}" in r.stdout and re.search(r"BUILD SUCCESSFUL.*Configuration cache entry reused", r.stdout, re.S) and ":lonely:check2" in r.done and "warp:" not in r.all, r.all)
+        self.fresh(); self.sub("lonely/src/main/java/p/lonely/Lonely.java", "return", "retrun"); r = self.kiln("--job", "s", tasks=T); self.ok("a broken change fails, once", r.returncode == 1 and r.rep["warm"] and r.all.count("BUILD FAILED") == 1, r.all)
+        for f in ("warm.1.bin", "warm.json"):
+            good = (d / f).read_bytes(); (d / f).write_bytes(good[:200] + bytes([good[200] ^ 1]) + good[201:]); r = go(); (d / f).write_bytes(good); self.ok(f"damaged {f}: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"] and r.rep["reused"], r.all)
+        old = os.environ.get("JAVA_HOME"); bad = self.t / "jdk"; shutil.copytree(old, bad, symlinks=True); (bad / "bin/java").unlink(); w(bad / "bin/java", f'#!/bin/sh\ncase "$1" in -XX:CRaCRestoreFrom*) echo no >&2; exit 1;; esac\nexec {old}/bin/java "$@"\n'); (bad / "bin/java").chmod(0o755)
+        meta = json.loads((d / "warm.json").read_text()); shutil.copy(d / "warm.json", self.t / "keep"); sys.path.insert(0, str(KILN.parent)); from kilnlib import warm as W; os.environ["GRADLE_ENCRYPTION_KEY"] = self.env["GRADLE_ENCRYPTION_KEY"]
+        meta.pop("sum"); meta["java_home"] = str(bad); (d / "warm.json").write_text(json.dumps(dict(meta, sum=W._sum(None, json.dumps(meta, sort_keys=True))))); r = go(JAVA_HOME=str(bad)); shutil.copy(self.t / "keep", d / "warm.json")
+        self.ok("it does not come back: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"] and "did not come back" in r.all and r.stdout.count("BUILD SUCCESSFUL") == 1, r.all)
+        r = go(PATH=self.env["PATH"] + ":/opt"); self.ok("another PATH: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"], r.all)
+        self.ok("no command line is left", not [p for p in self.p.glob(".gradle/kiln/*/warm/*") if p.name in ("args", "props", "env")])
+        r = go(TZ="Asia/Tokyo"); self.ok("another time zone: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"], r.all)
+        self.fresh(); self.add("gradle.properties", "org.gradle.daemon.idletimeout=60000\n"); r = self.kiln("--job", "s", tasks=T); self.ok("other properties to start with: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"], r.all)
+        r = go(KILN_WARM="false"); self.ok("not asked for: not used", r.returncode == 0 and not r.rep["warm"], r.all)
+        self.fresh(); r = self.kiln("--save", "--job", "s", tasks=T); self.ok("saved again with nothing new: stays", r.returncode == 0 and r.rep["save_note"] == "already saved" and "warm_s" not in r.rep, r.all)
+        was = (d / "warm.json").read_bytes(); self.env.pop("SECRET"); self.fresh(); r = self.kiln("--save", "--job", "s", tasks=T); self.ok("a variable was taken away: a new one is made", r.returncode == 0 and (d / "warm.json").read_bytes() != was and r.rep.get("warm_note", 0) is None, r.all)
+        # a variable the build reads while it sets up, and only the main branch has
+        ini2 = self.t / "reads.gradle"; ini2.write_text("gradle.beforeProject { if (System.getenv('ONLY_MAIN')) it.ext.release = true }\nrootProject { tasks.register('rel') { def x = System.getenv('ONLY_MAIN'); doLast { println 'release=' + x } } }\n"); T2 = ("rel", "-I", str(ini2))
+        self.fresh(); self.env["ONLY_MAIN"] = "yes"; self.kiln("--save", "--job", "v", tasks=T2); self.env.pop("ONLY_MAIN"); self.fresh(); r = self.kiln("--job", "v", tasks=T2); self.ok("a variable only main has: set up again without it", r.returncode == 0 and r.rep["warm"] and not r.rep["reused"] and "release=null" in r.stdout, r.all)
+        # a build that never fits: warming up must not do the work
+        T3 = ("touch", "-I", str(self.t / "odd.gradle"))
+        (self.t / "odd.gradle").write_text("rootProject { def n = providers.of(Now) {}.get(); def f = new File('%s'); tasks.register('touch') { doLast { f.append('x') } } }\nabstract class Now implements org.gradle.api.provider.ValueSource<String, org.gradle.api.provider.ValueSourceParameters.None> { String obtain() { System.nanoTime().toString() } }\n" % (self.t / "count"))
+        self.fresh(); r = self.kiln("--save", "--job", "odd", tasks=T3); self.ok("a setup that never fits: no warm Gradle, and the work is done once", r.returncode == 0 and "did not reuse" in str(r.rep.get("warm_note")) and (self.t / "count").read_text() == "x", r.all)
+        # a task that throws away every condition it was given, and something the build does when it ends
+        (self.t / "own.gradle").write_text("rootProject { def f = new File('%s'); tasks.register('deploy') { setOnlyIf { true }; doLast { f.append('x') } } }\n" % (self.t / "deployed"))
+        self.fresh(); r = self.kiln("--save", "--job", "own", tasks=("deploy", "-I", str(self.t / "own.gradle"))); self.ok("a task with only its own condition: the work is done once", r.returncode == 0 and r.rep.get("warm_note", 0) is None and (self.t / "deployed").read_text() == "x", r.all)
+        (self.t / "end.gradle").write_text("""import org.gradle.api.flow.*
+abstract class Tell implements FlowAction<P> { interface P extends FlowParameters { @org.gradle.api.tasks.Input Property<String> getTo() }; void execute(P p) { new File(p.to.get()).append('x') } }
+abstract class Reg implements Plugin<Project> { @javax.inject.Inject abstract FlowScope getFlow(); void apply(Project p) { flow.always(Tell) { it.parameters.to.set('%s') } } }
+if (gradle.parent == null) rootProject { it.apply(plugin: Reg) }
+""" % (self.t / "told"))
+        self.fresh(); r = self.kiln("--save", "--job", "end", tasks=("lonely:check2", "-I", str(self.t / "end.gradle"))); self.ok("a report when the build ends: sent once, and no warm Gradle", r.returncode == 0 and "Tell" in str(r.rep.get("warm_note")) and (self.t / "told").read_text() == "x" and r.rep["save_note"] is None, r.all)
+        # a checkout that is kept
+        self.fresh(); K = ("--save", "--job", "k"); L = ("lonely:check2",); self.kiln(*K, tasks=L); k = next((self.t / "store").glob("k-*")); was = (k / "warm.json").read_bytes(); r = self.kiln(*K, tasks=L); self.ok("same checkout again: it stays", r.rep["reused"] and "warm_s" not in r.rep and (k / "warm.json").read_bytes() == was, r.all)
+        was = self.env["GRADLE_OPTS"]; self.env["GRADLE_OPTS"] = "-Dorg.gradle.jvmargs=-Xmx600m"; r = self.kiln(*K, tasks=L); self.env["GRADLE_OPTS"] = was; self.ok("same checkout, other Java options: made again with these", r.returncode == 0 and r.rep.get("warm_note", 0) is None and "-Xmx600m" in json.loads((k / "graph.json").read_text())["jvm"], r.all)
+        with open(self.p / ".gradle/kiln/lock", "w") as f:
+            import fcntl; fcntl.flock(f, fcntl.LOCK_SH); (k / "warm.json").unlink(); r = self.kiln(*K, tasks=L); self.ok("another command is working here: nothing is moved", r.returncode == 0 and "another command" in str(r.rep.get("warm_note")), r.all)
+        self.fresh(); r = self.kiln("--save", "--job", "c", tasks=("lonely:check2", "--console=plain")); self.fresh(); r2 = self.kiln("--job", "c", tasks=("lonely:check2", "--console=plain")); self.ok("--console=plain is fine", r2.returncode == 0 and r2.rep["warm"], r.all + r2.all)
+        self.env["KILN_WARM"] = "false"; self.fresh(); r = self.kiln("--save", "--job", "s", tasks=T); self.env["KILN_WARM"] = "true"; self.ok("switched off: the old one is gone", not list(d.glob("warm.*")) and r.rep["save_note"] is None, r.all)
+        self.ok("nothing is left behind", not list(shm.iterdir()), str(list(shm.iterdir())))
+
+
+WARM = os.environ.get("KILN_WARM") == "true"
+
+
 def main():
     fail = 0
-    part = [a for a in ("--main", "--extras") if a in sys.argv] or ["--main", "--extras"]  # two halves that can run side by side
+    part = [a for a in ("--main", "--extras", "--warm") if a in sys.argv] or ["--main", "--extras"]  # parts that can run side by side
     for g in [a for a in sys.argv[1:] if not a.startswith("-")]:
         t = tempfile.mkdtemp(prefix="kiln-test-")
         try:
             c = Check(Path(g).resolve(), Path(t).resolve())
-            [(c.all if x == "--main" else c.extras)() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
+            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
         finally:
             shutil.rmtree(t, ignore_errors=True)
     return 1 if fail else 0

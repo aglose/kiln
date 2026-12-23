@@ -62,4 +62,6 @@ To avoid even starting a machine: a small first job runs `kiln affected --job NA
 2. **Shadow.** `shadow: true`. Everything still runs. Collect at least 50 pull requests. Any line `SHADOW: ... failed tasks would have been skipped` means Kiln would have hidden a failure: use the kiln-affected skill before going on.
 3. **Skip.** Only if no later step reads the files: `skip: true` instead of `shadow`. Keep the full job on the main branch and every night, so anything missed is found within a day.
 
+4. **A warm Gradle**, optional, when reuse has worked for a while. Change the JDK step of the jobs to `distribution: zulu, java-package: jdk+crac` (main branch and pull requests alike) and set `warm: true`. First check which secrets the main branch's job has in its environment: all of them end up in the encrypted file. If a pull request may not have them, use `save: prepare` with a `kiln prepare` step that does not get them. The log then says `a warm Gradle was saved as well`, and on a pull request the report has `"warm": true`.
+
 Report the times before and after from real runs, with the number of runs.

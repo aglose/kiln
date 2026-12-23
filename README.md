@@ -31,6 +31,19 @@ With an AI agent, open this repository next to yours and say: *"Follow the kiln-
 
 `kilnw` takes the place of `./gradlew`: same arguments, same result, every task runs. If anything is wrong with Kiln, it runs plain Gradle. The main branch must run the same command, or [`kiln prepare`](.claude/skills/kiln-tools/SKILL.md) it. Skipping is a separate step you turn on per job; the [CI recipe](.claude/skills/kiln-ci/SKILL.md) goes through it, also for CI systems other than GitHub.
 
+### Faster still: a warm Gradle
+
+With `warm: true` the main branch also starts a Gradle, lets it set the job up 16 times so that Java has compiled what it needs, and saves the running process. Other machines bring that process back instead of starting Gradle. Everything else stays the same: Gradle checks the saved setup, and runs the tasks.
+
+```yaml
+- uses: actions/setup-java@v5
+  with: { distribution: zulu, java-version: 21, java-package: jdk+crac }   # a JDK that can save a running process
+- uses: aglose/kiln@main
+  with: { job: unit-tests, warm: true, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
+```
+
+The machines may have different processors, as GitHub's do: the saved process only uses what every x86-64 server with AVX2 has. Elsewhere, set `KILN_WARM=true`. It needs Linux, Gradle 8.14 or later, `zstd` and `openssl`. It costs the main branch 20 to 100 seconds each time the setup changes, and 50 to 190 MB of cache per job. If the process does not fit (another Gradle version, JDK, `PATH`, Java options or language) or does not come back, Gradle starts the normal way. While the main branch warms up, no task runs, and no other Gradle command may work in that checkout. A build that does something whenever it ends, such as sending a build scan or a message, would do it 16 times more: Kiln then saves no warm Gradle, unless the command has `--no-scan` or you set `KILN_WARM_REPEAT=true`. The file holds **the whole environment of the run that saved it**, so the rule under [Safety](#safety) matters even more; Kiln encrypts and signs it with the same key.
+
 ## With greenlight, axiom and apksim
 
 They work unchanged. In their jobs Kiln only carries the setup over and skips nothing.
@@ -57,6 +70,27 @@ Only getting Gradle ready (`--dry-run`), with today's Gradle and with Kiln:
 The whole command, with a filled build cache (the second of two runs each): Element X 68.8 s and 38.8 s, Thunderbird 52.0 s and 31.4 s. So the gain is the setup, and the work takes as long as before.
 
 One 4-core Linux machine, simulating a new CI machine: clean checkout, no running Gradle, downloads in place. Middle of three runs. Fetching the saved setup (5 to 48 MB before compression) is not included.
+
+With a [warm Gradle](#faster-still-a-warm-gradle), measured the same way (average of two runs, including decrypting and unpacking, but not fetching):
+
+| Project and job | Gradle | Kiln | Kiln, warm | To fetch |
+|---|---|---|---|---|
+| DuckDuckGo, unit tests | 109.9 s | 15.1 s | 4.0 s | 102 MB |
+| DuckDuckGo, lint | 128.7 s | 17.8 s | 6.2 s | 179 MB |
+| DuckDuckGo, Android tests | 75.9 s | 10.7 s | 2.2 s | 83 MB |
+| The Kotlin Multiplatform app, five CI jobs | 19.6 to 21.7 s | 7.8 to 8.9 s | 1.1 to 1.6 s | about 53 MB |
+
+On GitHub's own machines, DuckDuckGo's unit tests, average of three runs each, every run on a new machine:
+
+| | Fetch | Set up | Together |
+|---|---|---|---|
+| Gradle | | 64.0 s | 64.0 s |
+| Kiln | 1.6 s | 10.9 s | 12.5 s |
+| Kiln, warm | 3.3 s | 3.0 s | 6.4 s |
+
+The machines differ, so single runs do too: 50 to 75 s, 9 to 15 s and 4 to 8 s. Fetching Gradle's downloads (1 GB) comes on top for all three.
+
+A full Android build of that app without a build cache took 280 and 282 s with Gradle, and 276 and 258 s with a warm Gradle, with the same 24,750 files as a result: where the work takes minutes, the setup hardly matters.
 
 Kiln does **not** make these faster: changes to build files (Gradle has to set up again), compiling, and running the tests that are needed.
 
@@ -96,4 +130,4 @@ Known limits are in [GAPS.md](GAPS.md). Please read them before planning around 
 
 ## Safety
 
-The saved setup can contain whatever build scripts read, including passwords. **Save only from a run that sees nothing your pull requests may not see**: `kiln doctor` lists the secrets it recognises, but no finding is no proof: compare the `env` of both runs yourself. Gradle encrypts it with `GRADLE_ENCRYPTION_KEY`; Kiln refuses to save it without that key. Keep the key in your CI's secrets, and do not give it to pull requests from forks. Kiln sends nothing anywhere.
+The saved setup can contain whatever build scripts read, including passwords. **Save only from a run that sees nothing your pull requests may not see**: `kiln doctor` lists the secrets it recognises, but no finding is no proof: compare the `env` of both runs yourself. Gradle encrypts it with `GRADLE_ENCRYPTION_KEY`; Kiln refuses to save it without that key. Keep the key in your CI's secrets, and do not give it to pull requests from forks. With `warm`, everything in the environment of the saving run and in its `~/.gradle/gradle.properties` is in the file as well, whether or not the build reads it. After a secret was in there by mistake: replace the secret, and delete the caches. Kiln sends nothing anywhere.
