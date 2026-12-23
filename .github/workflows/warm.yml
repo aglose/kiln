@@ -28,6 +28,7 @@ jobs:
       - name: Set up and save
         working-directory: app
         run: |
+          lscpu | grep "Model name"
           kilnw $CMD > ../log 2>&1 || { tail -50 ../log; exit 1; }
           grep ^kiln ../log; ls -l ~/.cache/kiln-store-any/*; test -f ~/.cache/kiln-store-any/*/warm.json
           mv ~/.cache/kiln-store-any ~/all; cp -r ~/all ~/.cache/kiln-store-any; rm ~/.cache/kiln-store-any/*/warm.*
