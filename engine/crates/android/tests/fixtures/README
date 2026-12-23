@@ -1,0 +1,2 @@
+Keystores made with Java 21 keytool only for the tests: store password "storepw", alias "Mixed",
+key password "keypass1" (JKS) or "storepw" (PKCS12). They sign nothing real.

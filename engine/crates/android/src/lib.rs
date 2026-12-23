@@ -1,1 +1,106 @@
-//! The Android steps that need no JVM: resources, R classes, java resources, the APK file and its signature.
+//! The Android steps that need no JVM: resources, R classes, java resources, native libraries, assets,
+//! the APK file and its signature. Every step is a function over files; the core decides what to run and what to keep.
+//! The only process started from here is aapt2.
+
+pub mod aapt2;
+pub mod aar;
+pub mod apk;
+pub mod assets;
+pub mod dupclasses;
+pub mod error;
+pub mod generated;
+pub mod javares;
+pub mod native;
+pub mod packaging;
+pub mod rclass;
+pub mod sign;
+pub mod symbols;
+pub mod zip;
+
+pub use error::{Error, Result};
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Runs `f` over the items on up to `threads` threads and keeps the order of the results.
+/// After the first error no new item is started; of several errors the one of the earliest item is returned.
+pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> Result<R> + Sync) -> Result<Vec<R>> {
+    let threads = threads.clamp(1, items.len().max(1));
+    if threads == 1 {
+        return items.iter().map(f).collect();
+    }
+    let (next, stop) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let done: Mutex<Vec<(usize, Result<R>)>> = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                let mut mine = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(i) else { break };
+                    let r = f(item);
+                    if r.is_err() {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    mine.push((i, r));
+                }
+                done.lock().unwrap().append(&mut mine);
+            });
+        }
+    });
+    let mut done = done.into_inner().unwrap();
+    done.sort_unstable_by_key(|d| d.0);
+    done.into_iter().map(|d| d.1).collect()
+}
+
+/// A path next to `target` that no other thread or process uses, for "write, then rename into place".
+pub(crate) fn temp_beside(target: &Path) -> PathBuf {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    target.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// Writes a file so that a reader sees the old or the new content, never a part.
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    use error::At;
+    let temp = temp_beside(path);
+    std::fs::write(&temp, data).at(&temp)?;
+    std::fs::rename(&temp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        Error::at(path, format!("cannot replace the file: {e}"))
+    })
+}
+
+/// All files below `dir`, sorted by name so that results do not depend on the file system, as (path with `/`, file).
+/// `skip` gets (name, is folder). A folder that is missing is an empty one. Links are followed, as Gradle does.
+pub(crate) fn walk(dir: &Path, skip: &dyn Fn(&str, bool) -> bool) -> Result<Vec<(String, PathBuf)>> {
+    use error::At;
+    fn go(dir: &Path, prefix: &str, depth: u32, skip: &dyn Fn(&str, bool) -> bool, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+        if depth > 64 {
+            return Err(Error::at(dir, "folders are nested more than 64 deep; is there a link that points to its own parent?"));
+        }
+        let mut entries = std::fs::read_dir(dir).at(dir)?.collect::<std::io::Result<Vec<_>>>().at(dir)?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let name = e.file_name().into_string().map_err(|_| Error::at(&path, "the file name is not valid UTF-8"))?;
+            let is_dir = std::fs::metadata(&path).at(&path)?.is_dir();
+            if skip(&name, is_dir) {
+                continue;
+            }
+            let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if is_dir {
+                go(&path, &rel, depth + 1, skip, out)?;
+            } else {
+                out.push((rel, path));
+            }
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    if dir.exists() {
+        go(dir, "", 0, skip, &mut out)?;
+    }
+    Ok(out)
+}

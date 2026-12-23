@@ -1,0 +1,617 @@
+//! Writes the APK: packs what is worth packing on several threads, aligns what Android maps into memory, and signs.
+//! When only some entries changed, the packed bytes of the others are taken from the last APK. The entries that change
+//! most (the dex files) come last, so usually the start of the file stays the same and only its end is new.
+
+use crate::error::{At, Error, Result};
+use crate::sign::{Alg, Signer, CHUNK};
+use crate::zip::{end_record, Archive, Head, Stamp, DEFLATED, STORED};
+use crate::{par_map, temp_beside, write_atomic};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+
+/// Where the content of an entry comes from.
+#[derive(Debug, Clone)]
+pub enum Source {
+    Bytes(Vec<u8>),
+    File(PathBuf),
+    /// An entry of another zip file. Packed bytes are copied as they are.
+    Zip(Arc<Archive>, usize),
+}
+
+impl Source {
+    /// The whole content.
+    pub fn read(&self) -> Result<Vec<u8>> {
+        match self {
+            Source::Bytes(b) => Ok(b.clone()),
+            Source::File(p) => std::fs::read(p).at(p),
+            Source::Zip(a, i) => a.read(&a.entries[*i]),
+        }
+    }
+    fn place(&self) -> String {
+        match self {
+            Source::Bytes(_) => "a generated file".into(),
+            Source::File(p) => p.display().to_string(),
+            Source::Zip(a, _) => a.path.display().to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub name: String,
+    pub source: Source,
+    /// Not compressed, so that Android can read it in place. Such entries are aligned: native libraries to 16 KB
+    /// (memory pages), everything else to 4 bytes.
+    pub stored: bool,
+}
+
+/// The entries of aapt2's output: the binary manifest, resources.arsc and res/, stored or packed as aapt2 decided.
+pub fn linked_resources(path: &Path) -> Result<Vec<Entry>> {
+    let zip = Arc::new(Archive::open(path)?);
+    let entries = zip.entries.iter().enumerate();
+    Ok(entries.map(|(i, e)| Entry { name: e.name.clone(), source: Source::Zip(zip.clone(), i), stored: e.method == STORED }).collect())
+}
+
+/// The dex files of some folders as classes.dex, classes2.dex, … in the order of the folders and, within one,
+/// of their numbers. They are numbered anew, because Android stops loading at the first number that is missing.
+pub fn dex_files(dirs: &[PathBuf]) -> Result<Vec<Entry>> {
+    let mut out = Vec::new();
+    for dir in dirs {
+        let mut here: Vec<(u32, PathBuf)> = Vec::new();
+        for (rel, path) in crate::walk(dir, &|_, _| false)? {
+            let number = rel.strip_prefix("classes").and_then(|r| r.strip_suffix(".dex"));
+            let number = number.and_then(|n| if n.is_empty() { Some(1) } else { n.parse().ok() });
+            here.push((number.ok_or_else(|| Error::at(&path, "a dex file must be named classes.dex, classes2.dex and so on"))?, path));
+        }
+        here.sort();
+        for (_, path) in here {
+            out.push(Entry { name: dex_name(out.len() as u32 + 1), source: Source::File(path), stored: false });
+        }
+    }
+    Ok(out)
+}
+
+/// `classes.dex`, `classes2.dex`, …
+pub fn dex_name(number: u32) -> String {
+    if number == 1 { "classes.dex".into() } else { format!("classes{number}.dex") }
+}
+
+/// The level for debug builds. Level 1 of the zlib used here is much weaker than Java's: on the 100 MB of dex files of
+/// Now in Android it gave 41.7 MB, level 3 gave 32.3 MB in about 1.5 times the time, Gradle's packager 34.2 MB.
+pub const DEBUG_LEVEL: u32 = 3;
+
+pub struct Options<'a> {
+    pub signer: &'a Signer,
+    /// The lowest Android version of the app. Below 24 (Android 7) an APK needs the older signature v1, which is not supported.
+    pub min_sdk: u32,
+    /// 1 (fast) to 9 (small); see [`DEBUG_LEVEL`].
+    pub level: u32,
+    pub threads: usize,
+    /// A file for what the next call needs to reuse this APK. Without it every APK is written from scratch.
+    pub state: Option<&'a Path>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Report {
+    pub entries: usize,
+    /// Entries whose bytes came from the last APK, and of these the ones that kept their place at the start.
+    pub reused: usize,
+    pub unmoved: usize,
+    /// Entries that were compressed now.
+    pub packed: usize,
+    pub bytes: u64,
+}
+
+/// What is known about an entry of the last APK.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct Old {
+    name: String,
+    /// Identifies the content and how it was packed; empty when it must not be reused.
+    key: String,
+    start: u64,
+    data: u64,
+    method: u16,
+    crc: u32,
+    packed: u32,
+    size: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    version: u32,
+    len: u64,
+    mtime: i128,
+    ctime: i128,
+    ino: u64,
+    alg: String,
+    entries: Vec<Old>,
+    /// The digests of the full pieces of 1 MB from the start, in hex.
+    chunks: Vec<String>,
+}
+
+const STATE_VERSION: u32 = 1;
+const PIECE: usize = 512 << 10;
+/// How much unpacked data may wait for its turn to be written.
+const WINDOW: usize = 64 << 20;
+
+/// Writes `out` from the entries, whose order does not matter, and signs it. `out` is replaced in one step.
+pub fn write(out: &Path, mut entries: Vec<Entry>, o: &Options) -> Result<Report> {
+    if o.min_sdk < 24 {
+        return Err(Error::at(out, format!("minSdk {} needs the APK signature v1 (JAR signing), which is not supported; it works from minSdk 24", o.min_sdk)));
+    }
+    entries.sort_by(|a, b| rank(&a.name).cmp(&rank(&b.name)).then_with(|| a.name.cmp(&b.name)));
+    check_names(out, &entries)?;
+    let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
+    let keys = par_map(&entries, o.threads, |e| key(e, o.level, started))?;
+    let last = o.state.and_then(|s| Last::open(out, s, o.signer.alg));
+
+    let temp = temp_beside(out);
+    let file = File::options().read(true).write(true).create_new(true).open(&temp).at(&temp)?;
+    let written = write_to(&file, &temp, &entries, &keys, last.as_ref(), o);
+    let (report, olds, chunks) = match written.and_then(|w| std::fs::rename(&temp, out).at(out).map(|()| w)) {
+        Ok(w) => w,
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(e);
+        }
+    };
+    if let Some(path) = o.state {
+        let s = Stamp::of(&file).at(out)?; // after the rename, which changes the change time
+        let chunks = chunks.iter().map(|c| c.iter().map(|b| format!("{b:02x}")).collect()).collect();
+        let state = State { version: STATE_VERSION, len: s.len, mtime: s.mtime_ns, ctime: s.ctime_ns, ino: s.ino, alg: o.signer.alg.name().into(), entries: olds, chunks };
+        write_atomic(path, &serde_json::to_vec(&state).at(path)?)?;
+    }
+    Ok(report)
+}
+
+/// What changes rarely comes first.
+fn rank(name: &str) -> (u8, u32) {
+    if let Some(n) = name.strip_prefix("classes").and_then(|n| n.strip_suffix(".dex")) {
+        return (6, n.parse().unwrap_or(1));
+    }
+    let first = match name {
+        "AndroidManifest.xml" => 5,
+        "resources.arsc" => 4,
+        n if n.starts_with("lib/") => 0,
+        n if n.starts_with("assets/") => 2,
+        n if n.starts_with("res/") => 3,
+        _ => 1,
+    };
+    (first, 0)
+}
+
+fn check_names(out: &Path, entries: &[Entry]) -> Result<()> {
+    if entries.len() > 65534 {
+        return Err(Error::at(out, format!("the app has {} files; an APK can hold 65534", entries.len())));
+    }
+    let mut seen: HashMap<&str, &Entry> = HashMap::with_capacity(entries.len());
+    for e in entries {
+        if e.name.is_empty() || e.name.len() > 60000 || e.name.contains(['\\', '\0']) || e.name.split('/').any(|p| matches!(p, "" | "." | "..")) {
+            return Err(Error::at(out, format!("{:?} from {} is not a valid name for a file in an APK", e.name, e.source.place())));
+        }
+        if let Some(old) = seen.insert(&e.name, e) {
+            return Err(Error::at(out, format!("{} comes from two places: {} and {}", e.name, old.source.place(), e.source.place())));
+        }
+    }
+    Ok(())
+}
+
+/// Equal keys mean equal bytes in the APK. Files are told apart by their stamp, not by reading them.
+fn key(e: &Entry, level: u32, started: i128) -> Result<String> {
+    // Two writes within one tick of the file system clock leave the same stamp. So a file that changed just before
+    // we look at it gets no key, and the next build reads it again.
+    const TICK: i128 = 50_000_000;
+    let stamp = |p: &Path, s: &Stamp| {
+        (s.ctime_ns.max(s.mtime_ns) < started - TICK).then(|| format!("{} {} {} {} {}", s.len, s.mtime_ns, s.ctime_ns, s.ino, p.display()))
+    };
+    let what = match &e.source {
+        Source::Bytes(b) => Some(Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()),
+        Source::File(p) => {
+            let f = File::open(p).at(p)?;
+            stamp(p, &Stamp::of(&f).at(p)?)
+        }
+        Source::Zip(a, i) => stamp(&a.path, &a.stamp).map(|s| format!("{}!{s}", a.entries[*i].name)),
+    };
+    let how = if e.stored { "stored".to_string() } else { format!("level {level}") };
+    Ok(what.map(|w| format!("{how} {w}")).unwrap_or_default())
+}
+
+/// The last APK, if it is still exactly the file that was written then.
+struct Last {
+    file: File,
+    entries: Vec<Old>,
+    index: HashMap<String, usize>,
+    chunks: Vec<Vec<u8>>,
+}
+
+impl Last {
+    fn open(apk: &Path, state: &Path, alg: Alg) -> Option<Last> {
+        let s: State = serde_json::from_slice(&std::fs::read(state).ok()?).ok()?;
+        let file = File::open(apk).ok()?;
+        let now = Stamp::of(&file).ok()?;
+        let then = Stamp { len: s.len, mtime_ns: s.mtime, ctime_ns: s.ctime, ino: s.ino };
+        if s.version != STATE_VERSION || now != then || s.alg != alg.name() {
+            return None;
+        }
+        let hex = |h: &String| (0..h.len() / 2).map(|i| u8::from_str_radix(h.get(2 * i..2 * i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>();
+        let chunks = s.chunks.iter().map(hex).collect::<Option<Vec<_>>>()?;
+        let index = s.entries.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect();
+        Some(Last { file, entries: s.entries, index, chunks })
+    }
+}
+
+/// Writes in order through a buffer; `pos` is where the next byte goes.
+struct Out<'a> {
+    file: &'a File,
+    path: &'a Path,
+    pos: u64,
+    buf: Vec<u8>,
+}
+
+impl Out<'_> {
+    fn put(&mut self, data: &[u8]) -> Result<()> {
+        if self.buf.len() + data.len() > 1 << 20 {
+            self.flush()?;
+        }
+        if data.len() > 1 << 20 {
+            self.file.write_all_at(data, self.pos).at(self.path)?;
+        } else {
+            self.buf.extend(data);
+        }
+        self.pos += data.len() as u64;
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.file.write_all_at(&self.buf, self.pos - self.buf.len() as u64).at(self.path)?;
+        self.buf.clear();
+        Ok(())
+    }
+    /// Copies a range of another file.
+    fn copy(&mut self, from: &File, name: &Path, mut at: u64, mut len: u64, mut each: impl FnMut(&[u8])) -> Result<()> {
+        let mut block = vec![0; len.min(1 << 20) as usize];
+        while len > 0 {
+            let n = len.min(1 << 20) as usize;
+            from.read_exact_at(&mut block[..n], at).at(name)?;
+            each(&block[..n]);
+            self.put(&block[..n])?;
+            at += n as u64;
+            len -= n as u64;
+        }
+        Ok(())
+    }
+}
+
+type Written = (Report, Vec<Old>, Vec<Vec<u8>>);
+
+fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: Option<&Last>, o: &Options) -> Result<Written> {
+    let reusable = |i: usize| {
+        let l = last?;
+        let old = &l.entries[*l.index.get(&entries[i].name)?];
+        (!old.key.is_empty() && old.key == keys[i]).then_some(old)
+    };
+    // The entries at the start that are the same and at the same place: copied as one block.
+    let unmoved = (0..entries.len()).take_while(|&i| last.is_some_and(|l| l.entries.get(i).is_some_and(|e| e.name == entries[i].name)) && reusable(i).is_some()).count();
+    let mut out = Out { file, path: temp, pos: 0, buf: Vec::new() };
+    let mut olds: Vec<Old> = Vec::with_capacity(entries.len());
+    let mut same_until = 0;
+    if let Some(l) = last.filter(|_| unmoved > 0) {
+        olds.extend_from_slice(&l.entries[..unmoved]);
+        let e = &olds[unmoved - 1];
+        same_until = e.data + e.packed as u64;
+        // std::io::copy lets the kernel copy without a way through this process.
+        let n = std::io::copy(&mut std::io::Read::take(&l.file, same_until), &mut &*file).at(temp)?;
+        if n != same_until {
+            return Err(Error::at(temp, "the last APK became shorter while it was read"));
+        }
+        out.pos = same_until;
+    }
+    let mut report = Report { entries: entries.len(), unmoved, reused: unmoved, ..Default::default() };
+
+    let jobs: Vec<usize> = (unmoved..entries.len()).filter(|&i| reusable(i).is_none() && needs_packing(&entries[i])).collect();
+    let packer = Packer::new(entries, &jobs, o.level)?;
+    std::thread::scope(|s| {
+        let _stop = StopOnDrop(&packer); // also when this function returns early with an error
+        for _ in 0..o.threads.clamp(1, packer.tasks.len().max(1)) {
+            s.spawn(|| packer.work());
+        }
+        for (i, e) in entries.iter().enumerate().skip(unmoved) {
+            if out.pos > u32::MAX as u64 {
+                return Err(Error::at(out.path, "the APK would be larger than 4 GB"));
+            }
+            if let Some(old) = reusable(i) {
+                let last = last.unwrap();
+                olds.push(place(&mut out, e, &keys[i], old.method, old.crc, old.packed as u64, old.size as u64, |out| {
+                    out.copy(&last.file, temp, old.data, old.packed as u64, |_| {})
+                })?);
+                report.reused += 1;
+                continue;
+            }
+            if needs_packing(e) {
+                let p = packer.take(i)?;
+                let packed: u64 = p.parts.iter().map(|x| x.len() as u64).sum();
+                if packed < p.size {
+                    olds.push(place(&mut out, e, &keys[i], DEFLATED, p.crc, packed, p.size, |out| p.parts.iter().try_for_each(|x| out.put(x)))?);
+                    report.packed += 1;
+                    continue;
+                }
+                // Packing made it larger: stored like the rest below.
+            }
+            olds.push(match &e.source {
+                Source::Zip(a, z) if e.stored == (a.entries[*z].method == STORED) && (e.stored || a.entries[*z].packed < a.entries[*z].size) => {
+                    let x = &a.entries[*z];
+                    let at = a.data_offset(x)?;
+                    place(&mut out, e, &keys[i], x.method, x.crc, x.packed, x.size, |out| out.copy(&a.file, &a.path, at, x.packed, |_| {}))?
+                }
+                Source::File(p) => store_file(&mut out, e, &keys[i], p)?,
+                Source::Bytes(b) => store_bytes(&mut out, e, &keys[i], b)?,
+                Source::Zip(..) => store_bytes(&mut out, e, &keys[i], &e.source.read()?)?,
+            });
+        }
+        Ok(())
+    })?;
+    if out.pos > u32::MAX as u64 {
+        return Err(Error::at(temp, "the APK would be larger than 4 GB"));
+    }
+    out.flush()?;
+    let chunks = finish(&mut out, &olds, last.map_or(&[][..], |l| &l.chunks[..l.chunks.len().min((same_until / CHUNK) as usize)]), o)?;
+    report.bytes = out.pos;
+    Ok((report, olds, chunks))
+}
+
+/// Writes the header with the padding that puts the content at the right place, then the content.
+#[allow(clippy::too_many_arguments)]
+fn place(out: &mut Out, e: &Entry, key: &str, method: u16, crc: u32, packed: u64, size: u64, content: impl FnOnce(&mut Out) -> Result<()>) -> Result<Old> {
+    if size >= u32::MAX as u64 || packed >= u32::MAX as u64 {
+        return Err(Error::at(out.path, format!("{} is larger than 4 GB, which an APK cannot hold", e.name)));
+    }
+    let start = out.pos;
+    let extra = padding(start + 30 + e.name.len() as u64, if method == STORED { alignment(&e.name) } else { 1 });
+    out.put(&Head { name: &e.name, method, crc, packed: packed as u32, size: size as u32 }.local(&extra))?;
+    let data = out.pos;
+    content(out)?;
+    Ok(Old { name: e.name.clone(), key: key.into(), start, data, method, crc, packed: packed as u32, size: size as u32 })
+}
+
+fn alignment(name: &str) -> u64 {
+    if name.starts_with("lib/") && name.ends_with(".so") { 16384 } else { 4 }
+}
+
+/// An extra field that fills up to the next multiple of `align`, in the form that Android's signer uses (0xd935).
+/// Such a field has at least 6 bytes.
+fn padding(at: u64, align: u64) -> Vec<u8> {
+    let mut n = (align - at % align) % align;
+    if n == 0 {
+        return Vec::new();
+    }
+    while n < 6 {
+        n += align;
+    }
+    let mut x = vec![0; n as usize];
+    x[..2].copy_from_slice(&0xd935u16.to_le_bytes());
+    x[2..4].copy_from_slice(&(n as u16 - 4).to_le_bytes());
+    x[4..6].copy_from_slice(&(align as u16).to_le_bytes());
+    x
+}
+
+fn store_bytes(out: &mut Out, e: &Entry, key: &str, data: &[u8]) -> Result<Old> {
+    place(out, e, key, STORED, crc32fast::hash(data), data.len() as u64, data.len() as u64, |out| out.put(data))
+}
+
+/// Copies a file without holding it in memory. Its checksum is known at the end, so the header is corrected then.
+fn store_file(out: &mut Out, e: &Entry, key: &str, path: &Path) -> Result<Old> {
+    let from = File::open(path).at(path)?;
+    let before = Stamp::of(&from).at(path)?;
+    let mut crc = crc32fast::Hasher::new();
+    let mut old = place(out, e, key, STORED, 0, before.len, before.len, |out| out.copy(&from, path, 0, before.len, |b| crc.update(b)))?;
+    if Stamp::of(&from).at(path)? != before {
+        return Err(changed(path));
+    }
+    old.crc = crc.finalize();
+    out.flush()?;
+    out.file.write_all_at(&old.crc.to_le_bytes(), old.start + 14).at(out.path)?;
+    Ok(old)
+}
+
+fn changed(path: &Path) -> Error {
+    Error::at(path, "the file changed while it was written into the APK; build again")
+}
+
+/// The directory, the signature between the entries and it, and the end record. Gives the digests of the full pieces.
+fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result<Vec<Vec<u8>>> {
+    let alg = o.signer.alg;
+    let entries_end = out.pos;
+    let mut cd = Vec::with_capacity(olds.len() * 100);
+    for e in olds {
+        Head { name: &e.name, method: e.method, crc: e.crc, packed: e.packed, size: e.size }.central(e.start as u32, &mut cd);
+    }
+    let starts: Vec<u64> = (known.len() as u64..entries_end.div_ceil(CHUNK)).map(|c| c * CHUNK).collect();
+    let (file, path) = (out.file, out.path);
+    // One buffer per thread would be nicer than one per piece, but the hash takes far longer than the allocation.
+    let new = par_map(&starts, o.threads, |&at| {
+        let mut b = vec![0; CHUNK.min(entries_end - at) as usize];
+        file.read_exact_at(&mut b, at).at(path)?;
+        Ok(alg.chunk(&b))
+    })?;
+    let mut digests = [known, &new].concat();
+    let full = (entries_end / CHUNK) as usize;
+    let keep = digests[..full].to_vec();
+    digests.extend(alg.chunks(&cd));
+    // For the digest, the end record points at the signing block, as if it were not there.
+    digests.extend(alg.chunks(&end_record(olds.len() as u16, cd.len() as u32, entries_end as u32)));
+    let block = o.signer.block(&alg.top(&digests))?;
+    let cd_at = entries_end + block.len() as u64;
+    if cd_at + cd.len() as u64 > u32::MAX as u64 {
+        return Err(Error::at(path, "the APK would be larger than 4 GB"));
+    }
+    out.put(&block)?;
+    out.put(&cd)?;
+    out.put(&end_record(olds.len() as u16, cd.len() as u32, cd_at as u32))?;
+    out.flush()?;
+    Ok(keep)
+}
+
+fn needs_packing(e: &Entry) -> bool {
+    !e.stored && !matches!(&e.source, Source::Zip(a, i) if a.entries[*i].method == DEFLATED)
+}
+
+/// Packs entries on several threads in pieces, so that one large dex file does not keep one thread busy
+/// while the others wait. Pieces end on a byte boundary, so together they are one valid deflate stream.
+struct Packer<'a> {
+    entries: &'a [Entry],
+    level: u32,
+    tasks: Vec<Task>,
+    /// Entry to its tasks, their total size and the stamp of the file.
+    of: HashMap<usize, (std::ops::Range<usize>, u64, Option<Stamp>)>,
+    state: Mutex<PackState>,
+    wake: Condvar,
+}
+
+struct Task {
+    entry: usize,
+    at: u64,
+    len: usize,
+    is_last: bool,
+}
+
+/// Packed bytes and the checksum of what went in.
+type Piece = (Vec<u8>, crc32fast::Hasher);
+
+struct PackState {
+    next: usize,
+    /// Size of the pieces that are packed or being packed and not written yet.
+    waiting: usize,
+    wanted: usize,
+    stop: bool,
+    done: Vec<Option<Result<Piece>>>,
+}
+
+struct Packed {
+    parts: Vec<Vec<u8>>,
+    crc: u32,
+    size: u64,
+}
+
+impl<'a> Packer<'a> {
+    fn new(entries: &'a [Entry], jobs: &[usize], level: u32) -> Result<Packer<'a>> {
+        let (mut tasks, mut of) = (Vec::new(), HashMap::new());
+        for &i in jobs {
+            let (size, stamp) = match &entries[i].source {
+                Source::Bytes(b) => (b.len() as u64, None),
+                Source::File(p) => {
+                    let s = File::open(p).and_then(|f| Stamp::of(&f)).at(p)?;
+                    (s.len, Some(s))
+                }
+                Source::Zip(a, z) => (a.entries[*z].size, None),
+            };
+            let first = tasks.len();
+            // An entry of another zip file is read as a whole; there it was not worth packing, so it is rare.
+            let piece = if matches!(entries[i].source, Source::Zip(..)) { size.max(1) } else { PIECE as u64 };
+            let count = size.div_ceil(piece).max(1);
+            tasks.extend((0..count).map(|n| Task { entry: i, at: n * piece, len: piece.min(size - n * piece) as usize, is_last: n + 1 == count }));
+            of.insert(i, (first..tasks.len(), size, stamp));
+        }
+        let state = PackState { next: 0, waiting: 0, wanted: 0, stop: false, done: tasks.iter().map(|_| None).collect() };
+        Ok(Packer { entries, level, tasks, of, state: Mutex::new(state), wake: Condvar::new() })
+    }
+
+    fn work(&self) {
+        let mut deflate = flate2::Compress::new(flate2::Compression::new(self.level), false);
+        loop {
+            let i = {
+                let mut s = self.state.lock().unwrap();
+                loop {
+                    if s.stop || s.next == self.tasks.len() {
+                        return;
+                    }
+                    // What the writer waits for is always packed, however much is waiting already.
+                    if s.waiting < WINDOW || self.tasks[s.next].entry <= s.wanted {
+                        break;
+                    }
+                    s = self.wake.wait(s).unwrap();
+                }
+                s.next += 1;
+                s.waiting += self.tasks[s.next - 1].len;
+                s.next - 1
+            };
+            let r = self.pack(&self.tasks[i], &mut deflate);
+            self.state.lock().unwrap().done[i] = Some(r);
+            self.wake.notify_all();
+        }
+    }
+
+    fn pack(&self, t: &Task, deflate: &mut flate2::Compress) -> Result<Piece> {
+        let read;
+        let data: &[u8] = match &self.entries[t.entry].source {
+            Source::Bytes(b) => &b[t.at as usize..t.at as usize + t.len],
+            Source::File(p) => {
+                let mut b = vec![0; t.len];
+                File::open(p).and_then(|f| f.read_exact_at(&mut b, t.at)).at(p)?;
+                read = b;
+                &read
+            }
+            s => {
+                read = s.read()?;
+                &read
+            }
+        };
+        let mut crc = crc32fast::Hasher::new();
+        crc.update(data);
+        deflate.reset();
+        let mut out = Vec::with_capacity(data.len() / 2 + 64);
+        let flush = if t.is_last { flate2::FlushCompress::Finish } else { flate2::FlushCompress::Sync };
+        loop {
+            let used = deflate.total_in() as usize;
+            let status = deflate.compress_vec(&data[used..], &mut out, flush).map_err(|e| Error::new(format!("cannot compress: {e}")))?;
+            let all_in = deflate.total_in() as usize == data.len();
+            // A sync flush is complete when it leaves room in the output.
+            if status == flate2::Status::StreamEnd || (!t.is_last && all_in && out.len() < out.capacity()) {
+                return Ok((out, crc));
+            }
+            out.reserve(out.capacity().max(4096));
+        }
+    }
+
+    /// Waits for all pieces of an entry.
+    fn take(&self, entry: usize) -> Result<Packed> {
+        let (range, size, stamp) = &self.of[&entry];
+        let mut s = self.state.lock().unwrap();
+        s.wanted = entry;
+        self.wake.notify_all();
+        let mut p = Packed { parts: Vec::with_capacity(range.len()), crc: 0, size: *size };
+        let mut crc = crc32fast::Hasher::new();
+        for i in range.clone() {
+            while s.done[i].is_none() {
+                s = self.wake.wait(s).unwrap();
+            }
+            let (data, c) = s.done[i].take().unwrap()?;
+            s.waiting -= self.tasks[i].len;
+            crc.combine(&c);
+            p.parts.push(data);
+        }
+        drop(s);
+        self.wake.notify_all();
+        p.crc = crc.finalize();
+        if let (Source::File(path), Some(before)) = (&self.entries[entry].source, stamp) {
+            if &File::open(path).and_then(|f| Stamp::of(&f)).at(path)? != before {
+                return Err(changed(path));
+            }
+        }
+        Ok(p)
+    }
+}
+
+struct StopOnDrop<'a, 'b>(&'a Packer<'b>);
+
+impl Drop for StopOnDrop<'_, '_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.0.state.lock() {
+            s.stop = true;
+        }
+        self.0.wake.notify_all();
+    }
+}

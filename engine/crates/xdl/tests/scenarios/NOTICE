@@ -1,0 +1,20 @@
+all.json holds scenarios of XDL (https://github.com/gradle/xdl, commit ddfc047), by the authors of XDL,
+licensed under the Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0). They were taken from
+libs/data-fixtures, libs/eval, libs/defaults and libs/format, unchanged but for the change from YAML to JSON.
+
+Of the 1208 scenarios there that were looked at, taken are 147 of 147 for the syntax, 487 of 982 for the evaluation, 64 of 79 for the layout.
+Left out, because they need what is outside Kiln's subset:
+
+  255  layers other than one project file (init, plugin, project)
+  128  errors in a schema: Kiln embeds one schema
+   57  several schema documents or imports
+   15  schema types restricted by a pattern
+   15  layout of schema files
+   13  names qualified by a package
+   12  warnings about a schema
+    7  several project files in one layer
+    5  dumps of the table of defaults before it is combined
+    2  the operations 'restrict' and 'sort'
+    1  no schema
+
+different.json names those where Kiln's answer differs on purpose, with the reason.

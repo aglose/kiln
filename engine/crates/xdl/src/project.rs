@@ -1,0 +1,1283 @@
+//! From the folder of a project to its modules, fully evaluated: [`load`].
+//!
+//! [`Sources`] holds the texts, [`Evaluated`] the values in effect with their origins, and [`Project`] the plain
+//! structs that the engine builds from.
+
+use crate::catalog::{self, Catalog, Library};
+use crate::diag::{mean, Diag};
+use crate::eval::{check, By, Item, Merge, Origin, Rec, Rules, Val};
+use crate::outside::{plain, Given, Outside, Source, SourceKind};
+use crate::schema::Schema;
+use crate::syntax::{parse, Document, Kind, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The name of a build file.
+pub const FILE: &str = "kiln.xdl";
+
+/// The whole project, evaluated.
+#[derive(Debug, Default)]
+pub struct Project {
+    pub root: PathBuf,
+    pub name: String,
+    pub repositories: Vec<Repository>,
+    pub default_variant: Option<String>,
+    pub kotlin_version: String,
+    pub ksp_version: Option<String>,
+    pub android_build_tools: Option<String>,
+    /// Sorted by path.
+    pub modules: Vec<Module>,
+    /// Looks up the values that come from outside.
+    pub outside: Outside,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Repository {
+    Google,
+    MavenCentral,
+    GradlePluginPortal,
+    Url(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleKind {
+    AndroidApplication,
+    AndroidLibrary,
+    AndroidTest,
+    JvmLibrary,
+}
+
+#[derive(Debug)]
+pub struct Module {
+    /// `:core:data`.
+    pub path: String,
+    /// `core/data`, relative to the project's root.
+    pub dir: String,
+    /// The build file, relative to the project's root.
+    pub file: String,
+    pub kind: ModuleKind,
+    /// The preset it starts from.
+    pub preset: Option<String>,
+    /// The Java version of the sources and the class files.
+    pub java: i64,
+    pub kotlin: Kotlin,
+    /// For the code generators.
+    pub processor_options: Vec<(String, String)>,
+    /// Everything in effect: written here, from defaults and presets, and from the features.
+    pub dependencies: Vec<Dependency>,
+    pub testing: Testing,
+    pub lint: Lint,
+    pub android: Option<Android>,
+    pub features: Features,
+}
+
+#[derive(Debug, Default)]
+pub struct Kotlin {
+    pub opt_in: Vec<String>,
+    pub arguments: Vec<String>,
+    pub warnings_as_errors: Option<Given<bool>>,
+}
+
+#[derive(Debug, Default)]
+pub struct Lint {
+    pub xml_report: bool,
+    pub sarif_report: bool,
+    pub check_dependencies: bool,
+    pub disable: Vec<String>,
+    /// The module whose checks go into this library.
+    pub publish: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Testing {
+    pub include_android_resources: bool,
+    pub runner: Option<String>,
+    pub animations_disabled: bool,
+    pub managed_devices: Vec<ManagedDevice>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ManagedDevice {
+    pub name: String,
+    pub device: String,
+    pub api_level: i64,
+    pub image: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Android {
+    pub namespace: String,
+    pub compile_sdk: i64,
+    pub min_sdk: i64,
+    pub target_sdk: Option<i64>,
+    pub desugaring: Option<Library>,
+    /// None: no class `BuildConfig`.
+    pub build_config: Option<Vec<Constant>>,
+    /// In the order of the file; the first of a dimension is what a command picks when it does not say.
+    pub flavors: Vec<Flavor>,
+    /// `debug` and `release` first, then others.
+    pub build_types: Vec<BuildType>,
+    /// Per dimension this module has not, the flavors to take from others.
+    pub missing_dimensions: Vec<(String, Vec<String>)>,
+    pub packaging: Packaging,
+    pub signing: Vec<SigningKey>,
+    // Of an app.
+    pub application_id: Option<String>,
+    pub version_code: Option<Given<i64>>,
+    pub version_name: Option<Given<String>>,
+    // Of a library.
+    pub resource_prefix: Option<String>,
+    pub consumer_keep_rules: Vec<String>,
+    // Of a test module.
+    pub tested_app: Option<String>,
+    pub self_instrumenting: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Constant {
+    pub name: String,
+    /// As Java writes it: `String`, `int`, `boolean`, or what the file says.
+    pub java_type: String,
+    pub value: ConstantValue,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConstantValue {
+    /// Text without its quotes, a number or a boolean.
+    Plain(Given<String>),
+    /// An expression in Java.
+    Java(String),
+}
+
+#[derive(Debug, Default)]
+pub struct Flavor {
+    pub name: String,
+    pub dimension: String,
+    pub application_id_suffix: Option<String>,
+    pub version_name_suffix: Option<String>,
+    pub min_sdk: Option<i64>,
+    pub build_config: Vec<Constant>,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct BuildType {
+    pub name: String,
+    pub debuggable: bool,
+    pub minify: Option<Given<bool>>,
+    pub shrink_resources: Option<Given<bool>>,
+    pub keep_rules: Vec<KeepRules>,
+    pub application_id_suffix: Option<String>,
+    pub version_name_suffix: Option<String>,
+    /// A name in `Android::signing`, or `debug`.
+    pub signing: Option<String>,
+    pub build_config: Vec<Constant>,
+    pub fallbacks: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeepRules {
+    /// Relative to the module's folder.
+    File(String),
+    /// Of the Android SDK: `proguard-android.txt` or `proguard-android-optimize.txt`.
+    Sdk(&'static str),
+}
+
+#[derive(Debug)]
+pub struct SigningKey {
+    pub name: String,
+    pub store_file: Given<String>,
+    pub store_password: Given<String>,
+    pub key_alias: Given<String>,
+    pub key_password: Given<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Packaging {
+    pub resource_excludes: Vec<String>,
+    pub resource_pick_first: Vec<String>,
+    pub resource_merge: Vec<String>,
+    pub native_excludes: Vec<String>,
+    pub native_pick_first: Vec<String>,
+    pub compress_native: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct Features {
+    pub compose: Option<Compose>,
+    pub hilt: Option<Hilt>,
+    pub room: Option<Room>,
+    pub kotlin_serialization: bool,
+    pub protobuf: Option<Protobuf>,
+    pub google_services: bool,
+    pub firebase_performance: bool,
+    pub crashlytics: Option<Crashlytics>,
+    pub oss_licenses: bool,
+    pub baseline_profile: Option<BaselineProfile>,
+    pub coverage: Option<Coverage>,
+    pub roborazzi: bool,
+}
+
+#[derive(Debug)]
+pub struct Compose {
+    /// Relative to the project's root.
+    pub stability_files: Vec<String>,
+    pub metrics: Given<bool>,
+    pub reports: Given<bool>,
+}
+
+#[derive(Debug)]
+pub struct Hilt {
+    pub aggregate: bool,
+}
+
+#[derive(Debug)]
+pub struct Room {
+    /// Relative to the module's folder.
+    pub schema_directory: Option<String>,
+    pub generate_kotlin: bool,
+}
+
+#[derive(Debug)]
+pub struct Protobuf {
+    pub protoc: Library,
+    pub lite: bool,
+    pub kotlin: bool,
+}
+
+#[derive(Debug)]
+pub struct Crashlytics {
+    pub upload_mappings: Given<bool>,
+}
+
+#[derive(Debug)]
+pub struct BaselineProfile {
+    pub from: Option<String>,
+    pub automatic_generation: bool,
+    pub dex_layout_optimization: bool,
+    pub managed_devices: Vec<String>,
+    pub use_connected_devices: bool,
+}
+
+#[derive(Debug)]
+pub struct Coverage {
+    /// Build types.
+    pub measured_in: Vec<String>,
+    pub jacoco: Option<String>,
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Scope {
+    Main,
+    /// `src/test`.
+    Unit,
+    /// `src/androidTest`.
+    Device,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Bucket {
+    Api,
+    Implementation,
+    CompileOnly,
+    RuntimeOnly,
+    Ksp,
+}
+
+const BUCKETS: [(&str, Bucket); 5] = [
+    ("api", Bucket::Api),
+    ("implementation", Bucket::Implementation),
+    ("compileOnly", Bucket::CompileOnly),
+    ("runtimeOnly", Bucket::RuntimeOnly),
+    ("ksp", Bucket::Ksp),
+];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dependency {
+    pub scope: Scope,
+    pub bucket: Bucket,
+    /// The flavor or build type it is only for.
+    pub only: Option<String>,
+    pub on: On,
+    /// Group, and name or all of the group.
+    pub exclude: Vec<(String, Option<String>)>,
+    pub transitive: bool,
+    pub from: Place,
+    /// The feature that brings it, such as `hilt`, or `kotlin` for the standard library.
+    pub via: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum On {
+    /// A module by its path.
+    Module(String),
+    Library(Library),
+    Platform(Library),
+    /// A file relative to the module's folder.
+    File(String),
+}
+
+/// A line in a file of the project.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Place {
+    pub file: Arc<str>,
+    pub line: u32,
+}
+
+impl std::fmt::Display for Place {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{}:{}", self.file, self.line)
+    }
+}
+
+impl Dependency {
+    /// The configuration that Gradle has for it, such as `testDemoImplementation` or `kspTest`.
+    pub fn configuration(&self) -> String {
+        let bucket = BUCKETS.iter().find(|b| b.1 == self.bucket).map_or("", |b| b.0);
+        let scope = match self.scope {
+            Scope::Main => "",
+            Scope::Unit => "test",
+            Scope::Device => "androidTest",
+        };
+        let only = self.only.as_deref().unwrap_or("");
+        let parts = if self.bucket == Bucket::Ksp { ["ksp", scope, only] } else { [scope, only, bucket] };
+        let mut out = String::new();
+        for p in parts.into_iter().filter(|p| !p.is_empty()) {
+            if out.is_empty() { out.push_str(p) } else { out.push_str(&upper(p)) }
+        }
+        out
+    }
+}
+
+/// With its first letter large, as Gradle joins words.
+pub fn upper(word: &str) -> String {
+    let mut c = word.chars();
+    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    /// `demoDebug`.
+    pub name: String,
+    /// One per dimension.
+    pub flavors: Vec<String>,
+    pub build_type: String,
+}
+
+impl Module {
+    /// Every combination of flavors and build types; one without a name for a module without Android.
+    pub fn variants(&self) -> Vec<Variant> {
+        let Some(a) = &self.android else { return vec![Variant { name: String::new(), flavors: vec![], build_type: String::new() }] };
+        let mut all: Vec<Vec<String>> = vec![vec![]];
+        for d in a.dimensions() {
+            let names = || a.flavors.iter().filter(|f| f.dimension == d).map(|f| f.name.clone());
+            all = all.iter().flat_map(|v| names().map(move |n| [v.as_slice(), &[n]].concat())).collect();
+        }
+        let mut out = vec![];
+        for flavors in all {
+            for b in &a.build_types {
+                let name = flavors.iter().chain([&b.name]).fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) });
+                out.push(Variant { name, flavors: flavors.clone(), build_type: b.name.clone() });
+            }
+        }
+        out
+    }
+
+    /// The dependencies that count in a variant: those for all, and those for its flavors and its build type.
+    pub fn dependencies_in<'m>(&'m self, scope: Scope, v: &'m Variant) -> impl Iterator<Item = &'m Dependency> {
+        self.dependencies.iter().filter(move |d| {
+            d.scope == scope && d.only.as_ref().is_none_or(|o| *o == v.build_type || v.flavors.contains(o))
+        })
+    }
+}
+
+impl Android {
+    /// In the order in which the flavors first name them.
+    pub fn dimensions(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = vec![];
+        for f in &self.flavors {
+            if !out.contains(&f.dimension.as_str()) {
+                out.push(&f.dimension);
+            }
+        }
+        out
+    }
+}
+
+impl Project {
+    pub fn module(&self, path: &str) -> Option<&Module> {
+        self.modules.binary_search_by(|m| m.path.as_str().cmp(path)).ok().map(|i| &self.modules[i])
+    }
+}
+
+// Reading.
+
+/// The texts of a project, as they are on the disk or as an edit would leave them.
+#[derive(Clone)]
+pub struct Sources {
+    pub root: PathBuf,
+    pub project: Document,
+    pub modules: Vec<ModuleSource>,
+    pub catalog: Arc<Catalog>,
+}
+
+/// One module's file.
+#[derive(Clone)]
+pub struct ModuleSource {
+    pub path: String,
+    pub dir: String,
+    pub doc: Document,
+}
+
+/// Reads and evaluates a project. All errors of all files are reported at once, in the order of the files.
+pub fn load(root: &Path, given: &[(String, String)]) -> Result<Project, Vec<Diag>> {
+    let sources = Sources::read(root)?;
+    let outside = Outside::read(root, given).map_err(|m| vec![Diag { file: String::new(), line: 0, column: 0, message: m, hint: String::new() }])?;
+    let e = Evaluated::new(&sources);
+    let mut project = e.project()?;
+    project.outside = outside;
+    Ok(project)
+}
+
+fn io(file: &str, e: std::io::Error) -> Diag {
+    Diag { file: file.into(), line: 1, column: 1, message: format!("cannot read it: {e}"), hint: String::new() }
+}
+
+impl Sources {
+    pub fn read(root: &Path) -> Result<Sources, Vec<Diag>> {
+        let read = |file: &str| std::fs::read(root.join(file)).map_err(|e| io(file, e)).and_then(|b| {
+            String::from_utf8(b).map_err(|_| io(file, std::io::Error::other("it is not UTF-8 text")))
+        });
+        let text = read(FILE).map_err(|mut d| {
+            d.hint = "the folder of a project has a kiln.xdl with `project { ... }`".into();
+            vec![d]
+        })?;
+        let catalog = match read(catalog::FILE) {
+            Ok(t) => Some(t),
+            Err(_) if !root.join(catalog::FILE).exists() => None,
+            Err(d) => return Err(vec![d]),
+        };
+        let mut dirs = vec![];
+        folders(root, "", &mut dirs).map_err(|d| vec![d])?;
+        if let Ok(p) = parse(FILE, text.clone()) {
+            // A folder that is named, but in a place that is not looked into.
+            dirs.extend(named_folders(&p).into_iter().map(|n| n.1).filter(|d| !dirs.contains(d)).collect::<Vec<_>>());
+        }
+        let files = spread(&dirs, |d| read(&format!("{d}/{FILE}")).map(|t| (d.clone(), t))).into_iter().collect::<Result<Vec<_>, _>>();
+        Sources::parse(root, text, catalog.as_deref(), files.map_err(|d| vec![d])?)
+    }
+
+    /// From texts: the project file, the version catalog, and per folder the file of a module.
+    pub fn parse(root: &Path, project: String, catalog: Option<&str>, files: Vec<(String, String)>) -> Result<Sources, Vec<Diag>> {
+        let mut errors = vec![];
+        let project = parse(FILE, project).map_err(|d| vec![d])?;
+        let catalog = catalog.map_or(Ok(Catalog::default()), |t| Catalog::parse(catalog::FILE, t)).map_err(|d| vec![d])?;
+        let named = named_folders(&project);
+        let mut modules = vec![];
+        let docs = spread(&files, |(dir, text)| parse(&format!("{dir}/{FILE}"), text.clone()));
+        for ((dir, _), doc) in files.into_iter().zip(docs) {
+            let path = named.iter().find(|n| n.1 == dir).map_or_else(|| dir.replace('/', ":"), |n| n.0.replace('.', ":"));
+            match doc {
+                Ok(doc) => modules.push(ModuleSource { path: format!(":{path}"), dir, doc }),
+                Err(d) => errors.push(d),
+            }
+        }
+        modules.sort_by(|a, b| a.path.cmp(&b.path));
+        if !errors.is_empty() {
+            errors.sort();
+            return Err(errors);
+        }
+        Ok(Sources { root: root.into(), project, modules, catalog: Arc::new(catalog) })
+    }
+
+    /// A module by `:core:data`, `:projects.core.data` or its folder.
+    pub fn find(&self, name: &str) -> Option<usize> {
+        let path = match name.strip_prefix(":projects.") {
+            Some(p) => format!(":{}", p.replace('.', ":")),
+            None => name.to_string(),
+        };
+        self.modules.iter().position(|m| m.path == path || m.dir == name || m.doc.file == name)
+    }
+}
+
+/// `modules [name: "folder"]` of the project file, read before anything is checked.
+fn named_folders(project: &Document) -> Vec<(String, String)> {
+    let Some(Kind::Map(m)) = project.blocks.first().and_then(|b| b.get("modules")).map(|p| &p.value.kind) else { return vec![] };
+    let text = |v: &Value| match &v.kind {
+        Kind::Str(s) | Kind::Ident(s) => Some(s.trim_matches('/').to_string()),
+        _ => None,
+    };
+    m.iter().filter_map(|e| Some((text(&e.key)?, text(&e.value)?))).collect()
+}
+
+/// Every folder below the root with a build file. What tools write and what holds sources is not looked into.
+fn folders(root: &Path, dir: &str, out: &mut Vec<String>) -> Result<(), Diag> {
+    let here = if dir.is_empty() { root.to_path_buf() } else { root.join(dir) };
+    for e in std::fs::read_dir(&here).map_err(|e| io(dir, e))? {
+        let e = e.map_err(|e| io(dir, e))?;
+        let name = e.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == FILE && !dir.is_empty() {
+            out.push(dir.into());
+        }
+        if name.starts_with('.') || matches!(name, "src" | "build" | "node_modules") || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        folders(root, &if dir.is_empty() { name.to_string() } else { format!("{dir}/{name}") }, out)?;
+    }
+    Ok(())
+}
+
+/// `f` of each, in order. With many modules, on several cores: they do not need each other.
+fn spread<'t, T: Sync, R: Send>(all: &'t [T], f: impl Fn(&'t T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(all.len() / 32).min(8);
+    if threads < 2 {
+        return all.iter().map(f).collect();
+    }
+    std::thread::scope(|s| {
+        let parts: Vec<_> = all.chunks(all.len().div_ceil(threads)).map(|part| s.spawn({ let f = &f; move || part.iter().map(f).collect::<Vec<R>>() })).collect();
+        parts.into_iter().flat_map(|p| p.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    })
+}
+
+// Evaluating.
+
+/// The values in effect of every module, and what is wrong with them.
+pub struct Evaluated<'a> {
+    pub s: &'static Schema,
+    pub sources: &'a Sources,
+    pub rules: Rules<'a>,
+    pub project: Option<Rec<'a>>,
+    /// As in `Sources::modules`; none when even the kind of the module is unclear.
+    pub modules: Vec<Option<(Rec<'a>, Option<usize>)>>,
+    pub errors: Vec<Diag>,
+}
+
+impl<'a> Evaluated<'a> {
+    pub fn new(sources: &'a Sources) -> Evaluated<'a> {
+        let s = Schema::kiln();
+        let mut errors = vec![];
+        let none = Rules::none(s);
+        let mut project = None;
+        if let Some((root, _)) = check(s, &none, &sources.project, true, &mut errors) {
+            if &*s.scopes[root].block == "project" {
+                let mut m = Merge::new(s, &none, &sources.project);
+                project = Some(m.root(root, None, &sources.project.blocks[0]));
+                errors.append(&mut m.errors);
+            } else {
+                let at = sources.project.blocks[0].span.start;
+                errors.push(sources.project.error(at, "the kiln.xdl at the top describes the project, not a module", "write `project { name \"...\" }` here and move the module into a folder"));
+            }
+        }
+        let rules = Rules::read(s, &sources.project, true, &mut errors);
+        // What a wrong rule says about every module would only repeat its error.
+        let usable = errors.is_empty();
+        let each = spread(&sources.modules, |m| {
+            let mut found = vec![];
+            let rec = check(s, &rules, &m.doc, true, &mut found).and_then(|(root, preset)| {
+                let b = &m.doc.blocks[0];
+                if &*s.scopes[root].block == "project" {
+                    found.push(m.doc.error(b.span.start, "a project stands in the folder at the top only", "write the kind of the module, such as `androidLibrary { ... }`"));
+                    return None;
+                }
+                let mut merge = Merge::new(s, &rules, &m.doc);
+                let rec = merge.root(root, preset, b);
+                found.append(&mut merge.errors);
+                Some((rec, preset))
+            });
+            (rec, found)
+        });
+        let mut modules = Vec::with_capacity(each.len());
+        for (rec, mut found) in each {
+            if usable || rec.is_some() {
+                errors.append(&mut found);
+            }
+            modules.push(rec);
+        }
+        errors.sort();
+        errors.dedup();
+        Evaluated { s, sources, rules, project, modules, errors }
+    }
+
+    /// The file and line of an origin; `doc` is the module's own file.
+    pub fn place(&self, doc: &'a Document, at: Origin) -> (&'a str, u32) {
+        let doc = match at.by {
+            By::File => doc,
+            By::Schema => return ("kiln.xdls", self.s.doc.at(at.pos).0),
+            _ => &self.sources.project,
+        };
+        (&doc.file, doc.at(at.pos).0)
+    }
+
+    /// The plain structs, or every error there is.
+    pub fn project(&self) -> Result<Project, Vec<Diag>> {
+        let mut errors = self.errors.clone();
+        let Some(rec) = self.project.as_ref().filter(|_| errors.is_empty()) else { return Err(errors) };
+        let own: Arc<str> = Arc::from(FILE);
+        let mut b = Build { e: self, doc: &self.sources.project, file: own.clone(), own: own.clone(), errors: vec![] };
+        let p = b.see(rec);
+        let tools = b.rec(p, "tools");
+        let mut project = Project {
+            root: self.sources.root.clone(),
+            name: b.text(p, "name").unwrap_or_default(),
+            repositories: b.repositories(p),
+            default_variant: b.text(p, "defaultVariant"),
+            kotlin_version: tools.and_then(|t| b.version(t, "kotlin")).unwrap_or_default(),
+            ksp_version: tools.and_then(|t| b.version(t, "ksp")),
+            android_build_tools: tools.and_then(|t| b.text(t, "androidBuildTools")),
+            modules: Vec::with_capacity(self.modules.len()),
+            outside: Outside::default(),
+        };
+        errors.append(&mut b.errors);
+        let numbers: Vec<usize> = (0..self.modules.len()).collect();
+        let built = spread(&numbers, |&i| {
+            let (m, (rec, preset)) = (&self.sources.modules[i], self.modules[i].as_ref()?);
+            let mut b = Build { e: self, doc: &m.doc, file: Arc::from(m.doc.file.as_str()), own: own.clone(), errors: vec![] };
+            let module = b.module(m, rec, preset.map(|p| self.rules.presets[p].name), &project.kotlin_version);
+            Some((module, b.errors))
+        });
+        for (module, mut found) in built.into_iter().flatten() {
+            project.modules.push(module);
+            errors.append(&mut found);
+        }
+        if let (Some(v), Some(i)) = (&project.default_variant, b.get(p, "defaultVariant")) {
+            let mut names: Vec<String> = project.modules.iter().flat_map(|m| m.variants()).map(|v| v.name).collect();
+            names.sort();
+            names.dedup();
+            if !names.contains(v) {
+                b.error(i.at, format!("no module has the variant '{v}'{}", mean(v, &names)), "a variant is named after its flavors and its build type, such as demoDebug");
+            }
+        }
+        errors.append(&mut b.errors);
+        errors.extend(crate::relations::check(&project));
+        if errors.is_empty() {
+            return Ok(project);
+        }
+        errors.sort();
+        errors.dedup();
+        Err(errors)
+    }
+}
+
+/// A block in effect, while it is turned into a struct.
+#[derive(Clone, Copy)]
+struct See<'e, 'a>(&'e Rec<'a>);
+
+struct Build<'e, 'a> {
+    e: &'e Evaluated<'a>,
+    /// The file of the module at hand.
+    doc: &'a Document,
+    /// Its name, and that of the project file, shared by all that points there.
+    file: Arc<str>,
+    own: Arc<str>,
+    errors: Vec<Diag>,
+}
+
+impl<'e, 'a> Build<'e, 'a> {
+    fn see(&self, r: &'e Rec<'a>) -> See<'e, 'a> {
+        See(r)
+    }
+
+    fn get(&self, r: See<'e, 'a>, name: &str) -> Option<&'e Item<'a>> {
+        debug_assert!(self.e.s.scopes[r.0.scope].props.iter().any(|p| &*p.name == name), "{} has no {name}", self.e.s.scopes[r.0.scope].name);
+        r.0.get(self.e.s, name)
+    }
+
+    fn error(&mut self, at: Origin, message: impl Into<String>, hint: impl Into<String>) {
+        let doc = if at.by == By::File { self.doc } else { &self.e.sources.project };
+        self.errors.push(doc.error(at.pos, message, hint));
+    }
+
+    fn at(&self, at: Origin) -> Place {
+        let (file, line) = self.e.place(self.doc, at);
+        let file = match at.by {
+            By::File => self.file.clone(),
+            By::Schema => Arc::from(file),
+            _ => self.own.clone(),
+        };
+        Place { file, line }
+    }
+
+    fn one(&self, r: See<'e, 'a>, name: &str) -> Option<&'a Kind> {
+        match &self.get(r, name)?.val {
+            Val::One(v) => Some(&v.kind),
+            _ => None,
+        }
+    }
+
+    fn text(&self, r: See<'e, 'a>, name: &str) -> Option<String> {
+        match self.one(r, name)? {
+            Kind::Str(s) | Kind::Sym(s) => Some(s.to_string()),
+            _ => None,
+        }
+    }
+
+    fn int(&self, r: See<'e, 'a>, name: &str) -> Option<i64> {
+        match self.one(r, name)? {
+            Kind::Int(i) => Some(*i),
+            _ => None,
+        }
+    }
+
+    fn flag(&self, r: See<'e, 'a>, name: &str) -> bool {
+        matches!(self.one(r, name), Some(Kind::Bool(true)))
+    }
+
+    fn items(&self, r: See<'e, 'a>, name: &str) -> &'e [Item<'a>] {
+        match self.get(r, name).map(|i| &i.val) {
+            Some(Val::List { items, .. }) => items,
+            _ => &[],
+        }
+    }
+
+    fn texts(&self, r: See<'e, 'a>, name: &str) -> Vec<String> {
+        self.items(r, name).iter().filter_map(text_of).collect()
+    }
+
+    fn rec(&self, r: See<'e, 'a>, name: &str) -> Option<See<'e, 'a>> {
+        match &self.get(r, name)?.val {
+            Val::Rec(r) => Some(See(r)),
+            _ => None,
+        }
+    }
+
+    fn map(&self, r: See<'e, 'a>, name: &str) -> impl Iterator<Item = (String, &'e Item<'a>)> {
+        let entries: &'e [_] = match self.get(r, name).map(|i| &i.val) {
+            Some(Val::Map { entries, .. }) => entries,
+            _ => &[],
+        };
+        entries.iter().map(|(k, v)| (plain(k), v))
+    }
+
+    fn source(&self, i: &Item<'a>) -> Option<Source> {
+        let Val::Rec(r) = &i.val else { return None };
+        let kinds = [("localProperty", SourceKind::LocalProperty), ("property", SourceKind::Property), ("env", SourceKind::Environment)];
+        let (kind, name) = kinds.iter().find_map(|(p, k)| r.get(self.e.s, p).map(|n| (*k, n)))?;
+        let otherwise = r.get(self.e.s, "otherwise").and_then(|o| if let Val::One(v) = &o.val { Some(plain(v)) } else { None });
+        Some(Source { kind, name: text_of(name)?, otherwise, at: self.at(i.at).to_string() })
+    }
+
+    fn given<T>(&self, r: See<'e, 'a>, name: &str, here: impl Fn(&Kind) -> Option<T>) -> Option<Given<T>> {
+        let i = self.get(r, name)?;
+        match &i.val {
+            Val::One(v) => here(&v.kind).map(Given::Here),
+            _ => self.source(i).map(Given::From),
+        }
+    }
+
+    fn switch(&self, r: See<'e, 'a>, name: &str) -> Option<Given<bool>> {
+        self.given(r, name, |k| if let Kind::Bool(b) = k { Some(*b) } else { None })
+    }
+
+    fn given_text(&self, r: See<'e, 'a>, name: &str) -> Option<Given<String>> {
+        self.given(r, name, |k| if let Kind::Str(s) = k { Some(s.to_string()) } else { None })
+    }
+
+    fn version(&mut self, r: See<'e, 'a>, name: &str) -> Option<String> {
+        let i = self.get(r, name)?;
+        match self.one(r, name)? {
+            Kind::Str(s) => Some(s.to_string()),
+            Kind::Sym(s) => {
+                let found = match s.strip_prefix("libs.versions.") {
+                    Some(n) => self.e.sources.catalog.version(n).map(String::from),
+                    None => Err(format!(":{s} is not a version")),
+                };
+                found.map_err(|m| self.error(i.at, m, "a version is \"1.2.3\" or :libs.versions.name")).ok()
+            }
+            _ => None,
+        }
+    }
+
+    fn repositories(&mut self, r: See<'e, 'a>) -> Vec<Repository> {
+        let all = self.items(r, "repositories").iter().filter_map(|i| match &i.val {
+            Val::One(Value { kind: Kind::Sym(s), .. }) => Some(match &**s {
+                "google" => Repository::Google,
+                "mavenCentral" => Repository::MavenCentral,
+                _ => Repository::GradlePluginPortal,
+            }),
+            _ => text_of(i).map(Repository::Url),
+        });
+        all.collect()
+    }
+
+    /// `:projects.core.data` or, for a value that must be one, an error.
+    fn module_named(&mut self, name: &str, at: Origin) -> Option<String> {
+        let Some(p) = name.strip_prefix("projects.") else {
+            self.error(at, format!(":{name} is not a module"), "a module is written :projects.folder.folder");
+            return None;
+        };
+        let path = format!(":{}", p.replace('.', ":"));
+        let modules = &self.e.sources.modules;
+        if modules.binary_search_by(|m| m.path.as_str().cmp(&path)).is_ok() {
+            return Some(path);
+        }
+        // Gradle writes `data-test` as `dataTest`; people coming from there will too.
+        let shown = |m: &ModuleSource| format!(":projects{}", m.path.replace(':', "."));
+        let camel = |s: &str| s.replace(['-', '_'], "").to_lowercase();
+        let hint = match modules.iter().find(|m| camel(&shown(m)) == camel(&format!(":{name}"))) {
+            Some(m) => format!("; did you mean '{}'?", shown(m)),
+            None => mean(&format!(":{name}"), modules.iter().map(shown)),
+        };
+        let dir = p.replace('.', "/");
+        self.error(at, format!("there is no module :{name}{hint}"), format!("a module is a folder with a {FILE}, here {dir}/{FILE}"));
+        None
+    }
+
+    fn module_in(&mut self, r: See<'e, 'a>, name: &str) -> Option<String> {
+        let at = self.get(r, name)?.at;
+        let text = self.text(r, name)?;
+        self.module_named(&text, at)
+    }
+
+    /// What a notation stands for; several things for a bundle.
+    fn notation(&mut self, v: &Value, at: Origin) -> Vec<On> {
+        match &v.kind {
+            Kind::Str(s) => match Library::parse(s) {
+                Some(l) => vec![On::Library(l)],
+                None => {
+                    self.error(at, format!("\"{s}\" is not a library"), "write \"group:name:version\", :libs.name or :projects.folder");
+                    vec![]
+                }
+            },
+            Kind::Sym(s) if s.starts_with("projects.") => self.module_named(s, at).map(On::Module).into_iter().collect(),
+            Kind::Sym(s) => {
+                let found = match s.strip_prefix("libs.") {
+                    Some(n) => self.e.sources.catalog.libraries(n).map(|l| l.iter().cloned().map(On::Library).collect()),
+                    None => Err(format!(":{s} is neither a library nor a module")),
+                };
+                found.unwrap_or_else(|m| {
+                    self.error(at, m, "a library is :libs.name, a module is :projects.folder");
+                    vec![]
+                })
+            }
+            _ => vec![],
+        }
+    }
+
+    fn library(&mut self, r: See<'e, 'a>, name: &str) -> Option<Library> {
+        let i = self.get(r, name)?;
+        let found = match &i.val {
+            Val::One(v) => self.notation(v, i.at),
+            _ => vec![],
+        };
+        match &found[..] {
+            [On::Library(l)] => Some(l.clone()),
+            [] if matches!(i.val, Val::One(_)) => None,
+            _ => {
+                self.error(i.at, format!("'{name}' takes one library"), "write :libs.name or \"group:name:version\"");
+                None
+            }
+        }
+    }
+
+    fn dependencies(&mut self, r: See<'e, 'a>, prop: &str, scope: Scope, only: Option<&str>, via: Option<&'static str>, out: &mut Vec<Dependency>) {
+        let Some(d) = self.rec(r, prop) else { return };
+        for (name, bucket) in BUCKETS {
+            for i in self.items(d, name) {
+                let mut add = |b: &mut Self, on: On, exclude: Vec<(String, Option<String>)>, transitive| {
+                    let new = Dependency { scope, bucket, only: only.map(Into::into), on, exclude, transitive, from: b.at(i.at), via };
+                    // A feature and the module may name the same thing; it counts once.
+                    let same = |o: &Dependency| (o.scope, o.bucket, &o.only, &o.on, &o.exclude, o.transitive) == (new.scope, new.bucket, &new.only, &new.on, &new.exclude, new.transitive);
+                    if !out.iter().any(same) {
+                        out.push(new);
+                    }
+                };
+                let r = match &i.val {
+                    Val::One(v) => {
+                        for on in self.notation(v, i.at) {
+                            add(self, on, vec![], true);
+                        }
+                        continue;
+                    }
+                    Val::Rec(r) => See(r),
+                    _ => continue,
+                };
+                match &*self.e.s.scopes[r.0.scope].name {
+                    "Platform" => {
+                        if let Some(l) = self.library(r, "platform") {
+                            add(self, On::Platform(l), vec![], true);
+                        }
+                    }
+                    "Files" => {
+                        for f in self.texts(r, "files") {
+                            add(self, On::File(f), vec![], true);
+                        }
+                    }
+                    _ => {
+                        let mut exclude = vec![];
+                        for (x, e) in self.texts(r, "exclude").into_iter().zip(self.items(r, "exclude")) {
+                            let (group, name) = x.split_once(':').map_or((x.as_str(), None), |(g, n)| (g, Some(n)));
+                            if group.is_empty() || name.is_some_and(|n| n.is_empty() || n.contains(':')) {
+                                self.error(e.at, format!("\"{x}\" does not name what to leave out"), "write \"group:name\", or \"group\" for all of a group");
+                            }
+                            exclude.push((group.to_string(), name.map(Into::into)));
+                        }
+                        let transitive = self.flag(r, "transitive");
+                        let Some(Val::One(v)) = self.get(r, "library").map(|i| &i.val) else { continue };
+                        for on in self.notation(v, i.at) {
+                            add(self, on, exclude.clone(), transitive);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `dependencies` and `testDependencies` of a block.
+    fn all_dependencies(&mut self, r: See<'e, 'a>, only: Option<&str>, via: Option<&'static str>, out: &mut Vec<Dependency>) {
+        self.dependencies(r, "dependencies", Scope::Main, only, via, out);
+        if let Some(t) = self.rec(r, "testDependencies") {
+            self.dependencies(t, "unit", Scope::Unit, only, via, out);
+            self.dependencies(t, "device", Scope::Device, only, via, out);
+        }
+    }
+
+    fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, kotlin: &str) -> Module {
+        let r = self.see(rec);
+        let kind = match &*self.e.s.scopes[rec.scope].block {
+            "androidApplication" => ModuleKind::AndroidApplication,
+            "androidLibrary" => ModuleKind::AndroidLibrary,
+            "androidTest" => ModuleKind::AndroidTest,
+            _ => ModuleKind::JvmLibrary,
+        };
+        let mut deps = vec![];
+        self.all_dependencies(r, None, None, &mut deps);
+        let android = (kind != ModuleKind::JvmLibrary).then(|| self.android(r, kind, &m.path, &mut deps));
+        let types = android.as_ref().map(|a| a.build_types.iter().map(|b| b.name.clone()).collect::<Vec<_>>());
+        for e in &rec.exts {
+            let (x, via): (_, &'static str) = (See(e), &self.e.s.scopes[e.scope].block);
+            if self.flag(x, "addLibraries") {
+                self.all_dependencies(x, None, Some(via), &mut deps);
+                for (name, i) in self.map(x, "buildTypes") {
+                    let Val::Rec(b) = &i.val else { continue };
+                    if let Some(types) = types.as_ref().filter(|t| !t.contains(&name)) {
+                        self.error(i.at, format!("there is no build type '{name}'{}", mean(&name, types)), "");
+                    }
+                    self.all_dependencies(See(b), Some(&name), Some(via), &mut deps);
+                }
+            }
+        }
+        // Kotlin's own library comes with the compiler, unless the module names it.
+        let stdlib = |d: &Dependency| matches!(&d.on, On::Library(l) if l.group == "org.jetbrains.kotlin" && l.name.starts_with("kotlin-stdlib"));
+        if !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {
+            let on = On::Library(Library { group: "org.jetbrains.kotlin".into(), name: "kotlin-stdlib".into(), version: Some(kotlin.into()) });
+            let from = self.at(Origin { by: By::File, pos: self.doc.blocks[0].span.start });
+            deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, exclude: vec![], transitive: true, from, via: Some("kotlin") });
+        }
+        if kind == ModuleKind::JvmLibrary {
+            let item = ["testing", "testDependencies"].into_iter().find_map(|p| self.rec(r, p).and_then(|t| self.get(t, "device")));
+            if let Some(i) = item {
+                self.error(i.at, format!("{} has no Android, so it has no tests on a device", m.path), "move this to `unit`, or put it into a rule for androidLibrary");
+            }
+        }
+        let kotlin = self.rec(r, "kotlin").map_or_else(Kotlin::default, |k| Kotlin {
+            opt_in: self.texts(k, "optIn"),
+            arguments: self.texts(k, "compilerArguments"),
+            warnings_as_errors: self.switch(k, "warningsAsErrors"),
+        });
+        let lint = match self.rec(r, "lint") {
+            Some(l) => Lint {
+                xml_report: self.flag(l, "xmlReport"),
+                sarif_report: self.flag(l, "sarifReport"),
+                check_dependencies: self.flag(l, "checkDependencies"),
+                disable: self.texts(l, "disable"),
+                publish: self.module_in(l, "publish"),
+            },
+            None => Lint::default(),
+        };
+        Module {
+            path: m.path.clone(),
+            dir: m.dir.clone(),
+            file: m.doc.file.clone(),
+            kind,
+            preset: preset.map(Into::into),
+            java: self.int(r, "java").unwrap_or_default(),
+            kotlin,
+            processor_options: self.map(r, "processorOptions").filter_map(|(k, v)| Some((k, text_of(v)?))).collect(),
+            dependencies: deps,
+            testing: self.testing(r),
+            lint,
+            android,
+            features: self.features(rec, types.as_deref()),
+        }
+    }
+
+    fn testing(&mut self, r: See<'e, 'a>) -> Testing {
+        let mut t = Testing::default();
+        let Some(r) = self.rec(r, "testing") else { return t };
+        if let Some(u) = self.rec(r, "unit") {
+            t.include_android_resources = self.flag(u, "includeAndroidResources");
+        }
+        if let Some(d) = self.rec(r, "device") {
+            t.runner = self.text(d, "runner");
+            t.animations_disabled = self.flag(d, "animationsDisabled");
+            for (name, i) in self.map(d, "managedDevices") {
+                let Val::Rec(m) = &i.val else { continue };
+                let m = See(m);
+                t.managed_devices.push(ManagedDevice {
+                    name,
+                    device: self.text(m, "device").unwrap_or_default(),
+                    api_level: self.int(m, "apiLevel").unwrap_or_default(),
+                    image: self.text(m, "image").unwrap_or_default(),
+                });
+            }
+        }
+        t
+    }
+
+    fn constants(&mut self, r: See<'e, 'a>) -> Vec<Constant> {
+        let mut out = vec![];
+        for (name, i) in self.map(r, "buildConfig") {
+            let (java_type, value) = match &i.val {
+                Val::One(v) => {
+                    let ty = match v.kind {
+                        Kind::Bool(_) => "boolean",
+                        Kind::Int(n) if i32::try_from(n).is_err() => "long",
+                        Kind::Int(_) => "int",
+                        _ => "String",
+                    };
+                    (ty.to_string(), ConstantValue::Plain(Given::Here(plain(v))))
+                }
+                Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "JavaConstant" => {
+                    (self.text(See(rec), "type").unwrap_or_default(), ConstantValue::Java(self.text(See(rec), "value").unwrap_or_default()))
+                }
+                Val::Rec(rec) => {
+                    let Some(source) = self.source(i) else { continue };
+                    // The type follows from what stands in for a missing value; without that it is text.
+                    let ty = match self.one(See(rec), "otherwise") {
+                        Some(Kind::Bool(_)) => "boolean",
+                        Some(Kind::Int(_)) => "int",
+                        _ => "String",
+                    };
+                    (ty.to_string(), ConstantValue::Plain(Given::From(source)))
+                }
+                _ => continue,
+            };
+            out.push(Constant { name, java_type, value });
+        }
+        out
+    }
+
+    fn android(&mut self, r: See<'e, 'a>, kind: ModuleKind, path: &str, deps: &mut Vec<Dependency>) -> Android {
+        let mut a = Android {
+            namespace: self.text(r, "namespace").unwrap_or_default(),
+            compile_sdk: self.int(r, "compileSdk").unwrap_or_default(),
+            min_sdk: self.int(r, "minSdk").unwrap_or_default(),
+            target_sdk: self.int(r, "targetSdk"),
+            desugaring: self.desugaring(r),
+            build_config: self.get(r, "buildConfig").is_some().then(|| self.constants(r)),
+            ..Android::default()
+        };
+        for (name, i) in self.map(r, "flavors") {
+            let Val::Rec(f) = &i.val else { continue };
+            let f = See(f);
+            let Some(dimension) = self.text(f, "dimension") else {
+                self.error(i.at, format!("flavor '{name}' has no dimension"), "write for example `dimension :contentType`");
+                continue;
+            };
+            self.all_dependencies(f, Some(&name), None, deps);
+            a.flavors.push(Flavor {
+                dimension,
+                application_id_suffix: self.text(f, "applicationIdSuffix"),
+                version_name_suffix: self.text(f, "versionNameSuffix"),
+                min_sdk: self.int(f, "minSdk"),
+                build_config: self.constants(f),
+                name,
+            });
+        }
+        a.build_types = self.build_types(r, deps);
+        for (name, i) in self.map(r, "missingDimensions") {
+            if let Val::List { items, .. } = &i.val {
+                a.missing_dimensions.push((name, items.iter().filter_map(text_of).collect()));
+            }
+        }
+        if let Some(p) = self.rec(r, "packaging") {
+            if let Some(x) = self.rec(p, "resources") {
+                a.packaging.resource_excludes = self.texts(x, "exclude");
+                a.packaging.resource_pick_first = self.texts(x, "pickFirst");
+                a.packaging.resource_merge = self.texts(x, "merge");
+            }
+            if let Some(x) = self.rec(p, "nativeLibraries") {
+                a.packaging.native_excludes = self.texts(x, "exclude");
+                a.packaging.native_pick_first = self.texts(x, "pickFirst");
+                a.packaging.compress_native = self.flag(x, "compressed");
+            }
+        }
+        for (name, i) in self.map(r, "signing") {
+            let Val::Rec(k) = &i.val else { continue };
+            let k = See(k);
+            let get = |n| self.given_text(k, n).unwrap_or(Given::Here(String::new()));
+            a.signing.push(SigningKey { store_file: get("storeFile"), store_password: get("storePassword"), key_alias: get("keyAlias"), key_password: get("keyPassword"), name });
+        }
+        for b in &a.build_types {
+            if let Some(k) = b.signing.as_ref().filter(|k| *k != "debug" && !a.signing.iter().any(|s| s.name == **k)) {
+                let names = a.signing.iter().map(|s| s.name.as_str()).chain(["debug"]);
+                let at = self.get(r, "buildTypes").map_or(r.0.at, |i| i.at);
+                let m = format!("build type '{}' is signed with ':{k}', which 'signing' does not have{}", b.name, mean(k, names));
+                self.error(at, m, "");
+            }
+        }
+        match kind {
+            ModuleKind::AndroidApplication => {
+                a.application_id = self.text(r, "applicationId");
+                a.version_code = self.given(r, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None });
+                a.version_name = self.given_text(r, "versionName");
+            }
+            ModuleKind::AndroidLibrary => {
+                a.resource_prefix = match self.one(r, "resourcePrefix") {
+                    Some(Kind::Sym(_)) => Some(prefix_from(path)),
+                    Some(Kind::Str(s)) => Some(s.to_string()),
+                    _ => None,
+                };
+                a.consumer_keep_rules = self.texts(r, "consumerKeepRules");
+            }
+            _ => {
+                a.tested_app = self.module_in(r, "app");
+                a.self_instrumenting = self.flag(r, "selfInstrumenting");
+            }
+        }
+        a
+    }
+
+    fn desugaring(&mut self, r: See<'e, 'a>) -> Option<Library> {
+        let i = self.get(r, "desugaring")?;
+        match &i.val {
+            Val::One(_) => self.library(r, "desugaring"),
+            Val::Rec(x) if &*self.e.s.scopes[x.scope].name == "Library" && x.get(self.e.s, "exclude").is_none() => self.library(See(x), "library"),
+            _ => {
+                self.error(i.at, "'desugaring' takes one library", "write :libs.name or \"group:name:version\"");
+                None
+            }
+        }
+    }
+
+    fn build_types(&mut self, r: See<'e, 'a>, deps: &mut Vec<Dependency>) -> Vec<BuildType> {
+        let written: Vec<(String, &'e Item<'a>)> = self.map(r, "buildTypes").collect();
+        let mut names: Vec<&str> = vec!["debug", "release"];
+        names.extend(written.iter().map(|w| w.0.as_str()).filter(|n| !matches!(*n, "debug" | "release")));
+        let mut done: Vec<BuildType> = vec![];
+        // One that starts from another comes after it, wherever it stands.
+        let mut open: Vec<&str> = names.clone();
+        while !open.is_empty() {
+            let before = open.len();
+            open.retain(|name| {
+                let item = written.iter().find(|w| w.0 == *name).map(|w| w.1);
+                let rec = item.and_then(|i| if let Val::Rec(x) = &i.val { Some(See(x)) } else { None });
+                let like = rec.and_then(|x| self.text(x, "like"));
+                let mut b = match &like {
+                    None => BuildType { debuggable: *name == "debug", signing: (*name == "debug").then(|| "debug".into()), ..BuildType::default() },
+                    Some(l) => match done.iter().find(|d| d.name == *l) {
+                        Some(d) => d.clone(),
+                        None if names.contains(&l.as_str()) => return true,
+                        None => {
+                            self.error(item.map_or(r.0.at, |i| i.at), format!("build type '{name}' is like ':{l}', which does not exist{}", mean(l, &names)), "");
+                            BuildType::default()
+                        }
+                    },
+                };
+                b.name = name.to_string();
+                if let Some(x) = rec {
+                    if self.get(x, "debuggable").is_some() {
+                        b.debuggable = self.flag(x, "debuggable");
+                    }
+                    b.minify = self.switch(x, "minify").or(b.minify);
+                    b.shrink_resources = self.switch(x, "shrinkResources").or(b.shrink_resources);
+                    if self.get(x, "keepRules").is_some() {
+                        b.keep_rules = self.items(x, "keepRules").iter().filter_map(keep_rules).collect();
+                    }
+                    b.application_id_suffix = self.text(x, "applicationIdSuffix").or(b.application_id_suffix);
+                    b.version_name_suffix = self.text(x, "versionNameSuffix").or(b.version_name_suffix);
+                    b.signing = self.text(x, "signing").or(b.signing);
+                    if self.get(x, "fallbacks").is_some() {
+                        b.fallbacks = self.texts(x, "fallbacks");
+                    }
+                    for c in self.constants(x) {
+                        b.build_config.retain(|o| o.name != c.name);
+                        b.build_config.push(c);
+                    }
+                    self.all_dependencies(x, Some(name), None, deps);
+                }
+                done.push(b);
+                false
+            });
+            if open.len() == before {
+                self.error(r.0.at, format!("the build types {} are like each other", open.join(", ")), "one of them must start from debug or release");
+                break;
+            }
+        }
+        done.sort_by_key(|b| names.iter().position(|n| *n == b.name));
+        done
+    }
+
+    fn features(&mut self, rec: &'e Rec<'a>, types: Option<&[String]>) -> Features {
+        let s = self.e.s;
+        let on = |name: &str| rec.ext(s, name).map(See);
+        let no = Given::Here(false);
+        if let (Some(x), Some(types)) = (on("coverage"), types) {
+            for i in self.items(x, "measuredIn") {
+                if let Some(name) = text_of(i).filter(|n| !types.contains(n)) {
+                    self.error(i.at, format!("there is no build type ':{name}'{}", mean(&name, types)), "");
+                }
+            }
+        }
+        if let Some(x) = on("baselineProfile") {
+            let devices: Vec<String> = self.rec(See(rec), "testing").and_then(|t| self.rec(t, "device")).map_or(vec![], |d| self.map(d, "managedDevices").map(|m| m.0).collect());
+            for i in self.items(x, "managedDevices") {
+                if let Some(name) = text_of(i).filter(|n| !devices.contains(n)) {
+                    self.error(i.at, format!("this module has no managed device \"{name}\"{}", mean(&name, &devices)), "describe it in `testing { device { managedDevices [...] } }`");
+                }
+            }
+        }
+        Features {
+            compose: on("compose").map(|x| Compose {
+                stability_files: self.texts(x, "stabilityFiles"),
+                metrics: self.switch(x, "metrics").unwrap_or(no.clone()),
+                reports: self.switch(x, "reports").unwrap_or(no.clone()),
+            }),
+            // A module without Android puts nothing together, so there is nothing to aggregate.
+            hilt: on("hilt").map(|x| Hilt { aggregate: &*s.scopes[x.0.scope].name == "HiltAndroid" && self.flag(x, "aggregate") }),
+            room: on("room").map(|x| Room { schema_directory: self.text(x, "schemaDirectory"), generate_kotlin: self.flag(x, "generateKotlin") }),
+            kotlin_serialization: on("kotlinSerialization").is_some(),
+            protobuf: on("protobuf").and_then(|x| Some(Protobuf { protoc: self.library(x, "protoc")?, lite: self.flag(x, "lite"), kotlin: self.flag(x, "kotlin") })),
+            google_services: on("googleServices").is_some(),
+            firebase_performance: on("firebasePerformance").is_some(),
+            crashlytics: on("crashlytics").map(|x| Crashlytics { upload_mappings: self.switch(x, "uploadMappings").unwrap_or(Given::Here(true)) }),
+            oss_licenses: on("ossLicenses").is_some(),
+            baseline_profile: on("baselineProfile").map(|x| BaselineProfile {
+                from: self.module_in(x, "from"),
+                automatic_generation: self.flag(x, "automaticGeneration"),
+                dex_layout_optimization: self.flag(x, "dexLayoutOptimization"),
+                managed_devices: self.texts(x, "managedDevices"),
+                use_connected_devices: self.flag(x, "useConnectedDevices"),
+            }),
+            coverage: on("coverage").map(|x| Coverage { measured_in: self.texts(x, "measuredIn"), jacoco: self.version(x, "jacoco"), exclude: self.texts(x, "exclude") }),
+            roborazzi: on("roborazzi").is_some(),
+        }
+    }
+}
+
+fn text_of(i: &Item) -> Option<String> {
+    match &i.val {
+        Val::One(Value { kind: Kind::Str(s) | Kind::Sym(s) | Kind::Ident(s), .. }) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn keep_rules(i: &Item) -> Option<KeepRules> {
+    match &i.val {
+        Val::One(Value { kind: Kind::Sym(s), .. }) if &**s == "android" => Some(KeepRules::Sdk("proguard-android.txt")),
+        Val::One(Value { kind: Kind::Sym(_), .. }) => Some(KeepRules::Sdk("proguard-android-optimize.txt")),
+        _ => text_of(i).map(KeepRules::File),
+    }
+}
+
+/// `:core:data-test` gives `core_data_test_`: the words of the path, each once.
+pub(crate) fn prefix_from(path: &str) -> String {
+    let mut words: Vec<&str> = vec![];
+    for w in path.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).skip(1) {
+        if !words.contains(&w) {
+            words.push(w);
+        }
+    }
+    words.join("_").to_lowercase() + "_"
+}

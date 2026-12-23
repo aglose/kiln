@@ -1,0 +1,192 @@
+//! Values that do not stand in the build files: `local.properties`, `gradle.properties`, `-P`, and the environment.
+//!
+//! They are looked up when a step needs them, not when the files are read: a password for the release must not stop a
+//! debug build. What was looked up is part of the step's inputs, so the core asks here and keeps the answer.
+
+use crate::eval::literal;
+use crate::syntax::{Kind, Value};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// A value that stands in the file, or the place it comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Given<T> {
+    Here(T),
+    From(Source),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Source {
+    pub kind: SourceKind,
+    pub name: String,
+    /// As text; none makes a missing value an error.
+    pub otherwise: Option<String>,
+    /// Where the build file says so, as `file:line`.
+    pub at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceKind {
+    LocalProperty,
+    Property,
+    Environment,
+}
+
+#[derive(Default, Debug)]
+pub struct Outside {
+    local: HashMap<String, String>,
+    properties: HashMap<String, String>,
+}
+
+impl Outside {
+    /// `given` is what the command says with `-P`; it wins over `gradle.properties`.
+    pub fn read(root: &Path, given: &[(String, String)]) -> Result<Outside, String> {
+        let file = |name: &str| match std::fs::read_to_string(root.join(name)) {
+            Ok(t) => Ok(properties(&t)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(e) => Err(format!("cannot read {name}: {e}")),
+        };
+        let mut o = Outside { local: file("local.properties")?, properties: file("gradle.properties")? };
+        o.properties.extend(given.iter().cloned());
+        Ok(o)
+    }
+
+    pub fn from_maps(local: HashMap<String, String>, properties: HashMap<String, String>) -> Outside {
+        Outside { local, properties }
+    }
+
+    pub fn look_up(&self, s: &Source) -> Result<String, String> {
+        let found = match s.kind {
+            SourceKind::LocalProperty => self.local.get(&s.name).cloned(),
+            SourceKind::Property => self.properties.get(&s.name).cloned(),
+            SourceKind::Environment => std::env::var(&s.name).ok(),
+        };
+        found.or_else(|| s.otherwise.clone()).ok_or_else(|| {
+            let (what, fix) = match s.kind {
+                SourceKind::LocalProperty => ("local.properties has no", format!("add `{}=...` to it", s.name)),
+                SourceKind::Property => ("there is no property", format!("give it with -P{}=... or in gradle.properties", s.name)),
+                SourceKind::Environment => ("there is no environment variable", "set it".to_string()),
+            };
+            format!("{}: {what} '{}'; {fix}, or write `otherwise` in the build file", s.at, s.name)
+        })
+    }
+
+    pub fn text(&self, g: &Given<String>) -> Result<String, String> {
+        match g {
+            Given::Here(t) => Ok(t.clone()),
+            Given::From(s) => self.look_up(s),
+        }
+    }
+
+    pub fn switch(&self, g: &Given<bool>) -> Result<bool, String> {
+        self.parsed(g, "'true' or 'false'")
+    }
+
+    pub fn number(&self, g: &Given<i64>) -> Result<i64, String> {
+        self.parsed(g, "a whole number")
+    }
+
+    fn parsed<T: Copy + std::str::FromStr>(&self, g: &Given<T>, what: &str) -> Result<T, String> {
+        match g {
+            Given::Here(t) => Ok(*t),
+            Given::From(s) => {
+                let text = self.look_up(s)?;
+                text.trim().parse().map_err(|_| format!("{}: '{}' is '{text}', which is not {what}", s.at, s.name))
+            }
+        }
+    }
+}
+
+/// The text of a literal, as `otherwise` gives it.
+pub(crate) fn plain(v: &Value) -> String {
+    match &v.kind {
+        Kind::Str(s) | Kind::Ident(s) => s.to_string(),
+        _ => literal(v),
+    }
+}
+
+/// Java's format for `*.properties`.
+pub fn properties(text: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut lines = text.lines();
+    while let Some(first) = lines.next() {
+        let mut line = first.trim_start().to_string();
+        if line.is_empty() || line.starts_with(['#', '!']) {
+            continue;
+        }
+        // An odd number of backslashes at the end continues the line.
+        while (line.len() - line.trim_end_matches('\\').len()) % 2 == 1 {
+            line.pop();
+            match lines.next() {
+                Some(l) => line.push_str(l.trim_start()),
+                None => break,
+            }
+        }
+        let mut escaped = false;
+        let end = line.char_indices().find(|&(_, c)| {
+            let end = !escaped && (c == '=' || c == ':' || c.is_whitespace());
+            escaped = c == '\\' && !escaped;
+            end
+        });
+        let end = end.map_or(line.len(), |(i, _)| i);
+        let value = line[end..].trim_start();
+        let value = value.strip_prefix(['=', ':']).unwrap_or(value).trim_start();
+        out.insert(unescape(&line[..end]), unescape(value));
+    }
+    out
+}
+
+fn unescape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut c = text.chars();
+    while let Some(x) = c.next() {
+        if x != '\\' {
+            out.push(x);
+            continue;
+        }
+        match c.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('f') => out.push('\u{c}'),
+            Some('u') => {
+                let hex: String = c.by_ref().take(4).collect();
+                out.push(u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32).unwrap_or('\u{fffd}'));
+            }
+            Some(x) => out.push(x),
+            None => {}
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn java_properties() {
+        let p = properties("# c\n a = b c \nkey\\ x:1\nurl=http\\://x\nlong=a\\\n   b\nempty\nu=\\u0041\nwin=C\\:\\\\sdk\n");
+        let get = |k: &str| p.get(k).map(String::as_str);
+        assert_eq!(get("a"), Some("b c "));
+        assert_eq!(get("key x"), Some("1"));
+        assert_eq!(get("url"), Some("http://x"));
+        assert_eq!(get("long"), Some("ab"));
+        assert_eq!(get("empty"), Some(""));
+        assert_eq!(get("u"), Some("A"));
+        assert_eq!(get("win"), Some("C:\\sdk"));
+        assert_eq!(p.len(), 7);
+    }
+
+    #[test]
+    fn lookups() {
+        let o = Outside::from_maps(HashMap::from([("a".into(), "1".into())]), HashMap::from([("b".into(), "maybe".into())]));
+        let from = |kind, name: &str, otherwise: Option<&str>| Source { kind, name: name.into(), otherwise: otherwise.map(Into::into), at: "app/kiln.xdl:3".into() };
+        assert_eq!(o.number(&Given::From(from(SourceKind::LocalProperty, "a", None))), Ok(1));
+        assert_eq!(o.switch(&Given::From(from(SourceKind::Property, "c", Some("true")))), Ok(true));
+        let e = o.switch(&Given::From(from(SourceKind::Property, "b", None))).unwrap_err();
+        assert_eq!(e, "app/kiln.xdl:3: 'b' is 'maybe', which is not 'true' or 'false'");
+        let e = o.look_up(&from(SourceKind::LocalProperty, "z", None)).unwrap_err();
+        assert_eq!(e, "app/kiln.xdl:3: local.properties has no 'z'; add `z=...` to it, or write `otherwise` in the build file");
+    }
+}

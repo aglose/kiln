@@ -5,3 +5,5 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"

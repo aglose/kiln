@@ -1,0 +1,65 @@
+[
+  { "file": "kiln.xdl", "why": "the lint convention plugin sets this for every module it is applied to; the model has no lint settings",
+    "ops": [
+      { "op": "set", "node": "defaults[Module].lint", "literal": "{ xmlReport true, sarifReport true, checkDependencies true, disable { append [\"GradleDependency\"] } }" }
+    ] },
+  { "file": "kiln.xdl", "why": "Gradle properties are read by the build scripts, and the model has only the result",
+    "ops": [
+      { "op": "set", "node": "defaults[Module].kotlin.warningsAsErrors", "literal": "{ property \"warningsAsErrors\", otherwise false }" },
+      { "op": "set", "node": "defaults[Compose].metrics", "literal": "{ property \"enableComposeCompilerMetrics\", otherwise false }" },
+      { "op": "set", "node": "defaults[Compose].reports", "literal": "{ property \"enableComposeCompilerReports\", otherwise false }" }
+    ] },
+  { "file": "kiln.xdl", "why": "the version of JaCoCo that the coverage convention plugin sets is not in the model",
+    "ops": [{ "op": "addElement", "node": "defaults", "literal": "Coverage { jacoco :libs.versions.jacoco }" }] },
+  { "file": "kiln.xdl", "why": "how tests run is not in the model: all modules with Android have the managed devices, apps and libraries switch animations off",
+    "ops": [
+      { "op": "addElement", "node": "defaults", "literal": "Android & Module { testing { device { managedDevices { put [pixel4api30aospatd: { device \"Pixel 4\", apiLevel 30, image \"aosp-atd\" }, pixel6api31aosp: { device \"Pixel 6\", apiLevel 31 }, pixelcapi30aospatd: { device \"Pixel C\", apiLevel 30, image \"aosp-atd\" }] } } } }" },
+      { "op": "set", "node": "defaults[androidApplication].testing.device.animationsDisabled", "literal": "true" },
+      { "op": "set", "node": "defaults[androidLibrary].testing.device", "literal": "{ animationsDisabled true, runner \"androidx.test.runner.AndroidJUnitRunner\" }" }
+    ] },
+  { "file": ":app", "why": "the release build's R8 rules, its signing, and the switch -PminifyWithR8 are not in the model",
+    "ops": [
+      { "op": "set", "node": "buildTypes[release].minify", "literal": "{ property \"minifyWithR8\", otherwise true }" },
+      { "op": "set", "node": "buildTypes[release].keepRules", "literal": "[:androidOptimize, \"proguard-rules.pro\"]" },
+      { "op": "set", "node": "buildTypes[release].signing", "literal": ":debug" }
+    ] },
+  { "file": ":app", "why": "settings of Gradle plugins, which the model does not have",
+    "ops": [
+      { "op": "set", "node": "crashlytics.uploadMappings", "literal": "false" },
+      { "op": "set", "node": "baselineProfile.automaticGeneration", "literal": "false" },
+      { "op": "set", "node": "baselineProfile.dexLayoutOptimization", "literal": "true" }
+    ] },
+  { "file": ":app", "why": "how tests run is not in the model",
+    "ops": [
+      { "op": "set", "node": "testing", "literal": "{ unit { includeAndroidResources true }, device { runner \"com.google.samples.apps.nowinandroid.core.testing.NiaTestRunner\" } }" }
+    ] },
+  { "file": ":app-nia-catalog", "why": "the model has neither the signing of a release nor how a missing dimension is filled",
+    "ops": [
+      { "op": "set", "node": "missingDimensions", "literal": "[contentType: [:demo]]" },
+      { "op": "set", "node": "buildTypes", "literal": "[release: { signing :debug }]" }
+    ] },
+  { "file": ":core:data", "why": "how tests run is not in the model", "ops": [{ "op": "set", "node": "testing.unit.includeAndroidResources", "literal": "true" }] },
+  { "file": ":core:designsystem", "why": "how tests run is not in the model", "ops": [{ "op": "set", "node": "testing.unit.includeAndroidResources", "literal": "true" }] },
+  { "file": ":feature:foryou:impl", "why": "how tests run is not in the model", "ops": [{ "op": "set", "node": "testing.unit.includeAndroidResources", "literal": "true" }] },
+  { "file": ":feature:interests:impl", "why": "how tests run is not in the model", "ops": [{ "op": "set", "node": "testing.unit.includeAndroidResources", "literal": "true" }] },
+  { "file": ":core:network", "why": "the field comes from local.properties and a script reads it; the model has only that the class exists",
+    "ops": [
+      { "op": "set", "node": "buildConfig[BACKEND_URL]", "literal": "{ localProperty \"BACKEND_URL\", otherwise \"http://example.com\" }" },
+      { "op": "set", "node": "testing.unit.includeAndroidResources", "literal": "true" }
+    ] },
+  { "file": ":core:datastore", "why": "the model has no R8 rules for users of a library", "ops": [{ "op": "set", "node": "consumerKeepRules", "literal": "[\"consumer-proguard-rules.pro\"]" }] },
+  { "file": ":sync:work", "why": "how tests run is not in the model",
+    "ops": [{ "op": "set", "node": "testing.device.runner", "literal": "\"com.google.samples.apps.nowinandroid.core.testing.NiaTestRunner\"" }] },
+  { "file": ":benchmarks", "why": "the model has no Android settings for a module that only tests; these are from its build script and the test convention plugin",
+    "ops": [
+      { "op": "set", "node": "namespace", "literal": "\"com.google.samples.apps.nowinandroid.benchmarks\"" },
+      { "op": "set", "node": "minSdk", "literal": "28" },
+      { "op": "set", "node": "targetSdk", "literal": "36" },
+      { "op": "set", "node": "buildConfig", "literal": "[APP_BUILD_TYPE_SUFFIX: \"\"]" },
+      { "op": "set", "node": "flavors", "literal": "[demo: { dimension :contentType, buildConfig [APP_FLAVOR_SUFFIX: \".demo\"] }, prod: { dimension :contentType, buildConfig [APP_FLAVOR_SUFFIX: \"\"] }]" },
+      { "op": "set", "node": "selfInstrumenting", "literal": "true" },
+      { "op": "set", "node": "baselineProfile", "literal": "{ managedDevices [\"pixel6Api33\"], useConnectedDevices false }" },
+      { "op": "set", "node": "testing.device.runner", "literal": "\"androidx.test.runner.AndroidJUnitRunner\"" },
+      { "op": "set", "node": "testing.device.managedDevices[pixel6Api33]", "literal": "{ device \"Pixel 6\", apiLevel 33 }" }
+    ] }
+]

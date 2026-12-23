@@ -57,7 +57,8 @@ public final class Worker {
     public static void main(String[] a) throws Exception {
         var real = System.out; System.setOut(System.err);   // whatever a compiler prints must not mix with the answers
         System.setProperty("kotlin.environment.keepalive", "true"); System.setProperty("java.awt.headless", "true");
-        Map<String, Step> steps = Map.of("kotlin", Kotlin::compile, "ksp", Ksp::run, "javac", Javac::run, "ping", (i, o, l) -> { });
+        Map<String, Step> steps = Map.ofEntries(Map.entry("kotlin", Kotlin::compile), Map.entry("snapshot", Kotlin::snapshot), Map.entry("changes", Names::changes), Map.entry("ksp", Ksp::run), Map.entry("javac", Javac::run), Map.entry("ping", (i, o, l) -> { }),
+            Map.entry("transform", Transform::run), Map.entry("dex", Dex::run), Map.entry("dex-merge", Tools.step("kiln.D8Tool$Merge", "d8")), Map.entry("global-synthetics", Tools.step("kiln.D8Tool$Globals", "d8")), Map.entry("l8", Tools.step("kiln.D8Tool$L8", "d8")), Map.entry("hilt-aggregate", Tools.step("kiln.Hilt", "tool")), Map.entry("manifest", Tools.step("kiln.Manifest", "tool")));
         var pool = Executors.newCachedThreadPool(r -> { var t = new Thread(null, r, "step", 64L << 20); t.setDaemon(true); return t; });
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8), 1 << 16);
         for (Msg q; (q = read(in)) != null; ) {

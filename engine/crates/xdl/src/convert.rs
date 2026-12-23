@@ -1,0 +1,788 @@
+//! Writes build files from what Gradle knows about a project (the JSON of `engine/import/model.init.gradle`).
+//!
+//! Every setting and every dependency becomes a fact: a path and a value. Then each fact goes to the most general
+//! place where it is true: a default for a trait, a kind of module or a feature; a preset, for what the modules with
+//! the same convention plugin share; and else the module's own file. The result says the same as the model, or a note
+//! says what is left out and why.
+
+use crate::catalog::{Catalog, Library};
+use crate::diag::Diag;
+use crate::edit::{element_type, rank, record, segments, Seg};
+use crate::eval::{literal, Scoped};
+use crate::format::lay_out;
+use crate::project::{upper, FILE};
+use crate::schema::{Schema, Ty};
+use crate::syntax::{quote, Value};
+use serde_json::Value as Json;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Converted {
+    /// Relative paths and texts, the project file first.
+    pub files: Vec<(String, String)>,
+    /// What the files do not say, and what a person should look at.
+    pub notes: Vec<String>,
+}
+
+/// Android's own exclude patterns, which every model repeats.
+pub(crate) const EXCLUDES: [&str; 32] = [
+    "/META-INF/LICENSE", "/META-INF/LICENSE.txt", "/META-INF/MANIFEST.MF", "/META-INF/**/MANIFEST.MF", "/META-INF/NOTICE",
+    "/META-INF/NOTICE.txt", "/META-INF/*.DSA", "/META-INF/*.EC", "/META-INF/*.SF", "/META-INF/*.RSA", "/META-INF/maven/**",
+    "/META-INF/proguard/*", "/META-INF/com.android.tools/**", "/NOTICE", "/NOTICE.txt", "/LICENSE.txt", "/LICENSE",
+    "**/.svn/**", "**/CVS/**", "**/SCCS/**", "**/.*/**", "**/.*", "**/*~", "**/thumbs.db", "**/picasa.ini",
+    "**/about.html", "**/package.html", "**/overview.html", "**/protobuf.meta", "**/_*", "**/_*/**", "**/*.kotlin_metadata",
+];
+pub(crate) const MERGES: [&str; 2] = ["/META-INF/services/**", "jacoco-agent.properties"];
+
+/// Arguments that the Android Gradle plugin adds by itself; they belong to the compile step, not to the build file.
+pub(crate) const PLUGIN_ARGUMENTS: [&str; 2] = ["-Xuse-inline-scopes-numbers", "-Xallow-unstable-dependencies"];
+
+/// What only the compile steps show.
+const COMPILER: [&str; 4] = ["kotlin.", "java", "compose.", "processorOptions"];
+
+/// The end of a plugin's class name, and Kiln's word for it. An empty word: it has no part in building the app.
+const PLUGINS: [(&str, &str); 24] = [
+    ("ComposeCompilerGradleSubplugin", "compose"),
+    ("HiltGradlePlugin", "hilt"),
+    ("RoomGradlePlugin", "room"),
+    ("SerializationGradleSubplugin", "kotlinSerialization"),
+    ("ProtobufPlugin", "protobuf"),
+    ("GoogleServicesPlugin", "googleServices"),
+    ("FirebasePerfPlugin", "firebasePerformance"),
+    ("CrashlyticsPlugin", "crashlytics"),
+    ("OssLicensesPlugin", "ossLicenses"),
+    ("BaselineProfileConsumerPlugin", "baselineProfile"),
+    ("BaselineProfileProducerPlugin", "baselineProfile"),
+    ("RoborazziPlugin", "roborazzi"),
+    ("BaselineProfileAppTargetPlugin", ""),
+    ("BaselineProfileWrapperPlugin", ""),
+    ("KspGradleSubplugin", ""),
+    ("KotlinBaseApiPlugin", ""),
+    ("KotlinPluginWrapper", ""),
+    ("KotlinAndroidPluginWrapper", ""),
+    ("ScriptingGradleSubplugin", ""),
+    ("ScriptingKotlinGradleSubplugin", ""),
+    ("OsDetectorPlugin", ""),
+    ("LintPlugin", ""),
+    ("SpotlessPlugin", "-"),
+    ("DependencyGuardPlugin", "-"),
+];
+
+/// Features whose libraries follow from their block: the head of the rule, the block, the start of the library that
+/// shows that a module takes them, and how the libraries start that can be the feature's own.
+const BRINGS: [(&str, &str, &str, &str); 4] = [
+    ("Compose", "compose", "androidx.compose:compose-bom", "androidx.compose"),
+    ("HiltAndroid", "hilt", "com.google.dagger:", "com.google.dagger:"),
+    ("HiltJvm", "hilt", "com.google.dagger:", "com.google.dagger:"),
+    ("Room", "room", "androidx.room:", "androidx.room:"),
+];
+
+/// `path` ends in a list for an element; the value is as the build file writes it.
+#[derive(Clone, PartialEq, Debug)]
+struct Fact {
+    path: String,
+    value: String,
+    element: bool,
+    /// For a dependency, "group:name:version".
+    library: String,
+}
+
+impl Fact {
+    fn one(path: impl Into<String>, value: impl Into<String>) -> Fact {
+        Fact { path: path.into(), value: value.into(), element: false, library: String::new() }
+    }
+
+    fn of(path: impl Into<String>, value: impl Into<String>) -> Fact {
+        Fact { path: path.into(), value: value.into(), element: true, library: String::new() }
+    }
+
+    fn feature(&self) -> bool {
+        self.value == "{}" && !self.path.contains(['.', '['])
+    }
+
+    fn dependency(&self) -> bool {
+        self.path.contains("ependencies.")
+    }
+}
+
+struct Module {
+    path: String,
+    dir: String,
+    /// `androidLibrary`.
+    kind: String,
+    /// The class names of plugins that the project writes itself.
+    conventions: BTreeSet<String>,
+    facts: Vec<Fact>,
+    /// The model has no compiler settings of it, so a default for them cannot be checked against it.
+    unknown: &'static [&'static str],
+}
+
+struct Rule {
+    head: String,
+    /// For a preset, what it is for.
+    on: Option<String>,
+    /// For a feature, its block; the facts are then relative to it.
+    feature: Option<String>,
+    modules: BTreeSet<usize>,
+    facts: Vec<Fact>,
+}
+
+/// `catalog` turns libraries into their names; without one they stay "group:name:version".
+pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
+    let mut notes = vec![];
+    let root = text(model, "root").unwrap_or_default();
+    let all = model["modules"].as_array().ok_or("the model has no list 'modules'")?;
+    let mut modules = vec![];
+    let mut idle = BTreeSet::new();
+    let known: BTreeMap<&str, &str> = all.iter().filter_map(|m| Some((m["path"].as_str()?, m["dir"].as_str()?))).collect();
+    for m in all {
+        if text(m, "kind").is_none_or(|k| k == "none") {
+            continue;
+        }
+        let names = Names { catalog, dirs: &known, root: &root };
+        modules.push(names.module(m, &mut notes, &mut idle)?);
+    }
+    let mut rules = defaults(&mut modules);
+    let first_preset = rules.len();
+    presets(&mut modules, &mut rules);
+    let s = Schema::kiln();
+
+    let mut project = String::from("project {\n");
+    project += &format!("name {}\n", quote(&text(model, "name").unwrap_or_else(|| "app".into())));
+    if let Some(v) = text(model, "variant").filter(|v| !v.is_empty()) {
+        project += &format!("defaultVariant {}\n", quote(&v));
+    }
+    let mut tools = vec![];
+    for (name, id) in [("kotlin", "org.jetbrains.kotlin"), ("ksp", "com.google.devtools.ksp")] {
+        let version = catalog.plugins.values().find(|p| p.0.starts_with(id)).and_then(|p| p.1.as_deref());
+        match (version, catalog.version(name)) {
+            (Some(v), Ok(w)) if v == w => tools.push(format!("{name} :libs.versions.{name}")),
+            (Some(v), _) => tools.push(format!("{name} {}", quote(v))),
+            _ => notes.push(format!("the version of {name} is not in the catalog; write it in `tools`")),
+        }
+    }
+    let build_tools: BTreeSet<String> = all.iter().filter_map(|m| text(&m["android"], "buildTools")).collect();
+    if let Some(v) = build_tools.last() {
+        tools.push(format!("androidBuildTools {}", quote(v)));
+    }
+    project += &format!("tools {{ {} }}\n", tools.join(", "));
+    let odd: Vec<_> = modules.iter().filter(|m| m.path[1..].replace(':', "/") != m.dir).collect();
+    if !odd.is_empty() {
+        let list: Vec<_> = odd.iter().map(|m| format!("{}: {}", quote(&m.path[1..].replace(':', ".")), quote(&m.dir))).collect();
+        project += &format!("modules [{}]\n", list.join(", "));
+    }
+    let body = |r: &Rule| -> Result<String, String> {
+        let scope = r.on.as_ref().unwrap_or(&r.head);
+        let id = s.scope(scope).or_else(|| s.root(scope)).ok_or_else(|| format!("the schema has no {scope}"))?;
+        Tree::of(&r.facts)?.block(s, &Scoped::of(s, id), &|_| true, true, "")
+    };
+    for (name, rules) in [("defaults", &rules[..first_preset]), ("presets", &rules[first_preset..])] {
+        if rules.is_empty() {
+            continue;
+        }
+        project += &format!("\n{name} [\n");
+        for r in rules {
+            match &r.on {
+                Some(on) => project += &format!("{}: {on} {},\n", r.head, body(r)?),
+                None => project += &format!("{} {},\n", r.head, body(r)?),
+            }
+        }
+        project += "]\n";
+    }
+    project += "}\n";
+    let tidy = |file: &str, text: &str| lay_out(file, text).map_err(|e: Diag| format!("{e}\nin the generated text:\n{text}"));
+    let mut files = vec![(FILE.to_string(), tidy(FILE, &project)?)];
+    for (i, m) in modules.iter().enumerate() {
+        let preset = rules[first_preset..].iter().find(|r| r.modules.contains(&i));
+        let root = s.root(&m.kind).ok_or_else(|| format!("{}: the schema has no kind {}", m.path, m.kind))?;
+        // A list that a rule also adds to must add as well, not replace.
+        let given: BTreeSet<String> = rules.iter().filter(|r| applies(r, i, m)).flat_map(|r| r.facts.iter().map(move |f| full(r, f))).collect();
+        let shared = |p: &str| given.iter().any(|g| g == p || g.strip_prefix(p).is_some_and(|r| r.starts_with('[')));
+        let mut facts = m.facts.clone();
+        if !facts.iter().any(|f| f.path == "namespace") && m.kind.starts_with("android") {
+            notes.push(format!("{}: its namespace is not in the model; write it by hand", m.path));
+        }
+        facts.dedup();
+        let text = Tree::of(&facts)?.block(s, &Scoped::of(s, root), &shared, false, "")?;
+        let file = format!("{}/{FILE}", m.dir);
+        files.push((file.clone(), tidy(&file, &format!("{} {text}\n", preset.map_or(&m.kind, |p| &p.head)))?));
+    }
+    if !idle.is_empty() {
+        notes.push(format!("Kiln does not run {}: they check the project and do not build it", idle.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    notes.sort();
+    notes.dedup();
+    Ok(Converted { files, notes })
+}
+
+fn text(o: &Json, key: &str) -> Option<String> {
+    o.get(key)?.as_str().map(Into::into)
+}
+
+fn list<'j>(o: &'j Json, key: &str) -> impl Iterator<Item = &'j Json> {
+    o.get(key).and_then(Json::as_array).into_iter().flatten()
+}
+
+/// The path that a rule's fact has in a module.
+fn full(r: &Rule, f: &Fact) -> String {
+    r.feature.as_ref().map_or_else(|| f.path.clone(), |x| format!("{x}.{}", f.path))
+}
+
+fn applies(r: &Rule, i: usize, m: &Module) -> bool {
+    match (&r.feature, &r.on) {
+        // Also where the module takes nothing from it: the block is there, so the rule reaches it.
+        (Some(x), _) => m.facts.iter().any(|f| f.path == *x && f.feature()) && (r.head == "HiltJvm") == (r.head.starts_with("Hilt") && m.kind == "jvmLibrary"),
+        _ => r.modules.contains(&i),
+    }
+}
+
+// From the model to facts.
+
+struct Names<'m> {
+    catalog: &'m Catalog,
+    /// The folder of each module.
+    dirs: &'m BTreeMap<&'m str, &'m str>,
+    root: &'m str,
+}
+
+/// `testDemoImplementation` as `flavors[demo].testDependencies.unit.implementation`. None for one that a plugin uses
+/// for itself.
+fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Result<String, String>> {
+    let (bucket, rest) = if let Some(rest) = configuration.strip_prefix("ksp") {
+        if !rest.is_empty() && !rest.starts_with(|c: char| c.is_uppercase()) || rest.starts_with("Plugin") {
+            return None;
+        }
+        ("ksp", rest.to_string())
+    } else {
+        let bucket = ["api", "implementation", "compileOnly", "runtimeOnly"].into_iter().find(|b| {
+            configuration == *b || configuration.strip_suffix(&upper(b)).is_some_and(|r| !r.is_empty())
+        })?;
+        let rest = &configuration[..configuration.len() - bucket.len()];
+        // Hilt and others have configurations with such endings for themselves.
+        if rest.starts_with("hilt") || rest.starts_with("jacoco") {
+            return None;
+        }
+        (bucket, upper(rest))
+    };
+    let (scope, only) = if let Some(r) = rest.strip_prefix("AndroidTest") {
+        ("testDependencies.device", r)
+    } else if let Some(r) = rest.strip_prefix("Test") {
+        ("testDependencies.unit", r)
+    } else {
+        ("dependencies", rest.as_str())
+    };
+    if only.is_empty() {
+        return Some(Ok(format!("{scope}.{bucket}")));
+    }
+    for (map, names) in [("flavors", flavors), ("buildTypes", types)] {
+        if let Some(n) = names.iter().find(|n| upper(n) == only) {
+            return Some(Ok(format!("{map}[{n}].{scope}.{bucket}")));
+        }
+    }
+    Some(Err(format!("dependencies for '{configuration}' alone: Kiln has them per flavor or per build type")))
+}
+
+/// Configurations that belong to Gradle or a plugin, not to the build file.
+pub(crate) fn internal(configuration: &str) -> bool {
+    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "unified", "hiltAnno", "hiltComp", "protobufTools"];
+    starts.iter().any(|s| configuration.starts_with(s)) || configuration.ends_with("Classpath") || configuration.contains("CompilerPlugin")
+}
+
+impl Names<'_> {
+    fn library(&self, coordinates: &str) -> String {
+        let Some(l) = Library::parse(coordinates) else { return quote(coordinates) };
+        let same = self.catalog.names_of(&l.group, &l.name).filter(|(_, x)| x.version == l.version).map(|x| x.0);
+        same.min_by_key(|n| (n.len(), n.to_string())).map_or_else(|| quote(coordinates), |n| format!(":libs.{n}"))
+    }
+
+    fn dependency(&self, d: &Json) -> Result<String, String> {
+        if let Some(m) = text(d, "module") {
+            return self.dirs.contains_key(m.as_str()).then(|| format!(":projects{}", m.replace(':', "."))).ok_or(format!("no module {m}"));
+        }
+        if d.get("files").is_some() {
+            let files: Vec<_> = list(d, "files").filter_map(Json::as_str).map(|f| quote(self.relative(f))).collect();
+            return Ok(format!("{{ files [{}] }}", files.join(", ")));
+        }
+        let lib = self.library(&text(d, "lib").ok_or_else(|| format!("an unknown kind of dependency: {d}"))?);
+        if d["bom"] == true {
+            return Ok(format!("{{ platform {lib} }}"));
+        }
+        let exclude: Vec<_> = list(d, "exclude").filter_map(Json::as_str).map(quote).collect();
+        let transitive = d["transitive"] != false;
+        Ok(match (exclude.is_empty(), transitive) {
+            (true, true) => lib,
+            (false, true) => format!("{{ library {lib}, exclude [{}] }}", exclude.join(", ")),
+            (_, false) => format!("{{ library {lib}, transitive false }}"),
+        })
+    }
+
+    fn relative<'p>(&self, path: &'p str) -> &'p str {
+        path.strip_prefix(self.root).map_or(path, |p| p.trim_start_matches('/'))
+    }
+
+    fn module(&self, m: &Json, notes: &mut Vec<String>, idle: &mut BTreeSet<String>) -> Result<Module, String> {
+        let path = text(m, "path").ok_or("a module has no path")?;
+        let dir = text(m, "dir").ok_or("a module has no dir")?;
+        let kind = text(m, "kind").unwrap_or_default();
+        let a = &m["android"];
+        let k = &m["tasks"]["kotlin"];
+        let mut f: Vec<Fact> = vec![];
+        let mut note = |t: String| notes.push(format!("{path}: {t}"));
+
+        let mut features: BTreeSet<&str> = BTreeSet::new();
+        let mut conventions = BTreeSet::new();
+        for p in list(m, "plugins").filter_map(Json::as_str) {
+            let class = p.trim_end_matches("_Decorated").rsplit('.').next().unwrap_or(p);
+            if !p.contains('.') {
+                conventions.insert(class.to_string());
+            } else if !p.starts_with("org.gradle.") && !p.starts_with("com.android.") {
+                match PLUGINS.iter().find(|x| x.0 == class) {
+                    Some((_, "")) => {}
+                    Some((_, "-")) => {
+                        idle.insert(class.to_string());
+                    }
+                    Some((_, name)) => {
+                        features.insert(name);
+                    }
+                    None => note(format!("Kiln has no word for the plugin {class}")),
+                }
+            }
+        }
+
+        // Settings.
+        let mut one = |name: &str, v: Option<String>| f.extend(v.map(|v| Fact::one(name, v)));
+        let quoted = |o: &Json, key: &str| text(o, key).map(|t| quote(&t));
+        let number = |o: &Json, key: &str| o.get(key).and_then(Json::as_i64).map(|n| n.to_string());
+        one("applicationId", quoted(a, "applicationId"));
+        if kind == "androidApplication" {
+            one("versionCode", number(a, "versionCode"));
+            one("versionName", quoted(a, "versionName"));
+        }
+        one("namespace", quoted(a, "namespace"));
+        one("compileSdk", number(a, "compileSdk"));
+        one("minSdk", number(a, "minSdk"));
+        one("targetSdk", number(a, "targetSdk"));
+        let prefix = text(a, "resourcePrefix");
+        one("resourcePrefix", prefix.map(|p| if p == crate::project::prefix_from(&path) { ":fromModulePath".into() } else { quote(&p) }));
+        let java = text(&m["tasks"]["java"], "target").or_else(|| text(k, "jvmTarget"));
+        if let (Some(j), Some(t)) = (&java, text(k, "jvmTarget").filter(|t| Some(t) != java.as_ref())) {
+            note(format!("Java is compiled for {j} and Kotlin for {t}; Kiln has one version for both"));
+        }
+        one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
+        if a["features"]["buildConfig"] == true {
+            one("buildConfig", Some("[:]".into()));
+            note("it has a class BuildConfig, but the model does not say with which fields; write them by hand".into());
+        }
+        for x in ["resValues", "viewBinding", "dataBinding", "aidl"] {
+            if a["features"][x] == true {
+                note(format!("Kiln does not have the build feature {x} yet"));
+            }
+        }
+
+        // Flavors and build types.
+        let (mut flavors, mut types) = (vec![], vec![]);
+        for x in list(a, "flavors") {
+            let name = text(x, "name").unwrap_or_default();
+            let at = |p: &str| format!("flavors[{name}].{p}");
+            f.extend(text(x, "dimension").map(|d| Fact::one(at("dimension"), format!(":{d}"))));
+            f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
+            f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
+            flavors.push(name);
+        }
+        let mut measured = vec![];
+        for x in list(a, "buildTypes") {
+            let name = text(x, "name").unwrap_or_default();
+            types.push(name.clone());
+            if x["coverage"] == true {
+                measured.push(format!(":{name}"));
+            }
+            if features.contains("baselineProfile") && matches!(name.as_str(), "benchmarkRelease" | "nonMinifiedRelease") {
+                continue;
+            }
+            let at = |p: &str| format!("buildTypes[{name}].{p}");
+            if x["debuggable"] != (name == "debug") {
+                f.push(Fact::one(at("debuggable"), x["debuggable"].to_string()));
+            }
+            if x["minify"] == true {
+                f.push(Fact::one(at("minify"), "true"));
+            }
+            f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
+            for (what, v) in [("fields for BuildConfig", &x["buildConfigFields"]), ("resValues", &x["resValues"]), ("placeholders", &x["placeholders"])] {
+                if v.as_object().is_some_and(|o| !o.is_empty()) {
+                    note(format!("build type {name} has {what}; write them by hand"));
+                }
+            }
+        }
+
+        // Dependencies.
+        let kotlin = self.catalog.plugins.values().find(|p| p.0.starts_with("org.jetbrains.kotlin")).and_then(|p| p.1.clone()).unwrap_or_default();
+        let (mut protoc, mut lite, mut for_kotlin) = (None, false, false);
+        let mut deps: Vec<Fact> = vec![];
+        for (c, all) in m["declared"].as_object().into_iter().flatten() {
+            for d in all.as_array().into_iter().flatten() {
+                let lib = text(d, "lib").unwrap_or_default();
+                if c == "protobufToolsLocator_protoc" {
+                    protoc = Some(self.library(&lib));
+                }
+                if internal(c) {
+                    continue;
+                }
+                let value = self.dependency(d).map_err(|e| format!("{path}, {c}: {e}"))?;
+                let to_module = |name: &str| (c == name).then(|| value.clone());
+                if let Some(v) = to_module("coreLibraryDesugaring") {
+                    f.push(Fact::one("desugaring", v));
+                } else if let Some(v) = to_module("lintPublish") {
+                    f.push(Fact::one("lint.publish", v));
+                } else if let Some(v) = to_module("baselineProfile") {
+                    f.push(Fact::one("baselineProfile.from", v));
+                } else if let Some(v) = to_module("testedApks") {
+                    f.push(Fact::one("app", v));
+                } else if lib == format!("org.jetbrains.kotlin:kotlin-stdlib:{kotlin}") && c == "api" {
+                    // Its Gradle plugin adds it, and so does Kiln.
+                } else {
+                    if lib.starts_with("com.google.protobuf:") {
+                        lite |= lib.contains("lite");
+                        for_kotlin |= lib.contains("kotlin");
+                    }
+                    match place(c, &flavors, &types) {
+                        Some(Ok(p)) if deps.iter().any(|d| d.path == p && d.value == value) => note(format!("{value} is twice in {c}; once is enough")),
+                        Some(Ok(p)) => deps.push(Fact { library: lib, ..Fact::of(p, value) }),
+                        Some(Err(e)) => return Err(format!("{path}: {e}")),
+                        None => note(format!("the configuration {c} is not known: {value}")),
+                    }
+                }
+            }
+        }
+
+        // Features with their settings.
+        if kind == "jvmLibrary" && deps.iter().any(|d| d.path == "dependencies.ksp" && d.library.starts_with("com.google.dagger:hilt-compiler")) {
+            features.insert("hilt");
+        }
+        if !measured.is_empty() {
+            features.insert("coverage");
+        }
+        let uses_ksp = list(m, "plugins").filter_map(Json::as_str).any(|p| p.ends_with("KspGradleSubplugin"));
+        if uses_ksp && !deps.iter().any(|d| d.path.ends_with(".ksp")) {
+            note("it applies KSP, but has no code generator; Kiln does not run it".into());
+        }
+        f.extend(features.iter().map(|x| Fact::one(*x, "{}")));
+        if !measured.is_empty() && measured != [":debug"] {
+            f.push(Fact::one("coverage.measuredIn", format!("[{}]", measured.join(", "))));
+        }
+        for o in list(k, "pluginOptions").filter_map(Json::as_str) {
+            if let Some((_, file)) = o.split_once("stabilityConfigurationPath=") {
+                f.push(Fact::of("compose.stabilityFiles", quote(self.relative(file))));
+            }
+        }
+        for (name, v) in m["tasks"]["ksp"]["options"].as_object().into_iter().flatten() {
+            let v = v.as_str().unwrap_or_default();
+            match name.as_str() {
+                "room.internal.schemaInput" => {
+                    let file = self.relative(v);
+                    f.push(Fact::one("room.schemaDirectory", quote(file.strip_prefix(&dir).map_or(file, |p| p.trim_start_matches('/')))));
+                }
+                "room.generateKotlin" if v == "false" => f.push(Fact::one("room.generateKotlin", "false")),
+                n if n.starts_with("dagger.") && features.contains("hilt") || n.starts_with("room.") && features.contains("room") => {}
+                n => f.push(Fact::one(format!("processorOptions[{}]", quote(n)), quote(v))),
+            }
+        }
+        if features.contains("protobuf") {
+            match protoc {
+                Some(p) => f.push(Fact::one("protobuf.protoc", p)),
+                None => note("the version of protoc is not in the model; write it by hand".into()),
+            }
+            f.extend([("lite", lite), ("kotlin", for_kotlin)].into_iter().filter(|x| x.1).map(|x| Fact::one(format!("protobuf.{}", x.0), "true")));
+            note("whether protobuf generates the lite form and Kotlin is read from its library; check it".into());
+        }
+        for arg in list(k, "free").filter_map(Json::as_str) {
+            if let Some(name) = arg.strip_prefix("-opt-in=") {
+                f.push(Fact::of("kotlin.optIn", quote(name)));
+            } else if !PLUGIN_ARGUMENTS.contains(&arg) {
+                f.push(Fact::of("kotlin.compilerArguments", quote(arg)));
+            }
+        }
+        f.extend(list(k, "optIn").filter_map(Json::as_str).map(|n| Fact::of("kotlin.optIn", quote(n))));
+
+        // What goes into the APK.
+        let p = &a["packaging"];
+        for (key, to, own) in [("excludes", "exclude", &EXCLUDES[..]), ("pickFirsts", "pickFirst", &[]), ("merges", "merge", &MERGES)] {
+            let more = list(p, key).filter_map(Json::as_str).filter(|x| !own.contains(x));
+            f.extend(more.map(|x| Fact::of(format!("packaging.resources.{to}"), quote(x))));
+        }
+        if p["legacyJni"] == true {
+            f.push(Fact::one("packaging.nativeLibraries.compressed", "true"));
+        }
+        f.extend(deps);
+        let unknown: &'static [&'static str] = match (m.get("android").is_some_and(|a| a.is_object()) || kind == "jvmLibrary", k.is_object()) {
+            (true, true) => &[],
+            (true, false) => &COMPILER,
+            _ => &["kotlin.", "java", "compose.", "processorOptions", "compileSdk", "minSdk"],
+        };
+        if !unknown.is_empty() {
+            note("the model has no compiler settings of it; it gets what the other modules share".into());
+        }
+        Ok(Module { path, dir, kind, conventions, facts: f, unknown })
+    }
+}
+
+// Sharing.
+
+/// Whether a rule with this head can set the path. The parts of a feature are only for modules that have it.
+fn takes(head: &str, path: &str) -> bool {
+    let s = Schema::kiln();
+    let name = path.split(['.', '[']).next().unwrap_or(path);
+    s.scope(head).or_else(|| s.root(head)).is_some_and(|id| s.scopes[id].props.iter().any(|p| &*p.name == name))
+}
+
+/// The defaults that are true for all they reach; their facts leave the modules.
+fn defaults(modules: &mut [Module]) -> Vec<Rule> {
+    let which = |f: &dyn Fn(&Module) -> bool| -> BTreeSet<usize> { modules.iter().enumerate().filter(|m| f(m.1)).map(|m| m.0).collect() };
+    let rule = |head: &str, feature: Option<&str>, modules| Rule { head: head.into(), on: None, feature: feature.map(Into::into), modules, facts: vec![] };
+    let mut rules = vec![rule("Module", None, which(&|_| true)), rule("Android", None, which(&|m| m.kind.starts_with("android")))];
+    for kind in ["androidApplication", "androidLibrary", "androidTest", "jvmLibrary"] {
+        rules.push(rule(kind, None, which(&|m| m.kind == kind)));
+    }
+    rules.retain(|r| r.modules.len() > 1);
+    let kinds = rules.len();
+    for (head, block, library, _) in BRINGS {
+        // A module can have the compiler without the libraries; its block then says so.
+        let taken = which(&|m| {
+            (head != "HiltJvm" || m.kind == "jvmLibrary") && (head != "HiltAndroid" || m.kind != "jvmLibrary")
+                && m.facts.iter().any(|f| f.path == block && f.feature())
+                && m.facts.iter().any(|f| f.library.starts_with(library))
+        });
+        if !taken.is_empty() {
+            rules.push(rule(head, Some(block), taken));
+        }
+    }
+
+    // Values: what most have, from the general to the particular.
+    for r in rules[..kinds].iter_mut() {
+        let paths: Vec<String> = distinct(r.modules.iter().flat_map(|&i| modules[i].facts.iter().filter(|f| !f.element && !f.feature()).map(|f| f.path.clone())));
+        for p in paths.iter().filter(|p| !matches!(p.as_str(), "namespace" | "applicationId" | "app")) {
+            if !takes(&r.head, p) {
+                continue;
+            }
+            let of = |m: &Module| m.facts.iter().find(|f| f.path == *p).map(|f| f.value.clone());
+            let knows: Vec<&Module> = r.modules.iter().map(|&i| &modules[i]).filter(|m| !m.unknown.iter().any(|u| p.starts_with(u))).collect();
+            let values: Vec<String> = knows.iter().filter_map(|m| of(m)).collect();
+            if values.len() < knows.len() || values.len() < 2 {
+                continue;
+            }
+            let best = distinct(values.iter().cloned()).into_iter().max_by_key(|v| values.iter().filter(|w| *w == v).count()).unwrap_or_default();
+            if values.iter().filter(|v| **v == best).count() * 10 < values.len() * 8 {
+                continue;
+            }
+            for &i in &r.modules {
+                modules[i].facts.retain(|f| f.path != *p || f.value != best);
+            }
+            r.facts.push(Fact::one(p.clone(), best));
+        }
+    }
+
+    // Elements of lists: each to the largest group of modules that all have it, again and again.
+    let elements = distinct(modules.iter().flat_map(|m| m.facts.iter().filter(|f| f.element).cloned()));
+    for e in elements {
+        let relative = |r: &Rule| r.feature.as_ref().map_or(Some(e.path.clone()), |x| match e.path.strip_prefix(&format!("{x}.")) {
+            Some(p) => Some(p.to_string()),
+            None => e.dependency().then(|| e.path.clone()).filter(|p| !p.starts_with("flavors")),
+        });
+        loop {
+            let has = |i: &usize| modules[*i].facts.contains(&e);
+            let best = rules.iter().enumerate().filter(|(_, r)| relative(r).is_some_and(|p| takes(&r.head, &p))).filter(|(_, r)| {
+                let n = r.modules.iter().filter(|i| has(i)).count();
+                let rest: Vec<_> = r.modules.iter().filter(|i| !has(i)).collect();
+                // One module may differ in how it is compiled; what a module depends on has no exceptions.
+                let known = rest.iter().filter(|i| !modules[***i].unknown.iter().any(|u| e.path.starts_with(u))).count();
+                // What a feature brings are its own libraries, and what else Hilt's code generator needs.
+                let feature = BRINGS.iter().find(|b| b.0 == r.head);
+                if feature.is_some_and(|b| e.dependency() && !e.library.starts_with(b.3) && !(b.1 == "hilt" && e.path.ends_with(".ksp"))) {
+                    return false;
+                }
+                // Two modules can use the same library by chance.
+                let enough = feature.is_some() || n > 2 || n > 1 && !e.dependency();
+                n > 0 && (known == 0 && enough || !e.dependency() && known == 1 && n >= 20)
+            });
+            let Some(at) = best.max_by_key(|(i, r)| (r.modules.len(), *i)).map(|b| b.0) else { break };
+            let path = relative(&rules[at]).unwrap_or_default();
+            rules[at].facts.push(Fact { path, ..e.clone() });
+            let gone: Vec<usize> = rules[at].modules.iter().copied().collect();
+            for i in gone {
+                let m = &mut modules[i];
+                if m.facts.contains(&e) {
+                    m.facts.retain(|f| *f != e);
+                } else if !m.unknown.iter().any(|u| e.path.starts_with(u)) {
+                    m.facts.push(Fact::one(format!("{}.!remove", e.path), e.value.clone()));
+                }
+            }
+        }
+    }
+    // Where the block is, but not what it would bring.
+    for r in rules[kinds..].iter() {
+        let block = r.feature.clone().unwrap_or_default();
+        for (i, m) in modules.iter_mut().enumerate() {
+            let reached = applies(r, i, m) && !r.modules.contains(&i);
+            if reached && r.facts.iter().any(Fact::dependency) {
+                m.facts.push(Fact::one(format!("{block}.addLibraries"), "false"));
+                for f in r.facts.iter().filter(|f| !f.dependency()) {
+                    m.facts.push(Fact::one(format!("{block}.{}.!remove", f.path), f.value.clone()));
+                }
+            }
+        }
+    }
+    rules.retain(|r| !r.facts.is_empty());
+    rules
+}
+
+/// What the modules with one of the project's own plugins share, when that is more than one thing.
+fn presets(modules: &mut [Module], rules: &mut Vec<Rule>) {
+    let mut left: BTreeSet<usize> = (0..modules.len()).collect();
+    loop {
+        let names = distinct(modules.iter().flat_map(|m| m.conventions.iter().cloned()));
+        let candidates = names.iter().filter_map(|c| {
+            let with: BTreeSet<usize> = left.iter().copied().filter(|&i| modules[i].conventions.contains(c)).collect();
+            let first = &modules[*with.first()?];
+            if with.len() < 2 || with.iter().any(|&i| modules[i].kind != first.kind) || with.len() == modules.iter().filter(|m| m.kind == first.kind).count() {
+                return None;
+            }
+            let own = |f: &&Fact| !matches!(f.path.as_str(), "namespace" | "applicationId") && !f.path.contains('!');
+            let shared: Vec<Fact> = first.facts.iter().filter(own).filter(|f| with.iter().all(|&i| modules[i].facts.contains(f))).cloned().collect();
+            (shared.len() > 1).then(|| (c.clone(), with, shared))
+        });
+        let Some((name, with, facts)) = candidates.max_by_key(|c| (c.1.len() * c.2.len(), std::cmp::Reverse(c.0.clone()))) else { return };
+        for &i in &with {
+            modules[i].facts.retain(|f| !facts.contains(f));
+            left.remove(&i);
+        }
+        let short = name.trim_start_matches("Android").trim_end_matches("Plugin").trim_end_matches("Convention");
+        let mut c = short.chars();
+        let head = c.next().map_or(String::new(), |f| f.to_lowercase().chain(c).collect());
+        rules.push(Rule { head, on: Some(modules[*with.first().unwrap()].kind.clone()), feature: None, modules: with, facts });
+    }
+}
+
+fn distinct<T: PartialEq>(all: impl Iterator<Item = T>) -> Vec<T> {
+    all.fold(vec![], |mut out, x| {
+        if !out.contains(&x) {
+            out.push(x);
+        }
+        out
+    })
+}
+
+// From facts to text.
+
+enum Tree {
+    Leaf(String),
+    /// Elements, and what is taken out of the inherited ones.
+    List(Vec<String>, Vec<String>),
+    Block(Vec<(String, Tree)>),
+    Map(Vec<(Value, Tree)>),
+}
+
+impl Tree {
+    fn of(facts: &[Fact]) -> Result<Tree, String> {
+        let mut root = Tree::Block(vec![]);
+        for f in facts {
+            let (path, remove) = f.path.strip_suffix(".!remove").map_or((f.path.as_str(), false), |p| (p, true));
+            root.put(&segments(path)?, f, remove).map_err(|()| format!("{} is both a value and a block", f.path))?;
+        }
+        Ok(root)
+    }
+
+    fn put(&mut self, segs: &[Seg], f: &Fact, remove: bool) -> Result<(), ()> {
+        let Some((seg, rest)) = segs.split_first() else {
+            match self {
+                Tree::List(add, gone) if f.element || remove => if remove { gone } else { add }.push(f.value.clone()),
+                // `hilt {}` and what is in it.
+                Tree::Block(_) | Tree::Map(_) if matches!(f.value.as_str(), "{}" | "[:]") => {}
+                _ => return Err(()),
+            }
+            return Ok(());
+        };
+        let new = || match rest.first() {
+            Some(Seg::Name(_)) => Tree::Block(vec![]),
+            Some(_) => Tree::Map(vec![]),
+            None if f.element || remove => Tree::List(vec![], vec![]),
+            None if f.value == "{}" => Tree::Block(vec![]),
+            None => Tree::Leaf(f.value.clone()),
+        };
+        let leaf = rest.is_empty() && !f.element && !remove && f.value != "{}";
+        let child = match (self, seg) {
+            (Tree::Block(all), Seg::Name(n)) => match all.iter().position(|x| x.0 == *n) {
+                Some(i) => &mut all[i].1,
+                None => {
+                    all.push((n.clone(), new()));
+                    if leaf {
+                        return Ok(());
+                    }
+                    &mut all.last_mut().unwrap().1
+                }
+            },
+            (Tree::Map(all), Seg::Key(k)) => match all.iter().position(|x| x.0.same(k)) {
+                Some(i) => &mut all[i].1,
+                None => {
+                    all.push((k.clone(), new()));
+                    if leaf {
+                        return Ok(());
+                    }
+                    &mut all.last_mut().unwrap().1
+                }
+            },
+            _ => return Err(()),
+        };
+        child.put(rest, f, remove)
+    }
+
+    /// `shared(path)`: another rule also has the list or the map there, so this one adds to it.
+    fn block(&self, s: &'static Schema, scope: &Scoped<'static>, shared: &dyn Fn(&str) -> bool, rule: bool, path: &str) -> Result<String, String> {
+        let Tree::Block(props) = self else { return Err(format!("{path} is not a block")) };
+        let mut props: Vec<_> = props.iter().map(|(n, t)| rank(s, scope, n).map(|r| (r, n, t)).ok_or(format!("{} has no {n}", if path.is_empty() { "the module" } else { path }))).collect::<Result<_, _>>()?;
+        props.sort_by_key(|p| p.0);
+        let top = path.is_empty();
+        let mut out = vec![];
+        let mut group = 0;
+        for (r, name, t) in props {
+            let here = if top { name.clone() } else { format!("{path}.{name}") };
+            let ty = scope.props.iter().find(|p| *p.name == **name).map(|p| &p.ty);
+            let inner = match ty {
+                Some(ty) => record(s, ty, None),
+                None => scope.exts.iter().find(|e| &*s.scopes[**e].block == name).map(|e| Scoped::of(s, *e)),
+            };
+            // The settings, the features and the rest stand apart.
+            let gap = if top && !rule && r / 1000 != std::mem::replace(&mut group, r / 1000) && !out.is_empty() { "\n" } else { "" };
+            out.push(format!("{gap}{name} {}", t.value(s, ty, inner, shared, rule, &here)?));
+        }
+        if out.is_empty() {
+            return Ok("{}".into());
+        }
+        // What a module uses is read and changed most, so each list has its line.
+        let open = top && !rule || out.len() > 1 && (top || path.ends_with("ependencies"));
+        Ok(if open { format!("{{\n{}\n}}", out.join("\n")) } else { format!("{{ {} }}", out.join(", ")) })
+    }
+
+    fn value(&self, s: &'static Schema, ty: Option<&'static Ty>, scope: Option<Scoped<'static>>, shared: &dyn Fn(&str) -> bool, rule: bool, path: &str) -> Result<String, String> {
+        Ok(match self {
+            Tree::Leaf(v) => v.clone(),
+            Tree::List(add, gone) => {
+                let mut ops = vec![];
+                if !gone.is_empty() {
+                    ops.push(format!("remove [{}]", gone.join(", ")));
+                }
+                if !add.is_empty() {
+                    ops.push(format!("append [{}]", add.join(", ")));
+                }
+                if gone.is_empty() && !shared(path) { format!("[{}]", add.join(", ")) } else { format!("{{ {} }}", ops.join(", ")) }
+            }
+            Tree::Block(_) => self.block(s, &scope.ok_or_else(|| format!("{path} is not a block"))?, shared, rule, path)?,
+            Tree::Map(all) => {
+                let ty = ty.and_then(|t| element_type(s, t));
+                let entries = all.iter().map(|(k, t)| {
+                    let inner = ty.and_then(|t| record(s, t, None));
+                    Ok(format!("{}: {}", literal(k), t.value(s, ty, inner, shared, rule, &format!("{path}[{}]", literal(k)))?))
+                });
+                let entries = entries.collect::<Result<Vec<_>, String>>()?.join(", ");
+                if shared(path) { format!("{{ put [{entries}] }}") } else { format!("[{entries}]") }
+            }
+        })
+    }
+}

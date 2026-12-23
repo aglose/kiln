@@ -1,0 +1,178 @@
+//! AARs, java resources, native libraries and assets, on small files made here.
+
+mod common;
+use common::Dir;
+use kiln_android::apk::{Entry, Source};
+use kiln_android::javares::{self, Input, Scope};
+use kiln_android::packaging::{Rules, APK_EXCLUDES, DEFAULT_MERGES};
+use kiln_android::{aar, assets, native};
+use std::path::PathBuf;
+
+const MANIFEST: &[u8] = b"<manifest package=\"a.lib\" xmlns:android=\"http://schemas.android.com/apk/res/android\"/>";
+
+#[test]
+fn unpacks_an_aar_once() {
+    let d = Dir::new();
+    let file = d.zip(
+        "x.aar",
+        &[
+            ("AndroidManifest.xml", MANIFEST),
+            ("res/", b""),
+            ("res/values/values.xml", b"<resources/>"),
+            ("classes.jar", b"c"),
+            ("libs/b.jar", b"b"),
+            ("libs/a.jar", b"a"),
+            ("jni/x86_64/liba.so", b"so"),
+            ("lint.jar", b"not used"),
+        ],
+    );
+    let to = d.join("store/key");
+    let a = aar::unpack(&file, &to).unwrap();
+    assert_eq!(a.package, "a.lib");
+    assert_eq!(a.jars, [to.join("classes.jar"), to.join("libs/a.jar"), to.join("libs/b.jar")]);
+    assert!(a.res.is_some() && a.jni.is_some() && a.assets.is_none() && a.r_txt.is_none() && a.proguard.is_none());
+    assert!(!to.join("lint.jar").exists());
+    // The second time the AAR is not even read, and nothing temporary is left.
+    std::fs::remove_file(&file).unwrap();
+    aar::unpack(&file, &to).unwrap();
+    assert_eq!(std::fs::read_dir(d.join("store")).unwrap().count(), 1);
+}
+
+#[test]
+fn many_builds_unpack_the_same_aar() {
+    let d = Dir::new();
+    let file = d.zip("x.aar", &[("AndroidManifest.xml", MANIFEST), ("classes.jar", &[7; 100_000])]);
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..8).map(|_| s.spawn(|| aar::unpack(&file, &d.join("store/key")).unwrap())).collect();
+        for t in all {
+            assert_eq!(std::fs::metadata(&t.join().unwrap().jars[0]).unwrap().len(), 100_000);
+        }
+    });
+    assert_eq!(std::fs::read_dir(d.join("store")).unwrap().count(), 1);
+}
+
+#[test]
+fn refuses_paths_that_leave_the_folder() {
+    let d = Dir::new();
+    for bad in ["../evil", "res/../../evil", "/etc/evil", "res\\..\\evil", "C:evil", "res//x", "a/./b"] {
+        let file = d.zip("x.aar", &[("AndroidManifest.xml", MANIFEST), (bad, b"x")]);
+        let e = aar::unpack(&file, &d.join("store/key")).unwrap_err().0;
+        assert!(e.contains("x.aar") && e.contains("not allowed"), "{bad}: {e}");
+    }
+    // A symbolic link: the unix mode is in the upper half of the attributes, 38 bytes into the directory record.
+    let file = d.zip("x.aar", &[("AndroidManifest.xml", MANIFEST), ("res/link", b"/etc")]);
+    let mut data = std::fs::read(&file).unwrap();
+    let at = data.windows(8).rposition(|w| w == b"res/link").unwrap() - 46;
+    data[at + 40..at + 42].copy_from_slice(&0o120777u16.to_le_bytes());
+    std::fs::write(&file, data).unwrap();
+    assert!(aar::unpack(&file, &d.join("store/key")).unwrap_err().0.contains("res/link is a link"));
+    assert!(!d.join("store/key").exists() && !d.join("evil").exists());
+}
+
+#[test]
+fn a_damaged_or_wrong_aar_leaves_nothing() {
+    let d = Dir::new();
+    let file = d.zip("x.aar", &[("AndroidManifest.xml", MANIFEST), ("classes.jar", b"hello")]);
+    let mut data = std::fs::read(&file).unwrap();
+    let at = data.windows(5).position(|w| w == b"hello").unwrap();
+    data[at] ^= 1;
+    std::fs::write(&file, data).unwrap();
+    assert!(aar::unpack(&file, &d.join("store/key")).unwrap_err().0.contains("the content of the entry classes.jar is damaged"));
+    let file = d.zip("y.aar", &[("classes.jar", b"hello")]);
+    assert!(aar::unpack(&file, &d.join("store/key")).unwrap_err().0.contains("AndroidManifest.xml is missing"));
+    let file = d.file("z.aar", b"this is not a zip file at all, not even nearly");
+    assert!(aar::unpack(&file, &d.join("store/key")).unwrap_err().0.contains("no end record"));
+    assert_eq!(std::fs::read_dir(d.join("store")).unwrap().count(), 0);
+}
+
+fn rules() -> Rules {
+    Rules::new(&["/first.txt"], DEFAULT_MERGES, &["/META-INF/LICENSE"]).unwrap().exclude(APK_EXCLUDES).unwrap()
+}
+
+fn input(path: &std::path::Path, scope: Scope) -> Input {
+    Input { path: path.into(), scope }
+}
+
+fn texts(entries: &[Entry]) -> Vec<(String, String)> {
+    entries.iter().map(|e| (e.name.clone(), String::from_utf8(e.source.read().unwrap()).unwrap())).collect()
+}
+
+fn pairs(l: &[(&str, &str)]) -> Vec<(String, String)> {
+    l.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+}
+
+#[test]
+fn merges_java_resources() {
+    let d = Dir::new();
+    let one = d.zip(
+        "one.jar",
+        &[
+            ("a/A.class", b"x"),
+            ("META-INF/LICENSE", b"x"),
+            ("META-INF/one.kotlin_module", b"x"),
+            ("META-INF/services/S", b"one.Impl"),
+            ("first.txt", b"1"),
+            ("own.txt", b"lib"),
+        ],
+    );
+    let two = d.zip("two.jar", &[("META-INF/services/S", b"two.Impl\n"), ("first.txt", b"2"), ("own.txt", b"lib2"), ("lib/x86/a.so", b"x")]);
+    d.file("app/own.txt", "app");
+    d.file("app/.git/config", "x");
+    // The app is given last, but its files still win; the same jar twice is one input.
+    let inputs = [input(&one, Scope::Library), input(&two, Scope::Library), input(&one, Scope::Library), input(&d.join("app"), Scope::App)];
+    let m = javares::merge(&inputs, &rules(), &[], 2).unwrap();
+    assert_eq!(texts(&m.entries), pairs(&[("META-INF/services/S", "one.Impl\ntwo.Impl\n"), ("first.txt", "1"), ("own.txt", "app")]));
+    assert!(m.warnings.len() == 1 && m.warnings[0].starts_with("own.txt: the app's own file"), "{:?}", m.warnings);
+    // Without the app's file the two libraries are in conflict, and the message names both.
+    let e = javares::merge(&inputs[..2], &rules(), &[], 2).err().unwrap().0;
+    assert!(e.contains("2 files want to be own.txt") && e.contains("one.jar!/own.txt") && e.contains("two.jar!/own.txt") && e.contains("pickFirsts"), "{e}");
+    let missing = javares::merge(&[input(&d.join("no.jar"), Scope::Library)], &rules(), &[], 1).err().unwrap().0;
+    assert!(missing.contains("no.jar"));
+}
+
+#[test]
+fn merges_native_libraries() {
+    let d = Dir::new();
+    d.file("one/x86/liba.so", "a");
+    d.file("one/x86/libc.so", "same");
+    d.file("one/arm64-v8a/liba.so", "arm");
+    d.file("one/x86/readme.txt", "x");
+    let jar = d.zip("two.jar", &[("lib/x86/libc.so", b"same"), ("lib/x86/libj.so", b"j"), ("other/x86/libz.so", b"z")]);
+    let inputs = [input(&d.join("one"), Scope::Library), input(&jar, Scope::Library)];
+    let none = Rules::new::<&str>(&[], &[], &[]).unwrap();
+    let abis = ["x86".to_string()];
+    let o = native::Options { abis: &abis, compressed: false, threads: 2 };
+    let m = native::merge(&inputs, &none, &o).unwrap();
+    assert_eq!(texts(&m.entries), pairs(&[("lib/x86/liba.so", "a"), ("lib/x86/libc.so", "same"), ("lib/x86/libj.so", "j")]));
+    assert!(m.entries.iter().all(|e| e.stored) && m.warnings.is_empty());
+    let all = native::merge(&inputs, &none, &native::Options { abis: &[], compressed: true, threads: 1 }).unwrap();
+    assert!(all.entries.len() == 4 && all.entries.iter().all(|e| !e.stored));
+
+    d.file("three/x86/liba.so", "other");
+    let clash = [input(&d.join("one"), Scope::Library), input(&d.join("three"), Scope::Library)];
+    assert!(native::merge(&clash, &none, &o).err().unwrap().0.contains("2 different files want to be lib/x86/liba.so"));
+    let first = Rules::new(&["**/liba.so"], &[], &[]).unwrap();
+    assert_eq!(texts(&native::merge(&clash, &first, &o).unwrap().entries)[0].1, "a");
+    let own = [clash[0].clone(), input(&d.join("three"), Scope::App)];
+    let m = native::merge(&own, &none, &o).unwrap();
+    assert!(texts(&m.entries)[0].1 == "other" && m.warnings.len() == 1);
+}
+
+#[test]
+fn layers_assets() {
+    use std::io::Write;
+    let d = Dir::new();
+    d.file("lib/a.json", "lib");
+    d.file("lib/fonts/b.ttf", "font");
+    d.file("lib/_hidden/c", "x");
+    d.file("app/a.json", "app");
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(b"unpacked").unwrap();
+    d.file("app/data.bin.gz", gz.finish().unwrap());
+    let layers: Vec<PathBuf> = ["lib", "none", "app"].iter().map(|l| d.join(l)).collect();
+    let e = assets::merge(&layers, &[]).unwrap();
+    assert_eq!(texts(&e), pairs(&[("assets/a.json", "app"), ("assets/data.bin", "unpacked"), ("assets/fonts/b.ttf", "font")]));
+    assert!(matches!(&e[0].source, Source::File(p) if p.ends_with("app/a.json")));
+    d.file("app/data.bin", "clash");
+    assert!(assets::merge(&layers, &[]).unwrap_err().0.contains("have the same name in the app"));
+}

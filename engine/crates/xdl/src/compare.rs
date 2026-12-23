@@ -1,0 +1,249 @@
+//! Compares what the build files say with what Gradle knows, module by module and value by value. Nothing is passed
+//! over: a value that is only on one side is a line in the result, with a reason where one is known.
+
+use crate::convert::{internal, EXCLUDES, MERGES, PLUGIN_ARGUMENTS};
+use crate::outside::Given;
+use crate::project::{Android, Module, ModuleKind, On, Project};
+use serde_json::Value as Json;
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Line {
+    pub module: String,
+    /// `namespace`, or `dependency implementation`.
+    pub what: String,
+    /// None when only the other side has it.
+    pub gradle: Option<String>,
+    pub kiln: Option<String>,
+    /// Why they may differ; empty when nobody knows.
+    pub reason: &'static str,
+}
+
+impl Line {
+    pub fn same(&self) -> bool {
+        self.gradle == self.kiln
+    }
+}
+
+struct Compare<'p> {
+    p: &'p Project,
+    m: &'p Module,
+    out: Vec<Line>,
+}
+
+/// Every compared value of every module that is in the model or in the project.
+pub fn compare(model: &Json, p: &Project) -> Vec<Line> {
+    let mut out = vec![];
+    let theirs: Vec<&Json> = model["modules"].as_array().into_iter().flatten().filter(|m| m["kind"].as_str().is_some_and(|k| k != "none")).collect();
+    for t in &theirs {
+        let path = t["path"].as_str().unwrap_or_default();
+        let Some(m) = p.module(path) else {
+            out.push(Line { module: path.into(), what: "module".into(), gradle: Some("exists".into()), kiln: None, reason: "" });
+            continue;
+        };
+        let mut c = Compare { p, m, out: vec![] };
+        c.dependencies(t);
+        c.settings(t);
+        out.append(&mut c.out);
+    }
+    for m in p.modules.iter().filter(|m| !theirs.iter().any(|t| t["path"] == m.path.as_str())) {
+        out.push(Line { module: m.path.clone(), what: "module".into(), gradle: None, kiln: Some("exists".into()), reason: "" });
+    }
+    out
+}
+
+fn texts(v: &Json) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Json::as_str).map(String::from).collect()
+}
+
+fn shown(v: &Json) -> Option<String> {
+    match v {
+        Json::Null => None,
+        Json::String(s) => Some(s.clone()),
+        v => Some(v.to_string()),
+    }
+}
+
+impl Compare<'_> {
+    fn line(&mut self, what: &str, gradle: Option<String>, kiln: Option<String>, reason: &'static str) {
+        let reason = if gradle == kiln { "" } else { reason };
+        self.out.push(Line { module: self.m.path.clone(), what: what.into(), gradle, kiln, reason });
+    }
+
+    /// Each value of two sets on its own.
+    fn sets(&mut self, what: &str, gradle: Vec<String>, kiln: Vec<String>, reason: impl Fn(&str, bool) -> &'static str) {
+        let (a, b): (BTreeSet<_>, BTreeSet<_>) = (gradle.iter().cloned().collect(), kiln.iter().cloned().collect());
+        for v in a.union(&b) {
+            let (g, k) = (a.contains(v), b.contains(v));
+            self.line(what, g.then(|| v.clone()), k.then(|| v.clone()), reason(v, g));
+        }
+        for (list, set, gradle) in [(&gradle, &a, true), (&kiln, &b, false)] {
+            for v in set.iter().filter(|v| list.iter().filter(|x| x == v).count() > 1) {
+                let twice = Some(format!("{v} (again)"));
+                let reason = if gradle { "Gradle's script names it twice; once says the same" } else { "" };
+                let (g, k) = if gradle { (twice, None) } else { (None, twice) };
+                self.line(what, g, k, reason);
+            }
+        }
+    }
+
+    fn dependencies(&mut self, t: &Json) {
+        let mut theirs = vec![];
+        for (c, all) in t["declared"].as_object().into_iter().flatten().filter(|c| !internal(c.0)) {
+            for d in all.as_array().into_iter().flatten() {
+                let on = d["module"].as_str().or(d["lib"].as_str()).map_or_else(|| d.to_string(), String::from);
+                let bom = if d["bom"] == true { "BOM " } else { "" };
+                let mut exclude = texts(&d["exclude"]);
+                exclude.sort();
+                let exclude = if exclude.is_empty() { String::new() } else { format!(" without {}", exclude.join(", ")) };
+                theirs.push(format!("{c}: {bom}{on}{exclude}"));
+            }
+        }
+        let mut ours: Vec<String> = self.m.dependencies.iter().map(|d| {
+            let on = match &d.on {
+                On::Module(m) => m.clone(),
+                On::Library(l) => l.to_string(),
+                On::Platform(l) => format!("BOM {l}"),
+                On::File(f) => f.clone(),
+            };
+            let mut exclude: Vec<_> = d.exclude.iter().map(|(g, n)| n.as_ref().map_or(g.clone(), |n| format!("{g}:{n}"))).collect();
+            exclude.sort();
+            let exclude = if exclude.is_empty() { String::new() } else { format!(" without {}", exclude.join(", ")) };
+            format!("{}: {on}{exclude}", d.configuration())
+        }).collect();
+        // Gradle has configurations for these; here they are settings.
+        if let Some(a) = &self.m.android {
+            ours.extend(a.desugaring.iter().map(|l| format!("coreLibraryDesugaring: {l}")));
+            ours.extend(a.tested_app.iter().map(|m| format!("testedApks: {m}")));
+        }
+        ours.extend(self.m.lint.publish.iter().map(|m| format!("lintPublish: {m}")));
+        ours.extend(self.m.features.baseline_profile.iter().filter_map(|b| b.from.as_ref()).map(|m| format!("baselineProfile: {m}")));
+        // The standard library is on the compile classpath even where the model does not list it as declared.
+        let std = format!("org.jetbrains.kotlin:kotlin-stdlib:{}", self.p.kotlin_version);
+        let compiled = t["compile"].as_array().into_iter().flatten().any(|l| l["lib"] == std.as_str());
+        self.sets("dependency", theirs, ours, |v, gradle| {
+            if !gradle && compiled && v.ends_with(&std) { "the Kotlin plugin adds it late: it is on Gradle's compile classpath, but not among the declared" } else { "" }
+        });
+    }
+
+    fn switch(&self, g: &Option<Given<bool>>) -> bool {
+        g.as_ref().is_some_and(|g| self.p.outside.switch(g).unwrap_or(false))
+    }
+
+    fn settings(&mut self, t: &Json) {
+        let m = self.m;
+        let kind = match m.kind {
+            ModuleKind::AndroidApplication => "androidApplication",
+            ModuleKind::AndroidLibrary => "androidLibrary",
+            ModuleKind::AndroidTest => "androidTest",
+            ModuleKind::JvmLibrary => "jvmLibrary",
+        };
+        self.line("kind", shown(&t["kind"]), Some(kind.into()), "");
+        self.line("dir", shown(&t["dir"]), Some(m.dir.clone()), "");
+        self.features(t);
+        let (g, k) = (&t["android"], &m.android);
+        if let (true, Some(a)) = (g.is_object(), k) {
+            self.android(g, a);
+        }
+        let tasks = &t["tasks"];
+        let k = &tasks["kotlin"];
+        if k.is_object() {
+            self.line("java source", shown(&tasks["java"]["source"]), Some(m.java.to_string()), "");
+            self.line("java target", shown(&tasks["java"]["target"]), Some(m.java.to_string()), "");
+            self.line("kotlin jvmTarget", shown(&k["jvmTarget"]), Some(m.java.to_string()), "");
+            let ours = m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}")).chain(m.kotlin.arguments.iter().cloned()).collect();
+            let theirs = texts(&k["free"]).into_iter().chain(texts(&k["optIn"]).into_iter().map(|o| format!("-opt-in={o}"))).collect();
+            self.sets("kotlin argument", theirs, ours, |v, gradle| if gradle && PLUGIN_ARGUMENTS.contains(&v) { "the Android Gradle plugin adds it by itself, no build script has it; it belongs to the compile step" } else { "" });
+            let root = t["dir"].as_str().unwrap_or_default();
+            let theirs = texts(&k["pluginOptions"]).iter().filter_map(|o| Some(o.split_once("stabilityConfigurationPath=")?.1.rsplit('/').next()?.to_string())).collect();
+            let ours = m.features.compose.iter().flat_map(|c| c.stability_files.iter().map(|f| f.rsplit('/').next().unwrap_or(f).to_string())).collect();
+            self.sets("compose stability file", theirs, ours, |_, _| "");
+            // What the processors are told.
+            let mut ours: Vec<String> = m.processor_options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            if m.features.hilt.is_some() && kind != "jvmLibrary" {
+                ours.extend([
+                    "dagger.fastInit=enabled".into(),
+                    "dagger.hilt.android.internal.disableAndroidSuperclassValidation=true".into(),
+                    format!("dagger.hilt.android.internal.projectType={}", if kind == "androidApplication" { "APP" } else { "LIBRARY" }),
+                    "dagger.hilt.internal.useAggregatingRootProcessor=false".into(),
+                ]);
+            }
+            if let Some(r) = &m.features.room {
+                ours.push(format!("room.generateKotlin={}", r.generate_kotlin));
+                ours.extend(r.schema_directory.iter().map(|d| format!("room.internal.schemaInput={root}/{d}")));
+            }
+            let theirs = tasks["ksp"]["options"].as_object().into_iter().flatten().map(|(k, v)| {
+                let v = v.as_str().unwrap_or_default();
+                // Only the end of a path is the same on two machines.
+                let v = v.rfind(&format!("/{root}/")).map_or(v, |i| &v[i + 1..]);
+                format!("{k}={v}")
+            });
+            self.sets("processor option", theirs.collect(), ours, |v, _| if v.starts_with("room.internal.schemaOutput") { "a folder for Gradle's intermediate files" } else { "" });
+        }
+    }
+
+    fn features(&mut self, t: &Json) {
+        let f = &self.m.features;
+        let ours = [
+            ("ComposeCompilerGradleSubplugin", f.compose.is_some()),
+            // Without Android, Hilt is only a processor.
+            ("HiltGradlePlugin", f.hilt.is_some() && self.m.android.is_some()),
+            ("RoomGradlePlugin", f.room.is_some()),
+            ("SerializationGradleSubplugin", f.kotlin_serialization),
+            ("ProtobufPlugin", f.protobuf.is_some()),
+            ("GoogleServicesPlugin", f.google_services),
+            ("FirebasePerfPlugin", f.firebase_performance),
+            ("CrashlyticsPlugin", f.crashlytics.is_some()),
+            ("OssLicensesPlugin", f.oss_licenses),
+            ("BaselineProfileWrapperPlugin", f.baseline_profile.is_some()),
+            ("RoborazziPlugin", f.roborazzi),
+        ];
+        let plugins: Vec<String> = texts(&t["plugins"]).iter().map(|p| p.trim_end_matches("_Decorated").rsplit('.').next().unwrap_or(p).to_string()).collect();
+        for (plugin, on) in ours {
+            self.line(&format!("feature {plugin}"), Some(plugins.iter().any(|p| p == plugin).to_string()), Some(on.to_string()), "");
+        }
+    }
+
+    fn android(&mut self, g: &Json, a: &Android) {
+        self.line("namespace", shown(&g["namespace"]), Some(a.namespace.clone()), "");
+        self.line("compileSdk", shown(&g["compileSdk"]), Some(a.compile_sdk.to_string()), "");
+        self.line("minSdk", shown(&g["minSdk"]), Some(a.min_sdk.to_string()), "");
+        self.line("targetSdk", shown(&g["targetSdk"]), a.target_sdk.map(|n| n.to_string()), "");
+        self.line("applicationId", shown(&g["applicationId"]), a.application_id.clone(), "");
+        let code = a.version_code.as_ref().and_then(|c| self.p.outside.number(c).ok());
+        self.line("versionCode", shown(&g["versionCode"]), code.map(|n| n.to_string()), "");
+        self.line("versionName", shown(&g["versionName"]), a.version_name.as_ref().and_then(|v| self.p.outside.text(v).ok()), "");
+        self.line("build tools", shown(&g["buildTools"]), self.p.android_build_tools.clone(), "");
+        self.line("resourcePrefix", shown(&g["resourcePrefix"]), a.resource_prefix.clone(), "");
+        self.line("desugaring", shown(&g["desugar"]), Some(a.desugaring.is_some().to_string()), "");
+        let on = |b: bool| b.then(|| "true".to_string());
+        // Gradle has nothing where nothing was said, and that is off.
+        self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Kiln has no such second switch");
+        self.line("BuildConfig", shown(&g["features"]["buildConfig"]).filter(|v| v == "true"), on(a.build_config.is_some()), "");
+
+        let theirs: Vec<Vec<Option<String>>> = g["flavors"].as_array().into_iter().flatten().map(|f| ["name", "dimension", "idSuffix", "nameSuffix"].iter().map(|k| shown(&f[*k])).collect()).collect();
+        let text = |v: Vec<Option<String>>| v.into_iter().map(|x| x.unwrap_or("-".into())).collect::<Vec<_>>().join(" ");
+        let ours = a.flavors.iter().map(|f| text(vec![Some(f.name.clone()), Some(f.dimension.clone()), f.application_id_suffix.clone(), f.version_name_suffix.clone()]));
+        self.sets("flavor", theirs.into_iter().map(text).collect(), ours.collect(), |_, _| "");
+
+        let covered = |name: &str| self.m.features.coverage.as_ref().is_some_and(|c| c.measured_in.iter().any(|m| m == name));
+        let row = |name: &str, debuggable: bool, minify: bool, id: Option<String>, coverage: bool| {
+            format!("{name}{}{}{}{}", if debuggable { " debuggable" } else { "" }, if minify { " minify" } else { "" }, id.map(|i| format!(" {i}")).unwrap_or_default(), if coverage { " coverage" } else { "" })
+        };
+        let theirs = g["buildTypes"].as_array().into_iter().flatten().map(|b| {
+            row(b["name"].as_str().unwrap_or_default(), b["debuggable"] == true, b["minify"] == true, shown(&b["idSuffix"]), b["coverage"] == true)
+        });
+        let ours = a.build_types.iter().map(|b| row(&b.name, b.debuggable, self.switch(&b.minify), b.application_id_suffix.clone(), covered(&b.name)));
+        let (theirs, ours) = (theirs.collect(), ours.collect());
+        self.sets("build type", theirs, ours, |v, gradle| {
+            if gradle && (v.starts_with("benchmarkRelease") || v.starts_with("nonMinifiedRelease")) { "the baseline profile plugin makes it for itself; the feature baselineProfile stands for it" } else { "" }
+        });
+
+        let p = &g["packaging"];
+        let more = |own: &[&str], ours: &[String]| own.iter().map(|x| x.to_string()).chain(ours.iter().cloned()).collect::<Vec<_>>();
+        self.sets("packaging exclude", texts(&p["excludes"]), more(&EXCLUDES, &a.packaging.resource_excludes), |_, _| "");
+        self.sets("packaging pickFirst", texts(&p["pickFirsts"]), a.packaging.resource_pick_first.clone(), |_, _| "");
+        self.sets("packaging merge", texts(&p["merges"]), more(&MERGES, &a.packaging.resource_merge), |_, _| "");
+        self.line("compressed native libraries", shown(&p["legacyJni"]).filter(|v| v == "true"), on(a.packaging.compress_native), "");
+    }
+}

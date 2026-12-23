@@ -1,0 +1,512 @@
+package kiln
+
+/// The whole project. It stands in the `kiln.xdl` at the top; every folder with a `kiln.xdl` below it is a module.
+root Project {
+  project {
+    /// What the project is called.
+    name: String
+
+    /// Where libraries are looked for, in this order: `:google`, `:mavenCentral`, or the address of another one.
+    repositories: [Repository] = [:google, :mavenCentral]
+
+    /// What a command builds when it names no variant, such as "demoDebug".
+    defaultVariant: String?
+
+    /// The versions of the compilers.
+    tools: Tools
+
+    /// Where a module is when its folder does not say it: its name after `:projects.` and its folder.
+    modules: [String: String]?
+
+    /// Values for all modules, or for those with a trait or a feature. A module's own value wins.
+    /// Of several defaults for one value the more specific head wins: a trait, then a feature, then a kind of module.
+    /// Lists that several rules add to use `append`, maps use `put`.
+    defaults: [default]?
+
+    /// Named settings that a module takes over by writing the name in place of its kind.
+    /// A preset can build on another one: `featureUi: featureImpl { ... }`.
+    presets: [String: default]?
+  }
+}
+
+record Tools {
+  /// The Kotlin compiler. Its serialization and Compose plugins have the same version.
+  kotlin: Version
+
+  /// The Kotlin Symbol Processor, which runs the processors in `ksp`.
+  ksp: Version?
+
+  /// The Android build tools, as `sdkmanager` names them.
+  androidBuildTools: String?
+}
+
+/// A version, or its name in `gradle/libs.versions.toml` such as `:libs.versions.kotlin`.
+type Version = String | Symbol
+
+type Repository = KnownRepository | String
+
+type KnownRepository = Symbol where it in [:google, :mavenCentral, :gradlePluginPortal]
+
+// Values from outside the build files.
+
+/// A text, or where it comes from.
+type Text = String | FromLocalProperty | FromProperty | FromEnvironment
+
+/// `true` or `false`, or where it comes from.
+type Switch = Bool | FromLocalProperty | FromProperty | FromEnvironment
+
+/// A whole number, or where it comes from.
+type Number = Int | FromLocalProperty | FromProperty | FromEnvironment
+
+type Literal = String | Bool | Int
+
+/// A value in `local.properties`, which stays on one computer.
+record FromLocalProperty {
+  /// Its name.
+  localProperty: String
+  /// Used when the property is not there. Without it, a missing property is an error.
+  otherwise: Literal?
+}
+
+/// A value in `gradle.properties`, or given to the command with `-P`.
+record FromProperty {
+  /// Its name.
+  property: String
+  /// Used when the property is not there. Without it, a missing property is an error.
+  otherwise: Literal?
+}
+
+/// An environment variable.
+record FromEnvironment {
+  /// Its name.
+  env: String
+  /// Used when the variable is not set. Without it, a missing variable is an error.
+  otherwise: Literal?
+}
+
+// Dependencies.
+
+/// `:libs.x.y` for a library or a bundle in `gradle/libs.versions.toml`, `:projects.x.y` for the module in the folder
+/// `x/y`, or "group:name:version".
+type Notation = Symbol | String
+
+type Dependency = Symbol | String | Platform | Library | Files
+
+/// A list of versions (a BOM) that the other dependencies follow.
+record Platform {
+  /// The BOM.
+  platform: Notation
+}
+
+/// A dependency with more to say about it.
+record Library {
+  /// The dependency.
+  library: Notation
+  /// What it would bring along and must not: "group:name", or "group" for all of a group.
+  exclude: [String]?
+  /// `false` leaves out everything it depends on.
+  transitive: Bool = true
+}
+
+/// Files in this module's folder, such as "libs/player.aar".
+record Files {
+  /// Their paths.
+  files: [String]
+}
+
+record Dependencies {
+  /// Compiled against here, and by modules that depend on this one.
+  api: [Dependency]?
+  /// Compiled against here only.
+  implementation: [Dependency]?
+  /// Compiled against, but not in the app.
+  compileOnly: [Dependency]?
+  /// In the app, but not compiled against.
+  runtimeOnly: [Dependency]?
+  /// Code generators that KSP runs.
+  ksp: [Dependency]?
+}
+
+/// What tests use on top of what the module itself uses.
+record TestDependencies {
+  /// For the tests on this computer, in `src/test`.
+  unit: Dependencies?
+  /// For the tests on a device, in `src/androidTest`.
+  device: Dependencies?
+}
+
+/// What only one build type adds.
+record VariantAdditions {
+  /// What the code of that build type uses.
+  dependencies: Dependencies?
+  /// What its tests use.
+  testDependencies: TestDependencies?
+}
+
+// Tests.
+
+record Testing {
+  /// Tests on this computer, in `src/test`.
+  unit: UnitTests?
+  /// Tests on a device, in `src/androidTest`.
+  device: DeviceTests?
+}
+
+/// Tests on this computer, in `src/test`.
+record UnitTests {
+  /// Gives the tests the app's resources, which Robolectric needs.
+  includeAndroidResources: Bool = false
+}
+
+/// Tests on a device, in `src/androidTest`.
+record DeviceTests {
+  /// The class that runs them.
+  runner: String?
+  /// Switches the animations of the system off while they run.
+  animationsDisabled: Bool = false
+  /// Emulators that Kiln starts for the tests, by name.
+  managedDevices: [String: ManagedDevice]?
+}
+
+record ManagedDevice {
+  /// The device as Android Studio names it, such as "Pixel 6".
+  device: String
+  /// Its version of Android, as a number such as 33.
+  apiLevel: Int
+  /// The system image, such as "aosp-atd".
+  image: String = "aosp"
+}
+
+// What every module has.
+
+/// Everything Kiln compiles.
+trait Module {
+  /// The Java version that the code may use and that the class files are for.
+  java: Int = 17
+  /// How Kotlin is compiled.
+  kotlin: Kotlin?
+  /// Options for the code generators in `ksp`, such as `["room.incremental": "true"]`. Features set their own.
+  processorOptions: [String: String]?
+  /// What the code uses.
+  dependencies: Dependencies?
+  /// What only the tests use.
+  testDependencies: TestDependencies?
+  /// How the tests run.
+  testing: Testing?
+  /// How Android Lint checks the code.
+  lint: Lint?
+}
+
+record Kotlin {
+  /// Annotations whose use needs no `@OptIn`.
+  optIn: [String]?
+  /// More arguments for the compiler, as it writes them.
+  compilerArguments: [String]?
+  /// A warning stops the build.
+  warningsAsErrors: Switch = false
+}
+
+record Lint {
+  /// Writes what it finds as XML.
+  xmlReport: Bool = false
+  /// Writes what it finds as SARIF, which code hosts show.
+  sarifReport: Bool = false
+  /// Also checks the modules that this one depends on.
+  checkDependencies: Bool = false
+  /// Checks that are not run.
+  disable: [String]?
+  /// The module with lint checks that this library brings to those who use it.
+  publish: Symbol?
+}
+
+/// Everything with an Android manifest.
+trait Android {
+  /// The package of the generated classes `R` and `BuildConfig`.
+  namespace: String
+  /// The version of Android that the code is compiled against.
+  compileSdk: Int
+  /// The oldest version of Android that it runs on.
+  minSdk: Int
+  /// The version of Android whose behavior it expects. A library uses it for its tests only.
+  targetSdk: Int?
+  /// The library that brings newer Java functions to older versions of Android.
+  desugaring: Dependency?
+  /// Constants in the class `BuildConfig`, which exists when this is written.
+  /// Text, whole numbers and booleans have their own type; for others say it: `{ type "long", value "3L" }`.
+  buildConfig: [String: BuildConfigValue]?
+  /// Versions of the app that differ in content, by name. Modules must agree on the names in a dimension.
+  flavors: [String: Flavor]?
+  /// `debug` and `release` always exist; more can be added.
+  buildTypes: [String: BuildType]?
+  /// Which flavor to take from modules that have a dimension this one has not, best first.
+  missingDimensions: [String: [Symbol]]?
+  /// What goes into the APK when libraries bring the same file, or one that is not wanted.
+  packaging: Packaging?
+  /// The keys that sign the app, by name. `debug` always exists.
+  signing: [String: SigningKey]?
+}
+
+type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant
+
+record JavaConstant {
+  /// Such as "long".
+  type: String
+  /// As Java writes it, such as "3L".
+  value: String
+}
+
+record Flavor {
+  /// The kind of difference it stands for. An app has one flavor of each dimension.
+  dimension: Symbol?
+  /// Added to the `applicationId` of the app.
+  applicationIdSuffix: String?
+  /// Added to the `versionName` of the app.
+  versionNameSuffix: String?
+  /// In place of the module's.
+  minSdk: Int?
+  /// More constants for `BuildConfig`, or other values for those of the module.
+  buildConfig: [String: BuildConfigValue]?
+  /// What only its code uses.
+  dependencies: Dependencies?
+  /// What only its tests use.
+  testDependencies: TestDependencies?
+}
+
+record BuildType {
+  /// Another build type whose values this one starts from.
+  like: Symbol?
+  /// A debugger can look into the app. `debug` is, the others are not.
+  debuggable: Bool?
+  /// Shrinks, optimizes and renames the code with R8.
+  minify: Switch?
+  /// Also leaves out resources that no code uses; needs `minify`.
+  shrinkResources: Switch?
+  /// What R8 must keep: files in this module's folder, or `:android` and `:androidOptimize` for those of the SDK.
+  keepRules: [KeepRules]?
+  /// Added to the `applicationId` of the app.
+  applicationIdSuffix: String?
+  /// Added to the `versionName` of the app.
+  versionNameSuffix: String?
+  /// The key in `signing`.
+  signing: Symbol?
+  /// More constants for `BuildConfig`, or other values for those of the module.
+  buildConfig: [String: BuildConfigValue]?
+  /// Which build type to take from modules that do not have this one, best first.
+  fallbacks: [Symbol]?
+  /// What only its code uses.
+  dependencies: Dependencies?
+  /// What only its tests use.
+  testDependencies: TestDependencies?
+}
+
+type KeepRules = String | SdkKeepRules
+
+type SdkKeepRules = Symbol where it in [:android, :androidOptimize]
+
+record SigningKey {
+  /// The key store, in this module's folder or with a full path.
+  storeFile: Text
+  /// Keep passwords out of the file: write where they come from.
+  storePassword: Text
+  /// The name of the key in the store.
+  keyAlias: Text
+  /// The password of the key.
+  keyPassword: Text
+}
+
+record Packaging {
+  /// Java resources, such as those in `META-INF`.
+  resources: PackagedFiles?
+  /// The files `*.so`.
+  nativeLibraries: PackagedLibraries?
+}
+
+record PackagedFiles {
+  /// Patterns of files to leave out, on top of Android's own.
+  exclude: [String]?
+  /// When several libraries have such a file, take the first.
+  pickFirst: [String]?
+  /// When several libraries have such a file, put them together.
+  merge: [String]?
+}
+
+record PackagedLibraries {
+  /// Patterns of files to leave out.
+  exclude: [String]?
+  /// When several libraries have such a file, take the first.
+  pickFirst: [String]?
+  /// Compresses them in the APK, so that Android unpacks them when it installs the app.
+  compressed: Bool = false
+}
+
+// The kinds of module.
+
+/// An app.
+root AndroidApplication with Android & Module {
+  androidApplication {
+    /// The name of the app on the device and in the Play Store.
+    applicationId: String
+    /// The number that must grow with each release.
+    versionCode: Number = 1
+    /// The version that people see.
+    versionName: Text?
+  }
+}
+
+/// Code and resources that apps and other libraries use.
+root AndroidLibrary with Android & Module {
+  androidLibrary {
+    /// What the names of its resources must start with. `:fromModulePath` makes `core_data_` for `core/data`.
+    resourcePrefix: ResourcePrefix?
+    /// What R8 must keep when an app uses this library: files in this module's folder.
+    consumerKeepRules: [String]?
+  }
+}
+
+type ResourcePrefix = String | FromModulePath
+
+type FromModulePath = Symbol where it in [:fromModulePath]
+
+/// Tests of an app in a module of their own, such as benchmarks.
+root AndroidTest with Android & Module {
+  androidTest {
+    /// The app that is tested.
+    app: Symbol
+    /// The tests run in a process of their own, and not in that of the app.
+    selfInstrumenting: Bool = false
+  }
+}
+
+/// Kotlin and Java without Android.
+root JvmLibrary with Module {
+  jvmLibrary {
+  }
+}
+
+// Features. A module has one when it writes its block, such as `hilt {}`.
+
+/// What a feature brings along. Its libraries are added to those of the module.
+trait Feature {
+  /// `false` switches only the compiler part on, and leaves the libraries to the module.
+  addLibraries: Bool = true
+  /// What only its code uses.
+  dependencies: Dependencies?
+  /// What only its tests use.
+  testDependencies: TestDependencies?
+  /// What it adds to one build type only, by the name of that.
+  buildTypes: [String: VariantAdditions]?
+}
+
+/// Jetpack Compose: the compiler plugin and the libraries.
+extension Compose with Feature for Android {
+  compose {
+    /// Files in the project's folder that name classes which are stable though the compiler cannot see it.
+    stabilityFiles: [String]?
+    /// Writes measurements of the composables to `.kiln/compose-metrics`.
+    metrics: Switch = false
+    /// Writes what the compiler thinks of the composables to `.kiln/compose-reports`.
+    reports: Switch = false
+  }
+}
+
+/// Dependency injection with Hilt in an Android module: the processor and the change of the class files.
+extension HiltAndroid with Feature for Android {
+  hilt {
+    /// Checks the whole app at once when it is put together, so that modules need not see each other's dependencies.
+    aggregate: Bool = true
+  }
+}
+
+/// Dependency injection with Hilt in a module without Android: the processor.
+extension HiltJvm with Feature for JvmLibrary {
+  hilt {
+  }
+}
+
+/// The database library Room and its processor.
+extension Room with Feature for Module {
+  room {
+    /// Where the schema of each version of the database is kept, in this module's folder.
+    schemaDirectory: String?
+    /// Generates Kotlin and not Java.
+    generateKotlin: Bool = true
+  }
+}
+
+/// kotlinx.serialization: the compiler plugin for `@Serializable`.
+extension KotlinSerialization with Feature for Module {
+  kotlinSerialization {
+  }
+}
+
+/// Classes generated from the `*.proto` files in `src/main/proto`.
+extension Protobuf with Feature for Module {
+  protobuf {
+    /// The compiler, such as `:libs.protobuf.protoc`.
+    protoc: Notation
+    /// The smaller runtime, made for Android.
+    lite: Bool = false
+    /// Also generates builders for Kotlin.
+    kotlin: Bool = false
+  }
+}
+
+/// Turns `google-services.json` into resources.
+extension GoogleServices with Feature for AndroidApplication {
+  googleServices {
+  }
+}
+
+/// Firebase Performance Monitoring: measures network calls by changing the class files.
+extension FirebasePerformance with Feature for AndroidApplication {
+  firebasePerformance {
+  }
+}
+
+/// Firebase Crashlytics: gives each build an id.
+extension Crashlytics with Feature for AndroidApplication {
+  crashlytics {
+    /// Sends the names that R8 changed to Firebase.
+    uploadMappings: Switch = true
+  }
+}
+
+/// The list of licenses of the libraries that Google Play services show.
+extension OssLicenses with Feature for AndroidApplication {
+  ossLicenses {
+  }
+}
+
+/// Tells Android which code to compile when it installs the app.
+extension BaselineProfile with Feature for Android {
+  baselineProfile {
+    /// The module whose tests record the profile.
+    from: Symbol?
+    /// Records it anew in every release build.
+    automaticGeneration: Bool = true
+    /// Also orders the code in the app by it.
+    dexLayoutOptimization: Bool = false
+    /// The managed devices that record it.
+    managedDevices: [String]?
+    /// Records it on a device that is connected.
+    useConnectedDevices: Bool = true
+  }
+}
+
+/// Measures with JaCoCo which code the tests run.
+extension Coverage with Feature for Module {
+  coverage {
+    /// In which build types.
+    measuredIn: [Symbol] = [:debug]
+    /// The version of JaCoCo.
+    jacoco: Version?
+    /// Class files that do not count.
+    exclude: [String]?
+  }
+}
+
+/// Screenshot tests with Roborazzi.
+extension Roborazzi with Feature for Android {
+  roborazzi {
+  }
+}
