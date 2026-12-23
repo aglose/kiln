@@ -1,0 +1,184 @@
+//! What code generators (KSP, Java processors) can see of a source file or a class file, as a hash. If it is unchanged, they need not run again.
+//! Not enough to skip a compile: bodies of inline functions and contracts are left out here, but other modules do see them. For that there is Kotlin's own snapshot.
+//! Both functions err on the side of "changed": what they do not understand counts in full.
+use blake3::{Hash, Hasher};
+
+/// A Kotlin file without the bodies of its functions. Only `{ … }` bodies are left out: their return type is written down or Unit, so nothing outside can see them.
+/// A body that declares classes or uses annotations stays in, because some processors look for those.
+pub fn kotlin(src: &[u8]) -> Hash {
+    let mut h = Hasher::new();
+    let (mut i, mut from) = (0, 0);
+    while i < src.len() {
+        let c = src[i];
+        if let Some(e) = skip(src, i) { i = e; continue; }
+        if is_word(c) {
+            let e = word(src, i);
+            if &src[i..e] == b"fun" && (i == 0 || (src[i - 1] != b'.' && src[i - 1] != b'`')) {
+                if let Some((a, b)) = body(src, e) { h.update(&src[from..a]); h.update(b"{}"); from = b; i = b; continue; }
+            }
+            i = e; continue;
+        }
+        i += 1;
+    }
+    h.update(&src[from.min(src.len())..]);
+    h.finalize()
+}
+fn is_word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 }
+fn word(s: &[u8], mut i: usize) -> usize { while i < s.len() && is_word(s[i]) { i += 1 } i }
+/// The end of a comment, string or character at `i`; None if there is none there.
+fn skip(s: &[u8], i: usize) -> Option<usize> {
+    let r = &s[i..];
+    if r.starts_with(b"//") { return Some(r.iter().position(|&c| c == b'\n').map_or(s.len(), |p| i + p)); }
+    if r.starts_with(b"/*") {
+        let (mut d, mut k) = (1, i + 2);
+        while k < s.len() && d > 0 { if s[k..].starts_with(b"/*") { d += 1; k += 2 } else if s[k..].starts_with(b"*/") { d -= 1; k += 2 } else { k += 1 } }
+        return Some(k);
+    }
+    if r.starts_with(b"\"\"\"") {
+        let mut k = i + 3;
+        while k < s.len() { if s[k..].starts_with(b"\"\"\"") { k += 3; while k < s.len() && s[k] == b'"' { k += 1 } return Some(k); } k = if s[k..].starts_with(b"${") { block(s, k + 1)? } else { k + 1 }; }
+        return Some(s.len());
+    }
+    if r[0] == b'"' {
+        let mut k = i + 1;
+        while k < s.len() && s[k] != b'"' && s[k] != b'\n' { k = if s[k] == b'\\' { k + 2 } else if s[k..].starts_with(b"${") { block(s, k + 1)? } else { k + 1 }; }
+        return Some((k + 1).min(s.len()));
+    }
+    if r[0] == b'\'' { let mut k = i + 1; while k < s.len() && s[k] != b'\'' && s[k] != b'\n' { k += if s[k] == b'\\' { 2 } else { 1 } } return Some((k + 1).min(s.len())); }
+    if r[0] == b'`' { let mut k = i + 1; while k < s.len() && s[k] != b'`' && s[k] != b'\n' { k += 1 } return Some((k + 1).min(s.len())); }
+    None
+}
+/// The end of the bracketed part that starts at `i`.
+fn block(s: &[u8], i: usize) -> Option<usize> {
+    let (open, close) = match s[i] { b'{' => (b'{', b'}'), b'(' => (b'(', b')'), b'[' => (b'[', b']'), _ => return None };
+    let (mut d, mut k) = (0, i);
+    while k < s.len() {
+        if let Some(e) = skip(s, k) { k = e; continue; }
+        if s[k] == open { d += 1 } else if s[k] == close { d -= 1; if d == 0 { return Some(k + 1); } }
+        k += 1;
+    }
+    None
+}
+/// Where the `{ … }` body of the function starts and ends whose `fun` ends at `i`.
+fn body(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
+    let mut params = false;
+    // The last character that means something, and whether a line has ended since.
+    let (mut last, mut fresh) = (b' ', false);
+    while i < s.len() {
+        if s[i] == b'\n' { fresh = true; i += 1; continue; }
+        if s[i].is_ascii_whitespace() { i += 1; continue; }
+        if s[i..].starts_with(b"//") || s[i..].starts_with(b"/*") { i = skip(s, i)?; continue; }
+        // A new line that does not go on with the type or the `where` part is the next declaration (`init { … }`, `@A constructor`), so this function has no body.
+        let start = is_word(s[i]) || s[i] == b'@';
+        if params && fresh && start && !matches!(last, b':' | b',' | b'.' | b'>' | b'<' | b'&') && &s[i..word(s, i)] != b"where" { return None; }
+        fresh = false; last = s[i];
+        if let Some(e) = skip(s, i) { i = e; continue; }
+        match s[i] {
+            b'(' => { i = block(s, i)?; params = true; }
+            b'[' => i = block(s, i)?,
+            b'{' if params => {
+                let e = block(s, i)?; let mut k = i;
+                while k < e {
+                    if let Some(x) = skip(s, k) { k = x; continue; }
+                    if s[k] == b'@' && !(k > 0 && is_word(s[k - 1])) { return None; }   // `return@label` is no annotation
+                    if is_word(s[k]) { let x = word(s, k); if matches!(&s[k..x], b"class" | b"object" | b"interface" | b"typealias") && s[k - 1] != b':' { return None; } k = x; continue; }
+                    k += 1;
+                }
+                return Some((i, e));
+            }
+            b'=' | b'}' | b'{' | b';' => return None,
+            // The next declaration has begun, so this function has no body.
+            c if is_word(c) => { let e = word(s, i); if params && matches!(&s[i..e], b"fun" | b"val" | b"var" | b"class" | b"interface" | b"object") { return None; } last = s[e - 1]; i = e; }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// A class file without code, debug information and private members. None for classes that nothing outside their method can name.
+pub fn class(b: &[u8]) -> Result<Option<Hash>, String> {
+    let mut r = R { b, i: 8 };
+    let n = r.u2()? as usize; let mut utf: Vec<&[u8]> = vec![&[]; n]; let mut at = vec![(0u8, 0usize); n]; let mut k = 1;
+    while k < n {
+        let t = r.u1()?; at[k] = (t, r.i);
+        match t { 1 => { let l = r.u2()? as usize; utf[k] = r.take(l)?; } 3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4)?; } 5 | 6 => { r.take(8)?; k += 1; } 7 | 8 | 16 | 19 | 20 => { r.take(2)?; } 15 => { r.take(3)?; } _ => return Err(format!("unknown constant {t}")) }
+        k += 1;
+    }
+    let u = |i: u16| utf.get(i as usize).copied().unwrap_or(&[]);
+    // A constant by what it says, not by its number, which moves with every edit.
+    let konst = |h: &mut Hasher, i: u16| { let (t, p) = at.get(i as usize).copied().unwrap_or((0, 0)); h.update(&[t]); match t { 1 => { h.update(utf[i as usize]); } 7 | 8 => { h.update(u(u16::from_be_bytes([b[p], b[p + 1]]))); } 3 | 4 => { h.update(&b[p..p + 4]); } 5 | 6 => { h.update(&b[p..p + 8]); } _ => {} } h.update(&[0]); };
+    let mut h = Hasher::new();
+    h.update(&(r.u2()? & !0x0020).to_be_bytes()); let this = r.u2()?; konst(&mut h, this); konst(&mut h, r.u2()?);
+    for _ in 0..r.u2()? { konst(&mut h, r.u2()?); }
+    for part in 0..2 {
+        let mut all = vec![];
+        for _ in 0..r.u2()? {
+            let (f, name, desc) = (r.u2()?, r.u2()?, r.u2()?); let mut m = Hasher::new(); m.update(&[part]); m.update(&f.to_be_bytes()); m.update(u(name)); m.update(&[0]); m.update(u(desc)); let hidden = f & 0x0002 != 0;
+            for _ in 0..r.u2()? { let an = u(r.u2()?); let l = r.u4()? as usize; let d = r.take(l)?; if !hidden { attr(&mut m, an, d, &utf, &konst)?; } }
+            if !hidden { all.push(*m.finalize().as_bytes()); }
+        }
+        all.sort(); for x in all { h.update(&x); }
+    }
+    for _ in 0..r.u2()? { let an = u(r.u2()?); let l = r.u4()? as usize; let d = r.take(l)?; if an == b"EnclosingMethod" { return Ok(None); }
+        // Of the nested classes listed, only the entry about this class itself says something new: whether it is static, protected or private.
+        if an == b"InnerClasses" { let mut r = R { b: d, i: 0 }; for _ in 0..r.u2()? { let (inner, _, _, f) = (r.u2()?, r.u2()?, r.u2()?, r.u2()?); if inner == this { h.update(&f.to_be_bytes()); } } }
+        attr(&mut h, an, d, &utf, &konst)?; }
+    Ok(Some(h.finalize()))
+}
+fn attr(h: &mut Hasher, name: &[u8], d: &[u8], utf: &[&[u8]], konst: &dyn Fn(&mut Hasher, u16)) -> Result<(), String> {
+    match name {
+        b"Code" | b"LineNumberTable" | b"LocalVariableTable" | b"LocalVariableTypeTable" | b"SourceFile" | b"SourceDebugExtension" | b"BootstrapMethods" | b"InnerClasses" | b"NestMembers" | b"NestHost" => {}
+        b"ConstantValue" | b"Signature" => { h.update(name); konst(h, u16::from_be_bytes([d[0], d[1]])); }
+        b"Exceptions" | b"PermittedSubclasses" => { h.update(name); let mut r = R { b: d, i: 0 }; for _ in 0..r.u2()? { konst(h, r.u2()?); } }
+        b"RuntimeVisibleAnnotations" | b"RuntimeInvisibleAnnotations" => { h.update(name); let mut r = R { b: d, i: 0 }; for _ in 0..r.u2()? { annotation(h, &mut r, utf, konst)?; } }
+        b"RuntimeVisibleParameterAnnotations" | b"RuntimeInvisibleParameterAnnotations" => { h.update(name); let mut r = R { b: d, i: 0 }; for _ in 0..r.u1()? { h.update(&[1]); for _ in 0..r.u2()? { annotation(h, &mut r, utf, konst)?; } } }
+        b"AnnotationDefault" => { h.update(name); element(h, &mut R { b: d, i: 0 }, utf, konst)?; }
+        b"MethodParameters" => { h.update(name); let mut r = R { b: d, i: 0 }; for _ in 0..r.u1()? { konst(h, r.u2()?); h.update(&r.u2()?.to_be_bytes()); } }
+        // Holds numbers of constants, so it can look changed when it is not; never the other way round.
+        _ => { h.update(name); h.update(d); }
+    }
+    Ok(())
+}
+fn annotation(h: &mut Hasher, r: &mut R, utf: &[&[u8]], konst: &dyn Fn(&mut Hasher, u16)) -> Result<(), String> {
+    konst(h, r.u2()?); let n = r.u2()?; h.update(&n.to_be_bytes()); for _ in 0..n { konst(h, r.u2()?); element(h, r, utf, konst)?; } Ok(())
+}
+fn element(h: &mut Hasher, r: &mut R, utf: &[&[u8]], konst: &dyn Fn(&mut Hasher, u16)) -> Result<(), String> {
+    let t = r.u1()?; h.update(&[t]);
+    match t { b'e' => { konst(h, r.u2()?); konst(h, r.u2()?); } b'@' => annotation(h, r, utf, konst)?, b'[' => { let n = r.u2()?; h.update(&n.to_be_bytes()); for _ in 0..n { element(h, r, utf, konst)?; } } _ => konst(h, r.u2()?) }
+    Ok(())
+}
+struct R<'a> { b: &'a [u8], i: usize }
+impl<'a> R<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> { let s = self.b.get(self.i..self.i + n).ok_or("the class file ends too early")?; self.i += n; Ok(s) }
+    fn u1(&mut self) -> Result<u8, String> { Ok(self.take(1)?[0]) }
+    fn u2(&mut self) -> Result<u16, String> { let s = self.take(2)?; Ok(u16::from_be_bytes([s[0], s[1]])) }
+    fn u4(&mut self) -> Result<u32, String> { let s = self.take(4)?; Ok(u32::from_be_bytes([s[0], s[1], s[2], s[3]])) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kotlin as k;
+    fn same(a: &str, b: &str) { assert_eq!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
+    fn differs(a: &str, b: &str) { assert_ne!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
+    #[test] fn bodies_do_not_count() {
+        same("fun a(): Int { return 1 }\nval x = 1", "fun a(): Int { return 2 + b { \"}${c { 1 }}\" } }\nval x = 1");
+        same("class A { fun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { x() /* } */ } }", "class A { fun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { } }");
+        same("fun a() { list.forEach { return@forEach } }", "fun a() { }");
+        same("fun <T> a(\n x: T,\n): Map<A,\n B>\n where T : X,\n T : Y\n{ 1 }", "fun <T> a(\n x: T,\n): Map<A,\n B>\n where T : X,\n T : Y\n{ 2 }");
+        same("fun a() { val c = Foo::class }", "fun a() { }");
+    }
+    #[test] fn everything_else_counts() {
+        differs("fun a(): Int { return 1 }", "fun a(): Long { return 1 }");
+        differs("fun a() = 1", "fun a() = 2");
+        differs("fun a(x: Int = 1) { }", "fun a(x: Int = 2) { }");
+        differs("val a = run { 1 }", "val a = run { 2 }");
+        differs("@A(1) fun a() { }", "@A(2) fun a() { }");
+        differs("fun a() { @B class C }", "fun a() { @B class D }");
+        differs("fun a() { object : X { } }", "fun a() { }");
+        differs("interface I { fun a()\n fun b() { 1 }\n val c get() { return 1 } }", "interface I { fun a()\n fun b() { 1 }\n val c get() { return 2 } }");
+        differs("abstract fun a()\ninit { x(1) }", "abstract fun a()\ninit { x(2) }");
+        differs("abstract fun a(): Int\n@A constructor(x: Int) { x(1) }", "abstract fun a(): Int\n@A constructor(x: Int) { x(2) }");
+        differs("fun interface F { fun a(): Int }", "fun interface F { fun a(): Long }");
+        differs("fun a() { \" }", "fun a() { \"x }");
+    }
+}

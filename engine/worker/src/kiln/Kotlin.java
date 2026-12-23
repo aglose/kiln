@@ -4,7 +4,8 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jetbrains.kotlin.buildtools.api.*;
-import org.jetbrains.kotlin.buildtools.api.jvm.JvmPlatformToolchain;
+import org.jetbrains.kotlin.buildtools.api.jvm.*;
+import org.jetbrains.kotlin.buildtools.api.jvm.operations.*;
 import kiln.Worker.*;
 
 /** Kotlin through its own Build Tools API, in the version the project uses. */
@@ -26,6 +27,7 @@ final class Kotlin {
             public void info(String m) { } public void debug(String m) { } public void lifecycle(String m) { }
         };
     }
+    /** With `ic`, compiles only what the changed files and changed classes of the libraries reach. `changes` is `known` (then `modified` and `removed` are complete) or `unknown` (then everything is compiled). */
     static void compile(Msg in, Msg out, Log log) throws Exception {
         var kt = chain(in); var dest = Path.of(in.one("out")); Files.createDirectories(dest);
         var op = JvmPlatformToolchain.from(kt).createJvmCompilationOperation(in.paths("source"), dest);
@@ -34,9 +36,35 @@ final class Kotlin {
         for (var p : in.all("plugin")) args.add("-Xplugin=" + p);
         for (var p : in.all("plugin-option")) { args.add("-P"); args.add("plugin:" + p); }
         op.getCompilerArguments().applyArgumentStrings(args);
+        if (in.m.containsKey("ic")) {
+            var ic = Path.of(in.one("ic")); Files.createDirectories(ic);
+            var known = in.one("changes").equals("known"); var o = op.createSnapshotBasedIcOptions();
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.ROOT_PROJECT_DIR, Path.of(in.one("root")));
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.MODULE_BUILD_DIR, Path.of(in.one("module-out")));
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.KEEP_IC_CACHES_IN_MEMORY, true);
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.PRECISE_JAVA_TRACKING, true);
+            // A failed compile leaves the old classes, so the next one can still be incremental.
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.BACKUP_CLASSES, known);
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.ASSURED_NO_CLASSPATH_SNAPSHOT_CHANGES, known && in.on("libs-same"));
+            op.set(JvmCompilationOperation.INCREMENTAL_COMPILATION, new JvmSnapshotBasedIncrementalCompilationConfiguration(ic,
+                known ? new SourcesChanges.Known(in.files("modified"), in.files("removed")) : SourcesChanges.Unknown.INSTANCE, in.paths("snapshot"), ic.resolve("libs.bin"), o));
+        }
         try (var session = kt.createBuildSession()) {
             var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
+        }
+    }
+    /** What others can see of a jar or class folder: `to` receives Kotlin's own description of it, `abi` a hash of it. */
+    static void snapshot(Msg in, Msg out, Log log) throws Exception {
+        var kt = chain(in); var op = JvmPlatformToolchain.from(kt).createClasspathSnapshottingOperation(Path.of(in.one("entry")));
+        op.set(JvmClasspathSnapshottingOperation.GRANULARITY, in.on("members") ? ClassSnapshotGranularity.CLASS_MEMBER_LEVEL : ClassSnapshotGranularity.CLASS_LEVEL);
+        op.set(JvmClasspathSnapshottingOperation.PARSE_INLINED_LOCAL_CLASSES, true);
+        try (var session = kt.createBuildSession()) {
+            var s = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
+            var to = Path.of(in.one("to")); Files.createDirectories(to.getParent()); s.saveSnapshot(to.toFile());
+            long h = 1469598103934665603L;
+            for (var e : new TreeMap<>(s.getClassSnapshots()).entrySet()) if (e.getValue() instanceof AccessibleClassSnapshot a) { h = (h ^ e.getKey().hashCode()) * 1099511628211L; h = (h ^ a.getClassAbiHash()) * 1099511628211L; h ^= h >>> 29; }
+            out.put("abi", Long.toHexString(h));
         }
     }
 }
