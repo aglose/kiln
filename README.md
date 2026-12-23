@@ -80,15 +80,16 @@ With a [warm Gradle](#faster-still-a-warm-gradle), measured the same way (averag
 | DuckDuckGo, Android tests | 75.9 s | 10.7 s | 2.2 s | 83 MB |
 | The Kotlin Multiplatform app, five CI jobs | 19.6 to 21.7 s | 7.8 to 8.9 s | 1.1 to 1.6 s | about 53 MB |
 
-On GitHub's own machines, DuckDuckGo's unit tests, average of three runs each, every run on a new machine:
+On GitHub's own machines, DuckDuckGo's unit tests. Six machines, each did all four ways in another order; averages, from an empty `~/.gradle` until everything is set up:
 
-| | Fetch | Set up | Together |
-|---|---|---|---|
-| Gradle | | 64.0 s | 64.0 s |
-| Kiln | 1.6 s | 10.9 s | 12.5 s |
-| Kiln, warm | 3.3 s | 3.0 s | 6.4 s |
+| | Restore Gradle's downloads (1 GB) | Then wait for Kiln's step | Set up | Together |
+|---|---|---|---|---|
+| Gradle | 11.8 s | | 68.6 s | 80.6 s |
+| Kiln | 11.7 s | 2.0 s | 11.3 s | 25.1 s |
+| Kiln, warm | 13.0 s | 3.0 s | 4.3 s | 20.4 s |
+| Kiln, warm, fetched in the background | 13.5 s | 0.1 s | 2.9 s | 16.5 s |
 
-The machines differ, so single runs do too: 50 to 75 s, 9 to 15 s and 4 to 8 s. Fetching Gradle's downloads (1 GB) comes on top for all three.
+Fetching in the background seems to slow the restore a little. The machines differ (five kinds of processor, 64 to 113 s for Gradle alone), and one warm run took 12 s instead of about 3 for no reason we found; it is in the average.
 
 A full Android build of that app without a build cache took 280 and 282 s with Gradle, and 276 and 258 s with a warm Gradle, with the same 24,750 files as a result: where the work takes minutes, the setup hardly matters.
 
