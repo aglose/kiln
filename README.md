@@ -71,7 +71,7 @@ The whole command, with a filled build cache (the second of two runs each): Elem
 
 One 4-core Linux machine, simulating a new CI machine: clean checkout, no running Gradle, downloads in place. Middle of three runs. Fetching the saved setup (5 to 48 MB before compression) is not included.
 
-With a [warm Gradle](#faster-still-a-warm-gradle), measured the same way (average of two runs, including decrypting and unpacking):
+With a [warm Gradle](#faster-still-a-warm-gradle), measured the same way (average of two runs, including decrypting and unpacking, but not fetching):
 
 | Project and job | Gradle | Kiln | Kiln, warm | To fetch |
 |---|---|---|---|---|
@@ -80,7 +80,17 @@ With a [warm Gradle](#faster-still-a-warm-gradle), measured the same way (averag
 | DuckDuckGo, Android tests | 75.9 s | 10.7 s | 2.2 s | 83 MB |
 | The Kotlin Multiplatform app, five CI jobs | 19.6 to 21.7 s | 7.8 to 8.9 s | 1.1 to 1.6 s | about 53 MB |
 
-Fetching the file is not included here either, and it is larger. A full Android build of that app without a build cache took 280 and 282 s with Gradle, and 276 and 258 s with a warm Gradle, with the same 24,750 files as a result: where the work takes minutes, the setup hardly matters.
+On GitHub's own machines, DuckDuckGo's unit tests, average of three runs each, every run on a new machine:
+
+| | Fetch | Set up | Together |
+|---|---|---|---|
+| Gradle | | 64.0 s | 64.0 s |
+| Kiln | 1.6 s | 10.9 s | 12.5 s |
+| Kiln, warm | 3.3 s | 3.0 s | 6.4 s |
+
+The machines differ, so single runs do too: 50 to 75 s, 9 to 15 s and 4 to 8 s. Fetching Gradle's downloads (1 GB) comes on top for all three.
+
+A full Android build of that app without a build cache took 280 and 282 s with Gradle, and 276 and 258 s with a warm Gradle, with the same 24,750 files as a result: where the work takes minutes, the setup hardly matters.
 
 Kiln does **not** make these faster: changes to build files (Gradle has to set up again), compiling, and running the tests that are needed.
 

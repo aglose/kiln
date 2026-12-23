@@ -2,7 +2,6 @@
 name: Measure
 on:
   workflow_dispatch:
-  push: { branches: [warm-start] }
 permissions: { contents: read }
 env:
   GRADLE_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZg==  # not a secret: it protects the setup of a public project
