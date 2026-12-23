@@ -57,7 +57,7 @@ if (gradle.parent == null) {
       def classpath = { p -> def r = new TreeSet(); p.buildscript.configurations.each { c -> c.dependencies.each { d -> if (!(d instanceof ProjectDependency) && d.group) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name } }; r }
       def q = { String s -> groovy.json.JsonOutput.toJson(s) }
       tmp.withWriter("UTF-8") { w ->
-        w << '{"format":5,"gradle":' << q(gradle.gradleVersion) << ',"root":' << q(registry.rootBuild.buildRootDir.path) << ',"builds":[\n'
+        w << '{"format":5,"gradle":' << q(gradle.gradleVersion) << ',"home":' << q(gradle.gradleHomeDir?.path) << ',"jvm":' << groovy.json.JsonOutput.toJson(java.lang.management.ManagementFactory.runtimeMXBean.inputArguments) << ',"root":' << q(registry.rootBuild.buildRootDir.path) << ',"builds":[\n'
         w << builds.collect { b -> def ps = created(b) ? b.projects.allProjects : []
           '{"path":' + q(b.identityPath.toString()) + ',"dir":' + q(b.buildRootDir.path) + ',"logic":' + logic(b) + ',"projects":{' + ps.collect { q(it.identityPath.toString()) + ":" + q(it.projectDir.path) }.join(",") + '},"libs":{' + ps.collect { q(it.identityPath.toString()) + ":[" + libs(it.mutableModel).collect(q).join(",") + "]" }.join(",") + '},"scripts":{' + ps.collect { q(it.identityPath.toString()) + ":" + q(it.mutableModel.buildFile.path) }.join(",") + '},"classpath":[' + ps.collectMany { classpath(it.mutableModel) }.toSet().sort().collect(q).join(",") + ']}' }.join(",\n")
         w << '],"tasks":[\n'

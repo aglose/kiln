@@ -84,6 +84,7 @@ class Check:
             self.ok(f"{name}: runs {t}", t in r.done, r.all)
         for t in not_runs:
             self.ok(f"{name}: leaves {t}", t not in r.done and f"> Task {t} SKIPPED" in r.stdout, r.all)
+        self.ok(name + ": the warm Gradle did it", not WARM or r.rep.get("warm") is True, r.all)
         self.ok(name + f": everything = {everything}", bool(r.rep.get("everything_because")) == everything, r.all)
         left = self.leftover(); self.ok(name + f": nothing left to do {sorted(left) or str()}", not left, r.all)
         return r
@@ -196,14 +197,39 @@ class Check:
         self.fresh(); self.sub("data/src/main/java/p/data/Data.java", '"data"', '"data!"'); r = self.kiln("--job", "iso", "--base", "HEAD", tasks=("check2", iso)); self.ok("isolated projects: reused, and the right tasks", r.returncode == 0 and r.rep["reused"] and ":data:check2" in r.done and ":lonely:check2" not in r.done, r.all)
 
 
+    def warm(self):
+        """A Gradle that was saved warm and brought back. Needs a JDK with CRaC as JAVA_HOME."""
+        shm = self.t / "shm"; shm.mkdir(); self.env["KILN_WARM_DIR"] = str(shm); T = ("check2", "say", "-I", str(self.t / "say.gradle")); ini = self.t / "say.gradle"
+        ini.write_text("rootProject { tasks.register('say') { doLast { println 'env=' + System.getenv('RUN_ID') + ' prop=' + System.getProperty('my.prop') + ' dir=' + new File('.').absoluteFile.parent; def o = new ByteArrayOutputStream(); def p = ['sh', '-c', 'echo child=$RUN_ID in $PWD'].execute(); p.waitForProcessOutput(o, o); println o.toString().trim() } } }\n")
+        self.env.update(RUN_ID="one", GRADLE_OPTS="-Dmy.prop=one", SECRET="hunter2hunter2"); r = self.kiln("--save", "--job", "s", tasks=T); d = next(p.parent for p in (self.t / "store").glob("s-*/setup.tar"))
+        self.ok("saved with a warm Gradle", r.returncode == 0 and r.rep.get("warm_note", 0) is None and (d / "warm.json").exists(), r.all); self.ok("what the build made is still there", (self.p / "lonely/build/classes").is_dir() and not list((self.p / ".gradle").glob("kiln/*/made")), r.all)
+        packed = b"".join(p.read_bytes() for p in d.glob("warm*")); self.ok("no secret can be read in it", b"hunter2hunter2" not in packed and b"RUN_ID" not in packed)
+        def go(**e):
+            old = dict(self.env); self.env.update(e); self.fresh(); r = self.kiln("--job", "s", tasks=T); self.env = old; return r
+        r = go(RUN_ID="two", GRADLE_OPTS="-Dmy.prop=two"); self.ok("it comes back, with this machine's environment", r.returncode == 0 and r.rep["warm"] and r.rep["reused"] and f"env=two prop=two dir={self.p}" in r.stdout and f"child=two in {self.p}" in r.stdout and ":lonely:check2" in r.done and "warp:" not in r.all, r.all)
+        self.fresh(); self.sub("lonely/src/main/java/p/lonely/Lonely.java", "return", "retrun"); r = self.kiln("--job", "s", tasks=T); self.ok("a broken change fails, once", r.returncode == 1 and r.rep["warm"] and r.all.count("BUILD FAILED") == 1, r.all)
+        for f in ("warm.1.bin", "warm.json"):
+            good = (d / f).read_bytes(); (d / f).write_bytes(good[:200] + bytes([good[200] ^ 1]) + good[201:]); r = go(); (d / f).write_bytes(good); self.ok(f"damaged {f}: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"] and r.rep["reused"], r.all)
+        old = os.environ.get("JAVA_HOME"); bad = self.t / "jdk"; shutil.copytree(old, bad, symlinks=True); (bad / "bin/java").unlink(); w(bad / "bin/java", f'#!/bin/sh\ncase "$1" in -XX:CRaCRestoreFrom*) echo no >&2; exit 1;; esac\nexec {old}/bin/java "$@"\n'); (bad / "bin/java").chmod(0o755)
+        meta = json.loads((d / "warm.json").read_text()); shutil.copy(d / "warm.json", self.t / "keep"); sys.path.insert(0, str(KILN.parent)); from kilnlib import warm as W; os.environ["GRADLE_ENCRYPTION_KEY"] = self.env["GRADLE_ENCRYPTION_KEY"]
+        meta.pop("sum"); meta["java_home"] = str(bad); (d / "warm.json").write_text(json.dumps(dict(meta, sum=W._sum(None, json.dumps(meta, sort_keys=True))))); r = go(JAVA_HOME=str(bad)); shutil.copy(self.t / "keep", d / "warm.json")
+        self.ok("it does not come back: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"] and "did not come back" in r.all and r.stdout.count("BUILD SUCCESSFUL") == 1, r.all)
+        r = go(KILN_WARM="false"); self.ok("not asked for: not used", r.returncode == 0 and not r.rep["warm"], r.all)
+        self.fresh(); r = self.kiln("--save", "--job", "s", tasks=T); self.ok("saved again with nothing new: stays", r.returncode == 0 and r.rep["save_note"] == "already saved" and "warm_s" not in r.rep, r.all)
+        self.ok("nothing is left behind", not list(shm.iterdir()), str(list(shm.iterdir())))
+
+
+WARM = os.environ.get("KILN_WARM") == "true"
+
+
 def main():
     fail = 0
-    part = [a for a in ("--main", "--extras") if a in sys.argv] or ["--main", "--extras"]  # two halves that can run side by side
+    part = [a for a in ("--main", "--extras", "--warm") if a in sys.argv] or ["--main", "--extras"]  # parts that can run side by side
     for g in [a for a in sys.argv[1:] if not a.startswith("-")]:
         t = tempfile.mkdtemp(prefix="kiln-test-")
         try:
             c = Check(Path(g).resolve(), Path(t).resolve())
-            [(c.all if x == "--main" else c.extras)() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
+            [dict(zip(("--main", "--extras", "--warm"), (c.all, c.extras, c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
         finally:
             shutil.rmtree(t, ignore_errors=True)
     return 1 if fail else 0

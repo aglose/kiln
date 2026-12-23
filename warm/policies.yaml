@@ -1,0 +1,14 @@
+type: file
+path: /**/*.jar
+action: reopen
+warn: false
+---
+type: file
+path: /**/lib/modules
+action: ignore
+warn: false
+---
+type: file
+path: /dev/*random
+action: ignore
+warn: false
