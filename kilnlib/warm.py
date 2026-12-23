@@ -1,12 +1,12 @@
 """A warm Gradle that travels: on the main branch a Gradle process is warmed up and saved to disk; elsewhere it is brought back instead of starting Gradle cold.
 Needs a JDK with CRaC (Azul Zulu, `java-package: jdk+crac` with actions/setup-java) on Linux. Whenever something does not fit, the caller starts Gradle the normal way."""
-import fcntl, hashlib, hmac, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading
+import ctypes, fcntl, hashlib, hmac, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from .core import HOME
 
 PARTS = 4
-ROUNDS = int(os.environ.get("KILN_WARM_ROUNDS", 16))
+QUIET = ("org.jetbrains.kotlin.", "com.android.", "org.gradle.")  # what these do when a build ends stays on this machine
 JVM_ENV = ("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS")
 
 
@@ -21,16 +21,23 @@ def _java_print(home):
 
 def _props(env):
     """System properties that the environment hands to Gradle's own start-up. A process that is brought back does not look at these variables again."""
+    last = {w[2:].split("=")[0] for w in _words(env, "_JAVA_OPTIONS") if w.startswith("-D")}  # Java lets this variable win
+    return "\n".join(w[2:] if "=" in w else w[2:] + "=" for w in _words(env, "JAVA_OPTS", "GRADLE_OPTS") if w.startswith("-D") and w[2:].split("=")[0] not in last)
+
+
+def _words(env, *names):
     out = []
-    for v in ("JAVA_TOOL_OPTIONS", "JAVA_OPTS", "GRADLE_OPTS"):
-        out += [w[2:] if "=" in w else w[2:] + "=" for w in shlex.split(env.get(v, "")) if w.startswith("-D")]
-    return "\n".join(out)
+    for v in names:
+        try:
+            out += shlex.split(env.get(v, ""))
+        except ValueError:  # a quote without its partner
+            out += env[v].split()
+    return out
 
 
 def _once(env):
-    """Of the options in the environment, those that Java or Gradle reads only while it starts."""
-    words = [w for v in (*JVM_ENV, "JAVA_OPTS", "GRADLE_OPTS") for w in shlex.split(env.get(v, ""))]
-    return [w for w in words if not w.startswith("-D") or w[2:].startswith(("file.", "sun.", "java.", "javax.", "jdk.", "user.", "org.gradle.java", "org.gradle.jvmargs", "org.gradle.native"))]
+    """Of the options in the environment, those that Java or Gradle reads only while it starts. The three variables of Java itself are read by the process that is saved, so all of them has to be the same."""
+    return [env.get(v, "") for v in JVM_ENV] + [w for w in _words(env, "JAVA_OPTS", "GRADLE_OPTS") if not w.startswith("-D") or w[2:].startswith(("file.", "sun.", "java.", "javax.", "jdk.", "user.", "org.gradle.java", "org.gradle.jvmargs", "org.gradle.native"))]
 
 
 # What every x86-64-v3 server has (AVX2, AES, BMI, FMA). Machines of one CI service differ, and a process can only come back where all it uses is there.
@@ -55,7 +62,7 @@ def clean(env):
 
 def start_print(root, home, env):
     """All that decides which Gradle is started, and how. A process that is brought back has these from the main branch."""
-    h = hashlib.sha256()
+    h = hmac.new(_keys()[1], b"start", "sha256")  # with the key, because passwords can be among it
     for f in (Path(root) / "gradle/wrapper/gradle-wrapper.properties", Path(root) / "gradle.properties", Path(root) / "gradle/gradle-daemon-jvm.properties", Path(home) / "gradle.properties"):
         h.update(hashlib.sha256(f.read_bytes() if f.exists() else b"-").digest())
     for k in ("TZ", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "PATH"):  # Java looks programs up in the PATH it had first
@@ -77,9 +84,9 @@ def drop(out):
     return bool(old)
 
 
-def _erase(folder):
+def erase(folder):
     """The command line and the properties can hold passwords."""
-    for n in ("args", "props", "env"):
+    for n in ("args", "props", "env", "up"):
         (folder / n).unlink(missing_ok=True)
 
 
@@ -121,7 +128,7 @@ def save(root, jdir, out, graph, args, env, home):
     try:
         why = _save(root, jdir, out, graph, args, env, home)
     finally:
-        _erase(jdir / "warm")
+        erase(jdir / "warm")
         if why:
             drop(out)
     return why
@@ -138,6 +145,11 @@ def _save(root, jdir, out, graph, args, env, home):
         return "Gradle did not say where it is"
     if os.path.realpath(graph.get("java") or "") != os.path.realpath(jh):
         return f"the project runs Gradle with another JDK ({graph.get('java')}) than JAVA_HOME"
+    if graph.get("agents") or any(w.startswith(("@", "-javaagent", "-agent", "-Xrun", "-XX:Flags", "-XX:VMOptionsFile")) for w in _words(env, *JVM_ENV)):
+        return "Java is started with an agent or a file of options"
+    ends = [e for e in graph.get("ending", ["unknown"]) if not e.startswith(QUIET) and not (e.startswith("com.gradle.") and "--no-scan" in args)]
+    if ends and os.environ.get("KILN_WARM_REPEAT") != "true":
+        return f"this build does something whenever it ends ({', '.join(ends)[:200]}), such as sending a report, and warming up would do it 16 times more. KILN_WARM_REPEAT=true allows that"
     lib = Path(gradle) / "lib"; before = (jdir / "graph.json").stat().st_mtime_ns
     agent = next((lib / "agents").glob("gradle-instrumentation-agent-*.jar"), None)
     if not agent:
@@ -150,10 +162,11 @@ def _save(root, jdir, out, graph, args, env, home):
             return "it does not know this version of Gradle: " + next((ln for ln in r.stderr.splitlines() if "error:" in ln), r.stderr[:200])
         folder = jdir / "warm"; _write(folder, args, env); (jdir / "running").write_text("1")
         cmd = [str(jh / "bin/java"), *jvm, f"-javaagent:{agent}", f"-Djdk.crac.resource-policies={HOME / 'warm/policies.yaml'}", f"-XX:CRaCCheckpointTo={t / 'image'}", "-XX:CPUFeatures=" + (os.environ.get("KILN_WARM_CPU") or _cpu(jh, env)),
-               "-cp", f"{t / 'classes'}:{cp}", "KilnBoot", gradle, str(t / "classes"), str(folder), str(ROUNDS), str(home)]
+               "-cp", f"{t / 'classes'}:{cp}", "KilnBoot", gradle, str(t / "classes"), str(folder), os.environ.get("KILN_WARM_ROUNDS") or "16", str(home)]
+        libc = ctypes.CDLL(None)
         with open(folder / "log", "w") as log:
             try:
-                subprocess.run(cmd, cwd=root, env=clean(env), stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=300, start_new_session=True)
+                subprocess.run(cmd, cwd=root, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=300, start_new_session=True, preexec_fn=lambda: libc.prctl(1, 9))  # when Kiln is killed, it goes as well
             except subprocess.TimeoutExpired:
                 return "it took too long"
             finally:
@@ -245,4 +258,4 @@ class Unpack:
         if self.lock:
             self.lock.close()
         if self.jdir:
-            _erase(self.jdir / "warm")
+            erase(self.jdir / "warm")

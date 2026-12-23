@@ -64,7 +64,7 @@ public class KilnWarm {
   }
 
   private static void end(int code) {
-    try { if (manager != null) { logging.get(LoggingOutputInternal.class).flush(); manager.stop(); } } catch (Throwable e) { System.err.println("kiln-warm: " + e); } // Gradle hands its lines on in batches
+    try { if (manager != null) { manager.flush(); manager.stop(); } } catch (Throwable e) { System.err.println("kiln-warm: " + e); } // Gradle hands its lines on in batches
     System.out.flush(); System.err.flush(); Runtime.getRuntime().halt(code);
   }
 
