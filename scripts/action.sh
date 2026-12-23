@@ -22,7 +22,7 @@ fi
 
 if [ -z "$KILN_TASKS" ]; then  # only set up: later steps call kilnw
   live="$HOME/.cache/kiln-live"; rm -rf "$live"; mkdir -p "$live"
-  if [ -d "$store" ]; then rmdir "$live"; mv "$store" "$live"; fi
+  if [ "${KILN_FETCHING:-}" != true ] && [ -d "$store" ]; then rmdir "$live"; mv "$store" "$live"; fi  # what is still on its way, kilnw moves
   if [ "$KILN_SHADOW" = true ] || [ "$KILN_SKIP" = true ]; then base=""; note "skip and shadow need 'tasks'; everything runs."; fi
   if [ "${KILN_FETCHING:-}" != true ] && [ -n "${KILN_FETCH:-}" ]; then echo "KILN_FETCH=" >> "$GITHUB_ENV"; fi  # an earlier step's
   echo "$GITHUB_ACTION_PATH" >> "$GITHUB_PATH"

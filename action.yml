@@ -1,7 +1,7 @@
 name: Kiln
 description: Run Gradle with its setup carried over from the main branch. Optionally skip what a pull request cannot affect.
 inputs:
-  tasks: { description: "The Gradle command line, without ./gradlew. Example: test --continue. Leave it out to only set Kiln up: later steps then use `kilnw` in place of ./gradlew.", required: false, default: "" }
+  tasks: { description: "The Gradle command line, without ./gradlew. Example: test --continue. They run in this step, so put it after the ones that set up Java and Gradle. Leave it out to only set Kiln up: later steps then use `kilnw` in place of ./gradlew.", required: false, default: "" }
   job: { description: "A short name for this job. Give every matrix entry its own.", required: true }
   encryption-key: { description: "The GRADLE_ENCRYPTION_KEY secret. Without it the setup cannot be carried over.", required: false, default: "" }
   skip: { description: "true: on a pull request, skip the tasks it cannot affect. Needs `tasks`, and is only for jobs whose files (APKs, classes, reports) no later step reads.", required: false, default: "false" }
@@ -26,10 +26,7 @@ runs:
       env:
         KILN_TASKS: ${{ inputs.tasks }}
         KILN_SAVE: ${{ inputs.save != 'false' && github.ref_name == (inputs.main || github.event.repository.default_branch || 'main') && contains(fromJSON('["push","schedule","workflow_dispatch"]'), github.event_name) }}
-      run: |
-        if [ -n "$KILN_TASKS" ]; then tasks="$(printf %s "$KILN_TASKS" | git hash-object --stdin | cut -c1-12)"; else tasks=any; fi
-        rm -rf "$HOME/.cache/kiln-store-$tasks"  # one folder per kind of step, and nothing left from another step of this job
-        { echo "tasks=$tasks"; echo "save=$KILN_SAVE"; echo "kilnw=$GITHUB_ACTION_PATH/kilnw"; } >> "$GITHUB_OUTPUT"
+      run: bash "$GITHUB_ACTION_PATH/scripts/key.sh"
     # Set up only, on the main branch: this step saves the folder by itself when the job ends. The folder is moved away below and comes back only when there is something new to save.
     - if: inputs.tasks == '' && steps.key.outputs.save == 'true'
       uses: actions/cache@v5

@@ -14,5 +14,5 @@ module.exports = async ({ core }) => {
   p.on('error', () => { dead = true }); p.on('exit', () => { dead = true })
   for (let i = 0; i < 300 && !dead && !fs.existsSync(lock + '.started'); i++) await new Promise(r => setTimeout(r, 10))
   if (!fs.existsSync(lock + '.started')) { try { process.kill(-p.pid) } catch { } core.info('it could not be started'); return false }
-  p.unref(); core.exportVariable('KILN_FETCH', lock); return true
+  fs.writeFileSync(lock + '.pid', String(p.pid)); p.unref(); core.exportVariable('KILN_FETCH', lock); return true
 }

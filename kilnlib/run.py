@@ -39,12 +39,13 @@ def _arrived(lock, limit=120):
     """The CI step fetches the saved setup in the background (scripts/fetch.js). It holds this lock until it is done, or dead."""
     t = time.time()
     try:
+        end = os.stat(lock + ".started").st_mtime + limit  # from its start, so that not every command waits as long again
         with open(lock) as f:
             while True:
                 try:
                     fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB); break
                 except BlockingIOError:
-                    if time.time() - t > limit:
+                    if time.time() > end:
                         say(f"the saved setup has not arrived after {limit} s"); return False
                     time.sleep(0.01)
     except OSError:
