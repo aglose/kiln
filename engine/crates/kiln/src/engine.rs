@@ -1,10 +1,10 @@
 //! What a build knows and keeps: the project, the compilers, and for every step what it was last given.
-use crate::{files::{err, remove, write, Hashes, Store}, lock::Lock, reach::Names, shape, worker::{Answer, Failed, Msg, Worker}};
+use crate::{files::{err, remove, stamp_of, unique, write, Hashes, Stamp, Store}, lock::Lock, reach::Names, shape, worker::{Answer, Failed, Msg, Worker}};
 use blake3::Hasher;
 use kiln_android::{aapt2::Aapt2, symbols::Table, zip::Archive};
 use kiln_xdl::project::{Project, Variant};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fmt::Write as _, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicU32, Ordering}, Arc, Mutex, OnceLock}, time::Instant};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fmt::Write as _, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Instant};
 
 pub type Res<T = ()> = Result<T, String>;
 
@@ -34,43 +34,75 @@ pub struct Sdk { pub boot: PathBuf, pub lambda: Option<PathBuf>, /// android.jar
 
 pub struct Engine {
     pub p: Project, pub lock: Lock, pub v: Variant, pub store: Arc<Store>, pub hashes: Hashes, /// `.kiln/<variant>`.
-    pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Saved>, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>, home: PathBuf,
+    pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Saved>, /// `state.json` as this process last read or wrote it.
+    mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Kiln that make what is in the store.
+    maker: String, /// The application being built.
+    pub app: String, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>, home: PathBuf,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason, and warnings.
     pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<i64, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, }
 
 /// Changes when what a step writes changes without its inputs doing so.
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 
 pub fn hash(parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> String { let mut h = Hasher::new(); for p in parts { let p = p.as_ref(); h.update(&(p.len() as u64).to_le_bytes()); h.update(p); } h.finalize().to_hex()[..32].to_string() }
 pub fn s(p: &Path) -> String { p.to_string_lossy().into_owned() }
 pub fn android<T>(r: kiln_android::Result<T>) -> Res<T> { r.map_err(|e| e.to_string()) }
 
+/// Where a project's builds leave their files.
+pub fn out_dir(root: &Path) -> PathBuf { std::env::var_os("KILN_OUT").map_or_else(|| root.join(".kiln"), PathBuf::from) }
+/// The state another process or an earlier build left. Steps that were at work when a build was killed are not in it: their files may be half new.
+fn load(dir: &Path, version: &str) -> Res<Saved> {
+    let mut s: Saved = fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+    if s.version != version { remove(dir)?; return Ok(Saved { version: version.into(), ..Default::default() }); }
+    if let Ok(d) = fs::read_to_string(dir.join(BUSY)) {
+        // The compilers of a killed Kiln end by themselves, but not in the same moment.
+        if let Some(pid) = fs::read_to_string(dir.join("worker.pid")).ok().filter(|p| p.parse::<u32>().is_ok()) { for _ in 0..500 { if !std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; } std::thread::sleep(std::time::Duration::from_millis(10)); } }
+        for step in d.lines() { s.steps.remove(step); s.outs.remove(step); if let Some(m) = step.strip_suffix(" resources") { s.outs.remove(&format!("{m} R.jar")); } }
+    }
+    Ok(s)
+}
+/// Lists the steps whose files were touched since `state.json` was written.
+const BUSY: &str = "busy";
+
 impl Engine {
-    pub fn open(p: Project, lock: Lock, v: Variant, store: Arc<Store>, home: PathBuf) -> Res<Engine> {
+    pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>, home: PathBuf) -> Res<Engine> {
         let java = match std::env::var_os("JAVA_HOME") { Some(h) if !h.is_empty() => PathBuf::from(h), _ => { let j = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("java")).find(|f| f.is_file())).ok_or("no Java found: set JAVA_HOME to a JDK")?; fs::canonicalize(&j).map_err(err(&j))?.ancestors().nth(2).unwrap().to_path_buf() } };
         if !java.join("bin/javac").is_file() { return Err(format!("{} is not a JDK (it has no bin/javac): set JAVA_HOME", java.display())); }
-        let name = if v.name.is_empty() { "main" } else { &v.name }; let dir = std::env::var_os("KILN_OUT").map_or_else(|| p.root.join(".kiln"), PathBuf::from).join(name);
-        let mut saved: Saved = fs::read(dir.join("state.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-        let version = hash([VERSION, env!("CARGO_PKG_VERSION"), &s(&java)]); if saved.version != version { remove(&dir)?; saved = Saved { version, ..Default::default() }; }
+        let name = if v.name.is_empty() { "main" } else { &v.name }; let out = out_dir(&p.root); let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
+        // Whoever changes Kiln changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
+        let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(hashes.tree(&home)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])));
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes: Default::default(), dir, java, threads, saved: Mutex::new(saved), worker: OnceLock::new(), aapt: OnceLock::new(), home, classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), home, classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default() })
     }
-    pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; write(&self.dir.join("state.json"), &b) }
+    pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
     /// Between two builds of the same process: new files, new project, same compilers.
-    pub fn again(&mut self, p: Project, lock: Lock) {
+    pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
         if lock.text() != self.lock.text() { self.libraries.lock().unwrap().clear(); }
-        self.p = p; self.lock = lock; self.diffs.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
-        // Somebody deleted what the steps left: then nothing is known any more.
-        if !self.dir.join("state.json").is_file() { let mut g = self.saved.lock().unwrap(); g.steps.clear(); g.outs.clear(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
+        self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
+        // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
+        let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
+        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { *self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
+        Ok(())
     }
 
-    /// False if the compilers have ended.
-    pub fn usable(&self) -> bool { self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
+    /// False if the compilers have ended, or if the project now wants others.
+    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.list("tool", t).iter().map(|n| self.lock.libraries.get(n)).eq(l.list("tool", t).iter().map(|n| l.libraries.get(n))); same("worker") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
 
     pub fn rec(&self, step: &str) -> Option<Rec> { self.saved.lock().unwrap().steps.get(step).cloned() }
     pub fn done(&self, step: &str, r: Rec) { self.saved.lock().unwrap().steps.insert(step.into(), r); }
-    pub fn forget(&self, step: &str) { self.saved.lock().unwrap().steps.remove(step); }
+    /// The step will now change its files. On disk first: if this process dies, the next one must know.
+    pub fn begin(&self, step: &str) -> Res {
+        use std::io::Write; let f = self.dir.join(BUSY); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?; fs::OpenOptions::new().create(true).append(true).open(&f).and_then(|mut o| o.write_all(format!("{step}\n").as_bytes())).map_err(err(&f))
+    }
+    pub fn forget(&self, step: &str) -> Res { self.begin(step)?; self.saved.lock().unwrap().steps.remove(step); Ok(()) }
+    /// Files of the project that changed while the build was at work: what the steps made from them is not kept as known. Gives their names.
+    pub fn drop_moved(&self) -> Vec<String> {
+        let moved: Vec<String> = self.hashes.moved().iter().map(|p| s(p)).collect(); if moved.is_empty() { return moved; } let ran = self.ran.lock().unwrap(); let mut g = self.saved.lock().unwrap();
+        // Steps without a list of files read few and are quick, so all of those that ran go.
+        g.steps.retain(|n, r| !ran.contains_key(n) || !(r.files.is_empty() || moved.iter().any(|m| r.files.contains_key(m)))); let root = s(&self.p.root); moved.iter().map(|m| m.strip_prefix(&root).unwrap_or(m).trim_start_matches('/').to_string()).collect()
+    }
     pub fn ver(&self, out: &str) -> Option<Ver> { self.saved.lock().unwrap().outs.get(out).cloned() }
     pub fn took(&self, step: &str) -> Option<f32> { self.saved.lock().unwrap().took.get(step).copied() }
     /// Notes that a step really worked, for how long, and why.
@@ -81,15 +113,14 @@ impl Engine {
     /// Runs a step only if its key changed or `outs` are gone. True if it ran.
     pub fn keyed(&self, step: &str, key: String, outs: &[&Path], run: impl FnOnce() -> Res<Vec<String>>) -> Res<bool> {
         if self.rec(step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(false); }
-        let why = if self.rec(step).is_some() { "something it reads changed" } else { "first time" }; self.forget(step); let t = Instant::now(); let gives = run()?; self.done(step, Rec { key, gives, ..Default::default() }); self.worked(step, t, why); Ok(true)
+        let why = if self.rec(step).is_some() { "something it reads changed" } else { "first time" }; self.forget(step)?; let t = Instant::now(); let gives = run()?; self.done(step, Rec { key, gives, ..Default::default() }); self.worked(step, t, why); Ok(true)
     }
     /// Something that is the same for everyone with the same key; made once per machine. `make` gets a new folder to fill.
     pub fn shared(&self, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
-        let to = self.store.dir.join(kind).join(key); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
+        let to = self.store.dir.join(kind).join(hash([&self.maker, key])); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
         cell.get_or_init(|| {
             if to.is_dir() { return Ok(to.clone()); }
-            static N: AtomicU32 = AtomicU32::new(0); let tmp = self.store.dir.join("new").join(format!("{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-            fs::create_dir_all(&tmp).map_err(err(&tmp))?; fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
+            let new = self.store.dir.join("new"); let tmp = new.join(unique()); fs::create_dir_all(&new).map_err(err(&new))?; fs::create_dir(&tmp).map_err(err(&tmp))?; fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
             if let Err(e) = make(&tmp) { let _ = remove(&tmp); return Err(e); }
             // Another process may have been faster; its result is as good.
             if let Err(e) = fs::rename(&tmp, &to) { let _ = remove(&tmp); if !to.is_dir() { return Err(err(&to)(e)); } }
@@ -123,7 +154,7 @@ impl Engine {
     }
 
     pub fn aapt(&self) -> Res<&Aapt2> {
-        if self.aapt.get().is_none() { let j = self.tool("aapt2")?; let exe = android(kiln_android::aapt2::unpack(&j[0], &self.store.dir.join("aapt2")))?; let _ = self.aapt.set(Aapt2::new(&exe, self.threads)); }
+        if self.aapt.get().is_none() { let j = self.tool("aapt2")?; let exe = android(kiln_android::aapt2::unpack(&j[0], &self.store.dir.join("aapt2").join(self.tool_sum("aapt2"))))?; let _ = self.aapt.set(Aapt2::new(&exe, self.threads)); }
         Ok(self.aapt.get().unwrap())
     }
     pub fn worker(&self) -> Res<&Worker> {
@@ -131,11 +162,11 @@ impl Engine {
         static START: Mutex<()> = Mutex::new(()); let _g = START.lock().unwrap(); if let Some(w) = self.worker.get() { return Ok(w); } self.start_worker()
     }
     fn start_worker(&self) -> Res<&Worker> {
-        let mut cp = vec![s(&self.home)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?; let f = fs::File::create(&log).map_err(err(&log))?;
-        let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| "3g".into()); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
+        let mut cp = vec![s(&self.home)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
+        let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| "3g".into()); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
         o.extend(std::env::var("KILN_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
-        let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), f).map_err(|e| format!("cannot start Java: {e}"))?; let _ = self.worker.set(w); Ok(self.worker.get().unwrap())
+        let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?; write(&self.dir.join("worker.pid"), w.pid().to_string().as_bytes())?; let _ = self.worker.set(w); Ok(self.worker.get().unwrap())
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
         match self.worker()?.call(m) {

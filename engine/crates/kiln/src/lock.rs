@@ -97,7 +97,7 @@ impl Lock {
             l.lists.insert(format!("tool {tool}"), names);
         }
         if let Some(v) = protoc { let (name, file) = store.locate(&format!("com.google.protobuf:protoc:{v}:{}-x86_64@exe", versions["os"]))?; l.add(&name, [file].into_iter())?; l.lists.insert("tool protoc".into(), vec![name]); }
-        for x in &p.modules { l.lists.insert(format!("declared {}", x.path), vec![declared(x)]); }
+        for x in &p.modules { l.lists.insert(format!("declared {}", x.path), vec![declared(x)]); } l.lists.insert("tools".into(), tools(p));
         Ok(l)
     }
     fn add(&mut self, name: &str, files: impl Iterator<Item = PathBuf>) -> Result<(), String> {
@@ -109,13 +109,16 @@ impl Lock {
         let known: BTreeSet<&str> = self.lists.keys().filter_map(|k| k.strip_prefix("declared ")).collect(); let mut bad = vec![];
         for m in &p.modules { if self.list("declared", &m.path).first() != Some(&declared(m)) { bad.push(m.path.as_str()); } }
         bad.extend(known.iter().filter(|k| p.module(k).is_none())); bad.sort();
+        if self.list("tools", "") != tools(p) { return Err(format!("{FILE} was made for other versions of Kotlin or KSP ({}) than the build files name ({}): run `kiln import` again", self.list("tools", "").join(", "), tools(p).join(", "))); }
         if bad.is_empty() { return Ok(()); }
         Err(format!("the dependencies of {} are not those in {FILE}. Kiln cannot resolve libraries by itself yet: change them in the Gradle files too and run `kiln import`", bad.join(", ")))
     }
 }
+fn tools(p: &Project) -> Vec<String> { [Some(format!("kotlin {}", p.kotlin_version)), p.ksp_version.as_ref().map(|k| format!("ksp {k}"))].into_iter().flatten().collect() }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {:?} {:?} {:?} {:?} {}", d.scope, if d.bucket == Bucket::Api { "api" } else { "" }, d.configuration(), d.on, d.exclude, d.transitive)).collect();
+    if let Some(d) = m.android.as_ref().and_then(|a| a.desugaring.as_ref()) { l.push(format!("desugaring {d:?}")); } if let Some(x) = &m.features.protobuf { l.push(format!("protoc {:?}", x.protoc)); }
     l.sort(); blake3::hash(l.join("\n").as_bytes()).to_hex()[..16].to_string()
 }
 

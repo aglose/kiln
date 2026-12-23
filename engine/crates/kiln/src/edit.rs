@@ -6,12 +6,12 @@ use std::{fs, path::Path};
 type Res = Result<(), String>;
 pub fn all<T>(r: Result<T, Vec<kiln_xdl::diag::Diag>>) -> Result<T, String> { r.map_err(|e| e.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n")) }
 
-pub fn check(root: &Path, out: &Out) -> Res { let p = all(kiln_xdl::load(root, &[]))?; out('o', &format!("{}: {} modules, no errors", p.name, p.modules.len())); Ok(()) }
+pub fn check(root: &Path, json: bool, out: &Out) -> Res { let p = all(kiln_xdl::load(root, &[]))?; out('o', &if json { serde_json::json!({ "ok": true, "project": p.name, "modules": p.modules.len() }).to_string() } else { format!("{}: {} modules, no errors", p.name, p.modules.len()) }); Ok(()) }
 /// The values in effect and where each comes from.
 pub fn show(root: &Path, module: Option<&str>, json: bool, out: &Out) -> Res {
-    let s = all(Sources::read(root))?; let e = Evaluated::new(&s); let i = module.map(|m| s.find(m).ok_or_else(|| format!("there is no module {m}"))).transpose()?;
-    if json { let mut v = e.json(); if let Some(i) = i { v = v["modules"][i].take(); } out('o', &format!("{v:#}")); return Ok(()); }
-    for v in match i { Some(i) => e.shown(i), None => e.shown_project() } { out('o', &format!("{:60} {:50} {}:{} ({})", v.path, v.value, v.file, v.line, v.by)); } Ok(())
+    let s = all(Sources::read(root))?; let e = Evaluated::new(&s); let mut wrong = e.errors.clone(); if wrong.is_empty() { wrong = e.project().err().unwrap_or_default(); } let i = module.map(|m| s.find(m).ok_or_else(|| format!("there is no module {m}"))).transpose()?;
+    if json { let mut v = e.json(); if let Some(i) = i { let errors = v["errors"].take(); v = v["modules"][i].take(); v["errors"] = errors; } v["ok"] = wrong.is_empty().into(); out('o', &format!("{v:#}")); return if wrong.is_empty() { Ok(()) } else { Err(String::new()) }; }
+    for v in match i { Some(i) => e.shown(i), None => e.shown_project() } { out('o', &format!("{:60} {:50} {}:{} ({})", v.path, v.value, v.file, v.line, v.by)); } if wrong.is_empty() { Ok(()) } else { all(Err(wrong)) }
 }
 pub fn fmt(files: &[&str], check: bool) -> Res {
     let mut bad = vec![];

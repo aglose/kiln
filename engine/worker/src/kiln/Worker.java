@@ -57,8 +57,9 @@ public final class Worker {
     public static void main(String[] a) throws Exception {
         var real = System.out; System.setOut(System.err);   // whatever a compiler prints must not mix with the answers
         System.setProperty("kotlin.environment.keepalive", "true"); System.setProperty("java.awt.headless", "true");
-        Map<String, Step> steps = Map.ofEntries(Map.entry("kotlin", Kotlin::compile), Map.entry("snapshot", Kotlin::snapshot), Map.entry("changes", Names::changes), Map.entry("ksp", Ksp::run), Map.entry("javac", Javac::run), Map.entry("ping", (i, o, l) -> { }),
-            Map.entry("transform", Transform::run), Map.entry("dex", Dex::run), Map.entry("dex-merge", Tools.step("kiln.D8Tool$Merge", "d8")), Map.entry("global-synthetics", Tools.step("kiln.D8Tool$Globals", "d8")), Map.entry("l8", Tools.step("kiln.D8Tool$L8", "d8")), Map.entry("hilt-aggregate", Tools.step("kiln.Hilt", "tool")), Map.entry("manifest", Tools.step("kiln.Manifest", "tool")));
+        // Each one names its class only when it runs: a project without KSP has no KSP to load.
+        Map<String, Step> steps = Map.ofEntries(Map.entry("kotlin", (i, o, l) -> Kotlin.compile(i, o, l)), Map.entry("snapshot", (i, o, l) -> Kotlin.snapshot(i, o, l)), Map.entry("changes", (i, o, l) -> Names.changes(i, o, l)), Map.entry("ksp", (i, o, l) -> Ksp.run(i, o, l)), Map.entry("javac", (i, o, l) -> Javac.run(i, o, l)), Map.entry("ping", (i, o, l) -> { }),
+            Map.entry("transform", (i, o, l) -> Transform.run(i, o, l)), Map.entry("dex", (i, o, l) -> Dex.run(i, o, l)), Map.entry("dex-merge", Tools.step("kiln.D8Tool$Merge", "d8")), Map.entry("global-synthetics", Tools.step("kiln.D8Tool$Globals", "d8")), Map.entry("l8", Tools.step("kiln.D8Tool$L8", "d8")), Map.entry("hilt-aggregate", Tools.step("kiln.Hilt", "tool")), Map.entry("manifest", Tools.step("kiln.Manifest", "tool")));
         var pool = Executors.newCachedThreadPool(r -> { var t = new Thread(null, r, "step", 64L << 20); t.setDaemon(true); return t; });
         var in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8), 1 << 16);
         for (Msg q; (q = read(in)) != null; ) {

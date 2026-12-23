@@ -27,12 +27,12 @@ pub struct Answer { pub msg: Msg, pub notes: Vec<Note> }
 pub struct Failed(pub Vec<Note>);
 
 type Waiting = Arc<Mutex<(HashMap<u64, mpsc::Sender<Msg>>, bool)>>;
-pub struct Worker { child: Mutex<Child>, input: Mutex<ChildStdin>, waiting: Waiting, next: std::sync::atomic::AtomicU64 }
+pub struct Worker { log: std::path::PathBuf, child: Mutex<Child>, input: Mutex<ChildStdin>, waiting: Waiting, next: std::sync::atomic::AtomicU64 }
 impl Worker {
-    pub fn start(java: &Path, options: &[String], class_path: &str, log: std::fs::File) -> io::Result<Worker> {
+    pub fn start(java: &Path, options: &[String], class_path: &str, log: &Path) -> io::Result<Worker> {
         // Options from the environment would change what the compilers do without anyone seeing it.
         let mut child = Command::new(java).args(options).args(["-cp", class_path, "kiln.Worker"]).env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS").env_remove("CLASSPATH")
-            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(log).spawn()?;
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(std::fs::File::create(log)?).spawn()?;
         let input = Mutex::new(child.stdin.take().unwrap()); let out = child.stdout.take().unwrap(); let waiting: Waiting = Default::default(); let w = waiting.clone();
         std::thread::spawn(move || {
             let mut cur = Msg::default();
@@ -45,10 +45,15 @@ impl Worker {
             // The JVM has ended: whoever still waits gets an error, because its sender is dropped here, and so does everyone who comes later.
             let mut g = w.lock().unwrap(); g.1 = true; g.0.clear();
         });
-        Ok(Worker { child: Mutex::new(child), input, waiting, next: Default::default() })
+        Ok(Worker { log: log.into(), child: Mutex::new(child), input, waiting, next: Default::default() })
     }
     pub fn call(&self, m: Msg) -> Result<Answer, Failed> {
-        let gone = || Failed(vec![Note { error: true, text: "the compiler process ended unexpectedly; its last words are in .kiln/worker.log".into() }]);
+        let gone = || {
+            // Without the exit code it could look like a mistake in the project: 137 and 9 mean that the system stopped it, mostly for lack of memory.
+            let how = self.child.lock().unwrap().wait().map_or_else(|e| e.to_string(), |s| s.to_string()); let t = std::fs::read(&self.log).unwrap_or_default(); let t = String::from_utf8_lossy(&t); let t: Vec<&str> = t.lines().filter(|l| !l.trim_start().starts_with("at ")).collect();
+            let hint = if how.contains("signal: 9") { "; most likely the machine ran out of memory (KILN_HEAP and KILN_THREADS make Kiln use less)" } else if how.contains("status: 3") { ": it ran out of memory. KILN_HEAP gives it more than the usual 3g, KILN_THREADS=2 lets it do less at once" } else { "" };
+            Failed(vec![Note { error: true, text: format!("the compiler process ended unexpectedly ({how}){hint}\n{}\n(all of it: {})", t[t.len().saturating_sub(8)..].join("\n"), self.log.display()) }])
+        };
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let (tx, rx) = mpsc::channel(); let mut b = vec![]; m.write(id, &mut b);
         { let mut g = self.waiting.lock().unwrap(); if g.1 { return Err(gone()); } g.0.insert(id, tx); }
         { let mut i = self.input.lock().unwrap(); if i.write_all(&b).and_then(|_| i.flush()).is_err() { return Err(gone()); } }
@@ -59,6 +64,7 @@ impl Worker {
         Ok(Answer { msg, notes })
     }
 }
+impl Worker { pub fn pid(&self) -> u32 { self.child.lock().unwrap().id() } }
 impl Drop for Worker { fn drop(&mut self) { let mut c = self.child.lock().unwrap(); let _ = c.kill(); let _ = c.wait(); } }
 
 #[cfg(test)]

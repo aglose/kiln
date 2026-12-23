@@ -11,8 +11,12 @@ pub fn err(p: &Path) -> impl Fn(io::Error) -> String + '_ { move |e| format!("{}
 /// Written beside its place and then moved there, so that a reader never sees half a file.
 pub fn write(p: &Path, b: &[u8]) -> Result<(), String> {
     if let Some(d) = p.parent() { fs::create_dir_all(d).map_err(err(d))?; }
-    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    let t = p.with_file_name(format!(".{}-{}.new", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))); fs::write(&t, b).map_err(err(&t))?; fs::rename(&t, p).map_err(err(p))
+    let t = p.with_file_name(format!(".{}.new", unique())); fs::write(&t, b).map_err(err(&t))?; fs::rename(&t, p).map_err(err(p))
+}
+/// A name nobody else uses. The number of the process is not enough: in two containers that share a store it may be the same.
+pub fn unique() -> String {
+    use std::{hash::{BuildHasher, Hasher}, sync::{atomic::{AtomicU32, Ordering}, OnceLock}}; static N: AtomicU32 = AtomicU32::new(0); static ME: OnceLock<u64> = OnceLock::new();
+    format!("{:016x}-{}-{}", ME.get_or_init(|| std::hash::RandomState::new().build_hasher().finish()), std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 /// Writes only when the content differs, so that the time of the file says something.
 pub fn put(p: &Path, b: &[u8]) -> Result<bool, String> { if fs::read(p).is_ok_and(|o| o == b) { return Ok(false); } write(p, b).map(|()| true) }
@@ -22,20 +26,32 @@ pub fn remove(d: &Path) -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Stamp { time: i128, size: u64, node: u64 }
+pub struct Stamp { time: i128, size: u64, node: u64 }
 fn stamp(m: &fs::Metadata) -> Stamp { Stamp { time: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128, size: m.size(), node: m.ino() } }
+pub fn stamp_of(p: &Path) -> Option<Stamp> { fs::metadata(p).ok().map(|m| stamp(&m)) }
 
 /// Hashes of files, remembered as long as time, size and number of the file stay the same.
+///
+/// A compiler opens a source after its hash was taken. So for each file of the project (`root` without `out`) the first look in a build is noted, and `moved` says at the end which ones
+/// changed since: what was made from them may be neither the old nor the new state.
 #[derive(Default)]
-pub struct Hashes(Mutex<HashMap<PathBuf, (Stamp, Hash)>>);
+pub struct Hashes { known: Mutex<HashMap<PathBuf, (Stamp, Hash)>>, first: Mutex<HashMap<PathBuf, Option<Stamp>>>, root: PathBuf, out: PathBuf }
 impl Hashes {
+    pub fn new(root: &Path, out: &Path) -> Hashes { Hashes { root: root.into(), out: out.into(), ..Default::default() } }
+    /// Notes how a file looks before it is read. `None`: it has already changed in this build.
+    pub fn touch(&self, p: &Path, s: Stamp) { if p.starts_with(&self.root) && !p.starts_with(&self.out) { self.first.lock().unwrap().entry(p.into()).and_modify(|o| if *o != Some(s) { *o = None }).or_insert(Some(s)); } }
+    /// Kiln itself wrote this one.
+    pub fn mine(&self, p: &Path) { self.first.lock().unwrap().remove(p); }
+    pub fn moved(&self) -> Vec<PathBuf> { self.first.lock().unwrap().iter().filter(|(p, s)| s.is_none() || stamp_of(p) != **s).map(|x| x.0.clone()).collect() }
+    /// A new build begins.
+    pub fn fresh(&self) { self.first.lock().unwrap().clear(); }
     pub fn of(&self, p: &Path) -> Result<Hash, String> {
-        let m = fs::metadata(p).map_err(err(p))?; let s = stamp(&m);
-        if let Some((o, h)) = self.0.lock().unwrap().get(p) { if *o == s { return Ok(*h); } }
+        let m = fs::metadata(p).map_err(err(p))?; let s = stamp(&m); self.touch(p, s);
+        if let Some((o, h)) = self.known.lock().unwrap().get(p) { if *o == s { return Ok(*h); } }
         let h = blake3::hash(&fs::read(p).map_err(err(p))?);
         // A file changed twice within one tick of the clock would look unchanged, so a very young one is not remembered.
         let old = m.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|d| d > Duration::from_millis(30));
-        if old { self.0.lock().unwrap().insert(p.into(), (s, h)); }
+        if old { self.known.lock().unwrap().insert(p.into(), (s, h)); }
         Ok(h)
     }
     /// All files below a folder with their hashes, by their path below it. A folder that is not there is empty.
@@ -92,6 +108,7 @@ mod tests {
     #[test] fn a_changed_file_has_a_new_hash() {
         let d = std::env::temp_dir().join(format!("kiln-files-{}", std::process::id())); let f = d.join("a/b"); let h = Hashes::default();
         write(&f, b"1").unwrap(); let a = h.of(&f).unwrap(); assert!(!put(&f, b"1").unwrap()); assert!(put(&f, b"2").unwrap()); assert_ne!(a, h.of(&f).unwrap());
+        let w = Hashes::new(&d, &d.join("out")); w.of(&f).unwrap(); assert!(w.moved().is_empty()); write(&f, b"3").unwrap(); assert_eq!(w.moved(), [f.clone()]); w.of(&f).unwrap(); assert_eq!(w.moved(), [f.clone()]); w.fresh(); w.of(&f).unwrap(); assert!(w.moved().is_empty()); write(&f, b"2").unwrap();
         write(&d.join("a/.hidden"), b"x").unwrap(); assert_eq!(h.tree(&d).unwrap(), [("a/b".to_string(), blake3::hash(b"2"))]); assert!(h.tree(&d.join("none")).unwrap().is_empty()); remove(&d).unwrap(); remove(&d).unwrap();
     }
 }

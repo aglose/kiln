@@ -67,6 +67,13 @@ const PLUGINS: [(&str, &str); 24] = [
     ("DependencyGuardPlugin", "-"),
 ];
 
+/// The plugins of a module that Kiln does not know, so nobody can say what they add to an app.
+pub fn unknown_plugins(m: &Json) -> Vec<String> {
+    let class = |p: &str| p.trim_end_matches("_Decorated").rsplit('.').next().unwrap_or(p).to_string();
+    let known = |p: &str| !p.contains('.') || p.starts_with("org.gradle.") || p.starts_with("com.android.") || PLUGINS.iter().any(|x| x.0 == class(p));
+    list(m, "plugins").filter_map(Json::as_str).filter(|p| !known(p)).map(class).collect()
+}
+
 /// Features whose libraries follow from their block: the head of the rule, the block, the start of the library that
 /// shows that a module takes them, and how the libraries start that can be the feature's own.
 const BRINGS: [(&str, &str, &str, &str); 4] = [
@@ -386,6 +393,7 @@ impl Names<'_> {
             f.extend(text(x, "dimension").map(|d| Fact::one(at("dimension"), format!(":{d}"))));
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
+            f.extend(number(x, "minSdk").map(|v| Fact::one(at("minSdk"), v)));
             flavors.push(name);
         }
         let mut measured = vec![];
@@ -406,6 +414,7 @@ impl Names<'_> {
                 f.push(Fact::one(at("minify"), "true"));
             }
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
+            f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             for (what, v) in [("fields for BuildConfig", &x["buildConfigFields"]), ("resValues", &x["resValues"]), ("placeholders", &x["placeholders"])] {
                 if v.as_object().is_some_and(|o| !o.is_empty()) {
                     note(format!("build type {name} has {what}; write them by hand"));

@@ -56,9 +56,13 @@ pub fn par_map<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> 
 
 /// A path next to `target` that no other thread or process uses, for "write, then rename into place".
 pub(crate) fn temp_beside(target: &Path) -> PathBuf {
+    // Not only the number of the process: in two containers that share a folder it may be the same.
+    use std::hash::{BuildHasher, Hasher};
     static N: AtomicU64 = AtomicU64::new(0);
+    static ME: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let me = ME.get_or_init(|| std::hash::RandomState::new().build_hasher().finish());
     let name = target.file_name().unwrap_or_default().to_string_lossy();
-    target.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
+    target.with_file_name(format!(".{name}.{me:x}.{}.{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)))
 }
 
 /// Writes a file so that a reader sees the old or the new content, never a part.

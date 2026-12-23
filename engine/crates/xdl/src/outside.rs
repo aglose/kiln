@@ -7,6 +7,13 @@ use crate::eval::literal;
 use crate::syntax::{Kind, Value};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::RwLock;
+
+/// The environment of the command, when that is not the one of this process: a server works for commands that come from elsewhere.
+static ENVIRONMENT: RwLock<Option<HashMap<String, String>>> = RwLock::new(None);
+pub fn use_environment(of: Option<HashMap<String, String>>) {
+    *ENVIRONMENT.write().unwrap() = of;
+}
 
 /// A value that stands in the file, or the place it comes from.
 #[derive(Debug, Clone, PartialEq)]
@@ -59,12 +66,15 @@ impl Outside {
         let found = match s.kind {
             SourceKind::LocalProperty => self.local.get(&s.name).cloned(),
             SourceKind::Property => self.properties.get(&s.name).cloned(),
-            SourceKind::Environment => std::env::var(&s.name).ok(),
+            SourceKind::Environment => match &*ENVIRONMENT.read().unwrap() {
+                Some(e) => e.get(&s.name).cloned(),
+                None => std::env::var(&s.name).ok(),
+            },
         };
         found.or_else(|| s.otherwise.clone()).ok_or_else(|| {
             let (what, fix) = match s.kind {
                 SourceKind::LocalProperty => ("local.properties has no", format!("add `{}=...` to it", s.name)),
-                SourceKind::Property => ("there is no property", format!("give it with -P{}=... or in gradle.properties", s.name)),
+                SourceKind::Property => ("there is no property", format!("add `{}=...` to gradle.properties", s.name)),
                 SourceKind::Environment => ("there is no environment variable", "set it".to_string()),
             };
             format!("{}: {what} '{}'; {fix}, or write `otherwise` in the build file", s.at, s.name)
