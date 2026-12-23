@@ -124,6 +124,18 @@ def _blank_scripts(root):
     return sorted(out)
 
 
+def _empty_folders(root, until):
+    """Empty folders that plugins made while Gradle set itself up, before `until`. Git does not carry them, and Gradle sees when one is gone (the baseline profile plugin makes such folders). What a task made is not among them."""
+    out = []; skip = {"build", ".gradle", ".kotlin", ".git", "node_modules"}
+    for top in (git(root, "ls-files", "-z", "--others", "--directory", ok=True) or "").split("\0"):
+        if top.endswith("/") and not skip & set(top.split("/")):
+            for d, ds, fs in os.walk(Path(root) / top):
+                ds[:] = [x for x in ds if x not in skip]
+                if not ds and not fs and not os.listdir(d) and os.stat(d).st_mtime <= until:
+                    out.append(os.path.relpath(d, root))
+    return sorted(out)
+
+
 def _stored(jdir, cc, since):
     """The configuration cache entries of this job alone. What other commands stored may hold passwords that a pull request must not get."""
     lst = jdir / "entries.txt"
@@ -160,7 +172,7 @@ def save(root, job, store, args, start=None):
         for p in [*keep, jdir / "graph.json", *builds]:
             if p.exists():
                 t.add(p, arcname=os.path.relpath(p, top))
-    meta = dict(format=3, command=safe_args(args), inits=init_print(root, args), start=start, made=(jdir / "graph.json").stat().st_mtime_ns, size=tmp.stat().st_size, root=str(root), top=str(top), home=str(user_home()), setup=setup_print(root, "HEAD", Graph(data)), blank=_blank_scripts(root), needs=sorted(_home_parts(user_home())))
+    meta = dict(format=3, command=safe_args(args), inits=init_print(root, args), start=start, made=(jdir / "graph.json").stat().st_mtime_ns, size=tmp.stat().st_size, root=str(root), top=str(top), home=str(user_home()), setup=setup_print(root, "HEAD", Graph(data)), blank=_blank_scripts(root), empty=_empty_folders(root, (jdir / "graph.json").stat().st_mtime), needs=sorted(_home_parts(user_home())))
     (out / "meta.json").write_text(json.dumps(meta))
     shutil.copyfile(jdir / "graph.json", out / "graph.json")
     os.replace(tmp, out / "setup.tar")
@@ -205,6 +217,9 @@ def restore(root, job, store):
         members = [m for m in t.getmembers() if m.isdir() or not (top / m.name).exists()]  # what is already here stays
         kw = {"filter": "tar"} if hasattr(tarfile, "tar_filter") else {}
         t.extractall(top, members=members, **kw)
+    for d in meta.get("empty", []):
+        if not os.path.isabs(d) and ".." not in d.split("/") and Path(os.path.realpath(root / d)).is_relative_to(os.path.realpath(root)):
+            (root / d).mkdir(parents=True, exist_ok=True)
     return None
 
 

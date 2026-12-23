@@ -206,6 +206,12 @@ class Check:
         for n in ("GRADLE_OPTS", "KILN_PUBLISH"):
             self.env.pop(n)
 
+    def folders(self):
+        """A plugin makes an empty folder while Gradle sets itself up, as the baseline profile plugin does. A task makes one too, which is its own business."""
+        ini = self.t / "made.gradle"; ini.write_text("gradle.beforeProject { p -> if (p.path == ':lonely') { def d = new File(p.projectDir, 'src/x/made'); d.mkdirs(); p.fileTree(d).files; d.listFiles(); p.tasks.register('own') { def o = new File(p.projectDir, 'src/y/own'); doLast { o.mkdirs() } } } }\n"); T = ("own", "lonely:check2", "-I", str(ini)); made, own = self.p / "lonely/src/x/made", self.p / "lonely/src/y/own"
+        self.fresh(); a = self.kiln("--save", "--job", "made", tasks=T); both = made.is_dir() and own.is_dir(); meta = json.loads(next((self.t / "store").glob("made-*/meta.json")).read_text()); self.fresh(); gone = not made.exists(); r = self.kiln("--job", "made", tasks=T)
+        self.ok("an empty folder that a plugin made is brought along", both and gone and r.rep["reused"] and made.is_dir() and meta["empty"] == ["lonely/src/x/made"], str(meta["empty"]) + a.all + r.all)
+
     def fetching(self):
         """The CI step fetches in the background; actions/cache is played by a small script."""
         if not shutil.which("node"):
@@ -216,7 +222,7 @@ class Check:
             e = dict(os.environ, RUNNER_WORKSPACE=str(self.t / "work/repo"), RUNNER_TEMP=str(self.t), GITHUB_ENV=str(envf), KILN_PATH=str(late), KILN_KEY="k", KILN_RESTORE_KEYS="k-", FROM=str(there), TO=str(late), RELEASE=str(release))
             r = subprocess.run(["node", "-e", f"require('{js}')({{ core: {{ info: console.error, exportVariable: (k, v) => require('fs').appendFileSync(process.env.GITHUB_ENV, k + '=' + v) }} }}).then(r => console.log(r))"], env=e, capture_output=True, text=True, timeout=30); self.env["KILN_FETCH"] = envf.read_text().partition("=")[2]; return r, not late.exists()
         def go():
-            old = self.env.get("KILN_STORE"); live = self.t / "live"; shutil.rmtree(live, ignore_errors=True); live.mkdir(); self.env.update(KILN_STORE=str(live), KILN_PUBLISH=str(late)); self.fresh(); threading.Timer(4, release.touch).start(); r = self.kiln("--job", "f", tasks=T); self.env["KILN_STORE"] = old; self.env.pop("KILN_PUBLISH"); return r
+            old = self.env.get("KILN_STORE"); live = self.t / "live"; shutil.rmtree(live, ignore_errors=True); live.mkdir(); self.env.update(KILN_STORE=str(live), KILN_PUBLISH=str(late)); self.fresh(); late_on = threading.Timer(4, release.touch); late_on.start(); r = self.kiln("--job", "f", tasks=T); late_on.cancel(); self.env["KILN_STORE"] = old; self.env.pop("KILN_PUBLISH"); return r
         copy = "if (process.env['INPUT_RESTORE-KEYS'] !== 'k-' || process.env.INPUT_PATH !== process.env.TO || process.env.GITHUB_ENV === undefined) process.exit(1); const fs = require('fs'), t = setInterval(() => { if (fs.existsSync(process.env.RELEASE)) { clearInterval(t); fs.cpSync(process.env.FROM, process.env.TO, { recursive: true }) } }, 50)"  # it arrives when the test says so, not after a time
         b, early = begin(copy); r = go(); self.ok("fetched in the background: the step ends before it has arrived, and kiln waits for it", b.stdout.strip() == "true" and early and r.returncode == 0 and r.rep["reused"] and "for the saved setup to arrive" in r.all, b.stdout + b.stderr + r.all)
         # a store of two commands, unpacked slowly, while the scripts of the action run
@@ -370,7 +376,7 @@ def main():
         t = tempfile.mkdtemp(prefix="kiln-test-")
         try:
             c = Check(Path(g).resolve(), Path(t).resolve())
-            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving(), c.homing(), c.fetching()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
+            [dict(zip(("--main", "--extras", "--warm"), (c.all, lambda: (c.extras(), c.saving(), c.folders(), c.homing(), c.fetching()), c.warm)))[x]() for x in part]; print(f"{Path(g).name}: {c.n - len(c.bad)} of {c.n} checks pass"); fail += len(c.bad)
         finally:
             shutil.rmtree(t, ignore_errors=True)
     return 1 if fail else 0
