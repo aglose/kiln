@@ -157,6 +157,9 @@ def examine(root):
     vary = [w for k, v in given.items() if k not in hidden for x, w in v if side.search(x)]
     if vary:
         add("work", "Settings that differ between the main branch and pull requests, read while the build sets up", "Gradle sets up again when such a value is not the one it was saved with.", "Save with the pull request's values: `kiln prepare`, see the kiln-tools recipe.", vary)
+    warm = [f"{n}:{i}" for n in flows for txt in [(root / n).read_text(errors="replace")] if re.search(r"(?m)^[^#\n]*(\bwarm|KILN_WARM)\s*:\s*['\"]?true", txt) for i, ln in enumerate(txt.splitlines(), 1) if re.match(r"\s*-?\s*(?!GRADLE_ENCRYPTION_KEY|encryption-key)[A-Za-z_][\w-]*\s*:.*secrets\.", ln)]
+    if warm:
+        add("check", "Secrets next to a warm Gradle", "With `warm`, every variable of the job that saves ends up in the saved file, whether or not the build reads it.", "Give the saving job only what pull requests may see, or save with `kiln prepare`.", warm)
     clean = [n for n in flows if "gradle/actions/setup-gradle" in (root / n).read_text(errors="replace") and not re.search(r"cache-cleanup\s*:\s*['\"]?never", (root / n).read_text(errors="replace"))]
     if clean:
         add("note", "setup-gradle cleans its cache", "The cleanup removes downloads that the saved setup points to.", "In jobs that use Kiln: `cache-cleanup: never`.", clean)

@@ -18,7 +18,7 @@ One rule covers all of them: **these tools decide what to check or test. Next to
 
 ## Before anything: which secrets does the saving run see?
 
-The saved setup holds what the build scripts read, and pull requests can open it. **The run that saves must see only what pull requests see.** Typical trap: a build cache password that may write on main and only read on pull requests. It also stops reuse, because Gradle sees another value. `kiln doctor` lists the ones it recognises; no finding is no proof, so compare the `env` of both runs yourself. For those jobs put `save: prepare` on the setup step, so that only `kiln prepare` saves, and make this the last step, with the values a pull request has:
+The saved setup holds what the build scripts read, and pull requests can open it. **The run that saves must see only what pull requests see.** Typical trap: a build cache password that may write on main and only read on pull requests. It also stops reuse, because Gradle sees another value. `kiln doctor` lists the ones it recognises; no finding is no proof, so compare the `env` of both runs yourself. With `warm: true` this goes for every variable of the job, whether or not the build reads it, and for `~/.gradle/gradle.properties`. For those jobs put `save: prepare` on the setup step, so that only `kiln prepare` saves, and make this the last step, with the values a pull request has:
 
 ```yaml
 - if: github.ref == 'refs/heads/main'

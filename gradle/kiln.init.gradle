@@ -11,6 +11,10 @@ class KilnSkip implements org.gradle.api.specs.Spec<Task> {
   private static volatile Set names; private static volatile String stamp = ""
   String dir, id
   boolean isSatisfiedBy(Task t) {
+    if (new File(dir, "warming").exists()) return false // a Gradle is being warmed up: whatever happens, no work is done
+    def go = wanted(); def ran = new File(dir, "ran"); if (go && !ran.exists()) ran.createNewFile(); go
+  }
+  private boolean wanted() {
     def file = new File(dir, "skip.txt"), pending = new File(dir, "pending")
     for (int i = 0; pending.exists() && i < 1200; i++) Thread.sleep(25) // the graph was worked out again: kiln is choosing from the new one
     if (pending.exists() || !file.exists()) return true // when in doubt, run
@@ -57,7 +61,7 @@ if (gradle.parent == null) {
       def classpath = { p -> def r = new TreeSet(); p.buildscript.configurations.each { c -> c.dependencies.each { d -> if (!(d instanceof ProjectDependency) && d.group) r << d.group + ":" + d.name }; c.dependencyConstraints.each { d -> r << d.group + ":" + d.name } }; r }
       def q = { String s -> groovy.json.JsonOutput.toJson(s) }
       tmp.withWriter("UTF-8") { w ->
-        w << '{"format":5,"gradle":' << q(gradle.gradleVersion) << ',"home":' << q(gradle.gradleHomeDir?.path) << ',"jvm":' << groovy.json.JsonOutput.toJson(java.lang.management.ManagementFactory.runtimeMXBean.inputArguments) << ',"root":' << q(registry.rootBuild.buildRootDir.path) << ',"builds":[\n'
+        w << '{"format":5,"gradle":' << q(gradle.gradleVersion) << ',"home":' << q(gradle.gradleHomeDir?.path) << ',"jvm":' << groovy.json.JsonOutput.toJson(java.lang.management.ManagementFactory.runtimeMXBean.inputArguments.findAll { it =~ /^(-X(?!run|XX?:(CRaC|HeapDumpPath))|--add-|-D(file.encoding|user.language|user.country|user.variant|java.io.tmpdir)=)/ }) << ',"java":' << q(System.getProperty("java.home")) << ',"root":' << q(registry.rootBuild.buildRootDir.path) << ',"builds":[\n'
         w << builds.collect { b -> def ps = created(b) ? b.projects.allProjects : []
           '{"path":' + q(b.identityPath.toString()) + ',"dir":' + q(b.buildRootDir.path) + ',"logic":' + logic(b) + ',"projects":{' + ps.collect { q(it.identityPath.toString()) + ":" + q(it.projectDir.path) }.join(",") + '},"libs":{' + ps.collect { q(it.identityPath.toString()) + ":[" + libs(it.mutableModel).collect(q).join(",") + "]" }.join(",") + '},"scripts":{' + ps.collect { q(it.identityPath.toString()) + ":" + q(it.mutableModel.buildFile.path) }.join(",") + '},"classpath":[' + ps.collectMany { classpath(it.mutableModel) }.toSet().sort().collect(q).join(",") + ']}' }.join(",\n")
         w << '],"tasks":[\n'

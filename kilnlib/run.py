@@ -5,6 +5,14 @@ from . import warm as W
 from .core import INIT, Graph, KilnError, changed_files, decide, git, settings, setup_print
 
 
+STARTED = []
+
+
+def started():
+    """Has Gradle been started in this process?"""
+    return bool(STARTED)
+
+
 def gradle_version(root):
     f = Path(root) / "gradle/wrapper/gradle-wrapper.properties"
     m = re.search(r"gradle-(\d+)\.(\d+)[^/]*-(?:bin|all)\.zip", f.read_text(errors="replace")) if f.exists() else None
@@ -95,7 +103,7 @@ def _stored(jdir, cc, since):
     return [cc / n for n in lst.read_text().split("\n") if n and (cc / n).is_file()] if lst.exists() else []
 
 
-def save(root, job, store, args):
+def save(root, job, store, args, env=None):
     root, jdir = Path(root), Path(root) / ".gradle/kiln" / job
     cc = root / ".gradle/configuration-cache"
     if not (cc.is_dir() and (jdir / "graph.json").exists()):
@@ -123,7 +131,7 @@ def save(root, job, store, args):
         for p in [*keep, jdir / "graph.json", *builds]:
             if p.exists():
                 t.add(p, arcname=os.path.relpath(p, top))
-    meta = dict(format=3, command=safe_args(args), inits=init_print(root, args), root=str(root), top=str(top), home=str(user_home()), setup=setup_print(root, "HEAD", Graph(data)), blank=_blank_scripts(root), needs=sorted(_home_parts(user_home())))
+    meta = dict(format=3, command=safe_args(args), inits=init_print(root, args), start=W.start_print(root, user_home(), env or os.environ), root=str(root), top=str(top), home=str(user_home()), setup=setup_print(root, "HEAD", Graph(data)), blank=_blank_scripts(root), needs=sorted(_home_parts(user_home())))
     (out / "meta.json").write_text(json.dumps(meta))
     shutil.copyfile(jdir / "graph.json", out / "graph.json")
     os.replace(tmp, out / "setup.tar")
@@ -205,10 +213,14 @@ def publish(store):
     to = os.environ.get("KILN_PUBLISH")
     if not to:
         return
-    shutil.rmtree(to, ignore_errors=True)
-    for m in Path(store).glob("*/meta.json"):
-        if time.time() - m.stat().st_mtime < 14 * 86400:
-            shutil.copytree(m.parent, Path(to) / m.parent.name)
+    tmp = Path(to + ".tmp"); shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
+    try:
+        for m in Path(store).glob("*/meta.json"):
+            if time.time() - m.stat().st_mtime < 14 * 86400:
+                shutil.copytree(m.parent, tmp / m.parent.name)
+        shutil.rmtree(to, ignore_errors=True); os.replace(tmp, to)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def write_skip(jdir, graph, d):
@@ -253,7 +265,8 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         raise KilnError("another kiln run of this command is working in this checkout") from None
-    for n in ("skip.txt", "pending", "error.txt"):
+    _put_back(root, jdir)  # a warm-up that was killed may have moved something away
+    for n in ("skip.txt", "pending", "error.txt", "ran", "warming"):
         (jdir / n).unlink(missing_ok=True)
     cc, aside = root / ".gradle/configuration-cache", jdir / "aside"
     def back():
@@ -262,13 +275,13 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
                 if not (cc / p.name).exists():
                     cc.mkdir(exist_ok=True); os.replace(p, cc / p.name)
             shutil.rmtree(aside, ignore_errors=True)
-    back(); old = {}; warm = []  # a run that was killed may have left it
-    if prepare:
+    back(); old = {}; warm = []; warmth = os.environ.get("KILN_WARM") == "true" or conf.get("warm") is True  # a run that was killed may have left it
+    if prepare or warmth:
         old = {s: signal.signal(s, lambda n, f: sys.exit(128 + n)) for s in (signal.SIGTERM, signal.SIGHUP)}
     try:
         if prepare and cc.exists():  # what this checkout stored so far, perhaps with the main branch's passwords, waits elsewhere
             os.replace(cc, aside); (jdir / "graph.json").unlink(missing_ok=True)
-        return _run(root, args, name, base, store, do_save, shadow, report, retry, prepare, t0, job, jdir, conf, ver, out, files, fork, lock, warm)
+        return _run(root, args, name, base, store, do_save, shadow, report, retry, prepare, t0, job, jdir, conf, ver, out, files, fork, lock, warm, warmth)
     finally:
         back()
         for u in warm:
@@ -277,7 +290,7 @@ def run(root, args, name=None, base=None, store=None, do_save=False, shadow=Fals
             signal.signal(s, h)
 
 
-def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare, t0, job, jdir, conf, ver, out, files, fork, lock, warm):
+def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare, t0, job, jdir, conf, ver, out, files, fork, lock, warm, warmth):
     here = (root / ".gradle/configuration-cache").exists() and Graph.load(jdir / "graph.json", root)
     stored = Graph.load(store / job / "graph.json", root); graph = here or stored or Graph.load(jdir / "graph.json", root); d = None
 
@@ -301,11 +314,13 @@ def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare,
             out.update(gradle_started=False, seconds=round(time.time() - t0, 2), exit=0); _report(root, out, d, graph, report)
             return 0
     had = (root / ".gradle/configuration-cache").exists(); quiet = sys.stdout.isatty() and not shadow
-    warmth = os.environ.get("KILN_WARM") == "true" or conf.get("warm") is True; plain = not quiet and not any(a.startswith("--console") for a in args)
-    if warmth and not (had or retry or do_save) and plain and (store / job / "warm.json").exists() and os.environ.get("GRADLE_ENCRYPTION_KEY"):
-        warm.append(W.Unpack(store / job))  # goes on beside what follows
+    env = build_env(conf.get("hide-env", []) + os.environ.get("KILN_HIDE_ENV", "").split()); look = _console(args); plain = not quiet and look is None
+    if warmth and not quiet and look not in (None, "plain"):
+        warmth = False; say("no warm Gradle with --console=" + look)
+    if warmth and not (had or retry or do_save or quiet) and (store / job / "warm.json").exists() and os.environ.get("GRADLE_ENCRYPTION_KEY"):
+        warm.append(W.Unpack(store / job, root, user_home(), env))  # goes on beside what follows
     try:
-        why = "trying without it" if retry else restore(root, job, store)
+        why = "trying without it" if retry else "the Gradle version, or the way it is started, has changed" if warmth and do_save and _other_start(store / job, root, env) else restore(root, job, store)
     except (KilnError, OSError, EOFError, tarfile.TarError) as e:
         why = f"it cannot be read ({e})"
         if not had:
@@ -321,19 +336,21 @@ def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare,
     if throwaway:
         cmd.append("-Dorg.gradle.configuration-cache.read-only=true")  # a machine that is about to be thrown away need not write it
     (jdir / "running").write_text(str(os.getpid())); clean = _untracked(root) if warmth and do_save else None
-    lines, errs = [], []; t1 = time.time(); env = build_env(conf.get("hide-env", []) + os.environ.get("KILN_HIDE_ENV", "").split()); full = cmd + args + (["--console=plain"] if plain else [])
+    lines, errs = [], []; t1 = time.time(); full = cmd + args + (["--console=plain"] if plain else [])
     first = warm[0].command(jdir, full[full.index("-I"):], env) if warm and out["restored"] else None
     out["warm"] = bool(first)
     if warm and not first:
         say("the warm Gradle is not used: " + (warm[0].why or "it goes with the saved setup"))
     start = lambda c: subprocess.Popen(c, cwd=root, stdout=None if quiet else subprocess.PIPE, stderr=None if quiet else subprocess.PIPE, env=W.clean(env) if c is first else env)
-    p = start(first or full)
-    old = {s: signal.signal(s, lambda n, f: p.send_signal(n)) for s in (signal.SIGTERM, signal.SIGHUP)}
-    old[signal.SIGINT] = signal.signal(signal.SIGINT, lambda n, f: None)  # the terminal sends it to Gradle as well
+    STARTED.append(1); p = start(first or full); told = []
+    old = {s: signal.signal(s, lambda n, f: (told.append(n), p.send_signal(n))) for s in (signal.SIGTERM, signal.SIGHUP)}
+    old[signal.SIGINT] = signal.signal(signal.SIGINT, lambda n, f: told.append(n))  # the terminal sends it to Gradle as well
     done = threading.Event()
 
     def gate():  # Gradle worked the graph out again: choose from the new one before any task starts
         while not done.is_set():
+            if first and warm[0].dir and warm[0].up(jdir):
+                warm[0].wipe()
             if (jdir / "pending").exists():
                 g = Graph.load(jdir / "graph.json")
                 try:
@@ -359,13 +376,13 @@ def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare,
         return p.wait()
     try:
         code = follow()
-        if first and code and not warm[0].up(jdir):  # it never came back, so nothing has run yet
+        if first and code and not told and not (jdir / "ran").exists() and not (code == 1 and warm[0].up(jdir)):  # no task has run, and it is not Gradle saying that the build failed
             say(f"the warm Gradle did not come back ({code}); Gradle starts the normal way"); first = None; out["warm"] = False; lines.clear(); errs.clear(); p = start(full); code = follow()
     finally:
         done.set(); th.join()
         for s, h in old.items():
             signal.signal(s, h)
-        for n in ("skip.txt", "pending", "running"):
+        for n in ("skip.txt", "pending", "running", "ran"):
             (jdir / n).unlink(missing_ok=True)
     text = "\n".join(lines + errs)
     hit = stamp is not None and stamp == _stamp(jdir / "graph.json") and "Calculating task graph" not in text
@@ -384,9 +401,10 @@ def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare,
         _stored(jdir, root / ".gradle/configuration-cache", t1)
     if do_save and code == 0:
         try:
-            kept = hit and out["restored"]; note = _still_fits(root, store / job, args) if kept else save(root, job, store, args)
-            if warmth and note in (None, "already saved"):
-                note = _warm_up(root, job, jdir, store, args, env, clean, kept, out, note)
+            kept = hit and out["restored"]; stale = (not kept or not warmth) and W.drop(store / job)  # a warm Gradle goes with one setup, and with a wish to have one
+            note = _still_fits(root, store / job, args) if kept else save(root, job, store, args, env)
+            if stale and note == "already saved":
+                note = None
             if note is None:
                 publish(store)
         except (OSError, tarfile.TarError) as e:
@@ -397,6 +415,13 @@ def _run(root, args, name, base, store, do_save, shadow, report, retry, prepare,
     out["seconds"] = round(time.time() - t0, 2)
     say(f"{out['seconds']:.1f} s in all; Gradle's setup was " + ("reused" if hit else "worked out from scratch"))
     _report(root, out, d, Graph.load(jdir / "graph.json"), report)
+    if do_save and warmth and code == 0 and out.get("save_note", "") in (None, "already saved") and not told:  # the job's own work is done and written down by now
+        if _warm_up(root, job, jdir, store, args, env, clean, kept, out):
+            try:
+                publish(store); out["save_note"] = None
+            except OSError as e:
+                say(f"not saved: {e}")
+        _report(root, out, d, Graph.load(jdir / "graph.json"), report, False)
     if throwaway and not hit:  # Gradle worked out another graph and did not keep the setup that goes with it
         if before is None:
             (jdir / "graph.json").unlink(missing_ok=True)
@@ -410,35 +435,74 @@ def _untracked(root):
     return set((git(root, "ls-files", "-z", "--others", "--directory", ok=True) or "").split("\0")) - {""}
 
 
-def _warm_up(root, job, jdir, store, args, env, clean, kept, out, note):
-    """Save a warm Gradle next to the setup. -> the note for the setup, None when there is something new to publish."""
-    if kept and W.fits(store / job):
-        return note
-    t = time.time(); g = Graph.load(jdir / "graph.json"); write_skip(jdir, g, dict(run=()))  # every task is passed over, so this only sets up, again and again
-    data = json.loads((jdir / "graph.json").read_text(encoding="utf-8")); logic = [os.path.relpath(b["dir"], root) + "/" for b in data["builds"] if b["logic"]]; moved = []; put = jdir / "made"
-    old = {s: signal.signal(s, lambda n, f: sys.exit(128 + n)) for s in (signal.SIGTERM, signal.SIGHUP)}
+def _console(args):
+    """What the command line says about --console, or None."""
+    said = None
+    for a, b in zip(args, [*args[1:], ""]):
+        said = a.split("=", 1)[1] if a.startswith("--console=") else b if a == "--console" else said
+    return said
+
+
+def _other_start(saved, root, env):
+    """Was the setup saved by a Gradle that was started in another way? Gradle would reuse it, but a warm one made from it would still have the old options."""
     try:
-        own = {".gradle/" + p.name for p in (root / ".gradle").iterdir() if p.name not in ("kiln", "configuration-cache")}
-        for i, f in enumerate(sorted((_untracked(root) - clean) | own)):  # what the build has made waits elsewhere, so that the checkout looks as new as it does on another machine
-            if f in own or not f.startswith((".gradle/", *logic)):
-                put.mkdir(exist_ok=True); os.replace(root / f, put / str(i)); moved.append((root / f, put / str(i)))
-        why = W.save(root, jdir, store / job, data, ["-I", str(INIT), "-Dkiln.job=" + job, "-Dorg.gradle.configuration-cache.entries-per-key=1", "-Dorg.gradle.configuration-cache.read-only=true", *args, "--console=plain"], env, user_home())
-    except Exception as e:  # noqa: BLE001 - the setup itself is saved, and works without it
-        why = str(e)
-    finally:
-        (jdir / "skip.txt").unlink(missing_ok=True)
-        for to, at in moved:
+        return json.loads((saved / "meta.json").read_text()).get("start") != W.start_print(root, user_home(), env)
+    except (OSError, ValueError):
+        return False
+
+
+def _put_back(root, jdir):
+    put = jdir / "made"
+    try:
+        moved = json.loads((put / "list.json").read_text())
+    except (OSError, ValueError):
+        return
+    for i, f in moved.items():
+        to = Path(root) / f
+        if os.path.lexists(put / i):
             if to.is_dir() and not to.is_symlink():
                 shutil.rmtree(to)  # made while warming up
-            else:
-                to.unlink(missing_ok=True)
-            to.parent.mkdir(parents=True, exist_ok=True); os.replace(at, to)
-        shutil.rmtree(put, ignore_errors=True)
+            elif os.path.lexists(to):
+                to.unlink()
+            to.parent.mkdir(parents=True, exist_ok=True); os.replace(put / i, to)
+    shutil.rmtree(put)
+
+
+def _warm_up(root, job, jdir, store, args, env, clean, kept, out):
+    """Save a warm Gradle next to the setup. -> is there a new one? The build is over: nothing here may change its result, and no task may run."""
+    if kept and W.fits(store / job, root, user_home(), env):
+        return False
+    t = time.time(); data = json.loads((jdir / "graph.json").read_text(encoding="utf-8")); logic = [os.path.relpath(b["dir"], root) + "/" for b in data["builds"] if b["logic"]]; stopped = []
+
+    def stop(n, f):  # once: what follows is putting things back
+        if not stopped:
+            stopped.append(n); raise KilnError("it was stopped")
+    old = {s: signal.signal(s, stop) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    try:
+        needed = [os.path.realpath(p) for p in (user_home(), store, data.get("home"), *map(os.environ.get, ("KILN_PUBLISH", "RUNNER_TEMP", "KILN_WARM_DIR", "ANDROID_HOME", "ANDROID_USER_HOME", "JAVA_HOME"))) if p]
+        apart = lambda f: not any(os.path.commonpath((os.path.realpath(root / f), n)) in (os.path.realpath(root / f), n) for n in needed)
+        own = {".gradle/" + p.name for p in (root / ".gradle").iterdir() if p.name not in ("kiln", "configuration-cache")}
+        away = [f for f in sorted((_untracked(root) - clean) | own) if (f in own or not f.startswith((".gradle/", *logic))) and apart(f)]
+        put = jdir / "made"; put.mkdir(); (put / "list.json").write_text(json.dumps({str(i): f.rstrip("/") for i, f in enumerate(away)}))
+        for i, f in enumerate(away):  # what the build has made waits elsewhere, so that the checkout looks as new as it does on another machine
+            os.replace(root / f, put / str(i))
+        (jdir / "warming").write_text("")
+        why = W.save(root, jdir, store / job, data, ["-I", str(INIT), "-Dkiln.job=" + job, "-Dorg.gradle.configuration-cache.entries-per-key=1", "-Dorg.gradle.configuration-cache.read-only=true", *args, *([] if _console(args) else ["--console=plain"])], env, user_home())
+    except Exception as e:  # noqa: BLE001 - the setup itself is saved, and works without it
+        why = str(e) or type(e).__name__
+    finally:
+        stopped.append(0)
+        try:
+            _put_back(root, jdir)
+        except OSError as e:
+            say(f"some of what the build made is still in {jdir / 'made'} ({e})")
+        for n in ("warming", "pending", "running"):
+            (jdir / n).unlink(missing_ok=True)
         for s, h in old.items():
             signal.signal(s, h)
     out["warm_s"] = round(time.time() - t, 1); out["warm_note"] = why
     say(f"a warm Gradle was saved as well ({out['warm_s']:.0f} s)" if why is None else "no warm Gradle was saved: " + why)
-    return None if why is None else note
+    return why is None
 
 
 def check_shadow(graph, d, lines):
@@ -462,7 +526,7 @@ def _stamp(p):
         return None
 
 
-def _report(root, out, d, graph, path):
+def _report(root, out, d, graph, path, summary=True):
     out["affected"], out["skipped"] = True, []
     if d and graph and not d["all"] and "shadow" not in out:  # what later steps may look for and not find: the tasks that were asked for, as far as they were skipped
         used = {x for ds in graph.deps for x in ds}; named = {a for a in out["args"] if not a.startswith("-")}
@@ -475,6 +539,8 @@ def _report(root, out, d, graph, path):
             Path(path).parent.mkdir(parents=True, exist_ok=True); Path(path).write_text(json.dumps(dict(out, args=safe_list(out["args"])), indent=1) + "\n")
     except OSError as e:
         say(f"the report could not be written ({e})")
+    if not summary:
+        return
     try:
         with open(os.environ.get("GITHUB_STEP_SUMMARY") or os.devnull, "a") as f:
             f.write(f"**Kiln** `{safe_args(out['args'])}`: {out['seconds']} s. " + ("Nothing affected, Gradle not started." if not out.get("gradle_started") else f"Setup {'reused' if out.get('reused') else 'from scratch' + (' because ' + out['miss'] if out.get('miss') else '')}." + (f" {out['needed']} of {out['tasks']} tasks needed." if out.get("needed") is not None else "")) + "\n\n")

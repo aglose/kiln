@@ -200,13 +200,13 @@ class Check:
     def warm(self):
         """A Gradle that was saved warm and brought back. Needs a JDK with CRaC as JAVA_HOME."""
         shm = self.t / "shm"; shm.mkdir(); self.env["KILN_WARM_DIR"] = str(shm); T = ("check2", "say", "-I", str(self.t / "say.gradle")); ini = self.t / "say.gradle"
-        ini.write_text("rootProject { tasks.register('say') { doLast { println 'env=' + System.getenv('RUN_ID') + ' prop=' + System.getProperty('my.prop') + ' dir=' + new File('.').absoluteFile.parent; def o = new ByteArrayOutputStream(); def p = ['sh', '-c', 'echo child=$RUN_ID in $PWD'].execute(); p.waitForProcessOutput(o, o); println o.toString().trim() } } }\n")
-        self.env.update(RUN_ID="one", GRADLE_OPTS="-Dmy.prop=one", SECRET="hunter2hunter2"); r = self.kiln("--save", "--job", "s", tasks=T); d = next(p.parent for p in (self.t / "store").glob("s-*/setup.tar"))
+        ini.write_text("rootProject { tasks.register('say') { doLast { println 'env=' + System.getenv('RUN_ID') + ' only=' + System.getenv('ONLY_MAIN') + ' tool=' + System.getenv('JDK_JAVA_OPTIONS') + ' prop=' + System.getProperty('my.prop') + ' dir=' + new File('.').absoluteFile.parent; def o = new ByteArrayOutputStream(); def p = ['sh', '-c', 'echo child=$RUN_ID only=$ONLY_MAIN. tool=$JDK_JAVA_OPTIONS. in $PWD'].execute(); p.waitForProcessOutput(o, o); println o.toString().trim() } } }\n")
+        self.env.update(RUN_ID="one", GRADLE_OPTS="-Dmy.prop=one", SECRET="hunter2hunter2", ONLY_MAIN="yes", JDK_JAVA_OPTIONS="-Dx=y"); w(self.t / "home/gradle.properties", "org.gradle.jvmargs=-Xmx512m -Djavax.net.ssl.keyStorePassword=hunter3hunter3\n"); r = self.kiln("--save", "--job", "s", tasks=T); d = next(p.parent for p in (self.t / "store").glob("s-*/setup.tar"))
         self.ok("saved with a warm Gradle", r.returncode == 0 and r.rep.get("warm_note", 0) is None and (d / "warm.json").exists(), r.all); self.ok("what the build made is still there", (self.p / "lonely/build/classes").is_dir() and not list((self.p / ".gradle").glob("kiln/*/made")), r.all)
-        packed = b"".join(p.read_bytes() for p in d.glob("warm*")); self.ok("no secret can be read in it", b"hunter2hunter2" not in packed and b"RUN_ID" not in packed)
+        packed = b"".join(p.read_bytes() for p in d.glob("warm*")); self.ok("no secret can be read in the store", b"hunter3" not in b"".join(p.read_bytes() for p in d.iterdir())); self.ok("no secret can be read in it", b"hunter2hunter2" not in packed and b"RUN_ID" not in packed)
         def go(**e):
-            old = dict(self.env); self.env.update(e); self.fresh(); r = self.kiln("--job", "s", tasks=T); self.env = old; return r
-        r = go(RUN_ID="two", GRADLE_OPTS="-Dmy.prop=two"); self.ok("it comes back, with this machine's environment", r.returncode == 0 and r.rep["warm"] and r.rep["reused"] and f"env=two prop=two dir={self.p}" in r.stdout and f"child=two in {self.p}" in r.stdout and ":lonely:check2" in r.done and "warp:" not in r.all, r.all)
+            old = dict(self.env); self.env.pop("ONLY_MAIN", None); self.env.update(e); self.fresh(); r = self.kiln("--job", "s", tasks=T); self.env = old; return r
+        r = go(RUN_ID="two", GRADLE_OPTS="-Dmy.prop=two"); self.ok("it comes back, with this machine's environment", r.returncode == 0 and r.rep["warm"] and r.rep["reused"] and f"env=two only=null tool=-Dx=y prop=two dir={self.p}" in r.stdout and f"child=two only=. tool=-Dx=y. in {self.p}" in r.stdout and re.search(r"BUILD SUCCESSFUL.*Configuration cache entry reused", r.stdout, re.S) and ":lonely:check2" in r.done and "warp:" not in r.all, r.all)
         self.fresh(); self.sub("lonely/src/main/java/p/lonely/Lonely.java", "return", "retrun"); r = self.kiln("--job", "s", tasks=T); self.ok("a broken change fails, once", r.returncode == 1 and r.rep["warm"] and r.all.count("BUILD FAILED") == 1, r.all)
         for f in ("warm.1.bin", "warm.json"):
             good = (d / f).read_bytes(); (d / f).write_bytes(good[:200] + bytes([good[200] ^ 1]) + good[201:]); r = go(); (d / f).write_bytes(good); self.ok(f"damaged {f}: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"] and r.rep["reused"], r.all)
@@ -214,8 +214,22 @@ class Check:
         meta = json.loads((d / "warm.json").read_text()); shutil.copy(d / "warm.json", self.t / "keep"); sys.path.insert(0, str(KILN.parent)); from kilnlib import warm as W; os.environ["GRADLE_ENCRYPTION_KEY"] = self.env["GRADLE_ENCRYPTION_KEY"]
         meta.pop("sum"); meta["java_home"] = str(bad); (d / "warm.json").write_text(json.dumps(dict(meta, sum=W._sum(None, json.dumps(meta, sort_keys=True))))); r = go(JAVA_HOME=str(bad)); shutil.copy(self.t / "keep", d / "warm.json")
         self.ok("it does not come back: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"] and "did not come back" in r.all and r.stdout.count("BUILD SUCCESSFUL") == 1, r.all)
+        r = go(PATH=self.env["PATH"] + ":/opt"); self.ok("another PATH: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"], r.all)
+        self.ok("no command line is left", not [p for p in self.p.glob(".gradle/kiln/*/warm/*") if p.name in ("args", "props", "env")])
+        r = go(TZ="Asia/Tokyo"); self.ok("another time zone: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"], r.all)
+        self.fresh(); self.add("gradle.properties", "org.gradle.daemon.idletimeout=60000\n"); r = self.kiln("--job", "s", tasks=T); self.ok("other properties to start with: Gradle starts the normal way", r.returncode == 0 and not r.rep["warm"], r.all)
         r = go(KILN_WARM="false"); self.ok("not asked for: not used", r.returncode == 0 and not r.rep["warm"], r.all)
         self.fresh(); r = self.kiln("--save", "--job", "s", tasks=T); self.ok("saved again with nothing new: stays", r.returncode == 0 and r.rep["save_note"] == "already saved" and "warm_s" not in r.rep, r.all)
+        was = (d / "warm.json").read_bytes(); self.env.pop("SECRET"); self.fresh(); r = self.kiln("--save", "--job", "s", tasks=T); self.ok("a variable was taken away: a new one is made", r.returncode == 0 and (d / "warm.json").read_bytes() != was and r.rep.get("warm_note", 0) is None, r.all)
+        # a variable the build reads while it sets up, and only the main branch has
+        ini2 = self.t / "reads.gradle"; ini2.write_text("gradle.beforeProject { if (System.getenv('ONLY_MAIN')) it.ext.release = true }\nrootProject { tasks.register('rel') { def x = System.getenv('ONLY_MAIN'); doLast { println 'release=' + x } } }\n"); T2 = ("rel", "-I", str(ini2))
+        self.fresh(); self.env["ONLY_MAIN"] = "yes"; self.kiln("--save", "--job", "v", tasks=T2); self.env.pop("ONLY_MAIN"); self.fresh(); r = self.kiln("--job", "v", tasks=T2); self.ok("a variable only main has: set up again without it", r.returncode == 0 and r.rep["warm"] and not r.rep["reused"] and "release=null" in r.stdout, r.all)
+        # a build that never fits: warming up must not do the work
+        T3 = ("touch", "-I", str(self.t / "odd.gradle"))
+        (self.t / "odd.gradle").write_text("rootProject { def n = providers.of(Now) {}.get(); def f = new File('%s'); tasks.register('touch') { doLast { f.append('x') } } }\nabstract class Now implements ValueSource<String, ValueSourceParameters.None> { String obtain() { System.nanoTime().toString() } }\n" % (self.t / "count"))
+        self.fresh(); r = self.kiln("--save", "--job", "odd", tasks=T3); self.ok("a setup that never fits: no warm Gradle, and the work is done once", r.returncode == 0 and "did not reuse" in str(r.rep.get("warm_note")) and (self.t / "count").read_text() == "x", r.all)
+        self.fresh(); r = self.kiln("--save", "--job", "c", tasks=("lonely:check2", "--console=plain")); self.fresh(); r2 = self.kiln("--job", "c", tasks=("lonely:check2", "--console=plain")); self.ok("--console=plain is fine", r2.returncode == 0 and r2.rep["warm"], r.all + r2.all)
+        self.env["KILN_WARM"] = "false"; self.fresh(); r = self.kiln("--save", "--job", "s", tasks=T); self.env["KILN_WARM"] = "true"; self.ok("switched off: the old one is gone", not list(d.glob("warm.*")) and r.rep["save_note"] is None, r.all)
         self.ok("nothing is left behind", not list(shm.iterdir()), str(list(shm.iterdir())))
 
 

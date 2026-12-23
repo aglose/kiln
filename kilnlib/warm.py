@@ -1,6 +1,6 @@
 """A warm Gradle that travels: on the main branch a Gradle process is warmed up and saved to disk; elsewhere it is brought back instead of starting Gradle cold.
 Needs a JDK with CRaC (Azul Zulu, `java-package: jdk+crac` with actions/setup-java) on Linux. Whenever something does not fit, the caller starts Gradle the normal way."""
-import hashlib, hmac, json, os, re, shlex, shutil, subprocess, sys, tempfile
+import fcntl, hashlib, hmac, json, os, re, shlex, shutil, subprocess, sys, tempfile, threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from .core import HOME
@@ -27,6 +27,12 @@ def _props(env):
     return "\n".join(out)
 
 
+def _once(env):
+    """Of the options in the environment, those that Java or Gradle reads only while it starts."""
+    words = [w for v in (*JVM_ENV, "JAVA_OPTS", "GRADLE_OPTS") for w in shlex.split(env.get(v, ""))]
+    return [w for w in words if not w.startswith("-D") or w[2:].startswith(("file.", "sun.", "java.", "javax.", "jdk.", "user.", "org.gradle.java", "org.gradle.jvmargs", "org.gradle.native"))]
+
+
 # What every x86-64-v3 server has (AVX2, AES, BMI, FMA). Machines of one CI service differ, and a process can only come back where all it uses is there.
 COMMON = (0x21021801fcfbd7, 0xdcc0000000000000)
 
@@ -43,19 +49,49 @@ def _cpu(jh, env):
 
 
 def clean(env):
-    return {k: v for k, v in env.items() if k not in JVM_ENV}
+    """The environment without what every Java process would act on. The build gets these variables back under their own names."""
+    return {("KILN_ENV_" if k in JVM_ENV else "") + k: v for k, v in env.items()}
+
+
+def start_print(root, home, env):
+    """All that decides which Gradle is started, and how. A process that is brought back has these from the main branch."""
+    h = hashlib.sha256()
+    for f in (Path(root) / "gradle/wrapper/gradle-wrapper.properties", Path(root) / "gradle.properties", Path(root) / "gradle/gradle-daemon-jvm.properties", Path(home) / "gradle.properties"):
+        h.update(hashlib.sha256(f.read_bytes() if f.exists() else b"-").digest())
+    for k in ("TZ", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "PATH"):  # Java looks programs up in the PATH it had first
+        h.update(f"{k}={env.get(k)}\0".encode(errors="surrogateescape"))
+    h.update("\0".join(_once(env)).encode(errors="surrogateescape"))
+    return h.hexdigest()
 
 
 def _write(folder, args, env):
-    folder.mkdir(parents=True, exist_ok=True); (folder / "up").unlink(missing_ok=True)
+    folder.mkdir(parents=True, exist_ok=True); folder.chmod(0o700); (folder / "up").unlink(missing_ok=True); (folder / "env").write_text("\0".join(env))
     (folder / "args").write_text("\n".join([*args, "--no-watch-fs"])); (folder / "props").write_text(_props(env))
 
 
-def fits(src):
-    """Is there one already, made with this JDK?"""
+def drop(out):
+    """-> were there any?"""
+    old = list(Path(out).glob("warm.*"))
+    for f in old:
+        f.unlink()
+    return bool(old)
+
+
+def _erase(folder):
+    """The command line and the properties can hold passwords."""
+    for n in ("args", "props", "env"):
+        (folder / n).unlink(missing_ok=True)
+
+
+def _name(n):
+    return hmac.new(_keys()[1], n.encode(errors="surrogateescape"), "sha256").hexdigest()[:16]
+
+
+def fits(src, root, home, env):
+    """Is there one already, started the same way, and without a variable that this run no longer has? It may have been taken away because it is secret."""
     try:
         meta = json.loads((src / "warm.json").read_text()); jh = java_home()
-        return jh is not None and (meta["java_home"], meta["java"]) == (str(jh), _java_print(jh))
+        return jh is not None and (meta["java_home"], meta["java"], meta["start"]) == (str(jh), _java_print(jh), start_print(root, home, env)) and set(meta["names"]) <= {_name(n) for n in env}
     except (OSError, ValueError, KeyError):
         return False
 
@@ -66,7 +102,7 @@ def _keys():
 
 
 def _cipher(way, iv, **kw):
-    key, _ = _keys()  # through a pipe, so that no other process can read it from the command line
+    key, _ = _keys()  # through the environment, which other users cannot read, unlike the command line
     return subprocess.Popen(["openssl", "enc", way, "-aes-256-ctr", "-pbkdf2", "-iter", "1", "-S", iv, "-pass", "env:KILN_WARM_KEY"], env=dict(os.environ, KILN_WARM_KEY=key), stderr=subprocess.DEVNULL, **kw)
 
 
@@ -81,6 +117,17 @@ def _sum(path, extra):
 
 def save(root, jdir, out, graph, args, env, home):
     """-> None when saved, otherwise why not."""
+    drop(out); why = "it was stopped"
+    try:
+        why = _save(root, jdir, out, graph, args, env, home)
+    finally:
+        _erase(jdir / "warm")
+        if why:
+            drop(out)
+    return why
+
+
+def _save(root, jdir, out, graph, args, env, home):
     jh = java_home()
     if not jh:
         return "JAVA_HOME is not a JDK with CRaC (for example Azul Zulu, `java-package: jdk+crac`)"
@@ -89,23 +136,24 @@ def save(root, jdir, out, graph, args, env, home):
     gradle, jvm = graph.get("home"), graph.get("jvm")
     if not gradle or jvm is None:
         return "Gradle did not say where it is"
+    if os.path.realpath(graph.get("java") or "") != os.path.realpath(jh):
+        return f"the project runs Gradle with another JDK ({graph.get('java')}) than JAVA_HOME"
     lib = Path(gradle) / "lib"; before = (jdir / "graph.json").stat().st_mtime_ns
     agent = next((lib / "agents").glob("gradle-instrumentation-agent-*.jar"), None)
     if not agent:
         return "this Gradle has no instrumentation agent"
-    for f in out.glob("warm.*"):
-        f.unlink()
-    with tempfile.TemporaryDirectory(prefix="kiln-warm-", dir=os.environ.get("RUNNER_TEMP")) as t:
-        t = Path(t); cp = ":".join(map(str, sorted(lib.glob("*.jar"))))
+    t, lock = _folder(os.environ.get("RUNNER_TEMP"))
+    try:
+        cp = ":".join(map(str, sorted(lib.glob("*.jar"))))
         r = subprocess.run([str(jh / "bin/javac"), "-nowarn", "-d", str(t / "classes"), "-cp", cp, *map(str, sorted((HOME / "warm").rglob("*.java")))], capture_output=True, text=True, env=clean(env))
         if r.returncode:
             return "it does not know this version of Gradle: " + next((ln for ln in r.stderr.splitlines() if "error:" in ln), r.stderr[:200])
         folder = jdir / "warm"; _write(folder, args, env); (jdir / "running").write_text("1")
-        cmd = [str(jh / "bin/java"), *os.environ.get("KILN_WARM_X", "").split(), *[a for a in jvm if not a.startswith(("-javaagent", "-XX:CRaC", "-XX:HeapDumpPath"))], f"-javaagent:{agent}", f"-Djdk.crac.resource-policies={HOME / 'warm/policies.yaml'}", f"-XX:CRaCCheckpointTo={t / 'image'}", "-XX:CPUFeatures=" + (os.environ.get("KILN_WARM_CPU") or _cpu(jh, env)),
+        cmd = [str(jh / "bin/java"), *jvm, f"-javaagent:{agent}", f"-Djdk.crac.resource-policies={HOME / 'warm/policies.yaml'}", f"-XX:CRaCCheckpointTo={t / 'image'}", "-XX:CPUFeatures=" + (os.environ.get("KILN_WARM_CPU") or _cpu(jh, env)),
                "-cp", f"{t / 'classes'}:{cp}", "KilnBoot", gradle, str(t / "classes"), str(folder), str(ROUNDS), str(home)]
         with open(folder / "log", "w") as log:
             try:
-                subprocess.run(cmd, cwd=root, env=clean(env), stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=900, start_new_session=True)
+                subprocess.run(cmd, cwd=root, env=clean(env), stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=300, start_new_session=True)
             except subprocess.TimeoutExpired:
                 return "it took too long"
             finally:
@@ -125,16 +173,28 @@ def save(root, jdir, out, graph, args, env, home):
                 z.stdin.close()
                 if z.wait() or c.wait():
                     return "it could not be packed"
-        meta = dict(format=1, ivs=ivs, step=step, java=_java_print(jh), java_home=str(jh), engine=(t / "image/engine").read_text(), size=size, sums=[_sum(out / n, iv) for n, iv in zip(names, ivs)])
+        meta = dict(format=1, start=start_print(root, home, env), names=sorted(map(_name, env)), ivs=ivs, step=step, java=_java_print(jh), java_home=str(jh), engine=(t / "image/engine").read_text(), size=size, sums=[_sum(out / n, iv) for n, iv in zip(names, ivs)])
         (out / "warm.json").write_text(json.dumps(dict(meta, sum=_sum(None, json.dumps(meta, sort_keys=True)))))
+    finally:
+        shutil.rmtree(t, ignore_errors=True); lock.close()
     return None
+
+
+def _folder(base):
+    """A folder for a process that is not encrypted. A job that was killed may have left one: those are removed."""
+    for old in Path(base or tempfile.gettempdir()).glob("kiln-warm-*"):
+        try:
+            with open(old / "lock") as f:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); shutil.rmtree(old, ignore_errors=True)
+        except OSError:
+            pass
+    d = Path(tempfile.mkdtemp(prefix="kiln-warm-", dir=base)); lock = open(d / "lock", "w"); fcntl.flock(lock, fcntl.LOCK_EX); return d, lock
 
 
 class Unpack:
     """Unpacks in the background while Kiln looks at the change."""
-    def __init__(self, src):
-        import threading
-        self.why = None; self.dir = None; self.src = Path(src); self.t = threading.Thread(target=self._go, daemon=True); self.t.start()
+    def __init__(self, src, root, home, env):
+        self.given = root, home, env; self.why = None; self.dir = self.lock = self.jdir = None; self.src = Path(src); self.t = threading.Thread(target=self._go, daemon=True); self.t.start()
 
     def _go(self):
         try:
@@ -148,8 +208,10 @@ class Unpack:
             return "it was made with another JDK"
         if meta["format"] != 1 or not hmac.compare_digest(given, _sum(None, json.dumps(meta, sort_keys=True))):
             return "its signature is wrong"
+        if meta["start"] != start_print(*self.given):
+            return "the Gradle version, the properties it starts with, or the language settings have changed"
         base = os.environ.get("KILN_WARM_DIR") or ("/dev/shm" if os.path.isdir("/dev/shm") and shutil.disk_usage("/dev/shm").free > 3 * meta["size"] else os.environ.get("RUNNER_TEMP"))
-        self.dir = Path(tempfile.mkdtemp(prefix="kiln-warm-", dir=base)); (self.dir / "engine").write_text(meta["engine"]); img = self.dir / "core.img"; img.touch(0o600); os.truncate(img, meta["size"])
+        self.dir, self.lock = _folder(base); (self.dir / "engine").write_text(meta["engine"]); img = self.dir / "core.img"; img.touch(0o600); os.truncate(img, meta["size"])
 
         def part(i, iv, was):
             f = self.src / f"warm.{i}.bin"
@@ -164,13 +226,23 @@ class Unpack:
         self.t.join()
         if self.why:
             return None
-        _write(jdir / "warm", args, env)
+        try:
+            self.jdir = jdir; _write(jdir / "warm", args, env)
+        except Exception as e:  # noqa: BLE001
+            self.why = f"it cannot be started ({e})"; return None
         return [str(java_home() / "bin/java"), f"-XX:CRaCRestoreFrom={self.dir}"]
 
     def up(self, jdir):
         return (jdir / "warm/up").exists()
 
-    def close(self):
-        self.t.join()
+    def wipe(self):
+        """Once the process is back nothing opens the file again, and what is open stays readable."""
         if self.dir:
-            shutil.rmtree(self.dir, ignore_errors=True)
+            shutil.rmtree(self.dir, ignore_errors=True); self.dir = None
+
+    def close(self):
+        self.t.join(); self.wipe()
+        if self.lock:
+            self.lock.close()
+        if self.jdir:
+            _erase(self.jdir / "warm")

@@ -25,20 +25,21 @@ import org.gradle.launcher.exec.*;
 
 /**
  * One Java process that runs Gradle builds, like Gradle's daemon, but that can be saved to disk while it is warm and brought back on another machine.
- * Arguments: a folder, and how often to build before saving. The folder holds "args" (a Gradle argument per line) and "props" (system properties, name=value). Both are read again after the process was brought back.
+ * Arguments: a folder, how often to build before saving, and the Gradle user home. The folder holds "args" (a Gradle argument per line), "props" (system properties, name=value) and "env" (the names of the variables the build gets). They are read again after the process was brought back.
  * It is compiled against the Gradle that the project uses. If that fails for some version, Kiln starts Gradle the normal way.
  */
 public class KilnWarm {
   private static ServiceRegistry logging, basic;
   private static LoggingManagerInternal manager;
   private static BuildProcessState state;
+  private static Path home;
 
   public static void main(String[] a) {
     try { go(a); } catch (Throwable e) { System.err.println("kiln-warm: error: " + e); e.printStackTrace(); end(4); } // threads of Gradle would keep the process alive
   }
 
   private static void go(String[] a) throws Exception {
-    Path dir = Path.of(a[0]); Set<Path> top = lying(); Properties clean = copy(System.getProperties());
+    Path dir = Path.of(a[0]); home = Path.of(a[2]).toAbsolutePath().normalize(); Set<Path> top = lying(); Properties clean = copy(System.getProperties());
     logging = LoggingServiceRegistry.newCommandLineProcessLogging();
     manager = logging.get(LoggingManagerFactory.class).createLoggingManager(); manager.start();
     NativeServices.initializeOnDaemon(new File(a[2]), NativeServices.NativeServicesMode.fromSystemProperties());
@@ -46,7 +47,8 @@ public class KilnWarm {
       if (m.getName().equals("attachProcessConsole")) { m.setAccessible(true); m.invoke(manager, m.getParameterCount() == 1 ? new Object[] {ConsoleOutput.Plain} : new Object[] {ConsoleOutput.Plain, m.getParameterTypes()[1].getEnumConstants()[0]}); break; }
     basic = new DefaultCommandLineActionFactory().createBasicGlobalServices(logging);
     Path graph = dir.resolveSibling("graph.json"); Object same = Files.getLastModifiedTime(graph);
-    for (int i = 0, n = Integer.parseInt(a[1]); i < n; i++) {
+    long begin = System.nanoTime();
+    for (int i = 0, n = Integer.parseInt(a[1]); i < n && (i < 5 || System.nanoTime() - begin < 120e9); i++) {
       long t = System.nanoTime(); int code = build(dir, clean);
       System.err.printf("kiln-warm: build %d took %.2f s%n", i + 1, (System.nanoTime() - t) / 1e9);
       if (code != 0) end(code);
@@ -54,16 +56,23 @@ public class KilnWarm {
       letGo(); tidy(top); takeUp(); // every round meets what the first build on another machine meets: files Gradle has not seen, and caches it has to open
     }
     letGo(); System.gc(); Thread.sleep(200); // only once: Java takes compiled code that nothing has used during a few collections for dead, and drops it
+    forget();
     Class.forName("jdk.crac.Core").getMethod("checkpointRestore").invoke(null); // the process ends here, and goes on here on the other machine
-    takeUp(); int code = build(dir, clean); state.close(); end(code);
+    takeUp(); int code = build(dir, clean);
+    Thread close = new Thread(() -> { try { state.close(); } catch (Throwable e) { System.err.println("kiln-warm: while closing: " + e); } }); // the build is over, so this cannot change its result
+    close.setDaemon(true); close.start(); close.join(15000); end(code);
   }
 
-  private static void end(int code) { System.out.flush(); System.err.flush(); Runtime.getRuntime().halt(code); }
+  private static void end(int code) {
+    try { if (manager != null) { logging.get(LoggingOutputInternal.class).flush(); manager.stop(); } } catch (Throwable e) { System.err.println("kiln-warm: " + e); } // Gradle hands its lines on in batches
+    System.out.flush(); System.err.flush(); Runtime.getRuntime().halt(code);
+  }
 
   private static int build(Path dir, Properties clean) throws Exception {
     Properties p = copy(clean);
     for (String l : Files.readAllLines(dir.resolve("props"))) if (l.indexOf('=') > 0) p.setProperty(l.substring(0, l.indexOf('=')), l.substring(l.indexOf('=') + 1));
-    System.setProperties(p);
+    System.setProperties(p); environment(Files.readString(dir.resolve("env")));
+    org.gradle.internal.deprecation.DeprecationLogger.reset(); org.gradle.util.internal.IncubationLogger.reset(); // as the daemon does before each build
     CurrentGradleInstallation here = CurrentGradleInstallation.locate();
     BuildEnvironmentConfigurationConverter converter = new BuildEnvironmentConfigurationConverter(new BuildLayoutFactory(), basic.get(FileCollectionFactory.class));
     BuildActionsFactory factory = make(BuildActionsFactory.class, logging, basic, here); CommandLineParser parser = new CommandLineParser();
@@ -88,6 +97,17 @@ public class KilnWarm {
     }
   }
 
+  /** The build gets the variables of this machine and no others. Java adds the new ones when a process is brought back, but keeps the old ones. */
+  private static void environment(String names) {
+    Map<String, String> has = System.getenv(), want = new HashMap<>();
+    for (String n : names.split("\0")) if (!n.isEmpty()) { String v = has.get("KILN_ENV_" + n); if (v == null) v = has.get(n); if (v == null) throw new IllegalStateException("the variable " + n + " is missing"); want.put(n, v); }
+    NativeServices.getInstance().get(org.gradle.internal.nativeintegration.ProcessEnvironment.class).maybeSetEnvironment(want);
+    if (!System.getenv().equals(want)) throw new IllegalStateException("the environment could not be set");
+  }
+
+  /** The saved process keeps no variable, so that none can be left over on the other machine. */
+  private static void forget() throws Exception { Map<?, ?> e = System.getenv(); ((Map<?, ?>) field(e, "m").get(e)).clear(); }
+
   /** Lets go of what belongs to this machine. Gradle's caches are handed over the way they are when another process asks for them, so Gradle looks at the files again before it trusts what it remembers. */
   private static void letGo() throws Exception {
     Object h = state.getServices().get(FileLockContentionHandler.class); Map<?, ?> held = (Map<?, ?>) field(h, "contendedActions").get(h);
@@ -106,12 +126,12 @@ public class KilnWarm {
   /** What is in the root of the project, and in its .gradle. A build leaves folders such as build/ there. A clean checkout does not have them, and Gradle counts that as a change. */
   private static Set<Path> lying() throws IOException {
     Set<Path> r = new HashSet<>();
-    for (String d : new String[] {"", ".gradle"}) { String[] n = new File(d.isEmpty() ? "." : d).list(); if (n != null) for (String x : n) r.add(Path.of(d, x)); }
+    for (String d : home.startsWith(Path.of(".gradle").toAbsolutePath()) ? new String[] {""} : new String[] {"", ".gradle"}) { String[] n = new File(d.isEmpty() ? "." : d).list(); if (n != null) for (String x : n) r.add(Path.of(d, x)); }
     return r;
   }
 
   private static void tidy(Set<Path> top) throws IOException {
-    for (Path n : lying()) if (!top.contains(n)) try (var w = Files.walk(n)) { for (Path q : (Iterable<Path>) w.sorted(Comparator.reverseOrder())::iterator) Files.delete(q); }
+    for (Path n : lying()) if (!top.contains(n) && !home.startsWith(n.toAbsolutePath())) try (var w = Files.walk(n)) { for (Path q : (Iterable<Path>) w.sorted(Comparator.reverseOrder())::iterator) Files.delete(q); }
   }
 
   private static Properties copy(Properties p) { Properties r = new Properties(); r.putAll(p); return r; }

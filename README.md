@@ -31,6 +31,19 @@ With an AI agent, open this repository next to yours and say: *"Follow the kiln-
 
 `kilnw` takes the place of `./gradlew`: same arguments, same result, every task runs. If anything is wrong with Kiln, it runs plain Gradle. The main branch must run the same command, or [`kiln prepare`](.claude/skills/kiln-tools/SKILL.md) it. Skipping is a separate step you turn on per job; the [CI recipe](.claude/skills/kiln-ci/SKILL.md) goes through it, also for CI systems other than GitHub.
 
+### Faster still: a warm Gradle
+
+With `warm: true` the main branch also starts a Gradle, lets it set the job up 16 times so that Java has compiled what it needs, and saves the running process. Other machines bring that process back instead of starting Gradle. Everything else stays the same: Gradle checks the saved setup, and runs the tasks.
+
+```yaml
+- uses: actions/setup-java@v5
+  with: { distribution: zulu, java-version: 21, java-package: jdk+crac }   # a JDK that can save a running process
+- uses: aglose/kiln@main
+  with: { job: unit-tests, warm: true, encryption-key: "${{ secrets.GRADLE_ENCRYPTION_KEY }}" }
+```
+
+Elsewhere, set `KILN_WARM=true`. It needs Linux, Gradle 8.14 or later, `zstd` and `openssl`. It costs the main branch 20 to 100 seconds each time the setup changes, and 50 to 190 MB of cache per job. If the process does not fit (another Gradle version, JDK, `PATH`, Java options or language) or does not come back, Gradle starts the normal way. The file holds **the whole environment of the run that saved it**, so the rule under [Safety](#safety) matters even more; Kiln encrypts and signs it with the same key.
+
 ## With greenlight, axiom and apksim
 
 They work unchanged. In their jobs Kiln only carries the setup over and skips nothing.
@@ -96,4 +109,4 @@ Known limits are in [GAPS.md](GAPS.md). Please read them before planning around 
 
 ## Safety
 
-The saved setup can contain whatever build scripts read, including passwords. **Save only from a run that sees nothing your pull requests may not see**: `kiln doctor` lists the secrets it recognises, but no finding is no proof: compare the `env` of both runs yourself. Gradle encrypts it with `GRADLE_ENCRYPTION_KEY`; Kiln refuses to save it without that key. Keep the key in your CI's secrets, and do not give it to pull requests from forks. Kiln sends nothing anywhere.
+The saved setup can contain whatever build scripts read, including passwords. **Save only from a run that sees nothing your pull requests may not see**: `kiln doctor` lists the secrets it recognises, but no finding is no proof: compare the `env` of both runs yourself. Gradle encrypts it with `GRADLE_ENCRYPTION_KEY`; Kiln refuses to save it without that key. Keep the key in your CI's secrets, and do not give it to pull requests from forks. With `warm`, everything in the environment of the saving run and in its `~/.gradle/gradle.properties` is in the file as well, whether or not the build reads it. After a secret was in there by mistake: replace the secret, and delete the caches. Kiln sends nothing anywhere.
