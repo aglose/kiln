@@ -1,0 +1,92 @@
+name: Engine at scale
+on:
+  pull_request:
+    paths: ['engine/**', '.github/workflows/engine-scale.yml']
+  push:
+    branches: [main]
+    paths: ['engine/**', '.github/workflows/engine-scale.yml']
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency:
+  group: engine-scale-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  seed:
+    name: Build 201 modules from an empty store
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      checksum: ${{ steps.pack.outputs.checksum }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - run: |
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+      - run: python3 engine/tests/scale.py seed "$RUNNER_TEMP/transfer"
+      - id: pack
+        name: Share only public dependencies, library dex, lock, APK checksum and CLI
+        run: |
+          cd "$RUNNER_TEMP/transfer"
+          cp "$GITHUB_WORKSPACE/engine/target/release/kiln" .
+          tar -cf ../scale.tar kiln kiln.lock apk.sha256 store/files store/dex store/synthetics
+          echo "checksum=$(sha256sum ../scale.tar | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engine-scale
+          path: ${{ runner.temp }}/scale.tar
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  restore:
+    name: Rebuild offline on a fresh runner
+    needs: seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/download-artifact@v8
+        with:
+          name: engine-scale
+          path: ${{ runner.temp }}
+      - name: Check the transfer and compare clean, unchanged and edited builds
+        env:
+          CHECKSUM: ${{ needs.seed.outputs.checksum }}
+        run: |
+          cd "$RUNNER_TEMP"
+          echo "$CHECKSUM  scale.tar" | sha256sum -c -
+          mkdir transfer
+          tar -xf scale.tar -C transfer
+          export PATH="$RUNNER_TEMP/transfer:$PATH"
+          python3 "$GITHUB_WORKSPACE/engine/tests/scale.py" verify "$RUNNER_TEMP/transfer"
+
+  duckduckgo:
+    name: Compare DuckDuckGo playDebug with Gradle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v6
+        with:
+          repository: duckduckgo/Android
+          ref: ab60c8c98e1cb9a130389416463ecaf555cec655
+          path: duckduckgo
+          persist-credentials: false
+      - name: Check class paths and enforce the import refusal
+        env:
+          GRADLE_OPTS: -Dorg.gradle.workers.max=4
+        run: python3 engine/tests/duckduckgo.py duckduckgo

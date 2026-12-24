@@ -22,6 +22,28 @@ def digest(apk):
     return hashlib.sha256(apk.read_bytes()).digest()
 
 
+def check_results(result, expected):
+    """Check that CI consumers get the same cases and status as the command."""
+    counts = {status: list(expected.values()).count(status) for status in ("passed", "failed", "skipped")}
+    assert {k: result[k] for k in counts} == counts, result
+    suite = ET.parse(result["xml"]).getroot()
+    assert suite.tag == "testsuite" and int(suite.get("tests")) == len(expected)
+    assert int(suite.get("failures")) == counts["failed"] and int(suite.get("skipped")) == counts["skipped"]
+    cases = suite.findall("testcase")
+    assert len(cases) == len(expected)
+    actual = {}
+    for case in cases:
+        assert case.find("error") is None
+        name = case.get("classname") + "#" + case.get("name")
+        actual[name] = ("failed" if case.find("failure") is not None else
+                        "skipped" if case.find("skipped") is not None else "passed")
+    assert actual == expected, actual
+    assert [f["class"] + "#" + f["name"] for f in result["failures"]] == [
+        name for name, status in expected.items() if status == "failed"]
+    print("AndroidJUnitRunner", counts, flush=True)
+    return suite
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--device")
 device = parser.parse_args().device
@@ -80,11 +102,13 @@ public class ExtraTest {
     locked = ["--offline", "--locked"]
     if device:
         options = [*locked, "--device", device]
+        target = "kiln.example.DeviceTest#target"
+        skip = "kiln.example.DeviceTest#skip"
         result = run(*options, success=False)
-        assert [result[k] for k in ("passed", "failed", "skipped")] == [1, 1, 1], result
-        assert "debug <&>" in ET.parse(result["xml"]).find("testcase/failure").text
-        result = run(*options, "--only", "kiln.example.DeviceTest#target")
-        assert result["passed"] == 1 and result["skipped"] == 0, result
+        suite = check_results(result, {target: "passed", skip: "skipped", "kiln.example.ExtraTest#failure": "failed"})
+        assert "debug <&>" in suite.find("testcase/failure").text
+        assert "debug <&>" in result["failures"][0]["trace"]
+        check_results(run(*options, "--only", target), {target: "passed"})
     extra.unlink()
     run(*locked, "--assemble-only")
     after = digest(apk), digest(tests)
@@ -93,6 +117,4 @@ public class ExtraTest {
     run(*locked, "--assemble-only")
     assert (digest(apk), digest(tests)) == after
     if device:
-        result = run(*options)
-        assert result["passed"] == result["skipped"] == 1, result
-        assert ET.parse(result["xml"]).find("testcase/skipped") is not None
+        check_results(run(*options), {target: "passed", skip: "skipped"})
