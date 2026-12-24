@@ -164,7 +164,7 @@ impl Engine {
                 if marked(&r) { yes = true; break; } let Some(p) = r.supers.first().filter(|p| !p.is_empty() && !p.starts_with("java/") && !p.starts_with("kotlin/")).cloned() else { break }; if p == "junit/framework/TestCase" { yes = true; break; } if let Some(y) = memo.get(&p) { yes = *y; break; }
                 up = match all.get(&p) { Some(r) => Some(r.clone()), None => self.find_class(t, &p)? }; way.push(p);
             }
-            for w in way { memo.insert(w, yes); } if yes { out.push(r.name.replace('/', ".")); }
+            for w in way { memo.insert(w, yes); } if yes && selected(t, &format!("{}.class", r.name)) { out.push(r.name.replace('/', ".")); }
         }
         out.sort(); Ok(out)
     }
@@ -187,13 +187,26 @@ impl Engine {
         // A test may read any file beside the sources, such as a picture to compare with.
         for x in self.sets(t) { let d = dir.join("src").join(x); for (f, h) in self.hashes.tree(&d)? { if !f.ends_with(".kt") && !f.ends_with(".java") { k.push(f); k.push(h.to_hex().to_string()); } } }
         let batch = t.testing.fork_every;
-        k.push(format!("forkEvery={batch}"));
+        k.push(format!("forkEvery={batch} classes={:?} except={:?}", t.testing.include_classes, t.testing.exclude_classes));
         k.extend(o.iter().cloned()); k.extend([s(&self.java), hash([RUNNER, if platform { PLATFORM } else { JUNIT4 }])]); let key = hash(k); let secs = |r: &Rec| r.gives.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
         if want.only.is_empty() && !want.again { if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) { return Ok(Outcome { module: m.path.clone(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml }); } }
         let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = if platform {
             ["kotlin", "javac"].iter().map(|d| at.join(d)).filter(|d| d.is_dir()).map(|d| s(&d)).collect()
         } else { self.test_classes(t)? }; remove(&xml)?; remove(&said)?; remove(&tmp)?; for d in [&xml, &tmp] { fs::create_dir_all(d).map_err(err(d))?; } let now = Instant::now();
         if classes.is_empty() { return Ok(Outcome { module: m.path.clone(), cases: vec![], seconds: 0.0, same: false, xml }); }
+        // Let the engine discover nested tests and suites as usual, but
+        // filter candidate classes before discovery, including before batching.
+        let mut skip = BTreeSet::new();
+        if platform && (!t.testing.include_classes.is_empty() || !t.testing.exclude_classes.is_empty()) {
+            for root in &classes {
+                for f in list(Path::new(root), &|n| n.ends_with(".class")) {
+                    let path = s(f.strip_prefix(root).unwrap()).replace('\\', "/");
+                    if !selected(t, &path) {
+                        skip.insert(path.trim_end_matches(".class").replace('/', "."));
+                    }
+                }
+            }
+        }
         let runner = self.runner(t, platform)?; let ask = at.join("ask.txt"); let args = at.join("java-args.txt"); let log = at.join("test.log");
         let quoted = |x: &str| format!("\"{}\"\n", x.replace('\\', "\\\\").replace('"', "\\\"")); let mut a = String::new(); for x in &o { a += &quoted(x); } a += "-cp\n"; a += &quoted(&cp.iter().chain([&runner]).map(|p| s(p)).collect::<Vec<_>>().join(":")); a += if platform { "kiln.run.Platform\n" } else { "kiln.run.JUnit4\n" }; a += &quoted(&s(&ask)); put(&args, a.as_bytes())?;
         let log_file = fs::File::create(&log).map_err(err(&log))?;
@@ -202,6 +215,7 @@ impl Engine {
             fs::create_dir_all(&tmp).map_err(err(&tmp))?;
             let mut a = format!("out\t{}\nxml\t{}\n", s(output), s(&xml));
             for p in &want.only { a += &format!("only\t{p}\n"); }
+            for c in &skip { a += &format!("skip\t{c}\n"); }
             for c in classes { a += &format!("class\t{c}\n"); }
             put(&ask, a.as_bytes())?;
             let mut cmd = Command::new(self.java.join("bin/java"));
@@ -242,6 +256,37 @@ impl Engine {
     }
 }
 
+/// Gradle Test includes and excludes match compiled files, relative to a
+/// classes root. A whole ** segment can consume zero or more directories.
+fn class_pattern(pattern: &str, path: &str) -> bool {
+    fn matches<T>(parts: &[T], values: &[T], star: impl Fn(&T) -> bool, same: impl Fn(&T, &T) -> bool) -> bool {
+        let mut ok = vec![false; values.len() + 1];
+        ok[0] = true;
+        for p in parts {
+            if star(p) {
+                for i in 0..values.len() { ok[i + 1] |= ok[i]; }
+            } else {
+                for i in (0..values.len()).rev() { ok[i + 1] = ok[i] && same(p, &values[i]); }
+                ok[0] = false;
+            }
+        }
+        ok[values.len()]
+    }
+    let pattern = pattern.replace('\\', "/");
+    let mut parts: Vec<_> = pattern.split('/').filter(|x| !x.is_empty()).collect();
+    if pattern.ends_with('/') { parts.push("**"); }
+    matches(&parts, &path.split('/').collect::<Vec<_>>(), |p| *p == "**", |p, v| {
+        matches(&p.chars().collect::<Vec<_>>(), &v.chars().collect::<Vec<_>>(),
+            |c| *c == '*', |c, x| *c == '?' || c == x)
+    })
+}
+
+fn selected(t: &Module, path: &str) -> bool {
+    let include = &t.testing.include_classes;
+    (include.is_empty() || include.iter().any(|p| class_pattern(p, path)))
+        && !t.testing.exclude_classes.iter().any(|p| class_pattern(p, path))
+}
+
 /// Decide before looking for JUnit 4 annotations or returning an old test result.
 fn framework(platform: bool, compile: &[String], runtime: &[String]) -> Res<bool> {
     let has = |prefix: &str| runtime.iter().any(|l| l.starts_with(prefix));
@@ -275,6 +320,17 @@ pub fn place(c: &Case) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ant_patterns_for_compiled_tests() {
+        assert!(class_pattern("**/screenshot/**", "screenshot/Test.class"));
+        assert!(class_pattern("**/screenshot/**", "a/b/screenshot/sub/A.class"));
+        assert!(!class_pattern("**/screenshot/**", "screenshots/B.class"));
+        assert!(class_pattern("ui/*.class", "ui/Thing$Inner.class"));
+        assert!(!class_pattern("ui/*.class", "ui/sub/Thing.class"));
+        assert!(class_pattern("**/T?st.class", "Test.class"));
+        assert!(class_pattern("ui/", "ui/sub/Test.class"));
+        assert!(!class_pattern("ui/", "ui2/sub/Test.class"));
+    }
     #[test] fn heaps() { assert_eq!([None, Some("2g"), Some("768M"), Some("1048576k"), Some("1073741824")].map(megabytes), [512, 2048, 768, 1024, 1024]); assert!(machine_memory() > 512); }
     #[test] fn finds_the_line_of_a_failure() {
         let c = Case { class: "a.FooTest".into(), name: "x".into(), how: How::Failed, ms: 0, message: String::new(), trace: "java.lang.AssertionError: no\n\tat org.junit.Assert.fail(Assert.java:89)\n\tat a.FooTestOther.x(O.kt:1)\n\tat app//a.FooTest$x$1.invokeSuspend(FooTest.kt:31)\n\tat a.FooTest.x(FooTest.kt:20)".into() };

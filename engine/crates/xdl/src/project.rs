@@ -139,6 +139,9 @@ pub struct Lint {
 
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
+    pub separate_ksp: bool,
+    pub include_classes: Vec<String>,
+    pub exclude_classes: Vec<String>,
     pub junit_platform: bool,
     pub fork_every: usize,
     pub target_sdk: Option<i64>,
@@ -522,9 +525,10 @@ impl Module {
         let mut m = self.clone();
         m.path = format!("{}@test", self.path);
         m.tests = Some(self.path.clone());
-        // As in Gradle, tests get everything but `compileOnly`; the code generators, too.
+        // KSP can give tests their own processor path.
         m.dependencies.retain(|d| match d.scope {
-            Scope::Main => matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly | Bucket::Ksp),
+            Scope::Main => matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly)
+                || d.bucket == Bucket::Ksp && !self.testing.separate_ksp,
             Scope::Unit => true,
             Scope::Device => false,
         });
@@ -1382,6 +1386,9 @@ impl<'e, 'a> Build<'e, 'a> {
         let Some(r) = self.rec(r, "testing") else { return t };
         t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
+            t.separate_ksp = self.flag(u, "separateKsp");
+            t.include_classes = self.texts(u, "includeClasses");
+            t.exclude_classes = self.texts(u, "excludeClasses");
             t.include_android_resources = self.flag(u, "includeAndroidResources");
             t.junit_platform = self.flag(u, "junitPlatform");
             if let Some(n) = self.int(u, "forkEvery") {

@@ -179,7 +179,12 @@ fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
         check("animationsDisabled", device["noAnimations"].as_bool().is_some_and(|b| b != t.animations_disabled));
         check("testInstrumentationRunner", device["runner"].as_str().is_some_and(|r| r != t.runner.as_deref().unwrap_or("android.test.InstrumentationTestRunner")));
     }
+    check("unit test KSP inheritance", x["separateTestKsp"].as_bool().is_some_and(|b| b != t.separate_ksp));
     if run.is_object() {
+        for (field, patterns) in [("includeClasses", &t.include_classes), ("excludeClasses", &t.exclude_classes)] {
+            check(&format!("test {field}"), run[field].is_array() && words(&run[field]).into_iter().collect::<BTreeSet<_>>()
+                != patterns.iter().map(String::as_str).collect());
+        }
         check("test heap", run["heap"].as_str().unwrap_or("512m") != t.heap.as_deref().unwrap_or("512m"));
         check("test JVM arguments", words(&run["arguments"]).into_iter().filter(|a| !a.starts_with("--add-opens=java.base/java.io=")).ne(t.jvm_arguments.iter().map(String::as_str)));
         let props = run["properties"].as_object();

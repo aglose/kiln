@@ -26,7 +26,7 @@ Most of this was found by reading the code, not by building a project that has t
 
 A subsequent debug import preserved the app's `forkEvery 100` and lint baseline. A fresh release import preserved Gradle's unsigned setting. Both comparisons still refused the plugin and generated asset differences above. No additional gaps were accepted.
 
-**What the check covers.** In addition to class paths it checks the selected variant's app identity, build settings, keep rules, manifest placeholders, signing file, alias and explicit signing switches. It checks compiler targets, options, known features, packaging and test settings, and names unknown plugins, including those of the root and those without a package. Test filters, categories, changes to the environment, separate toolchains and unsupported compiler options are reported. Values that may be private are omitted from the new diagnostics.
+**What the check covers.** In addition to class paths it checks the selected variant's app identity, build settings, keep rules, manifest placeholders, signing file, alias and explicit signing switches. It checks compiler targets, options, known features, packaging and test settings, and names unknown plugins, including those of the root and those without a package. Test name filters, categories, changes to the environment, separate toolchains and unsupported compiler options are reported. Values that may be private are omitted from the new diagnostics.
 
 **Still silent in some cases**
 
@@ -114,6 +114,8 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 **Lint check on macOS.** Kiln compiled DuckDuckGo's JVM rule module in a small fixture. A hardcoded color triggered its custom rule. The baseline filtered six errors and five warnings. The installed SDK lint reported skipping two AndroidX lifecycle checks because of an incompatible API. A separate fixture verified that a fatal issue in release resources blocked packaging and left debug unaffected.
 
 On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` and `UnusedResources`. Originally SDK lint also reported two `MissingVersion` warnings. After Kiln verified both fields in the merged manifest and disabled that specific check for the variant, only the two layout findings remained. Removing the version name in the example re-enabled the check. Gradle alone reported `OldTargetApi`, `AndroidGradlePluginVersion`, three `GradleDependency` warnings and `NotShrinkingResources`.
+
+**Unit test selection.** The Element X comparison now matches 39 test processor paths that exclude main KSP dependencies and preserves class file exclusions in 106 modules. The engine fixture checks JUnit 4 and JUnit Platform file patterns, changes to cached test selection and JUnit Platform batches. Gradle test name filters and categories are still reported.
 
 **Element X import.** On `608f229d2`, the `fdroidDebug` comparison covered 270 modules in 362 Gradle projects. Kiln now reads the Matrix SDK nightly from a release folder with Gradle metadata and no POM. Preserving Gradle repository filters kept two ComposablePreviewScanner artifacts off JitPack and resolved both checksum mismatches. Online and offline resolution reached the comparison. It still refused the import, including the app runtime order, ABI splits, version code, license assets and SQLDelight generation. No gaps were accepted and no APK was built. Other Ivy layouts and arbitrary repository filters remain open.
 

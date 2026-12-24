@@ -195,7 +195,10 @@ fn variant_inputs_survive_import() {
     app["kind"] = json!("androidApplication");
     app["agp"] = json!("9.5.3");
     app["tasks"]["kotlin"]["moduleName"] = json!("sample:core:data");
-    app["testRun"] = json!({"platform":true,"forkEvery":100});
+    app["testRun"] = json!({"platform":true,"forkEvery":100,"includeClasses":["**/*.class"],"excludeClasses":["ui/*.class","**/screenshot/**"]});
+    app["separateTestKsp"] = json!(true);
+    app["declared"]["ksp"] = json!([{"lib":"com.example:main-processor:1"}]);
+    app["declared"]["kspTest"] = json!([{"lib":"com.example:test-processor:1"}]);
     app["android"]["lint"] = json!({"baseline":"../baseline.xml","release":true,"xml":true,"warningsAsErrors":true});
     app["declared"]["demoReleaseImplementation"] = json!([{"lib":"com.example:demo:1"}]);
     app["declared"]["compileOnlyApi"] = json!([{"lib":"com.example:headers:1"}]);
@@ -245,6 +248,15 @@ fn variant_inputs_survive_import() {
     assert_eq!(p.android_builder.as_deref(), Some("9.5.3"));
     assert_eq!(app.kotlin.module_name.as_deref(), Some("sample:core:data"));
     assert!(app.testing.junit_platform);
+    assert_eq!(app.testing.include_classes, ["**/*.class"]);
+    assert_eq!(app.testing.exclude_classes, ["ui/*.class", "**/screenshot/**"]);
+    assert!(app.testing.separate_ksp);
+    let processors = |m: &kiln_xdl::project::Module| m.unit_tests().dependencies.iter()
+        .map(|d| d.configuration()).filter(|n| n.starts_with("ksp")).collect::<Vec<_>>();
+    assert_eq!(processors(app), ["kspTest"]);
+    let mut shared = app.clone();
+    shared.testing.separate_ksp = false;
+    assert_eq!(processors(&shared).len(), 2);
     assert_eq!(app.testing.fork_every, 100);
     assert_eq!(app.lint.baseline.as_deref(), Some("../baseline.xml"));
     assert!(app.lint.check_release_builds && app.lint.xml_report && app.lint.warnings_as_errors);

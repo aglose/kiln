@@ -15,6 +15,7 @@ import java.util.regex.Pattern;
 public final class Tests {
     static final PrintStream OUT = System.out, ERR = System.err;
     static Writer to;
+    static Set<String> skippedClasses;
     record Case(String cls, String name, String how, long ms, String message, String trace) { }
 
     interface Framework { void execute(List<String> classes, List<Pattern> only, Path xml) throws Exception; }
@@ -31,6 +32,7 @@ public final class Tests {
         var end = System.in; System.setIn(new ByteArrayInputStream(new byte[0]));
         var watch = new Thread(() -> { try { while (end.read() >= 0) { } } catch (IOException e) { } Runtime.getRuntime().halt(3); }, "kiln"); watch.setDaemon(true); watch.start();
         to = Files.newBufferedWriter(Path.of(in.get("out").get(0)), StandardOpenOption.CREATE, StandardOpenOption.APPEND); var xml = Path.of(in.get("xml").get(0)); var only = in.getOrDefault("only", List.of()).stream().map(Tests::pattern).toList();
+        skippedClasses = new HashSet<>(in.getOrDefault("skip", List.of()));
         framework.execute(in.getOrDefault("class", List.of()), only, xml);
         to.close();
     }

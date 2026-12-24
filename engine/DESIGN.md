@@ -344,6 +344,10 @@ Standalone lint checks the source manifest for version fields. Kiln supplies the
 
 Checked with Now in Android: the same 173 tests as Gradle, by name, with the same result for each, including three comparisons of screenshots that fail on this machine with both. Class paths, their order and the manifests of the tests are Gradle's.
 
+Gradle's test class file patterns go in `testing.unit.includeClasses` and `excludeClasses`. They match paths such as `example/LoginTest.class` before classes are split into JVMs. A single star stays within a folder and a whole `**` segment covers any number of folders. Exclusions win. Method filters and categories still need separate handling.
+
+With `testing { unit { separateKsp true } }`, only `testDependencies.unit.ksp` supplies processors for unit tests. Import reads the test processor configuration's parents to determine whether it inherits the main `ksp` dependencies.
+
 `testing { unit { junitPlatform true } }` uses the project's JUnit Platform launcher and engines. Kiln imports Gradle's choice and also detects Jupiter dependencies. Put `junit-platform-launcher` and `junit-jupiter-engine` on the test runtime class path, plus `junit-vintage-engine` when JUnit 4 is present. Missing required engines stop the run. The mixed suite in CI exercises a failing nested Jupiter test alongside passing JUnit 4 tests, XML output and method selection.
 
 Not there yet: tests in `src/testFixtures`, a report as a page, projects without an application. Robolectric still downloads its Android files by itself.

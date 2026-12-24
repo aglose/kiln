@@ -277,12 +277,18 @@ def describe = { p ->
     def u = a ? "${v}UnitTest" : "test"; def run = attempt { p.tasks.named(a ? "test${v.capitalize()}UnitTest" as String : "test", Test).get() }
     // What a plugin sets by itself is not here, and what names a folder of this machine cannot be.
     if (run != null) m.testRun = [
-      filters: attempt { [run.includes, run.excludes, run.filter.includePatterns, run.filter.excludePatterns].any { !it.empty } },
+      includeClasses: attempt { run.includes.toList().sort() }, excludeClasses: attempt { run.excludes.toList().sort() },
+      filters: attempt { [run.filter.includePatterns, run.filter.excludePatterns].any { !it.empty } },
       categories: attempt { ["includeCategories", "excludeCategories", "includeTags", "excludeTags", "includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
       forkEvery: attempt { run.forkEvery }, environmentChanged: attempt { run.environment != System.getenv() },
       heap: attempt { run.maxHeapSize }, arguments: attempt { run.jvmArgs.findAll { !it.contains(p.rootDir.path) } }, properties: attempt { (run.systemProperties.findAll { k, x -> k != "java.awt.headless" && x != null } + (p.plugins.any { it.class.name.contains("Roborazzi") } ? p.providers.gradlePropertiesPrefixedBy("roborazzi.").get() : [:])).collectEntries { k, x -> [k as String, x as String] }.findAll { k, x -> !x.contains(p.rootDir.path) } }, forks: attempt { run.maxParallelForks }, platform: attempt { run.testFramework.class.name.contains("JUnitPlatform") }]
     m.testCompile = classpath(p, "${u}CompileClasspath"); m.testRuntime = classpath(p, "${u}RuntimeClasspath")
-    m.testProcessors = classpath(p, a ? "ksp${cap(v)}UnitTestKotlinProcessorClasspath" : "kspTestKotlinProcessorClasspath", "jar")
+    def testKsp = a ? "ksp${cap(v)}UnitTestKotlinProcessorClasspath".toString() : "kspTestKotlinProcessorClasspath"
+    m.testProcessors = classpath(p, testKsp, "jar")
+    def processorPath = p.configurations.findByName(testKsp)
+    if (processorPath != null && p.configurations.findByName("ksp") != null) {
+      m.separateTestKsp = !processorPath.hierarchy.any { it.name == "ksp" }
+    }
     if (a) m.testManifests = classpath(p, "${u}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
   }
   m.tasks = tasksOf(p, v)
