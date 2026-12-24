@@ -46,7 +46,24 @@ def check_results(result, expected):
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--device")
-device = parser.parse_args().device
+parser.add_argument("--expect-avd", help="Check the emulator name before installing the APKs")
+parser.add_argument("--expect-api", type=int, help="Check the Android API level before installing the APKs")
+args = parser.parse_args()
+device = args.device
+if args.expect_avd is not None or args.expect_api is not None:
+    if not device:
+        parser.error("--expect-avd and --expect-api require --device")
+    adb = [Path(os.environ["ANDROID_HOME"]) / "platform-tools/adb", "-s", device]
+    if args.expect_avd is not None:
+        name = subprocess.check_output([*adb, "emu", "avd", "name"], text=True, timeout=15).splitlines()
+        if not name or name[0] != args.expect_avd:
+            parser.error(f"{device} should be AVD {args.expect_avd}, got {name!r}")
+    if args.expect_api is not None:
+        api = subprocess.check_output([*adb, "shell", "getprop", "ro.build.version.sdk"], text=True, timeout=15).strip()
+        if api != str(args.expect_api):
+            parser.error(f"{device} should run API {args.expect_api}, got {api!r}")
+        print(f"Verified {device} running Android API {api}", flush=True)
+
 with TemporaryDirectory() as directory:
     root = Path(directory) / "app & library"
     shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,

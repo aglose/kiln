@@ -14,11 +14,18 @@ concurrency:
 
 jobs:
   device-test:
-    name: Android 16 headless device tests
+    name: Android ${{ matrix.android }} headless device tests
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { android: 14, api: 34 }
+          - { android: 16, api: 36 }
     env:
-      SYSTEM_IMAGE: 'system-images;android-36;google_apis;x86_64'
+      API_LEVEL: ${{ matrix.api }}
+      SYSTEM_IMAGE: 'system-images;android-${{ matrix.api }};google_apis;x86_64'
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -28,7 +35,7 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
-      - name: Prepare a disposable Android 16 device
+      - name: Prepare a disposable Android ${{ matrix.android }} device
         run: |
           sudo chown "$USER" /dev/kvm
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
@@ -63,4 +70,4 @@ jobs:
             tail -100 "$log"
             exit 1
           fi
-          python3 engine/tests/device.py --device "$serial"
+          python3 engine/tests/device.py --device "$serial" --expect-avd kiln --expect-api "$API_LEVEL"
