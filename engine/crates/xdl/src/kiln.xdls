@@ -153,6 +153,8 @@ record Dependencies {
   implementation: [Dependency]?
   /// Compiled against, but not in the app.
   compileOnly: [Dependency]?
+  /// Visible when compiling this module and consumers, excluded at run time.
+  compileOnlyApi: [Dependency]?
   /// In the app, but not compiled against.
   runtimeOnly: [Dependency]?
   /// Code generators that KSP runs.
@@ -314,6 +316,8 @@ trait Android {
   manifestPlaceholders: [String: Text]?
   /// Versions of the app that differ in content, by name. Modules must agree on the names in a dimension.
   flavors: [String: Flavor]?
+  /// Dependencies for one full variant, such as demoDebug.
+  variants: [String: VariantDependencies]?
   /// `debug` and `release` always exist; more can be added.
   buildTypes: [String: BuildType]?
   /// Which flavor to take from modules that have a dimension this one has not, best first.
@@ -349,7 +353,24 @@ record JavaConstant {
   value: String
 }
 
+record VariantDependencies {
+  /// Extra libraries for this variant.
+  dependencies: Dependencies?
+  /// Extra libraries for tests of this variant.
+  testDependencies: TestDependencies?
+}
+
 record Flavor {
+  /// Replaces the app default before suffixes are applied.
+  applicationId: String?
+  /// Version code in place of the app default.
+  versionCode: Number?
+  /// Version name before flavor and build type suffixes.
+  versionName: Text?
+  /// Target SDK in place of the app default.
+  targetSdk: Int?
+  /// Used when the build type has no key.
+  signing: Symbol?
   /// The kind of difference it stands for. An app has one flavor of each dimension.
   dimension: Symbol?
   /// Added to the `applicationId` of the app.
@@ -389,6 +410,8 @@ record BuildType {
   versionNameSuffix: String?
   /// The key in `signing`.
   signing: Symbol?
+  /// Leave APKs and bundles unsigned when the selected flavors have no key.
+  unsigned: Bool?
   /// More constants for `BuildConfig`, or other values for those of the module.
   buildConfig: [String: BuildConfigValue]?
   /// More placeholders for the manifest, or other values for those of the module.
@@ -419,6 +442,10 @@ record SigningKey {
 }
 
 record Packaging {
+  /// Extra file suffixes to store uncompressed in the APK.
+  noCompress: [String]?
+  /// Resource configurations to keep, as understood by aapt2 -c.
+  locales: [String]?
   /// Java resources, such as those in `META-INF`.
   resources: PackagedFiles?
   /// The files `*.so`.
@@ -442,6 +469,8 @@ record PackagedFiles {
 }
 
 record PackagedLibraries {
+  /// Include native libraries only for these ABIs. Empty keeps all.
+  abiFilters: [String]?
   /// Patterns of files to leave out.
   exclude: [String]?
   /// When several libraries have such a file, take the first.

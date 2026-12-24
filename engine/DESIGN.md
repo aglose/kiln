@@ -257,7 +257,7 @@ A library's dex depends on more than its jar: the class changes, the libraries i
 
 The project can select D8, L8 and R8 with `tools { kotlin "2.4.21", androidBuilder "9.5.3" }`. This is the version of Google's Builder artifact. Fresh imports take it from the application's Android plugin. The other Android tools retain their own versions.
 
-Application `keepRules` and library `consumerKeepRules` are collected from the module, the selected flavors and the build type. Manifest placeholders use the build type first, then the highest-priority selected flavor, then the module default. JNI excludes and first matches go in `packaging.nativeLibraries`.
+Application `keepRules` and library `consumerKeepRules` are collected from the module, the selected flavors and the build type. Manifest placeholders use the build type first, then the highest-priority selected flavor, then the module default. JNI excludes, first matches and ABI filters go in `packaging.nativeLibraries`. Use `packaging { noCompress [".dat"], locales ["fr"] }` for the app's compression and resource filters. A flavor can override the application ID, version and target SDK before suffixes are added. For dependencies specific to one combination, use `variants [demoRelease: { dependencies { implementation [":extra"] } }]`.
 
 `kiln build --variant release` makes an app for users. What it needs stands in the build type:
 
@@ -272,6 +272,8 @@ buildTypes [
   }
 ]
 ```
+
+An explicit build type key takes precedence over a flavor key. If neither supplies one, `unsigned true` on the build type leaves the APK or bundle unsigned for external signing. Imports preserve this setting when Gradle has no key. Older files without a signing choice still use the debug key. Installation and device tests require signed APKs.
 
 | Step | Done by |
 |---|---|
@@ -293,7 +295,7 @@ buildTypes [
 - **Compared with Gradle's**: bundletool made the APKs for all devices from both bundles. For the shrunk test app all 237 APKs had the same contents, byte for byte. For Now in Android the classes were the same; what differed were line numbers inside XML files, the mark of the mapping in the dex files, and the note about git.
 - **Time**, for a clean Now in Android with nothing running, without `lintVital` (2 rounds): Gradle 193 and 189 s with 8 GB, Kiln with `--once` 144 and 141 s with 4.1 to 4.6 GB. Most of it is R8, which both use.
 - **How the store splits it** stands in the block `bundle`, for example `bundle { splitLanguage false }`; `kiln import` takes it over. Feature modules, asset packs and folders for some devices only are not supported, and Kiln says so.
-- **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums, but not which library brought another one along. `bundle { libraries false }` leaves the list out.
+- **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums and dependency edges from the lock. Older locks need `kiln lock` to record these edges. `bundle { libraries false }` leaves the list out.
 - Names of source files are not in it, not even where Gradle leaves them.
 
 Not there yet: sending `mapping.txt` to Crashlytics (Kiln says so), the extra lines in `mapping.txt` with which the Compose plugin explains stack traces of shrunk composables, and taking debug information out of native libraries.

@@ -104,7 +104,7 @@ fn writes_packs_aligns_and_signs() {
     ];
     let out = d.join("a.apk");
     for threads in [1, 3] {
-        let r = apk::write(&out, entries.clone(), &Options { signer: &s, min_sdk: 24, level: 3, threads, state: None }).unwrap();
+        let r = apk::write(&out, entries.clone(), &Options { signer: Some(&s), min_sdk: 24, level: 3, threads, state: None }).unwrap();
         assert_eq!((r.entries, r.packed, r.reused), (7, 2, 0));
         check_signature(&out);
         let z = Archive::open(&out).unwrap();
@@ -127,7 +127,7 @@ fn reuses_the_last_apk() {
     let d = Dir::new();
     let s = signer();
     let (out, state, fresh) = (d.join("a.apk"), d.join("a.state"), d.join("b.apk"));
-    let options = |state| Options { signer: &s, min_sdk: 24, level: 1, threads: 2, state };
+    let options = |state| Options { signer: Some(&s), min_sdk: 24, level: 1, threads: 2, state };
     let base = |dex2: u32| {
         vec![
             bytes("res/a.xml", noise(5000, 1), false),
@@ -165,7 +165,7 @@ fn a_file_changed_just_now_is_read_again() {
     let d = Dir::new();
     let s = signer();
     let (out, state) = (d.join("a.apk"), d.join("a.state"));
-    let options = Options { signer: &s, min_sdk: 24, level: 1, threads: 1, state: Some(&state) };
+    let options = Options { signer: Some(&s), min_sdk: 24, level: 1, threads: 1, state: Some(&state) };
     let entry = |p: &Path| vec![Entry { name: "a".into(), source: Source::File(p.into()), stored: true }];
     for i in 0..20u8 {
         let p = d.file("in", [i; 100]); // the same length and, on a coarse clock, the same time
@@ -182,7 +182,7 @@ fn a_file_changed_just_now_is_read_again() {
 fn errors_say_what_and_where() {
     let d = Dir::new();
     let s = signer();
-    let options = |min_sdk| Options { signer: &s, min_sdk, level: 1, threads: 2, state: None };
+    let options = |min_sdk| Options { signer: Some(&s), min_sdk, level: 1, threads: 2, state: None };
     let out = d.join("a.apk");
     let e = |entries: Vec<Entry>, min| apk::write(&out, entries, &options(min)).unwrap_err().0;
     assert!(e(vec![], 23).contains("minSdk 23 needs the APK signature v1"));

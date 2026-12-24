@@ -79,7 +79,7 @@ impl Engine {
             files[0] = main;
         }
         let mut q = Msg::step("manifest").with("kind", if app { "application" } else { "library" }).with("namespace", &a.namespace).with("package", if app { &id } else { &a.namespace }).with("main", s(&files[0])).with("out", s(&out)); 
-        q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = a.target_sdk { q = q.with("targetSdk", t.to_string()); }
+        q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = a.target_for(&self.variant(m)) { q = q.with("targetSdk", t.to_string()); }
         for (n, x) in a.placeholders_for(&self.variant(m)) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
         for x in self.sets(m).iter().skip(usize::from(test.is_none())).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
@@ -101,8 +101,10 @@ impl Engine {
     /// The same resources once more in the format that bundles have, unless R8 already needed them in it.
     pub fn bundle_resources(&self, app: &Module) -> Res {
         let at = self.at(&app.path); let (man, out, txt) = (at.join("AndroidManifest.xml"), at.join("bundle.ap_"), at.join("bundle-R.txt")); let sdk = self.sdk(self.a(app)?.compile_sdk)?; let (layers, mut k) = self.layers(app)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2")]);
+        let pk = &self.a(app)?.packaging;
+        k.push(format!("{:?} {:?}", pk.no_compress, pk.locales));
         self.keyed(&format!("{} bundle resources", app.path), hash(k), &[&out], || {
-            android(self.aapt()?.link(&Link { proto: true, keep_rules: None, android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &out, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &[], locales: &[], density: None }))?; remove(&txt)?; Ok(vec![])
+            android(self.aapt()?.link(&Link { proto: true, keep_rules: None, android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &out, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None }))?; remove(&txt)?; Ok(vec![])
         })?; Ok(())
     }
 
@@ -110,10 +112,12 @@ impl Engine {
     pub fn link(&self, m: &Module) -> Res {
         let step = format!("{} link", m.path); let at = self.at(&m.path); let a = self.a(m)?; let (mods, libs) = self.parts(m)?; let (ap, txt, jar, man) = (at.join("linked.ap_"), at.join("R-all.txt"), at.join("R-all.jar"), at.join("AndroidManifest.xml")); let whole = m.tests.is_none(); let (proto, rules) = (whole && self.shrinks(m)?, (whole && self.minified(m)?).then(|| at.join("aapt-rules.txt"))); 
         let (layers, mut k) = self.layers(m)?;
+        let pk = &a.packaging;
+        k.push(format!("{:?} {:?}", pk.no_compress, pk.locales));
         let sdk = self.sdk(a.compile_sdk)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2"), format!("{proto} {}", rules.is_some())]); k.extend(libs.iter().map(|l| self.sum(l))); k.push(a.namespace.clone()); k.extend(mods.iter().filter_map(|m| m.android.as_ref()).map(|a| a.namespace.clone()));
         let mut made: Vec<&Path> = vec![&ap, &txt, &jar]; made.extend(rules.as_deref());
         self.keyed(&step, hash(k), &made, || {
-            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &[], locales: &[], density: None }; let done = android(self.aapt()?.link(&l))?; self.notes.lock().unwrap().extend(done.warnings);
+            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None }; let done = android(self.aapt()?.link(&l))?; self.notes.lock().unwrap().extend(done.warnings);
             let all = android(Table::read(&txt))?; let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
             put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all))?)?; Ok(vec![])
         })?; Ok(())
@@ -214,10 +218,14 @@ impl Engine {
     /// The files that are no classes, as the application gets them.
     pub fn merged_java(&self, app: &Module, java: &[Input]) -> Res<Vec<Entry>> {
         let pk = &self.a(app)?.packaging; let mut merge: Vec<&str> = DEFAULT_MERGES.to_vec(); merge.extend(pk.resource_merge.iter().map(String::as_str)); let mut no: Vec<&str> = pk.resource_excludes.iter().map(String::as_str).collect(); no.extend(DEFAULT_EXCLUDES); let pick: Vec<&str> = pk.resource_pick_first.iter().map(String::as_str).collect();
-        let rules = android(Rules::new(&pick, &merge, &no).and_then(|r| r.exclude(APK_EXCLUDES)))?; let j = android(javares::merge(java, &rules, &[], self.threads))?; self.notes.lock().unwrap().extend(j.warnings); Ok(j.entries)
+        let rules = android(Rules::new(&pick, &merge, &no).and_then(|r| r.exclude(APK_EXCLUDES)))?; let j = android(javares::merge(java, &rules, &pk.no_compress, self.threads))?; self.notes.lock().unwrap().extend(j.warnings); Ok(j.entries)
+    }
+    pub fn unsigned(&self, app: &Module) -> bool {
+        let variant = self.variant(app);
+        app.android.as_ref().is_some_and(|a| a.signing_for(&variant).is_none())
     }
     /// Where the finished application goes.
-    pub fn product(&self, app: &Module, store: bool) -> PathBuf { self.at(&app.path).join(format!("{}-{}.{}", app.path.rsplit(':').next().unwrap(), self.v.name, if store { "aab" } else { "apk" })) }
+    pub fn product(&self, app: &Module, store: bool) -> PathBuf { self.at(&app.path).join(format!("{}-{}{}.{}", app.path.rsplit(':').next().unwrap(), self.v.name, if self.unsigned(app) { "-unsigned" } else { "" }, if store { "aab" } else { "apk" })) }
     /// Puts everything together: as an APK for devices, or as a bundle for a store.
     pub fn pack(&self, app: &Module, bundle: bool) -> Res {
         let at = self.at(&app.path); let a = self.a(app)?; let (mods, libs) = self.parts(app)?; let out = self.product(app, bundle); let rj = at.join("R-all.jar"); let (debug, small) = (self.debuggable(app), self.minified(app)?); let ap = at.join(if bundle { if self.shrinks(app)? { "r8/resources.pb" } else { "bundle.ap_" } } else if debug && !small { "linked.ap_" } else { "small.ap_" });
@@ -235,31 +243,34 @@ impl Engine {
                 let l = android(kiln_android::par_map(&classes, self.threads, |j| dupclasses::class_list(j)))?; let n: Vec<String> = classes.iter().map(|c| s(c)).collect(); android(dupclasses::check(&n.iter().map(String::as_str).zip(l.iter().map(Vec::as_slice)).collect::<Vec<_>>()))?; Ok(vec![])
             })?;
             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
-            let n = android(native::merge(&natives, &nr, &native::Options { abis: &[], compressed: pk.compress_native, threads: self.threads }))?; self.notes.lock().unwrap().extend(n.warnings);
-            let mut e = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut e { x.stored |= kiln_android::packaging::is_stored(&x.name, &[]); } } // R8 packs all of them.
-            if small { if let Some(f) = &rest { e.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: kiln_android::packaging::is_stored(&x.name, &[]), ..x })); } } else { e.extend(self.merged_java(app, &java)?); }
-            e.extend(n.entries); e.extend(android(assets::merge(&layers, &[]))?); let (name, meta) = generated::app_metadata(PLUGIN); e.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
+            let n = android(native::merge(&natives, &nr, &native::Options { abis: &pk.abi_filters, compressed: pk.compress_native, threads: self.threads }))?; self.notes.lock().unwrap().extend(n.warnings);
+            let mut e = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut e { x.stored |= kiln_android::packaging::is_stored(&x.name, &pk.no_compress); } } // R8 packs all of them.
+            if small { if let Some(f) = &rest { e.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: kiln_android::packaging::is_stored(&x.name, &pk.no_compress), ..x })); } } else { e.extend(self.merged_java(app, &java)?); }
+            e.extend(n.entries); e.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(PLUGIN); e.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
             // Android reads the profile straight from the package.
             for (n, b) in more { e.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
-            e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = self.signer(app)?;
+            e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!self.unsigned(app)).then(|| self.signer(app)).transpose()?;
             if bundle {
-                let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::base(e))?; e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, a.packaging.compress_native)), stored: false });
-                for (n, b) in facts { e.push(Entry { name: format!("BUNDLE-METADATA/{n}"), source: Source::Bytes(b), stored: false }); } let alias = self.key(app)?.map_or(sign::DEBUG_ALIAS.into(), |k| k.2); android(bundle::write(&out, e, &signer, &alias, self.threads))?; return Ok(vec![]);
+                let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::base(e))?; e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, pk.compress_native, &pk.no_compress)), stored: false });
+                for (n, b) in facts { e.push(Entry { name: format!("BUNDLE-METADATA/{n}"), source: Source::Bytes(b), stored: false }); }
+                let alias = if signer.is_some() { self.key(app)?.map_or(sign::DEBUG_ALIAS.into(), |k| k.2) } else { String::new() };
+                android(bundle::write(&out, e, signer.as_ref().map(|s| (s, alias.as_str())), self.threads))?; return Ok(vec![]);
             }
             let state = at.join("apk-state");
-            android(apk::write(&out, e, &apk::Options { signer: &signer, min_sdk: self.min_sdk(app) as u32, level: if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL }, threads: self.threads, state: Some(&state) }))?; Ok(vec![])
+            android(apk::write(&out, e, &apk::Options { signer: signer.as_ref(), min_sdk: self.min_sdk(app) as u32, level: if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL }, threads: self.threads, state: Some(&state) }))?; Ok(vec![])
         })?;
         Ok(())
     }
     /// The keystore of this variant with its password, the alias, and the password of the key. None: the debug key that Android's tools share.
     fn key(&self, app: &Module) -> Res<Option<(PathBuf, String, String, String)>> {
-        let a = self.a(app)?; let t = self.variant(app).build_type; let name = a.build_types.iter().find(|b| b.name == t).and_then(|b| b.signing.clone()).unwrap_or_else(|| "debug".into());
+        let a = self.a(app)?; let v = self.variant(app); let name = a.signing_for(&v).ok_or("an unsigned application has no signing key")?;
         let Some(k) = a.signing.iter().find(|k| k.name == name) else { return if name == "debug" { Ok(None) } else { Err(format!("{} signs with '{name}', which `signing` does not have", app.path)) } }; let o = &self.p.outside;
         Ok(Some((self.p.root.join(&app.dir).join(o.text(&k.store_file)?), o.text(&k.store_password)?, o.text(&k.key_alias)?, o.text(&k.key_password)?)))
     }
     fn signer(&self, app: &Module) -> Res<sign::Signer> { android(match self.key(app)? { Some((f, p, a, k)) => sign::Signer::load(&f, &p, &a, &k), None => sign::debug_signer(&android(sign::default_debug_keystore())?) }) }
     /// Changes when the application gets another signature.
     fn signature(&self, app: &Module) -> Res<String> {
+        if self.unsigned(app) { return Ok("unsigned".into()); }
         let (f, p, a, k) = match self.key(app)? { Some(k) => k, None => { let f = android(sign::default_debug_keystore())?; if !f.is_file() { android(sign::debug_signer(&f))?; } (f, String::new(), String::new(), String::new()) } }; Ok(hash([self.hashes.of(&f)?.to_hex().to_string(), p, a, k]))
     }
 }

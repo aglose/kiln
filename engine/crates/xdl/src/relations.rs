@@ -33,6 +33,10 @@ fn pair(m: &Module, other: &Module, d: &Dependency, out: &mut Vec<Diag>) {
         out.push(at(&d.from, format!("{} has no Android, so it cannot use the Android module {}", m.path, other.path), "make it an androidLibrary, or move the shared code into a jvmLibrary"));
         return;
     };
+    let variant = d.only.as_ref().and_then(|name| {
+        if mine.flavors.iter().any(|f| f.name == *name) || mine.build_types.iter().any(|b| b.name == *name) { return None; }
+        mine.variants().into_iter().find(|v| v.name == *name)
+    });
     for dim in theirs.dimensions() {
         let have: Vec<&str> = theirs.flavors.iter().filter(|f| f.dimension == dim).map(|f| f.name.as_str()).collect();
         let own: Vec<&str> = mine.flavors.iter().filter(|f| f.dimension == dim).map(|f| f.name.as_str()).collect();
@@ -43,14 +47,14 @@ fn pair(m: &Module, other: &Module, d: &Dependency, out: &mut Vec<Diag>) {
                 out.push(at(&d.from, message, format!("write `missingDimensions [{dim}: [:{}]]` in {}", have[0], m.file)));
             }
         }
-        for f in own.iter().filter(|f| !have.contains(f) && d.only.as_deref().is_none_or(|o| o == **f)) {
+        for f in own.iter().filter(|f| !have.contains(f) && (d.only.as_deref().is_none_or(|o| o == **f) || variant.as_ref().is_some_and(|v| v.flavors.iter().any(|n| n == *f)))) {
             let message = format!("{} has flavor '{f}' in '{dim}', and {} has only {}{}", m.path, other.path, have.join(", "), mean(f, &have));
             out.push(at(&d.from, message, ""));
         }
     }
     for b in &mine.build_types {
         let has = |n: &str| theirs.build_types.iter().any(|t| t.name == n);
-        if !has(&b.name) && !b.fallbacks.iter().any(|f| has(f)) && d.only.as_ref().is_none_or(|o| *o == b.name) {
+        if !has(&b.name) && !b.fallbacks.iter().any(|f| has(f)) && (d.only.as_ref().is_none_or(|o| *o == b.name) || variant.as_ref().is_some_and(|v| v.build_type == b.name)) {
             let message = format!("{} has build type '{}', and {} has none of that name", m.path, b.name, other.path);
             out.push(at(&d.from, message, format!("write `fallbacks [:release]` in the build type '{}' of {}", b.name, m.file)));
         }

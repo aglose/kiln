@@ -154,7 +154,9 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     let _guard = alone(root, out)?; let mut p = load(root)?; let (app, v) = choose(&p, module, how)?; let l = locked(root, &mut p, &app, &v.name, how, out)?;
     let notes = moving::warnings(&p, &l, &v.name)?; let e = engine(p, l, v, &app, held)?; e.notes.lock().unwrap().extend(notes);
     let min = e.min_sdk(e.module(&app)?);
-    if !how.bundle && min < 24 { return Err(format!("minSdk {min} requires APK signature v1. Kiln supports APKs from minSdk 24")); }
+    let unsigned = e.unsigned(e.module(&app)?);
+    if unsigned && how.run { return Err("kiln run needs a signed APK. Select a signed variant".into()); }
+    if !unsigned && !how.bundle && min < 24 { return Err(format!("minSdk {min} requires APK signature v1. Kiln supports APKs from minSdk 24")); }
     let (n, b) = e.fetch(&[e.module(&app)?], how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
     lint::before_release(e, e.module(&app)?, how.offline)?;
     let r = e.build(&app, how.bundle);
@@ -171,7 +173,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     if json {
         let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
         let mut v = match &r {
-            Ok(b) => serde_json::json!({ "ok": true, "seconds": secs, (if how.bundle { "bundle" } else { "apk" }): b.file, "planned": b.planned, "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(), "warnings": list(&notes) }),
+            Ok(b) => serde_json::json!({ "ok": true, "signed": !unsigned, "seconds": secs, (if how.bundle { "bundle" } else { "apk" }): b.file, "planned": b.planned, "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(), "warnings": list(&notes) }),
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
         if let Some(id) = launched { v["started"] = id.into(); }

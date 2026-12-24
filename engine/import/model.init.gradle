@@ -100,11 +100,15 @@ def extraWork = { p, v ->
       "dexBuilder${variant}", "minify${variant}WithR8", "bundleLibRuntimeToJar${variant}", "bundleLibRuntimeToDir${variant}",
       "transform${variant}ClassesWithAsm", "package${variant}"] : compile + ["classes", "jar"]
   def result = [] as Set
-  names.each { name ->
-    def t = p.tasks.findByName(name.toString())
-    if (t == null) return
+  // Inspect each local prerequisite and finalizer once, including empty
+  // lifecycle tasks. Other projects inspect their own selected variants.
+  def todo = new ArrayDeque(names.collect { p.tasks.findByName(it.toString()) }.findAll { it != null })
+  def seen = [] as Set
+  while (!todo.isEmpty()) {
+    def t = todo.removeFirst()
+    if (!seen.add(t.path)) continue
     if (!t.enabled) result << "disabled task ${t.path}".toString()
-    if (t.name == "transform${variant}ClassesWithAsm") result << "bytecode instrumentation in ${t.path}".toString()
+    if (t.name == "transform${variant}ClassesWithAsm" || t.class.name.contains(".AsmClassesTransform")) result << "bytecode instrumentation in ${t.path}".toString()
     if (t.actions.any { a -> a.class.simpleName == "ClosureTaskAction" ||
         (t.name in compile*.toString() && (attempt { a.displayName } ?: "").startsWith("Execute doLast")) })
       result << "added actions on ${t.path}".toString()
@@ -112,6 +116,7 @@ def extraWork = { p, v ->
     def after = attempt { t.finalizedBy.getDependencies(t) }
     if (before == null || after == null) result << "unverified task wiring for ${t.path}".toString()
     ((before ?: []) + (after ?: [])).each { dep ->
+      if (dep.project == p && !seen.contains(dep.path)) todo.addLast(dep)
       def type = dep.class.name.replace("_Decorated", "")
       if (type.startsWith("com.android.build.") || type.startsWith("org.jetbrains.kotlin.") ||
           type.startsWith("com.google.devtools.ksp.") || type.startsWith("com.google.protobuf.gradle.") ||
@@ -197,8 +202,12 @@ def describe = { p ->
     m.android = [namespace: a.namespace, compileSdk: attempt { a.compileSdk } , minSdk: a.defaultConfig.minSdk, targetSdk: attempt { a.defaultConfig.targetSdk }, applicationId: attempt { a.defaultConfig.applicationId }, versionCode: attempt { a.defaultConfig.versionCode }, versionName: attempt { a.defaultConfig.versionName },
       buildTools: attempt { a.buildToolsVersion }, resourcePrefix: attempt { a.resourcePrefix }, desugar: a.compileOptions.coreLibraryDesugaringEnabled,
       features: [compose: attempt { a.buildFeatures.compose }, buildConfig: attempt { a.buildFeatures.buildConfig }, resValues: attempt { a.buildFeatures.resValues }, viewBinding: attempt { a.buildFeatures.viewBinding }, dataBinding: attempt { a.buildFeatures.dataBinding }, aidl: attempt { a.buildFeatures.aidl }, renderScript: attempt { a.buildFeatures.renderScript }, prefab: attempt { a.buildFeatures.prefab }, mlModelBinding: attempt { a.buildFeatures.mlModelBinding }],
-      flavors: a.productFlavors.toList().sort { f -> (attempt { a.flavorDimensionList } ?: []).indexOf(f.dimension) }.collect { f -> [name: f.name, dimension: f.dimension, minSdk: attempt { f.minSdk }, idSuffix: attempt { f.applicationIdSuffix }, nameSuffix: attempt { f.versionNameSuffix }, placeholders: holders(attempt { f.manifestPlaceholders }), keep: attempt { f.proguardFiles*.path }, consumerKeep: attempt { f.consumerProguardFiles*.path }, constants: constants(attempt { f.buildConfigFields })] },
-      buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resValues: attempt { b.resValues.collectEntries { k, f -> [k, [f.type, f.value]] } }, placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name }, fallbacks: attempt { b.matchingFallbacks.toList() }, keep: attempt { b.proguardFiles*.path }, consumerKeep: attempt { b.consumerProguardFiles*.path }] },
+      flavors: a.productFlavors.toList().sort { f -> (attempt { a.flavorDimensionList } ?: []).indexOf(f.dimension) }.collect { f -> [name: f.name, dimension: f.dimension,
+        applicationId: attempt { f.applicationId }, targetSdk: attempt { f.targetSdk }, versionCode: attempt { f.versionCode },
+        versionName: attempt { f.versionName }, signing: attempt { f.signingConfig?.name }, minSdk: attempt { f.minSdk }, idSuffix: attempt { f.applicationIdSuffix }, nameSuffix: attempt { f.versionNameSuffix }, placeholders: holders(attempt { f.manifestPlaceholders }), keep: attempt { f.proguardFiles*.path }, consumerKeep: attempt { f.consumerProguardFiles*.path }, constants: constants(attempt { f.buildConfigFields })] },
+      buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resValues: attempt { b.resValues.collectEntries { k, f -> [k, [f.type, f.value]] } }, placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
+        unsigned: attempt { app && b.signingConfig == null && a.defaultConfig.signingConfig == null },
+        fallbacks: attempt { b.matchingFallbacks.toList() }, keep: attempt { b.proguardFiles*.path }, consumerKeep: attempt { b.consumerProguardFiles*.path }] },
       constants: constants(attempt { a.defaultConfig.buildConfigFields }), keep: attempt { a.defaultConfig.proguardFiles*.path }, consumerKeep: attempt { a.defaultConfig.consumerProguardFiles*.path }, jacoco: attempt { a.testCoverage.jacocoVersion }, selfInstrumenting: attempt { a.experimentalProperties["android.experimental.self-instrumenting"] as boolean },
       missing: attempt { a.defaultConfig.missingDimensionStrategies.collectEntries { k, d -> [k, [d.requested] + d.fallbacks.toList()] } }, keys: attempt { a.signingConfigs.collectEntries { [it.name, it.storeFile?.path] } },
       tests: [targetSdk: attempt { app ? null : a.testOptions.targetSdk }, resources: attempt { a.testOptions.unitTests.includeAndroidResources }, defaults: attempt { a.testOptions.unitTests.returnDefaultValues }, runner: attempt { a.defaultConfig.testInstrumentationRunner },
@@ -211,7 +220,11 @@ def describe = { p ->
       lint: [baseline: attempt { a.lint.baseline ? p.projectDir.toPath().relativize(a.lint.baseline.toPath()).toString() : null }, xml: attempt { a.lint.xmlReport },
         release: attempt { a.lint.checkReleaseBuilds }, warningsAsErrors: attempt { a.lint.warningsAsErrors }, abortOnError: attempt { a.lint.abortOnError },
         disable: attempt { a.lint.disable.toList() }, sarif: attempt { a.lint.sarifReport }, dependencies: attempt { a.lint.checkDependencies }],
-      placeholders: holders(attempt { a.defaultConfig.manifestPlaceholders }), packaging: attempt { [excludes: a.packagingOptions.resources.excludes, pickFirsts: a.packagingOptions.resources.pickFirsts, merges: a.packagingOptions.resources.merges, jniExcludes: attempt { a.packaging.jniLibs.excludes.toList() }, jniPickFirsts: attempt { a.packaging.jniLibs.pickFirsts.toList() }, keepDebugSymbols: attempt { a.packaging.jniLibs.keepDebugSymbols.toList() }, legacyJni: a.packagingOptions.jniLibs.useLegacyPackaging, legacyDex: a.packagingOptions.dex.useLegacyPackaging] },
+      placeholders: holders(attempt { a.defaultConfig.manifestPlaceholders }), packaging: attempt { [
+        noCompress: attempt { a.androidResources.noCompress.toList() },
+        locales: ((attempt { a.androidResources.localeFilters.toList() } ?: []) + (attempt { a.defaultConfig.resourceConfigurations.toList() } ?: [])).unique(),
+        abiFilters: attempt { a.defaultConfig.ndk.abiFilters.toList() },
+        excludes: a.packagingOptions.resources.excludes, pickFirsts: a.packagingOptions.resources.pickFirsts, merges: a.packagingOptions.resources.merges, jniExcludes: attempt { a.packaging.jniLibs.excludes.toList() }, jniPickFirsts: attempt { a.packaging.jniLibs.pickFirsts.toList() }, keepDebugSymbols: attempt { a.packaging.jniLibs.keepDebugSymbols.toList() }, legacyJni: a.packagingOptions.jniLibs.useLegacyPackaging, legacyDex: a.packagingOptions.dex.useLegacyPackaging] },
       bundle: app ? [splitAbi: attempt { a.bundle.abi.enableSplit }, splitDensity: attempt { a.bundle.density.enableSplit }, splitLanguage: attempt { a.bundle.language.enableSplit }, archive: attempt { a.bundle.storeArchive.enable }, libraries: attempt { a.dependenciesInfo.includeInBundle }] : null,
       sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
     v = variantOf(a); m.effective = effective(p, a, app, v); m.android.constantsInEffect = constants(m.effective?.buildConfigFields); m.variant = v; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }

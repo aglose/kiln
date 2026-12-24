@@ -137,11 +137,26 @@ impl Engine {
             if now == from { fs::copy(&now, &out).map_err(err(&out))?; } else { fs::rename(&now, &out).map_err(err(&out))?; } remove(&plain)?; remove(&small)?; Ok(vec![])
         })?; Ok(())
     }
-    /// The libraries of the application with their checksums, as a store reads it. Which library brought another one along is not in it.
+    /// External runtime dependencies with their checksums and the libraries that brought them in.
     pub fn library_list(&self, app: &Module) -> Res<Vec<u8>> {
         let repos = crate::solve::repos(&self.p); let address = |n: &str| repos.iter().position(|r| r.name == n); let mut l = vec![]; for n in self.parts(app)?.1 {
             let p: Vec<&str> = n.split(':').collect(); let [g, a, v, ..] = p[..] else { continue }; let e = self.lock.libraries.get(n).and_then(|e| e.first()); l.push(kiln_android::bundle::Library { group: g, name: a, version: v, sha256: e.map_or("", |e| &e.sum), repository: e.and_then(|e| address(&e.from)) });
-        } Ok(kiln_android::bundle::libraries(&l, &repos.iter().map(|r| r.url.as_str()).collect::<Vec<_>>()))
+        }
+        let rows = self.libs("dependencies", app);
+        let mut base = Vec::new();
+        let mut edges = Vec::new();
+        let index = |s: &str| s.parse::<usize>().ok().filter(|i| *i < l.len()).ok_or("invalid bundle dependency in kiln.lock. Run kiln lock");
+        for row in rows {
+            let mut parts = row.split_whitespace();
+            let parent = parts.next().ok_or("empty bundle dependency in kiln.lock")?;
+            let children = parts.map(index).collect::<Result<Vec<_>, _>>()?;
+            if parent == "base" { base = children; } else { edges.push((index(parent)?, children)); }
+        }
+        if rows.is_empty() && !l.is_empty() {
+            self.notes.lock().unwrap().insert("kiln.lock lacks bundle dependency edges. Run kiln lock to record them".into());
+            base.extend(0..l.len());
+        }
+        Ok(kiln_android::bundle::libraries(&l, &repos.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), &base, &edges))
     }
     /// What a bundle says about how it was made; none of it reaches a device but the profile.
     pub fn bundle_facts(&self, app: &Module) -> Res<Vec<(&'static str, Vec<u8>)>> {

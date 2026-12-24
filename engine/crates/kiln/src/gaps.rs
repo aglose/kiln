@@ -65,11 +65,17 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     if declared(&|c| c == "annotationProcessor" || (c.ends_with("AnnotationProcessor") && !c.to_lowercase().contains("test"))) { out.push("annotation processors for Java are not supported".into()); }
     let Some(k) = &m.android else { return }; for f in ["dataBinding", "aidl", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
-    for (what, l) in [("resValues", &e["resValues"]), ("abiFilters", &e["abiFilters"]), ("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"]), ("noCompress", &e["noCompress"]), ("filters for languages", &e["locales"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
+    for (what, l) in [("resValues", &e["resValues"]), ("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
+    for (name, ours) in [("abiFilters", &k.packaging.abi_filters), ("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
+        if e[name].is_array() && words(&e[name]).into_iter().collect::<BTreeSet<_>>() != ours.iter().map(String::as_str).collect() {
+            out.push(format!("{name} differ for this variant"));
+        }
+    }
     if e["localeConfig"] == true { out.push("generateLocaleConfig is not supported".into()); }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
-    let flavors: Vec<_> = v.flavors.iter().filter_map(|n| k.flavors.iter().find(|f| &f.name == n)).collect(); let bt = k.build_types.iter().find(|b| b.name == v.build_type); let o = &p.outside;
+    let flavors: Vec<_> = v.flavors.iter().filter_map(|n| k.flavors.iter().find(|f| &f.name == n)).collect(); let o = &p.outside;
+    let bt = k.build_types.iter().find(|b| b.name == v.build_type);
     match (&m.features.native_code, e["native"].as_array().is_some_and(|l| !l.is_empty())) {
         (Some(n), true) => { let c = &e["cmake"]; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; if c["ndk"] != n.ndk.as_str() || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push("CMake gets other settings from Gradle than nativeCode says".into()); } }
         (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
@@ -79,11 +85,14 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
     same("minSdk", number(&e["minSdk"]), Some(flavors.iter().find_map(|f| f.min_sdk).unwrap_or(k.min_sdk).to_string()));
     if m.kind == ModuleKind::AndroidApplication {
-        let (mut id, mut ver) = (k.application_id.clone().unwrap_or(k.namespace.clone()), k.version_name.as_ref().and_then(|g| o.text(g).ok()));
-        for (i, n) in flavors.iter().map(|f| (&f.application_id_suffix, &f.version_name_suffix)).chain(bt.map(|b| (&b.application_id_suffix, &b.version_name_suffix))) { if let Some(s) = i { if !s.starts_with('.') { id.push('.'); } id.push_str(s); } if let (Some(s), Some(v)) = (n, ver.as_mut()) { v.push_str(s); } }
-        same("applicationId", text(&e["applicationId"]), Some(id)); same("versionName", text(&e["versionName"]), ver); same("versionCode", number(&e["versionCode"]), k.version_code.as_ref().and_then(|c| o.number(c).ok()).map(|n| n.to_string())); same("targetSdk", number(&e["targetSdk"]), k.target_sdk.map(|n| n.to_string()));
+        same("targetSdk", number(&e["targetSdk"]), k.target_for(&v).map(|n| n.to_string()));
+        if let Ok((id, code, ver)) = k.identity(&v, o) {
+            same("applicationId", text(&e["applicationId"]), Some(id));
+            same("versionName", text(&e["versionName"]), ver);
+            same("versionCode", number(&e["versionCode"]), code.map(|n| n.to_string()));
+        } else { out.push("cannot read the application version".into()); }
         if let Some(f) = e["signing"]["file"].as_str() {
-            let key = bt.and_then(|b| b.signing.as_deref()).unwrap_or("debug"); let own = k.signing.iter().find(|s| s.name == key).and_then(|s| o.text(&s.store_file).ok()).map(|s| base.join(s));
+            let key = k.signing_for(&v).unwrap_or("debug"); let own = k.signing.iter().find(|s| s.name == key).and_then(|s| o.text(&s.store_file).ok()).map(|s| base.join(s));
             if own.as_deref().map_or(!f.ends_with(".android/debug.keystore"), |s| s != Path::new(f)) { out.push(format!("Gradle signs with {}, and the build files do not", f.strip_prefix(root).unwrap_or(f))); }
         }
     }
@@ -205,7 +214,12 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
     let layers: Vec<_> = std::iter::once(a).chain(v.flavors.iter().filter_map(|n| find("flavors", n))).chain([b]).collect();
     let expected = |key: &str| layers.iter().flat_map(|l| words(&l[key])).map(|path| crate::files::plain(Path::new(path))).collect::<Vec<_>>();
     if m.kind == ModuleKind::AndroidApplication {
-        if e.get("signing").is_some_and(Value::is_null) { out.push("Gradle leaves this variant unsigned, Kiln signs it".into()); }
+        if let Some(signing) = e.get("signing") {
+            if signing.is_null() != k.signing_for(v).is_none() {
+                out.push(if k.signing_for(v).is_none() { "Gradle signs this variant, Kiln leaves it unsigned" }
+                    else { "Gradle leaves this variant unsigned, Kiln signs it" }.into());
+            }
+        }
         let want = expected("keep");
         let got: Vec<_> = k.rules_for(v).collect();
         if got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
@@ -216,7 +230,7 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
             if flag.as_bool().is_some_and(|on| on != (i == 1)) { out.push(format!("v{} signing differs, Kiln signs with v2 only", i + 1)); }
         }
         if let Some(alias) = e["signing"]["alias"].as_str() {
-            let key = bt.signing.as_deref().unwrap_or("debug");
+            let key = k.signing_for(v).unwrap_or("debug");
             let mine = match k.signing.iter().find(|s| s.name == key) {
                 Some(s) => p.outside.text(&s.key_alias).ok(),
                 None => (key == "debug").then(|| "AndroidDebugKey".to_string()),

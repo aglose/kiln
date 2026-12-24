@@ -91,6 +91,8 @@ jobs:
         run: python3 ../tests/lint.py
       - name: Build the instrumentation APK and compare incremental and clean builds
         run: python3 ../tests/device.py
+      - name: Check signing, flavors, packaging filters and release rebuilds
+        run: python3 ../tests/release.py
       - name: Run the tests, then only what a change can reach
         run: |
           kiln test --locked --steps | tee tests.txt && grep '^2 tests: 2 passed' tests.txt

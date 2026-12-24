@@ -89,7 +89,8 @@ pub const DEBUG_LEVEL: u32 = 3;
 pub const RELEASE_LEVEL: u32 = 12;
 
 pub struct Options<'a> {
-    pub signer: &'a Signer,
+    /// Omit signing for artifacts intended for an external signing step.
+    pub signer: Option<&'a Signer>,
     /// The lowest Android version of the app. Below 24 (Android 7) an APK needs the older signature v1, which is not supported.
     pub min_sdk: u32,
     /// 1 (fast) to 9 (small); see [`DEBUG_LEVEL`].
@@ -142,16 +143,16 @@ const PIECE: usize = 512 << 10;
 /// How much unpacked data may wait for its turn to be written.
 const WINDOW: usize = 64 << 20;
 
-/// Writes `out` from the entries, whose order does not matter, and signs it. `out` is replaced in one step.
+/// Writes `out` from the entries, whose order does not matter, and signs it when requested. `out` is replaced in one step.
 pub fn write(out: &Path, mut entries: Vec<Entry>, o: &Options) -> Result<Report> {
-    if o.min_sdk < 24 {
+    if o.signer.is_some() && o.min_sdk < 24 {
         return Err(Error::at(out, format!("minSdk {} needs the APK signature v1 (JAR signing), which is not supported; it works from minSdk 24", o.min_sdk)));
     }
     entries.sort_by(|a, b| rank(&a.name).cmp(&rank(&b.name)).then_with(|| a.name.cmp(&b.name)));
     check_names(out, &entries)?;
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
     let keys = par_map(&entries, o.threads, |e| key(e, o.level, started))?;
-    let last = o.state.and_then(|s| Last::open(out, s, o.signer.alg));
+    let last = o.state.zip(o.signer).and_then(|(s, signer)| Last::open(out, s, signer.alg));
 
     let temp = temp_beside(out);
     let file = File::options().read(true).write(true).create_new(true).open(&temp).at(&temp)?;
@@ -163,10 +164,10 @@ pub fn write(out: &Path, mut entries: Vec<Entry>, o: &Options) -> Result<Report>
             return Err(e);
         }
     };
-    if let Some(path) = o.state {
+    if let Some((path, signer)) = o.state.zip(o.signer) {
         let s = Stamp::of(&file).at(out)?; // after the rename, which changes the change time
         let chunks = chunks.iter().map(|c| c.iter().map(|b| format!("{b:02x}")).collect()).collect();
-        let state = State { version: STATE_VERSION, len: s.len, mtime: s.mtime_ns, ctime: s.ctime_ns, ino: s.ino, alg: o.signer.alg.name().into(), entries: olds, chunks };
+        let state = State { version: STATE_VERSION, len: s.len, mtime: s.mtime_ns, ctime: s.ctime_ns, ino: s.ino, alg: signer.alg.name().into(), entries: olds, chunks };
         write_atomic(path, &serde_json::to_vec(&state).at(path)?)?;
     }
     Ok(report)
@@ -426,12 +427,21 @@ fn changed(path: &Path) -> Error {
 
 /// The directory, the signature between the entries and it, and the end record. Gives the digests of the full pieces.
 fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result<Vec<Vec<u8>>> {
-    let alg = o.signer.alg;
     let entries_end = out.pos;
     let mut cd = Vec::with_capacity(olds.len() * 100);
     for e in olds {
         Head { name: &e.name, method: e.method, crc: e.crc, packed: e.packed, size: e.size }.central(e.start as u32, &mut cd);
     }
+    let Some(signer) = o.signer else {
+        if entries_end + cd.len() as u64 > u32::MAX as u64 {
+            return Err(Error::at(out.path, "the APK would be larger than 4 GB"));
+        }
+        out.put(&cd)?;
+        out.put(&end_record(olds.len() as u16, cd.len() as u32, entries_end as u32))?;
+        out.flush()?;
+        return Ok(vec![]);
+    };
+    let alg = signer.alg;
     let starts: Vec<u64> = (known.len() as u64..entries_end.div_ceil(CHUNK)).map(|c| c * CHUNK).collect();
     let (file, path) = (out.file, out.path);
     // One buffer per thread would be nicer than one per piece, but the hash takes far longer than the allocation.
@@ -446,7 +456,7 @@ fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result
     digests.extend(alg.chunks(&cd));
     // For the digest, the end record points at the signing block, as if it were not there.
     digests.extend(alg.chunks(&end_record(olds.len() as u16, cd.len() as u32, entries_end as u32)));
-    let block = o.signer.block(&alg.top(&digests))?;
+    let block = signer.block(&alg.top(&digests))?;
     let cd_at = entries_end + block.len() as u64;
     if cd_at + cd.len() as u64 > u32::MAX as u64 {
         return Err(Error::at(path, "the APK would be larger than 4 GB"));

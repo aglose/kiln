@@ -197,12 +197,23 @@ fn variant_inputs_survive_import() {
     app["tasks"]["kotlin"]["moduleName"] = json!("sample:core:data");
     app["testRun"] = json!({"platform":true,"forkEvery":100});
     app["android"]["lint"] = json!({"baseline":"../baseline.xml","release":true,"xml":true,"warningsAsErrors":true});
+    app["declared"]["demoReleaseImplementation"] = json!([{"lib":"com.example:demo:1"}]);
+    app["declared"]["compileOnlyApi"] = json!([{"lib":"com.example:headers:1"}]);
     app["declared"]["implementation"] = json!([{"lib":"com.example:standalone:1", "transitive":false}]);
     let a = &mut app["android"];
     a["resourcePrefix"] = Value::Null;
     a["applicationId"] = json!("org.example.app");
     a["versionCode"] = json!(1);
     a["keep"] = json!(["/p/shared/common.pro"]);
+    a["buildTypes"][1]["unsigned"] = json!(true);
+    a["flavors"][0]["applicationId"] = json!("demo.sample");
+    a["flavors"][0]["versionCode"] = json!(17);
+    a["flavors"][0]["versionName"] = json!("2.0");
+    a["flavors"][0]["targetSdk"] = json!(35);
+    a["flavors"][0]["signing"] = json!("debug");
+    a["packaging"]["noCompress"] = json!([".dat"]);
+    a["packaging"]["abiFilters"] = json!(["arm64-v8a"]);
+    a["packaging"]["locales"] = json!(["fr"]);
     a["flavors"][0]["keep"] = json!(["/p/core/data/demo.pro"]);
     a["flavors"][0]["placeholders"] = json!({"host":{"value":"\"demo.example\""}});
     a["placeholders"] = json!({"host":{"value":"\"common.example\""}});
@@ -226,6 +237,19 @@ fn variant_inputs_survive_import() {
     assert!(app.lint.check_release_builds && app.lint.xml_report && app.lint.warnings_as_errors);
     assert!(app.dependencies.iter().any(|d| !d.transitive));
     let a = app.android.as_ref().unwrap();
+    assert_eq!(a.packaging.no_compress, [".dat"]);
+    assert_eq!(a.packaging.abi_filters, ["arm64-v8a"]);
+    assert_eq!(a.packaging.locales, ["fr"]);
+    for variant in app.variants() {
+        let demo = variant.flavors == ["demo"];
+        let identity = a.identity(&variant, &p.outside).unwrap();
+        assert_eq!(identity.0, if demo { "demo.sample" } else { "org.example.app" });
+        assert_eq!(identity.1, Some(if demo { 17 } else { 1 }));
+        assert_eq!(a.signing_for(&variant).is_none(), variant.name == "prodRelease");
+        let deps = app.dependencies_in(kiln_xdl::project::Scope::Main, &variant).map(|d| d.configuration()).collect::<Vec<_>>();
+        assert_eq!(deps.iter().any(|c| c == "demoReleaseImplementation"), variant.name == "demoRelease");
+        assert!(deps.iter().any(|c| c == "compileOnlyApi"));
+    }
     assert_eq!(a.packaging.native_excludes, ["**/libunwanted.so"]);
     assert_eq!(a.packaging.native_pick_first, ["**/libc++_shared.so"]);
     assert_eq!(p.outside.text(&a.flavors[0].placeholders[0].1).unwrap(), "demo.example");

@@ -22,17 +22,16 @@ Most of this was found by reading the code, not by building a project that has t
 
 - The root applies Fulladle and refreshVersions, whose effects Kiln cannot fully verify.
 - Android plugin 9.5.3 differs from the 9.3.2 behavior Kiln follows, even when D8 and R8 come from 9.5.3.
-- `:privacy-config-internal` registers a generated assets directory for config patches. Kiln does not run its copy task. This module is outside the app's `playDebug` runtime class path.
-- In release, Gradle leaves the APK unsigned in this checkout and Kiln signs it.
+- `:privacy-config-internal` registers a generated assets directory for config patches. The import identifies the added action on `:privacy-config-internal:copyConfigPatches` through `preBuild`. Kiln does not run that task. This module is outside the app's `playDebug` runtime class path.
 
-A subsequent debug import preserved the app's `forkEvery 100` and lint baseline. The comparison still refused the four differences above that apply to debug. No additional gaps were accepted.
+A subsequent debug import preserved the app's `forkEvery 100` and lint baseline. A fresh release import preserved Gradle's unsigned setting. Both comparisons still refused the plugin and generated asset differences above. No additional gaps were accepted.
 
 **What the check covers.** In addition to class paths it checks the selected variant's app identity, build settings, keep rules, manifest placeholders, signing file, alias and explicit signing switches. It checks compiler targets, options, known features, packaging and test settings, and names unknown plugins, including those of the root and those without a package. Test filters, categories, changes to the environment, separate toolchains and unsupported compiler options are reported. Values that may be private are omitted from the new diagnostics.
 
 **Still silent in some cases**
 
 - Gradle scripts can read arbitrary files, environment variables and services. The digest covers conventional project and module scripts, catalogs, Gradle properties and common build logic folders. It cannot track all script inputs or changes to installed tools. Reimport after changing them.
-- A task can change classes after compilation or add outputs outside the source directories Gradle exposes. Kiln checks directories registered through the Android Variant API even when absent on disk. The import now inspects selected compile, resource, dex, shrink and packaging tasks for extra actions, unknown direct prerequisites, finalizers, disabled tasks and ASM instrumentation. A Gradle fixture confirmed that an added compiler action and bytecode task were reported without running them. Custom work hidden behind standard task types, indirect dependencies, or changes made inside a plugin can still escape detection.
+- A task can change classes after compilation or add outputs outside the source directories Gradle exposes. Kiln checks directories registered through the Android Variant API even when absent on disk. The import now inspects selected compile, resource, dex, shrink and packaging tasks for extra actions, unknown prerequisites, finalizers, disabled tasks and ASM instrumentation. It follows prerequisites and finalizers recursively within the module. Gradle fixtures confirmed that an added compiler action, a bytecode task and two actions behind a lifecycle task were reported without running them. Custom work hidden inside standard task types, other projects or plugins can still escape detection.
 - Compiler plugin detection depends on jar names and the options Gradle exposes. An unknown plugin with the same class name as a known one can still pass. Default signing switches and settings unavailable through the project's plugin version may escape the check.
 - The check covers one variant at a time. It does not compare the finished APK or prove that the app starts.
 
@@ -74,19 +73,17 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 |---|---|
 | kapt, and annotation processors for Java | named |
 | Data binding, AIDL, RenderScript, prefab, ML model binding | named |
-| `resValues`, `abiFilters` outside CMake, APK splits, `noCompress`, language filters, `generateLocaleConfig` | named |
+| `resValues`, variant-specific ABI filters that differ from the module defaults, APK splits, `generateLocaleConfig` | named |
 | Feature modules | stops and names the dynamic feature module |
 | Asset packs | named |
 | `ndk-build` | named; only CMake works |
 | Other plugins with a package name | named, with the modules that use them. There is no way yet to add a step of one's own |
 | Tasks and code in build scripts | selected task changes are named, other changes may be **silent** (section 0) |
-| Libraries for one full variant (`demoDebugImplementation`), `compileOnlyApi` | stops |
 | Configurations of one's own | mentioned once at the import |
-| Flavors with their own `applicationId`, version, `targetSdk` or signing | named, for the imported variant |
 | `-SNAPSHOT` libraries | stops |
 | Component metadata rules | a class path that differs is named |
 | Builds made of several builds (`includeBuild`) | stops when the app uses a module of another build; untested |
-| An APK with `minSdk` below 24, which needs the old signature | stops before compilation |
+| Signing an APK with `minSdk` below 24 | use `unsigned true` and sign externally |
 | Projects without an application, or whose application is the root project | stops |
 | `src/testFixtures` | its own libraries stop the import; a test that uses fixtures does not see them |
 | Annotation processors for tests | mentioned once at the import |
@@ -103,8 +100,10 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 - **Dex instructions.** Of 489,544 methods with code in both APKs, 481,320 had matching `dexdump -d` instructions after ignoring file offsets and pool indexes. Another 7,922 matched after accounting for instruction widths, padding, branch and catch offsets and a paired method/prototype index. The remaining 302 called helpers with different names. Following those calls recursively found 193 pairs of helpers with matching normalized instructions. This check does not cover every byte of switch tables, array payloads or debug data, or prove runtime equivalence.
 - **Crash reports**: `mapping.txt` is not sent to Crashlytics (each release build says so), symbols of native code are not either (**silent**), and `mapping.txt` lacks the lines with which Compose explains shrunk composables (**silent**).
 - **Debug information stays in native libraries** (**silent**). Gradle can strip it with the NDK. Both DuckDuckGo APKs contained the same 42 native library paths. Only `libhttps-bloom-lib.so` differed across the four ABIs. Its debug information recorded different build directories. All four pairs matched byte for byte after `llvm-objcopy --strip-debug`.
-- **Bundles**: the list of libraries does not say which library brought another one along.
+- **Bundles.** New locks record which libraries brought others along. Refresh older locks with `kiln lock` to include these edges. On a Kotlin standard library fixture, the bundle's `dependencies.pb` matched Gradle's byte for byte.
 - **`.dm` files** with the baseline profile for `adb install` are not made.
+
+**Release fixtures.** Two flavors imported without gaps. Android tools reported the same ID, version, target SDK and signature status for each Gradle and Kiln pair. One flavor selected a signing key and its own dependency, the other produced an unsigned APK. A second check matched Gradle's locale selection and storage of uncompressed resources, assets and Java files. CI exercises these settings, default ABI filtering, and clean rebuilds after changing signing and compression.
 
 **Device tests on Android 14.** A flavored Gradle fixture imported without gaps. The same test passed with both builds on the headless emulator, checking the debug application ID and flavor-specific label. In the example, AndroidJUnitRunner reported a passing Kotlin test, an ignored test and an intentional Java failure. Method selection ran only the chosen test. Removing the failing class left the app APK unchanged and both APKs matched a clean rebuild byte for byte. CI builds the APKs and checks the rebuild without a device.
 
@@ -135,6 +134,6 @@ On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` 
 1. **Check the remaining silent differences** in section 0, especially custom tasks and changes to compiled classes.
 2. **Device test coverage and lint parity.** Compare instrumentation class paths and results on a larger app. Check SDK lint against Gradle on a full project, including the build script differences above.
 3. **The app module's Kotlin step in large apps**, the largest part of the time.
-4. **Compare DuckDuckGo release builds** once signing and the remaining import differences are resolved. The debug comparison is in section 4.
+4. **Compare DuckDuckGo release builds** once the remaining import differences are resolved. The debug comparison is in section 4.
 5. **Element X and Thunderbird**, to find what these three projects did not show.
 6. **Android Studio.** Until then the Gradle files stay, and `kiln import` has to keep both in step.

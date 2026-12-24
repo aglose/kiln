@@ -153,10 +153,7 @@ impl Engine {
         if let Some(app) = crate::instrument::target(m) {
             return Ok((format!("{}.test", self.app_id(self.module(app)?)?.0), None, None));
         }
-        let a = m.android.as_ref().ok_or("no Android module")?; let v = self.variant(m); let mut id = a.application_id.clone().unwrap_or_else(|| a.namespace.clone()); let mut name = a.version_name.as_ref().map(|n| self.p.outside.text(n)).transpose()?; let bt = a.build_types.iter().find(|b| b.name == v.build_type);
-        let fl = v.flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)); let more = fl.map(|f| (&f.application_id_suffix, &f.version_name_suffix)).chain(bt.map(|b| (&b.application_id_suffix, &b.version_name_suffix)));
-        for (i, n) in more { if let Some(x) = i { if !x.starts_with('.') { id.push('.'); } id.push_str(x); } if let (Some(x), Some(v)) = (n, name.as_mut()) { v.push_str(x); } }
-        Ok((id, a.version_code.as_ref().map(|c| self.p.outside.number(c)).transpose()?, name))
+        self.a(m)?.identity(&self.variant(m), &self.p.outside)
     }
 
     pub fn has_ksp(&self, m: &Module) -> bool { !self.libs("processors", m).is_empty() }
