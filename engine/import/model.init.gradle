@@ -216,6 +216,20 @@ def describe = { p ->
   def a = p.extensions.findByName("android"); def m = [path: p.path, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: rel(p.rootDir, p.projectDir), plugins: p.plugins.collect { it.class.name }.unique()]
   if (a == null && !p.extensions.findByName("java")) return m + [kind: "none"]
   m.declared = declared(p)
+  // A constraint narrows the variant of an existing dependency without
+  // introducing it. Keep these separate from testImplementation dependencies.
+  def environments = [:]
+  p.configurations.findByName("testImplementation")?.dependencyConstraints?.each { c ->
+    def attrs = c.attributes.keySet()
+    def env = attrs.find { it.name == "org.gradle.jvm.environment" }
+    if (env == null) return
+    def key = "${c.group}:${c.name}".toString()
+    def value = c.attributes.getAttribute(env).toString()
+    if (attrs.size() != 1 || c.version || !(value in ["android", "standard-jvm"]) ||
+        environments.containsKey(key) && environments[key] != value) m.unsupportedTestEnvironment = true
+    else environments[key] = value
+  }
+  if (environments) m.testEnvironments = environments
   if (a != null) {
     def app = p.plugins.hasPlugin("com.android.application"), lib = p.plugins.hasPlugin("com.android.library")
     if (p.plugins.hasPlugin("com.android.dynamic-feature")) throw new GradleException("$p.path: Kiln does not support dynamic feature modules")

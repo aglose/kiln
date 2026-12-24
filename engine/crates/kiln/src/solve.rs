@@ -41,6 +41,15 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
             On::File(_) => {}
         }
     }
+    if m.tests.is_some() && buckets.contains(&Bucket::Implementation) {
+        for (key, value) in &m.testing.jvm_environments {
+            let (group, name) = key.split_once(':').expect("validated group:name");
+            by.entry("testImplementation".into()).or_default().1.push(Dep {
+                group: group.into(), name: name.into(), constraint: true,
+                attributes: vec![(kiln_resolve::model::ENVIRONMENT.into(), value.as_str().into())], ..Default::default()
+            });
+        }
+    }
     for (c, d) in more { by.entry(c).or_default().0.push(d); } by.into_values().flat_map(|(a, b)| a.into_iter().chain(b)).collect()
 }
 fn side(name: &str, usage: &str, deps: Vec<Dep>) -> Side { let own = !usage.is_empty(); Side { name: name.into(), attributes: if own { vec![(USAGE.into(), usage.into())] } else { vec![] }, capabilities: vec![], deps, files: if own { Files::Listed(vec![("module.jar".into(), "module.jar".into(), None)]) } else { Files::None }, elsewhere: false, exclude: vec![] } }
@@ -302,6 +311,19 @@ fn explicit_artifacts_reach_the_graph_and_invalidate_the_lock() {
     assert_eq!(lock.stale(&p), None);
     let jar = load(r#"artifactType "jar", classifier "tests""#).unwrap();
     assert!(lock.stale(&jar).is_some());
+    let mut main = p.module(":bridge").unwrap().clone();
+    main.testing.jvm_environments.push(("sample:optional".into(), "standard-jvm".into()));
+    let tests = main.unit_tests();
+    for (module, buckets, expected) in [(&main, COMPILE, 0), (&tests, COMPILE, 1),
+        (&tests, RUNTIME, 1), (&tests, &[Bucket::Ksp][..], 0)] {
+        let requests = deps(&p, module, &module.variants()[0], Scope::Main, buckets, None);
+        let selected: Vec<_> = requests.iter().filter(|d| &*d.name == "optional").collect();
+        assert_eq!(selected.len(), expected);
+        if let Some(d) = selected.first() {
+            assert!(d.constraint);
+            assert_eq!(&*d.attributes[0].1, "standard-jvm");
+        }
+    }
     let unclassified = load(r#"artifactType "jar""#).unwrap();
     assert!(lock.stale(&unclassified).is_some());
     lock.note(&jar);

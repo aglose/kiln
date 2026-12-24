@@ -611,6 +611,11 @@ impl Names<'_> {
             }
         }
         let run = &m["testRun"];
+        for (key, value) in m["testEnvironments"].as_object().into_iter().flatten() {
+            if let Some(value) = value.as_str() {
+                f.push(Fact::one(format!("testing.unit.jvmEnvironments[{}]", quote(key)), quote(value)));
+            }
+        }
         if m["separateTestKsp"] == true { f.push(Fact::one("testing.unit.separateKsp", "true")); }
         for field in ["includeClasses", "excludeClasses"] {
             f.extend(list(run, field).filter_map(Json::as_str).map(|x| Fact::of(format!("testing.unit.{field}"), quote(x))));

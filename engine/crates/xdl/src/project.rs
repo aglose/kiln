@@ -140,6 +140,7 @@ pub struct Lint {
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
     pub separate_ksp: bool,
+    pub jvm_environments: Vec<(String, String)>,
     pub include_classes: Vec<String>,
     pub exclude_classes: Vec<String>,
     pub junit_platform: bool,
@@ -1407,6 +1408,13 @@ impl<'e, 'a> Build<'e, 'a> {
         t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
             t.separate_ksp = self.flag(u, "separateKsp");
+            for (key, item) in self.map(u, "jvmEnvironments") {
+                let Some(value) = text_of(item) else { continue };
+                if key.split(':').count() != 2 || key.split(':').any(str::is_empty)
+                    || !matches!(value.as_str(), "android" | "standard-jvm") {
+                    self.error(item.at, "invalid JVM environment constraint", "use group:name and android or standard-jvm");
+                } else { t.jvm_environments.push((key, value)); }
+            }
             t.include_classes = self.texts(u, "includeClasses");
             t.exclude_classes = self.texts(u, "excludeClasses");
             t.include_android_resources = self.flag(u, "includeAndroidResources");

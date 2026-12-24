@@ -348,6 +348,8 @@ Checked with Now in Android: the same 173 tests as Gradle, by name, with the sam
 
 Gradle's test class file patterns go in `testing.unit.includeClasses` and `excludeClasses`. They match paths such as `example/LoginTest.class` before classes are split into JVMs. A single star stays within a folder and a whole `**` segment covers any number of folders. Exclusions win. Method filters and categories still need separate handling.
 
+A `testImplementation` constraint on the target JVM environment can select a library variant for local tests. For example, `testing { unit { jvmEnvironments ["com.google.guava:guava": "standard-jvm"] } }` selects the JVM artifact only if Guava is already in the graph. It leaves the application and processor paths alone.
+
 With `testing { unit { separateKsp true } }`, only `testDependencies.unit.ksp` supplies processors for unit tests. Import reads the test processor configuration's parents to determine whether it inherits the main `ksp` dependencies.
 
 `testing { unit { junitPlatform true } }` uses the project's JUnit Platform launcher and engines. Kiln imports Gradle's choice and also detects Jupiter dependencies. Put `junit-platform-launcher` and `junit-jupiter-engine` on the test runtime class path, plus `junit-vintage-engine` when JUnit 4 is present. Missing required engines stop the run. The mixed suite in CI exercises a failing nested Jupiter test alongside passing JUnit 4 tests, XML output and method selection.

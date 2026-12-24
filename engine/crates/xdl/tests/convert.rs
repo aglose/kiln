@@ -197,6 +197,7 @@ fn variant_inputs_survive_import() {
     app["tasks"]["kotlin"]["moduleName"] = json!("sample:core:data");
     app["testRun"] = json!({"platform":true,"forkEvery":100,"includeClasses":["**/*.class"],"excludeClasses":["ui/*.class","**/screenshot/**"]});
     app["separateTestKsp"] = json!(true);
+    app["testEnvironments"] = json!({"com.example:multi":"standard-jvm"});
     app["declared"]["ksp"] = json!([{"lib":"com.example:main-processor:1"}]);
     app["declared"]["kspTest"] = json!([{"lib":"com.example:test-processor:1"}]);
     app["android"]["lint"] = json!({"baseline":"../baseline.xml","release":true,"xml":true,"warningsAsErrors":true});
@@ -251,6 +252,7 @@ fn variant_inputs_survive_import() {
     assert_eq!(app.testing.include_classes, ["**/*.class"]);
     assert_eq!(app.testing.exclude_classes, ["ui/*.class", "**/screenshot/**"]);
     assert!(app.testing.separate_ksp);
+    assert_eq!(app.testing.jvm_environments, [("com.example:multi".into(), "standard-jvm".into())]);
     let processors = |m: &kiln_xdl::project::Module| m.unit_tests().dependencies.iter()
         .map(|d| d.configuration()).filter(|n| n.starts_with("ksp")).collect::<Vec<_>>();
     assert_eq!(processors(app), ["kspTest"]);

@@ -199,6 +199,8 @@ record Testing {
 record UnitTests {
   /// Run only processors from testDependencies.unit.ksp for unit tests.
   separateKsp: Bool = false
+  /// Select android or standard-jvm for a group:name already on the unit test path.
+  jvmEnvironments: [String: String]?
   /// Ant patterns relative to the compiled test classes directory.
   includeClasses: [String]?
   /// Exclude compiled class paths matching any of these Ant patterns, even when included.
