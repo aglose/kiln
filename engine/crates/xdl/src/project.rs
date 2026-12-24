@@ -607,6 +607,10 @@ impl Android {
         self.selected(v).find_map(|f| f.target_sdk).or(self.target_sdk)
     }
 
+    pub fn min_for(&self, v: &Variant) -> i64 {
+        self.selected(v).find_map(|f| f.min_sdk).unwrap_or(self.min_sdk)
+    }
+
     /// A build type key wins over a flavor key. No key on an imported
     /// unsigned build type leaves the artifact for external signing.
     pub fn signing_for<'a>(&'a self, v: &'a Variant) -> Option<&'a str> {

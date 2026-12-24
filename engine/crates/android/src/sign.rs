@@ -88,19 +88,9 @@ impl Signer {
         Sha256::digest(&self.certificates[0]).iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":")
     }
 
-    /// A signature over `data` in the format PKCS #7, as jar files have it: always with SHA-256, without the data itself.
-    pub(crate) fn pkcs7(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let (serial, issuer) = issuer(&self.certificates[0]).ok_or_else(|| Error::new("cannot read the certificate of the key"))?;
+    pub fn pkcs7(&self, data: &[u8]) -> Result<Vec<u8>> {
         let signature = rsa::pkcs1v15::SigningKey::<Sha256>::new(self.key.clone()).try_sign(data).map_err(|e| Error::new(format!("cannot sign: {e}")))?.to_vec();
-        let oid = |o: &[u8]| der(6, &[o]);
-        let null = der(5, &[]);
-        let sha256 = der(0x30, &[&oid(&[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1]), &null]);
-        let rsa = der(0x30, &[&oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]), &null]);
-        let plain = der(0x30, &[&oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1])]);
-        let one = der(2, &[&[1]]);
-        let by = der(0x30, &[&one, &der(0x30, &[&issuer, &serial]), &sha256, &rsa, &der(4, &[&signature])]);
-        let signed = der(0x30, &[&one, &der(0x31, &[&sha256]), &plain, &der(0xa0, &[&self.certificates.concat()]), &der(0x31, &[&by])]);
-        Ok(der(0x30, &[&oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2]), &der(0xa0, &[&signed])]))
+        pkcs7(&signature, &self.certificates.concat())
     }
 
     /// The APK signing block for the digest over the whole file.
@@ -128,6 +118,20 @@ impl Signer {
         let size = (pair.len() as u64 + 24).to_le_bytes();
         Ok([&size, &pair[..], &size, b"APK Sig Block 42"].concat())
     }
+}
+
+/// Detached PKCS #7 for a SHA256withRSA signature and its DER certificate chain, leaf first.
+pub fn pkcs7(signature: &[u8], certificates: &[u8]) -> Result<Vec<u8>> {
+    let (serial, issuer) = issuer(certificates).ok_or_else(|| Error::new("cannot read the certificate of the key"))?;
+    let oid = |o: &[u8]| der(6, &[o]);
+    let null = der(5, &[]);
+    let sha256 = der(0x30, &[&oid(&[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 1]), &null]);
+    let rsa = der(0x30, &[&oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1]), &null]);
+    let plain = der(0x30, &[&oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 1])]);
+    let one = der(2, &[&[1]]);
+    let by = der(0x30, &[&one, &der(0x30, &[&issuer, &serial]), &sha256, &rsa, &der(4, &[signature])]);
+    let signed = der(0x30, &[&one, &der(0x31, &[&sha256]), &plain, &der(0xa0, &[certificates]), &der(0x31, &[&by])]);
+    Ok(der(0x30, &[&oid(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 7, 2]), &der(0xa0, &[&signed])]))
 }
 
 /// The serial number and the issuer of a certificate, by which a signature names it.

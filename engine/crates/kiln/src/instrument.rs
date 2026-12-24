@@ -148,8 +148,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     e.notes.lock().unwrap().extend(notes);
     let (app, t) = (e.module(&name)?, e.module(&test)?);
     if e.unsigned(app) { return Err("device-test needs a signed application variant".into()); }
-    if !e.debuggable(app) || e.minified(app)? || e.min_sdk(app) < 24 {
-        return Err("device-test needs an unminified, debuggable variant with minSdk 24 or newer".into());
+    if !e.debuggable(app) || e.minified(app)? || e.min_sdk(app) < 21 {
+        return Err("device-test needs an unminified, debuggable variant with minSdk 21 or newer".into());
     }
     let results = e.at(&test).join("results");
     let xml = results.join("TEST-instrumentation.xml");

@@ -162,6 +162,7 @@ with TemporaryDirectory() as directory:
     # Switching the Android plugin changes the whole tool set and packaged metadata.
     config.write_text(original)
     add("baseline-prof.txt", "Ltest/kiln/App;\n")
+    sidecars = [apk.parent / "profile" / api / apk.with_suffix(".dm").name for api in ("28", "31")]
     project = root / "kiln.xdl"
     before = project.read_text()
     for version in ("9.3.2", "9.5.3"):
@@ -181,10 +182,25 @@ with TemporaryDirectory() as directory:
             for name in ("baseline.prof", "baseline.profm"):
                 profile = a.read("assets/dexopt/" + name)
                 assert profile and profile == b.read("BUNDLE-METADATA/com.android.tools.build.profiles/" + name)
-    switched = apk.read_bytes(), bundle.read_bytes()
+            for dm, format_id in zip(sidecars, (b"010", b"015")):
+                with ZipFile(dm) as metadata:
+                    assert metadata.namelist() == ["primary.prof", "primary.profm"]
+                    assert metadata.read("primary.prof").startswith(b"pro\0" + format_id + b"\0")
+                    if format_id == b"010":
+                        assert metadata.read("primary.prof") == a.read("assets/dexopt/baseline.prof")
+                    assert metadata.read("primary.profm") == a.read("assets/dexopt/baseline.profm")
+    switched = [p.read_bytes() for p in (apk, bundle, *sidecars)]
+    sidecars[1].unlink()
+    run("build", "fullRelease", *flags)
+    assert sidecars[1].read_bytes() == switched[-1]
     shutil.rmtree(root / ".kiln")
     run("build", "fullRelease", *flags)
     run("build", "fullRelease", "--bundle", *flags)
-    assert switched == (apk.read_bytes(), bundle.read_bytes())
+    assert switched == [p.read_bytes() for p in (apk, bundle, *sidecars)]
+    (root / "app/src/main/baseline-prof.txt").unlink()
+    run("build", "fullRelease", *flags)
+    assert not any(p.exists() for p in sidecars)
+    with ZipFile(apk) as a:
+        assert "assets/dexopt/baseline.prof" not in a.namelist()
     project.write_text(before.replace("tools {", 'tools { androidPlugin "99.0.0",'))
     assert "unsupported Android plugin" in str(run("build", "fullRelease", *flags, success=False))

@@ -254,6 +254,23 @@ impl Engine {
         if !debug && small && [app].into_iter().chain(mods.iter().copied()).any(|m| m.features.compose.is_some()) {
             self.notes.lock().unwrap().insert(format!("{}: mapping.txt lacks Compose stack trace metadata", app.path));
         }
+        // Android's signer also supports JCEKS stores, irrespective of the filename.
+        let signed_apk = !bundle && !self.unsigned(app);
+        let jceks = !self.unsigned(app) && self.jceks(app)?;
+        if bundle && jceks { k.extend(["jdk-jceks".into(), s(&self.java)]); }
+        let apksigner = if signed_apk && (self.min_sdk(app) < 24 || jceks) {
+            let version = self.p.android_build_tools.as_deref().unwrap_or("36.0.0");
+            if version.is_empty() || !version.starts_with(|c: char| c.is_ascii_digit())
+                || !version.bytes().all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b)) {
+                return Err("invalid Android Build Tools version".into());
+            }
+            let jar = self.sdk_root()?.join("build-tools").join(version).join("lib/apksigner.jar");
+            if !jar.is_file() {
+                return Err(format!("This APK needs apksigner. Install it with sdkmanager \"build-tools;{version}\""));
+            }
+            k.extend(["sdk-apksigner".into(), self.hashes.of(&jar)?.to_hex().to_string(), s(&self.java)]);
+            Some(jar)
+        } else { None };
         k.extend([self.hashes.of(&ap)?.to_hex().to_string(), self.min_sdk(app).to_string(), self.p.android_plugin.version().into(), self.signature(app)?]); let id = hash(&k); let step = format!("{} {}", app.path, if bundle { "bundle" } else { "apk" });
         let archive = at.join(crate::symbols::ARCHIVE);
         let mut outputs = vec![out.as_path()];
@@ -275,28 +292,113 @@ impl Engine {
             e.extend(n.entries); e.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(self.p.android_plugin.version()); e.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
             // Android reads the profile straight from the package.
             for (n, b) in more { e.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
-            e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!self.unsigned(app)).then(|| self.signer(app)).transpose()?;
+            e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!jceks && apksigner.is_none() && !self.unsigned(app)).then(|| self.signer(app)).transpose()?;
             if bundle {
                 let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::base(e))?; e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, pk.compress_native, &pk.no_compress)), stored: false });
                 for (name, data) in native_debug {
                     e.push(Entry { name: format!("BUNDLE-METADATA/com.android.tools.build.debugsymbols/{name}"), source: Source::Bytes(data), stored: false });
                 }
                 for (n, b) in facts { e.push(Entry { name: format!("BUNDLE-METADATA/{n}"), source: Source::Bytes(b), stored: false }); }
-                let alias = if signer.is_some() { self.key(app)?.map_or(sign::DEBUG_ALIAS.into(), |k| k.2) } else { String::new() };
-                android(bundle::write(&out, e, signer.as_ref().map(|s| (s, alias.as_str())), self.threads))?; return Ok(n.warnings);
+                let key = if self.unsigned(app) { None } else { self.key(app)? };
+                let alias = key.as_ref().map_or(sign::DEBUG_ALIAS, |k| &k.2);
+                let sign_file = |bytes: &[u8]| match (&signer, &key) {
+                    (Some(native), _) => native.pkcs7(bytes),
+                    (None, Some(key)) => self.sign_bundle_file(key, bytes).map_err(kiln_android::Error::new),
+                    _ => Err(kiln_android::Error::new("no signing key for this bundle")),
+                };
+                let signing = (!self.unsigned(app)).then_some((&sign_file as &bundle::SignFile, alias));
+                android(bundle::write(&out, e, signing, self.threads))?;
+                return Ok(n.warnings);
             }
             if native_debug.is_empty() { remove(&archive)?; } else {
                 put(&archive, &android(kiln_android::zip::stored(&native_debug))?)?;
                 n.warnings.push(crate::symbols::ARCHIVE.into());
             }
             let state = at.join("apk-state");
-            android(apk::write(&out, e, &apk::Options { signer: signer.as_ref(), min_sdk: self.min_sdk(app) as u32, level: if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL }, threads: self.threads, state: Some(&state) }))?; Ok(n.warnings)
+            let options = apk::Options { signer: signer.as_ref(), min_sdk: self.min_sdk(app) as u32, level: if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL }, threads: self.threads, state: Some(&state) };
+            if let Some(jar) = apksigner {
+                self.sign_with_sdk(app, &jar, jceks, &out, e, &options)?;
+            } else {
+                android(apk::write(&out, e, &options))?;
+            }
+            Ok(n.warnings)
         })?;
         if let Some(rec) = self.rec(&step) {
             self.notes.lock().unwrap().extend(rec.gives.into_iter().filter(|s| s != crate::symbols::ARCHIVE));
         }
         Ok(())
     }
+    /// Keep the Java keystore and its passwords out of the shared compiler process.
+    fn sign_bundle_file(&self, (store, password, alias, key_password): &(PathBuf, String, String, String), bytes: &[u8]) -> Res<Vec<u8>> {
+        use std::{io::Write, process::{Command, Stdio}};
+        let java = self.java.join("bin/java");
+        let mut child = Command::new(&java).arg("-cp").arg(self.java_part()?).arg("kiln.BundleSign")
+            .arg(store).arg(alias).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn().map_err(err(&java))?;
+        let sent = (|| -> std::io::Result<()> {
+            let mut input = child.stdin.take().unwrap();
+            for value in [password, key_password] {
+                input.write_all(&(value.len() as u32).to_be_bytes())?;
+                input.write_all(value.as_bytes())?;
+            }
+            input.write_all(bytes)
+        })();
+        let output = child.wait_with_output().map_err(err(&java))?;
+        if sent.is_err() || !output.status.success() {
+            return Err("JCEKS bundle signing failed. Check the RSA key, alias and passwords".into());
+        }
+        let invalid = "invalid JDK signing result";
+        let (size, data) = output.stdout.split_first_chunk::<4>().ok_or(invalid)?;
+        let (signature, chain) = data.split_at_checked(u32::from_be_bytes(*size) as usize).ok_or(invalid)?;
+        android(sign::pkcs7(signature, chain))
+    }
+
+    fn jceks(&self, app: &Module) -> Res<bool> {
+        use std::io::Read;
+        let Some((path, ..)) = self.key(app)? else { return Ok(false) };
+        let mut magic = [0; 4];
+        fs::File::open(&path).and_then(|mut file| file.read_exact(&mut magic)).map_err(err(&path))?;
+        Ok(magic == [0xce; 4])
+    }
+
+    /// Use the SDK implementation for JCEKS and for Android 5 and 6 signing.
+    /// The published output is replaced only after both signatures have been made.
+    fn sign_with_sdk(&self, app: &Module, jar: &Path, jceks: bool, out: &Path, entries: Vec<Entry>, options: &apk::Options<'_>) -> Res {
+        use std::{io::Write, process::{Command, Stdio}};
+        let (store, password, alias, key_password) = match self.key(app)? {
+            Some(key) => key,
+            None => (android(sign::default_debug_keystore())?, sign::DEBUG_PASSWORD.into(),
+                     sign::DEBUG_ALIAS.into(), sign::DEBUG_PASSWORD.into()),
+        };
+        if password.contains(['\r', '\n']) || key_password.contains(['\r', '\n']) {
+            return Err("apksigner needs single-line passwords".into());
+        }
+        let work = out.with_file_name(format!(".sign-{}", crate::files::unique()));
+        fs::create_dir(&work).map_err(err(&work))?;
+        let result = (|| {
+            let input = work.join("input.apk");
+            let signed = work.join("signed.apk");
+            android(apk::write(&input, entries, options))?;
+            let java = self.java.join("bin/java");
+            let mut signer = Command::new(&java);
+            signer.arg("-jar").arg(jar).args(["sign", "--ks"]).arg(&store).arg("--ks-key-alias").arg(alias);
+            if jceks { signer.args(["--ks-type", "JCEKS"]); }
+            let v1 = if options.min_sdk < 24 { "true" } else { "false" };
+            let mut child = signer.args(["--ks-pass", "stdin", "--key-pass", "stdin", "--v1-signing-enabled", v1,
+                       "--v2-signing-enabled", "true", "--v3-signing-enabled", "false", "--v4-signing-enabled", "false",
+                       "--alignment-preserved", "true", "--out"]).arg(&signed).arg(&input)
+                .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(err(&java))?;
+            let sent = writeln!(child.stdin.take().unwrap(), "{password}\n{key_password}");
+            let status = child.wait().map_err(err(&java))?;
+            if sent.is_err() || !status.success() {
+                return Err(format!("apksigner failed ({status}). Check the keystore, alias and passwords and the selected Build Tools"));
+            }
+            fs::rename(&signed, out).map_err(err(out))
+        })();
+        let cleanup = remove(&work);
+        result.and(cleanup)
+    }
+
     /// The keystore of this variant with its password, the alias, and the password of the key. None: the debug key that Android's tools share.
     fn key(&self, app: &Module) -> Res<Option<(PathBuf, String, String, String)>> {
         let a = self.a(app)?; let v = self.variant(app); let name = a.signing_for(&v).ok_or("an unsigned application has no signing key")?;

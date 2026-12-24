@@ -64,7 +64,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     Ok(s)
 }
 /// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
-const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("AsmChange" "Calls23" "Calls24" "ClassFiles" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
 /// Common reporting and the two runners, compiled only against the chosen framework.
 pub const JUNIT4: &str = include_str!("../../../worker/src/kiln/run/JUnit4.java");
 pub const PLATFORM: &str = include_str!("../../../worker/src/kiln/run/Platform.java");
@@ -186,7 +186,7 @@ impl Engine {
         static START: Mutex<()> = Mutex::new(()); let _g = START.lock().unwrap(); if let Some(w) = self.worker.get() { return Ok(w); } self.start_worker()
     }
     /// Compiles the part of Kiln that runs in Java, once per machine and set of tools: against the very versions it will call.
-    fn java_part(&self) -> Res<PathBuf> {
+    pub(crate) fn java_part(&self) -> Res<PathBuf> {
         let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
         let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
         self.shared("worker", &key, |d| {

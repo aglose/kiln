@@ -77,8 +77,18 @@ impl Engine {
     pub fn profile(&self, app: &Module) -> Res {
         let at = self.at(&app.path); let out = at.join("profile"); let rules = if self.minified(app)? { let mut l = vec![at.join("r8/profile.txt"), at.join("profile-library.txt")]; l.retain(|f| f.is_file()); l } else { self.profile_rules(app)?.0 }; if rules.is_empty() { return remove(&out); }
         let dex = self.release_dex(app)?; let mut k = vec![self.sums(&rules)?, self.tool_sum("android")]; for d in &dex { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); }
-        self.keyed(&format!("{} profile", app.path), hash(k), &[&out], || {
-            let mut q = Msg::step("profile").with("out", s(&out)); for f in self.tool("android")? { q = q.with("tool", s(&f)); } for f in &rules { q = q.with("rules", s(f)); } for d in &dex { q = q.with("dex", s(d)); } self.call(q).map(|_| vec![])
+        let [p, s_plus] = crate::device::metadata(&self.product(app, false));
+        let (prof, meta) = (out.join("baseline.prof"), out.join("baseline.profm"));
+        self.keyed(&format!("{} profile", app.path), hash(k), &[&prof, &meta, &p, &s_plus], || {
+            remove(&out)?;
+            let mut q = Msg::step("profile").with("out", s(&out)); for f in self.tool("android")? { q = q.with("tool", s(&f)); } for f in &rules { q = q.with("rules", s(f)); } for d in &dex { q = q.with("dex", s(d)); } self.call(q)?;
+            // Match profgen's dex metadata entries with reproducible ZIP timestamps.
+            let metadata = fs::read(&meta).map_err(err(&meta))?;
+            for (dm, f) in [(&p, &prof), (&s_plus, &out.join("baseline-s.prof"))] {
+                let bytes = fs::read(f).map_err(err(f))?;
+                put(dm, &android(stored(&[("primary.prof".into(), bytes), ("primary.profm".into(), metadata.clone())]))?)?;
+            }
+            Ok(vec![])
         })?; Ok(())
     }
     /// The folders with the dex files of an application that is not for debugging, in their order.

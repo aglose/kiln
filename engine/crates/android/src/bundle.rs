@@ -4,7 +4,6 @@
 use crate::apk::Entry;
 use crate::error::{At, Error, Result};
 use crate::packaging::NO_COMPRESS;
-use crate::sign::Signer;
 use crate::zip::{end_record, Head, DEFLATED};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
@@ -183,8 +182,11 @@ fn pack(name: &str, data: &[u8]) -> Result<Packed> {
     Ok(Packed { name: name.into(), data: out, crc: crc32fast::hash(data), size: data.len() as u32, sum: base64(&Sha256::digest(data)) })
 }
 
+/// Produces a detached PKCS #7 signature for the JAR signature file.
+pub type SignFile<'a> = dyn Fn(&[u8]) -> Result<Vec<u8>> + 'a;
+
 /// Writes a bundle, optionally signing it with a key and its alias.
-pub fn write(out: &Path, mut entries: Vec<Entry>, signing: Option<(&Signer, &str)>, threads: usize) -> Result<()> {
+pub fn write(out: &Path, mut entries: Vec<Entry>, signing: Option<(&SignFile<'_>, &str)>, threads: usize) -> Result<()> {
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     if let Some(w) = entries.windows(2).find(|w| w[0].name == w[1].name) {
         return Err(Error::new(format!("{} would be in the bundle twice", w[0].name)));
@@ -203,7 +205,7 @@ pub fn write(out: &Path, mut entries: Vec<Entry>, signing: Option<(&Signer, &str
         }
         let sf = format!("Signature-Version: 1.0\r\nCreated-By: Kiln\r\nSHA-256-Digest-Manifest: {}\r\n\r\n{sections}", base64(&Sha256::digest(&manifest)));
         let name: String = alias.to_uppercase().chars().take(8).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-        let signature = signer.pkcs7(sf.as_bytes())?;
+        let signature = signer(sf.as_bytes())?;
         // Java wants the manifest first.
         vec![pack("META-INF/MANIFEST.MF", manifest.as_bytes())?, pack(&format!("META-INF/{name}.SF"), sf.as_bytes())?, pack(&format!("META-INF/{name}.RSA"), &signature)?]
     } else { vec![] };
