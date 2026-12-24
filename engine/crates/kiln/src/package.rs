@@ -14,9 +14,19 @@ impl Engine {
 
     /// Resources that plugins of an application generate, as folders. Weaker than none: they come after the app's own.
     fn generated_res(&self, m: &Module) -> Res<Vec<PathBuf>> {
-        if m.kind != ModuleKind::AndroidApplication { return Ok(vec![]); }
+        if m.tests.is_some() || crate::instrument::target(m).is_some() { return Ok(vec![]); }
         let at = self.at(&m.path).join("generated-res"); let dir = self.p.root.join(&m.dir); let mut out = vec![]; let debug = self.debuggable(m); let bytes = |l: generated::ResFiles| -> Vec<(String, Vec<u8>)> { l.into_iter().map(|(n, t)| (n, t.into_bytes())).collect() };
         let mut add = |n: &str, files: &[(String, Vec<u8>)]| -> Res { let d = at.join(n); let want: BTreeSet<PathBuf> = files.iter().map(|f| d.join(&f.0)).collect(); for f in list(&d, &|_| true) { if !want.contains(&f) { remove(&f)?; } } for (f, t) in files { put(&d.join(f), t)?; } out.push(d); Ok(()) };
+        let values = self.a(m)?.res_values_for(&self.variant(m)).into_iter()
+            .map(|(name, value)| self.p.outside.text(value).map(|text| (name, text)))
+            .collect::<Res<BTreeMap<_, _>>>()?;
+        if values.is_empty() {
+            remove(&at.join("resValues"))?;
+        } else {
+            let xml = android(generated::resource_values(&values))?;
+            add("resValues", &[("values/gradleResValues.xml".into(), xml.into_bytes())])?;
+        }
+        if m.kind != ModuleKind::AndroidApplication { return Ok(out); }
         if m.features.google_services {
             let mut places: Vec<PathBuf> = self.sets(m).iter().rev().map(|x| dir.join("src").join(x)).collect(); places.push(dir.clone());
             let f = places.iter().map(|d| d.join("google-services.json")).find(|f| f.is_file()).ok_or_else(|| format!("{}: googleServices needs google-services.json in {}", m.path, m.dir))?;
@@ -237,6 +247,8 @@ impl Engine {
         let mut more: Vec<(&str, Vec<u8>)> = vec![]; if !debug { more.push(("META-INF/version-control-info.textproto", self.version_control().into_bytes())); if !bundle { for (n, f) in [("assets/dexopt/baseline.prof", "baseline.prof"), ("assets/dexopt/baseline.profm", "baseline.profm")] { let f = at.join("profile").join(f); if f.is_file() { more.push((n, fs::read(&f).map_err(err(&f))?)); } } } } let facts = if bundle { self.bundle_facts(app)? } else { vec![] }; k.extend(more.iter().chain(&facts).map(|m| hash([m.0.to_string(), blake3::hash(&m.1).to_hex().to_string()]))); if bundle { k.push(format!("{:?}", a.bundle)); }
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
+        let abis = a.abis_for(&self.variant(app));
+        k.push(format!("abis {abis:?}"));
         let symbols = self.native_symbols(app)?;
         k.push(symbols.key.clone());
         if !debug && small && [app].into_iter().chain(mods.iter().copied()).any(|m| m.features.compose.is_some()) {
@@ -253,7 +265,7 @@ impl Engine {
                 let l = android(kiln_android::par_map(&classes, self.threads, |j| dupclasses::class_list(j)))?; let n: Vec<String> = classes.iter().map(|c| s(c)).collect(); android(dupclasses::check(&n.iter().map(String::as_str).zip(l.iter().map(Vec::as_slice)).collect::<Vec<_>>()))?; Ok(vec![])
             })?;
             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
-            let mut n = android(native::merge(&natives, &nr, &native::Options { abis: &pk.abi_filters, compressed: pk.compress_native, threads: self.threads }))?;
+            let mut n = android(native::merge(&natives, &nr, &native::Options { abis: &abis, compressed: pk.compress_native, threads: self.threads }))?;
             let native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
             if !debug && app.features.crashlytics.is_some() && !n.entries.is_empty() {
                 n.warnings.push(format!("{}: Kiln does not upload native symbols to Crashlytics", app.path));

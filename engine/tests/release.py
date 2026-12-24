@@ -34,7 +34,7 @@ with TemporaryDirectory() as directory:
         add(f"res/values{locale}/strings.xml", f'<resources><string name="label">title{locale}</string></resources>')
     for name in ["assets/example.dat", "res/raw/entry.dat", "resources/data.dat"]:
         add(name, "abcd" * 400)
-    for abi in ["arm64-v8a", "x86_64"]:
+    for abi in ["arm64-v8a", "x86_64", "x86", "armeabi-v7a"]:
         add(f"jniLibs/{abi}/libdemo.so", "fixture")
     config = root / "app/kiln.xdl"
     original = """androidApplication {
@@ -43,11 +43,12 @@ with TemporaryDirectory() as directory:
   versionCode 1
   versionName "base"
   targetSdk 36
+  resValues ["string/generated_label": "A & B < C", "integer/count": "12", "color/tint": "#ff1122"]
   flavors [
-    demo: { dimension :tier, applicationId "test.demo", versionCode 17, versionName "demo", targetSdk 35, signing :debug },
+    demo: { dimension :tier, abiFilters ["x86_64"], resValues ["integer/count": "17", "color/tint": "#bbbbbb"], applicationId "test.demo", versionCode 17, versionName "demo", targetSdk 35, signing :debug },
     full: { dimension :tier }
   ]
-  buildTypes [release: { unsigned true, versionNameSuffix "-stable" }]
+  buildTypes [release: { abiFilters ["x86"], unsigned true, resValues ["color/tint": "#cccccc"], versionNameSuffix "-stable" }]
   packaging {
     noCompress [".dat"]
     locales ["fr"]
@@ -57,20 +58,30 @@ with TemporaryDirectory() as directory:
 }"""
     config.write_text(original)
     demo = run("build", "demoRelease")
+    def resources(file):
+        return subprocess.check_output([tools / "aapt2", "dump", "resources", file], text=True)
+
+    with ZipFile(demo["apk"]) as archive:
+        assert sorted(n.split("/")[1] for n in archive.namelist() if n.startswith("lib/")) == ["arm64-v8a", "x86", "x86_64"]
     assert demo["signed"]
+    values = resources(demo["apk"])
+    assert '() "A & B < C"' in values and "() 17" in values and "() #ffcccccc" in values, values
     subprocess.run([tools / "apksigner", "verify", demo["apk"]], check=True)
     badging = subprocess.check_output([tools / "aapt2", "dump", "badging", demo["apk"]], text=True)
     assert "name='test.demo' versionCode='17' versionName='demo-stable'" in badging
     assert "targetSdkVersion:'35'" in badging
     full = run("build", "fullRelease")
     apk = Path(full["apk"])
+    assert "() 12" in resources(apk)
     assert not full["signed"] and apk.name.endswith("-unsigned.apk")
     assert subprocess.run([tools / "apksigner", "verify", apk], capture_output=True).returncode != 0
     subprocess.run([tools / "zipalign", "-c", "4", apk], check=True)
     assert "signed APK" in str(run("run", "fullRelease", "--locked", success=False))
     with ZipFile(apk) as archive:
         assert "lib/arm64-v8a/libdemo.so" in archive.namelist()
+        assert "lib/x86/libdemo.so" in archive.namelist()
         assert "lib/x86_64/libdemo.so" not in archive.namelist()
+        assert "lib/armeabi-v7a/libdemo.so" not in archive.namelist()
         entries = [e for e in archive.infolist() if e.filename.endswith(".dat")]
         assert len(entries) == 3 and all(e.compress_type == ZIP_STORED for e in entries)
     locales = subprocess.check_output([tools / "aapt2", "dump", "configurations", apk], text=True)
@@ -82,7 +93,9 @@ with TemporaryDirectory() as directory:
         assert b"**.[dD][aA][tT]" in archive.read("BundleConfig.pb")
         assert b"junit" not in archive.read("BUNDLE-METADATA/com.android.tools.build.libraries/dependencies.pb")
     config.write_text(original.replace("unsigned true", "signing :debug").replace('".dat"', '".other"'))
+    config.write_text(config.read_text().replace('"string/generated_label": "A & B < C", ', ''))
     signed = run("build", "fullRelease", *flags)
+    assert "string/generated_label" not in resources(signed["apk"])
     assert signed["signed"]
     subprocess.run([tools / "apksigner", "verify", signed["apk"]], check=True)
     with ZipFile(signed["apk"]) as archive:

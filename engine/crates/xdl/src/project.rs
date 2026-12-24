@@ -171,6 +171,7 @@ pub struct Android {
     pub target_sdk: Option<i64>,
     pub desugaring: Option<Library>,
     pub placeholders: Vec<Placeholder>,
+    pub res_values: Vec<Placeholder>,
     /// None: no class `BuildConfig`.
     pub build_config: Option<Vec<Constant>>,
     /// In the order of the file; the first of a dimension is what a command picks when it does not say.
@@ -216,6 +217,7 @@ pub enum ConstantValue {
 
 #[derive(Clone, Debug, Default)]
 pub struct Flavor {
+    pub abi_filters: Vec<String>,
     pub test_id: Option<String>,
     pub test_runner: Option<String>,
     pub runner_arguments: Vec<Placeholder>,
@@ -233,10 +235,12 @@ pub struct Flavor {
     pub min_sdk: Option<i64>,
     pub build_config: Vec<Constant>,
     pub placeholders: Vec<Placeholder>,
+    pub res_values: Vec<Placeholder>,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct BuildType {
+    pub abi_filters: Vec<String>,
     pub debug_symbol_level: Option<String>,
     pub consumer_keep_rules: Vec<String>,
     pub name: String,
@@ -251,6 +255,7 @@ pub struct BuildType {
     pub unsigned: bool,
     pub build_config: Vec<Constant>,
     pub placeholders: Vec<Placeholder>,
+    pub res_values: Vec<Placeholder>,
     pub fallbacks: Vec<String>,
 }
 
@@ -614,6 +619,24 @@ impl Android {
             .map(|(n,g)| (n.as_str(), g)).collect()
     }
 
+
+    pub fn abis_for(&self, v: &Variant) -> Vec<String> {
+        let mut abis = self.packaging.abi_filters.clone();
+        for f in self.selected(v) { abis.extend_from_slice(&f.abi_filters); }
+        if let Some(t) = self.build_types.iter().find(|b| b.name == v.build_type) {
+            abis.extend_from_slice(&t.abi_filters);
+        }
+        abis.sort();
+        abis.dedup();
+        abis
+    }
+
+    pub fn res_values_for(&self, v: &Variant) -> std::collections::BTreeMap<&str, &Given<String>> {
+        let flavors = v.flavors.iter().rev().filter_map(|n| self.flavors.iter().find(|f| &f.name == n));
+        self.res_values.iter().chain(flavors.flat_map(|f| &f.res_values))
+            .chain(self.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.res_values))
+            .map(|(n, g)| (n.as_str(), g)).collect()
+    }
 
     pub fn rules_for<'a>(&'a self, v: &'a Variant) -> impl Iterator<Item = &'a KeepRules> {
         self.keep_rules.iter()
@@ -1429,6 +1452,7 @@ impl<'e, 'a> Build<'e, 'a> {
             target_sdk: self.int(r, "targetSdk"),
             desugaring: self.desugaring(r),
             placeholders: self.placeholders(r),
+            res_values: self.text_map(r, "resValues"),
             build_config: self.get(r, "buildConfig").is_some().then(|| self.constants(r)),
             ..Android::default()
         };
@@ -1441,6 +1465,7 @@ impl<'e, 'a> Build<'e, 'a> {
             };
             self.all_dependencies(f, Some(&name), None, deps);
             a.flavors.push(Flavor {
+                abi_filters: self.texts(f, "abiFilters"),
                 test_id: self.text(f, "testApplicationId"),
                 test_runner: self.text(f, "testRunner"),
                 runner_arguments: self.text_map(f, "runnerArguments"),
@@ -1455,6 +1480,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 min_sdk: self.int(f, "minSdk"),
                 build_config: self.constants(f),
                 placeholders: self.placeholders(f),
+                res_values: self.text_map(f, "resValues"),
                 keep_rules: self.items(f, "keepRules").iter().filter_map(keep_rules).collect(),
                 consumer_keep_rules: self.texts(f, "consumerKeepRules"),
                 name,
@@ -1583,6 +1609,7 @@ impl<'e, 'a> Build<'e, 'a> {
                     if self.get(x, "debuggable").is_some() {
                         b.debuggable = self.flag(x, "debuggable");
                     }
+                    if self.get(x, "abiFilters").is_some() { b.abi_filters = self.texts(x, "abiFilters"); }
                     if let Some(level) = self.text(x, "debugSymbolLevel") {
                         if !matches!(level.as_str(), "NONE" | "SYMBOL_TABLE" | "FULL") {
                             self.error(x.0.at, "unknown native debugSymbolLevel", "use NONE, SYMBOL_TABLE or FULL");
@@ -1612,6 +1639,10 @@ impl<'e, 'a> Build<'e, 'a> {
                     }
                     if self.get(x, "fallbacks").is_some() {
                         b.fallbacks = self.texts(x, "fallbacks");
+                    }
+                    for p in self.text_map(x, "resValues") {
+                        b.res_values.retain(|o| o.0 != p.0);
+                        b.res_values.push(p);
                     }
                     for p in self.placeholders(x) {
                         b.placeholders.retain(|o| o.0 != p.0);

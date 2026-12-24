@@ -106,6 +106,7 @@ androidLibrary {
   parcelize {}
   metro { version "1.6.0", options ["interop-include-javax-annotations": "true"] }
   nativeCode { ndk "30.0.16248370", abis ["arm64-v8a"] }
+  resValues ["string/app_label": "Example", "integer/count": "17"]
   manifestPlaceholders [deepLinkHost: "example.com", mapsKey: { localProperty "MAPS_KEY" }]
   sources [main: { assets ["../node_modules/rules/dist"] }]
   dependencies { ksp [:projects.codegen] }
@@ -114,6 +115,7 @@ androidLibrary {
 
 - `viewBinding` writes the same classes as Android's plugin; the version is that of the small library they need.
 - `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. The libraries are packed as CMake made them; Kiln does not strip them.
+- `resValues` declares generated Android resources by type and name. A build type wins over a flavor, and the highest-priority flavor wins over the module default. Only the winning values are read. The importer checks them against Gradle's generation task. It reports unverified keys without printing their values.
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
 - The importer preserves non-default Kotlin module names with `kotlin { moduleName "root:name" }`. Kotlin and KSP both receive that name.
@@ -257,7 +259,7 @@ A library's dex depends on more than its jar: the class changes, the libraries i
 
 The project can select D8, L8 and R8 with `tools { kotlin "2.4.21", androidBuilder "9.5.3" }`. This is the version of Google's Builder artifact. Fresh imports take it from the application's Android plugin. The other Android tools retain their own versions.
 
-Application `keepRules` and library `consumerKeepRules` are collected from the module, the selected flavors and the build type. Manifest placeholders use the build type first, then the highest-priority selected flavor, then the module default. JNI excludes, first matches and ABI filters go in `packaging.nativeLibraries`. Use `packaging { noCompress [".dat"], locales ["fr"] }` for the app's compression and resource filters. A flavor can override the application ID, version and target SDK before suffixes are added. For dependencies specific to one combination, use `variants [demoRelease: { dependencies { implementation [":extra"] } }]`.
+Application `keepRules` and library `consumerKeepRules` are collected from the module, the selected flavors and the build type. Manifest placeholders use the build type first, then the highest-priority selected flavor, then the module default. JNI excludes, first matches and ABI filters go in `packaging.nativeLibraries`. The APK and bundle include the union of those ABI filters and the `abiFilters` lists of the selected flavors and build type. With no filters, they include all ABIs. Use `packaging { noCompress [".dat"], locales ["fr"] }` for the app's compression and resource filters. A flavor can override the application ID, version and target SDK before suffixes are added. For dependencies specific to one combination, use `variants [demoRelease: { dependencies { implementation [":extra"] } }]`.
 
 `kiln build --variant release` makes an app for users. What it needs stands in the build type:
 

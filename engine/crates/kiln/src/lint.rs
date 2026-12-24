@@ -178,6 +178,8 @@ impl Engine {
         for d in self.folders(m, "res") {
             for f in files::list(&d, &|_| true) { item("resource", &f); }
         }
+        let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
+        if generated.is_file() { item(r#"resource generated="true""#, &generated); }
         if m.android.is_some() {
             for set in self.sets(m) {
                 let file = dir.join("src").join(set).join("AndroidManifest.xml");

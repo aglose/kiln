@@ -204,6 +204,9 @@ fn variant_inputs_survive_import() {
     a["resourcePrefix"] = Value::Null;
     a["applicationId"] = json!("org.example.app");
     a["versionCode"] = json!(1);
+    a["resourceValues"] = json!({"string/title":"base", "integer/count":"12"});
+    a["flavors"][0]["resourceValues"] = json!({"string/title":"demo"});
+    a["buildTypes"][1]["resourceValues"] = json!({"string/title":"release"});
     a["keep"] = json!(["/p/shared/common.pro"]);
     a["buildTypes"][1]["unsigned"] = json!(true);
     a["flavors"][0]["applicationId"] = json!("demo.sample");
@@ -221,6 +224,8 @@ fn variant_inputs_survive_import() {
     a["buildTypes"][1]["debugSymbolLevel"] = json!("FULL");
     a["packaging"]["noCompress"] = json!([".dat"]);
     a["packaging"]["abiFilters"] = json!(["arm64-v8a"]);
+    a["flavors"][0]["abiFilters"] = json!(["arm64-v8a", "x86_64"]);
+    a["buildTypes"][1]["abiFilters"] = json!(["x86"]);
     a["packaging"]["locales"] = json!(["fr"]);
     a["flavors"][0]["keep"] = json!(["/p/core/data/demo.pro"]);
     a["flavors"][0]["placeholders"] = json!({"host":{"value":"\"demo.example\""}});
@@ -261,6 +266,14 @@ fn variant_inputs_survive_import() {
             .map(|(k, v)| (k.as_str(), p.outside.text(v).unwrap())).collect();
         assert_eq!(args["common"], "yes");
         assert_eq!(args["flag"], if demo { "custom" } else { "default" });
+        let mut abis = vec!["arm64-v8a"];
+        if variant.build_type == "release" { abis.push("x86"); }
+        if demo { abis.push("x86_64"); }
+        assert_eq!(a.abis_for(&variant), abis);
+        let values = a.res_values_for(&variant);
+        let expected = if variant.build_type == "release" { "release" } else if demo { "demo" } else { "base" };
+        assert_eq!(p.outside.text(values["string/title"]).unwrap(), expected);
+        assert_eq!(p.outside.text(values["integer/count"]).unwrap(), "12");
         let identity = a.identity(&variant, &p.outside).unwrap();
         assert_eq!(identity.0, if demo { "demo.sample" } else { "org.example.app" });
         assert_eq!(identity.1, Some(if demo { 17 } else { 1 }));

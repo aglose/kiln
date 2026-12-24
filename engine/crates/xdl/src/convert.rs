@@ -559,7 +559,7 @@ impl Names<'_> {
         }
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != path.rsplit(':').next()).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
-        for x in ["resValues", "dataBinding", "aidl"] {
+        for x in ["dataBinding", "aidl"] {
             if a["features"][x] == true {
                 note(format!("Kiln does not have the build feature {x} yet"));
             }
@@ -568,6 +568,7 @@ impl Names<'_> {
         if a["features"]["viewBinding"] == true {
             features.insert("viewBinding");
         }
+        text_map("resValues", &a["resourceValues"], &mut f);
         placeholders("", &a["placeholders"], &mut f);
 
         // Constants. What a script adds to the variants alone shows only in the end; it goes to the whole module.
@@ -688,6 +689,8 @@ impl Names<'_> {
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             f.extend(number(x, "minSdk").map(|v| Fact::one(at("minSdk"), v)));
             constants(&at(""), &x["constants"], &mut f);
+            f.extend(list(x, "abiFilters").filter_map(Json::as_str).map(|abi| Fact::of(at("abiFilters"), quote(abi))));
+            text_map(&at("resValues"), &x["resourceValues"], &mut f);
             placeholders(&at(""), &x["placeholders"], &mut f);
             rules(&at(""), x, &mut f);
             flavors.push(name);
@@ -715,6 +718,8 @@ impl Names<'_> {
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             constants(&at(""), &x["constants"], &mut f);
+            f.extend(list(x, "abiFilters").filter_map(Json::as_str).map(|abi| Fact::of(at("abiFilters"), quote(abi))));
+            text_map(&at("resValues"), &x["resourceValues"], &mut f);
             placeholders(&at(""), &x["placeholders"], &mut f);
             rules(&at(""), x, &mut f);
             if x["shrink"] == true {
@@ -866,10 +871,11 @@ impl Names<'_> {
         let p = &a["packaging"];
         if kind == "androidApplication" {
             f.extend(quoted(p, "ndk").map(|v| Fact::one("packaging.nativeLibraries.ndk", v)));
-            for (name, path) in [("noCompress", "noCompress"), ("locales", "locales"), ("abiFilters", "nativeLibraries.abiFilters")] {
+            for (name, path) in [("noCompress", "noCompress"), ("locales", "locales")] {
                 f.extend(list(p, name).filter_map(Json::as_str).map(|x| Fact::of(format!("packaging.{path}"), quote(x))));
             }
         }
+        f.extend(list(p, "abiFilters").filter_map(Json::as_str).map(|abi| Fact::of("packaging.nativeLibraries.abiFilters", quote(abi))));
         for (key, to, own) in [("excludes", "exclude", &EXCLUDES[..]), ("pickFirsts", "pickFirst", &[]), ("merges", "merge", &MERGES)] {
             let more = list(p, key).filter_map(Json::as_str).filter(|x| !own.contains(x));
             f.extend(more.map(|x| Fact::of(format!("packaging.resources.{to}"), quote(x))));
