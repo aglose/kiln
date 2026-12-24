@@ -60,7 +60,7 @@ impl Engine {
     /// Kotlin's description of a jar from outside.
     pub fn library_snapshot(&self, jar: &Path) -> Res<PathBuf> {
         let key = hash([self.content(jar)?, self.tool_sum("kotlin")]);
-        let d = self.shared("snapshots", &key, |d| { let mut m = Msg::step("snapshot"); m.0.extend(self.kotlin_tools()?.0); let a = self.call(m.with("entry", s(jar)).with("to", s(d)))?; let f = PathBuf::from(a.msg.get("file").ok_or("the snapshot step gave no file")?); fs::rename(&f, d.join(format!("{key}.snap"))).map_err(err(&f)) })?;
+        let d = self.shared_step(&format!("{} snapshot", jar.display()), "snapshots", &key, |d| { let mut m = Msg::step("snapshot"); m.0.extend(self.kotlin_tools()?.0); let a = self.call(m.with("entry", s(jar)).with("to", s(d)))?; let f = PathBuf::from(a.msg.get("file").ok_or("the snapshot step gave no file")?); fs::rename(&f, d.join(format!("{key}.snap"))).map_err(err(&f)) })?;
         Ok(d.join(format!("{key}.snap")))
     }
 
@@ -280,7 +280,7 @@ fn hilt_options(m: &Module) -> impl Iterator<Item = (&'static str, &'static str)
 /// `demo` and `debug` to `demoDebug`.
 fn joined<'a>(parts: impl IntoIterator<Item = &'a String>) -> String { parts.into_iter().fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) }) }
 /// The name Kotlin puts into its class files: that of the folder, as in Gradle.
-fn name(m: &Module) -> String { let n = |p: &str| p.rsplit(':').next().unwrap_or(p).to_string(); match &m.tests { None => n(&m.path), Some(t) if m.android.is_some() => n(t), Some(t) => format!("{}_test", n(t)) } }
+pub fn name(m: &Module) -> String { let n = |p: &str| m.kotlin.module_name.clone().unwrap_or_else(|| p.rsplit(':').next().unwrap_or(p).to_string()); match &m.tests { None => n(&m.path), Some(t) if m.android.is_some() => n(t), Some(t) => format!("{}_test", n(t)) } }
 fn jvm(m: &Module) -> String { if m.java <= 8 { format!("1.{}", m.java) } else { m.java.to_string() } }
 fn java_args(m: &Module) -> Vec<String> {
     let v = m.java.to_string(); let mut a: Vec<String> = ["-source", &v, "-target", &v, "-encoding", "UTF-8", "-g", "-nowarn"].iter().map(|x| x.to_string()).collect();

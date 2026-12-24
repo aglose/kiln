@@ -62,9 +62,9 @@ impl Engine {
         let t = Arc::new(android(Table::read(&self.at(&m.path).join("R.txt")))?); self.tables.lock().unwrap().insert(m.path.clone(), t.clone()); Ok(t)
     }
     /// The compiled resources of a library, or nothing if it has none.
-    pub fn library_resources(&self, l: &str) -> Res<Option<PathBuf>> {
-        let l = self.library(l)?; let Some((a, res)) = l.1.as_ref().and_then(|a| Some((a, a.res.as_ref()?))) else { return Ok(None) }; if android(list_res(res))?.is_empty() { return Ok(None); }
-        let key = hash([s(a.dir.file_name().map(Path::new).unwrap()), self.tool_sum("aapt2")]); Ok(Some(self.shared("resources", &key, |d| android(self.aapt()?.compile_aar(res, &d.join("res.zip"))).map(|_| ()))?.join("res.zip")))
+    pub fn library_resources(&self, name: &str) -> Res<Option<PathBuf>> {
+        let l = self.library(name)?; let Some((a, res)) = l.1.as_ref().and_then(|a| Some((a, a.res.as_ref()?))) else { return Ok(None) }; if android(list_res(res))?.is_empty() { return Ok(None); }
+        let key = hash([s(a.dir.file_name().map(Path::new).unwrap()), self.tool_sum("aapt2")]); Ok(Some(self.shared_step(&format!("{name} res"), "resources", &key, |d| android(self.aapt()?.compile_aar(res, &d.join("res.zip"))).map(|_| ()))?.join("res.zip")))
     }
 
     pub fn manifest(&self, m: &Module) -> Res {
@@ -72,8 +72,7 @@ impl Engine {
         let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src"); let app = m.kind == ModuleKind::AndroidApplication; let (id, code, name) = self.app_id(m)?; let mut files = vec![src.join("main/AndroidManifest.xml")];
         let mut q = Msg::step("manifest").with("kind", if app { "application" } else { "library" }).with("namespace", &a.namespace).with("package", if app { &id } else { &a.namespace }).with("main", s(&files[0])).with("out", s(&out)); 
         q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = a.target_sdk { q = q.with("targetSdk", t.to_string()); }
-        let v = self.variant(m); let mut held: BTreeMap<&str, String> = BTreeMap::new(); let fl = v.flavors.iter().rev().filter_map(|n| a.flavors.iter().find(|f| &f.name == n));
-        for (n, x) in a.placeholders.iter().chain(fl.flat_map(|f| &f.placeholders)).chain(a.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.placeholders)) { held.insert(n, self.p.outside.text(x)?); } for (n, x) in held { q = q.with("placeholder", format!("{n}\t{x}")); }
+        for (n, x) in a.placeholders_for(&self.variant(m)) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
         for x in self.sets(m).iter().skip(1).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
             q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(m).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
@@ -150,15 +149,15 @@ impl Engine {
     /// A library's dex files, made once per machine for the same settings.
     pub fn library_dex(&self, app: &Module, l: &str, all: &(Msg, String)) -> Res<Option<PathBuf>> {
         let lib = self.library(l)?; if lib.0.is_empty() { return Ok(None); }
-        self.shared("dex", &hash([&self.sum(l), &all.1]), |d| {
-            let mut q = all.0.clone(); let t = Instant::now(); if app.features.firebase_performance { let (_, libs) = self.parts(app)?; for x in &libs { for j in &self.library(x)?.0 { q = q.with("classpath", s(j)); } } } let big = lib.0.iter().filter_map(|j| fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() > 2_000_000;
-            for j in &lib.0 { q = q.with("in", s(j)); } self.call(q.with("out", s(d)).with("globals", self.globals(app, d)).with("threads", if big { self.threads.to_string() } else { "1".into() }))?; self.worked(&format!("{l} dex"), t, "not yet on this machine"); Ok(())
+        self.shared_step(&format!("{l} dex"), "dex", &hash([&self.sum(l), &all.1]), |d| {
+            let mut q = all.0.clone(); if app.features.firebase_performance { let (_, libs) = self.parts(app)?; for x in &libs { for j in &self.library(x)?.0 { q = q.with("classpath", s(j)); } } } let big = lib.0.iter().filter_map(|j| fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() > 2_000_000;
+            for j in &lib.0 { q = q.with("in", s(j)); } self.call(q.with("out", s(d)).with("globals", self.globals(app, d)).with("threads", if big { self.threads.to_string() } else { "1".into() }))?; Ok(())
         }).map(Some)
     }
     /// The parts of dex that depend only on versions: classes shared by all, and the library that replaces parts of `java.*`.
     pub fn fixed_dex(&self, app: &Module) -> Res<Vec<PathBuf>> {
-        let a = self.a(app)?; let sdk = self.sdk(a.compile_sdk)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared("synthetics", &k, |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))).map(|_| ()))?];
-        if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared("desugaring", &k, |d| { for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))).map(|_| ()) })?); }
+        let a = self.a(app)?; let sdk = self.sdk(a.compile_sdk)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared_step(&format!("{} fixed dex", app.path), "synthetics", &k, |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))).map(|_| ()))?];
+        if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared_step(&format!("{} fixed dex", app.path), "desugaring", &k, |d| { for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))).map(|_| ()) })?); }
         Ok(v)
     }
     /// The project's own classes to dex: only those that changed, then joined to one file per module. `below`: the modules this one uses, directly or not.
@@ -168,13 +167,15 @@ impl Engine {
         if m.path == app.path && hilt && app.features.firebase_performance { q = q.with("together", "true"); }
         // Hilt and Firebase ask for superclasses, also those in other modules.
         let (_, libs) = self.parts(app)?; let looks = hilt || app.features.firebase_performance; let mut k = vec![k]; k.extend(folders.iter().map(|d| s(d)));
-        if looks { k.push(self.hierarchy(below)?); k.extend(libs.iter().map(|l| self.sum(l))); } let r = Rec { key: hash(k), files, ..Default::default() }; let joined = self.debuggable(app); let old = self.rec(&step).filter(|o| o.key == r.key && if joined { out.is_dir() && graph.is_file() } else { each.is_dir() });
+        if looks { k.push(self.hierarchy(below)?); k.extend(libs.iter().map(|l| self.sum(l))); } let r = Rec { key: hash(k), files, ..Default::default() }; let joined = self.debuggable(app);
+        // D8 writes no dependency graph for a module without classes. Only reuse
+        // that state while it stays empty. Adding the first class needs a full run.
+        let old = self.rec(&step).filter(|o| o.key == r.key && each.is_dir() && (!joined || out.is_dir()) &&
+            if o.files.is_empty() { r.files.is_empty() } else { !r.files.is_empty() && (!joined || graph.is_file()) });
         if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
         let why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?;
         // An application for users is made in one piece in the end, so there is nothing to gain from doing single classes, and what they leave behind would stay.
         if let Some(o) = old.as_ref().filter(|_| joined) { for n in o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>() { if o.files.get(n) != r.files.get(n) { q = q.with("changed", n.as_str()); } } } else { remove(&each)?; remove(&graph)?; remove(&out)?; }
-        // The last class of a module is gone.
-        if r.files.is_empty() { remove(&out)?; }
         if looks { for x in below { for d in self.class_folders(x) { q = q.with("classpath", s(&d)); } } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
         for d in &folders { q = q.with("in", s(d)); } fs::create_dir_all(&each).map_err(err(&each))?; if !r.files.is_empty() { self.call(q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2"))?; }
         if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; self.call(q.with("in", s(&each)).with("out", s(&out)))?; }

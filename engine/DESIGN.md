@@ -1,6 +1,6 @@
 # Kiln engine: a build system for Android and Kotlin that does not run Gradle
 
-Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK or as an app bundle for Google Play; tests on a device and lint do not work yet. See [The test that decided](#the-test-that-decided).
+Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK or as an app bundle for Google Play. SDK lint works without Gradle. Device tests still need Gradle. See [The test that decided](#the-test-that-decided).
 
 ## What it is
 
@@ -116,17 +116,18 @@ androidLibrary {
 - `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. The libraries are packed as CMake made them; Kiln does not strip them.
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
-- Gradle names a Kotlin module without Android `root:name` from Kotlin 2.4 on, Kiln calls it `name`. This is visible only in Kotlin's own metadata and in the internal names of `internal` functions.
+- The importer preserves non-default Kotlin module names with `kotlin { moduleName "root:name" }`. Kotlin and KSP both receive that name.
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `test` and `stop` exist; `run` and `why` do not yet. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `test`, `run` and `stop` exist. `why` is still planned. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
 | `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
+| `kiln lint :app --variant demoRelease --vital` | Checks fatal lint issues. Leave out `--vital` for the full lint report. |
 | `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
-| `kiln run :app` | Installs and starts the app |
+| `kiln run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
 | `kiln why :core:data` | Why it was rebuilt, or why it was not: the changed name and who uses it |
 | `kiln show :app` | Every value in effect and the line it comes from |
 | `kiln edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
@@ -253,6 +254,10 @@ A library's dex depends on more than its jar: the class changes, the libraries i
 
 ## Release builds
 
+The project can select D8, L8 and R8 with `tools { kotlin "2.4.21", androidBuilder "9.5.3" }`. This is the version of Google's Builder artifact. Fresh imports take it from the application's Android plugin. The other Android tools retain their own versions.
+
+Application `keepRules` and library `consumerKeepRules` are collected from the module, the selected flavors and the build type. Manifest placeholders use the build type first, then the highest-priority selected flavor, then the module default. JNI excludes and first matches go in `packaging.nativeLibraries`.
+
 `kiln build --variant release` makes an app for users. What it needs stands in the build type:
 
 ```
@@ -290,21 +295,41 @@ buildTypes [
 - **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums, but not which library brought another one along. `bundle { libraries false }` leaves the list out.
 - Names of source files are not in it, not even where Gradle leaves them.
 
-Not there yet: sending `mapping.txt` to Crashlytics (Kiln says so), the extra lines in `mapping.txt` with which the Compose plugin explains stack traces of shrunk composables, taking debug information out of native libraries, and the check `lintVital` that Gradle runs with every release.
+Not there yet: sending `mapping.txt` to Crashlytics (Kiln says so), the extra lines in `mapping.txt` with which the Compose plugin explains stack traces of shrunk composables, and taking debug information out of native libraries.
+
+## Android lint
+
+`kiln lint` builds the selected application's classes and merged manifest, then runs `cmdline-tools/latest/bin/lint` from the Android SDK. The project descriptor in `.kiln/<variant>/<module>/lint/project.xml` lists the variant's Java, Kotlin, resources, manifests, class folders, compile class path and rule jars. It never needs a signing key. `--offline` applies to both dependency resolution and lint. With `checkDependencies`, Kiln checks project dependencies separately.
+
+```
+lint {
+  baseline "lint-baseline.xml"
+  xmlReport true
+  sarifReport true
+  checkReleaseBuilds true
+  checks [:projects.lint-rules]
+}
+```
+
+`baseline` names an existing file relative to the module. A missing file stops the check. `disable`, `warningsAsErrors` and `allowErrors` control reporting and exit status. Kiln includes checks from AARs, JARs and local JVM rule modules with an IssueRegistry service. Reports go beside the descriptor. `--json` gives their paths and the lint output.
+
+`checkReleaseBuilds` follows Gradle on import. For hand-written projects it defaults to false. When enabled, non-debuggable APK and bundle builds run fatal checks before packaging. `kiln lint --vital` runs them separately. These reports use the `lint-vital` folder. The SDK's lint version and model can differ from Gradle's. Compare findings before switching CI.
 
 ## Tests
 
-`kiln test` runs what stands in `src/test` and in the folders of the variant, such as `src/testDebug`, with JUnit 4, Robolectric, Compose, Hilt and Roborazzi if the module uses them. The tests of a module are a module of their own to Kiln, so they take the same steps, and compile only when what they use changed.
+`kiln test` runs what stands in `src/test` and in the folders of the variant, such as `src/testDebug`, with JUnit 4, JUnit Platform, Robolectric, Compose, Hilt and Roborazzi if the module uses them. The tests of a module are a module of their own to Kiln, so they take the same steps, and compile only when what they use changed.
 
 - **What a module says**: libraries in `testDependencies { unit { … } }`, and in `testing { unit { … } }` whether tests see resources (`includeAndroidResources`), `returnDefaultValues`, `heap`, `jvmArguments`, `systemProperties`. `--define roborazzi.test.record=true` sets a property for one run.
-- **One process for each module**, side by side as far as cores and a third of the machine's memory allow. Nothing is shared between modules, as in Gradle.
+- **Test processes** run side by side as far as cores and a third of the machine's memory allow. Each module gets its own JVM by default. `testing { unit { forkEvery 100 } }` starts another after every 100 test classes. JUnit Platform first discovers top-level classes so nested and dynamic tests stay with their parent. A runner with non-class containers cannot use this batching mode.
 - **Only Java's fast compiler** runs in these processes. They live for seconds, and the thorough one took a third of the processor time and gave nothing back. `jvmArguments ["-XX:TieredStopAtLevel=4"]` brings it back for a module that computes a lot.
 - **Not run again**: a module whose tests passed, if its classes, libraries, resources, options and the files beside its tests are the same. Tests that failed always run again. A test that reads anything else, such as the clock, the network or a file elsewhere, needs `--again`.
 - Each process gets an empty folder for temporary files, and Kiln removes it. The results are also written as JUnit XML, in `.kiln/<variant>/<module>@test/results`.
 
 Checked with Now in Android: the same 173 tests as Gradle, by name, with the same result for each, including three comparisons of screenshots that fail on this machine with both. Class paths, their order and the manifests of the tests are Gradle's.
 
-Not there yet: JUnit 5 (Kiln finds none of these tests and still reports success), tests in `src/testFixtures`, a report as a page, projects without an application. Robolectric still downloads its Android files by itself.
+`testing { unit { junitPlatform true } }` uses the project's JUnit Platform launcher and engines. Kiln imports Gradle's choice and also detects Jupiter dependencies. Put `junit-platform-launcher` and `junit-jupiter-engine` on the test runtime class path, plus `junit-vintage-engine` when JUnit 4 is present. Missing required engines stop the run. The mixed suite in CI exercises a failing nested Jupiter test alongside passing JUnit 4 tests, XML output and method selection.
+
+Not there yet: tests in `src/testFixtures`, a report as a page, projects without an application. Robolectric still downloads its Android files by itself.
 
 ## Moving over
 
@@ -312,7 +337,7 @@ Not there yet: JUnit 5 (Kiln finds none of these tests and still reports success
 
 It is one command, and Gradle has nothing to do afterwards. The small app took 12 s, Now in Android with its 36 build files 31 s, almost all of it Gradle. No file was touched by hand; the app built from these files is byte for byte the one built from the files that were moved with care before. A constant whose value stands in no build file may be a secret, so only its name is written.
 
-During a trial, one side should be the truth. This is a plan; neither mode exists yet, and today nothing notices when Gradle's files change after the import:
+An incomplete comparison blocks building, testing, installing and relocking until the import succeeds or the differences are explicitly accepted. Subsequent builds and tests warn when the selected variant differs or common Gradle inputs change. They do not start Gradle. Two more complete modes are still planned.
 
 - **Follow**: Gradle is. `kiln.xdl` and `kiln.lock` would be generated and carry a hash of Gradle's files. If those change, Kiln would import again or stop, and never build from an old copy. `kiln edit` would refuse and name the Gradle file.
 - **Lead**: `kiln.xdl` is. For Android Studio, a command `kiln studio` could write a small Gradle project with only modules, source folders and libraries. It does not exist yet; Compose Preview is the doubtful part.
@@ -323,7 +348,7 @@ Now in Android's demo debug app without Gradle: at least 70% of the time on the 
 
 It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Since then Kiln also finds the libraries itself.
 
-DuckDuckGo, with 214 modules, builds too (one debug variant). What is missing before Kiln can replace Gradle, and where it is slower, is in [GAPS.md](GAPS.md).
+DuckDuckGo's `playDebug` variant built after accepting the reported differences in a temporary copy. Both Kiln's and Gradle's APKs reached onboarding on Android 14. [GAPS.md](GAPS.md) describes the differences, the untested variants and where Kiln is slower.
 
 ## Known hard parts
 

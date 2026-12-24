@@ -1,0 +1,207 @@
+//! Run SDK lint on the selected variant without asking Gradle for a lint model.
+use crate::{build::Plan, engine::{android, Engine, Res}, files::{self, err}, sched::{self, Limits}, server::Out, How};
+use kiln_android::zip::{self, Archive};
+use kiln_xdl::project::{Module, ModuleKind, On};
+use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBuf}, process::Command, sync::Arc};
+
+pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out) -> Res {
+    let _guard = crate::alone(root, out)?;
+    let mut p = crate::load(root)?;
+    let (name, variant) = crate::choose(&p, module, how)?;
+    let lock = crate::locked(root, &mut p, &name, &variant.name, how, out)?;
+    let notes = crate::moving::warnings(&p, &lock, &variant.name)?;
+    let e = Engine::open(p, lock, variant, &name, Arc::new(files::Store::open()))?;
+    e.notes.lock().unwrap().extend(notes);
+    let app = e.module(&name)?;
+    let reports = analyze(&e, app, vital, how.offline)?;
+    let ok = reports.iter().all(|r| r["ok"] == true);
+    let notes = e.notes.lock().unwrap();
+    if how.json {
+        out('o', &serde_json::json!({"ok":ok, "vital":vital, "reports":reports, "warnings":*notes}).to_string());
+    } else {
+        for note in notes.iter() { out('o', &format!("warning: {note}")); }
+        for r in reports { out('o', &format!("{}\n{}", r["module"].as_str().unwrap(), r["text"].as_str().unwrap())); }
+    }
+    if ok { Ok(()) } else { Err(String::new()) }
+}
+
+pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
+    if !app.lint.check_release_builds || e.debuggable(app) { return Ok(()); }
+    let mut errors = vec![];
+    for r in analyze(e, app, true, offline)? {
+        let text = r["text"].as_str().unwrap().trim();
+        if r["ok"] != true { errors.push(format!("{}: {text}", r["module"].as_str().unwrap())); }
+        else if !text.is_empty() && !text.starts_with("No errors or warnings") { e.notes.lock().unwrap().insert(text.into()); }
+    }
+    if errors.is_empty() { Ok(()) } else { Err(format!("fatal lint checks failed:\n{}", errors.join("\n"))) }
+}
+
+fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serde_json::Value>> {
+    let sdk = e.sdk_root()?;
+    let tool = sdk.join("cmdline-tools/latest/bin/lint");
+    if !tool.is_file() { return Err(format!("{} is missing. Install cmdline-tools;latest with sdkmanager", tool.display())); }
+    let (used, _) = e.parts(app)?;
+    let mut targets = vec![app];
+    if app.lint.check_dependencies { targets.extend(&used); }
+    let mut rules = BTreeSet::new();
+    for m in &targets {
+        for c in &m.lint.checks {
+            if let On::Module(n) = c { rules.insert(n.as_str()); }
+            if let On::Platform(_) = c { return Err(format!("{}: a platform cannot provide lint checks", m.path)); }
+        }
+    }
+    for m in &used { if let Some(n) = &m.lint.publish { rules.insert(n); } }
+    let mut roots = vec![app];
+    for n in rules {
+        let m = e.module(n)?;
+        if m.kind != ModuleKind::JvmLibrary { return Err(format!("{n}: lint checks need a JVM library")); }
+        roots.push(m);
+    }
+    e.fetch(&roots, offline)?;
+    crate::solve::fetch(&e.p, &e.lock, targets.iter().flat_map(|m| e.libs("lint", m).iter().map(String::as_str)), &e.store, offline)?;
+    roots.extend(used);
+    e.prepare_lint(app, &roots)?;
+    targets.into_iter().map(|m| e.check_lint(m, &tool, &sdk, vital, offline)).collect()
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
+}
+
+impl Engine {
+    // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
+    fn prepare_lint(&self, app: &Module, roots: &[&Module]) -> Res {
+        let all = self.needed(roots)?;
+        let manifests: BTreeSet<_> = self.parts(app)?.0.iter().map(|m| m.path.as_str()).collect();
+        let mut plan = Plan::default();
+        self.compile_steps(&mut plan, &all, &manifests)?;
+        plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
+            0.5, 50, || self.manifest(app));
+        let result = sched::run(&plan.steps, &Limits { at_once: self.threads, memory: 2600 }, false, |i| (plan.run[i])());
+        let moved = self.drop_moved();
+        self.save()?;
+        if !moved.is_empty() { return Err("sources changed during compilation. Run lint again".into()); }
+        match result {
+            Ok(_) => Ok(()),
+            Err(sched::Error::Cycle(c)) => Err(format!("lint dependencies form a cycle: {}", c.join(", "))),
+            Err(sched::Error::Failed(l)) => Err(l.into_iter().map(|(i, s)| format!("{}: {s}", plan.steps[i].name)).collect::<Vec<_>>().join("\n")),
+        }
+    }
+
+    fn lint_jar(&self, name: &str) -> Res<PathBuf> {
+        let m = self.module(name)?;
+        let jar = self.at(name).join("lint-checks.jar");
+        let mut entries = BTreeMap::new();
+        for dir in self.class_folders(m).into_iter().chain(self.folders(m, "resources")) {
+            for f in files::list(&dir, &|_| true) {
+                let key = files::below(&f, &dir);
+                if entries.insert(key.clone(), fs::read(&f).map_err(err(&f))?).is_some() {
+                    return Err(format!("{name}: duplicate lint jar entry {key}"));
+                }
+            }
+        }
+        if !entries.contains_key("META-INF/services/com.android.tools.lint.client.api.IssueRegistry") {
+            return Err(format!("{name}: missing IssueRegistry service in src/main/resources/META-INF/services"));
+        }
+        files::put(&jar, &android(zip::stored(&entries.into_iter().collect::<Vec<_>>()))?)?;
+        Ok(jar)
+    }
+
+    fn lint_checks(&self, m: &Module) -> Res<BTreeSet<PathBuf>> {
+        let mut jars = BTreeSet::new();
+        for c in &m.lint.checks {
+            match c {
+                On::File(f) => { jars.insert(self.p.root.join(&m.dir).join(f)); }
+                On::Module(n) => { jars.insert(self.lint_jar(n)?); }
+                On::Library(_) if self.libs("lint", m).is_empty() => return Err(format!("{}: missing lint checks in kiln.lock", m.path)),
+                _ => {}
+            }
+        }
+        for n in self.libs("lint", m) { jars.extend(self.lock.files(n, &self.store)?); }
+        // An AAR can carry rules only for consumers. Extract these separately so existing
+        // cached library directories stay usable. Never add lint.jar to the app's class path.
+        for n in self.libs("compile", m) {
+            if n.starts_with(':') {
+                if let Some(p) = &self.module(n)?.lint.publish { jars.insert(self.lint_jar(p)?); }
+                continue;
+            }
+            let paths = if let Some(f) = n.strip_prefix("./") { vec![self.p.root.join(f)] } else { self.lock.files(n, &self.store)? };
+            for f in paths.iter().filter(|f| f.extension().is_some_and(|x| x == "aar")) {
+                let zip = android(Archive::open(f))?;
+                if let Some(e) = zip.find("lint.jar") {
+                    let jar = self.dir.join("lint-checks").join(format!("{}.jar", self.sum(n)));
+                    files::put(&jar, &android(zip.read(e))?)?;
+                    jars.insert(jar);
+                }
+            }
+        }
+        for jar in &jars {
+            if !jar.is_file() || !jar.extension().is_some_and(|x| x == "jar") {
+                return Err(format!("lint needs a JAR file: {}", jar.display()));
+            }
+        }
+        Ok(jars)
+    }
+
+    fn check_lint(&self, m: &Module, tool: &Path, sdk: &Path, vital: bool, offline: bool) -> Res<serde_json::Value> {
+        let dir = self.p.root.join(&m.dir);
+        let at = self.at(&m.path);
+        let out = at.join(if vital { "lint-vital" } else { "lint" });
+        let model = out.join("project.xml");
+        let path = |p: &Path| escape(&p.to_string_lossy());
+        let mut xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n", path(&self.p.root), path(sdk));
+        write!(xml, "<module name=\"{}\" dir=\"{}\" android=\"{}\" library=\"{}\"", escape(&m.path), path(&dir), m.android.is_some(), m.kind != ModuleKind::AndroidApplication).unwrap();
+        if let Some(a) = &m.android { write!(xml, " compile-sdk-version=\"{}\"", a.compile_sdk).unwrap(); }
+        xml.push_str(">\n");
+        let mut item = |kind: &str, f: &Path| {
+            let attr = if f.is_dir() { "dir" } else { "file" };
+            writeln!(xml, "<{kind} {attr}=\"{}\"/>", path(f)).unwrap();
+        };
+        for kind in ["java", "kotlin", "res"] {
+            // The CLI project descriptor takes individual files. Passing only the
+            // res directory silently omits layout checks on some SDK versions.
+            for d in self.folders(m, kind) {
+                let resource = kind == "res";
+                for f in files::list(&d, &|n| resource || n.ends_with(".kt") || n.ends_with(".java")) {
+                    item(if resource { "resource" } else { "src" }, &f);
+                }
+            }
+        }
+        if m.android.is_some() {
+            for set in self.sets(m) {
+                let file = dir.join("src").join(set).join("AndroidManifest.xml");
+                if file.is_file() { item("manifest", &file); }
+            }
+            item("merged-manifest", &at.join("AndroidManifest.xml"));
+        }
+        for d in self.class_folders(m) { item("classes", &d); }
+        for j in self.class_path(m, "compile")?.jars { item("classpath", &j); }
+        for jar in self.lint_checks(m)? { item("lint-checks", &jar); }
+        xml.push_str("</module>\n</project>\n");
+        files::put(&model, xml.as_bytes())?;
+        let mut cmd = Command::new(tool);
+        cmd.current_dir(&dir).env("JAVA_HOME", &self.java).args(["--quiet", "--text", "stdout", "--sdk-home"]).arg(sdk).arg("--project").arg(&model);
+        let l = &m.lint;
+        if offline { cmd.arg("--offline"); }
+        if vital { cmd.arg("--fatalOnly"); }
+        if !l.allow_errors { cmd.arg("--exitcode"); }
+        if l.warnings_as_errors { cmd.arg("-Werror"); }
+        if !l.disable.is_empty() { cmd.arg("--disable").arg(l.disable.join(",")); }
+        if let Some(f) = &l.baseline {
+            let file = dir.join(f);
+            if !file.is_file() { return Err(format!("lint baseline is missing: {}", file.display())); }
+            cmd.arg("--baseline").arg(file);
+        }
+        let mut reports = vec![];
+        for (enabled, format) in [(l.xml_report, "xml"), (l.sarif_report, "sarif")] {
+            let file = out.join(format!("results.{format}"));
+            files::remove(&file)?;
+            if enabled { cmd.arg(format!("--{format}")).arg(&file); reports.push(file); }
+        }
+        let r = cmd.output().map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
+        let text = format!("{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
+        if r.status.success() && reports.iter().any(|p| !p.is_file()) { return Err(format!("{}: lint did not write its report: {text}", m.path)); }
+        reports.retain(|p| p.is_file());
+        Ok(serde_json::json!({"module":m.path, "ok":r.status.success(), "text":text, "files":reports}))
+    }
+}

@@ -101,6 +101,12 @@ impl Lock {
         let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", VERSIONS.iter().find(|x| x.0 == "{agp}").unwrap().1.into())); }
         let mut want: Vec<(String, Vec<String>)> = vec![];
         for (tool, parts) in TOOLS {
+            if *tool == "d8" {
+                if let Some(version) = &p.android_builder {
+                    want.push((tool.to_string(), vec![format!("com.android.tools.build:builder:{version}")]));
+                    continue;
+                }
+            }
             let all: Vec<(String, bool)> = parts.iter().map(|w| { let (w, may) = w.strip_suffix('?').map_or((*w, false), |w| (w, true)); (v.iter().fold(w.to_string(), |n, (k, v)| n.replace(k, v)), may) }).collect();
             if all.iter().any(|(n, may)| n.contains('{') && !may) || *tool == "transform" && !v.iter().any(|x| x.0 == "{hilt}" || x.0 == "{perf}") { continue; } want.push((tool.to_string(), all.into_iter().map(|x| x.0).filter(|n| !n.contains('{')).collect()));
         }
@@ -158,11 +164,12 @@ pub fn agent(m: &Module, build_type: &str) -> Option<String> { m.features.covera
 pub fn for_users(m: &Module, variant: &str) -> bool { m.variants().into_iter().find(|v| v.name == variant).and_then(|v| m.android.as_ref()?.build_types.iter().find(|b| b.name == v.build_type)).is_some_and(|b| !b.debuggable || b.minify.is_some()) }
 fn short(l: &[String]) -> String { blake3::hash(l.join("\n").as_bytes()).to_hex()[..16].to_string() }
 /// What counts for all modules. A new Kiln with other tools counts too.
-fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); short(&[format!("{:?} {:?} {r:?} {:?} {:?} {:?} {VERSIONS:?} {AAPT2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]) }
+fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {VERSIONS:?} {AAPT2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned()); short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {:?} {}", d.scope, d.configuration(), d.on, d.exclude, d.transitive)).collect();
     if let Some(a) = &m.android { l.push(format!("{:?} {:?} {:?}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>())); for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); } } else { l.push(m.java.to_string()); }
+    if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
     let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
 }
 

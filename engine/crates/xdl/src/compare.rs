@@ -52,6 +52,13 @@ pub fn compare(model: &Json, p: &Project) -> Vec<Line> {
     out
 }
 
+/// Compare a single module without re-comparing its already resolved class paths.
+pub fn settings(t: &Json, p: &Project, m: &Module) -> Vec<Line> {
+    let mut c = Compare { p, m, out: vec![] };
+    c.settings(t);
+    c.out
+}
+
 fn texts(v: &Json) -> Vec<String> {
     v.as_array().into_iter().flatten().filter_map(Json::as_str).map(String::from).collect()
 }
@@ -185,7 +192,7 @@ impl Compare<'_> {
             let theirs = tasks["ksp"]["options"].as_object().into_iter().flatten().map(|(k, v)| {
                 let v = v.as_str().unwrap_or_default();
                 // Only the end of a path is the same on two machines.
-                let v = v.rfind(&format!("/{root}/")).map_or(v, |i| &v[i + 1..]);
+                let v = if k == "room.internal.schemaInput" { v.rfind(&format!("/{root}/")).map_or(v, |i| &v[i + 1..]) } else { v };
                 format!("{k}={v}")
             });
             self.sets("processor option", theirs.collect(), ours, |v, _| if v.starts_with("room.internal.schemaOutput") { "a folder for Gradle's intermediate files" } else { "" });

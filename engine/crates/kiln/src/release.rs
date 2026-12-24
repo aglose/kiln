@@ -20,9 +20,9 @@ impl Engine {
 
     /// All rules about what R8 must keep: of the application, of its modules and libraries, and of the resources.
     fn keep_rules(&self, app: &Module) -> Res<Vec<Named>> {
-        let a = self.a(app)?; let t = self.variant(app).build_type; let mut out: Vec<Named> = vec![]; let read = |f: &Path| fs::read_to_string(f).map_err(err(f)); let tool = self.tool("android")?;
+        let a = self.a(app)?; let variant = self.variant(app); let mut out: Vec<Named> = vec![]; let read = |f: &Path| fs::read_to_string(f).map_err(err(f)); let tool = self.tool("android")?;
         let part = |n: &str| -> Res<String> { let b = android(Archive::open(&tool[0]).and_then(|z| z.read_name(&format!("com/android/build/gradle/{n}.txt"))))?.ok_or_else(|| format!("{} has no {n}.txt", tool[0].display()))?; String::from_utf8(b).map_err(|e| e.to_string()) };
-        for k in a.build_types.iter().filter(|b| b.name == t).flat_map(|b| &b.keep_rules) {
+        for k in a.rules_for(&variant) {
             out.push(match k {
                 KeepRules::File(f) => (format!("{}/{f}", app.dir), read(&self.p.root.join(&app.dir).join(f))?),
                 KeepRules::Sdk(n) => (n.to_string(), [part("proguard-header")?, if n.contains("optimize") { part("proguard-optimizations")? } else { "-dontoptimize\n".into() }, part("proguard-common")?].join("\n")),
@@ -30,7 +30,7 @@ impl Engine {
         }
         let r8 = self.r8_version()?; for n in self.libs("runtime", app) {
             if n.starts_with(':') {
-                let m = self.module(n)?; let d = self.p.root.join(&m.dir); let mut files: Vec<PathBuf> = m.android.iter().flat_map(|a| &a.consumer_keep_rules).map(|f| d.join(f)).collect(); for d in self.folders(m, "keepRules") { files.extend(list(&d, &|_| true)); } files.extend(self.made_rules(m));
+                let m = self.module(n)?; let d = self.p.root.join(&m.dir); let variant = self.variant(m); let mut files: Vec<PathBuf> = m.android.iter().flat_map(|a| a.consumer_rules_for(&variant)).map(|f| d.join(f)).collect(); for d in self.folders(m, "keepRules") { files.extend(list(&d, &|_| true)); } files.extend(self.made_rules(m));
                 for f in files { let place = s(f.strip_prefix(&self.p.root).unwrap_or(&f)); let t = read(&f)?; let c = no_globals(&t); if c != t { self.notes.lock().unwrap().insert(format!("{place}: rules that would change the whole application are left out, as in every library")); } out.push((place, c)); } continue;
             }
             let l = self.library(n)?; let aar = l.1.as_ref(); let own = aar.and_then(|a| a.proguard.as_ref()).map(|f| fs::read(f).map_err(err(f))).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());

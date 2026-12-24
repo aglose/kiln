@@ -3,7 +3,7 @@
 //! Kiln does not have a word for everything Android's plugin can do. That is no harm as long as nobody finds out from a wrong app: `kiln import` lists every such place.
 use crate::compile::java_text;
 use kiln_xdl::convert::NATIVE;
-use kiln_xdl::project::{ConstantValue, Module, ModuleKind, Project};
+use kiln_xdl::project::{ConstantValue, KeepRules, Module, ModuleKind, Project, Variant};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
@@ -12,14 +12,25 @@ pub const PLUGIN: &str = kiln_xdl::project::ANDROID_PLUGIN;
 
 pub fn find(model: &Value, p: &Project) -> Vec<String> {
     let mut out = vec![]; let root = model["root"].as_str().unwrap_or(""); let mut plugins: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for u in kiln_xdl::convert::unknown_plugins(model) { plugins.entry(u).or_default().push(":"); }
     for x in model["modules"].as_array().into_iter().flatten() {
-        let path = x["path"].as_str().unwrap_or(""); let Some(m) = p.module(path) else { continue }; for u in kiln_xdl::convert::unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
-        let mut l = vec![]; if m.kind != ModuleKind::AndroidTest { module(x, m, p, root, &mut l); } out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
+        let path = x["path"].as_str().unwrap_or(""); for u in kiln_xdl::convert::unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
+        let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
+        let mut l = vec![]; settings(x, m, p, &mut l); if m.kind != ModuleKind::AndroidTest { module(x, m, p, root, &mut l); } out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         if let Some(v) = x["agp"].as_str().filter(|v| *v != PLUGIN && m.kind == ModuleKind::AndroidApplication) { out.push(format!("Kiln follows version {PLUGIN} of the Android plugin, and the project uses {v}")); }
     }
     out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); out
 }
 fn words(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
+fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
+    let generated = base.join("build/generated");
+    d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
+        || d.starts_with(generated.join("data_binding_base_class_source_out")) && m.features.view_binding.is_some()
+        || d.starts_with(generated.join("ksp")) && x["processors"].as_array().is_some_and(|l| !l.is_empty())
+        || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
+        || d.starts_with(generated.join("res/google-services")) && m.features.google_services
+}
+
 fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     let (a, e) = (&x["android"], &x["effective"]);
     // Folders with sources in places Kiln does not look at.
@@ -29,10 +40,26 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
         if kind == "manifest" { if let Some(f) = dirs.as_str().filter(|f| Path::new(f).is_file() && Path::new(f) != base.join("src").join(s).join("AndroidManifest.xml")) { odd.insert(f.to_string()); } continue; }
         let usual: Vec<_> = match kind.as_str() { "jni" => vec!["jniLibs"], "java" | "kotlin" => vec!["java", "kotlin"], k => vec![k] }.iter().map(|k| base.join("src").join(s).join(k)).collect();
         for d in words(dirs) { let d = Path::new(d); let k = match kind.as_str() { "jni" => "jniLibs", "java" => "kotlin", k => k }; if m.sources.iter().filter(|x| x.0 == *s).flat_map(|x| &x.1).any(|x| x.0 == k && crate::files::plain(&base.join(&x.1)) == crate::files::plain(d)) { continue; } // Kiln runs protoc itself.
-            if m.features.protobuf.is_some() && d.starts_with(base.join("build/generated/sources/proto")) { continue; }
-            if !usual.iter().any(|u| u == d) && holds_files(d) { odd.insert(d.to_string_lossy().into_owned()); } }
+            if generated(x, m, &base, d) { continue; }
+            if !usual.iter().any(|u| u == d) && (d.starts_with(base.join("build")) || holds_files(d)) { odd.insert(d.to_string_lossy().into_owned()); } }
     } }
-    for d in odd { out.push(format!("it takes sources from {}, and Kiln only from src/<name>/<kind>", d.strip_prefix(root).unwrap_or(&d).trim_start_matches('/'))); }
+    // The Variant API adds directories outside sourceSets, often before they exist.
+    // Only skip outputs of generators that Kiln actually runs itself.
+    for (kind, dirs) in x["variantSources"].as_object().into_iter().flatten() {
+        let k = if kind == "java" { "kotlin" } else { kind.as_str() };
+        for dir in words(dirs) {
+            let d = Path::new(dir);
+            if all.iter().any(|set| {
+                let usual = base.join("src").join(set);
+                d == usual.join(k) || k == "kotlin" && d == usual.join("java")
+                    || m.sources.iter().filter(|s| s.0 == *set).flat_map(|s| &s.1)
+                        .any(|(name, path)| *name == k && crate::files::plain(&base.join(path)) == crate::files::plain(d))
+            }) { continue; }
+            if generated(x, m, &base, d) { continue; }
+            odd.insert(dir.to_string());
+        }
+    }
+    for d in odd { out.push(format!("Gradle adds a source or generated directory that Kiln does not supply: {}", d.strip_prefix(root).unwrap_or(&d).trim_start_matches('/'))); }
     let declared = |n: &dyn Fn(&str) -> bool| x["declared"].as_object().into_iter().flatten().any(|(c, l)| n(c) && l.as_array().is_some_and(|l| !l.is_empty()));
     if declared(&|c| c == "kapt" || c.starts_with("kapt")) { out.push("kapt is not supported; many generators have a version for KSP".into()); }
     if declared(&|c| c == "annotationProcessor" || (c.ends_with("AnnotationProcessor") && !c.to_lowercase().contains("test"))) { out.push("annotation processors for Java are not supported".into()); }
@@ -46,8 +73,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     match (&m.features.native_code, e["native"].as_array().is_some_and(|l| !l.is_empty())) {
         (Some(n), true) => { let c = &e["cmake"]; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; if c["ndk"] != n.ndk.as_str() || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push("CMake gets other settings from Gradle than nativeCode says".into()); } }
         (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
-    let mine: BTreeSet<&str> = k.placeholders.iter().chain(flavors.iter().flat_map(|f| &f.placeholders)).chain(bt.iter().flat_map(|b| &b.placeholders)).map(|x| x.0.as_str()).collect();
-    let l: Vec<&str> = words(&e["placeholders"]).into_iter().filter(|n| !mine.contains(n)).collect(); if !l.is_empty() { out.push(format!("Gradle fills these placeholders in the manifest, and the build files do not: {}", l.join(", "))); }
+    variant_settings(x, m, p, &v, &base, out);
     if (a["features"]["viewBinding"] == true) != m.features.view_binding.is_some() { out.push("viewBinding is on in only one of Gradle and the build files".into()); }
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
@@ -70,6 +96,139 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
         if k.build_config.is_none() { out.push("Gradle gives it a class BuildConfig, and the build files do not".into()); }
     }
 }
+/// Only report names. Arguments, properties, aliases and placeholder values can be private.
+fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
+    let (a, tasks, run) = (&x["android"], &x["tasks"], &x["testRun"]);
+    for work in words(&x["extraWork"]) {
+        out.push(format!("Kiln cannot verify Gradle's {work}"));
+    }
+    let mut different = BTreeSet::new();
+    if x["kind"].is_string() {
+        for line in kiln_xdl::compare::settings(x, p, m) {
+            if line.same() || !line.reason.is_empty() { continue; }
+            // App identity and the selected build type are checked after combining flavors below.
+            if matches!(line.what.as_str(), "applicationId" | "versionCode" | "versionName" | "minSdk" | "targetSdk" | "build type" | "BuildConfig") { continue; }
+            if line.what.starts_with("java ") && tasks["java"].is_null() { continue; }
+            different.insert(line.what);
+        }
+    }
+    let mut check = |name: &str, differs: bool| { if differs { different.insert(name.to_string()); } };
+    let java = &tasks["java"]; let kt = &tasks["kotlin"];
+    for (name, v) in [("java source", &java["source"]), ("java target", &java["target"]), ("kotlin jvmTarget", &kt["jvmTarget"])] {
+        check(name, v.as_str().is_some_and(|v| v.trim_start_matches("1.") != m.java.to_string()));
+    }
+    check("Java release", !java["release"].is_null());
+    check("Java compiler arguments", words(&java["args"]).iter().any(|a| !(m.android.is_some() && *a == "-XDstringConcat=inline")));
+    if java["sameJdk"] == false {
+        out.push(format!("Gradle uses a separate Java toolchain (JDK {}), Kiln uses JAVA_HOME", java["toolchain"]));
+    }
+    check("Kotlin moduleName", kt["moduleName"].as_str().is_some_and(|n| n != crate::compile::name(m)));
+    check("Kotlin languageVersion", kt["language"].as_str().is_some_and(|v| Some(v) != p.kotlin_version.rsplit_once('.').map(|x| x.0)));
+    check("Kotlin progressive", kt["progressive"] == true);
+    check("Kotlin jvmDefault", kt["jvmDefault"].as_str().is_some_and(|v| !v.eq_ignore_ascii_case("enable")));
+    check("Kotlin warningsAsErrors", kt["warningsAsErrors"].as_bool().is_some_and(|v| m.kotlin.warnings_as_errors.as_ref().map_or(Ok(false), |g| p.outside.switch(g)) != Ok(v)));
+    for option in words(&kt["pluginOptions"]) {
+        if let Some(o) = option.strip_prefix("androidx.compose.compiler.plugins.kotlin:") {
+            check("Compose compiler options", !matches!(o, "sourceInformation=true" | "traceMarkersEnabled=true") && !o.starts_with("stabilityConfigurationPath="));
+        } else if !option.starts_with("dev.zacsweers.metro.compiler:") {
+            check("Kotlin compiler plugin options", true);
+        }
+    }
+    for jar in words(&kt["pluginJars"]) {
+        let name = jar.rsplit('/').next().unwrap_or(jar);
+        let known = ["kotlin-stdlib-", "kotlin-reflect-", "kotlin-script-runtime-", "kotlin-scripting-", "kotlin-daemon-", "kotlin-compiler-embeddable-", "kotlin-build-tools-", "kotlinx-coroutines-", "annotations-", "symbol-processing-api-"].iter().any(|prefix| name.starts_with(prefix))
+            || m.features.compose.is_some() && name.starts_with("kotlin-compose-compiler-plugin-")
+            || m.features.kotlin_serialization && name.starts_with("kotlin-serialization-compiler-plugin-")
+            || m.features.parcelize && name.starts_with("kotlin-parcelize-compiler-")
+            || m.features.metro.as_ref().is_some_and(|v| name == format!("compiler-{}.jar", v.version));
+        check("Kotlin compiler plugins", !known);
+    }
+    let t = &m.testing;
+    for (name, g, ours) in [("includeAndroidResources", &a["tests"]["resources"], t.include_android_resources),
+        ("returnDefaultValues", &a["tests"]["defaults"], t.return_default_values), ("JUnit Platform", &run["platform"], t.junit_platform)] {
+        check(name, g.as_bool().is_some_and(|v| v != ours));
+    }
+    if run.is_object() {
+        check("test heap", run["heap"].as_str().unwrap_or("512m") != t.heap.as_deref().unwrap_or("512m"));
+        check("test JVM arguments", words(&run["arguments"]).into_iter().filter(|a| !a.starts_with("--add-opens=java.base/java.io=")).ne(t.jvm_arguments.iter().map(String::as_str)));
+        let props = run["properties"].as_object();
+        check("test system properties", props.map_or(0, |p| p.len()) != t.system_properties.len() || t.system_properties.iter().any(|(k,v)| run["properties"][k] != *v));
+        for name in ["filters", "categories", "environmentChanged"] { check(&format!("test {name}"), run[name] == true); }
+        check("test forkEvery", run["forkEvery"].as_u64().unwrap_or(0) != t.fork_every as u64);
+        if run["platform"] == true && !x["testRuntime"].as_array().into_iter().flatten().any(|l| l["lib"].as_str().is_some_and(|v| v.starts_with("org.junit.platform:junit-platform-launcher:"))) {
+            out.push("JUnit Platform needs junit-platform-launcher on the test runtime class path".into());
+        }
+    }
+    if let Some(k) = &m.android {
+        let lint = &a["lint"];
+        if lint.is_object() {
+            check("lint baseline", lint["baseline"].as_str() != m.lint.baseline.as_deref());
+            check("lint disable", lint["disable"].is_array() && words(&lint["disable"]).into_iter().collect::<BTreeSet<_>>() != m.lint.disable.iter().map(String::as_str).collect());
+            for (name, value) in [("release", m.lint.check_release_builds), ("dependencies", m.lint.check_dependencies), ("warningsAsErrors", m.lint.warnings_as_errors), ("abortOnError", !m.lint.allow_errors)] {
+                check(&format!("lint {name}"), lint[name].as_bool().is_some_and(|x| x != value));
+            }
+        }
+        check("compileSdk", a["compileSdk"].as_i64().is_some_and(|v| v != k.compile_sdk));
+        if m.kind == ModuleKind::AndroidApplication {
+            check("D8/R8 builder version", x["agp"].as_str().is_some_and(|v| v != p.android_builder.as_deref().unwrap_or(PLUGIN)) && p.android_builder.is_some());
+        }
+        check("desugaring", a["desugar"].as_bool().is_some_and(|v| v != k.desugaring.is_some()));
+        let pack = &a["packaging"];
+        for (n, ours) in [("jniExcludes", &k.packaging.native_excludes), ("jniPickFirsts", &k.packaging.native_pick_first)] {
+            check(n, pack[n].is_array() && words(&pack[n]) != *ours);
+        }
+        check("keepDebugSymbols (Kiln keeps all native debug symbols)", !words(&pack["keepDebugSymbols"]).is_empty());
+    }
+    if !different.is_empty() { out.push(format!("these settings differ or are unsupported: {}", different.into_iter().collect::<Vec<_>>().join(", "))); }
+}
+
+fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path, out: &mut Vec<String>) {
+    let (a, e) = (&x["android"], &x["effective"]);
+    let k = m.android.as_ref().unwrap();
+    let bt = k.build_types.iter().find(|b| b.name == v.build_type).unwrap();
+    let find = |kind: &str, name: &str| a[kind].as_array().into_iter().flatten().find(|b| b["name"] == name);
+    let b = find("buildTypes", &bt.name).unwrap_or(&Value::Null);
+    let switch = |g: &Option<_>| g.as_ref().map_or(Ok(false), |g| p.outside.switch(g));
+    for (n, from, ours) in [("minify", e.get("minify").unwrap_or(&b["minify"]), switch(&bt.minify)),
+        ("shrinkResources", &b["shrink"], switch(&bt.shrink_resources)), ("debuggable", &b["debuggable"], Ok(bt.debuggable))] {
+        if from.as_bool().is_some_and(|v| Ok(v) != ours) { out.push(format!("{n} differs for {}", v.name)); }
+    }
+    let layers: Vec<_> = std::iter::once(a).chain(v.flavors.iter().filter_map(|n| find("flavors", n))).chain([b]).collect();
+    let expected = |key: &str| layers.iter().flat_map(|l| words(&l[key])).map(|path| crate::files::plain(Path::new(path))).collect::<Vec<_>>();
+    if m.kind == ModuleKind::AndroidApplication {
+        if e.get("signing").is_some_and(Value::is_null) { out.push("Gradle leaves this variant unsigned, Kiln signs it".into()); }
+        let want = expected("keep");
+        let got: Vec<_> = k.rules_for(v).collect();
+        if got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
+            KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
+            KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
+        }) { out.push(format!("keepRules differ for {}", v.name)); }
+        for (i, flag) in e["signing"]["schemes"].as_array().into_iter().flatten().enumerate() {
+            if flag.as_bool().is_some_and(|on| on != (i == 1)) { out.push(format!("v{} signing differs, Kiln signs with v2 only", i + 1)); }
+        }
+        if let Some(alias) = e["signing"]["alias"].as_str() {
+            let key = bt.signing.as_deref().unwrap_or("debug");
+            let mine = match k.signing.iter().find(|s| s.name == key) {
+                Some(s) => p.outside.text(&s.key_alias).ok(),
+                None => (key == "debug").then(|| "AndroidDebugKey".to_string()),
+            };
+            if !mine.is_some_and(|n| n.eq_ignore_ascii_case(alias)) { out.push("signing key alias differs or cannot be read".into()); }
+        }
+    } else if expected("consumerKeep").into_iter().ne(k.consumer_rules_for(v).map(|f| crate::files::plain(&base.join(f)))) {
+        out.push(format!("consumerKeepRules differ for {}", v.name));
+    }
+    let mine = k.placeholders_for(v);
+    let mut odd = BTreeSet::new();
+    for name in words(&e["placeholders"]) { if !mine.contains_key(name) { odd.insert(name); } }
+    if let Some(values) = e["placeholderValues"].as_object() {
+        for name in mine.keys().copied().chain(values.keys().map(String::as_str)) {
+            let value = values.get(name).and_then(|c| c.as_str().or_else(|| c["value"].as_str()?.strip_prefix('"')?.strip_suffix('"')));
+            if value.is_none() || mine.get(name).and_then(|g| p.outside.text(g).ok()).as_deref() != value { odd.insert(name); }
+        }
+    }
+    if !odd.is_empty() { out.push(format!("manifest placeholders differ or cannot be verified: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
+}
+
 fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() }
 
 #[cfg(test)]
@@ -88,5 +247,32 @@ mod tests {
         for (change, word) in [(r#"{"effective":{"applicationId":"a.pro"}}"#, "applicationId"), (r#"{"effective":{"versionName":"9"}}"#, "versionName"), (r#"{"effective":{"minSdk":28}}"#, "minSdk"), (r#"{"effective":{"signing":{"file":"/x/team.jks"}}}"#, "signs"), (r#"{"effective":{"native":["/x/CMakeLists.txt"]}}"#, "CMake"), (r#"{"effective":{"abiFilters":["arm64-v8a"]}}"#, "abiFilters"),
             (r#"{"effective":{"noCompress":["onnx"]}}"#, "noCompress"), (r#"{"effective":{"parts":[":maps"]}}"#, "delivers separately are not supported: :maps"), (r#"{"effective":{"placeholders":["key"]}}"#, "placeholders"), (r#"{"effective":{"resValues":["key"]}}"#, "resValues"), (r#"{"android":{"features":{"viewBinding":true}}}"#, "viewBinding"), (r#"{"android":{"features":{"buildConfig":true}}}"#, "BuildConfig"), (r#"{"android":{"sourceSets":{"main":{"res":["ROOT/shared/res"]}}}}"#, "shared/res"),
             (r#"{"plugins":["com.acme.MagicPlugin_Decorated"]}"#, "MagicPlugin"), (r#"{"declared":{"kapt":[{"lib":"a:b:1"}]}}"#, "kapt"), (r#"{"agp":"8.0.0"}"#, "8.0.0")] { let g = gaps(change); assert!(g.len() == 1 && g[0].contains(word), "{change}: {g:?}"); }
+    }
+    #[test]
+    fn compare_settings_without_printing_their_values() {
+        for (change, name) in [
+            (r#"{"variantSources":{"assets":["ROOT/app/build/generated/extra"]}}"#, "generated/extra"),
+            (r#"{"extraWork":["added actions on :app:compileDebugKotlin"]}"#, "compileDebugKotlin"),
+            (r#"{"extraWork":["task :app:rewrite wired to :app:dexBuilderDebug"]}"#, ":app:rewrite"),
+            (r#"{"android":{"lint":{"baseline":"PRIVATE"}}}"#, "lint baseline"),
+            (r#"{"plugins":["ConventionPlugin_Decorated"]}"#, "ConventionPlugin"),
+            (r#"{"plugins":["com.android.custom.Extra"]}"#, "Extra"),
+            (r#"{"android":{"compileSdk":35}}"#, "compileSdk"),
+            (r#"{"android":{"keep":["ROOT/app/keep.pro"]}}"#, "keepRules"),
+            (r#"{"android":{"buildTypes":[{"name":"debug","shrink":true}]}}"#, "shrinkResources"),
+            (r#"{"android":{"packaging":{"jniExcludes":["**/a.so"]}}}"#, "jniExcludes"),
+            (r#"{"effective":{"minify":true}}"#, "minify"),
+            (r#"{"effective":{"placeholderValues":{"host":"PRIVATE"}}}"#, "host"),
+            (r#"{"effective":{"signing":{"alias":"PRIVATE","schemes":[null,false]}}}"#, "alias"),
+            (r#"{"tasks":{"java":{"args":["PRIVATE"]}}}"#, "compiler arguments"),
+            (r#"{"tasks":{"kotlin":{"progressive":true}}}"#, "progressive"),
+            (r#"{"testRun":{"environmentChanged":true}}"#, "environmentChanged"),
+            (r#"{"testRun":{"filters":true}}"#, "filters"),
+            (r#"{"testRun":{"categories":true}}"#, "categories"),
+            (r#"{"testRun":{"forkEvery":10}}"#, "forkEvery"),
+        ] {
+            let r = gaps(change).join("\n");
+            assert!(r.contains(name) && !r.contains("PRIVATE"), "{change}: {r}");
+        }
     }
 }
