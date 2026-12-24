@@ -32,9 +32,22 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
                     let part = if m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.group == "org.junit.jupiter")) { "junit5" } else { "junit" };
                     slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: version.clone(), capabilities: vec![(l.group.as_str().into(), format!("kotlin-test-framework-{part}").as_str().into())], ..Default::default() });
                 }
-                slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version, endorse: bom, attributes: if bom { vec![(CATEGORY.into(), "platform".into())] } else { vec![] }, exclude, alone: !d.transitive, ..Default::default() });
+                let files = d.artifact.iter().map(|a| Named {
+                    name: l.name.as_str().into(), kind: a.extension.as_str().into(), extension: a.extension.as_str().into(),
+                    classifier: a.classifier.as_deref().map(Into::into),
+                }).collect();
+                slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version, files, endorse: bom, attributes: if bom { vec![(CATEGORY.into(), "platform".into())] } else { vec![] }, exclude, alone: !d.transitive, ..Default::default() });
             }
             On::File(_) => {}
+        }
+    }
+    if m.tests.is_some() && buckets.contains(&Bucket::Implementation) {
+        for (key, value) in &m.testing.jvm_environments {
+            let (group, name) = key.split_once(':').expect("validated group:name");
+            by.entry("testImplementation".into()).or_default().1.push(Dep {
+                group: group.into(), name: name.into(), constraint: true,
+                attributes: vec![(kiln_resolve::model::ENVIRONMENT.into(), value.as_str().into())], ..Default::default()
+            });
         }
     }
     for (c, d) in more { by.entry(c).or_default().0.push(d); } by.into_values().flat_map(|(a, b)| a.into_iter().chain(b)).collect()
@@ -273,4 +286,66 @@ fn get(net: &Net, repos: &[Repo], n: &str, e: &Entry, store: &Store) -> Res<Path
         }
     }
     Err(format!("{n}: {}", why.join("; ")))
+}
+
+#[test]
+fn explicit_artifacts_reach_the_graph_and_invalidate_the_lock() {
+    let root = std::env::temp_dir().join(format!("kiln-selector-{}", crate::files::unique()));
+    crate::files::write(&root.join("kiln.xdl"), br#"project {
+  name "sample"
+  tools { kotlin "2.3.0" }
+}
+"#).unwrap();
+    let load = |selector: &str| {
+        let text = format!(r#"jvmLibrary {{
+  java 17
+  dependencies {{ implementation [{{ library "sample:bridge:1", transitive false, {selector} }}] }}
+}}
+"#);
+        crate::files::write(&root.join("bridge/kiln.xdl"), text.as_bytes()).unwrap();
+        kiln_xdl::load(&root, &[])
+    };
+    let p = load(r#"artifactType "aar""#).unwrap();
+    let mut lock = Lock::default();
+    lock.note(&p);
+    assert_eq!(lock.stale(&p), None);
+    let jar = load(r#"artifactType "jar", classifier "tests""#).unwrap();
+    assert!(lock.stale(&jar).is_some());
+    let mut main = p.module(":bridge").unwrap().clone();
+    main.testing.jvm_environments.push(("sample:optional".into(), "standard-jvm".into()));
+    let tests = main.unit_tests();
+    for (module, buckets, expected) in [(&main, COMPILE, 0), (&tests, COMPILE, 1),
+        (&tests, RUNTIME, 1), (&tests, &[Bucket::Ksp][..], 0)] {
+        let requests = deps(&p, module, &module.variants()[0], Scope::Main, buckets, None);
+        let selected: Vec<_> = requests.iter().filter(|d| &*d.name == "optional").collect();
+        assert_eq!(selected.len(), expected);
+        if let Some(d) = selected.first() {
+            assert!(d.constraint);
+            assert_eq!(&*d.attributes[0].1, "standard-jvm");
+        }
+    }
+    let unclassified = load(r#"artifactType "jar""#).unwrap();
+    assert!(lock.stale(&unclassified).is_some());
+    lock.note(&jar);
+    assert!(lock.stale(&unclassified).is_some());
+    for (project, file) in [(&p, "bridge-1.aar"), (&jar, "bridge-1-tests.jar")] {
+        let module = project.module(":bridge").unwrap();
+        let mut requests = deps(project, module, &module.variants()[0], Scope::Main, COMPILE, None);
+        requests.retain(|d| &*d.group == "sample");
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].alone);
+        let pom = root.join("repo/sample/bridge/1/bridge-1.pom");
+        crate::files::write(&pom, b"<project><groupId>sample</groupId><artifactId>bridge</artifactId><version>1</version></project>").unwrap();
+        let source = Repos::new(vec![Repo::new("test", &format!("file://{}/repo", root.display()))],
+            Net::new(false, vec![]), &root.join("metadata"), None, HashMap::new());
+        let graph = Graph::resolve((PROJECT.into(), ":bridge".into()), side("root", "", requests),
+            &source, &Request::jvm(Use::Compile, 17), &rules(project)).unwrap();
+        let found = graph.iter().find(|i| &*i.id.0 == "sample").unwrap();
+        assert_eq!(found.files.len(), 1);
+        assert_eq!(&*found.files[0].name, file);
+        assert!(!found.files[0].or_jar);
+    }
+    assert!(load(r#"artifactType "jar", classifier "../invalid""#).is_err());
+    assert!(load(r#"artifactType "zip""#).is_err());
+    crate::files::remove(&root).unwrap();
 }

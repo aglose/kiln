@@ -197,12 +197,13 @@ fn variant_inputs_survive_import() {
     app["tasks"]["kotlin"]["moduleName"] = json!("sample:core:data");
     app["testRun"] = json!({"platform":true,"forkEvery":100,"includeClasses":["**/*.class"],"excludeClasses":["ui/*.class","**/screenshot/**"]});
     app["separateTestKsp"] = json!(true);
+    app["testEnvironments"] = json!({"com.example:multi":"standard-jvm"});
     app["declared"]["ksp"] = json!([{"lib":"com.example:main-processor:1"}]);
     app["declared"]["kspTest"] = json!([{"lib":"com.example:test-processor:1"}]);
     app["android"]["lint"] = json!({"baseline":"../baseline.xml","release":true,"xml":true,"warningsAsErrors":true});
     app["declared"]["demoReleaseImplementation"] = json!([{"lib":"com.example:demo:1"}]);
     app["declared"]["compileOnlyApi"] = json!([{"lib":"com.example:headers:1"}]);
-    app["declared"]["implementation"] = json!([{"lib":"com.example:standalone:1", "transitive":false}]);
+    app["declared"]["implementation"] = json!([{"lib":"com.example:standalone:1", "transitive":false, "artifactType":"aar", "classifier":"debug"}]);
     let a = &mut app["android"];
     a["resourcePrefix"] = Value::Null;
     a["applicationId"] = json!("org.example.app");
@@ -251,6 +252,7 @@ fn variant_inputs_survive_import() {
     assert_eq!(app.testing.include_classes, ["**/*.class"]);
     assert_eq!(app.testing.exclude_classes, ["ui/*.class", "**/screenshot/**"]);
     assert!(app.testing.separate_ksp);
+    assert_eq!(app.testing.jvm_environments, [("com.example:multi".into(), "standard-jvm".into())]);
     let processors = |m: &kiln_xdl::project::Module| m.unit_tests().dependencies.iter()
         .map(|d| d.configuration()).filter(|n| n.starts_with("ksp")).collect::<Vec<_>>();
     assert_eq!(processors(app), ["kspTest"]);
@@ -260,7 +262,9 @@ fn variant_inputs_survive_import() {
     assert_eq!(app.testing.fork_every, 100);
     assert_eq!(app.lint.baseline.as_deref(), Some("../baseline.xml"));
     assert!(app.lint.check_release_builds && app.lint.xml_report && app.lint.warnings_as_errors);
-    assert!(app.dependencies.iter().any(|d| !d.transitive));
+    let artifact = app.dependencies.iter().find(|d| !d.transitive).unwrap().artifact.as_ref().unwrap();
+    assert_eq!(artifact.extension, "aar");
+    assert_eq!(artifact.classifier.as_deref(), Some("debug"));
     let a = app.android.as_ref().unwrap();
     assert_eq!(a.packaging.ndk.as_deref(), Some("29.0.14206865"));
     assert_eq!(a.packaging.keep_debug_symbols, ["**/libkeep.so"]);

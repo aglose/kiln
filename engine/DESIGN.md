@@ -82,6 +82,8 @@ repositories [
 
 `exclusive` means that nobody else is asked for these libraries, so nobody can slip in one of the same name elsewhere. A login is sent to its repository only, never over plain http, never along to where the repository redirects, and stands in no file that Kiln writes.
 
+When a library publishes several files, `{ library "sample:bridge:1", artifactType "aar", transitive false }` asks for the AAR alone. Use `artifactType "jar", classifier "tests"` for the tests JAR. Kiln keeps the file choice in the dependency graph, so an ordinary dependency on the same version can still request the default artifact.
+
 Both `only` and `except` accept a group, `group:name` or `group:name:version`. A star matches any text in its part. Import translates simple filters and common Gradle regular expressions for prefixes, subgroups and suffixes. For an expression it cannot translate, it reports the gap and limits the repository to the coordinates observed there.
 
 Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "sdk-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
@@ -345,6 +347,8 @@ Standalone lint checks the source manifest for version fields. Kiln supplies the
 Checked with Now in Android: the same 173 tests as Gradle, by name, with the same result for each, including three comparisons of screenshots that fail on this machine with both. Class paths, their order and the manifests of the tests are Gradle's.
 
 Gradle's test class file patterns go in `testing.unit.includeClasses` and `excludeClasses`. They match paths such as `example/LoginTest.class` before classes are split into JVMs. A single star stays within a folder and a whole `**` segment covers any number of folders. Exclusions win. Method filters and categories still need separate handling.
+
+A `testImplementation` constraint on the target JVM environment can select a library variant for local tests. For example, `testing { unit { jvmEnvironments ["com.google.guava:guava": "standard-jvm"] } }` selects the JVM artifact only if Guava is already in the graph. It leaves the application and processor paths alone.
 
 With `testing { unit { separateKsp true } }`, only `testDependencies.unit.ksp` supplies processors for unit tests. Import reads the test processor configuration's parents to determine whether it inherits the main `ksp` dependencies.
 

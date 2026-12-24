@@ -140,6 +140,7 @@ pub struct Lint {
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
     pub separate_ksp: bool,
+    pub jvm_environments: Vec<(String, String)>,
     pub include_classes: Vec<String>,
     pub exclude_classes: Vec<String>,
     pub junit_platform: bool,
@@ -445,9 +446,16 @@ pub struct Dependency {
     /// Group, and name or all of the group.
     pub exclude: Vec<(String, Option<String>)>,
     pub transitive: bool,
+    pub artifact: Option<Artifact>,
     pub from: Place,
     /// The feature that brings it, such as `hilt`, or `kotlin` for the standard library.
     pub via: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Artifact {
+    pub extension: String,
+    pub classifier: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1223,10 +1231,10 @@ impl<'e, 'a> Build<'e, 'a> {
         let Some(d) = self.rec(r, prop) else { return };
         for (name, bucket) in BUCKETS {
             for i in self.items(d, name) {
-                let mut add = |b: &mut Self, on: On, exclude: Vec<(String, Option<String>)>, transitive| {
-                    let new = Dependency { scope, bucket, only: only.map(Into::into), on, exclude, transitive, from: b.at(i.at), via };
+                let mut add = |b: &mut Self, on: On, exclude: Vec<(String, Option<String>)>, transitive, artifact: Option<Artifact>| {
+                    let new = Dependency { scope, bucket, only: only.map(Into::into), on, exclude, transitive, artifact, from: b.at(i.at), via };
                     // A feature and the module may name the same thing; it counts once.
-                    let same = |o: &Dependency| (o.scope, o.bucket, &o.only, &o.on, &o.exclude, o.transitive) == (new.scope, new.bucket, &new.only, &new.on, &new.exclude, new.transitive);
+                    let same = |o: &Dependency| (o.scope, o.bucket, &o.only, &o.on, &o.exclude, o.transitive, &o.artifact) == (new.scope, new.bucket, &new.only, &new.on, &new.exclude, new.transitive, &new.artifact);
                     if !out.iter().any(same) {
                         out.push(new);
                     }
@@ -1234,7 +1242,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 let r = match &i.val {
                     Val::One(v) => {
                         for on in self.notation(v, i.at) {
-                            add(self, on, vec![], true);
+                            add(self, on, vec![], true, None);
                         }
                         continue;
                     }
@@ -1244,12 +1252,12 @@ impl<'e, 'a> Build<'e, 'a> {
                 match &*self.e.s.scopes[r.0.scope].name {
                     "Platform" => {
                         if let Some(l) = self.library(r, "platform") {
-                            add(self, On::Platform(l), vec![], true);
+                            add(self, On::Platform(l), vec![], true, None);
                         }
                     }
                     "Files" => {
                         for f in self.texts(r, "files") {
-                            add(self, On::File(f), vec![], true);
+                            add(self, On::File(f), vec![], true, None);
                         }
                     }
                     _ => {
@@ -1262,9 +1270,22 @@ impl<'e, 'a> Build<'e, 'a> {
                             exclude.push((group.to_string(), name.map(Into::into)));
                         }
                         let transitive = self.flag(r, "transitive");
+                        let classifier = self.text(r, "classifier");
+                        let extension = self.text(r, "artifactType");
+                        if classifier.as_ref().is_some_and(|c| c.is_empty() || c.contains("..") ||
+                            !c.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
+                            self.error(i.at, "invalid artifact classifier", "use a filename suffix such as tests");
+                        }
+                        if extension.as_deref().is_some_and(|e| !matches!(e, "aar" | "jar")) || classifier.is_some() && extension.is_none() {
+                            self.error(i.at, "invalid artifact type", "set artifactType to aar or jar");
+                        }
+                        let artifact = extension.map(|extension| Artifact { extension, classifier });
                         let Some(Val::One(v)) = self.get(r, "library").map(|i| &i.val) else { continue };
                         for on in self.notation(v, i.at) {
-                            add(self, on, exclude.clone(), transitive);
+                            if artifact.is_some() && !matches!(on, On::Library(_)) {
+                                self.error(i.at, "artifactType requires an external library", "select a library by its coordinates");
+                            }
+                            add(self, on, exclude.clone(), transitive, artifact.clone());
                         }
                     }
                 }
@@ -1318,7 +1339,7 @@ impl<'e, 'a> Build<'e, 'a> {
         if !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {
             let on = On::Library(Library { group: "org.jetbrains.kotlin".into(), name: "kotlin-stdlib".into(), version: Some(kotlin.into()) });
             let from = self.at(Origin { by: By::File, pos: self.doc.blocks[0].span.start });
-            deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, exclude: vec![], transitive: true, from, via: Some("kotlin") });
+            deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
         }
         let features = self.features(rec, types.as_deref());
         let mut bring = |via: &'static str, bucket, group: &str, name: &str, version: &str, at: &'e Rec<'a>| {
@@ -1326,7 +1347,7 @@ impl<'e, 'a> Build<'e, 'a> {
             from.order = order(at.at);
             let on = On::Library(Library { group: group.into(), name: name.into(), version: Some(version.into()) });
             if self.flag(See(at), "addLibraries") && !deps.iter().any(|d| (d.scope, d.bucket, &d.on) == (Scope::Main, bucket, &on)) {
-                deps.push(Dependency { scope: Scope::Main, bucket, only: None, on, exclude: vec![], transitive: true, from, via: Some(via) });
+                deps.push(Dependency { scope: Scope::Main, bucket, only: None, on, exclude: vec![], transitive: true, artifact: None, from, via: Some(via) });
             }
         };
         if let (Some(v), Some(x)) = (&features.view_binding, rec.ext(self.e.s, "viewBinding")) {
@@ -1387,6 +1408,13 @@ impl<'e, 'a> Build<'e, 'a> {
         t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
             t.separate_ksp = self.flag(u, "separateKsp");
+            for (key, item) in self.map(u, "jvmEnvironments") {
+                let Some(value) = text_of(item) else { continue };
+                if key.split(':').count() != 2 || key.split(':').any(str::is_empty)
+                    || !matches!(value.as_str(), "android" | "standard-jvm") {
+                    self.error(item.at, "invalid JVM environment constraint", "use group:name and android or standard-jvm");
+                } else { t.jvm_environments.push((key, value)); }
+            }
             t.include_classes = self.texts(u, "includeClasses");
             t.exclude_classes = self.texts(u, "excludeClasses");
             t.include_android_resources = self.flag(u, "includeAndroidResources");

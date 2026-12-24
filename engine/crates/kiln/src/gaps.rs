@@ -66,6 +66,10 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
         }
     }
     for d in odd { out.push(format!("Gradle adds a source or generated directory that Kiln does not supply: {}", d.strip_prefix(root).unwrap_or(&d).trim_start_matches('/'))); }
+    if x["declared"].as_object().into_iter().flat_map(|d| d.values()).filter_map(Value::as_array)
+        .flatten().any(|d| d["unsupportedArtifacts"] == true) {
+        out.push("unsupported dependency artifact selection".into());
+    }
     let declared = |n: &dyn Fn(&str) -> bool| x["declared"].as_object().into_iter().flatten().any(|(c, l)| n(c) && l.as_array().is_some_and(|l| !l.is_empty()));
     if declared(&|c| c == "kapt" || c.starts_with("kapt")) { out.push("kapt is not supported; many generators have a version for KSP".into()); }
     if declared(&|c| c == "annotationProcessor" || (c.ends_with("AnnotationProcessor") && !c.to_lowercase().contains("test"))) { out.push("annotation processors for Java are not supported".into()); }
@@ -179,6 +183,9 @@ fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
         check("animationsDisabled", device["noAnimations"].as_bool().is_some_and(|b| b != t.animations_disabled));
         check("testInstrumentationRunner", device["runner"].as_str().is_some_and(|r| r != t.runner.as_deref().unwrap_or("android.test.InstrumentationTestRunner")));
     }
+    check("unit test JVM environment constraints", x["unsupportedTestEnvironment"] == true ||
+        x["testEnvironments"].as_object().map_or(0, |e| e.len()) != t.jvm_environments.len() ||
+        t.jvm_environments.iter().any(|(k,v)| x["testEnvironments"][k] != *v));
     check("unit test KSP inheritance", x["separateTestKsp"].as_bool().is_some_and(|b| b != t.separate_ksp));
     if run.is_object() {
         for (field, patterns) in [("includeClasses", &t.include_classes), ("excludeClasses", &t.exclude_classes)] {
@@ -320,6 +327,7 @@ mod tests {
     #[test]
     fn compare_settings_without_printing_their_values() {
         for (change, name) in [
+            (r#"{"declared":{"implementation":[{"lib":"a:b:1","unsupportedArtifacts":true}]}}"#, "artifact selection"),
             (r#"{"variantSources":{"assets":["ROOT/app/build/generated/extra"]}}"#, "generated/extra"),
             (r#"{"extraWork":["added actions on :app:compileDebugKotlin"]}"#, "compileDebugKotlin"),
             (r#"{"extraWork":["task :app:rewrite wired to :app:dexBuilderDebug"]}"#, ":app:rewrite"),

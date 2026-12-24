@@ -88,7 +88,13 @@ def declared = { p ->
       if (d instanceof org.gradle.api.artifacts.ProjectDependency) return [module: d.path, transitive: d.transitive]
       if (d instanceof org.gradle.api.artifacts.FileCollectionDependency) return [files: attempt { d.files.files*.path }]
       def bom = attempt { d.attributes.getAttribute(org.gradle.api.attributes.Attribute.of("org.gradle.category", org.gradle.api.attributes.Category))?.name?.contains("platform") }
-      [lib: "${d.group}:${d.name}" + (d.version ? ":${d.version == "_" ? given["$d.group:$d.name" as String] ?: "_" : d.version}" : ""), bom: bom ?: null, transitive: attempt { d.transitive }, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
+      def artifacts = attempt { d.artifacts.toList() }
+      def artifact = artifacts?.size() == 1 ? artifacts[0] : null
+      def supported = artifact != null && artifact.name == d.name && artifact.extension in ["aar", "jar"] &&
+          artifact.type == artifact.extension && !artifact.url && !bom
+      [lib: "${d.group}:${d.name}" + (d.version ? ":${d.version == "_" ? given["$d.group:$d.name" as String] ?: "_" : d.version}" : ""), bom: bom ?: null,
+       artifactType: supported ? artifact.extension : null, classifier: supported ? artifact.classifier : null,
+       unsupportedArtifacts: artifacts && !supported ? true : null, transitive: attempt { d.transitive }, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
     }
     if (l) out[c.name] = l
   }
@@ -210,6 +216,20 @@ def describe = { p ->
   def a = p.extensions.findByName("android"); def m = [path: p.path, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: rel(p.rootDir, p.projectDir), plugins: p.plugins.collect { it.class.name }.unique()]
   if (a == null && !p.extensions.findByName("java")) return m + [kind: "none"]
   m.declared = declared(p)
+  // A constraint narrows the variant of an existing dependency without
+  // introducing it. Keep these separate from testImplementation dependencies.
+  def environments = [:]
+  p.configurations.findByName("testImplementation")?.dependencyConstraints?.each { c ->
+    def attrs = c.attributes.keySet()
+    def env = attrs.find { it.name == "org.gradle.jvm.environment" }
+    if (env == null) return
+    def key = "${c.group}:${c.name}".toString()
+    def value = c.attributes.getAttribute(env).toString()
+    if (attrs.size() != 1 || c.version || !(value in ["android", "standard-jvm"]) ||
+        environments.containsKey(key) && environments[key] != value) m.unsupportedTestEnvironment = true
+    else environments[key] = value
+  }
+  if (environments) m.testEnvironments = environments
   if (a != null) {
     def app = p.plugins.hasPlugin("com.android.application"), lib = p.plugins.hasPlugin("com.android.library")
     if (p.plugins.hasPlugin("com.android.dynamic-feature")) throw new GradleException("$p.path: Kiln does not support dynamic feature modules")
