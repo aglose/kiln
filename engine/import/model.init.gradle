@@ -12,6 +12,7 @@ def rel = { root, f -> def r = root.toPath(), p = f.toPath(); p.startsWith(r) ? 
 // directory without having run yet, so checking the file system alone misses it.
 def variantSources = [:].asSynchronized()
 def ruled = [:].asSynchronized()
+def substitutions = new java.util.concurrent.ConcurrentHashMap()
 def resolvedAt = new java.util.concurrent.ConcurrentHashMap()
 
 // The variant of the application, and from it that of each module: the same build type and flavors where the module has them.
@@ -44,10 +45,15 @@ def classpath = { p, name, kind = "android-classes-jar" ->
   c.incoming.resolutionResult.allDependencies { d ->
     if (!(d.requested instanceof ModuleComponentSelector) || !(d instanceof ResolvedDependencyResult)) return
     def q = d.requested, s = d.selected, why = s.selectionReason
-    if (why.descriptions.any { it.cause in [ComponentSelectionCause.SELECTED_BY_RULE, ComponentSelectionCause.FORCED, ComponentSelectionCause.COMPOSITE_BUILD] })
+    if (why.descriptions.any { it.cause in [ComponentSelectionCause.SELECTED_BY_RULE, ComponentSelectionCause.FORCED, ComponentSelectionCause.COMPOSITE_BUILD] }) {
+      if (s.id instanceof ModuleComponentIdentifier && (q.group != s.id.group || q.module != s.id.module)) {
+        def byModule = substitutions.computeIfAbsent("${q.group}:${q.module}".toString(), { new java.util.concurrent.ConcurrentHashMap() })
+        byModule.computeIfAbsent(p.path, { new java.util.concurrent.ConcurrentSkipListSet() }).add(s.id.displayName)
+      }
       ruled.merge("${q.group}:${q.module}" as String, [to: s.id instanceof ProjectComponentIdentifier ? s.id.projectPath : s.id.displayName, forced: why.forced, raised: why.descriptions.any { it.cause == ComponentSelectionCause.CONFLICT_RESOLUTION }],
         // Where another version won afterwards, the rule meant something else.
         { a, b -> a.raised != b.raised ? (a.raised ? b : a) : (a.to <= b.to ? a : b) })
+    }
   }
   def seen = [] as Set; def queue = new ArrayDeque([c.incoming.resolutionResult.root])
   seen << c.incoming.resolutionResult.root.id
@@ -345,6 +351,26 @@ if (gradle.parent == null) {
     standIns.each { f -> f.isDirectory() ? (f.list()?.length == 0 ? f.delete() : null) : f.delete() }
     if (r.failure) return
     def mods = parts.listFiles().sort().collect { new groovy.json.JsonSlurper().parse(it) }.findAll { it.path != ":" }
+    // If another graph keeps the original library, the substitution
+    // cannot be a project-wide rule. Keep its observed owners.
+    def moduleId = { id -> id.substring(0, id.lastIndexOf(":")) }
+    def original = resolvedAt.values().collectMany { it.toList() }.collect(moduleId) as Set
+    def byPath = mods.collectEntries { [(it.path): it] }
+    substitutions.each { key, owners ->
+      // Conflict resolution may select different versions of the same
+      // replacement. That alone does not make the substitution local.
+      if (!original.contains(key) && owners.values().collectMany { it.toList() }.collect(moduleId).unique().size() == 1) return
+      if (ruled[key] != null) ruled[key].scoped = true
+      owners.each { path, targets ->
+        def mod = byPath[path]
+        if (mod == null) return
+        if (targets.collect(moduleId).unique().size() != 1) mod.conflictingSubstitutions = true
+        else {
+          if (!mod.replacements) mod.replacements = new TreeMap()
+          mod.replacements[key] = targets.contains(ruled[key]?.to) ? ruled[key].to : targets.first()
+        }
+      }
+    }
     // Only that there is a login, never the login.
     // Keep exact includes, excludes and the common regular expressions
     // for a prefix or a group with subgroups. Never guess at other regexes.

@@ -181,6 +181,7 @@ fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| 
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {:?} {}", d.scope, d.configuration(), d.on, d.exclude, d.transitive)).collect();
+    if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
     l.extend(m.dependencies.iter().enumerate().filter_map(|(i, d)| d.artifact.as_ref().map(|a| format!("artifact {i} {a:?}"))));
     if let Some(a) = &m.android { l.push(format!("{:?} {:?} {:?}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>())); for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); } } else { l.push(m.java.to_string()); }

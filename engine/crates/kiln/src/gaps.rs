@@ -66,6 +66,9 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
         }
     }
     for d in odd { out.push(format!("Gradle adds a source or generated directory that Kiln does not supply: {}", d.strip_prefix(root).unwrap_or(&d).trim_start_matches('/'))); }
+    if x["conflictingSubstitutions"] == true {
+        out.push("dependency substitutions have different targets across configurations".into());
+    }
     if x["declared"].as_object().into_iter().flat_map(|d| d.values()).filter_map(Value::as_array)
         .flatten().any(|d| d["unsupportedArtifacts"] == true) {
         out.push("unsupported dependency artifact selection".into());
@@ -327,6 +330,7 @@ mod tests {
     #[test]
     fn compare_settings_without_printing_their_values() {
         for (change, name) in [
+            (r#"{"conflictingSubstitutions":true}"#, "different targets"),
             (r#"{"declared":{"implementation":[{"lib":"a:b:1","unsupportedArtifacts":true}]}}"#, "artifact selection"),
             (r#"{"variantSources":{"assets":["ROOT/app/build/generated/extra"]}}"#, "generated/extra"),
             (r#"{"extraWork":["added actions on :app:compileDebugKotlin"]}"#, "compileDebugKotlin"),

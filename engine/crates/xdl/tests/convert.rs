@@ -132,6 +132,8 @@ fn order_constants_and_rules() {
     home["android"]["constantsInEffect"] = json!({"DEBUG": {"type": "boolean", "value": "true"}, "KEY": {"type": "String", "value": null, "from": null}, "URL": {"type": "String", "value": "\"http://x\"", "from": "local"}});
     m["rules"] = json!({"a:b": {"to": "a:b:1", "forced": true}, "c:d": {"to": "e:f:2", "forced": false}, "e:f": {"to": "e:f:2", "forced": false}, "g:h": {"to": ":core:data", "forced": false}});
     m["versions"] = json!({});
+    m["rules"]["local:bridge"] = json!({"to":"local:android:1", "scoped":true});
+    m["modules"][4]["replacements"] = json!({"local:bridge":"local:android:1"});
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
     let root = file("kiln.xdl");
@@ -143,6 +145,11 @@ fn order_constants_and_rules() {
     let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), root.into(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    assert_eq!(p.replace.len(), 2);
+    assert!(p.module(":core:data").unwrap().replace.is_empty());
+    let local = p.module(":settings").unwrap();
+    assert_eq!(local.replace[0].0, ("local".into(), "bridge".into()));
+    assert_eq!(local.unit_tests().replace, local.replace);
     let order: Vec<String> = p.module(":settings").unwrap().dependencies.iter().filter(|d| d.configuration() == "implementation").map(|d| format!("{:?}", d.on)).collect();
     let at = |what: &str| order.iter().position(|d| d.contains(what)).unwrap_or_else(|| panic!("{what}: {order:#?}"));
     assert!(at("first") < at("hilt-android") && at("hilt-android") < at(":core:data") && at(":core:data") < at("compose-bom"), "{order:#?}\n{home}");

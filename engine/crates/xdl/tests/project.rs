@@ -430,3 +430,18 @@ fn rules_for_libraries() {
         assert!(e.contains(says), "{e}");
     }
 }
+
+#[test]
+fn one_flavor_cannot_supply_metro_to_every_variant() {
+    let data = r#"androidLibrary {
+  namespace "org.example.data"
+  metro { version "1.6.1" }
+  flavors { put [prod: { dependencies { implementation ["dev.zacsweers.metro:runtime:1.6.1"] } }] }
+}
+"#;
+    let sources = sources_with(ROOT, &[("core/data", data)]).unwrap();
+    let p = Evaluated::new(&sources).project().unwrap();
+    let m = p.module(":core:data").unwrap();
+    let demo = m.variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
+    assert!(m.dependencies_in(Scope::Main, &demo).any(|d| d.via == Some("metro")));
+}
