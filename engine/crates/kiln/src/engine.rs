@@ -4,7 +4,7 @@ use blake3::Hasher;
 use kiln_android::{aapt2::Aapt2, symbols::Table, zip::Archive};
 use kiln_xdl::project::{Project, Variant};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fmt::Write as _, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Instant};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fmt::Write as _, fs, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering::Relaxed}, Arc, Mutex, OnceLock}, time::Instant};
 
 pub type Res<T = ()> = Result<T, String>;
 
@@ -37,10 +37,11 @@ pub struct Engine {
     pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Saved>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Kiln that make what is in the store.
     maker: String, /// The application being built.
-    pub app: String, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>, home: PathBuf,
+    pub app: String, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason, and warnings.
-    pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<i64, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, }
+    pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<i64, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// All files from outside were here.
+    pub complete: AtomicBool }
 
 /// Changes when what a step writes changes without its inputs doing so.
 const VERSION: &str = "2";
@@ -62,24 +63,26 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     }
     Ok(s)
 }
+/// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("AsmChange" "ClassFiles" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Tools" "Transform" "Worker") };
 /// Lists the steps whose files were touched since `state.json` was written.
 const BUSY: &str = "busy";
 
 impl Engine {
-    pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>, home: PathBuf) -> Res<Engine> {
+    pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>) -> Res<Engine> {
         let java = match std::env::var_os("JAVA_HOME") { Some(h) if !h.is_empty() => PathBuf::from(h), _ => { let j = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("java")).find(|f| f.is_file())).ok_or("no Java found: set JAVA_HOME to a JDK")?; fs::canonicalize(&j).map_err(err(&j))?.ancestors().nth(2).unwrap().to_path_buf() } };
         if !java.join("bin/javac").is_file() { return Err(format!("{} is not a JDK (it has no bin/javac): set JAVA_HOME", java.display())); }
         let name = if v.name.is_empty() { "main" } else { &v.name }; let out = out_dir(&p.root); let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
         // Whoever changes Kiln changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
-        let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(hashes.tree(&home)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])));
+        let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), home, classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: AtomicBool::new(false) })
     }
     pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
-        if lock.text() != self.lock.text() { self.libraries.lock().unwrap().clear(); }
+        if lock.text() != self.lock.text() { self.libraries.lock().unwrap().clear(); self.complete.store(false, Relaxed); }
         self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
@@ -88,7 +91,7 @@ impl Engine {
     }
 
     /// False if the compilers have ended, or if the project now wants others.
-    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.list("tool", t).iter().map(|n| self.lock.libraries.get(n)).eq(l.list("tool", t).iter().map(|n| l.libraries.get(n))); same("worker") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
+    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
 
     pub fn rec(&self, step: &str) -> Option<Rec> { self.saved.lock().unwrap().steps.get(step).cloned() }
     pub fn done(&self, step: &str, r: Rec) { self.saved.lock().unwrap().steps.insert(step.into(), r); }
@@ -128,20 +131,21 @@ impl Engine {
         }).clone()
     }
     /// The checksum that stands for a file from outside. Those in the store and in Gradle's cache were checked when they were found.
-    pub fn sum(&self, library: &str) -> String { hash(self.lock.libraries.get(library).into_iter().flatten().map(|f| f.1.as_str())) }
-    pub fn tool(&self, name: &str) -> Res<Vec<PathBuf>> { let t = self.lock.tool(name, &self.store)?; if t.is_empty() { return Err(format!("{} does not list the tool `{name}`: run `kiln import` again", crate::lock::FILE)); } Ok(t) }
-    pub fn tool_sum(&self, name: &str) -> String { hash(self.lock.list("tool", name).iter().map(|n| self.sum(n))) }
+    pub fn sum(&self, library: &str) -> String { if let Some(f) = library.strip_prefix("./") { return self.hashes.of(&self.p.root.join(f)).map_or(String::new(), |h| h.to_hex().to_string()); } hash(self.lock.libraries.get(library).into_iter().flatten().map(|f| f.sum.as_str())) }
+    pub fn tool(&self, name: &str) -> Res<Vec<PathBuf>> { let t = self.lock.tool(name, &self.store)?; if t.is_empty() { return Err(format!("{} does not list the tool `{name}`: run `kiln lock`", crate::lock::FILE)); } Ok(t) }
+    pub fn tool_sum(&self, name: &str) -> String { hash(self.lock.parts(name).map(|n| self.sum(n))) }
     /// The files of a library, with its AAR unpacked: (class jars, unpacked AAR).
     pub fn library(&self, name: &str) -> Res<Library> {
-        if let Some(l) = self.libraries.lock().unwrap().get(name) { return Ok(l.clone()); }
-        let mut jars = vec![]; let mut aar = None;
-        for f in self.lock.files(name, &self.store)? {
+        // A file of the project may change at any time, so it is not remembered.
+        let own = name.strip_prefix("./").map(|f| self.p.root.join(f)); if own.is_none() { if let Some(l) = self.libraries.lock().unwrap().get(name) { return Ok(l.clone()); } }
+        let mut jars = vec![]; let mut aar = None; let files = match &own { Some(f) => { self.hashes.of(f)?; vec![f.clone()] } None => self.lock.files(name, &self.store).inspect_err(|_| self.complete.store(false, Relaxed))? };
+        for f in files {
             match f.extension().and_then(|e| e.to_str()) {
                 Some("jar") => jars.push(f), Some("aar") => { let a = android(kiln_android::aar::unpack(&f, &self.store.dir.join("aar").join(self.sum(name))))?; jars.extend(a.jars.iter().cloned()); if aar.replace(a).is_some() { return Err(format!("{name} has more than one AAR")); } }
                 _ => {} // for example the .pom of a platform
             }
         }
-        let l = Arc::new((jars, aar)); self.libraries.lock().unwrap().insert(name.into(), l.clone()); Ok(l)
+        let l = Arc::new((jars, aar)); if own.is_some() { return Ok(l); } self.libraries.lock().unwrap().insert(name.into(), l.clone()); Ok(l)
     }
     pub fn sdk(&self, api: i64) -> Res<Arc<Sdk>> {
         if let Some(s) = self.sdks.lock().unwrap().get(&api) { return Ok(s.clone()); }
@@ -161,8 +165,21 @@ impl Engine {
         // Only one thread may start it; the others wait here.
         static START: Mutex<()> = Mutex::new(()); let _g = START.lock().unwrap(); if let Some(w) = self.worker.get() { return Ok(w); } self.start_worker()
     }
+    /// Compiles the part of Kiln that runs in Java, once per machine and set of tools: against the very versions it will call.
+    fn java_part(&self) -> Res<PathBuf> {
+        let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
+        let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
+        self.shared("worker", &key, |d| {
+            let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
+            for (n, text) in SOURCES { if match *n { "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
+            let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
+            let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
+            if !o.status.success() { return Err(format!("the part of Kiln that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }
+            remove(&from)
+        })
+    }
     fn start_worker(&self) -> Res<&Worker> {
-        let mut cp = vec![s(&self.home)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
+        let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
         let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| "3g".into()); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
         o.extend(std::env::var("KILN_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));

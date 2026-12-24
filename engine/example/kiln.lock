@@ -1,0 +1,289 @@
+# Written by Kiln; do not edit. Every file from outside with its checksum and where it comes from, and the class paths in order.
+library androidx.activity:activity-compose:1.12.0 activity-compose-1.12.0.aar 056a0700aa7e7cf5f7be1eebb32a70534b63a662c1b7408c1f2b099d75a0d13f google
+library androidx.activity:activity-ktx:1.12.0 activity-ktx-1.12.0.aar bdff4d2b8c6f28fb488e99635bd740ef3237e4d02e860cbb583c76c29b9eec8d google
+library androidx.activity:activity:1.12.0 activity-1.12.0.aar 1af72f689de924143a03fe5b6f698a7170d7aea842f71307746e8d1db8bbfeeb google
+library androidx.annotation:annotation-experimental:1.4.1 annotation-experimental-1.4.1.aar 6bd4c7c7476f8260cd3bdbb81183583e93fc9f790c27dea7dc314181cbf87aa0 google
+library androidx.annotation:annotation-jvm:1.9.1 annotation-jvm-1.9.1.jar 1e343917ebf27ba96fe4dc52b1cad7fd32b738fbc6355bb6cd5b3b305d7212d0 google
+library androidx.arch.core:core-common:2.2.0 core-common-2.2.0.jar 65308a06b1c00ee186cb9e19321383f043b993813f1522c47f4a3e3303bdba41 google
+library androidx.arch.core:core-runtime:2.2.0 core-runtime-2.2.0.aar a1be5e0caa2b07623862af6ae21b3ab0718123245184d0e30dea81b53f990a47 google
+library androidx.autofill:autofill:1.0.0 autofill-1.0.0.aar c9468f56e05006ea151a426c54957cd0799b8b83a579d2846dd22061f33e5ecd google
+library androidx.collection:collection-jvm:1.5.0 collection-jvm-1.5.0.jar 70b35924e4babcdffa37d0e575ee039c56a2d97123342624c48b603233704341 google
+library androidx.collection:collection-ktx:1.5.0 collection-ktx-1.5.0.jar 939b4a8697640e77d83e4e8b4c4a9d18f8130198c5961194af8dd9db9dc7c353 google
+library androidx.compose.animation:animation-android:1.8.1 animation-release.aar 6b651289d45649d605963d6476b51dd16783d8de8ce0e30a2e3be977707b727d google animation-android-1.8.1.aar
+library androidx.compose.animation:animation-core-android:1.8.1 animation-core-release.aar db3f2a9df5b78286bd01f75107e6146e23095b9bfdc1186773e7efe344c9ab79 google animation-core-android-1.8.1.aar
+library androidx.compose.foundation:foundation-android:1.8.1 foundation-release.aar 340244b58750d91075576d30327a4d15576435278a42d4b4465d87948b1087ae google foundation-android-1.8.1.aar
+library androidx.compose.foundation:foundation-layout-android:1.8.1 foundation-layout-release.aar dbe837ae9151b432e3cf89111484fc2585e4275f1bc750554cb6c686d87c7062 google foundation-layout-android-1.8.1.aar
+library androidx.compose.material3:material3-android:1.4.0 material3.aar 3a37e8b36df3822fe1e6059f0f9fafda8800388860477624ac1b9422c418a36e google material3-android-1.4.0.aar
+library androidx.compose.material:material-ripple-android:1.8.1 material-ripple-release.aar a6bc5eb03cd1d714e06339b8e48944462d9994a9e88eb7519af4cf3ec20e3afa google material-ripple-android-1.8.1.aar
+library androidx.compose.runtime:runtime-android:1.9.2 runtime.aar b23a7ce322240aac5086a9a6d4792fe683be583cc07fd20ca0c37bd2507d54a4 google runtime-android-1.9.2.aar
+library androidx.compose.runtime:runtime-annotation-android:1.9.2 runtime-annotation.aar b5ad9d5a3adf5b7fc81eb8f8d53b4dc79f2252d66ced3e26277d29a92e9e01ac google runtime-annotation-android-1.9.2.aar
+library androidx.compose.runtime:runtime-saveable-android:1.9.2 runtime-saveable.aar 2642db9035637cebdba4bd3ab5b62fbbe0fe4deec1770d83eded9cceb8ef12bf google runtime-saveable-android-1.9.2.aar
+library androidx.compose.ui:ui-android:1.8.2 ui-release.aar 7b2e0aff2b575004536e9c7634b51868545d4873e4627432878835b0a7e56851 google ui-android-1.8.2.aar
+library androidx.compose.ui:ui-android:1.9.2 ui-release.aar cdaccd7acf650aadd941967c8bbe83d8e08644e941862b337b40a79e09e59ba8 google ui-android-1.9.2.aar
+library androidx.compose.ui:ui-geometry-android:1.8.2 ui-geometry-release.aar 89f007fce695ec260dea4ab7e3fbb8216a49523203459e2bc51e8933be51da0e google ui-geometry-android-1.8.2.aar
+library androidx.compose.ui:ui-geometry-android:1.9.2 ui-geometry.aar 08b0fcd6a20f9e477b61259b8897b4779dd6da164ddb239e5b57cc72c16f0971 google ui-geometry-android-1.9.2.aar
+library androidx.compose.ui:ui-graphics-android:1.8.2 ui-graphics-release.aar dfe879e55ac0ad953593ace30f8960d0dfca5324f0ed607adb95fca6bb4b911d google ui-graphics-android-1.8.2.aar
+library androidx.compose.ui:ui-graphics-android:1.9.2 ui-graphics-release.aar e261890457ff185a4db53d14a8ed1d8563427d4ffdcb377ecdc935760a69ab0f google ui-graphics-android-1.9.2.aar
+library androidx.compose.ui:ui-text-android:1.8.2 ui-text-release.aar 911c40b7cc1cfb96b050dc59a9c5ab62f72570f4ad9062675e22d4df62642da9 google ui-text-android-1.8.2.aar
+library androidx.compose.ui:ui-text-android:1.9.2 ui-text.aar c64f6ab1cc31fcc150d09fa6e9719de38047ce1ea42c3e5e9e1b756cb0fc3c04 google ui-text-android-1.9.2.aar
+library androidx.compose.ui:ui-unit-android:1.8.2 ui-unit-release.aar 4b6f792fce8003607b12db5c3fb969087fd4114b675991d3fb2b05e42cbb5ddd google ui-unit-android-1.8.2.aar
+library androidx.compose.ui:ui-unit-android:1.9.2 ui-unit.aar 0c4aefe444ed373acb6958928ae36c416909881967126477dd8bb70845c5f08e google ui-unit-android-1.9.2.aar
+library androidx.compose.ui:ui-util-android:1.8.2 ui-util-release.aar f00e8f04e3b486b9722c04324c2541938162af5ffed67f2d15b472cfed596c9f google ui-util-android-1.8.2.aar
+library androidx.compose.ui:ui-util-android:1.9.2 ui-util.aar e1770640c59a0e2867a2e7fa4ce55cabd81362de6023ddc8e87982d9ba496e9e google ui-util-android-1.9.2.aar
+library androidx.concurrent:concurrent-futures:1.1.0 concurrent-futures-1.1.0.jar 0ce067c514a0d1049d1bebdf709e344ed3266fe9744275682937cdcb13334e9e google
+library androidx.core:core-ktx:1.16.0 core-ktx-1.16.0.aar 1766dbd82f64a12dcd359ecb6f15f3cf35db4d66d22961a7c51b2ffc6468314c google
+library androidx.core:core-viewtree:1.0.0 core-viewtree-1.0.0.aar dc1b678d58ebcf2bfa1587be68ff826694ce3d221251b9ef30d4d4b36297e6de google
+library androidx.core:core:1.16.0 core-1.16.0.aar 6bf03d39dbe3744acce227d3b697374c3625aae1025fbec8ad9fd7bd58bce431 google
+library androidx.customview:customview-poolingcontainer:1.0.0 customview-poolingcontainer-1.0.0.aar 3584102fc49bf399c56e3b7be4bfe12000c46112320cd8cf85cc0a8f93f3e752 google
+library androidx.emoji2:emoji2:1.4.0 emoji2-1.4.0.aar 433febd3434a45667176c76a64f3f205ca6335a6b544c5b5d57f25a38a375242 google
+library androidx.graphics:graphics-path:1.0.1 graphics-path-1.0.1.aar 8ca4032b6d79b351f0b59ad4b580eddbb9423e1652f7c958830687f1eee2ec03 google
+library androidx.interpolator:interpolator:1.0.0 interpolator-1.0.0.aar 33193135a64fe21fa2c35eec6688f1a76e512606c0fc83dc1b689e37add7732a google
+library androidx.lifecycle:lifecycle-common-java8:2.9.4 lifecycle-common-java8-2.9.4.jar 497dd84de9f2fd46324f25f9a3af032d3a23d087e87af515c4b19435f6d6a651 google
+library androidx.lifecycle:lifecycle-common-jvm:2.9.4 lifecycle-common-jvm-2.9.4.jar 37d89b2101f074ac6c260917dabb185607645ee200aa3018c7c5bde70edcf184 google
+library androidx.lifecycle:lifecycle-livedata-core:2.9.4 lifecycle-livedata-core-2.9.4.aar ea866f0c379d1f92837994010ab5ac0a5d5499dbab521efc71b3bc2b497d6ba4 google
+library androidx.lifecycle:lifecycle-process:2.9.4 lifecycle-process-2.9.4.aar 4784b8d083c211e076d9115bfa1737f7e0f62b553e801cf50caa4400e34a95d6 google
+library androidx.lifecycle:lifecycle-runtime-android:2.9.4 lifecycle-runtime-release.aar 86f16a1330eb23600ba90d0334b3e1db38d3a30c8b1efcd92ca21aa85afa8173 google lifecycle-runtime-android-2.9.4.aar
+library androidx.lifecycle:lifecycle-runtime-compose-android:2.9.4 lifecycle-runtime-compose-release.aar b6803f906a89fd85c77df343dd4aeeb349125ca79e12d55d68d4cf42f42231f6 google lifecycle-runtime-compose-android-2.9.4.aar
+library androidx.lifecycle:lifecycle-runtime-ktx-android:2.9.4 lifecycle-runtime-ktx.aar 970199c9ed1ac13d620aa8de7f8abbc28ce80653c3ce328d0ac2f15272b56e1b google lifecycle-runtime-ktx-android-2.9.4.aar
+library androidx.lifecycle:lifecycle-viewmodel-android:2.9.4 lifecycle-viewmodel-release.aar 4b236b2e504db5ca5d09334fef05aa8cdc31ee35a433c3aa4d0420efa9613332 google lifecycle-viewmodel-android-2.9.4.aar
+library androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4 lifecycle-viewmodel-ktx-2.9.4.aar b7d58bb86bb8e2ccc607d1f8570e714810f7cfb3feba37d375ff1646383435a1 google
+library androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.9.4 lifecycle-viewmodel-savedstate-release.aar 079441c43fa3ff8ea7a02df3b12eec483c3e57583f832cfaff663750527c1421 google lifecycle-viewmodel-savedstate-android-2.9.4.aar
+library androidx.navigationevent:navigationevent-android:1.0.0 navigationevent.aar cda4bb83d1c892a208732e99c2d59e4f247ab5c23a1d2524fc004db2e4e9a780 google navigationevent-android-1.0.0.aar
+library androidx.navigationevent:navigationevent-compose-android:1.0.0 navigationevent-compose.aar 5cee018dbe130b538d2c43cc6f383a109a98f19ba9c8d7a6dda8ca90a2034671 google navigationevent-compose-android-1.0.0.aar
+library androidx.profileinstaller:profileinstaller:1.4.0 profileinstaller-1.4.0.aar d502141fcce902430f62b674c32aecd0f75262e7ee2cd15c74adb617cd13130a google
+library androidx.savedstate:savedstate-android:1.3.3 savedstate-release.aar 3d40baf742e6bdc90ada4650502e1d08c55cb5d8c045870d2c7c6d89f237d064 google savedstate-android-1.3.3.aar
+library androidx.savedstate:savedstate-compose-android:1.3.3 savedstate-compose.aar ec3c09338a005136697824e8ca52ebb4a51b055258e670d4bd2e1f992e32945e google savedstate-compose-android-1.3.3.aar
+library androidx.savedstate:savedstate-ktx:1.3.3 savedstate-ktx-1.3.3.aar c4df27ba3fef3674da4c5cae64f43ff251f8f9b7507c6597e95a5b7f64860c6c google
+library androidx.startup:startup-runtime:1.1.1 startup-runtime-1.1.1.aar e0a6329a371262fe4c450372b70fdaf33b769ef6917094723787cfce896b1dd3 google
+library androidx.tracing:tracing:1.2.0 tracing-1.2.0.aar 6faa90390d1fdbf0adb9a99bf99de67b94c6c6f35aea9510593a9d17973736a2 google
+library androidx.versionedparcelable:versionedparcelable:1.1.1 versionedparcelable-1.1.1.aar 57e8d93260d18d5b9007c9eed3c64ad159de90c8609ebfc74a347cbd514535a4 google
+library com.android.tools.build:aapt2:9.3.2-15703166:linux aapt2-9.3.2-15703166-linux.jar e772a3dae8354764f1b0793903218427f483982445207f2e4ffc8c2026755bd4 google
+library com.android.tools.build:aapt2:9.3.2-15703166:osx aapt2-9.3.2-15703166-osx.jar 1e35bc2ce18c3aae840be2a29659ce50d6043e907a44d98ee1cf375d044fa29c google
+library com.android.tools.build:builder:9.3.2 builder-9.3.2.jar 20dd166889b8108243b019779bdfecf7a08208ae4165f88a2a3422f34ae9e282 google
+library com.android.tools.build:manifest-merger:32.3.2 manifest-merger-32.3.2.jar e35ff7aa0a4b29660d58b0a667df7b543aa85f7f1dd462a1dd2b021a3a175a30 google
+library com.android.tools:common:32.3.2 common-32.3.2.jar cdb6dee574e1ae41f407b6c5fe4c175aaef226b4172ae52eeb26f5b68312db10 google
+library com.android.tools:sdk-common:32.3.2 sdk-common-32.3.2.jar 7d34308241071e482f47ccb7c5ba53e83858366905061979ae4ed4623c6dcdd6 google
+library com.android.tools:sdklib:32.3.2 sdklib-32.3.2.jar 4433ca379db0a9f7bd0a5d5b931b0ac671747b10791706dc0d42a348dacbb782 google
+library com.google.code.gson:gson:2.9.0 gson-2.9.0.jar c96d60551331a196dac54b745aa642cd078ef89b6f267146b705f2c2cbef052d mavenCentral
+library com.google.guava:guava:33.3.1-jre guava-33.3.1-jre.jar 4bf0e2c5af8e4525c96e8fde17a4f7307f97f8478f11c4c8e35a0e3298ae4e90 mavenCentral
+library com.google.guava:listenablefuture:1.0 listenablefuture-1.0.jar e4ad7607e5c0477c6f890ef26a49cb8d1bb4dffb650bab4502afee64644e3069 mavenCentral
+library org.jetbrains.kotlin:kotlin-build-tools-api:2.3.0 kotlin-build-tools-api-2.3.0.jar c6c09cf2853457249f707c86382112409d5a55f50b6b8568ba4f530dd003fedc mavenCentral
+library org.jetbrains.kotlin:kotlin-build-tools-impl:2.3.0 kotlin-build-tools-impl-2.3.0.jar 93a5e8ffb1000801c832a862b23bd9766f444e6f6c185c32b1fb57877fb5cea3 mavenCentral
+library org.jetbrains.kotlin:kotlin-compiler-embeddable:2.3.0 kotlin-compiler-embeddable-2.3.0.jar 8dbd882fa58c3d17e683a27390288315f8b490f8e3e3b1be4dc3e280d37e285a mavenCentral
+library org.jetbrains.kotlin:kotlin-compiler-runner:2.3.0 kotlin-compiler-runner-2.3.0.jar 870977f29605436c5eb2257b9c8e5d64f3282f2a88edee4544d34ec45f16a6a7 mavenCentral
+library org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:2.3.0 kotlin-compose-compiler-plugin-embeddable-2.3.0.jar d8693e09d606625a583d30589e790e9da542114ed353483ee16d694077f7d67e mavenCentral
+library org.jetbrains.kotlin:kotlin-daemon-client:2.3.0 kotlin-daemon-client-2.3.0.jar b2be67688caf11a138d5ae0ce1235381ad9ab0ddb9395ab06f8d846a0b466017 mavenCentral
+library org.jetbrains.kotlin:kotlin-daemon-embeddable:2.3.0 kotlin-daemon-embeddable-2.3.0.jar 39bcb02d8c293aa678554c8b49d7ff84657021709283c6186e3a40806af9bd10 mavenCentral
+library org.jetbrains.kotlin:kotlin-reflect:2.3.0 kotlin-reflect-2.3.0.jar 714df4be819545ff4de1f36aa2183e0dea94b4c8cdf7ca29e9c89919baf36362 mavenCentral
+library org.jetbrains.kotlin:kotlin-script-runtime:2.3.0 kotlin-script-runtime-2.3.0.jar db826961371d6605318d9c4e4bfcdbfac94c3a0892cdcabd55224870fead57f1 mavenCentral
+library org.jetbrains.kotlin:kotlin-stdlib:2.3.0 kotlin-stdlib-2.3.0.jar 887587c91713250ad52fe14ad9166d042c33835049890e9437f355ffc5a195b1 mavenCentral
+library org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1 kotlinx-coroutines-android-1.8.1.jar a134dacf4e6578b29b32e97aa50548d09cb45e3cb3551ce77ac27e55e265d8f5 mavenCentral
+library org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0 kotlinx-coroutines-android-1.9.0.jar bd783acd2f9738845d58380f46f45b5cde95d0cb03027d56725338b26bfc4d72 mavenCentral
+library org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0 kotlinx-coroutines-core-jvm-1.8.0.jar 9860906a1937490bf5f3b06d2f0e10ef451e65b95b269f22daf68a3d1f5065c5 mavenCentral
+library org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.1 kotlinx-coroutines-core-jvm-1.8.1.jar f3d4f5de1c391bbcc20f3b3435ccbac013521e76b6902d7d59635ec15c1f797e mavenCentral
+library org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.9.0 kotlinx-coroutines-core-jvm-1.9.0.jar ad89c2892235e670f222d819cb3d81188143cb19a05b59df9889ae4269f5c70a mavenCentral
+library org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.7.3 kotlinx-serialization-core-jvm-1.7.3.jar f0adde45864144475385cf4aa7e0b7feb27f61fcf9472665ed98cc971b06b1eb mavenCentral
+library org.jetbrains:annotations:13.0 annotations-13.0.jar ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478 mavenCentral
+library org.jetbrains:annotations:23.0.0 annotations-23.0.0.jar 7b0f19724082cbfcbc66e5abea2b9bc92cf08a1ea11e191933ed43801eb3cd05 mavenCentral
+library org.jspecify:jspecify:1.0.0 jspecify-1.0.0.jar 1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab mavenCentral
+
+[compile :app debug]
+:greeting
+androidx.activity:activity:1.12.0
+androidx.activity:activity-compose:1.12.0
+androidx.core:core:1.16.0
+androidx.compose.material3:material3-android:1.4.0
+androidx.compose.animation:animation-core-android:1.8.1
+androidx.compose.animation:animation-android:1.8.1
+androidx.compose.foundation:foundation-layout-android:1.8.1
+androidx.compose.material:material-ripple-android:1.8.1
+androidx.compose.foundation:foundation-android:1.8.1
+androidx.compose.ui:ui-util-android:1.8.2
+androidx.compose.ui:ui-unit-android:1.8.2
+androidx.compose.ui:ui-text-android:1.8.2
+androidx.compose.ui:ui-graphics-android:1.8.2
+androidx.compose.ui:ui-geometry-android:1.8.2
+androidx.compose.ui:ui-android:1.8.2
+androidx.lifecycle:lifecycle-runtime-ktx-android:2.9.4
+androidx.lifecycle:lifecycle-runtime-compose-android:2.9.4
+androidx.lifecycle:lifecycle-livedata-core:2.9.4
+androidx.lifecycle:lifecycle-runtime-android:2.9.4
+androidx.lifecycle:lifecycle-common-jvm:2.9.4
+androidx.lifecycle:lifecycle-viewmodel-android:2.9.4
+androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.9.4
+androidx.core:core-ktx:1.16.0
+androidx.core:core-viewtree:1.0.0
+androidx.navigationevent:navigationevent-android:1.0.0
+androidx.navigationevent:navigationevent-compose-android:1.0.0
+androidx.compose.runtime:runtime-saveable-android:1.9.2
+androidx.compose.runtime:runtime-annotation-android:1.9.2
+androidx.savedstate:savedstate-android:1.3.3
+androidx.savedstate:savedstate-compose-android:1.3.3
+androidx.compose.runtime:runtime-android:1.9.2
+androidx.annotation:annotation-experimental:1.4.1
+org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.1
+org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1
+androidx.versionedparcelable:versionedparcelable:1.1.1
+androidx.arch.core:core-common:2.2.0
+androidx.collection:collection-jvm:1.5.0
+androidx.annotation:annotation-jvm:1.9.1
+org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.7.3
+org.jetbrains.kotlin:kotlin-stdlib:2.3.0
+org.jetbrains:annotations:23.0.0
+org.jspecify:jspecify:1.0.0
+
+[compile :greeting debug]
+org.jetbrains.kotlin:kotlin-stdlib:2.3.0
+org.jetbrains:annotations:13.0
+
+[made for]
+91590d4d9845c160
+:app 652816b8bfc49f98
+:greeting 2e58a333dc184434
+
+[manifests :app debug]
+:greeting
+androidx.compose.material3:material3-android:1.4.0
+androidx.navigationevent:navigationevent-android:1.0.0
+androidx.navigationevent:navigationevent-compose-android:1.0.0
+androidx.compose.material:material-ripple-android:1.8.1
+androidx.compose.foundation:foundation-android:1.8.1
+androidx.compose.animation:animation-android:1.8.1
+androidx.compose.foundation:foundation-layout-android:1.8.1
+androidx.compose.animation:animation-core-android:1.8.1
+androidx.compose.ui:ui-geometry-android:1.9.2
+androidx.compose.ui:ui-util-android:1.9.2
+androidx.compose.ui:ui-unit-android:1.9.2
+androidx.compose.ui:ui-text-android:1.9.2
+androidx.compose.ui:ui-graphics-android:1.9.2
+androidx.compose.ui:ui-android:1.9.2
+androidx.activity:activity-ktx:1.12.0
+androidx.activity:activity:1.12.0
+androidx.activity:activity-compose:1.12.0
+androidx.autofill:autofill:1.0.0
+androidx.graphics:graphics-path:1.0.1
+androidx.emoji2:emoji2:1.4.0
+androidx.core:core:1.16.0
+androidx.lifecycle:lifecycle-process:2.9.4
+androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4
+androidx.lifecycle:lifecycle-livedata-core:2.9.4
+androidx.lifecycle:lifecycle-runtime-ktx-android:2.9.4
+androidx.lifecycle:lifecycle-viewmodel-android:2.9.4
+androidx.compose.runtime:runtime-annotation-android:1.9.2
+androidx.savedstate:savedstate-android:1.3.3
+androidx.savedstate:savedstate-ktx:1.3.3
+androidx.savedstate:savedstate-compose-android:1.3.3
+androidx.compose.runtime:runtime-android:1.9.2
+androidx.compose.runtime:runtime-saveable-android:1.9.2
+androidx.lifecycle:lifecycle-runtime-compose-android:2.9.4
+androidx.lifecycle:lifecycle-runtime-android:2.9.4
+androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.9.4
+androidx.customview:customview-poolingcontainer:1.0.0
+androidx.core:core-ktx:1.16.0
+androidx.core:core-viewtree:1.0.0
+androidx.annotation:annotation-experimental:1.4.1
+androidx.profileinstaller:profileinstaller:1.4.0
+androidx.startup:startup-runtime:1.1.1
+androidx.arch.core:core-runtime:2.2.0
+androidx.tracing:tracing:1.2.0
+androidx.interpolator:interpolator:1.0.0
+androidx.versionedparcelable:versionedparcelable:1.1.1
+
+[runtime :app debug]
+:greeting
+androidx.compose.material3:material3-android:1.4.0
+androidx.navigationevent:navigationevent-android:1.0.0
+androidx.navigationevent:navigationevent-compose-android:1.0.0
+androidx.compose.material:material-ripple-android:1.8.1
+androidx.compose.foundation:foundation-android:1.8.1
+androidx.compose.animation:animation-android:1.8.1
+androidx.compose.foundation:foundation-layout-android:1.8.1
+androidx.compose.animation:animation-core-android:1.8.1
+androidx.compose.ui:ui-geometry-android:1.9.2
+androidx.compose.ui:ui-util-android:1.9.2
+androidx.compose.ui:ui-unit-android:1.9.2
+androidx.compose.ui:ui-text-android:1.9.2
+androidx.compose.ui:ui-graphics-android:1.9.2
+androidx.compose.ui:ui-android:1.9.2
+androidx.activity:activity-ktx:1.12.0
+androidx.activity:activity:1.12.0
+androidx.activity:activity-compose:1.12.0
+androidx.autofill:autofill:1.0.0
+androidx.graphics:graphics-path:1.0.1
+androidx.emoji2:emoji2:1.4.0
+androidx.core:core:1.16.0
+androidx.lifecycle:lifecycle-process:2.9.4
+androidx.lifecycle:lifecycle-viewmodel-ktx:2.9.4
+androidx.lifecycle:lifecycle-livedata-core:2.9.4
+androidx.lifecycle:lifecycle-runtime-ktx-android:2.9.4
+androidx.lifecycle:lifecycle-common-java8:2.9.4
+androidx.lifecycle:lifecycle-viewmodel-android:2.9.4
+androidx.compose.runtime:runtime-annotation-android:1.9.2
+androidx.savedstate:savedstate-android:1.3.3
+androidx.savedstate:savedstate-ktx:1.3.3
+androidx.savedstate:savedstate-compose-android:1.3.3
+androidx.compose.runtime:runtime-android:1.9.2
+androidx.compose.runtime:runtime-saveable-android:1.9.2
+androidx.lifecycle:lifecycle-runtime-compose-android:2.9.4
+androidx.lifecycle:lifecycle-runtime-android:2.9.4
+androidx.lifecycle:lifecycle-common-jvm:2.9.4
+androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.9.4
+androidx.customview:customview-poolingcontainer:1.0.0
+androidx.core:core-ktx:1.16.0
+androidx.core:core-viewtree:1.0.0
+org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0
+org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.9.0
+androidx.annotation:annotation-experimental:1.4.1
+androidx.profileinstaller:profileinstaller:1.4.0
+androidx.concurrent:concurrent-futures:1.1.0
+androidx.startup:startup-runtime:1.1.1
+androidx.arch.core:core-runtime:2.2.0
+androidx.arch.core:core-common:2.2.0
+androidx.tracing:tracing:1.2.0
+androidx.interpolator:interpolator:1.0.0
+androidx.versionedparcelable:versionedparcelable:1.1.1
+androidx.collection:collection-ktx:1.5.0
+androidx.collection:collection-jvm:1.5.0
+androidx.annotation:annotation-jvm:1.9.1
+org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.7.3
+org.jetbrains.kotlin:kotlin-stdlib:2.3.0
+org.jetbrains:annotations:23.0.0
+com.google.guava:listenablefuture:1.0
+org.jspecify:jspecify:1.0.0
+
+[tool aapt2]
+com.android.tools.build:aapt2:9.3.2-15703166:linux
+com.android.tools.build:aapt2:9.3.2-15703166:osx
+
+[tool compose]
+org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:2.3.0
+
+[tool d8]
+com.android.tools.build:builder:9.3.2
+
+[tool kotlin]
+org.jetbrains.kotlin:kotlin-build-tools-impl:2.3.0
+org.jetbrains.kotlin:kotlin-compiler-embeddable:2.3.0
+org.jetbrains.kotlin:kotlin-compiler-runner:2.3.0
+org.jetbrains.kotlin:kotlin-daemon-client:2.3.0
+org.jetbrains.kotlin:kotlin-daemon-embeddable:2.3.0
+org.jetbrains.kotlin:kotlin-script-runtime:2.3.0
+org.jetbrains.kotlin:kotlin-stdlib:2.3.0
+org.jetbrains.kotlin:kotlin-reflect:2.3.0
+org.jetbrains.kotlin:kotlin-build-tools-api:2.3.0
+org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0
+org.jetbrains:annotations:13.0
+
+[tool manifest]
+com.android.tools.build:manifest-merger:32.3.2
+com.android.tools:common:32.3.2
+com.android.tools:sdk-common:32.3.2
+com.android.tools:sdklib:32.3.2
+com.google.guava:guava:33.3.1-jre
+com.google.code.gson:gson:2.9.0
+org.jetbrains.kotlin:kotlin-stdlib:2.3.0
+
+[tool worker]
+org.jetbrains.kotlin:kotlin-build-tools-api:2.3.0
+org.jetbrains.kotlin:kotlin-stdlib:2.3.0
+org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0

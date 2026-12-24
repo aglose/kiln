@@ -1,0 +1,23 @@
+---
+name: kiln-import
+description: Move an Android project from Gradle to the Kiln engine, which builds without Gradle, and say what is still missing. Use when someone wants to replace Gradle with Kiln or to try the engine in engine/, not when they want Gradle itself to be faster (that is kiln-spike).
+---
+# Build a project without Gradle
+
+The engine in `engine/` builds debug apps without Gradle. Tests, release builds and lint are not there yet, so the Gradle files stay. Kiln only adds files named `kiln.xdl` and `kiln.lock` and the ignored folder `.kiln/`.
+
+You need: a project that its own Gradle builds on this machine, a JDK 17 or newer in `JAVA_HOME`, `ANDROID_HOME`, Rust (`cargo`), and disk for a second copy of the project's libraries.
+
+1. **Get the program.** `cargo build --release --manifest-path KILN/engine/Cargo.toml`. The result is one file, `KILN/engine/target/release/kiln`; copy it anywhere.
+2. **Work on a branch**, or on a copy of the project.
+3. **Move.** In the project: `kiln import` (`--variant demoDebug` for another variant than Gradle's default). It runs the project's Gradle once, writes the build files, finds every library by itself and compares each class path with Gradle's.
+   - "Kiln takes the same as Gradle": go on.
+   - A list of differences: each line says what Kiln would do otherwise. Fix it in the `kiln.xdl` files if the language has words for it, delete `kiln.lock`, and run `kiln import --model .kiln/gradle.json`, which does not start Gradle again.
+   - What is left needs the person's decision. `--accept-gaps` goes on, and every build then names the differences. Do not accept them on your own.
+4. **Build.** `kiln build`. The first build on a machine converts every library once and takes minutes; later ones do not.
+5. **Compare the apps.** Start both, or compare the entries of the two APKs. Report differences; do not explain them away.
+6. **Measure**, with the same edit for both tools, nothing else running, at least three rounds, the middle value: no change, a change inside a function, a new function, a clean build. Report where Kiln is slower first.
+
+`kiln show :module` prints every value in effect and the line it comes from. `kiln edit` changes build files and refuses to add an error. All commands have `--json`.
+
+Never put a password in a `kiln.xdl`: write `{ env "NAME" }` or `{ localProperty "NAME" }`. Constants whose value stands in no build file are imported by name only, because they may be secret.

@@ -43,6 +43,29 @@ jobs:
       - run: cargo test --workspace --locked
         working-directory: engine
 
+  no-gradle:
+    name: An app without Gradle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults: { run: { working-directory: engine/example } }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }   # the oldest one Kiln must work with
+      - run: cargo build --release --locked --manifest-path ../Cargo.toml -p kiln && echo "$PWD/../target/release" >> "$GITHUB_PATH"
+      - name: Build on a machine that has nothing yet
+        run: |
+          time kiln build --locked
+          tools="$ANDROID_HOME/build-tools/36.0.0"; apk=.kiln/debug/app/app-debug.apk
+          "$tools/apksigner" verify --verbose "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='kiln.example.MainActivity'"
+          if [ -e ~/.gradle/caches ]; then echo "something used Gradle"; exit 1; fi
+      - name: Change a line and build again
+        run: |
+          sed -i 's/Pressed once/Pressed a single time/' greeting/src/main/kotlin/kiln/example/greeting/Greeting.kt
+          kiln build --locked --json | tee again.json
+          python3 -c 'import json; s = [x["step"] for x in json.load(open("again.json"))["steps"]]; assert ":greeting kotlin" in s and ":app kotlin" not in s, s'
+          kiln build --locked | grep '^0 steps'
+
   warm:
     name: Gradle ${{ matrix.gradle }} warm
     runs-on: ubuntu-24.04

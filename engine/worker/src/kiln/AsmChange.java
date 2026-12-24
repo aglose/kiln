@@ -1,8 +1,6 @@
 package kiln;
 
 import com.android.build.api.instrumentation.*;
-import com.google.firebase.perf.plugin.instrumentation.*;
-import dagger.hilt.android.plugin.transform.AndroidEntryPointClassVisitor;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import kiln.Tools.No;
@@ -17,18 +15,27 @@ public final class AsmChange implements Tools.ShapedChange {
     private static final int API = Opcodes.ASM9;
     /** The marks in a class that Hilt changes. Looking for the bytes first saves reading every class. */
     private static final byte[][] HILT = { "Ldagger/hilt/android/AndroidEntryPoint;".getBytes(StandardCharsets.UTF_8), "Ldagger/hilt/android/HiltAndroidApp;".getBytes(StandardCharsets.UTF_8) };
-    private final boolean hilt, perf, together;
+    /** What another plugin does with a class. */
+    public interface Visitor { boolean wants(String name); ClassVisitor on(int api, ClassVisitor to, ClassContext c); }
+    private final Visitor hilt, perf;
+    private final boolean together;
     private final Hierarchy classes;
 
-    public AsmChange(Map<String, List<String>> in) { hilt = Tools.on(in, "hilt"); perf = Tools.on(in, "perf"); together = Tools.on(in, "together"); classes = new Hierarchy(in); }
+    public AsmChange(Map<String, List<String>> in) { hilt = visitor(in, "hilt", "kiln.HiltVisitor"); perf = visitor(in, "perf", "kiln.PerfVisitor"); together = Tools.on(in, "together"); classes = new Hierarchy(in); }
+
+    /** The class for a plugin that the project does not have is not there. */
+    private static Visitor visitor(Map<String, List<String>> in, String key, String cls) {
+        if (!Tools.on(in, key)) return null;
+        try { return (Visitor) Class.forName(cls).getConstructor().newInstance(); } catch (ReflectiveOperationException e) { throw new No("Kiln's part for " + key + " is missing: " + e); }
+    }
 
     @Override public byte[] change(String path, byte[] b) {
         String name = path.substring(0, path.length() - 6);   // the path decides, as in AGP
-        boolean h = hilt && (contains(b, HILT[0]) || contains(b, HILT[1])) && classes.entryPoint(name), p = perf && Instrument.isClassInstrumentable(name);
+        boolean h = hilt != null && (contains(b, HILT[0]) || contains(b, HILT[1])) && classes.entryPoint(name), p = perf != null && perf.wants(name);
         if (!h && !p) return b;
         // In a library, Hilt's change belongs to its own build and Firebase's to the application's, one after the other. In the application both visit at once.
         if (h && p && !together) { b = safely(name, b, true, false, false); h = false; }
-        return safely(name, b, h, p, perf && (p || together));
+        return safely(name, b, h, p, perf != null && (p || together));
     }
     private byte[] safely(String name, byte[] b, boolean h, boolean p, boolean whole) {
         int version = (b[6] & 255) << 8 | b[7] & 255;
@@ -50,8 +57,8 @@ public final class AsmChange implements Tools.ShapedChange {
             @Override public MethodVisitor visitMethod(int a, String n, String d, String s, String[] e) { return new MethodVisitor(api, super.visitMethod(a, n, d, s, e)) { }; }
         } : w;
         ClassContext c = classes.context(name);
-        if (p) v = new InstrumentationVisitor(API, v, new InstrumentationConfigFactory().newClassDataBasedInstrumentationConfig(c));
-        if (h) v = new AndroidEntryPointClassVisitor(API, v, c);
+        if (p) v = perf.on(API, v, c);
+        if (h) v = hilt.on(API, v, c);
         r.accept(v, old || !whole ? ClassReader.EXPAND_FRAMES : ClassReader.SKIP_FRAMES);
         return w.toByteArray();
     }

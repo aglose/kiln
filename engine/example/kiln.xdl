@@ -1,0 +1,12 @@
+project {
+  name "example"
+  defaultVariant "debug"
+  tools { kotlin :libs.versions.kotlin, androidBuildTools "36.0.0" }
+  defaults [
+    Module { java 11 },
+    Android {
+      compileSdk 36
+      minSdk 24
+    },
+  ]
+}

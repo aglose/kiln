@@ -9,7 +9,7 @@ impl Engine {
     fn a<'a>(&self, m: &'a Module) -> Res<&'a Android> { m.android.as_ref().ok_or_else(|| format!("{} is no Android module", m.path)) }
     /// Modules and libraries of the application, a consumer before what it uses.
     pub fn parts(&self, app: &Module) -> Res<(Vec<&Module>, Vec<&str>)> {
-        let (mut m, mut l) = (vec![], vec![]); for n in self.lock.list("runtime", &app.path) { if n.starts_with(':') { m.push(self.module(n)?) } else { l.push(n.as_str()) } } Ok((m, l))
+        let (mut m, mut l) = (vec![], vec![]); for n in self.libs("runtime", app) { if n.starts_with(':') { m.push(self.module(n)?) } else { l.push(n.as_str()) } } Ok((m, l))
     }
 
     /// Resources that plugins of an application generate, as folders. Weaker than none: they come after the app's own.
@@ -59,7 +59,7 @@ impl Engine {
         for x in self.sets(m).iter().skip(1).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
             q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(m).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
-            for n in self.lock.list("manifests", &m.path) { let f = if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
+            for n in self.libs("manifests", m) { let f = if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
         }
         let mut k: Vec<String> = q.0.iter().map(|x| x.1.clone()).collect(); for f in &files { k.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() }); } k.push(self.tool_sum("manifest"));
         self.keyed(&format!("{} manifest", m.path), hash(k), &[&out], || { for f in self.tool("manifest")? { q = q.with("tool", s(&f)); } self.call(q).map(|_| vec![]) })?; Ok(())
@@ -69,7 +69,7 @@ impl Engine {
     pub fn link(&self, m: &Module) -> Res {
         let step = format!("{} link", m.path); let at = self.at(&m.path); let a = self.a(m)?; let (mods, libs) = self.parts(m)?; let (ap, txt, jar, man) = (at.join("linked.ap_"), at.join("R-all.txt"), at.join("R-all.jar"), at.join("AndroidManifest.xml")); let mut layers: Vec<PathBuf> = vec![]; let mut k = vec![];
         // The strongest last: a consumer after what it uses.
-        for n in self.lock.list("manifests", &m.path).iter().rev().chain([&m.path]) {
+        for n in self.libs("manifests", m).iter().rev().chain([&m.path]) {
             if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } let r = self.rec(&format!("{n} resources")).ok_or("the resources of a module are missing")?; layers.extend(r.gives.iter().map(PathBuf::from)); k.push(hash(r.files.iter().flat_map(|(a, b)| [a, b]))); } else if let Some(z) = self.library_resources(n)? { k.push(s(&z)); layers.push(z); }
         }
         let sdk = self.sdk(a.compile_sdk)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2")]); k.extend(libs.iter().map(|l| self.sum(l))); k.push(a.namespace.clone()); k.extend(mods.iter().filter_map(|m| m.android.as_ref()).map(|a| a.namespace.clone()));
@@ -81,15 +81,16 @@ impl Engine {
         })?; Ok(())
     }
 
-    fn measured(&self, app: &Module) -> bool { app.features.coverage.as_ref().is_some_and(|c| c.measured_in.is_empty() && self.v.build_type == "debug" || c.measured_in.contains(&self.v.build_type)) }
+    fn measured(&self, app: &Module) -> bool { crate::lock::agent(app, &self.v.build_type).is_some() }
     /// The common part of every request to D8.
     fn d8(&self, step: &str, app: &Module) -> Res<(Msg, String)> {
         let a = self.a(app)?; let min = self.min_sdk(app).to_string(); let debug = self.debuggable(app).to_string(); let sdk = self.sdk(a.compile_sdk)?; let k = hash([&min, &debug, &self.tool_sum("d8"), &self.hashes.of(&sdk.boot)?.to_hex().to_string(), &self.desugar_sum(a), &self.tool_sum("worker")]);
         Ok((Msg::step(step).all("d8", self.tool("d8")?.iter().map(|f| s(f)).collect::<Vec<_>>().iter().map(String::as_str)).with("minSdk", min).with("debug", debug), k))
     }
-    fn desugar_sum(&self, a: &Android) -> String { if a.desugaring.is_none() { return "none".into(); } hash(self.lock.list("desugaring", "").iter().map(|l| self.sum(l))) }
+    fn desugaring(&self) -> &[String] { self.lock.list(&crate::lock::key("desugaring", &self.app, &self.v.name)) }
+    fn desugar_sum(&self, a: &Android) -> String { if a.desugaring.is_none() { return "none".into(); } hash(self.desugaring().iter().map(|l| self.sum(l))) }
     fn desugar_config(&self, a: &Android) -> Res<Option<PathBuf>> {
-        if a.desugaring.is_none() { return Ok(None); } let l = self.lock.list("desugaring", "").iter().find(|n| n.contains("_configuration")).ok_or("kiln.lock has no configuration for desugaring: run `kiln import` again")?; Ok(self.library(l)?.0.first().cloned())
+        if a.desugaring.is_none() { return Ok(None); } let l = self.desugaring().iter().find(|n| n.contains("_configuration")).ok_or("the library for desugaring brings no configuration with it: it must be one of com.android.tools:desugar_jdk_libs")?; Ok(self.library(l)?.0.first().cloned())
     }
     /// What happens to every class of the application on the way to dex.
     fn dex_request(&self, app: &Module, hilt: bool) -> Res<(Msg, String)> {
@@ -114,7 +115,7 @@ impl Engine {
     /// The parts of dex that depend only on versions: classes shared by all, and the library that replaces parts of `java.*`.
     pub fn fixed_dex(&self, app: &Module) -> Res<Vec<PathBuf>> {
         let a = self.a(app)?; let sdk = self.sdk(a.compile_sdk)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared("synthetics", &k, |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))).map(|_| ()))?];
-        if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared("desugaring", &k, |d| { for l in self.lock.list("desugaring", "") { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))).map(|_| ()) })?); }
+        if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared("desugaring", &k, |d| { for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))).map(|_| ()) })?); }
         Ok(v)
     }
     /// The project's own classes to dex: only those that changed, then joined to one file per module. `below`: the modules this one uses, directly or not.
@@ -156,7 +157,7 @@ impl Engine {
         let measured = self.measured(app); if measured { let d = at.join("jacoco"); put(&d.join(generated::JACOCO_AGENT.0), generated::JACOCO_AGENT.1.as_bytes())?; java.push(Input { path: d, scope: Scope::App }); }
         let mut dex = vec![at.join("dex"), at.join("dex-R")]; dex.extend(mods.iter().map(|m| self.at(&m.path).join("dex")));
         let all = self.libraries_dex(app)?; for l in &libs { let x = self.library(l)?; let inputs = || x.0.iter().map(|j| Input { path: j.clone(), scope: Scope::Library }); java.extend(inputs()); natives.extend(inputs()); classes.extend(x.0.iter().cloned()); if let Some(y) = &x.1 { natives.extend(y.jni.iter().map(|p| Input { path: p.clone(), scope: Scope::Library })); } k.push(self.sum(l)); dex.extend(self.library_dex(app, l, &all)?); }
-        dex.extend(self.fixed_dex(app)?); for n in self.lock.list("manifests", &app.path).iter().rev() { if !n.starts_with(':') { layers.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone())); } else { layers.extend(self.folders(self.module(n)?, "assets")); } } layers.extend(self.folders(app, "assets"));
+        dex.extend(self.fixed_dex(app)?); for n in self.libs("manifests", app).iter().rev() { if !n.starts_with(':') { layers.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone())); } else { layers.extend(self.folders(self.module(n)?, "assets")); } } layers.extend(self.folders(app, "assets"));
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
         k.extend([self.hashes.of(&ap)?.to_hex().to_string(), format!("{:?} {} {measured}", a.packaging, self.min_sdk(app)), PLUGIN.into(), self.signature(app)?]); let id = hash(&k); let step = format!("{} apk", app.path);

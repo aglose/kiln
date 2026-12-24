@@ -141,14 +141,15 @@ fn modules_are_fully_evaluated() {
             format!("{} {on} {} {}", d.configuration(), d.from, d.via.unwrap_or("-"))
         }).collect()
     };
+    // The defaults, then the presets and the file from top to bottom; a feature stands where its block does.
     assert_eq!(deps(":feature:home"), [
-        "implementation :core:data kiln.xdl:37 -",
         "testImplementation junit:junit:4.13.2 kiln.xdl:12 -",
+        "implementation com.google.dagger:hilt-android:2.59 kiln.xdl:22 hilt",
+        "ksp com.google.dagger:hilt-compiler:2.59 kiln.xdl:23 hilt",
+        "implementation :core:data kiln.xdl:37 -",
         "implementation BOM androidx.compose:compose-bom:2025.09.01 kiln.xdl:15 compose",
         "implementation androidx.compose.ui:ui kiln.xdl:15 compose",
         "debugImplementation androidx.compose.ui:ui-tooling kiln.xdl:17 compose",
-        "implementation com.google.dagger:hilt-android:2.59 kiln.xdl:22 hilt",
-        "ksp com.google.dagger:hilt-compiler:2.59 kiln.xdl:23 hilt",
         "api org.jetbrains.kotlin:kotlin-stdlib:2.3.0 feature/home/kiln.xdl:1 kotlin",
     ]);
     assert!(deps(":core:model-types").contains(&"implementation com.google.dagger:hilt-core:2.59 kiln.xdl:28 hilt".to_string()));
@@ -164,7 +165,7 @@ fn modules_are_fully_evaluated() {
 
     let app = p.module(":app").unwrap();
     let a = app.android.as_ref().unwrap();
-    assert_eq!(app.dependencies[1].exclude, [("org.jetbrains.kotlin".to_string(), None)]);
+    assert_eq!(app.dependencies.iter().find(|d| matches!(&d.on, On::Library(l) if l.name == "okhttp")).unwrap().exclude, [("org.jetbrains.kotlin".to_string(), None)]);
     let Some(Given::From(minify)) = &a.build_types[1].minify else { panic!() };
     assert_eq!((minify.name.as_str(), minify.otherwise.as_deref(), minify.at.as_str()), ("minify", Some("true"), "app/kiln.xdl:8"));
     let staging = &a.build_types[2];
@@ -394,4 +395,34 @@ fn every_value_can_be_edited() {
     }
     println!("{set} values set, {removed} elements removed and added again, refused: {refusals:?}");
     assert!(set > 20 && removed > 5);
+}
+
+#[test]
+fn repositories() {
+    let with = |r: &str| ROOT.replace("  tools {", &format!("  repositories [{r}]\n  tools {{"));
+    let all = with(r#":google, "https://a.example/m2", { url "https://b.example/m2", only ["com.b.*"], exclusive true, user { env "U" }, password { env "P" } }, { url :mavenCentral, except ["com.b.*"] }, { url "https://c.example/m2", token { env "T" }, header "Private-Token" }"#);
+    let r = Evaluated::new(&sources_with(&all, &[]).unwrap()).project().unwrap().repositories;
+    assert_eq!(r.len(), 5);
+    assert_eq!((&r[0].at, &r[1].at, &r[3].at), (&Address::Google, &Address::Url("https://a.example/m2".into()), &Address::MavenCentral));
+    assert!(r[2].exclusive && r[2].only == ["com.b.*"] && matches!(&r[2].access, Some(Access::Login { user: Given::From(u), .. }) if u.name == "U"));
+    assert_eq!(r[3].except, ["com.b.*"]);
+    assert!(matches!(&r[4].access, Some(Access::Token { header, before: "", .. }) if header == "Private-Token"));
+    for (bad, says) in [(r#"{ url "https://x.example", user "u" }"#, "not a whole login"), (r#"{ url "https://x.example", exclusive true }"#, "must say for what"), (r#""https://u:p@x.example/m2""#, "not the address of a repository"), (r#""libs""#, "not the address of a repository")] {
+        let e = errors(&with(bad), &[]);
+        assert!(e.contains(says), "{e}");
+    }
+}
+
+#[test]
+fn rules_for_libraries() {
+    let with = |r: &str| ROOT.replace("  tools {", &format!("  {r}\n  tools {{"));
+    let p = Evaluated::new(&sources_with(&with(r#"force ["a:b:1"]
+  replace ["c:d": "e:f:2", "g:h": :projects.core.data]"#), &[]).unwrap()).project().unwrap();
+    assert_eq!(p.force.iter().map(|l| l.to_string()).collect::<Vec<_>>(), ["a:b:1"]);
+    assert_eq!(p.replace[1], (("g".into(), "h".into()), On::Module(":core:data".into())));
+    assert!(matches!(&p.replace[0].1, On::Library(l) if l.to_string() == "e:f:2"));
+    for (bad, says) in [(r#"force ["a:b"]"#, "needs its version"), (r#"replace ["a:b:1": "c:d:1"]"#, "is not a library"), (r#"replace ["a:b": "c:d"]"#, "one library with its version")] {
+        let e = errors(&with(bad), &[]);
+        assert!(e.contains(says), "{e}");
+    }
 }

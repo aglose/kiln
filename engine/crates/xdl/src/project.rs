@@ -21,6 +21,10 @@ pub struct Project {
     pub root: PathBuf,
     pub name: String,
     pub repositories: Vec<Repository>,
+    /// Libraries whose version counts whatever anything else asks for.
+    pub force: Vec<Library>,
+    /// Group and name, and what is taken in its place wherever it is asked for: a library with a version, or a module.
+    pub replace: Vec<((String, String), On)>,
     pub default_variant: Option<String>,
     pub kotlin_version: String,
     pub ksp_version: Option<String>,
@@ -31,12 +35,30 @@ pub struct Project {
     pub outside: Outside,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Repository {
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Repository {
+    pub at: Address,
+    /// Groups or `group:name`, with `*` for anything. Empty: everything.
+    pub only: Vec<String>,
+    pub except: Vec<String>,
+    pub exclusive: bool,
+    pub access: Option<Access>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Address {
+    #[default]
     Google,
     MavenCentral,
     GradlePluginPortal,
     Url(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Access {
+    Login { user: Given<String>, password: Given<String> },
+    /// The header and what goes before the token.
+    Token { header: String, before: &'static str, token: Given<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +344,8 @@ pub enum On {
 pub struct Place {
     pub file: Arc<str>,
     pub line: u32,
+    /// Its place among everything that a module gets: the defaults, then the preset, then the module's own file, each from top to bottom.
+    pub order: (u8, crate::syntax::Pos),
 }
 
 impl std::fmt::Display for Place {
@@ -347,6 +371,10 @@ impl Dependency {
         }
         out
     }
+}
+
+fn order(at: Origin) -> (u8, crate::syntax::Pos) {
+    (match at.by { By::Schema | By::Default(_) => 0, By::Preset(_) => 1, By::File => 2 }, at.pos)
 }
 
 /// With its first letter large, as Gradle joins words.
@@ -621,6 +649,8 @@ impl<'a> Evaluated<'a> {
             root: self.sources.root.clone(),
             name: b.text(p, "name").unwrap_or_default(),
             repositories: b.repositories(p),
+            force: b.force(p),
+            replace: b.replace(p),
             default_variant: b.text(p, "defaultVariant"),
             kotlin_version: tools.and_then(|t| b.version(t, "kotlin")).unwrap_or_default(),
             ksp_version: tools.and_then(|t| b.version(t, "ksp")),
@@ -695,7 +725,7 @@ impl<'e, 'a> Build<'e, 'a> {
             By::Schema => Arc::from(file),
             _ => self.own.clone(),
         };
-        Place { file, line }
+        Place { file, line, order: order(at) }
     }
 
     fn one(&self, r: See<'e, 'a>, name: &str) -> Option<&'a Kind> {
@@ -788,16 +818,83 @@ impl<'e, 'a> Build<'e, 'a> {
         }
     }
 
+    fn force(&mut self, r: See<'e, 'a>) -> Vec<Library> {
+        let mut all = vec![];
+        for i in self.items(r, "force") {
+            let Val::One(v) = &i.val else { continue };
+            for on in self.notation(v, i.at) {
+                match on {
+                    On::Library(l) if l.version.is_some() => all.push(l),
+                    _ => self.error(i.at, "a forced library needs its version", "write \"group:name:version\""),
+                }
+            }
+        }
+        all
+    }
+
+    fn replace(&mut self, r: See<'e, 'a>) -> Vec<((String, String), On)> {
+        let mut all = vec![];
+        for (name, i) in self.map(r, "replace").collect::<Vec<_>>() {
+            let Val::One(v) = &i.val else { continue };
+            let old = name.split_once(':').filter(|(g, n)| !g.is_empty() && !n.is_empty() && !n.contains(':'));
+            let Some((group, name)) = old else {
+                self.error(i.at, format!("\"{name}\" is not a library"), "on the left stands \"group:name\", without a version");
+                continue;
+            };
+            match &self.notation(v, i.at)[..] {
+                [on @ On::Module(_)] => all.push(((group.into(), name.into()), on.clone())),
+                [on @ On::Library(l)] if l.version.is_some() => all.push(((group.into(), name.into()), on.clone())),
+                [] => {}
+                _ => self.error(i.at, "what comes in its place is one library with its version, or a module", "write \"group:name:version\" or :projects.folder"),
+            }
+        }
+        all
+    }
+
     fn repositories(&mut self, r: See<'e, 'a>) -> Vec<Repository> {
-        let all = self.items(r, "repositories").iter().filter_map(|i| match &i.val {
+        let address = |i: &Item| match &i.val {
             Val::One(Value { kind: Kind::Sym(s), .. }) => Some(match &**s {
-                "google" => Repository::Google,
-                "mavenCentral" => Repository::MavenCentral,
-                _ => Repository::GradlePluginPortal,
+                "google" => Address::Google,
+                "mavenCentral" => Address::MavenCentral,
+                _ => Address::GradlePluginPortal,
             }),
-            _ => text_of(i).map(Repository::Url),
-        });
-        all.collect()
+            _ => text_of(i).map(Address::Url),
+        };
+        let mut all = vec![];
+        for i in self.items(r, "repositories") {
+            let Val::Rec(x) = &i.val else {
+                all.extend(address(i).map(|at| Repository { at, ..Repository::default() }));
+                continue;
+            };
+            let x = See(x);
+            let Some(at) = self.get(x, "url").and_then(address) else { continue };
+            let (user, password, token) = (self.given_text(x, "user"), self.given_text(x, "password"), self.given_text(x, "token"));
+            let access = match (user, password, token) {
+                (Some(user), Some(password), None) => Some(Access::Login { user, password }),
+                (None, None, Some(token)) => Some(match self.text(x, "header") {
+                    Some(header) => Access::Token { header, before: "", token },
+                    None => Access::Token { header: "Authorization".into(), before: "Bearer ", token },
+                }),
+                (None, None, None) => None,
+                _ => {
+                    self.error(i.at, "this is not a whole login", "write `user` and `password`, or `token`");
+                    None
+                }
+            };
+            let only = self.texts(x, "only");
+            let exclusive = self.flag(x, "exclusive");
+            if exclusive && only.is_empty() {
+                self.error(i.at, "an exclusive repository must say for what", "add `only [\"com.company.*\"]`");
+            }
+            all.push(Repository { at, only, except: self.texts(x, "except"), exclusive, access });
+        }
+        for (r, i) in all.iter().zip(self.items(r, "repositories")) {
+            let Address::Url(u) = &r.at else { continue };
+            if u.split_once("://").is_none_or(|(s, rest)| !["https", "http", "file"].contains(&s) || rest.split('/').next().is_some_and(|h| h.contains('@'))) {
+                self.error(i.at, format!("\"{u}\" is not the address of a repository"), "it starts with https:// and has no login in it; for that there are `user` and `password`");
+            }
+        }
+        all
     }
 
     /// `:projects.core.data` or, for a value that must be one, an error.
@@ -945,6 +1042,7 @@ impl<'e, 'a> Build<'e, 'a> {
         let android = (kind != ModuleKind::JvmLibrary).then(|| self.android(r, kind, &m.path, &mut deps));
         let types = android.as_ref().map(|a| a.build_types.iter().map(|b| b.name.clone()).collect::<Vec<_>>());
         for e in &rec.exts {
+            let before = deps.len();
             let (x, via): (_, &'static str) = (See(e), &self.e.s.scopes[e.scope].block);
             if self.flag(x, "addLibraries") {
                 self.all_dependencies(x, None, Some(via), &mut deps);
@@ -956,7 +1054,13 @@ impl<'e, 'a> Build<'e, 'a> {
                     self.all_dependencies(See(b), Some(&name), Some(via), &mut deps);
                 }
             }
+            deps[before..].iter_mut().for_each(|d| d.from.order = order(e.at));
         }
+        // Named by the module too, a library stands where the module names it.
+        let named: Vec<_> = deps.iter().filter(|d| d.via.is_none()).map(|d| (d.scope, d.bucket, d.only.clone(), d.on.clone())).collect();
+        deps.retain(|d| d.via.is_none() || !named.iter().any(|n| n.0 == d.scope && n.1 == d.bucket && n.2 == d.only && n.3 == d.on));
+        // In the order of the files; what a feature brings stands where the feature does. Of two libraries with the same class or resource the first wins.
+        deps.sort_by_key(|d| d.from.order);
         // Kotlin's own library comes with the compiler, unless the module names it.
         let stdlib = |d: &Dependency| matches!(&d.on, On::Library(l) if l.group == "org.jetbrains.kotlin" && l.name.starts_with("kotlin-stdlib"));
         if !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {

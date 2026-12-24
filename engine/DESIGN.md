@@ -1,10 +1,11 @@
 # Kiln engine: a build system for Android and Kotlin that does not run Gradle
 
-Status, 23 December 2026: every compile step of Now in Android runs without Gradle and gives the same files. There is no installable app yet, so whether a full replacement is realistic is still open. See [The test that decides](#the-test-that-decides).
+Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. Tests, release builds and lint do not work yet. See [The test that decided](#the-test-that-decided).
 
 ## What it is
 
 - **One Rust program**, `kiln`. It knows the build graph, finds what a change can reach, and runs only that.
+- **The program is one file.** Its part in Java travels as source and is compiled once per machine, against the very versions of Kotlin, KSP and Hilt that the project uses.
 - **Compilers stay loaded** in one JVM it drives: Kotlin, KSP, javac, D8, L8, the manifest merger, Hilt, class changes.
 - **The build file says what a module is**, not how to build it. It is data: no functions, no conditions.
 - **Gradle is used to move over, and to check** that both give the same app. Never for a build.
@@ -21,10 +22,10 @@ project {
   name "nowinandroid"
   repositories [:google, :mavenCentral]
   defaults [
+    Module { java 11 },
     Android {
       compileSdk 37
       minSdk 24
-      java 11
     },
   ]
   presets [
@@ -59,11 +60,45 @@ featureImpl {
 - Values from outside have a short, closed list of sources: `{ localProperty "BACKEND_URL", otherwise "http://example.com" }`, also `property`, `env` and `gitRevision`. They are read when a step runs and count as its input.
 - Kiln supports a stated part of XDL (one root file, one file per module; defaults, presets, `append`, `prepend`, `remove`, `reset`). Anything else is an error that says so.
 
-`kiln.lock` lists every resolved library with its checksum, one per line, so a review shows exactly what an update changed.
+- **Order means something**: libraries count from top to bottom, and what a feature brings stands where its block does, unless the module names the same library itself. Of two libraries with the same class or resource the first wins, as in Gradle.
+
+### Libraries
+
+Repositories are asked in the order of the file. One may have a login and rules:
+
+```
+repositories [
+  :google,
+  :mavenCentral,
+  {
+    url "https://maven.company.com/m2"
+    only ["com.company.*"]
+    exclusive true
+    user { env "MAVEN_USER" }
+    password { env "MAVEN_PASSWORD" }
+  },
+]
+```
+
+`exclusive` means that nobody else is asked for these libraries, so nobody can slip in one of the same name elsewhere. A login is sent to its repository only, never over plain http, never along to where the repository redirects, and stands in no file that Kiln writes.
+
+Kiln resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Rules that a Gradle script would write by hand are two lists in the root file:
+
+```
+force ["org.objenesis:objenesis:2.6"]
+replace [
+  "com.google.guava:listenablefuture": "com.google.guava:guava:33.4.0-android",
+  "com.company:common": :projects.common,
+]
+```
+
+Not yet: `-SNAPSHOT` versions and component metadata rules.
+
+`kiln.lock` lists every file from outside with its checksum and its repository, and the class paths, one thing per line, so a review shows exactly what an update changed. Kiln writes it when the dependencies in the build files change, and only then. A new machine reads it and downloads all files at once without asking any repository what a library consists of. `kiln build --locked`, for CI, refuses to change it.
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `check`, `show`, `edit`, `fmt`, `import` and `stop` exist; `test`, `run` and `why` do not yet. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import` and `stop` exist; `test`, `run` and `why` do not yet. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
@@ -102,7 +137,7 @@ A snapshot file is named after its content, because Kotlin remembers such files 
 
 ## Measured
 
-Whole builds from the command to the signed APK, as a person types it. The same edits for both tools, one tool at a time on a quiet machine with 4 cores and 16 GB, five rounds, the middle value. Gradle 9.7.1 with its configuration cache and its daemon, build cache off; the libraries were already downloaded and converted for both. Kiln ran with a `kiln.lock` that Gradle's own resolution had filled.
+Whole builds from the command to the signed APK, as a person types it. The same edits for both tools, one tool at a time on a quiet machine with 4 cores and 16 GB, five rounds, the middle value. Gradle 9.7.1 with its configuration cache and its daemon, build cache off; the libraries were already downloaded and converted for both. `kiln.lock` was there.
 
 | | Small app, Gradle | Kiln | Now in Android, Gradle | Kiln |
 |---|---|---|---|---|
@@ -131,7 +166,19 @@ Against Gradle's clean build: the same 629 entries (108 for the small app), no c
 
 Against Kiln's own clean build: 27 edits, one after the other, each compared with a clean build in another folder. Every output file and the APK were equal byte for byte. In the small app the same holds after builds that were killed at 15 different moments, two builds at once, a changed signing key, a changed environment value and a removed feature.
 
-The app has not been started on a device yet.
+Both apps were started on an emulator (Android 11, without hardware acceleration) and keep running. Its image is one for tests that draws no pictures, so what was checked are the texts on the first screens.
+
+### Finding the libraries
+
+| | Small app | Now in Android |
+|---|---|---|
+| Libraries | 87 | 386 |
+| Class paths that are exactly Gradle's, order included | all | all, for each module of the app |
+| `kiln.lock` from scratch, nothing on the machine (downloads included) | 6 s, 141 MB | 11 to 14 s, 421 MB |
+| `kiln.lock` again, everything on the machine | 0.05 s | 0.19 s |
+| The first build ever, downloads included | 51 s | 173 s |
+
+The first build ever is long because every library is converted to dex once. That app is byte for byte the one that was built with Gradle's class paths.
 
 ## Steps of an Android debug build
 
@@ -156,7 +203,9 @@ A library's dex depends on more than its jar: the class changes, the libraries i
 
 ## Moving over
 
-`kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. The files are then evaluated and must give each module exactly what Gradle gave it. What could not be carried over is a list with a reason for each.
+`kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. The files are then evaluated and must give each module exactly what Gradle gave it. What could not be carried over is a list with a reason for each. It also compares every class path that Kiln finds with Gradle's.
+
+It is one command, and Gradle has nothing to do afterwards. The small app took 12 s, Now in Android with its 36 build files 31 s, almost all of it Gradle. No file was touched by hand; the app built from these files is byte for byte the one built from the files that were moved with care before. A constant whose value stands in no build file may be a secret, so only its name is written.
 
 During a trial, one side is the truth:
 
@@ -167,14 +216,14 @@ During a trial, one side is the truth:
 
 Now in Android's demo debug app without Gradle: at least 70% of the time on the longest chain of steps without Gradle, and an app whose contents match. If that had failed, a full replacement would not have been realistic.
 
-It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Gradle is still needed once to fill `kiln.lock`, and again when libraries change.
+It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Since then Kiln also finds the libraries itself.
 
-Next: libraries without Gradle, tests, a start on a device, a large app (DuckDuckGo), release builds with R8.
+Next: tests, release builds with R8, a large app (DuckDuckGo), lint.
 
 ## Known hard parts
 
 - **Changes that many modules really use.** Skipping does not help there; the steps themselves have to be faster.
 - **The first build in a new JVM** is about three times slower than a warm one. On Linux a saved JVM may fix that (Kiln does it for Gradle); not tried for the compilers yet.
 - **Plugins that change classes or resources.** Each needs a step, or blocks the modules that apply it.
-- **Resolving libraries without Gradle**: rules for versions, platforms, variants. Until that works, `kiln import` writes the lock file.
+- **The first build on a machine** converts every library to dex. CI should keep Kiln's store between runs.
 - **Android Studio only knows Gradle.**
