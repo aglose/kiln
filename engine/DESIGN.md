@@ -5,6 +5,7 @@ Status, 24 December 2026: debug builds need no Gradle at all, on a machine that 
 ## What it is
 
 - **One Rust program**, `kiln`. It knows the build graph, finds what a change can reach, and runs only that.
+- **The program is one file.** Its part in Java travels as source and is compiled once per machine, against the very versions of Kotlin, KSP and Hilt that the project uses.
 - **Compilers stay loaded** in one JVM it drives: Kotlin, KSP, javac, D8, L8, the manifest merger, Hilt, class changes.
 - **The build file says what a module is**, not how to build it. It is data: no functions, no conditions.
 - **Gradle is used to move over, and to check** that both give the same app. Never for a build.
@@ -21,10 +22,10 @@ project {
   name "nowinandroid"
   repositories [:google, :mavenCentral]
   defaults [
+    Module { java 11 },
     Android {
       compileSdk 37
       minSdk 24
-      java 11
     },
   ]
   presets [
@@ -59,7 +60,7 @@ featureImpl {
 - Values from outside have a short, closed list of sources: `{ localProperty "BACKEND_URL", otherwise "http://example.com" }`, also `property`, `env` and `gitRevision`. They are read when a step runs and count as its input.
 - Kiln supports a stated part of XDL (one root file, one file per module; defaults, presets, `append`, `prepend`, `remove`, `reset`). Anything else is an error that says so.
 
-- **Order means something**: libraries count from top to bottom, and what a feature brings stands where its block does. Of two libraries with the same class or resource the first wins, as in Gradle.
+- **Order means something**: libraries count from top to bottom, and what a feature brings stands where its block does, unless the module names the same library itself. Of two libraries with the same class or resource the first wins, as in Gradle.
 
 ### Libraries
 
@@ -81,7 +82,17 @@ repositories [
 
 `exclusive` means that nobody else is asked for these libraries, so nobody can slip in one of the same name elsewhere. A login is sent to its repository only, never over plain http, never along to where the repository redirects, and stands in no file that Kiln writes.
 
-Kiln resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Not yet: `-SNAPSHOT` versions, and rules that a script writes by hand (`resolutionStrategy`, component metadata rules).
+Kiln resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Rules that a Gradle script would write by hand are two lists in the root file:
+
+```
+force ["org.objenesis:objenesis:2.6"]
+replace [
+  "com.google.guava:listenablefuture": "com.google.guava:guava:33.4.0-android",
+  "com.company:common": :projects.common,
+]
+```
+
+Not yet: `-SNAPSHOT` versions and component metadata rules.
 
 `kiln.lock` lists every file from outside with its checksum and its repository, and the class paths, one thing per line, so a review shows exactly what an update changed. Kiln writes it when the dependencies in the build files change, and only then. A new machine reads it and downloads all files at once without asking any repository what a library consists of. `kiln build --locked`, for CI, refuses to change it.
 
@@ -193,6 +204,8 @@ A library's dex depends on more than its jar: the class changes, the libraries i
 ## Moving over
 
 `kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. The files are then evaluated and must give each module exactly what Gradle gave it. What could not be carried over is a list with a reason for each. It also compares every class path that Kiln finds with Gradle's.
+
+It is one command, and Gradle has nothing to do afterwards. The small app took 12 s, Now in Android with its 36 build files 31 s, almost all of it Gradle. No file was touched by hand; the app built from these files is byte for byte the one built from the files that were moved with care before. A constant whose value stands in no build file may be a secret, so only its name is written.
 
 During a trial, one side is the truth:
 

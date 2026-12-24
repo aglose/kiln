@@ -615,7 +615,13 @@ impl<'a> Check<'a, '_> {
             (Mode::File, _) | (_, ScopeKind::Record) => format!("unknown property '{name}'{near}"),
             (_, k) => format!("property '{name}' is not declared on {} '{}'{near}", k.name(), scope.block),
         };
-        self.error(at, m, "");
+        // The same name in a neighbour, for example Module's in a block about Android.
+        let hint = if self.kiln && near.is_empty() && matches!(scope.kind, ScopeKind::Trait | ScopeKind::Root) {
+            let of = |k: ScopeKind| -> Vec<String> { s.scopes.iter().filter(|x| x.kind == k && *x.block != *scope.block && x.props.iter().any(|p| *p.name == *name)).map(|x| format!("'{}'", x.block)).collect() };
+            let mut l = of(ScopeKind::Trait); if l.is_empty() { l = of(ScopeKind::Root); }
+            if l.is_empty() { String::new() } else { format!("'{name}' belongs in {}", l.join(" or ")) }
+        } else { String::new() };
+        self.error(at, m, hint);
     }
 
     /// Why an extension cannot stand in a scope.

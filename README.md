@@ -19,6 +19,10 @@ The results folder has a `REPORT.md` for you and a `share.json` with numbers onl
 
 With an AI agent, open this repository next to yours and say: *"Follow the kiln-spike recipe on ~/work/my-app."* The recipes are in [AGENTS.md](AGENTS.md).
 
+## Without Gradle
+
+[`engine/`](engine/DESIGN.md) is a build system of its own, written in Rust, with short build files that people and agents can read. It builds debug versions of Android apps with no Gradle at all, several times faster after most edits and in less memory. `kiln import` moves a project over and checks every class path against Gradle's. Tests, release builds and lint are not done yet. To try it, follow the [kiln-import recipe](.claude/skills/kiln-import/SKILL.md). The rest of this page is about the helper that makes Gradle itself faster.
+
 ## Use it in CI
 
 ```yaml

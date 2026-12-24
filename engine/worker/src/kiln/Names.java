@@ -57,7 +57,7 @@ final class Names implements CompilerLookupTracker {
         var before = api.load(in.files("before")); var after = api.load(in.files("after"));
         var set = api.compute.invoke(api.computer, after, before, api.reporter);
         var names = new TreeSet<Long>(); var classes = new TreeSet<String>();
-        for (var c : (Set<?>) api.get(set, "getClasses")) { names.add(hash(fq(api.get(c, "getParentClassId") instanceof Object o ? api.get(o, "asSingleFqName") : api.get(c, "getPackageFqName")), api.get(c, "getShortClassName").toString())); classes.add(binary(api, c)); }
+        for (var c : (Set<?>) api.get(set, "getClasses")) { var o = api.get(c, "getParentClassId"); names.add(hash(fq(o != null ? api.get(o, "asSingleFqName") : api.get(c, "getPackageFqName")), api.get(c, "getShortClassName").toString())); classes.add(binary(api, c)); }
         for (var e : ((Map<?, ?>) api.get(set, "getClassMembers")).entrySet()) { var s = fq(api.get(e.getKey(), "asSingleFqName")); for (var m : (Set<?>) e.getValue()) names.add(hash(s, (String) m)); classes.add(binary(api, e.getKey())); }
         for (var e : ((Map<?, ?>) api.get(set, "getPackageMembers")).entrySet()) for (var m : (Set<?>) e.getValue()) names.add(hash(fq(e.getKey()), (String) m));
         for (var n : names) out.put("name", Long.toHexString(n)); for (var c : classes) out.put("class", c);

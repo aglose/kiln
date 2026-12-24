@@ -37,7 +37,7 @@ pub struct Engine {
     pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Saved>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Kiln that make what is in the store.
     maker: String, /// The application being built.
-    pub app: String, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>, home: PathBuf,
+    pub app: String, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason, and warnings.
     pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<i64, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// All files from outside were here.
@@ -63,19 +63,21 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     }
     Ok(s)
 }
+/// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("AsmChange" "ClassFiles" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Tools" "Transform" "Worker") };
 /// Lists the steps whose files were touched since `state.json` was written.
 const BUSY: &str = "busy";
 
 impl Engine {
-    pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>, home: PathBuf) -> Res<Engine> {
+    pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>) -> Res<Engine> {
         let java = match std::env::var_os("JAVA_HOME") { Some(h) if !h.is_empty() => PathBuf::from(h), _ => { let j = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("java")).find(|f| f.is_file())).ok_or("no Java found: set JAVA_HOME to a JDK")?; fs::canonicalize(&j).map_err(err(&j))?.ancestors().nth(2).unwrap().to_path_buf() } };
         if !java.join("bin/javac").is_file() { return Err(format!("{} is not a JDK (it has no bin/javac): set JAVA_HOME", java.display())); }
         let name = if v.name.is_empty() { "main" } else { &v.name }; let out = out_dir(&p.root); let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
         // Whoever changes Kiln changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
-        let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(hashes.tree(&home)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])));
+        let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), home, classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: AtomicBool::new(false) })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: AtomicBool::new(false) })
     }
     pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
     /// Between two builds of the same process: new files, new project, same compilers.
@@ -163,8 +165,21 @@ impl Engine {
         // Only one thread may start it; the others wait here.
         static START: Mutex<()> = Mutex::new(()); let _g = START.lock().unwrap(); if let Some(w) = self.worker.get() { return Ok(w); } self.start_worker()
     }
+    /// Compiles the part of Kiln that runs in Java, once per machine and set of tools: against the very versions it will call.
+    fn java_part(&self) -> Res<PathBuf> {
+        let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
+        let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
+        self.shared("worker", &key, |d| {
+            let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
+            for (n, text) in SOURCES { if match *n { "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
+            let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
+            let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
+            if !o.status.success() { return Err(format!("the part of Kiln that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }
+            remove(&from)
+        })
+    }
     fn start_worker(&self) -> Res<&Worker> {
-        let mut cp = vec![s(&self.home)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
+        let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
         let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| "3g".into()); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
         o.extend(std::env::var("KILN_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));

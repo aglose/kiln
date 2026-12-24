@@ -1,0 +1,13 @@
+androidApplication {
+  namespace "kiln.example"
+  applicationId "kiln.example"
+  versionCode 1
+  versionName "1.0"
+  targetSdk 36
+
+  compose {}
+
+  dependencies {
+    implementation [:projects.greeting, :libs.activity.compose, :libs.material3]
+  }
+}

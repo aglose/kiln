@@ -108,8 +108,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
     // Two builds must not write the same files. The lock ends with this function or this process.
     let _guard = alone(root, out)?; let p = load(root)?; let (app, v) = choose(&p, module, how)?; let l = locked(root, &p, &app, &v.name, how, out)?;
-    let home = std::env::var_os("KILN_HOME").map(PathBuf::from).or_else(|| Some(fs::canonicalize(std::env::current_exe().ok()?).ok()?.parent()?.join("worker"))).filter(|d| d.join("kiln/Worker.class").is_file()).ok_or("the part of Kiln that runs in Java is missing: it belongs in the folder `worker` beside the program")?;
-    let e = match held { Some(e) if e.v.name == v.name && e.usable(&l) => { e.again(p, l, &app)?; e } _ => { *held = None; held.insert(Engine::open(p, l, v, &app, Arc::new(files::Store::open()), home)?) } };
+    let e = match held { Some(e) if e.v.name == v.name && e.usable(&l) => { e.again(p, l, &app)?; e } _ => { *held = None; held.insert(Engine::open(p, l, v, &app, Arc::new(files::Store::open()))?) } };
     e.notes.lock().unwrap().extend(e.lock.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")));
     let (n, b) = e.fetch(&app, how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
     let r = e.build(&app); let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32();
