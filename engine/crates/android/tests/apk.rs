@@ -123,6 +123,22 @@ fn writes_packs_aligns_and_signs() {
 }
 
 #[test]
+fn release_deflates_tiny_java_resources_and_obeys_no_compress() {
+    let d = Dir::new();
+    let jar = d.zip("classes.jar", &[("META-INF/example.version", b"1"), ("x.dat", b"2"), ("assets/tiny", b"3")]);
+    let out = d.join("a.apk");
+    let mut entries = apk::linked_resources(&jar).unwrap();
+    for e in &mut entries { e.stored = e.name.ends_with(".dat"); }
+    apk::write(&out, entries, &Options { signer: None, min_sdk: 28, level: apk::RELEASE_LEVEL, threads: 2, state: None }).unwrap();
+    let apk = Archive::open(&out).unwrap();
+    let version = apk.find("META-INF/example.version").unwrap();
+    assert_eq!(version.method, DEFLATED);
+    assert_eq!(apk.read(version).unwrap(), b"1");
+    assert_eq!(apk.find("x.dat").unwrap().method, STORED);
+    assert_eq!(apk.find("assets/tiny").unwrap().method, STORED);
+}
+
+#[test]
 fn reuses_the_last_apk() {
     let d = Dir::new();
     let s = signer();

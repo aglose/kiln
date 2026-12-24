@@ -173,6 +173,14 @@ pub fn write(out: &Path, mut entries: Vec<Entry>, o: &Options) -> Result<Report>
     Ok(report)
 }
 
+const JAVA_RESOURCE: u8 = 1;
+
+// AGP keeps Java resources deflated in release APKs even when the deflate
+// header costs more than it saves (notably the AndroidX version files).
+fn deflate_java(e: &Entry, level: u32) -> bool {
+    !e.stored && level == RELEASE_LEVEL && matches!(e.source, Source::Zip(..)) && rank(&e.name).0 == JAVA_RESOURCE
+}
+
 /// What changes rarely comes first.
 fn rank(name: &str) -> (u8, u32) {
     if let Some(n) = name.strip_prefix("classes").and_then(|n| n.strip_suffix(".dex")) {
@@ -184,7 +192,7 @@ fn rank(name: &str) -> (u8, u32) {
         n if n.starts_with("lib/") => 0,
         n if n.starts_with("assets/") => 2,
         n if n.starts_with("res/") => 3,
-        _ => 1,
+        _ => JAVA_RESOURCE,
     };
     (first, 0)
 }
@@ -221,7 +229,7 @@ fn key(e: &Entry, level: u32, started: i128) -> Result<String> {
         }
         Source::Zip(a, i) => stamp(&a.path, &a.stamp).map(|s| format!("{}!{s}", a.entries[*i].name)),
     };
-    let how = if e.stored { "stored".to_string() } else { format!("level {level}") };
+    let how = if e.stored { "stored".to_string() } else if deflate_java(e, level) { format!("deflate {level}") } else { format!("level {level}") };
     Ok(what.map(|w| format!("{how} {w}")).unwrap_or_default())
 }
 
@@ -338,7 +346,7 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
             if needs_packing(e) {
                 let p = packer.take(i)?;
                 let packed: u64 = p.parts.iter().map(|x| x.len() as u64).sum();
-                if packed < p.size {
+                if packed < p.size || deflate_java(e, o.level) {
                     olds.push(place(&mut out, e, &keys[i], DEFLATED, p.crc, packed, p.size, |out| p.parts.iter().try_for_each(|x| out.put(x)))?);
                     report.packed += 1;
                     continue;
@@ -346,7 +354,7 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
                 // Packing made it larger: stored like the rest below.
             }
             olds.push(match &e.source {
-                Source::Zip(a, z) if e.stored == (a.entries[*z].method == STORED) && (e.stored || a.entries[*z].packed < a.entries[*z].size) => {
+                Source::Zip(a, z) if e.stored == (a.entries[*z].method == STORED) && (e.stored || deflate_java(e, o.level) || a.entries[*z].packed < a.entries[*z].size) => {
                     let x = &a.entries[*z];
                     let at = a.data_offset(x)?;
                     place(&mut out, e, &keys[i], x.method, x.crc, x.packed, x.size, |out| out.copy(&a.file, &a.path, at, x.packed, |_| {}))?
