@@ -304,18 +304,18 @@ Not there yet: sending `mapping.txt` to Crashlytics (Kiln says so), the extra li
 
 Checked with Now in Android: the same 173 tests as Gradle, by name, with the same result for each, including three comparisons of screenshots that fail on this machine with both. Class paths, their order and the manifests of the tests are Gradle's.
 
-Not there yet: JUnit 5 (Kiln says so instead of finding no tests), tests in `src/testFixtures`, a report as a page, projects without an application. Robolectric still downloads its Android files by itself.
+Not there yet: JUnit 5 (Kiln finds none of these tests and still reports success), tests in `src/testFixtures`, a report as a page, projects without an application. Robolectric still downloads its Android files by itself.
 
 ## Moving over
 
-`kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. The files are then evaluated and must give each module exactly what Gradle gave it. What could not be carried over is a list with a reason for each. It also compares every class path that Kiln finds with Gradle's.
+`kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. What could not be carried over is a list with a reason for each. Then Kiln evaluates the files and compares every class path of the imported variant with Gradle's, and a part of the settings; [GAPS.md](GAPS.md) says which it does not compare.
 
 It is one command, and Gradle has nothing to do afterwards. The small app took 12 s, Now in Android with its 36 build files 31 s, almost all of it Gradle. No file was touched by hand; the app built from these files is byte for byte the one built from the files that were moved with care before. A constant whose value stands in no build file may be a secret, so only its name is written.
 
-During a trial, one side is the truth:
+During a trial, one side should be the truth. This is a plan; neither mode exists yet, and today nothing notices when Gradle's files change after the import:
 
-- **Follow**: Gradle is. `kiln.xdl` and `kiln.lock` are generated and carry a hash of Gradle's files. If those change, Kiln imports again or stops; it never builds from an old copy. `kiln edit` refuses and names the Gradle file.
-- **Lead**: `kiln.xdl` is. For Android Studio, `kiln studio` writes a small Gradle project with only modules, source folders and libraries. Untested; Compose Preview is the doubtful part.
+- **Follow**: Gradle is. `kiln.xdl` and `kiln.lock` would be generated and carry a hash of Gradle's files. If those change, Kiln would import again or stop, and never build from an old copy. `kiln edit` would refuse and name the Gradle file.
+- **Lead**: `kiln.xdl` is. For Android Studio, a command `kiln studio` could write a small Gradle project with only modules, source folders and libraries. It does not exist yet; Compose Preview is the doubtful part.
 
 ## The test that decided
 
@@ -323,7 +323,7 @@ Now in Android's demo debug app without Gradle: at least 70% of the time on the 
 
 It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Since then Kiln also finds the libraries itself.
 
-Next: a large app (DuckDuckGo), tests on a device, lint.
+DuckDuckGo, with 214 modules, builds too (one debug variant). What is missing before Kiln can replace Gradle, and where it is slower, is in [GAPS.md](GAPS.md).
 
 ## Known hard parts
 

@@ -13,6 +13,8 @@ You need: a project that its own Gradle builds on this machine, a JDK 17 or newe
 3. **Move.** In the project: `kiln import` (`--variant demoDebug` for another variant than Gradle's default). It runs the project's Gradle once, writes the build files, finds every library by itself and compares each class path with Gradle's.
    - "Kiln takes the same as Gradle": go on.
    - A list of differences: each line says what Kiln would do otherwise. Fix it in the `kiln.xdl` files if the language has words for it, delete `kiln.lock`, and run `kiln import --model .kiln/gradle.json`, which does not start Gradle again.
+   - The check does not see everything. Go through "Silent gaps" in `engine/GAPS.md` and look for each in the project: JUnit 5, keep rules in `defaultConfig` or flavors, placeholders of flavors, `packaging.jniLibs`, plugins in `build-logic`. Report what you find.
+   - After a refusal the files are there and `kiln build` works without a warning. Do not take that for a success.
    - What is left needs the person's decision. `--accept-gaps` goes on, and every build then names the differences. Do not accept them on your own.
 4. **Build.** `kiln build`. The first build on a machine converts every library once and takes minutes; later ones do not.
 5. **Compare the apps.** Start both, or compare the entries of the two APKs. Report differences; do not explain them away.
