@@ -43,11 +43,12 @@ with TemporaryDirectory() as directory:
   versionCode 1
   versionName "base"
   targetSdk 36
+  resValues ["string/generated_label": "A & B < C", "integer/count": "12", "color/tint": "#ff1122"]
   flavors [
-    demo: { dimension :tier, applicationId "test.demo", versionCode 17, versionName "demo", targetSdk 35, signing :debug },
+    demo: { dimension :tier, resValues ["integer/count": "17", "color/tint": "#bbbbbb"], applicationId "test.demo", versionCode 17, versionName "demo", targetSdk 35, signing :debug },
     full: { dimension :tier }
   ]
-  buildTypes [release: { unsigned true, versionNameSuffix "-stable" }]
+  buildTypes [release: { unsigned true, resValues ["color/tint": "#cccccc"], versionNameSuffix "-stable" }]
   packaging {
     noCompress [".dat"]
     locales ["fr"]
@@ -57,13 +58,19 @@ with TemporaryDirectory() as directory:
 }"""
     config.write_text(original)
     demo = run("build", "demoRelease")
+    def resources(file):
+        return subprocess.check_output([tools / "aapt2", "dump", "resources", file], text=True)
+
     assert demo["signed"]
+    values = resources(demo["apk"])
+    assert '() "A & B < C"' in values and "() 17" in values and "() #ffcccccc" in values, values
     subprocess.run([tools / "apksigner", "verify", demo["apk"]], check=True)
     badging = subprocess.check_output([tools / "aapt2", "dump", "badging", demo["apk"]], text=True)
     assert "name='test.demo' versionCode='17' versionName='demo-stable'" in badging
     assert "targetSdkVersion:'35'" in badging
     full = run("build", "fullRelease")
     apk = Path(full["apk"])
+    assert "() 12" in resources(apk)
     assert not full["signed"] and apk.name.endswith("-unsigned.apk")
     assert subprocess.run([tools / "apksigner", "verify", apk], capture_output=True).returncode != 0
     subprocess.run([tools / "zipalign", "-c", "4", apk], check=True)
@@ -82,7 +89,9 @@ with TemporaryDirectory() as directory:
         assert b"**.[dD][aA][tT]" in archive.read("BundleConfig.pb")
         assert b"junit" not in archive.read("BUNDLE-METADATA/com.android.tools.build.libraries/dependencies.pb")
     config.write_text(original.replace("unsigned true", "signing :debug").replace('".dat"', '".other"'))
+    config.write_text(config.read_text().replace('"string/generated_label": "A & B < C", ', ''))
     signed = run("build", "fullRelease", *flags)
+    assert "string/generated_label" not in resources(signed["apk"])
     assert signed["signed"]
     subprocess.run([tools / "apksigner", "verify", signed["apk"]], check=True)
     with ZipFile(signed["apk"]) as archive:

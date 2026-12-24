@@ -13,6 +13,27 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Scalar Android resources, keyed by type/name as in the variant API.
+pub fn resource_values(values: &BTreeMap<&str, String>) -> Result<String> {
+    let mut xml = String::from("<resources>\n");
+    for (key, text) in values {
+        let invalid = || Error::new(format!("invalid resValues key '{key}', expected type/name"));
+        let (kind, name) = key.split_once('/').ok_or_else(invalid)?;
+        if crate::symbols::Type::from_name(kind).is_none() || name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.')) {
+            return Err(invalid());
+        }
+        let text = escape(text);
+        match kind {
+            "string" => writeln!(xml, r#"  <string name="{name}" translatable="false">{text}</string>"#),
+            "color" | "bool" | "integer" | "dimen" | "fraction" => writeln!(xml, r#"  <{kind} name="{name}">{text}</{kind}>"#),
+            _ => writeln!(xml, r#"  <item type="{kind}" name="{name}">{text}</item>"#),
+        }.unwrap();
+    }
+    xml.push_str("</resources>\n");
+    Ok(xml)
+}
+
 /// The resources of the google-services plugin (4.4) from google-services.json, for the client of this application id.
 /// `path` is only used in messages.
 pub fn google_services(path: &Path, json: &str, application_id: &str) -> Result<ResFiles> {
@@ -241,6 +262,17 @@ mod tests {
       {"client_info": {"mobilesdk_app_id": "1:2:3", "android_client_info": {"package_name": "a.b"}}, "api_key": [{"current_key": "K&1"}],
        "oauth_client": [{"client_id": "no", "client_type": 1}, {"client_id": "web", "client_type": 3}],
        "services": {"analytics_service": {"status": 2, "analytics_property": {"tracking_id": "UA"}}, "maps_service": {"status": 1}}}]}"#;
+
+    #[test]
+    fn generated_values_are_data_and_keys_are_checked() {
+        let data = BTreeMap::from([("string/label", "A & B < C".into()), ("integer/count", "5".into())]);
+        let text = resource_values(&data).unwrap();
+        assert!(text.contains(r#"<string name="label" translatable="false">A &amp; B &lt; C</string>"#));
+        assert!(text.contains(r#"<integer name="count">5</integer>"#));
+        for key in ["label", "/name", "no_such_type/name", "string/a/b", "string/", "string/bad\""] {
+            assert!(resource_values(&BTreeMap::from([(key, "private".into())])).is_err());
+        }
+    }
 
     #[test]
     fn google_services_values() {

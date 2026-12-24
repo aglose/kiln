@@ -73,7 +73,7 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 |---|---|
 | kapt, and annotation processors for Java | named |
 | Data binding, AIDL, RenderScript, prefab, ML model binding | named |
-| `resValues`, variant-specific ABI filters that differ from the module defaults, APK splits, `generateLocaleConfig` | named |
+| Variant-specific ABI filters that differ from the module defaults, APK splits, `generateLocaleConfig` | named |
 | Feature modules | stops and names the dynamic feature module |
 | Asset packs | named |
 | `ndk-build` | named; only CMake works |
@@ -102,6 +102,8 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 - **Debug information stays in native libraries** (**silent**). Gradle can strip it with the NDK. Both DuckDuckGo APKs contained the same 42 native library paths. Only `libhttps-bloom-lib.so` differed across the four ABIs. Its debug information recorded different build directories. All four pairs matched byte for byte after `llvm-objcopy --strip-debug`.
 - **Bundles.** New locks record which libraries brought others along. Refresh older locks with `kiln lock` to include these edges. On a Kotlin standard library fixture, the bundle's `dependencies.pb` matched Gradle's byte for byte.
 - **`.dm` files** with the baseline profile for `adb install` are not made.
+
+**Generated resources.** Gradle and Kiln assigned the same IDs and values to six `resValue` entries in both debug and release. The comparison covered escaped string text, colors, booleans, integers, dimensions and overrides from flavors and build types. A separate library fixture compiled against its generated R class and both of its entries matched the APK built by Gradle. Imports still report values that cannot be verified against the selected generation task.
 
 **Release fixtures.** Two flavors imported without gaps. Android tools reported the same ID, version, target SDK and signature status for each Gradle and Kiln pair. One flavor selected a signing key and its own dependency, the other produced an unsigned APK. A second check matched Gradle's locale selection and storage of uncompressed resources, assets and Java files. CI exercises these settings, default ABI filtering, and clean rebuilds after changing signing and compression.
 

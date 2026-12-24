@@ -559,7 +559,7 @@ impl Names<'_> {
         }
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != path.rsplit(':').next()).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
-        for x in ["resValues", "dataBinding", "aidl"] {
+        for x in ["dataBinding", "aidl"] {
             if a["features"][x] == true {
                 note(format!("Kiln does not have the build feature {x} yet"));
             }
@@ -568,6 +568,7 @@ impl Names<'_> {
         if a["features"]["viewBinding"] == true {
             features.insert("viewBinding");
         }
+        text_map("resValues", &a["resourceValues"], &mut f);
         placeholders("", &a["placeholders"], &mut f);
 
         // Constants. What a script adds to the variants alone shows only in the end; it goes to the whole module.
@@ -688,6 +689,7 @@ impl Names<'_> {
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             f.extend(number(x, "minSdk").map(|v| Fact::one(at("minSdk"), v)));
             constants(&at(""), &x["constants"], &mut f);
+            text_map(&at("resValues"), &x["resourceValues"], &mut f);
             placeholders(&at(""), &x["placeholders"], &mut f);
             rules(&at(""), x, &mut f);
             flavors.push(name);
@@ -712,6 +714,7 @@ impl Names<'_> {
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             constants(&at(""), &x["constants"], &mut f);
+            text_map(&at("resValues"), &x["resourceValues"], &mut f);
             placeholders(&at(""), &x["placeholders"], &mut f);
             rules(&at(""), x, &mut f);
             if x["shrink"] == true {

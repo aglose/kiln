@@ -106,6 +106,7 @@ androidLibrary {
   parcelize {}
   metro { version "1.6.0", options ["interop-include-javax-annotations": "true"] }
   nativeCode { ndk "30.0.16248370", abis ["arm64-v8a"] }
+  resValues ["string/app_label": "Example", "integer/count": "17"]
   manifestPlaceholders [deepLinkHost: "example.com", mapsKey: { localProperty "MAPS_KEY" }]
   sources [main: { assets ["../node_modules/rules/dist"] }]
   dependencies { ksp [:projects.codegen] }
@@ -114,6 +115,7 @@ androidLibrary {
 
 - `viewBinding` writes the same classes as Android's plugin; the version is that of the small library they need.
 - `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. The libraries are packed as CMake made them; Kiln does not strip them.
+- `resValues` declares generated Android resources by type and name. A build type wins over a flavor, and the highest-priority flavor wins over the module default. Only the winning values are read. The importer checks them against Gradle's generation task. It reports unverified keys without printing their values.
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
 - The importer preserves non-default Kotlin module names with `kotlin { moduleName "root:name" }`. Kotlin and KSP both receive that name.

@@ -318,6 +318,8 @@ trait Android {
   /// Constants in the class `BuildConfig`, which exists when this is written.
   /// Text, whole numbers and booleans have their own type; for others say it: `{ type "long", value "3L" }`.
   buildConfig: [String: BuildConfigValue]?
+  /// Android resources keyed by type/name, such as `"string/app_label"`.
+  resValues: [String: Text]?
   /// What stands in the manifest for `${name}`.
   manifestPlaceholders: [String: Text]?
   /// Versions of the app that differ in content, by name. Modules must agree on the names in a dimension.
@@ -393,6 +395,8 @@ record Flavor {
   minSdk: Int?
   /// More constants for `BuildConfig`, or other values for those of the module.
   buildConfig: [String: BuildConfigValue]?
+  /// Android resources keyed by type/name, such as `"string/app_label"`.
+  resValues: [String: Text]?
   /// More of them, or other values for those of the module.
   manifestPlaceholders: [String: Text]?
   /// Additional rules for the app when this flavor is selected.
@@ -426,6 +430,8 @@ record BuildType {
   unsigned: Bool?
   /// More constants for `BuildConfig`, or other values for those of the module.
   buildConfig: [String: BuildConfigValue]?
+  /// Android resources keyed by type/name, such as `"string/app_label"`.
+  resValues: [String: Text]?
   /// More placeholders for the manifest, or other values for those of the module.
   manifestPlaceholders: [String: Text]?
   /// Additional rules for apps using this variant of a library.

@@ -14,9 +14,19 @@ impl Engine {
 
     /// Resources that plugins of an application generate, as folders. Weaker than none: they come after the app's own.
     fn generated_res(&self, m: &Module) -> Res<Vec<PathBuf>> {
-        if m.kind != ModuleKind::AndroidApplication { return Ok(vec![]); }
+        if m.tests.is_some() || crate::instrument::target(m).is_some() { return Ok(vec![]); }
         let at = self.at(&m.path).join("generated-res"); let dir = self.p.root.join(&m.dir); let mut out = vec![]; let debug = self.debuggable(m); let bytes = |l: generated::ResFiles| -> Vec<(String, Vec<u8>)> { l.into_iter().map(|(n, t)| (n, t.into_bytes())).collect() };
         let mut add = |n: &str, files: &[(String, Vec<u8>)]| -> Res { let d = at.join(n); let want: BTreeSet<PathBuf> = files.iter().map(|f| d.join(&f.0)).collect(); for f in list(&d, &|_| true) { if !want.contains(&f) { remove(&f)?; } } for (f, t) in files { put(&d.join(f), t)?; } out.push(d); Ok(()) };
+        let values = self.a(m)?.res_values_for(&self.variant(m)).into_iter()
+            .map(|(name, value)| self.p.outside.text(value).map(|text| (name, text)))
+            .collect::<Res<BTreeMap<_, _>>>()?;
+        if values.is_empty() {
+            remove(&at.join("resValues"))?;
+        } else {
+            let xml = android(generated::resource_values(&values))?;
+            add("resValues", &[("values/gradleResValues.xml".into(), xml.into_bytes())])?;
+        }
+        if m.kind != ModuleKind::AndroidApplication { return Ok(out); }
         if m.features.google_services {
             let mut places: Vec<PathBuf> = self.sets(m).iter().rev().map(|x| dir.join("src").join(x)).collect(); places.push(dir.clone());
             let f = places.iter().map(|d| d.join("google-services.json")).find(|f| f.is_file()).ok_or_else(|| format!("{}: googleServices needs google-services.json in {}", m.path, m.dir))?;

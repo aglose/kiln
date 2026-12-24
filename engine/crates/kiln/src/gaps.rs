@@ -65,7 +65,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     if declared(&|c| c == "annotationProcessor" || (c.ends_with("AnnotationProcessor") && !c.to_lowercase().contains("test"))) { out.push("annotation processors for Java are not supported".into()); }
     let Some(k) = &m.android else { return }; for f in ["dataBinding", "aidl", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
-    for (what, l) in [("resValues", &e["resValues"]), ("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
+    for (what, l) in [("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
     for (name, ours) in [("abiFilters", &k.packaging.abi_filters), ("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
         if e[name].is_array() && words(&e[name]).into_iter().collect::<BTreeSet<_>>() != ours.iter().map(String::as_str).collect() {
             out.push(format!("{name} differ for this variant"));
@@ -256,6 +256,17 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
     } else if expected("consumerKeep").into_iter().ne(k.consumer_rules_for(v).map(|f| crate::files::plain(&base.join(f)))) {
         out.push(format!("consumerKeepRules differ for {}", v.name));
     }
+    let ours = k.res_values_for(v);
+    if let Some(values) = e["resourceValues"].as_object() {
+        let mut odd = BTreeSet::new();
+        for name in ours.keys().copied().chain(values.keys().map(String::as_str)) {
+            let value = values.get(name).and_then(|c| c["value"].as_str()?.strip_prefix('"')?.strip_suffix('"'));
+            if value.is_none() || ours.get(name).and_then(|g| p.outside.text(g).ok()).as_deref() != value { odd.insert(name); }
+        }
+        if !odd.is_empty() { out.push(format!("resValues differ or cannot be verified: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
+    } else if !words(&e["resValues"]).is_empty() || !ours.is_empty() {
+        out.push("cannot verify resValues without Gradle's resource generation task".into());
+    }
     let mine = k.placeholders_for(v);
     let mut odd = BTreeSet::new();
     for name in words(&e["placeholders"]) { if !mine.contains_key(name) { odd.insert(name); } }
@@ -308,6 +319,8 @@ mod tests {
             (r#"{"android":{"buildTypes":[{"name":"debug","shrink":true}]}}"#, "shrinkResources"),
             (r#"{"android":{"packaging":{"jniExcludes":["**/a.so"]}}}"#, "jniExcludes"),
             (r#"{"effective":{"minify":true}}"#, "minify"),
+            (r#"{"effective":{"resourceValues":{"string/label":{"value":"PRIVATE"}}}}"#, "string/label"),
+            (r#"{"effective":{"resValues":["string/label"]}}"#, "resValues"),
             (r#"{"effective":{"placeholderValues":{"host":"PRIVATE"}}}"#, "host"),
             (r#"{"effective":{"signing":{"alias":"PRIVATE","schemes":[null,false]}}}"#, "alias"),
             (r#"{"tasks":{"java":{"args":["PRIVATE"]}}}"#, "compiler arguments"),

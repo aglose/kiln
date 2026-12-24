@@ -150,7 +150,7 @@ def tasksOf = { p, v ->
   out
 }
 // What Gradle ends up with for the wanted variant, after the default, the flavors and the build type were put together. `kiln import` compares it with the build files.
-def holders
+def holders, resourcesOf
 def effective = { p, a, app, v ->
   def dims = attempt { a.flavorDimensionList } ?: a.productFlavors*.dimension.unique(); def combos = [[]]
   dims.each { d -> combos = combos.collectMany { c -> a.productFlavors.findAll { it.dimension == d }.collect { c + [it] } } }
@@ -168,7 +168,8 @@ def effective = { p, a, app, v ->
   id = task(man, "applicationId") ?: id; vers = task(man, "versionName") ?: vers; def values = task(man, "manifestPlaceholders"); def none = { l -> l == null ? [] : l.toList() }
   if (values == null) { values = [:]; all { it.manifestPlaceholders }.each { values.putAll(it) } }
   def result = [applicationId: app ? id : null, versionCode: app ? (task(man, "versionCode") ?: last { it.versionCode }) : null, versionName: app ? vers : null, minSdk: attempt { task(man, "minSdkVersion") as Integer } ?: last { it.minSdk }, targetSdk: app ? (attempt { task(man, "targetSdkVersion") as Integer } ?: last { it.targetSdk }) : null, sets: sets, buildConfigFields: fields, minify: attempt { type.minifyEnabled },
-    resValues: all { it.resValues }.collectMany { it.keySet() }.unique(), placeholders: values.keySet().toList(), placeholderValues: holders(values), signing: app && sign ? [file: attempt { sign.storeFile?.path }, alias: attempt { sign.keyAlias }, schemes: (1..4).collect { i -> attempt { sign."enableV${i}Signing" } }] : null,
+    resValues: all { it.resValues }.collectMany { it.keySet() }.unique(),
+    resourceValues: resourcesOf(task("generate${cap(v)}ResValues", "items")), placeholders: values.keySet().toList(), placeholderValues: holders(values), signing: app && sign ? [file: attempt { sign.storeFile?.path }, alias: attempt { sign.keyAlias }, schemes: (1..4).collect { i -> attempt { sign."enableV${i}Signing" } }] : null,
     abiFilters: (all { it.ndk.abiFilters }.flatten() + none(task("package${cap(v)}", "abiFilters"))).unique(), native: [attempt { a.externalNativeBuild.cmake.path?.path }, attempt { a.externalNativeBuild.ndkBuild.path?.path }].findAll(),
     cmake: attempt { a.externalNativeBuild.cmake.path } ? [ndk: a.ndkVersion, version: attempt { a.externalNativeBuild.cmake.version }] + ["arguments", "cFlags", "cppFlags", "targets", "abiFilters"].collectEntries { n -> [n, all { x -> x.externalNativeBuild.cmake."$n" }.flatten().unique()] } : null, splits: [attempt { a.splits.abi.enable } ? "abi" : null, attempt { a.splits.density.enable } ? "density" : null].findAll(),
     parts: app ? (attempt { a.dynamicFeatures.toList() } ?: []) + [attempt { a.assetPacks } ? "asset packs" : null, attempt { a.bundle.texture.enableSplit } ? "textures" : null, attempt { a.bundle.deviceTier.enableSplit } ? "device tiers" : null, attempt { a.bundle.countrySet.enableSplit } ? "countries" : null].findAll() : [],
@@ -195,6 +196,10 @@ def constants = { fields ->
   } } ?: [:]
 }
 holders = { m -> constants(m?.collectEntries { k, v -> [k, ["String", "\"$v\"" as String]] }) }
+// Gradle's map uses type/name keys. Use the same redaction as placeholders.
+resourcesOf = { fields ->
+  fields == null ? null : holders(fields.collectEntries { key, field -> [(key.toString()): field.value] })
+}
 def describe = { p ->
   def v = V
   def a = p.extensions.findByName("android"); def m = [path: p.path, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: rel(p.rootDir, p.projectDir), plugins: p.plugins.collect { it.class.name }.unique()]
@@ -211,11 +216,13 @@ def describe = { p ->
       flavors: a.productFlavors.toList().sort { f -> (attempt { a.flavorDimensionList } ?: []).indexOf(f.dimension) }.collect { f -> [name: f.name, dimension: f.dimension,
         testApplicationId: attempt { f.testApplicationId }, testRunner: attempt { f.testInstrumentationRunner },
         runnerArguments: holders(attempt { f.testInstrumentationRunnerArguments }),
+        resourceValues: resourcesOf(attempt { f.resValues }),
         applicationId: attempt { f.applicationId }, targetSdk: attempt { f.targetSdk }, versionCode: attempt { f.versionCode },
         versionName: attempt { f.versionName }, signing: attempt { f.signingConfig?.name }, minSdk: attempt { f.minSdk }, idSuffix: attempt { f.applicationIdSuffix }, nameSuffix: attempt { f.versionNameSuffix }, placeholders: holders(attempt { f.manifestPlaceholders }), keep: attempt { f.proguardFiles*.path }, consumerKeep: attempt { f.consumerProguardFiles*.path }, constants: constants(attempt { f.buildConfigFields })] },
-      buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resValues: attempt { b.resValues.collectEntries { k, f -> [k, [f.type, f.value]] } }, placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
+      buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resourceValues: resourcesOf(attempt { b.resValues }), placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
         unsigned: attempt { app && b.signingConfig == null && a.defaultConfig.signingConfig == null },
         fallbacks: attempt { b.matchingFallbacks.toList() }, keep: attempt { b.proguardFiles*.path }, consumerKeep: attempt { b.consumerProguardFiles*.path }] },
+      resourceValues: resourcesOf(attempt { a.defaultConfig.resValues }),
       constants: constants(attempt { a.defaultConfig.buildConfigFields }), keep: attempt { a.defaultConfig.proguardFiles*.path }, consumerKeep: attempt { a.defaultConfig.consumerProguardFiles*.path }, jacoco: attempt { a.testCoverage.jacocoVersion }, selfInstrumenting: attempt { a.experimentalProperties["android.experimental.self-instrumenting"] as boolean },
       missing: attempt { a.defaultConfig.missingDimensionStrategies.collectEntries { k, d -> [k, [d.requested] + d.fallbacks.toList()] } }, keys: attempt { a.signingConfigs.collectEntries { [it.name, it.storeFile?.path] } },
       tests: [targetSdk: attempt { app ? null : a.testOptions.targetSdk }, resources: attempt { a.testOptions.unitTests.includeAndroidResources }, defaults: attempt { a.testOptions.unitTests.returnDefaultValues }, runner: attempt { a.defaultConfig.testInstrumentationRunner },
