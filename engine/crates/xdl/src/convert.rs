@@ -609,6 +609,10 @@ impl Names<'_> {
             }
         }
         let run = &m["testRun"];
+        if m["separateTestKsp"] == true { f.push(Fact::one("testing.unit.separateKsp", "true")); }
+        for field in ["includeClasses", "excludeClasses"] {
+            f.extend(list(run, field).filter_map(Json::as_str).map(|x| Fact::of(format!("testing.unit.{field}"), quote(x))));
+        }
         if let Some(n) = run["forkEvery"].as_u64().filter(|n| *n > 0) { f.push(Fact::one("testing.unit.forkEvery", n.to_string())); }
         if run["platform"] == true { f.push(Fact::one("testing.unit.junitPlatform", "true")); }
         f.extend(number(t, "targetSdk").map(|v| Fact::one("testing.targetSdk", v)));

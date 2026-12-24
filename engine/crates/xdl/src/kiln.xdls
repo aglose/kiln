@@ -193,6 +193,12 @@ record Testing {
 
 /// Tests on this computer, in `src/test`.
 record UnitTests {
+  /// Run only processors from testDependencies.unit.ksp for unit tests.
+  separateKsp: Bool = false
+  /// Ant patterns relative to the compiled test classes directory.
+  includeClasses: [String]?
+  /// Exclude compiled class paths matching any of these Ant patterns, even when included.
+  excludeClasses: [String]?
   /// Use the JUnit Platform launcher and engines on the test runtime class path.
   junitPlatform: Bool = false
   /// Start a new JVM after this many test classes. Zero runs the module together.

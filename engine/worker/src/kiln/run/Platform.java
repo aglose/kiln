@@ -4,6 +4,7 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.regex.Pattern;
 import org.junit.platform.engine.*;
+import org.junit.platform.engine.discovery.ClassNameFilter;
 import org.junit.platform.engine.discovery.DiscoverySelectors;
 import org.junit.platform.engine.support.descriptor.*;
 import org.junit.platform.launcher.*;
@@ -22,6 +23,9 @@ final class Platform implements TestExecutionListener {
 
     static void execute(List<String> inputs, List<Pattern> only, Path xml, String mode) throws Exception {
         var request = LauncherDiscoveryRequestBuilder.request();
+        if (!skippedClasses.isEmpty()) {
+            request.filters((ClassNameFilter) name -> FilterResult.includedIf(!skippedClasses.contains(name)));
+        }
         if (mode.equals("batch")) {
             for (var name : inputs) request.selectors(DiscoverySelectors.selectClass(name));
         } else {

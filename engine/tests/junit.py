@@ -51,6 +51,13 @@ class Fifth {
     xml = Path(mixed["modules"][0]["xml"])
     assert sum(len(ET.parse(p).findall("testcase")) for p in xml.glob("TEST-*.xml")) == 5
     assert run("--only", "Fifth.works")["passed"] == 1
+    # Compiled class paths, independent from --only method selection.
+    platform = build.read_text()
+    build.write_text(platform.replace("junitPlatform true", 'junitPlatform true, excludeClasses ["**/Fifth*.class"]'))
+    assert run()["passed"] == 2
+    build.write_text(platform.replace("junitPlatform true", 'junitPlatform true, includeClasses ["**/Fifth*.class"]'))
+    assert run(success=False)["failed"] == 1
+    build.write_text(platform)
     # The two test classes deliberately share a property name. They only pass
     # together if the launcher starts a fresh JVM for the second class.
     fifth.write_text("""import org.junit.jupiter.api.*;
@@ -69,6 +76,22 @@ class Fifth {
     build.write_text(build.read_text().replace("junitPlatform true", "junitPlatform true, forkEvery 1"))
     assert run()["passed"] == 5
     assert run("--only", "Sixth.works")["passed"] == 1
+    batched = build.read_text()
+    build.write_text(batched.replace("forkEvery 1", 'forkEvery 1, excludeClasses ["Sixth.class"]'))
+    assert run()["passed"] == 4
+    build.write_text(batched)
     # With the engine removed, the two passing JUnit 4 tests cannot mask the missing tests.
     build.write_text(build.read_text().replace('"org.junit.jupiter:junit-jupiter-engine:5.10.2",', ''))
     assert "junit-jupiter-engine" in str(run(success=False)["broken"])
+
+    # The standalone JUnit 4 runner must filter before grouping classes into JVMs.
+    fifth.unlink()
+    build.write_text("""androidLibrary {
+  namespace "kiln.example.greeting"
+  testing { unit { includeClasses ["**/*.class"], excludeClasses ["Sixth.class"] } }
+  testDependencies { unit { implementation [:libs.junit] } }
+}
+""")
+    assert run()["passed"] == 2
+    build.write_text(build.read_text().replace('excludeClasses ["Sixth.class"]', 'excludeClasses []'))
+    assert run()["passed"] == 3
