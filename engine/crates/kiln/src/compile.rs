@@ -22,8 +22,16 @@ impl Engine {
     pub fn libs(&self, kind: &str, m: &Module) -> &[String] { self.lock.list(&crate::lock::key(kind, &m.path, &self.variant(m).name)) }
     /// The names of the source sets, the weakest first. Of two flavors that of the first dimension wins.
     pub fn sets(&self, m: &Module) -> Vec<String> {
-        if m.tests.is_some() { let main = Module { tests: None, ..m.clone() }; return self.sets(&main).iter().enumerate().map(|(i, x)| if i == 0 { "test".into() } else { format!("test{}", upper(x)) }).collect(); }
-        let mut s = vec!["main".to_string()]; if m.android.is_none() { return s; } let v = self.variant(m); s.extend(v.flavors.iter().rev().cloned()); if v.flavors.len() > 1 { s.push(joined(&v.flavors)); } if !v.flavors.is_empty() { s.push(v.build_type.clone()); } s.push(v.name); s
+        let mut sets = vec!["main".to_string()];
+        if m.android.is_some() {
+            let v = self.variant(m);
+            sets.extend(v.flavors.iter().rev().cloned());
+            if v.flavors.len() > 1 { sets.push(joined(&v.flavors)); }
+            if !v.flavors.is_empty() { sets.push(v.build_type); }
+            sets.push(v.name);
+        }
+        let prefix = if m.tests.is_some() { "test" } else if crate::instrument::target(m).is_some() { "androidTest" } else { return sets };
+        sets.into_iter().enumerate().map(|(i, x)| if i == 0 { prefix.into() } else { format!("{prefix}{}", upper(&x)) }).collect()
     }
     pub fn min_sdk(&self, m: &Module) -> i64 { m.android.as_ref().map_or(0, |a| self.variant(m).flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)).find_map(|f| f.min_sdk).unwrap_or(a.min_sdk)) }
     /// Folders of one kind in the source sets of a module, the weakest first.
@@ -33,7 +41,7 @@ impl Engine {
     pub fn debuggable(&self, m: &Module) -> bool { let t = self.variant(m).build_type; m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.name == t && b.debuggable)) }
 
     /// Java and Kotlin that people wrote. Kotlin and Java may lie in either folder.
-    fn written(&self, m: &Module) -> Vec<PathBuf> { ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).flat_map(|d| list(&d, &|n| n.ends_with(".kt") || n.ends_with(".java"))).collect() }
+    pub fn written(&self, m: &Module) -> Vec<PathBuf> { ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).flat_map(|d| list(&d, &|n| n.ends_with(".kt") || n.ends_with(".java"))).collect() }
     fn hashed(&self, f: &[PathBuf], of: impl Fn(&Path) -> Res<String>) -> Res<BTreeMap<String, String>> { f.iter().map(|p| Ok((s(p), of(p)?))).collect() }
     fn content(&self, p: &Path) -> Res<String> { Ok(self.hashes.of(p)?.to_hex()[..32].to_string()) }
 
@@ -114,6 +122,9 @@ impl Engine {
     }
     /// Application id, version code and version name of this variant.
     pub fn app_id(&self, m: &Module) -> Res<(String, Option<i64>, Option<String>)> {
+        if let Some(app) = crate::instrument::target(m) {
+            return Ok((format!("{}.test", self.app_id(self.module(app)?)?.0), None, None));
+        }
         let a = m.android.as_ref().ok_or("no Android module")?; let v = self.variant(m); let mut id = a.application_id.clone().unwrap_or_else(|| a.namespace.clone()); let mut name = a.version_name.as_ref().map(|n| self.p.outside.text(n)).transpose()?; let bt = a.build_types.iter().find(|b| b.name == v.build_type);
         let fl = v.flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)); let more = fl.map(|f| (&f.application_id_suffix, &f.version_name_suffix)).chain(bt.map(|b| (&b.application_id_suffix, &b.version_name_suffix)));
         for (i, n) in more { if let Some(x) = i { if !x.starts_with('.') { id.push('.'); } id.push_str(x); } if let (Some(x), Some(v)) = (n, name.as_mut()) { v.push_str(x); } }
@@ -187,7 +198,7 @@ impl Engine {
         // The Android plugin adds these two by itself.
         if m.kind == ModuleKind::AndroidApplication && m.tests.is_none() { a.push("-Xuse-inline-scopes-numbers".into()); }
         // Tests may use what is internal in their module.
-        if let Some(t) = &m.tests { a.push(format!("-Xfriend-paths={}", ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).join(","))); }
+        if let Some(t) = m.tests.as_deref().or_else(|| crate::instrument::target(m)) { a.push(format!("-Xfriend-paths={}", ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).join(","))); }
         if m.features.compose.is_some() { a.push("-Xallow-unstable-dependencies".into()); }
         let mut q = self.kotlin_tools()?; let plugins = |t: &str| -> Res<Vec<String>> { Ok(self.tool(t)?.iter().map(|p| s(p)).collect()) }; let mut own = vec![]; let mut po = vec![];
         if let Some(x) = &m.features.compose { own.extend(plugins("compose")?); let p = "androidx.compose.compiler.plugins.kotlin:"; po.push(format!("{p}sourceInformation=true")); po.push(format!("{p}traceMarkersEnabled=true")); for f in &x.stability_files { let f = self.p.root.join(f); po.push(format!("{p}stabilityConfigurationPath={}", f.display()));}

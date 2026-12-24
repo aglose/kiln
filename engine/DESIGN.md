@@ -1,6 +1,6 @@
 # Kiln engine: a build system for Android and Kotlin that does not run Gradle
 
-Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK or as an app bundle for Google Play. SDK lint works without Gradle. Device tests still need Gradle. See [The test that decided](#the-test-that-decided).
+Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK or as an app bundle for Google Play. SDK lint works without Gradle. `kiln device-test` runs application tests on a connected device. See [The test that decided](#the-test-that-decided).
 
 ## What it is
 
@@ -120,13 +120,14 @@ androidLibrary {
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `test`, `run` and `stop` exist. `why` is still planned. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `test`, `device-test`, `run` and `stop` exist. `why` is still planned. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
 | `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
 | `kiln lint :app --variant demoRelease --vital` | Checks fatal lint issues. Leave out `--vital` for the full lint report. |
 | `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
+| `kiln device-test :app --device SERIAL` | Builds and installs both APKs, runs instrumentation and writes JUnit XML. Use `--assemble-only` instead of `--device SERIAL` to build without adb |
 | `kiln run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
 | `kiln why :core:data` | Why it was rebuilt, or why it was not: the changed name and who uses it |
 | `kiln show :app` | Every value in effect and the line it comes from |
@@ -330,6 +331,23 @@ Checked with Now in Android: the same 173 tests as Gradle, by name, with the sam
 `testing { unit { junitPlatform true } }` uses the project's JUnit Platform launcher and engines. Kiln imports Gradle's choice and also detects Jupiter dependencies. Put `junit-platform-launcher` and `junit-jupiter-engine` on the test runtime class path, plus `junit-vintage-engine` when JUnit 4 is present. Missing required engines stop the run. The mixed suite in CI exercises a failing nested Jupiter test alongside passing JUnit 4 tests, XML output and method selection.
 
 Not there yet: tests in `src/testFixtures`, a report as a page, projects without an application. Robolectric still downloads its Android files by itself.
+
+### Tests on a connected device
+
+For an application, put tests in `src/androidTest`, with optional flavor and variant folders such as `src/androidTestDemo` and `src/androidTestDemoDebug`. Configure the runner and its libraries in the application module.
+
+```
+testing { device { runner "androidx.test.runner.AndroidJUnitRunner", animationsDisabled true } }
+testDependencies {
+  device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] }
+}
+```
+
+Run `kiln device-test :app --variant demoDebug --assemble-only` once to add the device class paths to `kiln.lock`. Subsequent builds can use `--locked`. Kiln resolves test dependencies against the app's runtime versions. The test APK compiles against the app and omits libraries the app already packages. Its ID is the selected application ID plus `.test`.
+
+`kiln device-test :app --variant demoDebug --device SERIAL` installs both APKs and runs instrumentation every time. Omit the serial for adb's default device. Use `--only 'demo.sample.VariantTest#target'` to select one method or repeat `--only` with class names. The raw transcript and JUnit XML go in `.kiln/<variant>/app@androidTest/results/`. A failed test, an empty suite or an incomplete run returns a nonzero exit status. Use `--json` for counts, failures and paths.
+
+Use a debuggable, unminified application with minSdk 24 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, install helper APKs, run test annotation processors or support standalone test modules and custom test IDs.
 
 ## Moving over
 
