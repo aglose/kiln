@@ -91,7 +91,67 @@ def verify_apk(apk, patches):
                 assert archive.read(entry) == patches[name], name
 
 
-def edit_patch(root, variant, apk, digest):
+def dex_keys(store):
+    return {p.name for p in (store / "dex").glob("*") if p.is_dir()}
+
+
+def conversions(report):
+    # Exclude the project's module, resource and synthetic dex steps.
+    return sum(s["step"].endswith(" dex") and not s["step"].startswith(":")
+               for s in report["steps"])
+
+
+def compare_dex(restored, before, after, required, initial_count, clean_count):
+    # Each shared D8 conversion creates one content-addressed directory. An
+    # empty dex store reveals exactly which keys this particular variant uses.
+    assert required and len(required) == clean_count, (len(required), clean_count)
+    assert restored <= before, "Restored dex entries disappeared before the build"
+    assert required <= after, f"Missing dex output keys: {sorted(required - after)[:10]}"
+    generated = required - before
+    assert after - before == generated, sorted((after - before) ^ generated)[:10]
+    assert initial_count == len(generated), (initial_count, len(generated))
+    from_cache = required & restored
+    from_play = required & (before - restored)
+    print(f"External dex conversions for internalDebug: {clean_count} required, "
+          f"{len(from_cache)} reused from the restored CI cache, "
+          f"{len(from_play)} reused from playDebug, {initial_count} executed", flush=True)
+    if restored and not from_cache:
+        raise AssertionError("Restored dex cache supplied no internalDebug conversions")
+
+
+def compare_clean(root, variant, apk, edited, baseline):
+    from unittest.mock import patch
+
+    restored, before, initial_count = baseline
+    store = Path(os.environ["KILN_STORE"]).resolve()
+    after = dex_keys(store)
+    # Keep import metadata, the original incremental tree and the signing
+    # identity. Only downloaded artifacts are shared with the clean store.
+    with tempfile.TemporaryDirectory(dir=root.parent) as workspace:
+        out = Path(workspace) / "out"
+        fresh = Path(workspace) / "store"
+        fresh.mkdir()
+        (fresh / "files").symlink_to(store / "files", target_is_directory=True)
+        with patch.dict(os.environ, KILN_OUT=str(out), KILN_STORE=str(fresh)):
+            clean = kiln(root, variant, "build", "--once", "--locked", "--offline")
+        rebuilt = root / clean["apk"]
+        assert rebuilt.resolve().is_relative_to(out.resolve()), rebuilt
+        assert clean["signed"] and any(s["step"] == ":app apk" for s in clean["steps"])
+        digest = hashlib.sha256(rebuilt.read_bytes()).hexdigest()
+        if digest != edited:
+            def entries(path):
+                with ZipFile(path) as archive:
+                    return {f.filename: (f.CRC, f.file_size) for f in archive.infolist()}
+            left, right = entries(apk), entries(rebuilt)
+            changed = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
+            raise AssertionError(f"Edited APK {edited} differs from clean {digest}. "
+                                 f"Entries with different size or CRC: {changed[:20]}")
+        print(f"Edited {variant} APK matched a clean offline build byte for byte, SHA-256 {digest}",
+              flush=True)
+        compare_dex(restored, before, after, dex_keys(fresh), initial_count, conversions(clean))
+
+
+def edit_patch(root, variant, apk, digest, baseline=None):
     patch = root / MODULE / "src/main/assets/second.json"
     original = patch.read_bytes()
     for content in (b'{"value":42}\n', original):
@@ -100,6 +160,11 @@ def edit_patch(root, variant, apk, digest):
         assert [s["step"] for s in report["steps"]] == [":app apk"], report["steps"][:5]
         with ZipFile(apk) as archive:
             assert archive.read("assets/second.json") == content
+        if content != original:
+            edited = hashlib.sha256(apk.read_bytes()).hexdigest()
+            assert edited != digest, "Config edit did not change the APK"
+            if baseline is not None:
+                compare_clean(root, variant, apk, edited, baseline)
     assert hashlib.sha256(apk.read_bytes()).hexdigest() == digest
     print("Editing and restoring a patch only repackaged the APK and restored its original checksum")
 
@@ -125,13 +190,16 @@ def compare_tests(root, variant, module, directory, count):
 def build(root, variant, patches):
     lock = (root / "kiln.lock").read_bytes()
     flags = ["--once", "--locked"]
+    snapshot = os.environ.get("DDG_RESTORED_DEX_KEYS") if patches else None
+    if snapshot:
+        restored = set(Path(snapshot).read_text().splitlines())
+        before = dex_keys(Path(os.environ["KILN_STORE"]))
     cold = kiln(root, variant, "build", *flags)
     assert cold["signed"] and cold["steps"]
     apk = root / cold["apk"]
     verify_apk(apk, patches)
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
-    misses = sum(s["step"].endswith(" dex") and not s["step"].startswith(":")
-                 for s in cold["steps"])
+    misses = conversions(cold)
     print(f"{variant} built in {cold['seconds']:.1f}s, {misses} external libraries dexed, "
           f"APK SHA-256 {digest}", flush=True)
     warm = kiln(root, variant, "build", *flags, "--offline")
@@ -144,19 +212,24 @@ def build(root, variant, patches):
         generated = root / ".kiln" / variant / "privacy-config-internal/generated/java" / path
         field = f'CONFIG_PATCHES = "{",".join(patches)}"'
         assert field in gradle.read_text() and field in generated.read_text()
-        edit_patch(root, variant, apk, digest)
+        baseline = (restored, before, misses) if snapshot else None
+        edit_patch(root, variant, apk, digest, baseline)
         compare_tests(root, variant, ":privacy-config-internal", MODULE, 16)
     compare_tests(root, variant, ":settings-api", "settings/settings-api", 14)
     assert (root / "kiln.lock").read_bytes() == lock
     return apk
 
 
-def run(source, root, variant):
+def checkout(source, root):
     subprocess.run(["git", "clone", "--quiet", "--depth", "1", source.as_uri(), root], check=True)
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() != REVISION:
         raise ValueError("Expected DuckDuckGo revision " + REVISION)
     subprocess.run(["git", "submodule", "update", "--init", "--depth", "1"], cwd=root, check=True)
     os.environ.update(KILN_STRICT_IMPORT="1", ORG_GRADLE_PROJECT_useProprietaryFont="false")
+
+
+def prepare(source, root, variant):
+    checkout(source, root)
     patches = PATCHES if variant == "internalDebug" else {}
     migrate(root, patches)
     imported = kiln(root, variant, "import")
@@ -166,6 +239,11 @@ def run(source, root, variant):
     assert f"CONFIG_PATCHES: {expected}" in (root / MODULE / "kiln.xdl").read_text()
     if os.environ.get("GITHUB_ACTIONS") == "true":
         subprocess.run(["./gradlew", "--stop"], cwd=root, check=True)
+    return patches
+
+
+def run(source, root, variant):
+    patches = prepare(source, root, variant)
     return build(root, variant, patches)
 
 

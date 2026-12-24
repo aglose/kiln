@@ -6,9 +6,11 @@ on:
     branches: [main]
     paths: ['engine/**', '.github/workflows/engine-scale.yml']
   workflow_dispatch:
+  schedule:
+    - cron: '17 6 * * 4'
 permissions: { contents: read }
 concurrency:
-  group: engine-scale-${{ github.ref }}
+  group: engine-scale-${{ github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'clean' || 'regular' }}
   cancel-in-progress: true
 
 jobs:
@@ -71,7 +73,7 @@ jobs:
   duckduckgo:
     name: Compare four DuckDuckGo variants and build both debug APKs
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 110 || 75 }}
     env:
       DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
       GRADLE_OPTS: -Dorg.gradle.workers.max=4
@@ -113,24 +115,34 @@ jobs:
             python3 engine/tests/duckduckgo.py "$project" --variant "$variant"
           done
       - name: Install the native compiler and packaging tools
+        id: android_sdk
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
             'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358' 'build-tools;36.0.0'
+          echo "boot=$(sha256sum "$ANDROID_HOME/platforms/android-36/android.jar" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache/restore@v5
         id: libraries
         with:
           path: &duckduckgo-dex |
             ${{ runner.temp }}/ddg-store/dex
             ${{ runner.temp }}/ddg-store/synthetics
-          key: ddg-dex-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}-${{ hashFiles('engine/worker/src/**', 'engine/Cargo.lock', 'engine/crates/kiln/src/package.rs') }}
+          key: ddg-dex-v2-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}-${{ steps.android_sdk.outputs.boot }}-${{ hashFiles('engine/worker/src/**', 'engine/Cargo.lock', 'engine/crates/kiln/src/engine.rs', 'engine/crates/kiln/src/package.rs') }}
       - name: Build and test fresh migrations with and without config patches
         env:
           KILN_THREADS: '3'
           KILN_HEAP: 6g
+          COMPARE_CLEAN: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: |
+          # Record restored entries before playDebug adds its own conversions.
+          # A manual or weekly run also rebuilds the edited internal app from scratch.
+          if [[ "$COMPARE_CLEAN" == true ]]; then
+            export DDG_RESTORED_DEX_KEYS="$RUNNER_TEMP/restored-dex.txt"
+            mkdir -p "$KILN_STORE/dex"
+            find "$KILN_STORE/dex" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' > "$DDG_RESTORED_DEX_KEYS"
+          fi
           python3 -u engine/tests/duckduckgo_build.py duckduckgo --variant playDebug
           python3 -u engine/tests/duckduckgo_build.py duckduckgo --variant internalDebug --save-apk "$RUNNER_TEMP/internal.apk"
-      - name: Require DuckDuckGo onboarding on headless Android 16
+      - name: Require DuckDuckGo onboarding and a new tab on headless Android 16
         env:
           SYSTEM_IMAGE: 'system-images;android-36;google_apis;x86_64'
         run: bash engine/tests/headless.sh python3 engine/tests/duckduckgo_launch.py "$RUNNER_TEMP/internal.apk"
