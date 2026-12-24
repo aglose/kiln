@@ -160,7 +160,7 @@ impl Engine {
     }
     /// What a bundle says about how it was made; none of it reaches a device but the profile.
     pub fn bundle_facts(&self, app: &Module) -> Res<Vec<(&'static str, Vec<u8>)>> {
-        let at = self.at(&app.path); let small = self.minified(app)?; let mut out = vec![("com.android.tools.build.gradle/app-metadata.properties", kiln_android::generated::app_metadata(crate::gaps::PLUGIN).1.into_bytes())];
+        let at = self.at(&app.path); let small = self.minified(app)?; let mut out = vec![("com.android.tools.build.gradle/app-metadata.properties", kiln_android::generated::app_metadata(self.p.android_plugin.version()).1.into_bytes())];
         if self.a(app)?.bundle.libraries != Some(false) { out.push(("com.android.tools.build.libraries/dependencies.pb", self.library_list(app)?)); }
         let files = [(small, "com.android.tools.build.obfuscation/proguard.map", "mapping.txt"), (small, "com.android.tools/r8.json", "r8/r8.json"), (!small && !self.debuggable(app), "com.android.tools/d8.json", "d8.json"), (!self.debuggable(app), "com.android.tools.build.profiles/baseline.prof", "profile/baseline.prof"), (!self.debuggable(app), "com.android.tools.build.profiles/baseline.profm", "profile/baseline.profm")];
         for (_, n, f) in files.into_iter().filter(|f| f.0) { let f = at.join(f); if f.is_file() { out.push((n, fs::read(&f).map_err(err(&f))?)); } } Ok(out)

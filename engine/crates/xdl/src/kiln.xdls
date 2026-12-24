@@ -47,7 +47,10 @@ record Tools {
   /// The Android build tools, as `sdkmanager` names them.
   androidBuildTools: String?
 
-  /// Version of com.android.tools.build:builder supplying D8, L8 and R8.
+  /// Android plugin tool versions and package metadata. Defaults to 9.3.2.
+  androidPlugin: Version?
+
+  /// Override only com.android.tools.build:builder supplying D8, L8 and R8.
   androidBuilder: Version?
 }
 

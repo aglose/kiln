@@ -31,7 +31,9 @@ buildscript {
         write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
         write(root / "app/build.gradle", """\
 plugins { id "com.android.application" }
+androidComponents.beforeVariants(androidComponents.selector().withBuildType("disabled")) { it.enable = false }
 android {
+    buildTypes { disabled { initWith debug } }
     namespace "org.example.app"
     compileSdk 36
     defaultConfig {
@@ -78,6 +80,11 @@ tasks.register("unrelated") { doLast guard }
         assert not any("releaseOnly" in s or "unrelated" in s for s in work), work
         assert not any(":shared:" in s for s in work), work
         assert not modules[":shared"]["extraWork"], modules[":shared"]["extraWork"]
+        model.unlink()
+        disabled = subprocess.run(command, cwd=root, text=True, capture_output=True, timeout=360,
+                                  env=dict(os.environ, KILN_MODEL=str(model), KILN_VARIANT="disabled"))
+        assert disabled.returncode and "no application has the variant disabled" in disabled.stderr, disabled.stderr
+        assert not model.exists()
 
 
 if __name__ == "__main__":

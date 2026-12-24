@@ -43,4 +43,18 @@ python3 engine/tests/scale.py verify "$transfer"
 
 For the production import check, use JDK 21 and a fresh disposable checkout of [DuckDuckGo Android at the tested revision](https://github.com/duckduckgo/Android/tree/ab60c8c98e1cb9a130389416463ecaf555cec655). Run `python3 engine/tests/duckduckgo.py /path/to/checkout`. This invokes that revision's Gradle wrapper and writes import files in the checkout. It checks the exact known differences, the ordered runtime graph, device class path sizes and the build refusal. Review a changed diagnostic against Gradle before updating the expected result. Once all differences are resolved, replace the refusal assertion with an APK build and tests.
 
-To reduce Maven Central requests, the DuckDuckGo job reuses the pinned revision's Gradle distribution, public dependencies and repository metadata from a successful main build. Each run generates a fresh model and lockfile. If Gradle reports HTTP 429 while downloading dependencies, the check retries after 60 seconds and again after 120 seconds. Comparison failures stop the job immediately.
+To reduce Maven Central requests, the DuckDuckGo job reuses the pinned revision's Gradle distribution, public dependencies and repository metadata from a successful main build. Each run generates a fresh model and lockfile. For Maven Central artifacts of at least 8 MiB without a checksum in the dependency metadata, Kiln checks Gradle's cached copy against the repository's SHA-256 before reusing it. A missing or mismatched checksum falls back to the normal download.
+
+Both production import checks retry HTTP 429 responses after 60 seconds and again after 120 seconds. A failure during Gradle setup restarts the import. If Gradle completed and Kiln was still resolving dependencies, the retry uses the same checkout's pending model. Comparison failures stop the job immediately.
+
+The DuckDuckGo job repeats the comparison for `playDebug`, `playRelease`, `fdroidRelease` and `internalDebug`. Pass `--variant` with one of those names to reproduce a single comparison. Use a fresh checkout per variant. DuckDuckGo disables `fdroidDebug` in Gradle.
+
+The [Element X job](../.github/workflows/engine-element.yml) runs weekly, on manual dispatch and on pull requests that change its workflow or test scripts. Other pull requests do not depend on the availability of its pinned nightly Matrix SDK. With JDK 21, Android platform 37.1 and Build Tools 36.0.0 installed, run the following in a fresh workspace.
+
+```sh
+git clone https://github.com/element-hq/element-x-android.git element-x
+git -C element-x checkout --detach 608f229d28723c9d22af28c4be198c80e0c5e534
+python3 engine/tests/element_x.py element-x
+```
+
+The check verifies the SDK archive checksum and compares app and unit test class paths. The unit test runtime comparison checks membership because the order still differs. The app must remain blocked while the known import differences remain.

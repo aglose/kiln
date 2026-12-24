@@ -1,0 +1,57 @@
+name: Compare Element X
+# Check changes to this fixture on PRs. Other PRs don't need the external nightly SDK.
+on:
+  pull_request:
+    paths: ['engine/tests/element_x.py', 'engine/tests/import_ci.py', '.github/workflows/engine-element.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * 2'
+permissions: { contents: read }
+concurrency:
+  group: engine-element-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Compare Element X fdroidDebug with Gradle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      ELEMENT_REVISION: 608f229d28723c9d22af28c4be198c80e0c5e534
+      GRADLE_OPTS: -Dorg.gradle.workers.max=4 -Dorg.gradle.parallel=false -Dorg.gradle.jvmargs=-Xmx4g
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Install the Android SDK used by this revision
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.1' 'build-tools;36.0.0'
+      - run: |
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v6
+        with:
+          repository: element-hq/element-x-android
+          ref: ${{ env.ELEMENT_REVISION }}
+          path: element-x
+          persist-credentials: false
+      # Keep only public downloads. Recreate the model, generated build files
+      # and lock from the checkout on every run.
+      - uses: actions/cache/restore@v5
+        id: downloads
+        with:
+          path: &element-downloads |
+            ${{ runner.temp }}/element-gradle/wrapper/dists
+            ${{ runner.temp }}/element-gradle/caches/modules-2/files-*
+            ${{ runner.temp }}/element-gradle/caches/modules-2/metadata-*
+          key: element-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.ELEMENT_REVISION }}
+      - name: Check class paths and enforce the import refusal
+        env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/element-gradle
+        run: python3 engine/tests/element_x.py element-x
+      - uses: actions/cache/save@v5
+        if: github.ref == 'refs/heads/main' && steps.downloads.outputs.cache-hit != 'true'
+        with:
+          path: *element-downloads
+          key: ${{ steps.downloads.outputs.cache-primary-key }}

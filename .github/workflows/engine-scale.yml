@@ -69,7 +69,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/engine/tests/scale.py" verify "$RUNNER_TEMP/transfer"
 
   duckduckgo:
-    name: Compare DuckDuckGo playDebug with Gradle
+    name: Compare DuckDuckGo variants with Gradle
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -97,11 +97,18 @@ jobs:
             ${{ runner.temp }}/ddg-gradle/caches/modules-2/files-*
             ${{ runner.temp }}/ddg-gradle/caches/modules-2/metadata-*
           key: ddg-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}
-      - name: Check class paths and enforce the import refusal
+      - name: Check Play, F-Droid and internal class paths and enforce import refusals
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
           GRADLE_OPTS: -Dorg.gradle.workers.max=4
-        run: python3 engine/tests/duckduckgo.py duckduckgo
+        run: |
+          # Share downloads, never the model, generated files or lock.
+          for variant in playDebug playRelease fdroidRelease internalDebug; do
+            project="$RUNNER_TEMP/$variant"
+            git -c advice.detachedHead=false clone --quiet --depth 1 "file://$GITHUB_WORKSPACE/duckduckgo" "$project"
+            test "$(git -C "$project" rev-parse HEAD)" = "$DDG_REVISION"
+            python3 engine/tests/duckduckgo.py "$project" --variant "$variant"
+          done
       - uses: actions/cache/save@v5
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.downloads.outputs.cache-hit != 'true'
         with:

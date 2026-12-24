@@ -14,6 +14,19 @@ import java.util.function.BiConsumer;
  * dex        instead of `classes`: the folders with the dex files, in the order in which they are packed (repeats); out: a folder for baseline.prof and baseline.profm
  */
 public final class Profile implements Tools.Run {
+    // AGP 9.5 can read multiple logical dex files from a single container.
+    // The starting index is zero-based and spans all the APK's inputs.
+    private static void readDex(List<DexFile> dex, InputStream in) throws ReflectiveOperationException {
+        try {
+            var parse = DexFileParserKt.class.getMethod("parseDexFiles", InputStream.class, int.class);
+            for (var file : (List<?>) parse.invoke(null, in, dex.size())) dex.add((DexFile) file);
+        } catch (NoSuchMethodException legacy) {
+            var parse = DexDataKt.class.getMethod("DexFile", InputStream.class, String.class);
+            String name = dex.isEmpty() ? "classes.dex" : "classes" + (dex.size() + 1) + ".dex";
+            dex.add((DexFile) parse.invoke(null, in, name));
+        }
+    }
+
     @Override public void run(Map<String, List<String>> in, BiConsumer<String, String> out, BiConsumer<String, String> log) throws Exception {
         var to = Path.of(Tools.one(in, "out")); var text = new StringBuilder(); for (var f : Tools.all(in, "rules")) { if (text.length() > 0) text.append('\n'); text.append(Files.readString(Path.of(f))); }
         var all = Files.createTempFile("profile", ".txt"); Diagnostics no = e -> { throw new Tools.No("the rules of the baseline profile have an error: " + e); };
@@ -26,7 +39,7 @@ public final class Profile implements Tools.Run {
             var dex = new ArrayList<DexFile>();
             for (var d : Tools.all(in, "dex")) {
                 var here = new TreeMap<Integer, Path>(); try (var s = Files.list(Path.of(d))) { for (var f : (Iterable<Path>) s::iterator) { var n = f.getFileName().toString(); if (n.startsWith("classes") && n.endsWith(".dex")) here.put(n.length() == 11 ? 1 : Integer.parseInt(n.substring(7, n.length() - 4)), f); } }
-                for (var f : here.values()) try (var s = new BufferedInputStream(Files.newInputStream(f))) { dex.add(DexDataKt.DexFile(s, dex.isEmpty() ? "classes.dex" : "classes" + (dex.size() + 1) + ".dex")); }
+                for (var f : here.values()) try (var s = new BufferedInputStream(Files.newInputStream(f))) { readDex(dex, s); }
             }
             var rules = HumanReadableProfileKt.HumanReadableProfile(all.toFile(), no); if (rules == null) throw new Tools.No("the rules of the baseline profile cannot be read");
             var p = ArtProfileKt.ArtProfile(rules, ObfuscationMap.Companion.getEmpty(), dex, ""); Files.createDirectories(to);

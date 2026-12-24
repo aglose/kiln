@@ -1,5 +1,5 @@
 //! From class files and resources to an installable application.
-use crate::{gaps::PLUGIN, engine::{android, hash, s, Engine, Rec, Res}, files::{err, list, put, remove}, worker::Msg};
+use crate::{engine::{android, hash, s, Engine, Rec, Res}, files::{err, list, put, remove}, worker::Msg};
 use kiln_android::{aapt2::{list_res, Link, ResFile}, apk::{self, Entry, Source}, assets, bundle::{self, Splits}, dupclasses, generated, javares::{self, Input, Scope}, native, packaging::{Rules, APK_EXCLUDES, DEFAULT_MERGES}, rclass, sign, symbols::{check_duplicates, parse_file, Table}};
 use kiln_xdl::project::{Android, Module, ModuleKind};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
@@ -254,7 +254,7 @@ impl Engine {
         if !debug && small && [app].into_iter().chain(mods.iter().copied()).any(|m| m.features.compose.is_some()) {
             self.notes.lock().unwrap().insert(format!("{}: mapping.txt lacks Compose stack trace metadata", app.path));
         }
-        k.extend([self.hashes.of(&ap)?.to_hex().to_string(), self.min_sdk(app).to_string(), PLUGIN.into(), self.signature(app)?]); let id = hash(&k); let step = format!("{} {}", app.path, if bundle { "bundle" } else { "apk" });
+        k.extend([self.hashes.of(&ap)?.to_hex().to_string(), self.min_sdk(app).to_string(), self.p.android_plugin.version().into(), self.signature(app)?]); let id = hash(&k); let step = format!("{} {}", app.path, if bundle { "bundle" } else { "apk" });
         let archive = at.join(crate::symbols::ARCHIVE);
         let mut outputs = vec![out.as_path()];
         if !bundle && self.rec(&step).is_some_and(|r| r.gives.iter().any(|s| s == crate::symbols::ARCHIVE)) {
@@ -272,7 +272,7 @@ impl Engine {
             }
             let mut e = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut e { x.stored |= kiln_android::packaging::is_stored(&x.name, &pk.no_compress); } } // R8 packs all of them.
             if small { if let Some(f) = &rest { e.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: kiln_android::packaging::is_stored(&x.name, &pk.no_compress), ..x })); } } else { e.extend(self.merged_java(app, &java)?); }
-            e.extend(n.entries); e.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(PLUGIN); e.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
+            e.extend(n.entries); e.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(self.p.android_plugin.version()); e.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
             // Android reads the profile straight from the package.
             for (n, b) in more { e.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
             e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!self.unsigned(app)).then(|| self.signer(app)).transpose()?;

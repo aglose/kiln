@@ -157,6 +157,20 @@ impl Repos {
         if (p.group.as_str(), p.name.as_str(), p.version.as_str()) != (&*id.0, &*id.1, v) { return Err(format!("its POM is about {}:{}:{}", p.group, p.name, p.version)); } p.component(&get, from).map(Arc::new)
     }
 
+    // A Maven POM has no artifact digest. For large downloads, ask the
+    // selected repository for its checksum before transferring the same
+    // bytes Gradle just downloaded. A cache path alone proves no origin.
+    fn verified_gradle_copy(&self, id: &Id, v: &str, name: &str, url: &str) -> Option<(Vec<u8>, String)> {
+        let path = self.in_gradle(id, v, name)?;
+        if fs::metadata(&path).ok()?.len() < 8 * 1024 * 1024 { return None; }
+        let checksum = self.net.get(&format!("{url}.sha256")).ok()??;
+        let expected = std::str::from_utf8(&checksum).ok()?.trim();
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+        let bytes = fs::read(path).ok()?;
+        let sum = sha256(&bytes);
+        sum.eq_ignore_ascii_case(expected).then_some((bytes, sum))
+    }
+
     /// Puts a file of a library into `files/<sha256>/<name>` of the store, and gives its name and checksum. None: it need not exist and does not.
     pub fn fetch(&self, id: &Id, v: &str, from: usize, f: &File, store: &Path) -> Result<Option<Kept>, String> {
         let known = (from < self.list.len()).then_some(from);
@@ -171,6 +185,13 @@ impl Repos {
             for &r in &repos {
                 if from == ANYWHERE && !self.net.offline && self.list[r].url == GOOGLE && !self.at_google(&id.0) { continue; }
                 let url = self.list[r].artifact_url(id, v, u)?;
+                if !self.net.offline && f.sha256.is_none() && url.starts_with(CENTRAL) {
+                    if let Some((bytes, sum)) = self.verified_gradle_copy(id, v, name, &url) {
+                        write(&store.join(&sum).join(name), &bytes)?;
+                        write(&mark(r), sum.as_bytes())?;
+                        return Ok(Some(Kept { name: name.into(), sum, repo: Some(r) }));
+                    }
+                }
                 match if f.may_miss || f.or_jar || from == ANYWHERE { self.net.get(&url) } else { self.surely(&url) } { Ok(Some(b)) => { let k = self.keep(b, f, name, store, Some(r))?; write(&mark(r), k.sum.as_bytes())?; return Ok(Some(k)); } Ok(None) => problem = Some(format!("{url} is not there")), Err(e) => return Err(e.to_string()) }
             }
         }
@@ -244,6 +265,32 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
     #[test] fn addresses() { assert_eq!(join("https://h/a/33-jre/", "../33-android/x.jar"), "https://h/a/33-android/x.jar"); }
+    #[test]
+    fn gradle_copy_requires_the_artifact_checksum_from_the_selected_repository() {
+        let dir = std::env::temp_dir().join(format!("kiln-checksum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let id = ("org.example".into(), "large".into());
+        let repos = Repos::new(vec![], Net::new(false, vec![]), &dir.join("meta"), Some(dir.join("gradle")), HashMap::new());
+        let name = "large-1.jar";
+        let path = dir.join("gradle/org.example/large/1/cache").join(name);
+        let url = format!("file://{}/{name}", dir.display());
+        let checksum = dir.join(format!("{name}.sha256"));
+        let cached = || repos.verified_gradle_copy(&id, "1", name, &url);
+        let content = vec![42; 8 * 1024 * 1024];
+        let sum = sha256(&content);
+        write(&path, &content).unwrap();
+        assert!(cached().is_none());
+        write(&checksum, b"malformed").unwrap();
+        assert!(cached().is_none());
+        write(&checksum, sha256(b"different bytes").as_bytes()).unwrap();
+        assert!(cached().is_none());
+        write(&checksum, format!("{}\n", sum.to_uppercase()).as_bytes()).unwrap();
+        let (bytes, digest) = cached().unwrap();
+        assert_eq!(digest, sum);
+        assert!(bytes == content);
+        assert!(repos.verified_gradle_copy(&id, "2", name, &url).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn offline_looks_in_later_eligible_caches_without_gradle() {
         let dir = std::env::temp_dir().join(format!("kiln-offline-{}", std::process::id()));

@@ -265,7 +265,9 @@ A library's dex depends on more than its jar: the class changes, the libraries i
 
 ## Release builds
 
-The project can select D8, L8 and R8 with `tools { kotlin "2.4.21", androidBuilder "9.5.3" }`. This is the version of Google's Builder artifact. Fresh imports take it from the application's Android plugin. The other Android tools retain their own versions.
+Use `tools { kotlin "2.4.21", androidPlugin "9.5.3" }` to select Android tools together. The default is 9.3.2. The selection controls AAPT2, manifest merging, the Android Builder, release rules, baseline profile compilation, the default view binding version and APK and bundle metadata. Changing it requires a new lock. Fresh imports select the application's version when supported. For other versions Kiln selects the Builder and reports the remaining difference.
+
+The separate `androidBuilder` setting overrides only D8, L8 and R8. In an existing import that selected only `androidBuilder "9.5.3"`, replace it with `androidPlugin "9.5.3"` and repeat the import to compare the updated settings.
 
 Application `keepRules` and library `consumerKeepRules` are collected from the module, the selected flavors and the build type. Manifest placeholders use the build type first, then the highest-priority selected flavor, then the module default. JNI excludes, first matches and ABI filters go in `packaging.nativeLibraries`. The APK and bundle include the union of those ABI filters and the `abiFilters` lists of the selected flavors and build type. With no filters, they include all ABIs. Use `packaging { noCompress [".dat"], locales ["fr"] }` for the app's compression and resource filters. A flavor can override the application ID, version and target SDK before suffixes are added. For dependencies specific to one combination, use `variants [demoRelease: { dependencies { implementation [":extra"] } }]`.
 

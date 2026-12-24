@@ -236,7 +236,9 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
         tools.push(format!("androidBuildTools {}", quote(v)));
     }
     if let Some(v) = all.iter().find(|m| m["kind"] == "androidApplication").and_then(|m| text(m, "agp")).filter(|v| v != crate::project::ANDROID_PLUGIN) {
-        tools.push(format!("androidBuilder {}", quote(&v)));
+        // For unknown plugin versions preserve the builder but keep the import gap.
+        let tool = if crate::project::AndroidPlugin::parse(&v).is_some() { "androidPlugin" } else { "androidBuilder" };
+        tools.push(format!("{tool} {}", quote(&v)));
     }
     project += &format!("tools {{ {} }}\n", tools.join(", "));
     let odd: Vec<_> = modules.iter().filter(|m| m.path[1..].replace(':', "/") != m.dir).collect();

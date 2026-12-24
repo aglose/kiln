@@ -1,0 +1,39 @@
+"""Shared assertions for real Gradle projects whose imports still have gaps."""
+import json
+import subprocess
+import time
+
+
+def refused(root, *command, advice=None):
+    process = subprocess.run(["kiln", *command, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
+    data = json.loads(process.stdout)
+    if process.returncode != 1 or data["ok"]:
+        raise AssertionError(f"Expected {command[0]} to refuse, got exit {process.returncode}")
+    if advice is not None:
+        advice.extend(data.get("advice", []))
+    return [e["message"] for e in data["errors"]]
+
+
+def import_variant(root, variant, advice=None):
+    command = ("import", "--variant", variant)
+    for delay in (60, 120, None):
+        messages = refused(root, *command, advice=advice)
+        if delay is None or not messages:
+            return messages
+        if (messages[0].startswith("Gradle failed,")
+                and any("Received status code 429" in m for m in messages)
+                and not (root / "kiln.xdl").exists()):
+            phase = "Gradle"
+        elif (all(m.endswith(": the server says 429 Too Many Requests") for m in messages)
+              and (root / ".kiln/gradle.json").is_file()
+              and (root / ".kiln/import-pending").is_file()
+              and (root / "kiln.xdl").is_file()
+              and not (root / "kiln.lock").exists()):
+            # Gradle already succeeded. Resume Kiln resolution with this
+            # checkout's model and generated files, without running Gradle again.
+            phase = "Kiln"
+            command = ("import", "--model", ".kiln/gradle.json")
+        else:
+            return messages
+        print(f"{phase} dependency download rate limited. Retrying in {delay}s.", flush=True)
+        time.sleep(delay)
