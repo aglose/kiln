@@ -82,7 +82,7 @@ impl Pom {
         let version = id.pop().unwrap(); let name = id.pop().unwrap(); let group = id.pop().unwrap(); Ok(Pom { group, name, version, props: e, deps, managed, packaging: packaging.unwrap_or_else(|| "jar".into()), moved })
     }
     pub fn component(&self, get: Get, from: usize) -> Result<Component, String> {
-        let mut files = match self.packaging.as_str() { "pom" => Files::Maybe, "jar" | "ejb" | "bundle" | "maven-plugin" | "eclipse-plugin" => Files::Packaging("jar".into()), p if p.contains("${") => Files::Packaging("jar".into()), p => Files::Packaging(p.into()) };
+        let mut files = match self.packaging.as_str() { "pom" => Files::Maybe, "jar" | "multi-release-jar" | "ejb" | "bundle" | "maven-plugin" | "eclipse-plugin" => Files::Packaging("jar".into()), p if p.contains("${") => Files::Packaging("jar".into()), p => Files::Packaging(p.into()) };
         let mut managed = &self.managed; let target; let (mut compile, mut runtime) = (vec![], vec![]);
         match &self.moved {
             Some((g, n, v)) if (g, n) != (&self.group, &self.name) => { let d = Dep { group: g.as_str().into(), name: n.as_str().into(), version: Want::of(v), ..Default::default() }; compile.push(d.clone()); runtime.push(d); files = Files::None; static NONE: std::sync::OnceLock<Ordered> = std::sync::OnceLock::new(); managed = NONE.get_or_init(Default::default); }
@@ -116,6 +116,10 @@ mod tests {
     use super::*;
     fn read(t: &str, others: &[(&str, &str)]) -> Component { let get = |g: &str, n: &str, v: &str| others.iter().find(|x| x.0 == format!("{g}:{n}:{v}")).map(|x| Arc::from(x.1)).ok_or_else(|| format!("no {g}:{n}:{v}")); Pom::read(t, &get).unwrap().component(&get, 0).unwrap() }
     fn deps(c: &Component, v: &str) -> Vec<String> { c.variants.iter().find(|x| &*x.name == v).unwrap().deps.iter().map(|d| format!("{}:{}:{}", d.group, d.name, d.version.requires)).collect() }
+    #[test] fn multi_release_jar() {
+        let c = read("<project><groupId>g</groupId><artifactId>x</artifactId><version>1</version><packaging>multi-release-jar</packaging></project>", &[]);
+        assert!(matches!(&c.variants[0].files, Files::Packaging(p) if &**p == "jar"));
+    }
     #[test] fn parents_imports_scopes() {
         let p = "<project><groupId>g</groupId><artifactId>p</artifactId><version>9</version><packaging>pom</packaging><properties><x>1</x><y>1</y></properties><dependencyManagement><dependencies><dependency><groupId>a</groupId><artifactId>a</artifactId><version>${x}</version></dependency><dependency><groupId>i</groupId><artifactId>bom</artifactId><version>3</version><scope>import</scope><type>pom</type></dependency></dependencies></dependencyManagement><dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>last</artifactId><version>${project.version}</version></dependency></dependencies></project>";
         let bom = "<project><groupId>i</groupId><artifactId>bom</artifactId><version>3</version><dependencyManagement><dependencies><dependency><groupId>b</groupId><artifactId>b</artifactId><version>${project.version}.5</version><scope>runtime</scope></dependency></dependencies></dependencyManagement></project>";

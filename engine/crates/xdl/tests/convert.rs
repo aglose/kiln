@@ -296,3 +296,20 @@ fn variant_inputs_survive_import() {
         assert_eq!(lib.consumer_rules_for(&v).cloned().collect::<Vec<_>>(), consumer);
     }
 }
+
+#[test]
+fn repositories_preserve_content_filters_and_exact_module_directories() {
+    let mut m = model();
+    m["repositories"] = json!([
+        {"url":"https://repo.maven.apache.org/maven2/", "except":["a:b:*-nightly"]},
+        {"url":"https://repo.example", "only":["a:b:1-nightly"], "moduleDirectory":"sdk-[revision]"}
+    ]);
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let r = Evaluated::new(&s).project().unwrap().repositories;
+    assert_eq!(r[0].except, ["a:b:*-nightly"]);
+    assert_eq!(r[1].only, ["a:b:1-nightly"]);
+    assert_eq!(r[1].module_directory.as_deref(), Some("sdk-[revision]"));
+    assert!(r[1].exclusive);
+}

@@ -185,15 +185,25 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     }
     let list: Vec<String> = model["repositories"].as_array().into_iter().flatten().filter_map(|r| {
         let url = text(r, "url")?;
+        if let Some(directory) = text(r, "moduleDirectory") {
+            let only = list(r, "only").filter_map(Json::as_str).map(quote).collect::<Vec<_>>();
+            if only.is_empty() { return None; }
+            return Some(format!("{{ url {}, moduleDirectory {}, only [{}], exclusive true }}",
+                quote(&url), quote(&directory), only.join(", ")));
+        }
         let known = [(":google", "https://dl.google.com/dl/android/maven2"), (":mavenCentral", "https://repo.maven.apache.org/maven2"), (":gradlePluginPortal", "https://plugins.gradle.org/m2")];
-        if let Some(k) = known.iter().find(|k| k.1 == url.trim_end_matches('/')) {
-            return Some(k.0.to_string());
+        let address = known.iter().find(|k| k.1 == url.trim_end_matches('/'))
+            .map_or_else(|| quote(&url), |k| k.0.to_string());
+        let mut options = vec![];
+        for field in ["only", "except"] {
+            let values = list(r, field).filter_map(Json::as_str).map(quote).collect::<Vec<_>>();
+            if !values.is_empty() { options.push(format!("{field} [{}]", values.join(", "))); }
         }
-        if r["login"] != true {
-            return Some(quote(&url));
+        if r["login"] == true {
+            notes.push(format!("{url} needs a login; the build file takes it from the environment variables MAVEN_USER and MAVEN_PASSWORD"));
+            options.push(r#"user { env "MAVEN_USER" }, password { env "MAVEN_PASSWORD" }"#.into());
         }
-        notes.push(format!("{url} needs a login; the build file takes it from the environment variables MAVEN_USER and MAVEN_PASSWORD"));
-        Some(format!("{{ url {}, user {{ env \"MAVEN_USER\" }}, password {{ env \"MAVEN_PASSWORD\" }} }}", quote(&url)))
+        Some(if options.is_empty() { address } else { format!("{{ url {address}, {} }}", options.join(", ")) })
     }).collect();
     if !list.is_empty() && list != [":google", ":mavenCentral"] {
         project += &format!("repositories [{}]\n", list.join(", "));

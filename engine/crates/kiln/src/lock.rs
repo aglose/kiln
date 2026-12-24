@@ -175,7 +175,9 @@ pub fn agent(m: &Module, build_type: &str) -> Option<String> { m.features.covera
 pub fn for_users(m: &Module, variant: &str) -> bool { m.variants().into_iter().find(|v| v.name == variant).and_then(|v| m.android.as_ref()?.build_types.iter().find(|b| b.name == v.build_type)).is_some_and(|b| !b.debuggable || b.minify.is_some()) }
 fn short(l: &[String]) -> String { blake3::hash(l.join("\n").as_bytes()).to_hex()[..16].to_string() }
 /// What counts for all modules. A new Kiln with other tools counts too.
-fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {VERSIONS:?} {AAPT2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned()); short(&inputs) }
+fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {VERSIONS:?} {AAPT2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
+    inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
+    short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {:?} {}", d.scope, d.configuration(), d.on, d.exclude, d.transitive)).collect();

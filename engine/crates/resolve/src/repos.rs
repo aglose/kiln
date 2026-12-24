@@ -9,12 +9,34 @@ pub const CENTRAL: &str = "https://repo.maven.apache.org/maven2/";
 pub const PLUGINS: &str = "https://plugins.gradle.org/m2/";
 #[derive(Debug, Clone, Default)]
 pub struct Repo { pub name: String, /// Ends with `/`.
-    pub url: String, /// Groups, or `group:name`, with `*` for anything. Empty: everything.
-    pub only: Vec<String>, pub not: Vec<String> }
+    pub url: String, /// Group, group:name or group:name:version, with `*` for anything. Empty: everything.
+    pub only: Vec<String>, pub not: Vec<String>,
+    pub module_directory: Option<String> }
 impl Repo {
     pub fn new(name: &str, url: &str) -> Repo { Repo { name: name.into(), url: format!("{}/", url.trim_end_matches('/')), ..Default::default() } }
-    fn has(l: &[String], id: &Id) -> bool { l.iter().any(|p| match p.split_once(':') { Some((g, n)) => like(g, &id.0) && like(n, &id.1), None => like(p, &id.0) }) }
-    fn may(&self, id: &Id) -> bool { (self.only.is_empty() || Repo::has(&self.only, id)) && !Repo::has(&self.not, id) }
+    fn matches(pattern: &str, id: &Id, version: Option<&str>) -> bool {
+        let mut parts = pattern.split(':');
+        like(parts.next().unwrap(), &id.0) && parts.next().is_none_or(|n| like(n, &id.1))
+            && parts.next().is_none_or(|v| version.is_none_or(|s| like(v, s))) && parts.next().is_none()
+    }
+    fn may(&self, id: &Id) -> bool {
+        (self.only.is_empty() || self.only.iter().any(|p| Self::matches(p, id, None)))
+            && !self.not.iter().any(|p| p.split(':').count() < 3 && Self::matches(p, id, None))
+    }
+    pub fn allows(&self, id: &Id, version: &str) -> bool {
+        let matches = |p: &String| Self::matches(p, id, Some(version));
+        (self.only.is_empty() || self.only.iter().any(matches)) && !self.not.iter().any(matches)
+    }
+    pub fn artifact_url(&self, id: &Id, version: &str, file: &str) -> Result<String, String> {
+        if let Some(dir) = &self.module_directory {
+            if [version, file].iter().any(|s| s.is_empty() || s.contains("..") ||
+                !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))) {
+                return Err("invalid file or version in module directory".into());
+            }
+            return Ok(format!("{}{}/{file}", self.url, dir.replace("[revision]", version)));
+        }
+        Ok(join(&format!("{}{}", self.url, Repos::folder(id, version)), file))
+    }
 }
 fn like(p: &str, s: &str) -> bool { match p.split_once('*') { None => p == s, Some((a, b)) => s.strip_prefix(a).is_some_and(|r| b.is_empty() || (0..=r.len()).filter(|&i| r.is_char_boundary(i)).any(|i| like(b, &r[i..]))) } }
 
@@ -55,7 +77,10 @@ impl Repos {
     }
 
     fn folder(id: &Id, v: &str) -> String { format!("{}/{}/{v}/", id.0.replace('.', "/"), id.1) }
-    fn kept(&self, repo: usize, id: &Id, v: &str, end: &str) -> PathBuf { let u = &self.list[repo].url; self.dir.join(format!("{}-{}", u.split('/').nth(2).unwrap_or("").replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_"), &sha256(u.as_bytes())[..8])).join(&*id.0).join(&*id.1).join(format!("{v}.{end}")) }
+    fn kept(&self, repo: usize, id: &Id, v: &str, end: &str) -> PathBuf { let r = &self.list[repo];
+        let key = r.module_directory.as_ref().map(|d| format!("{}{d}/", r.url));
+        let u = key.as_deref().unwrap_or(&r.url);
+        self.dir.join(format!("{}-{}", u.split('/').nth(2).unwrap_or("").replace(|c: char| !c.is_ascii_alphanumeric() && c != '.', "_"), &sha256(u.as_bytes())[..8])).join(&*id.0).join(&*id.1).join(format!("{v}.{end}")) }
     /// Google says which groups it has, so nothing else has to be asked there.
     fn at_google(&self, group: &str) -> bool { self.google.get_or_init(|| {
         let own = self.dir.join("google-groups"); let young = fs::metadata(&own).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|e| e.as_secs() < 24 * 60 * 60)); if young { if let Ok(t) = fs::read_to_string(&own) { return Some(t.lines().map(String::from).collect()); } }
@@ -72,11 +97,10 @@ impl Repos {
     /// For a file that must be there. A busy server has been seen to say "not found" about files that it has, so it is asked again.
     fn surely(&self, url: &str) -> Result<Option<Vec<u8>>, net::Failure> { for wait in [0, 1000, 2000] { if wait > 0 { if url.starts_with("file:") { break; } std::thread::sleep(Duration::from_millis(wait)); } if let Some(b) = self.net.get(url)? { return Ok(Some(b)); } } Ok(None) }
     fn find_pom(&self, id: &Id, v: &str) -> Result<(Vec<u8>, usize), String> {
-        if id.0.is_empty() || id.1.is_empty() || v.is_empty() || [&*id.0, &*id.1, v].iter().any(|x| x.contains("${") || x.contains('/') || x.contains("..")) { return Err(format!("{}:{}:{v} is not a library that can be looked for", id.0, id.1)); }
-        if v.ends_with("-SNAPSHOT") { return Err("snapshots are not supported yet: their content changes under the same name".into()); }
+        Self::validate(id, v)?;
         let file = format!("{}-{v}.pom", id.1); let (mut asked, mut problem) = (vec![], None);
         for (i, r) in self.list.iter().enumerate() {
-            if !r.may(id) { continue; } let own = self.kept(i, id, v, "pom"); if let Ok(b) = fs::read(&own) { return Ok((b, i)); } if self.kept(i, id, v, "none").exists() { continue; }
+            if r.module_directory.is_some() || !r.allows(id, v) { continue; } let own = self.kept(i, id, v, "pom"); if let Ok(b) = fs::read(&own) { return Ok((b, i)); } if self.kept(i, id, v, "none").exists() { continue; }
             if self.net.offline { if let Some(p) = self.in_gradle(id, v, &file) { return fs::read(&p).map(|b| (b, ANYWHERE)).map_err(|e| e.to_string()); } }
             if r.url == GOOGLE && !self.net.offline && !self.at_google(&id.0) { asked.push((i, false)); continue; }
             match self.net.get(&format!("{}{}{file}", r.url, Repos::folder(id, v))) {
@@ -92,7 +116,34 @@ impl Repos {
         if problem.is_none() { for &(i, sure) in &asked { if sure { if let Some(b) = self.surely(&format!("{}{}{file}", self.list[i].url, Repos::folder(id, v))).map_err(|e| e.to_string())? { write(&self.kept(i, id, v, "pom"), &b)?; return Ok((b, i)); } } } }
         Err(problem.unwrap_or_else(|| if asked.is_empty() { "no repository in the build file is meant to have it".into() } else { format!("not found in {}", asked.iter().map(|a| self.list[a.0].url.trim_end_matches('/')).collect::<Vec<_>>().join(", ")) }))
     }
+    fn validate(id: &Id, v: &str) -> Result<(), String> {
+        if id.0.is_empty() || id.1.is_empty() || v.is_empty() || [&*id.0, &*id.1, v].iter().any(|x| x.contains("${") || x.contains(['/', '\\']) || x.contains("..")) { return Err(format!("{}:{}:{v} is not a library that can be looked for", id.0, id.1)); }
+        if v.ends_with("-SNAPSHOT") { return Err("snapshots are not supported yet: their content changes under the same name".into()); }
+        Ok(())
+    }
     fn read(&self, id: &Id, v: &str) -> Result<Arc<Component>, String> {
+        // Exact, exclusive imports may use Gradle metadata without a POM.
+        if let Some((i, repo)) = self.list.iter().enumerate().find(|(_, r)| r.module_directory.is_some() && r.allows(id, v)) {
+            Self::validate(id, v)?;
+            let name = format!("{}-{v}.module", id.1);
+            let url = repo.artifact_url(id, v, &name)?;
+            let own = self.kept(i, id, v, "module");
+            let bytes = if let Ok(data) = fs::read(&own) { data }
+                else if self.net.offline && !url.starts_with("file:") {
+                    let path = self.in_gradle(id, v, &name).ok_or_else(|| format!("{name} is unavailable offline"))?;
+                    fs::read(path).map_err(|e| e.to_string())?
+                } else {
+                    self.surely(&url).map_err(|e| e.to_string())?.ok_or_else(|| format!("not found at {url}"))?
+                };
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let c = &doc["component"];
+            if c["group"] != &*id.0 || c["module"] != &*id.1 || c["version"] != v {
+                return Err(format!("{name} describes another component"));
+            }
+            let component = module::parse(&bytes, i)?;
+            if !own.exists() { write(&own, &bytes)?; }
+            return Ok(Arc::new(component));
+        }
         let (text, from) = self.pom(id, v)?;
         if pom::has_module(&text) {
             let name = format!("{}-{v}.module", id.1);
@@ -114,12 +165,12 @@ impl Repos {
         for u in &names {
             let last = u.rsplit('/').next().unwrap(); let name = if *u == f.url { &*f.name } else { last };
             // What was found out before, for files whose metadata does not say it.
-            let mark = |r: usize| self.kept(r, id, v, &format!("{last}.sum")); let repos: Vec<usize> = if from == ANYWHERE { (0..self.list.len()).filter(|&r| self.list[r].may(id)).collect() } else { vec![from] };
-            for &r in &repos { if let Ok(s) = fs::read_to_string(mark(r)) { if store.join(&s).join(name).is_file() { return Ok(Some(Kept { name: name.into(), sum: s, repo: Some(r) })); } } }
+            let mark = |r: usize| self.kept(r, id, v, &format!("{last}.sum")); let repos: Vec<usize> = if from == ANYWHERE { (0..self.list.len()).filter(|&r| self.list[r].allows(id, v)).collect() } else { vec![from] };
+            for &r in &repos { if let Ok(s) = fs::read_to_string(mark(r)) { if f.sha256.as_deref().is_none_or(|want| want == s) && store.join(&s).join(name).is_file() { return Ok(Some(Kept { name: name.into(), sum: s, repo: Some(r) })); } } }
             if self.net.offline { let at = u.rsplit('/').nth(1).filter(|x| *x != "..").unwrap_or(v); if let Some(p) = self.in_gradle(id, at, name).or_else(|| self.in_gradle(id, v, name)) { let b = fs::read(&p).map_err(|e| e.to_string())?; return self.keep(b, f, name, store, None).map(Some); } }
             for &r in &repos {
                 if from == ANYWHERE && !self.net.offline && self.list[r].url == GOOGLE && !self.at_google(&id.0) { continue; }
-                let url = join(&format!("{}{}", self.list[r].url, Repos::folder(id, v)), u);
+                let url = self.list[r].artifact_url(id, v, u)?;
                 match if f.may_miss || f.or_jar || from == ANYWHERE { self.net.get(&url) } else { self.surely(&url) } { Ok(Some(b)) => { let k = self.keep(b, f, name, store, Some(r))?; write(&mark(r), k.sum.as_bytes())?; return Ok(Some(k)); } Ok(None) => problem = Some(format!("{url} is not there")), Err(e) => return Err(e.to_string()) }
             }
         }
@@ -146,8 +197,8 @@ impl Source for Repos {
     fn newest(&self, id: &Id, ask: &Ask, refused: &dyn Fn(&str) -> bool) -> Result<String, String> {
         let mut all: Vec<String> = vec![];
         if self.net.offline { if let Some(d) = &self.gradle { all.extend(fs::read_dir(d.join(&*id.0).join(&*id.1)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned())); } }
-        else { for r in self.list.iter().filter(|r| r.may(id)) { if r.url == GOOGLE && !self.at_google(&id.0) { continue; } if let Some(b) = self.net.get(&format!("{}{}/{}/maven-metadata.xml", r.url, id.0.replace('.', "/"), id.1)).map_err(|e| e.to_string())? { let t = String::from_utf8_lossy(&b).into_owned(); let d = roxmltree::Document::parse(&t).map_err(|e| e.to_string())?; all.extend(d.descendants().filter(|n| n.has_tag_name("version")).filter_map(|n| n.text()).map(|t| t.trim().to_string())); } } }
-        all.into_iter().filter(|v| !v.ends_with("-SNAPSHOT") && ask.accepts(v) && !refused(v)).max_by(|a, b| version::compare(a, b)).ok_or_else(|| format!("no repository has a version that fits {ask:?}"))
+        else { for r in self.list.iter().filter(|r| r.module_directory.is_none() && r.may(id)) { if r.url == GOOGLE && !self.at_google(&id.0) { continue; } if let Some(b) = self.net.get(&format!("{}{}/{}/maven-metadata.xml", r.url, id.0.replace('.', "/"), id.1)).map_err(|e| e.to_string())? { let t = String::from_utf8_lossy(&b).into_owned(); let d = roxmltree::Document::parse(&t).map_err(|e| e.to_string())?; all.extend(d.descendants().filter(|n| n.has_tag_name("version")).filter_map(|n| n.text()).map(|t| t.trim().to_string()).filter(|v| r.allows(id, v))); } } }
+        all.into_iter().filter(|v| self.list.iter().any(|r| r.allows(id, v)) && !v.ends_with("-SNAPSHOT") && ask.accepts(v) && !refused(v)).max_by(|a, b| version::compare(a, b)).ok_or_else(|| format!("no repository has a version that fits {ask:?}"))
     }
 }
 /// Where a file from an address is kept that belongs to no library.
@@ -157,6 +208,41 @@ pub fn place(dir: &Path, url: &str) -> PathBuf { below(dir, url) }
 mod tests {
     use super::*;
     #[test] fn filters() { let r = Repo { only: vec!["androidx.*".into(), "com.google.firebase".into()], not: vec!["*:secret-*".into()], ..Repo::new("g", "https://x/y") }; let may = |g: &str, n: &str| r.may(&(g.into(), n.into())); assert!(may("androidx.core", "core") && may("com.google.firebase", "x") && !may("com.google.firebase.x", "x") && !may("androidx.core", "secret-core")); assert_eq!(r.url, "https://x/y/"); }
+    #[test]
+    fn exclusive_gradle_metadata_without_a_pom() {
+        let d = std::env::temp_dir().join(format!("kiln-nightly-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let id = ("test".into(), "sdk".into());
+        let v = "2-nightly";
+        let repo = Repo { module_directory: Some("sdk-[revision]".into()), only: vec!["test:sdk:2-nightly".into()],
+            ..Repo::new("nightly", &format!("file://{}/repo", d.display())) };
+        let central = Repo { not: vec!["test:sdk:*-nightly".into()], ..Repo::new("central", CENTRAL) };
+        assert!(central.allows(&id, "2") && !central.allows(&id, v));
+        assert!(repo.allows(&id, v) && !repo.allows(&id, "2"));
+        assert!(repo.artifact_url(&id, v, "../bad.jar").is_err());
+        let new = |offline| Repos::new(vec![repo.clone()], Net::new(offline, vec![]), &d.join("metadata"), None, HashMap::new());
+        let folder = d.join("repo/sdk-2-nightly");
+        let metadata = folder.join("sdk-2-nightly.module");
+        write(&metadata, br#"{"component":{"group":"wrong","module":"sdk","version":"2-nightly"}}"#).unwrap();
+        assert!(new(false).component(&id, v).unwrap_err().contains("another component"));
+        write(&metadata, br#"{"formatVersion":"1.1","component":{"group":"test","module":"sdk","version":"2-nightly"},"variants":[{"name":"runtime","attributes":{"org.gradle.usage":"java-runtime"},"files":[{"name":"sdk-2-nightly.jar","url":"sdk-2-nightly.jar","size":7}]}]}"#).unwrap();
+        let name = "sdk-2-nightly.jar";
+        write(&folder.join(name), b"content").unwrap();
+        let mut f = File { name: name.into(), url: name.into(), kind: "jar".into(), sha256: Some(sha256(b"content").into()), or_jar: false, may_miss: false };
+        let files = d.join("files");
+        let repos = new(false);
+        assert_eq!(repos.component(&id, v).unwrap().from, 0);
+        assert!(repos.component(&id, "2").is_err());
+        assert_eq!(repos.fetch(&id, v, 0, &f, &files).unwrap().unwrap().sum, sha256(b"content"));
+        f.sha256 = Some(sha256(b"different").into());
+        assert!(repos.fetch(&id, v, 0, &f, &files).unwrap_err().contains("checksum"));
+        fs::remove_dir_all(d.join("repo")).unwrap();
+        let offline = new(true);
+        assert_eq!(offline.component(&id, v).unwrap().from, 0);
+        f.sha256 = None;
+        assert_eq!(offline.fetch(&id, v, 0, &f, &files).unwrap().unwrap().sum, sha256(b"content"));
+        fs::remove_dir_all(d).unwrap();
+    }
     #[test] fn addresses() { assert_eq!(join("https://h/a/33-jre/", "../33-android/x.jar"), "https://h/a/33-android/x.jar"); }
     #[test]
     fn offline_looks_in_later_eligible_caches_without_gradle() {

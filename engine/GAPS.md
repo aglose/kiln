@@ -115,6 +115,8 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 
 On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` and `UnusedResources`. Originally SDK lint also reported two `MissingVersion` warnings. After Kiln verified both fields in the merged manifest and disabled that specific check for the variant, only the two layout findings remained. Removing the version name in the example re-enabled the check. Gradle alone reported `OldTargetApi`, `AndroidGradlePluginVersion`, three `GradleDependency` warnings and `NotShrinkingResources`.
 
+**Element X import.** On `608f229d2`, the `fdroidDebug` comparison covered 270 modules in 362 Gradle projects. Kiln now reads the Matrix SDK nightly from a release folder with Gradle metadata and no POM. Preserving Gradle repository filters kept two ComposablePreviewScanner artifacts off JitPack and resolved both checksum mismatches. Online and offline resolution reached the comparison. It still refused the import, including the app runtime order, ABI splits, version code, license assets and SQLDelight generation. No gaps were accepted and no APK was built. Other Ivy layouts and arbitrary repository filters remain open.
+
 ## 5. What was not tried
 
 - Building DuckDuckGo’s release with Kiln, running its tests and checking variants outside the Play flavor.
@@ -122,7 +124,7 @@ On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` 
 - Real devices. The example also launched on the headless Android 14 emulator with `kiln run`.
 - Large release builds on macOS. Windows does not work.
 - A company's network: mirrors, logins and proxies are supported by tests, not by experience.
-- More than one large project. Element X and Thunderbird, which is made of several builds, are next.
+- Building Element X after import, and importing Thunderbird, which is made of several builds.
 - Kiln on CI for a large project. In this repository CI builds only the small example.
 
 ## 6. The first hour with Kiln
@@ -139,5 +141,5 @@ On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` 
 2. **Device test coverage and lint parity.** Run instrumentation tests and compare results on a larger app. Check SDK lint against Gradle on a full project, including the build script differences above.
 3. **The app module's Kotlin step in large apps**, the largest part of the time.
 4. **Compare DuckDuckGo release builds** once the remaining import differences are resolved. The debug comparison is in section 4.
-5. **Element X and Thunderbird**, to find what these three projects did not show.
+5. **Element X and Thunderbird.** Address the Element X comparison failures and try importing Thunderbird.
 6. **Android Studio.** Until then the Gradle files stay, and `kiln import` has to keep both in step.
