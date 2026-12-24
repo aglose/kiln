@@ -67,6 +67,8 @@ impl Repos {
     fn pom(&self, id: &Id, v: &str) -> Result<(Arc<str>, usize), String> {
         let slot = self.texts.lock().unwrap().entry(format!("{}:{}:{v}", id.0, id.1)).or_default().clone(); slot.get_or_init(|| self.find_pom(id, v).map(|(b, r)| (String::from_utf8_lossy(&b).into(), r))).clone()
     }
+    /// What the POM of a library says about its licences: the name of the library, and each licence with its address.
+    pub fn licences(&self, id: &Id, v: &str) -> Option<(String, Vec<(String, String)>)> { pom::licences(&self.pom(id, v).ok()?.0) }
     /// For a file that must be there. A busy server has been seen to say "not found" about files that it has, so it is asked again.
     fn surely(&self, url: &str) -> Result<Option<Vec<u8>>, net::Failure> { for wait in [0, 1000, 2000] { if wait > 0 { if url.starts_with("file:") { break; } std::thread::sleep(Duration::from_millis(wait)); } if let Some(b) = self.net.get(url)? { return Ok(Some(b)); } } Ok(None) }
     fn find_pom(&self, id: &Id, v: &str) -> Result<(Vec<u8>, usize), String> {

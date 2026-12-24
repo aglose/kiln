@@ -84,6 +84,9 @@ pub fn dex_name(number: u32) -> String {
 /// The level for debug builds. Level 1 of the zlib used here is much weaker than Java's: on the 100 MB of dex files of
 /// Now in Android it gave 41.7 MB, level 3 gave 32.3 MB in about 1.5 times the time, Gradle's packager 34.2 MB.
 pub const DEBUG_LEVEL: u32 = 3;
+/// For an application that people download: made seldom, and every byte counts. From level 10 on libdeflate packs, which
+/// makes the code of Now in Android 4 % smaller than Gradle's packager does. It cannot pack a file in pieces.
+pub const RELEASE_LEVEL: u32 = 12;
 
 pub struct Options<'a> {
     pub signer: &'a Signer,
@@ -510,7 +513,7 @@ impl<'a> Packer<'a> {
             };
             let first = tasks.len();
             // An entry of another zip file is read as a whole; there it was not worth packing, so it is rare.
-            let piece = if matches!(entries[i].source, Source::Zip(..)) { size.max(1) } else { PIECE as u64 };
+            let piece = if level > 9 || matches!(entries[i].source, Source::Zip(..)) { size.max(1) } else { PIECE as u64 };
             let count = size.div_ceil(piece).max(1);
             tasks.extend((0..count).map(|n| Task { entry: i, at: n * piece, len: piece.min(size - n * piece) as usize, is_last: n + 1 == count }));
             of.insert(i, (first..tasks.len(), size, stamp));
@@ -520,7 +523,7 @@ impl<'a> Packer<'a> {
     }
 
     fn work(&self) {
-        let mut deflate = flate2::Compress::new(flate2::Compression::new(self.level), false);
+        let mut deflate = flate2::Compress::new(flate2::Compression::new(self.level.min(9)), false);
         loop {
             let i = {
                 let mut s = self.state.lock().unwrap();
@@ -561,6 +564,14 @@ impl<'a> Packer<'a> {
         };
         let mut crc = crc32fast::Hasher::new();
         crc.update(data);
+        if self.level > 9 {
+            let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(self.level as i32).map_err(|_| Error::new("no such level"))?);
+            let mut out = vec![0; c.deflate_compress_bound(data.len())];
+            let n = c.deflate_compress(data, &mut out).map_err(|e| Error::new(format!("cannot compress: {e}")))?;
+            out.truncate(n);
+            out.shrink_to_fit();
+            return Ok((out, crc));
+        }
         deflate.reset();
         let mut out = Vec::with_capacity(data.len() / 2 + 64);
         let flush = if t.is_last { flate2::FlushCompress::Finish } else { flate2::FlushCompress::Sync };

@@ -129,6 +129,12 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, repos: &Repos, stor
         }
         if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() { l.lists.insert(j.key.clone(), list); }
     }
+    // An application that shows the licences of its libraries to its users: what the libraries say about them.
+    for (j, items) in jobs.iter().zip(&got) {
+        let Some(v) = j.key.strip_prefix(&format!("runtime {} ", j.m.path)) else { continue }; if !j.m.features.oss_licenses || j.m.kind != ModuleKind::AndroidApplication || !crate::lock::for_users(j.m, v) { continue; }
+        let mut all: Vec<(&Text, &Text, String)> = items.iter().filter(|i| !i.root && &*i.id.0 != PROJECT && !i.files.is_empty()).map(|i| { let mut n = name(i); if let Some((of, l)) = repos.licences(&i.id, &i.version) { let one = l.len() == 1; for x in std::iter::once(&of).chain(l.iter().flat_map(|(a, b)| [Some(a).filter(|_| !one), Some(b)]).flatten()) { n.push('\t'); n.push_str(&x.split_whitespace().collect::<Vec<_>>().join(" ")); } } (&i.id.0, &i.id.1, n) }).collect(); all.sort(); all.dedup();
+        l.lists.insert(crate::lock::key("licences", &j.m.path, v), all.into_iter().map(|x| x.2).collect());
+    }
     l.tools(p, repos, store)?; l.note(p); Ok(l)
 }
 /// Where in the build files the dependency stands that an error is about.

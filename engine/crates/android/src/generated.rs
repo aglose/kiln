@@ -91,6 +91,55 @@ pub fn crashlytics_debug() -> ResFiles {
     ]
 }
 
+/// The resource that tells Crashlytics from which version of the sources an application for users comes.
+pub fn crashlytics_version(info: &str) -> String {
+    let info = info.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    format!("<resources>\n  <string name=\"com.google.firebase.crashlytics.version_control_info\">\"{info}\"</string>\n</resources>")
+}
+
+/// The licences of the libraries as the class `OssLicensesMenuActivity` reads them.
+#[derive(Default)]
+pub struct Licences {
+    text: Vec<u8>,
+    /// Where a text is that is there already.
+    at: std::collections::HashMap<Vec<u8>, usize>,
+    /// What counts as one thing, with the name to show.
+    seen: std::collections::HashSet<String>,
+    list: String,
+}
+
+impl Licences {
+    pub fn add(&mut self, key: &str, name: &str, text: &[u8]) {
+        if !self.seen.insert(key.into()) {
+            return;
+        }
+        let start = *self.at.entry(text.into()).or_insert_with(|| {
+            let start = self.text.len();
+            self.text.extend(text);
+            self.text.push(b'\n');
+            start
+        });
+        self.list.push_str(&format!("{start}:{} {name}\n", text.len()));
+    }
+
+    /// The licences of what is inside a library: a JSON file that says where in a text each of them is.
+    pub fn add_embedded(&mut self, path: &Path, json: &[u8], text: &[u8]) -> Result<()> {
+        let of: Value = serde_json::from_slice(json).map_err(|e| Error::at(path, format!("the list of licences is not valid: {e}")))?;
+        for (name, place) in of.as_object().into_iter().flatten() {
+            let (Some(start), Some(length)) = (place["start"].as_u64(), place["length"].as_u64()) else {
+                return Err(Error::at(path, format!("the list of licences does not say where the licence of {name} is")));
+            };
+            let part = usize::try_from(start).ok().zip(usize::try_from(start.saturating_add(length)).ok()).and_then(|(a, b)| text.get(a..b));
+            self.add(name, name, part.ok_or_else(|| Error::at(path, format!("the licence of {name} lies outside the file with the texts")))?);
+        }
+        Ok(())
+    }
+
+    pub fn files(self) -> Vec<(&'static str, Vec<u8>)> {
+        vec![("raw/third_party_license_metadata", self.list.into_bytes()), ("raw/third_party_licenses", self.text)]
+    }
+}
+
 /// What the OSS licences plugin writes for a debug build, which has no list of dependencies.
 pub fn oss_licenses_debug() -> ResFiles {
     let text = "Licenses are only provided in build variants (e.g. release) where the Android Gradle Plugin generates an app dependency list.";

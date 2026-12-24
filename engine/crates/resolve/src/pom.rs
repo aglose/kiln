@@ -41,6 +41,11 @@ fn known_entities(t: &str) -> String {
     o.push_str(r); o
 }
 
+/// The name of a library and its licences, each with its name and address. Nothing if the POM names none itself.
+pub fn licences(t: &str) -> Option<(String, Vec<(String, String)>)> {
+    let t = known_entities(t.trim_start_matches('\u{feff}')); let doc = roxmltree::Document::parse_with_options(&t, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).ok()?; let root = doc.root_element();
+    let l: Vec<(String, String)> = child(root, "licenses")?.children().filter(|c| c.tag_name().name() == "license").map(|c| (get(c, "name").unwrap_or_default(), get(c, "url").unwrap_or_default())).collect(); (!l.is_empty()).then(|| (get(root, "name").unwrap_or_default(), l))
+}
 impl Pom {
     pub fn read(t: &str, get: Get) -> Result<Pom, String> { Pom::with(t, &Props::new(), get, 0) }
     fn with(t: &str, from_child: &Props, fetch: Get, deep: u32) -> Result<Pom, String> {

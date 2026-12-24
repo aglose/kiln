@@ -111,7 +111,7 @@ public final class D8Tool implements Tools.Dexer {
         return Files.isDirectory(p) ? new Own(c -> { var f = p.resolve(c); return Files.isRegularFile(f) ? Files.readAllBytes(f) : null; }) : jar(p);
     }
     /** A jar stays open for the next requests, with its list of classes. */
-    private static ClassFileResourceProvider jar(Path p) {
+    static ClassFileResourceProvider jar(Path p) {
         try {
             long time = Files.getLastModifiedTime(p).toMillis(), size = Files.size(p);
             return JARS.compute(p, (k, old) -> { if (old != null && old.time == time && old.size == size) return old; try { return new Kept(time, size, new Jar(new ZipFile(p.toFile()), p)); } catch (IOException e) { throw new Tools.No("cannot read " + p + ": " + e.getMessage()); } }).of;
@@ -119,6 +119,8 @@ public final class D8Tool implements Tools.Dexer {
     }
     private static final class Jar implements ClassFileResourceProvider {
         private final ZipFile zip; private final Origin at; private final Set<String> names = new HashSet<>();
+        /** R8 wants everything at once, and then reads on many threads. */
+        @Override public void getProgramResources(java.util.function.Consumer<ProgramResource> to) { for (var n : names) to.accept(getProgramResource(n)); }
         Jar(ZipFile zip, Path p) { this.zip = zip; at = new PathOrigin(p); zip.stream().forEach(e -> { var n = e.getName(); if (ClassFiles.isClass(n)) names.add('L' + n.substring(0, n.length() - 6) + ';'); }); }
         @Override public Set<String> getClassDescriptors() { return names; }
         @Override public ProgramResource getProgramResource(String d) {
@@ -127,7 +129,7 @@ public final class D8Tool implements Tools.Dexer {
         }
         @Override public void finished(DiagnosticsHandler h) { }   // D8 is done with it, others are not
     }
-    private static String config(Path p) throws IOException {
+    static String config(Path p) throws IOException {
         if (p.toString().endsWith(".json")) return Files.readString(p);
         try (var z = new ZipFile(p.toFile())) {
             var e = z.getEntry("META-INF/desugar/d8/desugar.json"); if (e == null) throw new Tools.No("no META-INF/desugar/d8/desugar.json in " + p);
@@ -138,7 +140,7 @@ public final class D8Tool implements Tools.Dexer {
     // --- what comes out
 
     /** Writes dex files into a folder and remembers which. Files with the same content stay as they are. */
-    private static final class Output {
+    static final class Output {
         private final Path to; private final BiConsumer<String, String> out; private final Set<String> all = ConcurrentHashMap.newKeySet(); private volatile IOException broke;
         Output(Path to, BiConsumer<String, String> out) { this.to = to; this.out = out; }
         DexFilePerClassFileConsumer perClass() {
@@ -170,8 +172,8 @@ public final class D8Tool implements Tools.Dexer {
 
     // --- running and messages
 
-    private interface Work { void run() throws Exception; }
-    private static void go(Say say, String tool, Work w, Map<String, List<String>> in) throws Exception {
+    interface Work { void run() throws Exception; }
+    static void go(Say say, String tool, Work w, Map<String, List<String>> in) throws Exception {
         try { w.run(); if (say.errors.get() > 0) throw new Tools.No(tool + " failed"); }
         catch (CompilationFailedException e) {
             // D8 says what is wrong through the handler. If it did not, its exception is all there is.
@@ -179,7 +181,7 @@ public final class D8Tool implements Tools.Dexer {
             throw new Tools.No(tool + " failed" + (say.sdk > 0 ? "; the code needs minSdk " + say.sdk + " or higher" : ""));
         } finally { var p = POOL.get(); if (p != null) { POOL.remove(); p.shutdown(); } }
     }
-    private static class Say implements DiagnosticsHandler {
+    static class Say implements DiagnosticsHandler {
         private final BiConsumer<String, String> log; final java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger(); volatile int sdk;
         Say(BiConsumer<String, String> log) { this.log = log; }
         private synchronized void say(String level, Diagnostic d) { var o = d.getOrigin(); var p = d.getPosition() == com.android.tools.r8.position.Position.UNKNOWN ? "" : d.getPosition().getDescription(); log.accept(level, (o == null || o == Origin.unknown() ? "" : o + (p == null || p.isEmpty() ? "" : " " + p) + ": ") + d.getDiagnosticMessage()); }
@@ -192,7 +194,7 @@ public final class D8Tool implements Tools.Dexer {
 
     private static final ThreadLocal<ExecutorService> POOL = new ThreadLocal<>();
     /** One thread means this one: many small jars at a time, each on its own request, is the usual case. */
-    private static ExecutorService pool(Map<String, List<String>> in) {
+    static ExecutorService pool(Map<String, List<String>> in) {
         int n = Tools.num(in, "threads", "1"); ExecutorService p = n > 1 ? Executors.newFixedThreadPool(n, r -> { var t = new Thread(null, r, "d8", 16L << 20); t.setDaemon(true); return t; }) : new AbstractExecutorService() {
             private volatile boolean off;
             @Override public void execute(Runnable r) { r.run(); }

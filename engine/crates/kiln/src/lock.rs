@@ -44,6 +44,8 @@ const TOOLS: &[(&str, &[&str])] = &[
     ("hilt", &["com.google.dagger:hilt-android-gradle-plugin:{hilt}", "org.ow2.asm:asm:9.9", "com.squareup:javapoet:1.13.0", "org.jetbrains.kotlin:kotlin-stdlib:{kotlin}", "org.slf4j:slf4j-api:2.0.17"]),
     ("jacoco", &["org.jacoco:org.jacoco.core:{jacoco}", "org.ow2.asm:asm:9.9", "org.ow2.asm:asm-commons:9.9", "org.ow2.asm:asm-tree:9.9"]),
     ("d8", &["com.android.tools.build:builder:{agp}"]),
+    // The rules that every application starts with, and the compiler for profiles. Only for what is not for debugging.
+    ("android", &["com.android.tools.build:gradle:{release}", "org.ow2.asm:asm:9.9", "org.jetbrains.kotlin:kotlin-stdlib:{kotlin}"]),
     ("manifest", &["com.android.tools.build:manifest-merger:{tools}", "com.android.tools:common:{tools}", "com.android.tools:sdk-common:{tools}", "com.android.tools:sdklib:{tools}", "com.google.guava:guava:33.3.1-jre", "com.google.code.gson:gson:2.9.0", "org.jetbrains.kotlin:kotlin-stdlib:{kotlin}"]),
 ];
 fn os() -> &'static str { if std::env::consts::OS == "macos" { "osx" } else { "linux" } }
@@ -92,6 +94,7 @@ impl Lock {
         if p.modules.iter().any(|m| m.features.compose.is_some()) { v.push(("{compose}", p.kotlin_version.clone())); } if p.modules.iter().any(|m| m.features.kotlin_serialization) { v.push(("{serialization}", p.kotlin_version.clone())); }
         let hilt = ["hilt-android", "hilt-core"].iter().find_map(|n| { let s = format!("com.google.dagger:{n}:"); self.libraries.keys().filter_map(|k| k.strip_prefix(&s)).max_by(|a, b| kiln_resolve::version::compare(a, b)) }); v.extend(hilt.map(|h| ("{hilt}", h.to_string())));
         for (a, t) in self.apps() { if let Some(x) = p.module(&a).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
+        let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", VERSIONS.iter().find(|x| x.0 == "{agp}").unwrap().1.into())); }
         let mut want: Vec<(String, Vec<String>)> = vec![];
         for (tool, parts) in TOOLS {
             let all: Vec<(String, bool)> = parts.iter().map(|w| { let (w, may) = w.strip_suffix('?').map_or((*w, false), |w| (w, true)); (v.iter().fold(w.to_string(), |n, (k, v)| n.replace(k, v)), may) }).collect();
@@ -147,14 +150,16 @@ impl Lock {
 fn say(l: &BTreeSet<String>) -> String { if l.is_empty() { "nothing".into() } else { l.iter().cloned().collect::<Vec<_>>().join(", ") } }
 /// The version of JaCoCo that measures a build type of an application, if one does.
 pub fn agent(m: &Module, build_type: &str) -> Option<String> { m.features.coverage.as_ref().filter(|c| c.measured_in.is_empty() && build_type == "debug" || c.measured_in.iter().any(|b| b == build_type)).map(|c| c.jacoco.clone().unwrap_or(JACOCO.into())) }
+/// Whether a variant is for users: not for debugging, or perhaps shrunk.
+pub fn for_users(m: &Module, variant: &str) -> bool { m.variants().into_iter().find(|v| v.name == variant).and_then(|v| m.android.as_ref()?.build_types.iter().find(|b| b.name == v.build_type)).is_some_and(|b| !b.debuggable || b.minify.is_some()) }
 fn short(l: &[String]) -> String { blake3::hash(l.join("\n").as_bytes()).to_hex()[..16].to_string() }
 /// What counts for all modules. A new Kiln with other tools counts too.
 fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); short(&[format!("{:?} {:?} {r:?} {:?} {:?} {:?} {VERSIONS:?} {AAPT2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {:?} {}", d.scope, d.configuration(), d.on, d.exclude, d.transitive)).collect();
-    if let Some(a) = &m.android { l.push(format!("{:?} {:?} {:?}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>())); for b in &a.build_types { l.push(format!("{} {:?} {:?}", b.name, b.fallbacks, agent(m, &b.name))); } } else { l.push(m.java.to_string()); }
-    let f = &m.features; l.push(format!("{} {} {} {:?}", f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
+    if let Some(a) = &m.android { l.push(format!("{:?} {:?} {:?}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>())); for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); } } else { l.push(m.java.to_string()); }
+    let f = &m.features; l.push(format!("{} {} {} {} {:?}", f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
 }
 
 #[cfg(test)]

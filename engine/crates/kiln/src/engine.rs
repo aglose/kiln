@@ -64,7 +64,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     Ok(s)
 }
 /// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
-const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("AsmChange" "ClassFiles" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Tools" "Transform" "Worker") };
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("AsmChange" "ClassFiles" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
 /// What runs JUnit 4 in the processes of the tests.
 pub const RUNNER: &str = include_str!("../../../worker/src/kiln/run/Tests.java");
 /// Lists the steps whose files were touched since `state.json` was written.
@@ -161,8 +161,9 @@ impl Engine {
         let s = Arc::new(Sdk { boot, lambda, full }); self.sdks.lock().unwrap().insert(api, s.clone()); Ok(s)
     }
 
+    pub fn aapt_file(&self) -> Res<PathBuf> { let j = self.tool("aapt2")?; android(kiln_android::aapt2::unpack(&j[0], &self.store.dir.join("aapt2").join(self.tool_sum("aapt2")))) }
     pub fn aapt(&self) -> Res<&Aapt2> {
-        if self.aapt.get().is_none() { let j = self.tool("aapt2")?; let exe = android(kiln_android::aapt2::unpack(&j[0], &self.store.dir.join("aapt2").join(self.tool_sum("aapt2"))))?; let _ = self.aapt.set(Aapt2::new(&exe, self.threads)); }
+        if self.aapt.get().is_none() { let exe = self.aapt_file()?; let _ = self.aapt.set(Aapt2::new(&exe, self.threads)); }
         Ok(self.aapt.get().unwrap())
     }
     pub fn worker(&self) -> Res<&Worker> {
@@ -175,7 +176,7 @@ impl Engine {
         let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
         self.shared("worker", &key, |d| {
             let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
-            for (n, text) in SOURCES { if match *n { "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
+            for (n, text) in SOURCES { if match *n { "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "Profile" => has("com.android.tools.build:gradle:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
             let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
             let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
             if !o.status.success() { return Err(format!("the part of Kiln that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }
@@ -186,6 +187,11 @@ impl Engine {
         let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
         let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| "3g".into()); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
+        // Measured: R8 needs 8 % less time, and no more memory.
+        if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
+        // Java's thorough compiler pays off when the next build finds its work done. In a process for one build it does not: without it a clean
+        // Now in Android took 46 instead of 66 s, and its release 153 instead of 183 s.
+        if !crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) { o.push("-XX:TieredStopAtLevel=1".into()); }
         o.extend(std::env::var("KILN_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?; write(&self.dir.join("worker.pid"), w.pid().to_string().as_bytes())?; let _ = self.worker.set(w); Ok(self.worker.get().unwrap())
     }

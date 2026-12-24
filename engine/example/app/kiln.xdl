@@ -5,6 +5,16 @@ androidApplication {
   versionName "1.0"
   targetSdk 36
 
+  buildTypes [
+    debug: {}
+    release: {
+      minify true
+      shrinkResources true
+      keepRules [:androidOptimize]
+      signing :debug // so that anyone can try it; an app for users needs its own key
+    }
+  ]
+
   compose {}
 
   dependencies {

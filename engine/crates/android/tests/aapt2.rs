@@ -48,7 +48,7 @@ fn compiles_links_and_survives_errors() {
         package: None,
         no_compress: &[],
         locales: &[],
-        density: None,
+        density: None, proto: false, keep_rules: None,
     };
     aapt.link(&link).unwrap();
     let names: Vec<String> = linked_resources(&out).unwrap().into_iter().map(|e| e.name).collect();

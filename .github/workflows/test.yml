@@ -59,6 +59,13 @@ jobs:
           tools="$ANDROID_HOME/build-tools/36.0.0"; apk=.kiln/debug/app/app-debug.apk
           "$tools/apksigner" verify --verbose "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='kiln.example.MainActivity'"
           if [ -e ~/.gradle/caches ]; then echo "something used Gradle"; exit 1; fi
+      - name: Build it for users
+        run: |
+          time kiln build --locked --variant release
+          tools="$ANDROID_HOME/build-tools/36.0.0"; apk=.kiln/release/app/app-release.apk
+          "$tools/apksigner" verify "$apk" && "$tools/zipalign" -c 4 "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='kiln.example.MainActivity'"
+          if [ "$(stat -c %s "$apk")" -gt 3000000 ]; then echo "R8 left too much"; exit 1; fi
+          kiln build --locked --variant release | grep '^0 steps'
       - name: Change a line and build again
         run: |
           sed -i 's/Pressed once/Pressed a single time/' greeting/src/main/kotlin/kiln/example/greeting/Greeting.kt
