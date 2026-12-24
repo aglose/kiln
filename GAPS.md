@@ -13,4 +13,4 @@ In the order they are likely to matter on a large Android monorepo.
 8. **Downloads are not carried with the setup.** On GitHub, `aglose/kiln/restore` brings them back faster than actions/cache. It asks GitHub's cache service in a way that GitHub does not document; if that changes, actions/cache takes over. Elsewhere, keep using what you have. The same goes for the build cache.
 9. **Dependency analysis is only partly covered.** `kiln deps` answers who uses what, and why, from a snapshot. Its list of unused dependencies is a hint from reading the sources; it does not replace `buildHealth`.
 10. **macOS is untested, and Windows does not work.** Tests for a Mac are there, but GitHub has not given them a machine yet.
-11. **It is not a replacement for Gradle.** The plugins, tasks and compilers are still Gradle's. That is also why nothing has to be converted.
+11. **It is not a replacement for Gradle.** The plugins, tasks and compilers are still Gradle's. That is also why nothing has to be converted. The engine in `engine/` is meant to be one; what it lacks is in [engine/GAPS.md](engine/GAPS.md).

@@ -21,7 +21,7 @@ With an AI agent, open this repository next to yours and say: *"Follow the kiln-
 
 ## Without Gradle
 
-[`engine/`](engine/DESIGN.md) is a build system of its own, written in Rust, with short build files that people and agents can read. It builds Android apps with no Gradle at all, several times faster after most edits and in less memory. `kiln import` moves a project over and checks every class path against Gradle's. `kiln test` runs the unit tests, Robolectric and screenshot tests included. Release builds go through R8 and come out as an APK or as an app bundle for Google Play. Tests on a device and lint are not done yet. To try it, follow the [kiln-import recipe](.claude/skills/kiln-import/SKILL.md). The rest of this page is about the helper that makes Gradle itself faster.
+[`engine/`](engine/DESIGN.md) is a build system of its own, written in Rust, with short build files that people and agents can read. It builds Android apps with no Gradle at all, in less than half the memory and, in the two smaller apps tried, at least twice as fast after almost every edit. In a large app, DuckDuckGo, edits are not faster than with Gradle yet; [what is missing](engine/GAPS.md) says why and what else is not there. `kiln import` moves a project over and checks every class path against Gradle's. `kiln test` runs the unit tests, Robolectric and screenshot tests included. Release builds go through R8 and come out as an APK or as an app bundle for Google Play. Tests on a device and lint are not done yet. To try it, follow the [kiln-import recipe](.claude/skills/kiln-import/SKILL.md). The rest of this page is about the helper that makes Gradle itself faster.
 
 ## Use it in CI
 
