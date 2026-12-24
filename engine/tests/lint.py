@@ -59,3 +59,35 @@ with TemporaryDirectory() as directory:
     build.write_text(build.read_text().replace("xmlReport true", 'baseline "missing.xml", xmlReport true'))
     assert "missing.xml" in str(run("lint", success=False))
     assert not (app / "missing.xml").exists()
+
+    # Each test set sees its own compile path. Both JARs define the same class
+    # but mark different methods, so merging the paths loses one diagnosis.
+    annotation = Path(directory) / "CheckResult.java"
+    annotation.write_text("package androidx.annotation; public @interface CheckResult {}")
+    for kind, source_set, name in [("unit", "test", "Unit"), ("device", "androidTestDebug", "Device")]:
+        api = Path(directory) / "Api.java"
+        api.write_text(f"""package sample;
+public class Api {{
+    @androidx.annotation.CheckResult public static int {kind}() {{ return 1; }}
+}}
+""")
+        classes = Path(directory) / kind
+        subprocess.run(["javac", "-d", classes, annotation, api], check=True)
+        subprocess.run(["jar", "cf", app / f"{kind}.jar", "-C", classes, "."], check=True)
+        (app / f"src/{source_set}/java/kiln/example/{name}.java").write_text(
+            f"package kiln.example; class {name} {{ void inspect() {{ sample.Api.{kind}(); }} }}")
+    build.write_text(config.replace("androidApplication {", """androidApplication {
+  testDependencies {
+    unit { implementation [{ files ["unit.jar"] }] }
+    device { implementation [{ files ["device.jar"] }] }
+  }"""))
+    (app / "lint.xml").write_text('<lint><issue id="CheckResult" severity="error"/></lint>')
+    reports = {r["module"]: r for r in run("lint", success=False)["reports"]}
+    assert reports[":app"]["ok"], reports
+    main = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    assert not any(s.get("test") for s in main.findall("module/src"))
+    for scope, name in [("test", "Unit"), ("androidTest", "Device")]:
+        r = reports[f":app@{scope}"]
+        assert not r["ok"], r
+        issues = ET.parse(r["files"][0]).findall("issue[@id='CheckResult']")
+        assert any(issue.find("location").get("file").endswith(f"/{name}.java") for issue in issues), r
