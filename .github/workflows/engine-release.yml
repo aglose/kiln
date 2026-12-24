@@ -24,6 +24,8 @@ jobs:
       GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.parallel=false
       KILN_THREADS: '3'
       KILN_HEAP: 9g
+      # The runner's preinstalled lint can only read Kotlin 1.9 metadata.
+      KILN_CMDLINE_TOOLS: '24.0'
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -38,7 +40,9 @@ jobs:
       - name: Install the release toolchain
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' \
+            "cmdline-tools;$KILN_CMDLINE_TOOLS" \
             'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358' 'build-tools;36.0.0'
+          "$ANDROID_HOME/cmdline-tools/$KILN_CMDLINE_TOOLS/bin/lint" --version
           cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
       # Reuse only the public downloads from a successful main branch comparison.

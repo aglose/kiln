@@ -49,10 +49,22 @@ pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
 
 enum Report { Module, Combined, Test }
 
+fn lint_tool(sdk: &Path, version: Option<&str>) -> Res<PathBuf> {
+    let version = version.unwrap_or("latest");
+    if version != "latest" && !version.split('.').all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_digit())) {
+        return Err("KILN_CMDLINE_TOOLS must be an SDK package version such as 24.0 or latest".into());
+    }
+    let tool = sdk.join("cmdline-tools").join(version).join("bin/lint");
+    if !tool.is_file() {
+        return Err(format!("{} is missing. Install it with sdkmanager \"cmdline-tools;{version}\"", tool.display()));
+    }
+    Ok(tool)
+}
+
 fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serde_json::Value>> {
     let sdk = e.sdk_root()?;
-    let tool = sdk.join("cmdline-tools/latest/bin/lint");
-    if !tool.is_file() { return Err(format!("{} is missing. Install cmdline-tools;latest with sdkmanager", tool.display())); }
+    let version = std::env::var_os("KILN_CMDLINE_TOOLS");
+    let tool = lint_tool(&sdk, version.as_ref().map(|v| v.to_str().unwrap_or_default()))?;
     let (used, _) = e.parts(app)?;
     let mut targets = vec![app];
     if app.lint.check_dependencies { targets.extend(&used); }
@@ -336,6 +348,25 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::versioned;
+
+    #[test]
+    fn selects_the_pinned_sdk_lint_without_falling_back() {
+        let sdk = std::env::temp_dir().join(crate::files::unique());
+        let install = |version: &str| {
+            let file = sdk.join("cmdline-tools").join(version).join("bin/lint");
+            crate::files::write(&file, b"fixture").unwrap();
+            file
+        };
+        let latest = install("latest");
+        assert_eq!(super::lint_tool(&sdk, None).unwrap(), latest);
+        assert!(super::lint_tool(&sdk, Some("24.0")).unwrap_err().contains("cmdline-tools;24.0"));
+        let pinned = install("24.0");
+        assert_eq!(super::lint_tool(&sdk, Some("24.0")).unwrap(), pinned);
+        for invalid in ["", "..", "24..0", "../latest", "/tmp"] {
+            assert!(super::lint_tool(&sdk, Some(invalid)).unwrap_err().contains("KILN_CMDLINE_TOOLS"));
+        }
+        std::fs::remove_dir_all(sdk).unwrap();
+    }
 
     #[test]
     fn missing_version_requires_both_attributes_on_the_manifest() {

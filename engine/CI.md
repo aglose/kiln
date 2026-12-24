@@ -74,9 +74,12 @@ The job reports how many external libraries needed dex conversion. It shares onl
 
 ### Compare DuckDuckGo releases
 
-The [release workflow](../.github/workflows/engine-release.yml) runs each variant on a separate runner. Each job builds Gradle’s original unsigned app before building the temporary migration with Kiln. Use the same toolchain and pinned revision as the debug builds. Allow space for both checkouts and R8 outputs.
+The [release workflow](../.github/workflows/engine-release.yml) runs each variant on a separate runner. Each job builds Gradle’s original unsigned app before building the temporary migration with Kiln. Use the same toolchain and pinned revision as the debug builds. The preinstalled lint on some runners expects Kotlin 1.9 metadata. DuckDuckGo uses Kotlin 2.4.21, so the release jobs install and select Android Command-line Tools 24.0. The commands below use that same package. The default for other builds remains `latest`.
 
 ```sh
+export KILN_CMDLINE_TOOLS=24.0
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmdline-tools;$KILN_CMDLINE_TOOLS"
+"$ANDROID_HOME/cmdline-tools/$KILN_CMDLINE_TOOLS/bin/lint" --version
 KILN_HEAP=9g KILN_THREADS=3 python3 -u engine/tests/duckduckgo_release.py /path/to/checkout --variant fdroidRelease
 KILN_HEAP=9g KILN_THREADS=3 python3 -u engine/tests/duckduckgo_release.py /path/to/checkout --variant playRelease
 ```

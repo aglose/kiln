@@ -33,6 +33,7 @@ kiln build [MODULE] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--o
       KILN_STRICT_IMPORT=1 makes build, test, run, device-test and lint reject stale imports and recorded gaps.
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       check the application's sources with Android SDK lint. --vital checks only fatal issues
+      KILN_CMDLINE_TOOLS selects an installed SDK command-line tools version for lint (default: latest)
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]

@@ -70,7 +70,11 @@ def kiln(root, variant, *command, env=None):
                             cwd=root, text=True, stdout=subprocess.PIPE, env=env)
     data = json.loads(result.stdout)
     if result.returncode or not data["ok"]:
-        raise RuntimeError(f"{command[0]} failed\n{result.stdout[:6000]}")
+        # Repeated per-module diagnostics can hide lint's final error.
+        detail = result.stdout
+        if len(detail) > 6000:
+            detail = detail[:3000] + "\n...\n" + detail[-3000:]
+        raise RuntimeError(f"{command[0]} failed\n{detail}")
     return data
 
 
