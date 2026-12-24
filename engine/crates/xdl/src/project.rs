@@ -31,12 +31,30 @@ pub struct Project {
     pub outside: Outside,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Repository {
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Repository {
+    pub at: Address,
+    /// Groups or `group:name`, with `*` for anything. Empty: everything.
+    pub only: Vec<String>,
+    pub except: Vec<String>,
+    pub exclusive: bool,
+    pub access: Option<Access>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Address {
+    #[default]
     Google,
     MavenCentral,
     GradlePluginPortal,
     Url(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Access {
+    Login { user: Given<String>, password: Given<String> },
+    /// The header and what goes before the token.
+    Token { header: String, before: &'static str, token: Given<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +340,8 @@ pub enum On {
 pub struct Place {
     pub file: Arc<str>,
     pub line: u32,
+    /// Its place among everything that a module gets: the defaults, then the preset, then the module's own file, each from top to bottom.
+    pub order: (u8, crate::syntax::Pos),
 }
 
 impl std::fmt::Display for Place {
@@ -347,6 +367,10 @@ impl Dependency {
         }
         out
     }
+}
+
+fn order(at: Origin) -> (u8, crate::syntax::Pos) {
+    (match at.by { By::Schema | By::Default(_) => 0, By::Preset(_) => 1, By::File => 2 }, at.pos)
 }
 
 /// With its first letter large, as Gradle joins words.
@@ -695,7 +719,7 @@ impl<'e, 'a> Build<'e, 'a> {
             By::Schema => Arc::from(file),
             _ => self.own.clone(),
         };
-        Place { file, line }
+        Place { file, line, order: order(at) }
     }
 
     fn one(&self, r: See<'e, 'a>, name: &str) -> Option<&'a Kind> {
@@ -789,15 +813,49 @@ impl<'e, 'a> Build<'e, 'a> {
     }
 
     fn repositories(&mut self, r: See<'e, 'a>) -> Vec<Repository> {
-        let all = self.items(r, "repositories").iter().filter_map(|i| match &i.val {
+        let address = |i: &Item| match &i.val {
             Val::One(Value { kind: Kind::Sym(s), .. }) => Some(match &**s {
-                "google" => Repository::Google,
-                "mavenCentral" => Repository::MavenCentral,
-                _ => Repository::GradlePluginPortal,
+                "google" => Address::Google,
+                "mavenCentral" => Address::MavenCentral,
+                _ => Address::GradlePluginPortal,
             }),
-            _ => text_of(i).map(Repository::Url),
-        });
-        all.collect()
+            _ => text_of(i).map(Address::Url),
+        };
+        let mut all = vec![];
+        for i in self.items(r, "repositories") {
+            let Val::Rec(x) = &i.val else {
+                all.extend(address(i).map(|at| Repository { at, ..Repository::default() }));
+                continue;
+            };
+            let x = See(x);
+            let Some(at) = self.get(x, "url").and_then(address) else { continue };
+            let (user, password, token) = (self.given_text(x, "user"), self.given_text(x, "password"), self.given_text(x, "token"));
+            let access = match (user, password, token) {
+                (Some(user), Some(password), None) => Some(Access::Login { user, password }),
+                (None, None, Some(token)) => Some(match self.text(x, "header") {
+                    Some(header) => Access::Token { header, before: "", token },
+                    None => Access::Token { header: "Authorization".into(), before: "Bearer ", token },
+                }),
+                (None, None, None) => None,
+                _ => {
+                    self.error(i.at, "this is not a whole login", "write `user` and `password`, or `token`");
+                    None
+                }
+            };
+            let only = self.texts(x, "only");
+            let exclusive = self.flag(x, "exclusive");
+            if exclusive && only.is_empty() {
+                self.error(i.at, "an exclusive repository must say for what", "add `only [\"com.company.*\"]`");
+            }
+            all.push(Repository { at, only, except: self.texts(x, "except"), exclusive, access });
+        }
+        for (r, i) in all.iter().zip(self.items(r, "repositories")) {
+            let Address::Url(u) = &r.at else { continue };
+            if u.split_once("://").is_none_or(|(s, rest)| !["https", "http", "file"].contains(&s) || rest.split('/').next().is_some_and(|h| h.contains('@'))) {
+                self.error(i.at, format!("\"{u}\" is not the address of a repository"), "it starts with https:// and has no login in it; for that there are `user` and `password`");
+            }
+        }
+        all
     }
 
     /// `:projects.core.data` or, for a value that must be one, an error.
@@ -945,6 +1003,7 @@ impl<'e, 'a> Build<'e, 'a> {
         let android = (kind != ModuleKind::JvmLibrary).then(|| self.android(r, kind, &m.path, &mut deps));
         let types = android.as_ref().map(|a| a.build_types.iter().map(|b| b.name.clone()).collect::<Vec<_>>());
         for e in &rec.exts {
+            let before = deps.len();
             let (x, via): (_, &'static str) = (See(e), &self.e.s.scopes[e.scope].block);
             if self.flag(x, "addLibraries") {
                 self.all_dependencies(x, None, Some(via), &mut deps);
@@ -956,7 +1015,10 @@ impl<'e, 'a> Build<'e, 'a> {
                     self.all_dependencies(See(b), Some(&name), Some(via), &mut deps);
                 }
             }
+            deps[before..].iter_mut().for_each(|d| d.from.order = order(e.at));
         }
+        // In the order of the files; what a feature brings stands where the feature does. Of two libraries with the same class or resource the first wins.
+        deps.sort_by_key(|d| d.from.order);
         // Kotlin's own library comes with the compiler, unless the module names it.
         let stdlib = |d: &Dependency| matches!(&d.on, On::Library(l) if l.group == "org.jetbrains.kotlin" && l.name.starts_with("kotlin-stdlib"));
         if !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {

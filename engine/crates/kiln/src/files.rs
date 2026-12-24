@@ -1,4 +1,5 @@
 //! Files and their content: hashes that are remembered, and the store of files that come from outside.
+use crate::lock::Entry;
 use blake3::Hash;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, fs, io, os::unix::fs::MetadataExt, path::{Path, PathBuf}, sync::Mutex, time::{Duration, SystemTime}};
@@ -72,33 +73,26 @@ pub fn list(d: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
 }
 
 /// Files from outside, and what was made from them once for all projects on this machine.
-pub struct Store { pub dir: PathBuf, gradle: PathBuf, sums: Mutex<HashMap<PathBuf, bool>> }
+pub struct Store { pub dir: PathBuf, pub gradle: PathBuf, sums: Mutex<HashMap<PathBuf, bool>> }
 impl Store {
     pub fn open() -> Store {
         let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(); let var = |n: &str| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from);
         Store { dir: var("KILN_STORE").unwrap_or_else(|| home.join(".cache/kiln")), gradle: var("GRADLE_USER_HOME").unwrap_or_else(|| home.join(".gradle")).join("caches/modules-2/files-2.1"), sums: Default::default() }
     }
-    /// The file with this checksum: in Kiln's store, or in Gradle's cache.
-    pub fn find(&self, library: &str, file: &str, sum: &str) -> Result<PathBuf, String> {
-        let own = self.dir.join("files").join(sum).join(file); if own.is_file() { return Ok(own); }
-        for p in self.in_gradle(library, |f| f == file) {
+    /// The file with this checksum: in Kiln's store, or in Gradle's cache if there is one.
+    pub fn has(&self, library: &str, e: &Entry) -> Option<PathBuf> {
+        let own = self.dir.join("files").join(&e.sum).join(&e.file); if own.is_file() { return Some(own); }
+        self.in_gradle(library, |f| f == e.file).into_iter().find(|p| {
             // Checked once for each content; a mark in the store remembers it, so that a new process need not read everything again.
-            let m = fs::metadata(&p).map_err(err(&p))?; let s = stamp(&m); let mark = self.dir.join("checked").join(blake3::hash(format!("{} {} {} {} {sum}", p.display(), s.time, s.size, s.node).as_bytes()).to_hex().as_str());
-            if *self.sums.lock().unwrap().get(&p).unwrap_or(&false) || mark.exists() { return Ok(p); }
-            if sha256(&p)? == sum { write(&mark, b"")?; self.sums.lock().unwrap().insert(p.clone(), true); return Ok(p); }
-        }
-        Err(format!("{library}: {file} with the checksum in kiln.lock is neither in {} nor in Gradle's cache ({}). Kiln does not download yet: build once with Gradle, or run `kiln import`", self.dir.display(), self.gradle.display()))
+            let Ok(m) = fs::metadata(p) else { return false }; let s = stamp(&m); let mark = self.dir.join("checked").join(blake3::hash(format!("{} {} {} {} {}", p.display(), s.time, s.size, s.node, e.sum).as_bytes()).to_hex().as_str());
+            if *self.sums.lock().unwrap().get(p).unwrap_or(&false) || mark.exists() { return true; }
+            sha256(p).is_ok_and(|x| x == e.sum) && { let _ = write(&mark, b""); self.sums.lock().unwrap().insert(p.clone(), true); true }
+        })
     }
+    pub fn find(&self, library: &str, e: &Entry) -> Result<PathBuf, String> { self.has(library, e).ok_or_else(|| format!("{library}: {} was here when this build began, and is not any more", e.file)) }
     fn in_gradle(&self, library: &str, want: impl Fn(&str) -> bool) -> Vec<PathBuf> {
-        let mut p = library.split(':'); let (Some(g), Some(n), Some(v)) = (p.next(), p.next(), p.next()) else { return vec![] };
+        let mut p = library.split(['#', ':']); let (Some(g), Some(n), Some(v)) = (p.next(), p.next(), p.next()) else { return vec![] };
         fs::read_dir(self.gradle.join(g).join(n).join(v)).into_iter().flatten().flatten().flat_map(|d| fs::read_dir(d.path()).into_iter().flatten().flatten()).filter(|f| want(&f.file_name().to_string_lossy())).map(|f| f.path()).collect()
-    }
-    /// A tool by `group:name:version[:classifier][@extension]`; a version may end with `*`. Gives its exact name and file.
-    pub fn locate(&self, n: &str) -> Result<(String, PathBuf), String> {
-        let (n, ext) = n.split_once('@').unwrap_or((n, "jar")); let p: Vec<&str> = n.split(':').collect(); let (g, a, mut v) = (p[0], p[1], p[2].to_string());
-        if let Some(start) = p[2].strip_suffix('*') { v = fs::read_dir(self.gradle.join(g).join(a)).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|x| x.starts_with(start)).max().unwrap_or_else(|| p[2].into()); }
-        let name = p.get(3).map_or(format!("{g}:{a}:{v}"), |c| format!("{g}:{a}:{v}:{c}")); let file = p.get(3).map_or(format!("{a}-{v}.{ext}"), |c| format!("{a}-{v}-{c}.{ext}"));
-        let f = self.in_gradle(&format!("{g}:{a}:{v}"), |x| x == file).into_iter().next().ok_or_else(|| format!("{name} is not in Gradle's cache ({})", self.gradle.display()))?; Ok((name, f))
     }
 }
 

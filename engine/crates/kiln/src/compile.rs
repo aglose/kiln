@@ -1,21 +1,25 @@
 //! From sources to class files: generated sources, KSP, Kotlin, Java, and Hilt's component.
 use crate::{engine::{hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove, stamp_of}, reach, shape, worker::Msg};
 use kiln_android::generated;
-use kiln_xdl::project::{upper, Bucket, ConstantValue, Module, ModuleKind, On, Scope, Variant};
+use kiln_xdl::project::{upper, Bucket, ConstantValue, Module, ModuleKind, On, Project, Scope, Variant};
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, time::Instant};
 
 /// Marker classes of Hilt. A change of one of them can add to the component or take away from it.
 const HILT: [&str; 3] = ["hilt_aggregated_deps/", "dagger/hilt/internal/aggregatedroot/", "dagger/hilt/internal/processedrootsentinel/"];
 
+/// Which variant of a module goes into the variant `v` of an application: a library may have fewer flavors, others, or no such build type, and then the application says what to take.
+pub fn variant_of(p: &Project, of: &str, v: &Variant, m: &Module) -> Variant {
+    if m.path == of { return v.clone(); } let Some(a) = &m.android else { return Variant { name: String::new(), flavors: vec![], build_type: String::new() } }; let app = p.module(of).and_then(|m| m.android.as_ref());
+    let choices = || app.into_iter().chain(p.modules.iter().filter_map(|m| m.android.as_ref()));
+    let flavors: Vec<String> = a.dimensions().iter().filter_map(|d| { let has = |n: &&String| a.flavors.iter().any(|f| f.dimension == *d && f.name == **n); v.flavors.iter().find(has).or_else(|| choices().flat_map(|c| c.missing_dimensions.iter().filter(|x| x.0 == *d).flat_map(|x| &x.1)).find(has)).cloned() }).collect();
+    let has = |n: &&String| a.build_types.iter().any(|b| b.name == **n); let bt = &v.build_type; let build_type = Some(bt).filter(has).or_else(|| app.and_then(|c| c.build_types.iter().find(|b| b.name == *bt)).and_then(|b| b.fallbacks.iter().find(has))).unwrap_or(bt).clone();
+    Variant { name: joined(flavors.iter().chain([&build_type])), flavors, build_type }
+}
+
 impl Engine {
-    /// Which variant of a module goes into the application: a library may have fewer flavors, others, or no such build type, and then the application says what to take.
-    pub fn variant(&self, m: &Module) -> Variant {
-        let Some(a) = m.android.as_ref().filter(|_| m.path != self.app) else { return self.v.clone() }; let app = self.p.module(&self.app).and_then(|m| m.android.as_ref());
-        let choices = || app.into_iter().chain(self.p.modules.iter().filter_map(|m| m.android.as_ref()));
-        let flavors: Vec<String> = a.dimensions().iter().filter_map(|d| { let has = |n: &&String| a.flavors.iter().any(|f| f.dimension == *d && f.name == **n); self.v.flavors.iter().find(has).or_else(|| choices().flat_map(|c| c.missing_dimensions.iter().filter(|x| x.0 == *d).flat_map(|x| &x.1)).find(has)).cloned() }).collect();
-        let has = |n: &&String| a.build_types.iter().any(|b| b.name == **n); let bt = &self.v.build_type; let build_type = Some(bt).filter(has).or_else(|| app.and_then(|c| c.build_types.iter().find(|b| b.name == *bt)).and_then(|b| b.fallbacks.iter().find(has))).unwrap_or(bt).clone();
-        Variant { name: joined(flavors.iter().chain([&build_type])), flavors, build_type }
-    }
+    pub fn variant(&self, m: &Module) -> Variant { variant_of(&self.p, &self.app, &self.v, m) }
+    /// A list of `kiln.lock` for a module.
+    pub fn libs(&self, kind: &str, m: &Module) -> &[String] { self.lock.list(&crate::lock::key(kind, &m.path, &self.variant(m).name)) }
     /// The names of the source sets, the weakest first. Of two flavors that of the first dimension wins.
     pub fn sets(&self, m: &Module) -> Vec<String> {
         let mut s = vec!["main".to_string()]; if m.android.is_none() { return s; } let v = self.variant(m); s.extend(v.flavors.iter().rev().cloned()); if v.flavors.len() > 1 { s.push(joined(&v.flavors)); } if !v.flavors.is_empty() { s.push(v.build_type.clone()); } s.push(v.name); s
@@ -40,7 +44,7 @@ impl Engine {
         let own = |c: &mut Path_, m: &Module, parts: &[&str]| { for part in parts { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { let f = self.at(&m.path).join(part); c.jars.push(f); c.saw.push((id, v)); } } };
         if let Some(a) = &m.android { let sdk = self.sdk(a.compile_sdk)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
         own(&mut c, m, &["R.jar"]);
-        for n in self.lock.list(kind, &m.path) {
+        for n in self.libs(kind, m) {
             k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac"]); continue; }
             k.push(self.sum(n)); let l = self.library(n)?; c.libs.extend(l.0.iter().cloned()); c.jars.extend(l.0.iter().cloned());
         }
@@ -92,7 +96,7 @@ impl Engine {
         Ok((id, a.version_code.as_ref().map(|c| self.p.outside.number(c)).transpose()?, name))
     }
 
-    pub fn has_ksp(&self, m: &Module) -> bool { !self.lock.list("processors", &m.path).is_empty() }
+    pub fn has_ksp(&self, m: &Module) -> bool { !self.libs("processors", m).is_empty() }
     /// Code generators. They run when what they can see changed, not when any line did.
     pub fn ksp(&self, m: &Module) -> Res {
         let step = format!("{} ksp", m.path); let at = self.at(&m.path); let out = at.join("ksp"); let g = at.join("generated");
@@ -111,7 +115,7 @@ impl Engine {
         for (a, b) in &o { q = q.with("option", format!("{a}={b}")); }
         if m.android.is_none() { q = q.with("jdk", s(&self.java)); }
         q = q.with("out", s(&out)).with("cache", s(&at.join("ksp-cache"))).with("project", s(&dir)).with("module", name(m)).with("language", version).with("api", version).with("jvm-target", jvm(m)).with("incremental", "false");
-        let processors = self.lock.list("processors", &m.path); let key = hash(q.0.iter().filter(|x| x.0 != "source").map(|x| format!("{}={}", x.0, x.1)).chain(processors.iter().map(|p| self.sum(p))).chain([c.key.clone(), self.tool_sum("worker")]));
+        let processors = self.libs("processors", m); let key = hash(q.0.iter().filter(|x| x.0 != "source").map(|x| format!("{}={}", x.0, x.1)).chain(processors.iter().map(|p| self.sum(p))).chain([c.key.clone(), self.tool_sum("worker")]));
         let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
         let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir()) {
             if old.saw == r.saw { return Ok(()); }
@@ -198,7 +202,7 @@ impl Engine {
         let step = format!("{} hilt", m.path); let at = self.at(&m.path); let (out, src) = (at.join("hilt"), at.join("hilt-source")); let mut c = self.class_path(m, "runtime")?;
         for part in ["kotlin", "javac"] { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join(part)); c.saw.push((id, v)); } }
         let mut a = java_args(m); if !a.contains(&"-parameters".to_string()) { a.push("-parameters".into()); } a.extend(hilt_options(m).filter(|o| !o.0.ends_with("projectType")).map(|(k, v)| format!("-A{k}={v}")));
-        let processors = self.lock.list("processors", &m.path); let key = hash(a.iter().cloned().chain(processors.iter().map(|p| self.sum(p))).chain([c.key.clone(), self.tool_sum("hilt")])); let r = Rec { key, saw: c.saw.clone(), ..Default::default() };
+        let processors = self.libs("processors", m); let key = hash(a.iter().cloned().chain(processors.iter().map(|p| self.sum(p))).chain([c.key.clone(), self.tool_sum("hilt")])); let r = Rec { key, saw: c.saw.clone(), ..Default::default() };
         let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && out.is_dir()) {
             if old.saw == r.saw { return Ok(()); }
             let cs = self.changed_classes(&old.saw, &r.saw)?; let mark = |c: &str| HILT.iter().any(|h| c.starts_with(h)); let mut go = cs.iter().any(|c| mark(c));

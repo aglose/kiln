@@ -6,7 +6,8 @@ root Project {
     /// What the project is called.
     name: String
 
-    /// Where libraries are looked for, in this order: `:google`, `:mavenCentral`, or the address of another one.
+    /// Where libraries are looked for, in this order: `:google`, `:mavenCentral`, or the address of another one, with what
+    /// it needs, such as `{ url "https://maven.company.com/m2", user { env "MAVEN_USER" }, password { env "MAVEN_PASSWORD" } }`.
     repositories: [Repository] = [:google, :mavenCentral]
 
     /// What a command builds when it names no variant, such as "demoDebug".
@@ -43,7 +44,28 @@ record Tools {
 /// A version, or its name in `gradle/libs.versions.toml` such as `:libs.versions.kotlin`.
 type Version = String | Symbol
 
-type Repository = KnownRepository | String
+type Repository = KnownRepository | String | OtherRepository
+
+type RepositoryAddress = KnownRepository | String
+
+record OtherRepository {
+  /// Its address, or `:google` and the like when only the rules differ.
+  url: RepositoryAddress
+  /// It is asked only for these: "com.company" for a group, "com.company.*" for all groups that start so, "group:name" for one library.
+  only: [String]?
+  /// It is not asked for these.
+  except: [String]?
+  /// What `only` names is looked for nowhere else, so that nobody can slip in a library of the same name elsewhere.
+  exclusive: Bool = false
+  /// The name for the login. Keep passwords out of the file: write where they come from.
+  user: Text?
+  /// The password for the login.
+  password: Text?
+  /// Instead of a login: a token, which goes into the header `Authorization` after "Bearer".
+  token: Text?
+  /// Another header for the token, such as "Private-Token", which then holds nothing else.
+  header: String?
+}
 
 type KnownRepository = Symbol where it in [:google, :mavenCentral, :gradlePluginPortal]
 

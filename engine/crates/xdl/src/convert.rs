@@ -158,6 +158,21 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     if let Some(v) = text(model, "variant").filter(|v| !v.is_empty()) {
         project += &format!("defaultVariant {}\n", quote(&v));
     }
+    let list: Vec<String> = model["repositories"].as_array().into_iter().flatten().filter_map(|r| {
+        let url = text(r, "url")?;
+        let known = [(":google", "https://dl.google.com/dl/android/maven2"), (":mavenCentral", "https://repo.maven.apache.org/maven2"), (":gradlePluginPortal", "https://plugins.gradle.org/m2")];
+        if let Some(k) = known.iter().find(|k| k.1 == url.trim_end_matches('/')) {
+            return Some(k.0.to_string());
+        }
+        if r["login"] != true {
+            return Some(quote(&url));
+        }
+        notes.push(format!("{url} needs a login; the build file takes it from the environment variables MAVEN_USER and MAVEN_PASSWORD"));
+        Some(format!("{{ url {}, user {{ env \"MAVEN_USER\" }}, password {{ env \"MAVEN_PASSWORD\" }} }}", quote(&url)))
+    }).collect();
+    if !list.is_empty() && list != [":google", ":mavenCentral"] {
+        project += &format!("repositories [{}]\n", list.join(", "));
+    }
     let mut tools = vec![];
     for (name, id) in [("kotlin", "org.jetbrains.kotlin"), ("ksp", "com.google.devtools.ksp")] {
         let version = catalog.plugins.values().find(|p| p.0.starts_with(id)).and_then(|p| p.1.as_deref());

@@ -54,6 +54,11 @@ impl Outside {
             Err(e) => Err(format!("cannot read {name}: {e}")),
         };
         let mut o = Outside { local: file("local.properties")?, properties: file("gradle.properties")? };
+        // The file in the user's home counts more than the project's, as in Gradle: that is where logins stand.
+        let home = std::env::var_os("GRADLE_USER_HOME").filter(|h| !h.is_empty()).map(std::path::PathBuf::from).or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".gradle")));
+        if let Some(t) = home.and_then(|h| std::fs::read_to_string(h.join("gradle.properties")).ok()) {
+            o.properties.extend(properties(&t));
+        }
         o.properties.extend(given.iter().cloned());
         Ok(o)
     }

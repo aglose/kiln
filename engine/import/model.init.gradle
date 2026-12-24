@@ -129,6 +129,9 @@ if (gradle.parent == null) {
   gradle.buildFinished { r ->
     if (r.failure) return
     def mods = parts.listFiles().sort().collect { new groovy.json.JsonSlurper().parse(it) }.findAll { it.path != ":" }
-    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, name: gradle.rootProject.name, gradle: gradle.gradleVersion, variant: V, modules: mods])); parts.deleteDir()
+    // Only that there is a login, never the login.
+    def repos = { l -> attempt { l.findAll { it instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository }.collect { [url: it.url.toString(), login: attempt { it.configuredCredentials.isPresent() } == true] } } ?: [] }
+    def all = (repos(attempt { gradle.settings.dependencyResolutionManagement.repositories }) + gradle.rootProject.allprojects.collectMany { repos(it.repositories) }).unique { it.url }
+    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, name: gradle.rootProject.name, gradle: gradle.gradleVersion, variant: V, repositories: all, modules: mods])); parts.deleteDir()
   }
 }

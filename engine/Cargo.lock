@@ -712,6 +712,7 @@ version = "0.0.1"
 dependencies = [
  "blake3",
  "kiln-android",
+ "kiln-resolve",
  "kiln-xdl",
  "serde",
  "serde_json",

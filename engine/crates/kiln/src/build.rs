@@ -1,7 +1,7 @@
 //! Which steps an application needs, and the order they may run in.
 use crate::{engine::{Engine, Res}, sched::{self, Limits, Step}};
 use kiln_xdl::project::{Module, ModuleKind};
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::PathBuf, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::PathBuf, sync::atomic::Ordering::Relaxed, time::Duration};
 
 type Do<'a> = Box<dyn Fn() -> Res + Sync + 'a>;
 #[derive(Default)]
@@ -22,17 +22,23 @@ impl Engine {
     fn closure<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> {
         fn go<'a>(e: &'a Engine, m: &'a Module, way: &mut Vec<&'a str>, out: &mut Vec<&'a Module>, seen: &mut BTreeSet<&'a str>) -> Res {
             if way.contains(&m.path.as_str()) { return Err(format!("these modules use each other: {} -> {}", way.join(" -> "), m.path)); } if !seen.insert(&m.path) { return Ok(()); }
-            way.push(&m.path); for n in e.lock.list("compile", &m.path).iter().filter(|n| n.starts_with(':')) { go(e, e.module(n)?, way, out, seen)?; } way.pop(); out.push(m); Ok(())
+            way.push(&m.path); for n in e.libs("compile", m).iter().filter(|n| n.starts_with(':')) { go(e, e.module(n)?, way, out, seen)?; } way.pop(); out.push(m); Ok(())
         }
         let (mut out, mut seen) = (vec![], BTreeSet::new()); for m in of { go(self, m, &mut vec![], &mut out, &mut seen)?; } Ok(out)
+    }
+    /// Gets what this machine does not have yet of the files that this application needs. Gives how many and how large.
+    pub fn fetch(&self, app: &str, offline: bool) -> Res<(usize, u64)> {
+        if self.complete.load(Relaxed) { return Ok((0, 0)); } let app = self.module(app)?; let (used, libs) = self.parts(app)?; let mut roots = used; roots.push(app); let mut want: Vec<&str> = libs;
+        for m in self.closure(&roots)? { for k in ["compile", "processors"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } } for k in ["manifests", "desugaring"] { want.extend(self.libs(k, app).iter().map(String::as_str)); }
+        for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")) { want.extend(self.lock.parts(t).map(String::as_str)); }
+        let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.store(true, Relaxed); Ok(r)
     }
     /// An error comes with the step that failed; `kiln` stands for what happens before the first one.
     pub fn build(&self, app: &str) -> Result<Built, Vec<(String, String)>> { self.go(app).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
     fn go(&self, app: &str) -> Res<Built> {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?; if app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
-        if self.lock.list("runtime", &app.path).is_empty() { return Err(format!("{} has no class path for {}: run `kiln import`", crate::lock::FILE, app.path)); }
         let (used, libs) = self.parts(app)?; let mut roots = used.clone(); roots.push(app); let all = self.closure(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
-        let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.lock.list("compile", &m.path).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
+        let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
         let from: Vec<&str> = from.into_iter().collect(); kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
 
         let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}"); let mut snaps: BTreeMap<PathBuf, String> = BTreeMap::new();
@@ -43,7 +49,7 @@ impl Engine {
         }
         p.add(self, n(&app.path, "fixed dex"), [], 5.0, 400, move || self.fixed_dex(app).map(|_| ()));
         for m in all.iter().copied() {
-            let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.lock.list("compile", a).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
+            let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
             p.add(self, n(a, "generate"), [], 0.0, 0, move || self.generate(m));
             if m.android.is_some() { p.add(self, n(a, "resources"), [], 0.2, 20, move || self.resources(m)); if used.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); } }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.

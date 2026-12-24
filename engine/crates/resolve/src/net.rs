@@ -15,6 +15,10 @@ pub fn write(p: &Path, b: &[u8]) -> Result<(), String> {
 }
 pub fn sha256(b: &[u8]) -> String { use sha2::Digest; sha2::Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect() }
 
+pub fn base64(b: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    b.chunks(3).flat_map(|c| { let n = c.iter().fold(0u32, |n, &x| n << 8 | x as u32) << (8 * (3 - c.len())); (0..4).map(move |i| if i <= c.len() { A[(n >> (18 - 6 * i)) as usize & 63] as char } else { '=' }) }).collect()
+}
 impl Net {
     pub fn new(offline: bool, access: Vec<Access>) -> Net {
         // The system's certificates, because companies often add their own.
@@ -37,8 +41,15 @@ impl Net {
         Err(Failure::Down(format!("{url}: {last}")))
     }
     fn once(&self, url: &str) -> Result<Reply, String> {
-        self.requests.fetch_add(1, Ordering::Relaxed); let mut q = self.agent.get(url); if let Some(a) = self.access.iter().find(|a| url.starts_with(&a.under)) { q = q.header(&a.header.0, &a.header.1); }
-        let mut r = q.call().map_err(|e| e.to_string())?; let s = r.status();
+        if std::env::var_os("KILN_LOG_REQUESTS").is_some() { eprintln!("GET {url}"); } self.requests.fetch_add(1, Ordering::Relaxed); let mut at = url.to_string(); let mut hops = 0;
+        let (mut r, s) = loop {
+            // A login goes to the repository it is for, and not along to where that sends us.
+            let q = self.agent.get(&at); let own = self.access.iter().filter(|a| at.starts_with(&a.under)).max_by_key(|a| a.under.len());
+            let r = match own { Some(a) => q.config().max_redirects(0).max_redirects_will_error(false).build().header(&a.header.0, &a.header.1), None => q }.call().map_err(|e| e.to_string())?; let s = r.status();
+            let to = r.headers().get("location").and_then(|l| l.to_str().ok()).filter(|_| own.is_some() && s.is_redirection()); let Some(to) = to else { break (r, s) }; hops += 1; if hops > 5 { return Err("too many redirects".into()); }
+            let start = at.find("://").map_or(0, |i| i + 3); let host = at[start..].find('/').map_or(at.len(), |i| start + i); let next = if to.contains("://") { to.to_string() } else if to.starts_with('/') { format!("{}{to}", &at[..host]) } else { return Err(format!("the server sends us to {to}")); };
+            if at.starts_with("https://") && !next.starts_with("https://") { return Err(format!("the server sends us to {next}, which is not https")); } at = next;
+        };
         Ok(match s {
             StatusCode::OK => { let mut b = vec![]; r.body_mut().as_reader().read_to_end(&mut b).map_err(|e| e.to_string())?; self.bytes.fetch_add(b.len() as u64, Ordering::Relaxed); Reply::Content(b) }
             StatusCode::NOT_FOUND | StatusCode::GONE => Reply::Nothing,
@@ -70,5 +81,14 @@ mod tests {
     use super::*;
     #[test] fn work_may_add_work() { let n = AtomicU32::new(0); spread(vec![4u32, 4], 8, |t, add| { n.fetch_add(1, Ordering::Relaxed); if t > 0 { add(t - 1); add(t - 1); } }); assert_eq!(n.load(Ordering::Relaxed), 62); }
     #[test] fn a_path_stays_below() { assert_eq!(below(Path::new("/s"), "https://h/a/../../b"), Path::new("/s/h/a/b")); }
+    #[test] fn logins() { for (a, b) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("user:pässword", "dXNlcjpww6Rzc3dvcmQ=")] { assert_eq!(base64(a.as_bytes()), b); } }
+    /// A login must not travel to another host, and the file must arrive all the same.
+    #[test] fn a_login_stays_at_home() {
+        use std::{io::{BufRead, BufReader, Write}, net::TcpListener}; let (a, b) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap()); let (pa, pb) = (a.local_addr().unwrap().port(), b.local_addr().unwrap().port());
+        let one = |l: TcpListener, answer: String| std::thread::spawn(move || { let (mut s, _) = l.accept().unwrap(); let head: Vec<String> = BufReader::new(s.try_clone().unwrap()).lines().map(|l| l.unwrap()).take_while(|l| !l.is_empty()).collect(); s.write_all(answer.as_bytes()).unwrap(); head.join("\n").to_lowercase() });
+        let first = one(a, format!("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:{pb}/there\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")); let second = one(b, "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nhi".into());
+        let mut n = Net::new(false, vec![Access { under: format!("http://127.0.0.1:{pa}/m2/"), header: ("Private-Token".into(), "secret".into()) }]); n.agent = Agent::config_builder().http_status_as_error(false).proxy(None).build().into();
+        assert_eq!(n.get(&format!("http://127.0.0.1:{pa}/m2/x")).unwrap().unwrap(), b"hi"); assert!(first.join().unwrap().contains("private-token: secret")); let s = second.join().unwrap(); assert!(s.contains("get /there") && !s.contains("secret"), "{s}");
+    }
     #[test] fn a_missing_file_is_not_an_error() { let n = Net::new(true, vec![]); assert_eq!(n.get("file:///no/such/file").unwrap(), None); assert!(n.get("https://example.invalid/x").is_err()); }
 }

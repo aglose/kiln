@@ -1,0 +1,147 @@
+//! Finds the libraries of an application by itself and writes `kiln.lock`: what `kiln import` takes over from Gradle, without Gradle.
+//!
+//! The dependencies come from the build files; what the plugins of Android and Kotlin add to them for themselves is added here in the same places, because the order of a class path depends on it.
+use crate::{compile::variant_of, engine::Res, files::Store, lock::{agent, Entry, Lock}};
+use kiln_resolve::{choose::{Request, Use}, graph::{Graph, Item, Source}, model::{Component, Dep, Files, Id, Named, Text, Variant as Side, Want, CATEGORY, PROJECT, USAGE}, net::{self, Net}, repos::{Repo, Repos, CENTRAL, GOOGLE, PLUGINS}, version::Ask};
+use kiln_xdl::project::{Access, Address, Bucket, Dependency, Module, ModuleKind, On, Project, Scope, Variant};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, path::PathBuf, sync::{Arc, Mutex}};
+
+/// The modules of the project, on top of what the repositories have.
+struct With<'a> { repos: &'a Repos, projects: HashMap<Text, Arc<Component>> }
+impl Source for With<'_> {
+    fn component(&self, id: &Id, v: &str) -> Result<Arc<Component>, String> { if &*id.0 == PROJECT { self.projects.get(&id.1).cloned().ok_or_else(|| "there is no such module".into()) } else { self.repos.component(id, v) } }
+    fn newest(&self, id: &Id, ask: &Ask, refused: &dyn Fn(&str) -> bool) -> Result<String, String> { self.repos.newest(id, ask, refused) }
+    fn ahead(&self, l: &[(Id, Text)]) { self.repos.ahead(l) }
+}
+
+/// The dependencies of some buckets in Gradle's order: by the name of the configuration, in each first what it brings in, then what it only says about versions.
+fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], more: Option<(String, Dep)>) -> Vec<Dep> {
+    let mut by: BTreeMap<String, (Vec<Dep>, Vec<Dep>)> = BTreeMap::new();
+    for d in m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)) {
+        let slot = by.entry(d.configuration()).or_default(); let exclude: Vec<Id> = d.exclude.iter().map(|(g, n)| (g.as_str().into(), n.as_deref().unwrap_or("*").into())).collect();
+        match &d.on {
+            On::Module(n) => slot.0.push(Dep { group: PROJECT.into(), name: n.as_str().into(), version: Want::of("local"), exclude, alone: !d.transitive, ..Default::default() }),
+            On::Library(l) | On::Platform(l) => {
+                let bom = matches!(d.on, On::Platform(_)); let version = l.version.as_deref().unwrap_or(""); let version = match version.strip_suffix("!!") { Some(s) => Want { strictly: s.into(), requires: s.into(), ..Default::default() }, None => Want::of(version) };
+                // Kotlin's plugin gives its own libraries its version when nobody names one.
+                if l.version.is_none() && l.group == "org.jetbrains.kotlin" && !bom { slot.1.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(&p.kotlin_version), constraint: true, ..Default::default() }); }
+                slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version, endorse: bom, attributes: if bom { vec![(CATEGORY.into(), "platform".into())] } else { vec![] }, exclude, alone: !d.transitive, ..Default::default() });
+            }
+            On::File(_) => {}
+        }
+    }
+    if let Some((c, d)) = more { by.entry(c).or_default().0.push(d); } by.into_values().flat_map(|(a, b)| a.into_iter().chain(b)).collect()
+}
+fn side(name: &str, usage: &str, deps: Vec<Dep>) -> Side { let own = !usage.is_empty(); Side { name: name.into(), attributes: if own { vec![(USAGE.into(), usage.into())] } else { vec![] }, capabilities: vec![], deps, files: if own { Files::Listed(vec![("module.jar".into(), "module.jar".into(), None)]) } else { Files::None }, elsewhere: false, exclude: vec![] } }
+const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::CompileOnly];
+const RUNTIME: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::RuntimeOnly];
+/// Files a module names itself, as they stand in `kiln.lock`.
+fn own<'a>(m: &'a Module, v: &'a Variant, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a { m.dependencies_in(Scope::Main, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| if let On::File(f) = &d.on { Some(format!("./{}/{f}", m.dir)) } else { None }) }
+
+pub fn repos(p: &Project) -> Vec<Repo> {
+    if p.repositories.is_empty() { return vec![Repo::new("google", GOOGLE), Repo::new("mavenCentral", CENTRAL)]; }
+    let alone: Vec<&String> = p.repositories.iter().filter(|r| r.exclusive).flat_map(|r| &r.only).collect();
+    p.repositories.iter().map(|r| {
+        let new = match &r.at { Address::Google => Repo::new("google", GOOGLE), Address::MavenCentral => Repo::new("mavenCentral", CENTRAL), Address::GradlePluginPortal => Repo::new("gradlePluginPortal", PLUGINS), Address::Url(u) => { let r = Repo::new("", u); Repo { name: r.url.clone(), ..r } } };
+        Repo { only: r.only.clone(), not: r.except.iter().chain(alone.iter().copied().filter(|o| !r.exclusive || !r.only.contains(o))).cloned().collect(), ..new }
+    }).collect()
+}
+/// The connection with the logins that the build files name. They are looked up only now, and never written anywhere.
+fn net(p: &Project, offline: bool) -> Res<Net> {
+    let mut l = vec![]; if offline { return Ok(Net::new(true, l)); }
+    for (r, x) in p.repositories.iter().zip(repos(p)) {
+        let header = match &r.access { None => continue, Some(Access::Login { user, password }) => ("Authorization".to_string(), format!("Basic {}", net::base64(format!("{}:{}", p.outside.text(user)?, p.outside.text(password)?).as_bytes()))), Some(Access::Token { header, before, token }) => (header.clone(), format!("{before}{}", p.outside.text(token)?)) };
+        if x.url.starts_with("http://") { return Err(format!("{}: Kiln does not send a login over http, where everybody on the way can read it: use https", x.url)); } l.push(net::Access { under: x.url, header });
+    }
+    Ok(Net::new(false, l))
+}
+pub fn open(p: &Project, store: &Store, offline: bool) -> Res<Repos> { Ok(Repos::new(repos(p), net(p, offline)?, &store.dir.join("metadata"), Some(store.gradle.clone()), HashMap::new())) }
+
+/// One class path that is wanted.
+struct Job<'a> { key: String, m: &'a Module, request: Request, root: Side, app: usize, first: Vec<String>, manifests: Option<String>, on: Vec<&'a Dependency> }
+
+/// `apps` are applications with the names of their variants.
+pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, repos: &Repos, store: &Store, threads: usize) -> Res<Lock> {
+    let mut l = Lock::default(); let mut worlds: Vec<HashMap<Text, Arc<Component>>> = vec![]; let mut jobs: Vec<Job> = vec![]; let mut seen: HashSet<String> = HashSet::new(); let mut own_files: Vec<HashMap<String, Vec<String>>> = vec![];
+    for (path, name) in apps {
+        let app = p.module(path).ok_or_else(|| format!("there is no module {path}"))?; let v = app.variants().into_iter().find(|v| v.name == *name).ok_or_else(|| format!("{path} has no variant {name}"))?;
+        // Everything the application is made of, and what those modules only compile against.
+        let mut todo = vec![app]; let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
+        while let Some(m) = todo.pop() {
+            if used.contains_key(m.path.as_str()) { continue; } let own = variant_of(p, path, &v, m);
+            for d in m.dependencies_in(Scope::Main, &own) { if let On::Module(n) = &d.on { todo.push(p.module(n).ok_or_else(|| format!("{}:{}: there is no module {n}", d.from.file, d.from.line))?); } } used.insert(&m.path, (m, own));
+        }
+        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api], None)), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, None))] }))).collect());
+        own_files.push(used.iter().map(|(n, (m, v))| (n.to_string(), own(m, v, RUNTIME).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect());
+        for (m, v) in used.values() {
+            let id = |k: &str| crate::lock::key(k, &m.path, &v.name); let m: &Module = m; let on = |b: &[Bucket]| m.dependencies.iter().filter(|d| d.scope == Scope::Main && b.contains(&d.bucket)).collect::<Vec<_>>();
+            let request = |u: Use| match &m.android { None => Request::jvm(u, m.java as u32), Some(a) => { let mut f: Vec<(String, String)> = a.dimensions().iter().zip(&v.flavors).map(|(d, f)| (d.to_string(), f.clone())).collect(); f.sort(); Request::android(u, &v.build_type, &f) } };
+            if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, None)), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
+            if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
+            if m.path == *path {
+                let more = agent(m, &v.build_type).map(|x| (format!("{}RuntimeClasspath", v.name), Dep { group: "org.jacoco".into(), name: "org.jacoco.agent".into(), version: Want::of(&x), force: true, files: vec![Named { name: "org.jacoco.agent".into(), extension: "jar".into(), kind: "jar".into(), classifier: Some("runtime".into()) }], ..Default::default() }));
+                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, more)), app: w, first: own(m, v, RUNTIME).collect(), manifests: Some(id("manifests")), on: on(RUNTIME) });
+                if let Some(d) = m.android.as_ref().and_then(|a| a.desugaring.as_ref()) { if seen.insert(id("desugaring")) { let d = Dep { group: d.group.as_str().into(), name: d.name.as_str().into(), version: Want::of(d.version.as_deref().unwrap_or("")), ..Default::default() }; jobs.push(Job { key: id("desugaring"), m, request: Request::nothing(), root: side("root", "", vec![d]), app: w, first: vec![], manifests: None, on: vec![] }); } }
+            }
+        }
+    }
+    let worlds: Vec<With> = worlds.into_iter().map(|projects| With { repos, projects }).collect(); let force = HashMap::new(); let done: Mutex<Vec<Option<Result<Vec<Item>, Vec<String>>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
+    repos.run(16, || net::spread((0..jobs.len()).rev().collect(), threads, |i, _| { let j = &jobs[i]; let r = Graph::resolve((PROJECT.into(), j.m.path.as_str().into()), j.root.clone(), &worlds[j.app], &j.request, &force); done.lock().unwrap()[i] = Some(r); }));
+    let mut got = vec![]; let mut bad: Vec<(String, String, Vec<String>)> = vec![];
+    for (j, r) in jobs.iter().zip(done.into_inner().unwrap()) {
+        match r.unwrap() { Ok(l) => got.push(l), Err(e) => { got.push(vec![]); for e in e {
+            // The same problem comes from every module that uses the library: said once, at the place that names it.
+            let (what, by) = match e.split_once(", used by ").and_then(|(a, r)| r.split_once(": ").map(|(b, why)| (format!("{a}: {why}"), b.replace("this module", &j.m.path)))) { Some((w, b)) => (w, Some(b)), None => (e, None) }; let at = place(&what, j);
+            let i = bad.iter().position(|b| b.0 == what).unwrap_or_else(|| { bad.push((what, String::new(), vec![])); bad.len() - 1 }); if let Some(l) = at { if bad[i].1.is_empty() { bad[i].1 = l; } } if let Some(b) = by { if !bad[i].2.contains(&b) { bad[i].2.push(b); } }
+        } } }
+    }
+    if !bad.is_empty() { let n = bad.len(); let mut l: Vec<String> = bad.into_iter().take(20).map(|(what, at, by)| { let at = if at.is_empty() { String::new() } else { format!("{at}: ") }; let more = by.len().saturating_sub(4); format!("{at}{what}{}", if by.is_empty() { String::new() } else { format!("\n  used by {}{}", by[..by.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }) }).collect(); if n > 20 { l.push(format!("and {} more", n - 20)); } return Err(l.join("\n")); }
+
+    // The files, each library once. One name may stand for different files, as Guava's for Android and for servers.
+    let name = |i: &Item| format!("{}:{}:{}", i.id.0, i.id.1, i.version); let mut each: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
+    for i in got.iter().flatten() { if &*i.id.0 == PROJECT || i.files.is_empty() { continue; } let l = each.entry(name(i)).or_default(); if !l.iter().any(|o| o.files == i.files) { l.push(i); } }
+    let all: Vec<(&String, &Item)> = each.iter().flat_map(|(n, l)| l.iter().map(move |i| (n, *i))).collect(); let items: Vec<&Item> = all.iter().map(|x| x.1).collect();
+    let files = repos.files(&items, &store.dir.join("files")).map_err(|e| e.join("\n"))?; let mut names: HashMap<(String, Vec<kiln_resolve::graph::File>), String> = HashMap::new();
+    let mut by: BTreeMap<&str, Vec<(Vec<Entry>, &Item)>> = BTreeMap::new();
+    for ((n, i), f) in all.iter().zip(&files) { let e: Vec<Entry> = f.iter().map(|(f, name, sum)| Entry { file: name.clone(), sum: sum.clone(), from: repos.list.get(i.component.from).map_or(String::new(), |r| r.name.clone()), at: { let at = if **name == *f.name { f.url.to_string() } else { name.clone() }; (at != *name).then_some(at) } }).collect(); by.entry(n).or_default().push((e, i)); }
+    for (n, mut sets) in by {
+        let usual = format!("{}-{}.", n.split(':').nth(1).unwrap(), n.split(':').nth(2).unwrap()); sets.sort_by_key(|(e, _)| (!e.first().is_some_and(|f| f.file.starts_with(&usual)), e.iter().map(|f| f.file.clone()).collect::<Vec<_>>()));
+        let mut first: Option<Vec<Entry>> = None; for (e, i) in sets { if e.is_empty() { continue; } let k = match &first { Some(f) if *f != e => format!("{n}#{}", e[0].file), _ => { first = Some(e.clone()); n.to_string() } }; names.insert((n.to_string(), i.files.clone()), k.clone()); l.libraries.insert(k, e); }
+    }
+    for (j, items) in jobs.iter().zip(&got) {
+        let (mut list, mut man, mut seen) = (j.first.clone(), vec![], HashSet::new()); let mut add = |n: String, aar: bool| if seen.insert(n.clone()) { if aar { man.push(n.clone()); } list.push(n); };
+        for i in items { if i.root || i.files.is_empty() { continue; }
+            if &*i.id.0 == PROJECT { let n = i.id.1.to_string(); let a = p.module(&n).is_some_and(|m| m.android.is_some()); add(n.clone(), a); if j.manifests.is_some() { for f in own_files[j.app].get(&n).into_iter().flatten() { add(f.clone(), f.ends_with(".aar")); } } continue; }
+            if let Some(k) = names.get(&(name(i), i.files.clone())) { add(k.clone(), l.libraries[k].iter().any(|e| e.file.ends_with(".aar"))); }
+        }
+        if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() { l.lists.insert(j.key.clone(), list); }
+    }
+    l.tools(p, repos, store)?; l.note(p); Ok(l)
+}
+/// Where in the build files the dependency stands that an error is about.
+fn place(e: &str, j: &Job) -> Option<String> {
+    j.on.iter().find_map(|d| match &d.on { On::Library(l) | On::Platform(l) if e.strip_prefix(&format!("{}:{}", l.group, l.name)).is_some_and(|r| r.starts_with([':', ' ', ','])) => Some(format!("{}:{}:1", d.from.file, d.from.line)), _ => None })
+}
+
+/// Which applications there are to choose from.
+pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication).map(|m| m.path.as_str()).collect() }
+
+/// Gets the files that this machine does not have yet; all of them at the same time, without reading what the repositories say about them.
+pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, store: &Store, offline: bool) -> Res<(usize, u64)> {
+    let mut todo: Vec<(&str, &Entry)> = vec![]; let mut seen = HashSet::new(); for n in wanted { if !seen.insert(n) { continue; } for e in l.libraries.get(n).into_iter().flatten() { if store.has(n, e).is_none() { todo.push((n, e)); } } }
+    if todo.is_empty() { return Ok((0, 0)); } if offline { return Err(todo.iter().take(20).map(|(n, e)| format!("{n}: {} is not on this machine, and with --offline Kiln does not get it", e.file)).collect::<Vec<_>>().join("\n")); }
+    let net = net(p, false)?; let repos = repos(p); let bad = Mutex::new(vec![]); let n = todo.len();
+    net::spread(todo, 24, |(n, e), _| if let Err(x) = get(&net, &repos, n, e, store) { bad.lock().unwrap().push(x) });
+    let mut b = bad.into_inner().unwrap(); if !b.is_empty() { b.sort(); return Err(b.join("\n")); } Ok((n, net.bytes.load(std::sync::atomic::Ordering::Relaxed)))
+}
+fn get(net: &Net, repos: &[Repo], n: &str, e: &Entry, store: &Store) -> Res<PathBuf> {
+    let mut x = n.split('#').next().unwrap().split(':'); let (g, a, v) = (x.next().unwrap_or(""), x.next().unwrap_or(""), x.next().unwrap_or("")); let mut why = vec![]; let known = repos.iter().any(|r| r.name == e.from);
+    for r in repos.iter().filter(|r| !known || r.name == e.from) {
+        let url = kiln_resolve::repos::join(&format!("{}{}/{a}/{v}/", r.url, g.replace('.', "/")), e.at.as_deref().unwrap_or(&e.file));
+        match net.get(&url) {
+            Ok(Some(b)) => { let s = net::sha256(&b); if s != e.sum { why.push(format!("{url} has the checksum {s}, and {} says {}", crate::lock::FILE, e.sum)); continue; } let to = store.dir.join("files").join(&s).join(&e.file); net::write(&to, &b)?; return Ok(to); }
+            Ok(None) => why.push(format!("{url} is not there")), Err(x) => why.push(x.to_string()),
+        }
+    }
+    Err(format!("{n}: {}", why.join("; ")))
+}
