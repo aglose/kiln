@@ -2,7 +2,23 @@
 
 This is about the engine, which builds without Gradle. The limits of Kiln as a companion to Gradle are in [../GAPS.md](../GAPS.md).
 
-**State on 24 December 2026.** Debug builds, release builds, app bundles, unit tests and application tests on a connected device run without Gradle. The projects tried were a small app, Now in Android and DuckDuckGo. On macOS at DuckDuckGo `ab60c8c9` (206 modules), both `playDebug` and `playRelease` were compared at import. Only the temporary `playDebug` copy used `--accept-gaps`. Its APK passed signature and alignment checks. On a headless Android 14 emulator, both Gradle's APK and the one installed by `kiln run` reached the same onboarding screen.
+## Current priorities
+
+**CI comes first.** A team should be able to download Kiln, compare an import with Gradle, build and test on fresh runners, and trust the result after an edit. Every other gap below remains in scope except **Android Studio integration and Windows support**, which are deferred for now. Keep Gradle files available for the editor and for work the engine cannot yet reproduce.
+
+### CI coverage and remaining work
+
+| Check | What it verifies | What remains |
+|---|---|---|
+| [Engine at scale](../.github/workflows/engine-scale.yml) | A generated 201-module Android app builds from an empty store. A second runner rebuilds offline, checks the unsigned APK byte for byte, makes an edit and compares the result with a clean rebuild. | Build a large production app once its import passes. Measure store reuse on that app. |
+| [DuckDuckGo comparison](tests/duckduckgo.py) | The pinned `playDebug` model has 206 modules. CI checks 410 ordered runtime entries, six known diagnostics and the refusal to build. A new difference or a missing check fails the job. | Resolve the six diagnostics, then build and run tests without accepting gaps. Add release and other flavors. |
+| [Android instrumentation](../.github/workflows/engine-device.yml) | AndroidJUnitRunner on a headless Android 16 emulator checks passing, ignored and deliberately failing tests, selection and JUnit XML. | Larger apps, more API levels, physical devices, helper APKs, standalone and library tests. |
+| [Engine downloads](BINARIES.md) | CI packages the Linux x64 CLI. Main and manual runs also package macOS arm64. The jobs check the archive and run the extracted CLI. | Permanent versioned downloads and release verification. |
+| [Regression suite](../.github/workflows/test.yml) | Rust tests, Gradle task inspection, APK and bundle checks, unit tests, lint and incremental rebuilds. | Broader lint and static analysis coverage and a second large project in CI. |
+
+In a local two-workspace check, the restored APK matched the cold build. The next build ran zero steps. A Java method edit ran three steps and matched a clean rebuild byte for byte. The generated project measures behavior at scale. The DuckDuckGo job checks a real import. A passing job does not mean the engine produced or launched a DuckDuckGo APK on CI. See [the CI guide](CI.md) to reproduce the checks.
+
+**State on 24 December 2026.** Debug builds, release builds, app bundles, unit tests and application tests on a connected device run without Gradle. The projects tried include a small app, Now in Android, DuckDuckGo and an import of Element X. On macOS at DuckDuckGo `ab60c8c9` (206 modules), both `playDebug` and `playRelease` were compared at import. Only the temporary `playDebug` copy used `--accept-gaps`. Its APK passed signature and alignment checks. On a headless Android 14 emulator, both Gradle's APK and the one installed by `kiln run` reached the same onboarding screen.
 
 **Gradle is still needed for** the move itself, Android Studio, managed device provisioning, Orchestrator and publishing. So a team can try Kiln beside Gradle today, but cannot delete its Gradle files yet.
 
@@ -16,7 +32,7 @@ Most of this was found by reading the code, not by building a project that has t
 
 ## 0. What the comparison can still miss
 
-**A refused import blocks builds, tests, installation and relocking.** The files stay editable. Run `kiln import` again to check them. Only a successful comparison or an explicit `--accept-gaps` clears the refusal. The lock records the last compared variant and a digest of Gradle build inputs. Building another variant or changing those inputs gives a warning. Old models without a digest cannot establish freshness.
+**A refused import blocks builds, tests, installation and relocking.** The files stay editable. Run `kiln import` again to check them. Only a successful comparison or an explicit `--accept-gaps` clears the refusal. The lock records the last compared variant and a digest of Gradle build inputs. Building another variant or changing those inputs gives a warning by default. Set `KILN_STRICT_IMPORT=1` on CI to reject those differences and previously accepted gaps. Old models without a digest cannot establish freshness.
 
 **What was checked on DuckDuckGo.** The app runtime class path now matches in both imports. The model had lost `transitive = false` on ZXing in `:sync-impl`. Some compiler and test class paths have a different order. With JDK 21, both imports still refuse by default.
 
@@ -31,7 +47,7 @@ A subsequent debug import preserved the app's `forkEvery 100` and lint baseline.
 **Still silent in some cases**
 
 - Gradle scripts can read arbitrary files, environment variables and services. The digest covers conventional project and module scripts, catalogs, Gradle properties and common build logic folders. It cannot track all script inputs or changes to installed tools. Reimport after changing them.
-- A task can change classes after compilation or add outputs outside the source directories Gradle exposes. Kiln checks directories registered through the Android Variant API even when absent on disk. The import now inspects selected compile, resource, dex, shrink and packaging tasks for extra actions, unknown prerequisites, finalizers, disabled tasks and ASM instrumentation. It follows prerequisites and finalizers recursively within the module. Gradle fixtures confirmed that an added compiler action, a bytecode task and two actions behind a lifecycle task were reported without running them. Custom work hidden inside standard task types, other projects or plugins can still escape detection.
+- A task can change classes after compilation or add outputs outside the source directories Gradle exposes. Kiln checks directories registered through the Android Variant API even when absent on disk. The import now inspects selected compile, resource, dex, shrink and packaging tasks for extra actions, unknown prerequisites, finalizers, disabled tasks and ASM instrumentation. It follows prerequisites and finalizers across projects in the same Gradle build. Gradle fixtures confirmed that an added compiler action, a bytecode task and two actions behind a lifecycle task were reported without running them. A separate fixture checks a task-only project reached through the app’s prerequisites and finalizers. Custom work hidden inside standard task types, included builds or plugins can still escape detection.
 - Compiler plugin detection depends on jar names and the options Gradle exposes. An unknown plugin with the same class name as a known one can still pass. Default signing switches and settings unavailable through the project's plugin version may escape the check.
 - The check covers one variant at a time. It does not compare the finished APK or prove that the app starts.
 
@@ -39,10 +55,9 @@ A subsequent debug import preserved the app's `forkEvery 100` and lint baseline.
 
 | Gap | How it shows | What closes it |
 |---|---|---|
-| **Android Studio** knows only Gradle | nothing to run | `kiln studio`, which writes a small Gradle project with modules, folders and libraries for the editor. It is only an idea in the design so far. Compose Preview is the doubtful part |
 | **Tests on a device** (`src/androidTest`) | `kiln device-test` builds, installs and runs application tests on one device and writes JUnit XML | Support helper APKs, library and standalone test modules, and managed devices |
-| **Lint parity** | `kiln lint` runs SDK lint, including baselines and custom rules. Imported `checkReleaseBuilds` runs fatal checks before packaging. | Kiln marks generated and test sources. Compare test dependencies, rule compatibility, build script checks and cross-module analysis against Gradle |
-| **Format and static checks** (Spotless, detekt, ktlint) | no command. Spotless is mentioned once at the import, the others are named | they have programs of their own; a recipe for CI |
+| **Lint parity** | `kiln lint` runs SDK lint, including baselines and custom rules. Imported `checkReleaseBuilds` runs fatal checks before packaging. | Kiln isolates unit and app device tests with test dependencies. Compare rule compatibility, build script checks and cross-module analysis against Gradle |
+| **Format and static checks** (Spotless, detekt, ktlint) | no command. Spotless is mentioned once at the import, the others are named | [CI recipe](STATIC_CHECKS.md) runs existing checks and fails if a required task disappears. Native plugin execution remains open |
 | **Publishing a library**, uploading to Play, Baseline Profile generation | no command | after device tests and lint |
 
 ## 2. Speed: large apps are not where they should be
@@ -111,6 +126,8 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 
 **Device tests on Android 14.** A flavored Gradle fixture imported without gaps. The same test passed with both builds on the headless emulator, checking the debug application ID and flavor-specific label. In the example, AndroidJUnitRunner reported a passing Kotlin test, an ignored test and an intentional Java failure. Method selection ran only the chosen test. Removing the failing class left the app APK unchanged and both APKs matched a clean rebuild byte for byte. CI builds the APKs and checks the rebuild without a device.
 
+**Test lint on macOS.** Two test-only JARs defined the same class with different methods annotated `CheckResult`. Separate SDK lint runs reported the correct finding in each test set and left production sources clean. On a large project the extra lint processes may increase CI time.
+
 **Lint check on macOS.** Kiln compiled DuckDuckGo's JVM rule module in a small fixture. A hardcoded color triggered its custom rule. The baseline filtered six errors and five warnings. The installed SDK lint reported skipping two AndroidX lifecycle checks because of an incompatible API. A separate fixture verified that a fatal issue in release resources blocked packaging and left debug unaffected.
 
 On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` and `UnusedResources`. Originally SDK lint also reported two `MissingVersion` warnings. After Kiln verified both fields in the merged manifest and disabled that specific check for the variant, only the two layout findings remained. Removing the version name in the example re-enabled the check. Gradle alone reported `OldTargetApi`, `AndroidGradlePluginVersion`, three `GradleDependency` warnings and `NotShrinkingResources`.
@@ -124,24 +141,29 @@ On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` 
 - Building DuckDuckGo’s release with Kiln, running its tests and checking variants outside the Play flavor.
 - Using DuckDuckGo beyond onboarding. An earlier run without hardware acceleration timed out before the first screen.
 - Real devices. The example also launched on the headless Android 14 emulator with `kiln run`.
-- Large release builds on macOS. Windows does not work.
+- Large release builds on macOS.
 - A company's network: mirrors, logins and proxies are supported by tests, not by experience.
 - Building Element X after import, and importing Thunderbird, which is made of several builds.
-- Kiln on CI for a large project. In this repository CI builds only the small example.
+- An end-to-end build and test run for a large production app on CI. The generated build and pinned import cover parts of this workflow.
 
 ## 6. The first hour with Kiln
 
 - **The move needs a working Gradle build**, and for DuckDuckGo about 4.5 GB of memory while Gradle reads the project (31 to 61 s).
-- **The first build on a machine converts every library** and takes much longer than later ones. A shared store for CI is described, not built.
+- **The first build on a machine converts every library** and takes much longer than later ones. CI transfers selected store entries between jobs in the same run. The Linux binary workflow also caches the public example’s files and conversions across runs.
 - **Missing parts of the Android SDK** are named with the command that installs them for CMake and the NDK; Kiln does not download them.
 - **New versions of Kiln can make `kiln.lock` out of date.** `kiln build` renews it; with `--locked` it stops and asks for `kiln lock`.
-- **No finished download yet for the engine**: it is built with `cargo`.
+- **Engine downloads** are available as [short-lived CI artifacts](BINARIES.md). Stable release packages remain open.
 
 ## In which order
 
-1. **Check the remaining silent differences** in section 0, especially custom tasks and changes to compiled classes.
-2. **Device test coverage and lint parity.** Run instrumentation tests and compare results on a larger app. Check SDK lint against Gradle on a full project, including the build script differences above.
-3. **The app module's Kotlin step in large apps**, the largest part of the time.
-4. **Compare DuckDuckGo release builds** once the remaining import differences are resolved. The debug comparison is in section 4.
-5. **Element X and Thunderbird.** Address the Element X comparison failures and try importing Thunderbird.
-6. **Android Studio.** Until then the Gradle files stay, and `kiln import` has to keep both in step.
+1. **CI reliability and coverage.** Keep clean and incremental results identical, make failures actionable, and take DuckDuckGo through a full CI build and tests. Verify reuse across trusted runs on larger projects.
+2. **Import correctness and unsupported build steps.** Close silent differences first. Cover generated assets, custom tasks, compiler plugins and the remaining build features in section 3.
+3. **Device tests, lint and static analysis.** Check larger apps, test dependencies, rule compatibility and cross-module results on CI.
+4. **Release parity and distribution.** Compare DuckDuckGo release builds and other flavors. Cover signing, crash reports, profiles and publishing.
+5. **Large-app performance.** Measure Kotlin, Metro and KSP after edits, then verify any reuse against a clean build.
+6. **Broader validation.** Finish the Element X import and try Thunderbird. Check real devices, corporate networks and the remaining first-build issues.
+
+## Deferred for now
+
+- **Android Studio integration.** Gradle still supplies the editor model. The proposed `kiln studio` command and Compose Preview support can wait.
+- **Windows support.** The engine currently targets Linux and macOS.

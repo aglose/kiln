@@ -1,0 +1,44 @@
+# Build and test with the Kiln engine on CI
+
+Start with a project that already builds locally with the engine. For the Gradle companion and configuration cache, use the [Gradle CI recipe](../.claude/skills/kiln-ci/SKILL.md).
+
+## A required build job
+
+1. Install the [engine binary](BINARIES.md) from a trusted commit, or build it with `cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln` in this repository. Put the directory containing the executable on `PATH`.
+2. Pin the JDK and Android SDK packages used by the project. Set `JAVA_HOME` and `ANDROID_HOME`. The example uses JDK 17, platform 36 and build tools 36.0.0.
+3. For a Gradle migration, run `kiln import --variant debug` on a working checkout first. Resolve reported differences. Review the generated files and commit `kiln.xdl` files and `kiln.lock`. Keep the Gradle inputs available for comparison. A project written directly in XDL can start with `kiln lock`.
+4. In the project root, run each required check even if compilation had no work. Keep signing credentials and publishing in separate protected jobs.
+
+```sh
+set -eu
+export CI=true
+export KILN_STRICT_IMPORT=1
+kiln check
+kiln build --variant debug --locked
+kiln test --variant debug --locked
+kiln lint --variant debug --locked
+```
+
+Replace `debug` with the variant used at import. `--locked` prevents automatic lock updates. Strict import mode rejects stale or unverifiable imports, previously accepted gaps and a different variant. It treats a lock with neither an import record nor gaps as handwritten. Keep import records under review. It cannot discover every input a Gradle script may read. Keep a Gradle comparison job for changes to build logic, plugins or environment.
+
+For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run [formatting and static checks](STATIC_CHECKS.md) separately.
+
+## Reuse across machines
+
+Set `KILN_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) shows a complete restore and save for the public example. It saves only after a successful main-branch build. Pull requests restore the exact key and build offline on a hit. A missing entry falls back to a locked build with downloads. If an entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
+
+- Separate stores by platform, architecture, JDK, toolchain and lockfile. Preserve the same SDK and CLI inputs for reproducible results.
+- Only share stores produced by trusted jobs. A store can contain executable code, proprietary dependencies or derived files. Use an isolated private cache when these cannot be read by everyone with access to the workflow. Do not share credentials, signing keys, Gradle state, the entire home directory or project-local `.kiln` outputs.
+- The [scale workflow](../.github/workflows/engine-scale.yml) checks a cold build independently. It transfers an allowlist of files from the same workflow run, verifies the archive digest, then regenerates sources in a new workspace. It compares unsigned APKs to avoid depending on machine-specific signing keys.
+
+## Reproduce the regression checks
+
+From this repository, with the engine on `PATH` and a JDK and Android SDK installed, run the following. The scale test creates a temporary project for each invocation. Choose an empty transfer directory.
+
+```sh
+transfer=$(mktemp -d)
+python3 engine/tests/scale.py seed "$transfer"
+python3 engine/tests/scale.py verify "$transfer"
+```
+
+For the production import check, use JDK 21 and a fresh disposable checkout of [DuckDuckGo Android at the tested revision](https://github.com/duckduckgo/Android/tree/ab60c8c98e1cb9a130389416463ecaf555cec655). Run `python3 engine/tests/duckduckgo.py /path/to/checkout`. This invokes that revision's Gradle wrapper and writes import files in the checkout. It checks the exact known differences, the ordered runtime graph, device class path sizes and the build refusal. Review a changed diagnostic against Gradle before updating the expected result. Once all differences are resolved, replace the refusal assertion with an APK build and tests.
