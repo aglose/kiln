@@ -137,6 +137,10 @@ record Platform {
 record Library {
   /// The dependency.
   library: Notation
+  /// Select the aar or jar explicitly instead of the default artifact.
+  artifactType: String?
+  /// A classifier such as "tests" for the selected artifact.
+  classifier: String?
   /// What it would bring along and must not: "group:name", or "group" for all of a group.
   exclude: [String]?
   /// `false` leaves out everything it depends on.

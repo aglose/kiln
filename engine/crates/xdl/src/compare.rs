@@ -106,7 +106,8 @@ impl Compare<'_> {
                 let mut exclude = texts(&d["exclude"]);
                 exclude.sort();
                 let exclude = if exclude.is_empty() { String::new() } else { format!(" without {}", exclude.join(", ")) };
-                theirs.push(format!("{c}: {bom}{on}{exclude}"));
+                let artifact = d["artifactType"].as_str().map_or(String::new(), |e| format!("@{e}{}", d["classifier"].as_str().unwrap_or("")));
+                theirs.push(format!("{c}: {bom}{on}{artifact}{exclude}"));
             }
         }
         let mut ours: Vec<String> = self.m.dependencies.iter().filter(|d| d.via != Some("metro")).map(|d| {
@@ -119,7 +120,8 @@ impl Compare<'_> {
             let mut exclude: Vec<_> = d.exclude.iter().map(|(g, n)| n.as_ref().map_or(g.clone(), |n| format!("{g}:{n}"))).collect();
             exclude.sort();
             let exclude = if exclude.is_empty() { String::new() } else { format!(" without {}", exclude.join(", ")) };
-            format!("{}: {on}{exclude}", d.configuration())
+            let artifact = d.artifact.as_ref().map_or(String::new(), |a| format!("@{}{}", a.extension, a.classifier.as_deref().unwrap_or("")));
+            format!("{}: {on}{artifact}{exclude}", d.configuration())
         }).collect();
         // Gradle has configurations for these; here they are settings.
         if let Some(a) = &self.m.android {

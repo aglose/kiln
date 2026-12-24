@@ -202,7 +202,7 @@ fn variant_inputs_survive_import() {
     app["android"]["lint"] = json!({"baseline":"../baseline.xml","release":true,"xml":true,"warningsAsErrors":true});
     app["declared"]["demoReleaseImplementation"] = json!([{"lib":"com.example:demo:1"}]);
     app["declared"]["compileOnlyApi"] = json!([{"lib":"com.example:headers:1"}]);
-    app["declared"]["implementation"] = json!([{"lib":"com.example:standalone:1", "transitive":false}]);
+    app["declared"]["implementation"] = json!([{"lib":"com.example:standalone:1", "transitive":false, "artifactType":"aar", "classifier":"debug"}]);
     let a = &mut app["android"];
     a["resourcePrefix"] = Value::Null;
     a["applicationId"] = json!("org.example.app");
@@ -260,7 +260,9 @@ fn variant_inputs_survive_import() {
     assert_eq!(app.testing.fork_every, 100);
     assert_eq!(app.lint.baseline.as_deref(), Some("../baseline.xml"));
     assert!(app.lint.check_release_builds && app.lint.xml_report && app.lint.warnings_as_errors);
-    assert!(app.dependencies.iter().any(|d| !d.transitive));
+    let artifact = app.dependencies.iter().find(|d| !d.transitive).unwrap().artifact.as_ref().unwrap();
+    assert_eq!(artifact.extension, "aar");
+    assert_eq!(artifact.classifier.as_deref(), Some("debug"));
     let a = app.android.as_ref().unwrap();
     assert_eq!(a.packaging.ndk.as_deref(), Some("29.0.14206865"));
     assert_eq!(a.packaging.keep_debug_symbols, ["**/libkeep.so"]);

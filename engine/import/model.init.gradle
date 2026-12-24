@@ -88,7 +88,13 @@ def declared = { p ->
       if (d instanceof org.gradle.api.artifacts.ProjectDependency) return [module: d.path, transitive: d.transitive]
       if (d instanceof org.gradle.api.artifacts.FileCollectionDependency) return [files: attempt { d.files.files*.path }]
       def bom = attempt { d.attributes.getAttribute(org.gradle.api.attributes.Attribute.of("org.gradle.category", org.gradle.api.attributes.Category))?.name?.contains("platform") }
-      [lib: "${d.group}:${d.name}" + (d.version ? ":${d.version == "_" ? given["$d.group:$d.name" as String] ?: "_" : d.version}" : ""), bom: bom ?: null, transitive: attempt { d.transitive }, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
+      def artifacts = attempt { d.artifacts.toList() }
+      def artifact = artifacts?.size() == 1 ? artifacts[0] : null
+      def supported = artifact != null && artifact.name == d.name && artifact.extension in ["aar", "jar"] &&
+          artifact.type == artifact.extension && !artifact.url && !bom
+      [lib: "${d.group}:${d.name}" + (d.version ? ":${d.version == "_" ? given["$d.group:$d.name" as String] ?: "_" : d.version}" : ""), bom: bom ?: null,
+       artifactType: supported ? artifact.extension : null, classifier: supported ? artifact.classifier : null,
+       unsupportedArtifacts: artifacts && !supported ? true : null, transitive: attempt { d.transitive }, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
     }
     if (l) out[c.name] = l
   }

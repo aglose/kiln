@@ -508,11 +508,13 @@ impl Names<'_> {
         }
         let exclude: Vec<_> = list(d, "exclude").filter_map(Json::as_str).map(quote).collect();
         let transitive = d["transitive"] != false;
-        Ok(match (exclude.is_empty(), transitive) {
-            (true, true) => lib,
-            (false, true) => format!("{{ library {lib}, exclude [{}] }}", exclude.join(", ")),
-            (_, false) => format!("{{ library {lib}, transitive false }}"),
-        })
+        let mut options = vec![];
+        if !transitive { options.push("transitive false".to_string()); }
+        else if !exclude.is_empty() { options.push(format!("exclude [{}]", exclude.join(", "))); }
+        for key in ["artifactType", "classifier"] {
+            if let Some(value) = text(d, key) { options.push(format!("{key} {}", quote(&value))); }
+        }
+        Ok(if options.is_empty() { lib } else { format!("{{ library {lib}, {} }}", options.join(", ")) })
     }
 
     fn relative<'p>(&self, path: &'p str) -> &'p str {
