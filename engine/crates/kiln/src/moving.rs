@@ -123,6 +123,12 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
 }
 
 pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
+    import_notes(p, l, v, std::env::var("KILN_STRICT_IMPORT").as_deref() == Ok("1"))
+}
+
+/// The lock can be current for Kiln while its Gradle comparison is out of date.
+/// Projects written directly in XDL have no import record to check.
+fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>> {
     let mut notes: Vec<_> = l.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")).collect();
     if let [variant, stamp] = l.list("import") {
         if variant != v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {v}` to check this variant")); }
@@ -130,6 +136,11 @@ pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
         else if inputs(&p.root, p.modules.iter().filter(|m| m.tests.is_none()).map(|m| m.dir.as_str()))? != *stamp {
             notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
         }
+    } else if strict && l.lists.contains_key("import") {
+        notes.push("kiln.lock has an incomplete Gradle comparison. Run `kiln import` again".into());
+    }
+    if strict && !notes.is_empty() {
+        return Err(format!("KILN_STRICT_IMPORT=1 requires a current Gradle comparison without gaps.\n{}", list(&notes)));
     }
     Ok(notes)
 }
@@ -165,10 +176,32 @@ mod tests {
         let l = Lock::parse(&l.text()).unwrap();
         write("app/src/main/kotlin/A.kt", "class A");
         write("buildSrc/build/Foo.kt", "class Foo");
-        assert!(warnings(&p, &l, "demoDebug").unwrap().is_empty());
-        assert_eq!(warnings(&p, &l, "release").unwrap().len(), 1);
+        assert!(import_notes(&p, &l, "demoDebug", false).unwrap().is_empty());
+        assert!(import_notes(&p, &l, "demoDebug", true).unwrap().is_empty());
+        assert_eq!(import_notes(&p, &l, "release", false).unwrap().len(), 1);
+        assert!(import_notes(&p, &l, "release", true).unwrap_err().contains("--variant release"));
         write("buildSrc/src/main/kotlin/Settings.kt", "val x = 2");
-        assert_eq!(warnings(&p, &l, "release").unwrap().len(), 2);
+        assert_eq!(import_notes(&p, &l, "release", false).unwrap().len(), 2);
+        assert!(import_notes(&p, &l, "demoDebug", true).unwrap_err().contains("build files have changed"));
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn strict_import_distinguishes_handwritten_files_from_incomplete_or_accepted_imports() {
+        let root = std::env::temp_dir().join(files::unique());
+        files::write(&root.join("kiln.xdl"), br#"project { name "sample", tools { kotlin "2.3.0" } }"#).unwrap();
+        files::write(&root.join("app/kiln.xdl"), b"jvmLibrary { java 17 }").unwrap();
+        let p = kiln_xdl::load(&root, &[]).unwrap();
+        let check_import = |l: &Lock| import_notes(&p, l, "debug", true);
+        assert!(check_import(&Lock::default()).unwrap().is_empty());
+        for record in ["[import]\n", "[import]\ndebug\n", "[import]\ndebug\nunknown\n", "[import]\ndebug\nunknown\nextra\n"] {
+            assert!(check_import(&Lock::parse(record).unwrap()).unwrap_err().contains("kiln import"));
+        }
+        let mut l = Lock::parse("[gaps]\ncustom generator\n").unwrap();
+        assert!(check_import(&l).unwrap_err().contains("custom generator"));
+        l.lists.insert("import".into(), vec!["debug".into(), inputs(&root, ["app"].into_iter()).unwrap()]);
+        assert!(check_import(&l).unwrap_err().contains("custom generator"));
+        assert_eq!(import_notes(&p, &l, "debug", false).unwrap(), ["not as Gradle builds it: custom generator"]);
         files::remove(&root).unwrap();
     }
 }

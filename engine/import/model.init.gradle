@@ -109,6 +109,8 @@ def declared = { p ->
 // Inspect the wiring, never execute a project's generators or bytecode rewriters.
 // Restrict this to the selected variant. Realizing every task can configure other
 // variants and their toolchains, including ones this machine cannot build.
+def checkedTasks = java.util.concurrent.ConcurrentHashMap.newKeySet()
+def workByModule = new java.util.concurrent.ConcurrentHashMap()
 def extraWork = { p, v ->
   def variant = cap(v)
   def android = p.extensions.findByName("android") != null
@@ -117,23 +119,22 @@ def extraWork = { p, v ->
       "dexBuilder${variant}", "minify${variant}WithR8", "bundleLibRuntimeToJar${variant}", "bundleLibRuntimeToDir${variant}",
       "transform${variant}ClassesWithAsm", "package${variant}"] : compile + ["classes", "jar"]
   def result = [] as Set
-  // Inspect each local prerequisite and finalizer once, including empty
-  // lifecycle tasks. Other projects inspect their own selected variants.
+  // Check a reachable task only once across the build. Empty lifecycle
+  // tasks can lead to custom work in an entirely different project.
   def todo = new ArrayDeque(names.collect { p.tasks.findByName(it.toString()) }.findAll { it != null })
-  def seen = [] as Set
   while (!todo.isEmpty()) {
     def t = todo.removeFirst()
-    if (!seen.add(t.path)) continue
+    if (!checkedTasks.add(t.path)) continue
     if (!t.enabled) result << "disabled task ${t.path}".toString()
-    if (t.name == "transform${variant}ClassesWithAsm" || t.class.name.contains(".AsmClassesTransform")) result << "bytecode instrumentation in ${t.path}".toString()
+    if (t.name ==~ /transform.*ClassesWithAsm/ || t.class.name.contains(".AsmClassesTransform")) result << "bytecode instrumentation in ${t.path}".toString()
     if (t.actions.any { a -> a.class.simpleName == "ClosureTaskAction" ||
-        (t.name in compile*.toString() && (attempt { a.displayName } ?: "").startsWith("Execute doLast")) })
+        (t.name ==~ /compile.*(JavaWithJavac|Java|Kotlin)/ && (attempt { a.displayName } ?: "").startsWith("Execute doLast")) })
       result << "added actions on ${t.path}".toString()
     def before = attempt { t.taskDependencies.getDependencies(t) }
     def after = attempt { t.finalizedBy.getDependencies(t) }
     if (before == null || after == null) result << "unverified task wiring for ${t.path}".toString()
     ((before ?: []) + (after ?: [])).each { dep ->
-      if (dep.project == p && !seen.contains(dep.path)) todo.addLast(dep)
+      if (dep.project.gradle == gradle && !checkedTasks.contains(dep.path)) todo.addLast(dep)
       def type = dep.class.name.replace("_Decorated", "")
       if (type.startsWith("com.android.build.") || type.startsWith("org.jetbrains.kotlin.") ||
           type.startsWith("com.google.devtools.ksp.") || type.startsWith("com.google.protobuf.gradle.") ||
@@ -318,7 +319,7 @@ def describe = { p ->
     if (a) m.testManifests = classpath(p, "${u}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
   }
   m.tasks = tasksOf(p, v)
-  m.extraWork = extraWork(p, v)
+  m.extraWork = workByModule.getOrDefault(p.path, ["unverified task wiring for ${p.path}".toString()])
   m.versions = [kotlin: attempt { p.extensions.findByName("kotlin")?.coreLibrariesVersion }, ksp: m.tasks.ksp?.kspJars?.findResult { def x = it =~ /symbol-processing-aa(?:-embeddable)?-(\d[^\/]*)\.jar$/; x ? x[0][1] : null }]
   m
 }
@@ -344,6 +345,16 @@ if (gradle.parent == null) {
       }
     }
     p.tasks.register("kilnModel") { t ->
+      // Gradle can resolve cross-project task paths while scheduling this
+      // task. In doLast the model tasks may already hold conflicting
+      // project locks. Return no dependencies so inspection runs no tasks.
+      t.dependsOn {
+        def a = p.extensions.findByName("android")
+        if (p != p.rootProject && (a != null || p.extensions.findByName("java") != null)) {
+          workByModule.computeIfAbsent(p.path, { extraWork(p, a != null ? variantOf(a) : V) })
+        }
+        []
+      }
       t.doLast { new File(parts, p.path.replace(":", "_") + ".json").text = JsonOutput.toJson(describe(p)) }
     }
   }
