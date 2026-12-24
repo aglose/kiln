@@ -247,6 +247,8 @@ impl Engine {
         let mut more: Vec<(&str, Vec<u8>)> = vec![]; if !debug { more.push(("META-INF/version-control-info.textproto", self.version_control().into_bytes())); if !bundle { for (n, f) in [("assets/dexopt/baseline.prof", "baseline.prof"), ("assets/dexopt/baseline.profm", "baseline.profm")] { let f = at.join("profile").join(f); if f.is_file() { more.push((n, fs::read(&f).map_err(err(&f))?)); } } } } let facts = if bundle { self.bundle_facts(app)? } else { vec![] }; k.extend(more.iter().chain(&facts).map(|m| hash([m.0.to_string(), blake3::hash(&m.1).to_hex().to_string()]))); if bundle { k.push(format!("{:?}", a.bundle)); }
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
+        let abis = a.abis_for(&self.variant(app));
+        k.push(format!("abis {abis:?}"));
         let symbols = self.native_symbols(app)?;
         k.push(symbols.key.clone());
         if !debug && small && [app].into_iter().chain(mods.iter().copied()).any(|m| m.features.compose.is_some()) {
@@ -263,7 +265,7 @@ impl Engine {
                 let l = android(kiln_android::par_map(&classes, self.threads, |j| dupclasses::class_list(j)))?; let n: Vec<String> = classes.iter().map(|c| s(c)).collect(); android(dupclasses::check(&n.iter().map(String::as_str).zip(l.iter().map(Vec::as_slice)).collect::<Vec<_>>()))?; Ok(vec![])
             })?;
             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
-            let mut n = android(native::merge(&natives, &nr, &native::Options { abis: &pk.abi_filters, compressed: pk.compress_native, threads: self.threads }))?;
+            let mut n = android(native::merge(&natives, &nr, &native::Options { abis: &abis, compressed: pk.compress_native, threads: self.threads }))?;
             let native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
             if !debug && app.features.crashlytics.is_some() && !n.entries.is_empty() {
                 n.warnings.push(format!("{}: Kiln does not upload native symbols to Crashlytics", app.path));

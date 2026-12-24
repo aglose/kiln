@@ -689,6 +689,7 @@ impl Names<'_> {
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             f.extend(number(x, "minSdk").map(|v| Fact::one(at("minSdk"), v)));
             constants(&at(""), &x["constants"], &mut f);
+            f.extend(list(x, "abiFilters").filter_map(Json::as_str).map(|abi| Fact::of(at("abiFilters"), quote(abi))));
             text_map(&at("resValues"), &x["resourceValues"], &mut f);
             placeholders(&at(""), &x["placeholders"], &mut f);
             rules(&at(""), x, &mut f);
@@ -717,6 +718,7 @@ impl Names<'_> {
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             constants(&at(""), &x["constants"], &mut f);
+            f.extend(list(x, "abiFilters").filter_map(Json::as_str).map(|abi| Fact::of(at("abiFilters"), quote(abi))));
             text_map(&at("resValues"), &x["resourceValues"], &mut f);
             placeholders(&at(""), &x["placeholders"], &mut f);
             rules(&at(""), x, &mut f);
@@ -869,10 +871,11 @@ impl Names<'_> {
         let p = &a["packaging"];
         if kind == "androidApplication" {
             f.extend(quoted(p, "ndk").map(|v| Fact::one("packaging.nativeLibraries.ndk", v)));
-            for (name, path) in [("noCompress", "noCompress"), ("locales", "locales"), ("abiFilters", "nativeLibraries.abiFilters")] {
+            for (name, path) in [("noCompress", "noCompress"), ("locales", "locales")] {
                 f.extend(list(p, name).filter_map(Json::as_str).map(|x| Fact::of(format!("packaging.{path}"), quote(x))));
             }
         }
+        f.extend(list(p, "abiFilters").filter_map(Json::as_str).map(|abi| Fact::of("packaging.nativeLibraries.abiFilters", quote(abi))));
         for (key, to, own) in [("excludes", "exclude", &EXCLUDES[..]), ("pickFirsts", "pickFirst", &[]), ("merges", "merge", &MERGES)] {
             let more = list(p, key).filter_map(Json::as_str).filter(|x| !own.contains(x));
             f.extend(more.map(|x| Fact::of(format!("packaging.resources.{to}"), quote(x))));

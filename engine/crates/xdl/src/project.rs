@@ -217,6 +217,7 @@ pub enum ConstantValue {
 
 #[derive(Clone, Debug, Default)]
 pub struct Flavor {
+    pub abi_filters: Vec<String>,
     pub test_id: Option<String>,
     pub test_runner: Option<String>,
     pub runner_arguments: Vec<Placeholder>,
@@ -239,6 +240,7 @@ pub struct Flavor {
 
 #[derive(Debug, Default, Clone)]
 pub struct BuildType {
+    pub abi_filters: Vec<String>,
     pub debug_symbol_level: Option<String>,
     pub consumer_keep_rules: Vec<String>,
     pub name: String,
@@ -617,6 +619,17 @@ impl Android {
             .map(|(n,g)| (n.as_str(), g)).collect()
     }
 
+
+    pub fn abis_for(&self, v: &Variant) -> Vec<String> {
+        let mut abis = self.packaging.abi_filters.clone();
+        for f in self.selected(v) { abis.extend_from_slice(&f.abi_filters); }
+        if let Some(t) = self.build_types.iter().find(|b| b.name == v.build_type) {
+            abis.extend_from_slice(&t.abi_filters);
+        }
+        abis.sort();
+        abis.dedup();
+        abis
+    }
 
     pub fn res_values_for(&self, v: &Variant) -> std::collections::BTreeMap<&str, &Given<String>> {
         let flavors = v.flavors.iter().rev().filter_map(|n| self.flavors.iter().find(|f| &f.name == n));
@@ -1452,6 +1465,7 @@ impl<'e, 'a> Build<'e, 'a> {
             };
             self.all_dependencies(f, Some(&name), None, deps);
             a.flavors.push(Flavor {
+                abi_filters: self.texts(f, "abiFilters"),
                 test_id: self.text(f, "testApplicationId"),
                 test_runner: self.text(f, "testRunner"),
                 runner_arguments: self.text_map(f, "runnerArguments"),
@@ -1595,6 +1609,7 @@ impl<'e, 'a> Build<'e, 'a> {
                     if self.get(x, "debuggable").is_some() {
                         b.debuggable = self.flag(x, "debuggable");
                     }
+                    if self.get(x, "abiFilters").is_some() { b.abi_filters = self.texts(x, "abiFilters"); }
                     if let Some(level) = self.text(x, "debugSymbolLevel") {
                         if !matches!(level.as_str(), "NONE" | "SYMBOL_TABLE" | "FULL") {
                             self.error(x.0.at, "unknown native debugSymbolLevel", "use NONE, SYMBOL_TABLE or FULL");

@@ -66,7 +66,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     let Some(k) = &m.android else { return }; for f in ["dataBinding", "aidl", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     for (what, l) in [("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
-    for (name, ours) in [("abiFilters", &k.packaging.abi_filters), ("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
+    for (name, ours) in [("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
         if e[name].is_array() && words(&e[name]).into_iter().collect::<BTreeSet<_>>() != ours.iter().map(String::as_str).collect() {
             out.push(format!("{name} differ for this variant"));
         }
@@ -74,6 +74,10 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     if e["localeConfig"] == true { out.push("generateLocaleConfig is not supported".into()); }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
+    if e["abiFilters"].is_array() && words(&e["abiFilters"]).into_iter().collect::<BTreeSet<_>>()
+        != k.abis_for(&v).iter().map(String::as_str).collect() {
+        out.push("abiFilters differ for this variant".into());
+    }
     let flavors: Vec<_> = v.flavors.iter().filter_map(|n| k.flavors.iter().find(|f| &f.name == n)).collect(); let o = &p.outside;
     let bt = k.build_types.iter().find(|b| b.name == v.build_type);
     match (&m.features.native_code, e["native"].as_array().is_some_and(|l| !l.is_empty())) {

@@ -34,7 +34,7 @@ with TemporaryDirectory() as directory:
         add(f"res/values{locale}/strings.xml", f'<resources><string name="label">title{locale}</string></resources>')
     for name in ["assets/example.dat", "res/raw/entry.dat", "resources/data.dat"]:
         add(name, "abcd" * 400)
-    for abi in ["arm64-v8a", "x86_64"]:
+    for abi in ["arm64-v8a", "x86_64", "x86", "armeabi-v7a"]:
         add(f"jniLibs/{abi}/libdemo.so", "fixture")
     config = root / "app/kiln.xdl"
     original = """androidApplication {
@@ -45,10 +45,10 @@ with TemporaryDirectory() as directory:
   targetSdk 36
   resValues ["string/generated_label": "A & B < C", "integer/count": "12", "color/tint": "#ff1122"]
   flavors [
-    demo: { dimension :tier, resValues ["integer/count": "17", "color/tint": "#bbbbbb"], applicationId "test.demo", versionCode 17, versionName "demo", targetSdk 35, signing :debug },
+    demo: { dimension :tier, abiFilters ["x86_64"], resValues ["integer/count": "17", "color/tint": "#bbbbbb"], applicationId "test.demo", versionCode 17, versionName "demo", targetSdk 35, signing :debug },
     full: { dimension :tier }
   ]
-  buildTypes [release: { unsigned true, resValues ["color/tint": "#cccccc"], versionNameSuffix "-stable" }]
+  buildTypes [release: { abiFilters ["x86"], unsigned true, resValues ["color/tint": "#cccccc"], versionNameSuffix "-stable" }]
   packaging {
     noCompress [".dat"]
     locales ["fr"]
@@ -61,6 +61,8 @@ with TemporaryDirectory() as directory:
     def resources(file):
         return subprocess.check_output([tools / "aapt2", "dump", "resources", file], text=True)
 
+    with ZipFile(demo["apk"]) as archive:
+        assert sorted(n.split("/")[1] for n in archive.namelist() if n.startswith("lib/")) == ["arm64-v8a", "x86", "x86_64"]
     assert demo["signed"]
     values = resources(demo["apk"])
     assert '() "A & B < C"' in values and "() 17" in values and "() #ffcccccc" in values, values
@@ -77,7 +79,9 @@ with TemporaryDirectory() as directory:
     assert "signed APK" in str(run("run", "fullRelease", "--locked", success=False))
     with ZipFile(apk) as archive:
         assert "lib/arm64-v8a/libdemo.so" in archive.namelist()
+        assert "lib/x86/libdemo.so" in archive.namelist()
         assert "lib/x86_64/libdemo.so" not in archive.namelist()
+        assert "lib/armeabi-v7a/libdemo.so" not in archive.namelist()
         entries = [e for e in archive.infolist() if e.filename.endswith(".dat")]
         assert len(entries) == 3 and all(e.compress_type == ZIP_STORED for e in entries)
     locales = subprocess.check_output([tools / "aapt2", "dump", "configurations", apk], text=True)

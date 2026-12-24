@@ -369,6 +369,8 @@ record VariantDependencies {
 }
 
 record Flavor {
+  /// Additional native library ABIs to include when this flavor is selected.
+  abiFilters: [String]?
   /// Overrides the application ID of the test APK.
   testApplicationId: String?
   /// Overrides the device test runner.
@@ -410,6 +412,8 @@ record Flavor {
 }
 
 record BuildType {
+  /// Additional native library ABIs to include for this build type.
+  abiFilters: [String]?
   /// Separate native crash symbols. NONE, SYMBOL_TABLE or FULL. By default release builds keep a symbol table.
   debugSymbolLevel: String?
   /// Another build type whose values this one starts from.
