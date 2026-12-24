@@ -85,7 +85,7 @@ pub fn parse_file(f: &ResFile) -> Result<FileSymbols> {
     Ok(out)
 }
 
-fn xml<'a>(path: &Path, text: &'a str) -> Result<roxmltree::Document<'a>> {
+pub(crate) fn xml<'a>(path: &Path, text: &'a str) -> Result<roxmltree::Document<'a>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // Documents with own entities are common in strings.xml; the parser limits how far they may expand.
     let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
@@ -239,6 +239,27 @@ impl Table {
     /// Reads only the names in the R.txt of an AAR. Its numbers mean nothing: some tools write 0 for all of them.
     pub fn read_names(path: &Path) -> Result<Table> {
         Table::parse(path, &std::fs::read_to_string(path).at(path)?, false)
+    }
+
+    /// Reads the R.txt of an AAR for its class R: the names, with the attributes of each styleable in their order. The numbers are 0, as they come later.
+    pub fn read_library(path: &Path) -> Result<Table> {
+        let text = std::fs::read_to_string(path).at(path)?;
+        let mut t = Table::parse(path, &text, false)?;
+        let mut open: Option<String> = None;
+        for line in text.lines() {
+            let mut w = line.splitn(4, ' ');
+            match (w.next(), w.next(), w.next()) {
+                (Some("int[]"), Some("styleable"), Some(n)) => open = Some(java_name(n)),
+                (Some("int"), Some("styleable"), Some(n)) => {
+                    let n = java_name(n);
+                    let of = open.as_ref().and_then(|o| Some((o, n.strip_prefix(o.as_str())?.strip_prefix('_')?)));
+                    let (of, child) = of.ok_or_else(|| Error::new(format!("{}: no styleable stands before {n}", path.display())))?;
+                    t.styleables.get_mut(of).unwrap().push((child.into(), 0));
+                }
+                _ => {}
+            }
+        }
+        Ok(t)
     }
 
     fn parse(path: &Path, text: &str, with_ids: bool) -> Result<Table> {

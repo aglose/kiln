@@ -33,7 +33,7 @@ impl Engine {
             if t.kind == ModuleKind::AndroidApplication { let a = self.tested(t)?; roots.extend(self.parts(a)?.0); wants_manifest.extend(self.parts(a)?.0.iter().map(|m| m.path.as_str())); wants_manifest.remove(a.path.as_str()); apps.push(a); }
             roots.extend(used); roots.push(t);
         }
-        let all = self.closure(&roots)?; let done: Mutex<Vec<Outcome>> = Mutex::new(vec![]); let done = &done; let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}");
+        let all = self.needed(&roots)?; let done: Mutex<Vec<Outcome>> = Mutex::new(vec![]); let done = &done; let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}");
         let mut libs: BTreeSet<&str> = BTreeSet::new(); for m in &all { libs.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); } for t in tests.iter().chain(&apps) { libs.extend(self.parts(t)?.1); }
         let libs: Vec<&str> = libs.into_iter().collect(); kiln_android::par_map(&libs, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
         let mut drawn: BTreeSet<&str> = BTreeSet::new(); for t in tests.iter().filter(|t| self.sees_resources(t)) { let of = if t.kind == ModuleKind::AndroidApplication { self.tested(t)? } else { t }; drawn.extend(self.parts(of)?.1); }

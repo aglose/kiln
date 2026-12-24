@@ -58,6 +58,8 @@ impl Hashes {
     /// All files below a folder with their hashes, by their path below it. A folder that is not there is empty.
     pub fn tree(&self, d: &Path) -> Result<Vec<(String, Hash)>, String> { list(d, &|_| true).into_iter().map(|p| Ok((below(&p, d), self.of(&p)?))).collect() }
 }
+/// A path without `..`, as the names in it say.
+pub fn plain(p: &Path) -> PathBuf { let mut o = PathBuf::new(); for c in p.components() { if c == std::path::Component::ParentDir { o.pop(); } else { o.push(c); } } o }
 pub fn below(p: &Path, d: &Path) -> String { p.strip_prefix(d).unwrap_or(p).to_string_lossy().into_owned() }
 /// The files below a folder that are wanted, sorted. Hidden ones are left out.
 pub fn list(d: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {

@@ -57,7 +57,7 @@ impl Engine {
         let table = Table::of_files(&parsed); put(&txt, table.to_text().as_bytes())?; put(&jar, &android(rclass::compile_jar(&a.namespace, &table, false))?)?; self.tables.lock().unwrap().insert(m.path.clone(), Arc::new(table));
         self.look(&format!("{} R.jar", m.path), &jar, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
-    fn table(&self, m: &Module) -> Res<Arc<Table>> {
+    pub fn table(&self, m: &Module) -> Res<Arc<Table>> {
         if let Some(t) = self.tables.lock().unwrap().get(&m.path) { return Ok(t.clone()); }
         let t = Arc::new(android(Table::read(&self.at(&m.path).join("R.txt")))?); self.tables.lock().unwrap().insert(m.path.clone(), t.clone()); Ok(t)
     }
@@ -72,6 +72,8 @@ impl Engine {
         let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src"); let app = m.kind == ModuleKind::AndroidApplication; let (id, code, name) = self.app_id(m)?; let mut files = vec![src.join("main/AndroidManifest.xml")];
         let mut q = Msg::step("manifest").with("kind", if app { "application" } else { "library" }).with("namespace", &a.namespace).with("package", if app { &id } else { &a.namespace }).with("main", s(&files[0])).with("out", s(&out)); 
         q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = a.target_sdk { q = q.with("targetSdk", t.to_string()); }
+        let v = self.variant(m); let mut held: BTreeMap<&str, String> = BTreeMap::new(); let fl = v.flavors.iter().rev().filter_map(|n| a.flavors.iter().find(|f| &f.name == n));
+        for (n, x) in a.placeholders.iter().chain(fl.flat_map(|f| &f.placeholders)).chain(a.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.placeholders)) { held.insert(n, self.p.outside.text(x)?); } for (n, x) in held { q = q.with("placeholder", format!("{n}\t{x}")); }
         for x in self.sets(m).iter().skip(1).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
             q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(m).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
@@ -194,7 +196,7 @@ impl Engine {
         for m in [app].into_iter().chain(mods.iter().copied()) {
             let sc = if m.path == app.path { Scope::App } else { Scope::Module };
             let mut add = |d: PathBuf, to: &mut Vec<Input>, classes: bool| -> Res { let t = self.hashes.tree(&d)?; k.extend(t.iter().filter(|f| classes || !f.0.ends_with(".class")).flat_map(|f| [f.0.clone(), f.1.to_hex().to_string()])); k.push(s(&d)); to.push(Input { path: d, scope: sc }); Ok(()) };
-            for d in self.class_folders(m).into_iter().chain([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())).chain(self.folders(m, "resources")).chain(if m.features.protobuf.is_some() { self.folders(m, "proto") } else { vec![] }) { add(d, &mut java, false)?; } for d in self.folders(m, "jniLibs") { add(d, &mut natives, true)?; }
+            for d in self.class_folders(m).into_iter().chain([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())).chain(self.folders(m, "resources")).chain(if m.features.protobuf.is_some() { self.folders(m, "proto") } else { vec![] }) { add(d, &mut java, false)?; } for d in self.folders(m, "jniLibs").into_iter().chain(m.features.native_code.as_ref().map(|_| self.native_libs(m))) { add(d, &mut natives, true)?; }
         }
         if self.measured(app) { let d = self.at(&app.path).join("jacoco"); put(&d.join(generated::JACOCO_AGENT.0), generated::JACOCO_AGENT.1.as_bytes())?; java.push(Input { path: d, scope: Scope::App }); }
         for l in &libs { let x = self.library(l)?; let inputs = || x.0.iter().map(|j| Input { path: j.clone(), scope: Scope::Library }); java.extend(inputs()); natives.extend(inputs()); if let Some(y) = &x.1 { natives.extend(y.jni.iter().map(|p| Input { path: p.clone(), scope: Scope::Library })); } k.push(self.sum(l)); }

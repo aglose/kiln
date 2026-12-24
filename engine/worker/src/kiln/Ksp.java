@@ -11,7 +11,7 @@ import kiln.Worker.*;
 /** KSP 2, which carries its own copy of the Kotlin compiler. */
 final class Ksp implements Step {
     @Override public void run(Msg in, Msg out, Log log) throws Exception {
-        var api = Ksp.class.getClassLoader(); var procs = Worker.loader(in.all("processor"), api); var o = new File(in.one("out"));
+        var api = Ksp.class.getClassLoader(); var procs = Worker.loader(in.all("processor"), in.opt("processor-mark", ""), api); var o = new File(in.one("out"));
         var b = new KSPJvmConfig.Builder();
         b.moduleName = in.one("module"); b.setSourceRoots(in.files("source")); b.setJavaSourceRoots(in.files("java-root")); b.setCommonSourceRoots(List.of());
         b.setLibraries(in.files("lib")); b.setFriends(List.of()); b.projectBaseDir = new File(in.one("project")); b.outputBaseDir = o; b.cachesDir = new File(in.one("cache"));

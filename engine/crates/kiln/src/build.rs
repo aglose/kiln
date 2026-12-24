@@ -20,18 +20,21 @@ pub struct Worked { pub step: String, pub start: f32, pub took: f32, pub why: St
 
 impl Engine {
     /// The modules a module compiles against, directly or through others, each after those it uses.
-    pub fn closure<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> {
-        fn go<'a>(e: &'a Engine, m: &'a Module, way: &mut Vec<&'a str>, out: &mut Vec<&'a Module>, seen: &mut BTreeSet<&'a str>) -> Res {
+    pub fn closure<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> { self.walk(of, &["compile"]) }
+    /// Those, and the modules that generate code for them.
+    pub fn needed<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> { self.walk(of, &["compile", "processors"]) }
+    fn walk<'a>(&'a self, of: &[&'a Module], by: &[&str]) -> Res<Vec<&'a Module>> {
+        fn go<'a>(e: &'a Engine, by: &[&str], m: &'a Module, way: &mut Vec<&'a str>, out: &mut Vec<&'a Module>, seen: &mut BTreeSet<&'a str>) -> Res {
             if way.contains(&m.path.as_str()) { return Err(format!("these modules use each other: {} -> {}", way.join(" -> "), m.path)); } if !seen.insert(&m.path) { return Ok(()); }
-            way.push(&m.path); for n in e.libs("compile", m).iter().filter(|n| n.starts_with(':')) { go(e, e.module(n)?, way, out, seen)?; } way.pop(); out.push(m); Ok(())
+            way.push(&m.path); for n in by.iter().flat_map(|k| e.libs(k, m)).filter(|n| n.starts_with(':')) { go(e, by, e.module(n)?, way, out, seen)?; } way.pop(); out.push(m); Ok(())
         }
-        let (mut out, mut seen) = (vec![], BTreeSet::new()); for m in of { go(self, m, &mut vec![], &mut out, &mut seen)?; } Ok(out)
+        let (mut out, mut seen) = (vec![], BTreeSet::new()); for m in of { go(self, by, m, &mut vec![], &mut out, &mut seen)?; } Ok(out)
     }
     /// Gets what this machine does not have yet of the files that these applications or tests need. Gives how many and how large.
     pub fn fetch(&self, of: &[&Module], offline: bool) -> Res<(usize, u64)> {
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
         for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
-        for m in self.closure(&roots)? { for k in ["compile", "processors"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
+        for m in self.needed(&roots)? { for k in ["compile", "processors"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
         for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")) { want.extend(self.lock.parts(t).map(String::as_str)); }
         let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.lock().unwrap().insert(id); Ok(r)
     }
@@ -43,8 +46,10 @@ impl Engine {
             let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
             p.add(self, n(a, "generate"), [], 0.0, 0, move || self.generate(m));
             if m.android.is_some() && m.tests.is_none() { p.add(self, n(a, "resources"), [], 0.2, 20, move || self.resources(m)); if manifests.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); } }
+            if m.features.view_binding.is_some() && m.tests.is_none() { let need: Vec<String> = [n(a, "generate"), n(a, "resources")].into_iter().chain(uses.iter().flat_map(|x| [n(x, "resources"), n(x, "binding")])).collect(); p.add(self, n(a, "binding"), need, 0.05, 5, move || self.binding(m)); wait.push(n(a, "binding")); }
+            if m.features.native_code.is_some() && m.tests.is_none() { p.add(self, n(a, "native"), [], 5.0, 400, move || self.native(m)); }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.
-            if self.has_ksp(m) { p.add(self, n(a, "ksp"), wait.clone(), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
+            if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
             wait.extend(self.class_path(m, "compile")?.libs.iter().map(|j| snaps[j].clone()));
             p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m)); p.add(self, n(a, "javac"), [n(a, "generate"), n(a, "ksp"), n(a, "kotlin")], 0.3, 150, move || self.javac(m));
         }
@@ -54,7 +59,7 @@ impl Engine {
     pub fn build(&self, app: &str, bundle: bool) -> Result<Built, Vec<(String, String)>> { self.go(app, bundle).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?; if app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
-        let (used, libs) = self.parts(app)?; let mut roots = used.clone(); roots.push(app); let all = self.closure(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
+        let (used, libs) = self.parts(app)?; let mut roots = used.clone(); roots.push(app); let all = self.needed(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
         let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
         let from: Vec<&str> = from.into_iter().collect(); kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
 

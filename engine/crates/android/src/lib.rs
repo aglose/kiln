@@ -17,6 +17,7 @@ pub mod packaging;
 pub mod rclass;
 pub mod sign;
 pub mod symbols;
+pub mod viewbinding;
 pub mod zip;
 
 pub use error::{Error, Result};
