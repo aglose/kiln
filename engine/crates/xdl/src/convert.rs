@@ -455,6 +455,10 @@ fn key(name: &str) -> String {
 
 /// Placeholders for the manifest. One whose value stands in no build file has only its name in the model.
 fn placeholders(at: &str, all: &Json, f: &mut Vec<Fact>) {
+    text_map(&format!("{at}manifestPlaceholders"), all, f)
+}
+
+fn text_map(at: &str, all: &Json, f: &mut Vec<Fact>) {
     for (n, c) in all.as_object().into_iter().flatten() {
         let v = c.as_str().or_else(|| c["value"].as_str().and_then(|v| v.strip_prefix('"')?.strip_suffix('"')));
         let v = match (c["from"] == "local", v) {
@@ -462,7 +466,7 @@ fn placeholders(at: &str, all: &Json, f: &mut Vec<Fact>) {
             (true, Some(v)) => format!("{{ localProperty {}, otherwise {} }}", quote(n), quote(v)),
             _ => format!("{{ localProperty {} }}", quote(n)),
         };
-        f.push(Fact::one(format!("{at}manifestPlaceholders[{}]", key(n)), v));
+        f.push(Fact::one(format!("{at}[{}]", key(n)), v));
     }
 }
 
@@ -581,6 +585,11 @@ impl Names<'_> {
 
         // Tests and lint.
         let t = &a["tests"];
+        if kind == "androidApplication" {
+            f.extend(quoted(t, "testApplicationId").map(|v| Fact::one("testing.device.applicationId", v)));
+            f.extend(quoted(t, "testNamespace").map(|v| Fact::one("testing.device.namespace", v)));
+            text_map("testing.device.runnerArguments", &t["runnerArguments"], &mut f);
+        }
         let runner = text(t, "runner").filter(|r| !r.starts_with("android.test."));
         f.extend(runner.map(|r| Fact::one("testing.device.runner", quote(&r))));
         for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["defaults"], "testing.unit.returnDefaultValues"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
@@ -662,7 +671,8 @@ impl Names<'_> {
             let name = text(x, "name").unwrap_or_default();
             let at = |p: &str| format!("flavors[{name}].{p}");
             if kind == "androidApplication" {
-                for field in ["applicationId", "versionName"] {
+                text_map(&at("runnerArguments"), &x["runnerArguments"], &mut f);
+                for field in ["applicationId", "versionName", "testApplicationId", "testRunner"] {
                     f.extend(quoted(x, field).map(|v| Fact::one(at(field), v)));
                 }
                 for field in ["versionCode", "targetSdk"] {

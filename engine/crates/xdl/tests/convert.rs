@@ -209,6 +209,11 @@ fn variant_inputs_survive_import() {
     a["flavors"][0]["applicationId"] = json!("demo.sample");
     a["flavors"][0]["versionCode"] = json!(17);
     a["flavors"][0]["versionName"] = json!("2.0");
+    a["tests"] = json!({"testNamespace":"sample.tests", "testApplicationId":"demo.base.test",
+        "runner":"sample.Base", "runnerArguments":{"flag":"default","common":"yes"}});
+    a["flavors"][0]["testApplicationId"] = json!("demo.custom.test");
+    a["flavors"][0]["testRunner"] = json!("sample.Custom");
+    a["flavors"][0]["runnerArguments"] = json!({"flag":"custom"});
     a["flavors"][0]["targetSdk"] = json!(35);
     a["flavors"][0]["signing"] = json!("debug");
     a["packaging"]["noCompress"] = json!([".dat"]);
@@ -242,6 +247,14 @@ fn variant_inputs_survive_import() {
     assert_eq!(a.packaging.locales, ["fr"]);
     for variant in app.variants() {
         let demo = variant.flavors == ["demo"];
+        let test = a.device_for(&variant, &app.testing);
+        assert_eq!(test.test_namespace.as_deref(), Some("sample.tests"));
+        assert_eq!(test.test_id.as_deref(), Some(if demo { "demo.custom.test" } else { "demo.base.test" }));
+        assert_eq!(test.runner.as_deref(), Some(if demo { "sample.Custom" } else { "sample.Base" }));
+        let args: std::collections::BTreeMap<_,_> = test.runner_arguments.iter()
+            .map(|(k, v)| (k.as_str(), p.outside.text(v).unwrap())).collect();
+        assert_eq!(args["common"], "yes");
+        assert_eq!(args["flag"], if demo { "custom" } else { "default" });
         let identity = a.identity(&variant, &p.outside).unwrap();
         assert_eq!(identity.0, if demo { "demo.sample" } else { "org.example.app" });
         assert_eq!(identity.1, Some(if demo { 17 } else { 1 }));

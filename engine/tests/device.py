@@ -32,7 +32,9 @@ with TemporaryDirectory() as directory:
     app = root / "app"
     build = app / "kiln.xdl"
     build.write_text(build.read_text().replace("androidApplication {", """androidApplication {
-  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", animationsDisabled true } }
+  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", animationsDisabled true,
+    applicationId "kiln.example.checks", namespace "kiln.example.testing",
+    runnerArguments [message: "it's a test"] } }
   testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
     source = app / "src/androidTest/kotlin/kiln/example/DeviceTest.kt"
     source.parent.mkdir(parents=True)
@@ -43,6 +45,8 @@ import org.junit.Assert.assertEquals
 import androidx.test.platform.app.InstrumentationRegistry
 class DeviceTest {
     @Test fun target() {
+        assertEquals("it's a test", InstrumentationRegistry.getArguments().getString("message"))
+        assertEquals("kiln.example.checks", InstrumentationRegistry.getInstrumentation().context.packageName)
         val c = InstrumentationRegistry.getInstrumentation().targetContext
         assertEquals("kiln.example", c.packageName)
         assertEquals("Kiln example", c.getString(R.string.app_name))
@@ -69,7 +73,7 @@ public class ExtraTest {
     subprocess.run([tools / "apksigner", "verify", tests], check=True)
     manifest = ET.parse(tests.parent / "AndroidManifest.xml")
     android = "{http://schemas.android.com/apk/res/android}"
-    assert manifest.getroot().get("package") == "kiln.example.test"
+    assert manifest.getroot().get("package") == "kiln.example.checks"
     assert manifest.find("instrumentation").get(android + "targetPackage") == "kiln.example"
     assert manifest.find("application").get(android + "testOnly") == "true"
     subprocess.run(["kiln", "lock", "--offline"], cwd=root, check=True)

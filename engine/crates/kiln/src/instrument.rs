@@ -28,12 +28,22 @@ pub fn manifest(package: &str, runner: &str) -> Res<String> {
 "#))
 }
 
-fn tests(m: &Module) -> Res<Module> {
+// adb shell joins its arguments with spaces before passing them to the
+// device shell. Quote each token, including embedded apostrophes.
+fn shell_word(value: &str) -> Res<String> {
+    if value.contains('\0') { return Err("invalid NUL in instrumentation argument".into()); }
+    Ok(format!("'{}'", value.replace('\'', "'\\''")))
+}
+
+fn tests(m: &Module, variant: &kiln_xdl::project::Variant) -> Res<Module> {
     let mut t = m.clone();
     t.path.push_str("@androidTest");
     let a = t.android.as_mut().ok_or("device tests need an Android application")?;
     a.tested_app = Some(m.path.clone());
-    a.namespace.push_str(".test");
+    t.testing = a.device_for(variant, &m.testing);
+    let namespace = t.testing.test_namespace.clone().unwrap_or_else(|| format!("{}.test", a.namespace));
+    if namespace == a.namespace || !valid_name(&namespace) { return Err("invalid or conflicting test namespace".into()); }
+    a.namespace = namespace;
     a.build_config = None;
     t.kotlin.module_name = Some(format!("{}_androidTest", crate::compile::name(m)));
     t.dependencies.retain(|d| d.scope == Scope::Device);
@@ -67,10 +77,11 @@ pub fn split(lock: &mut Lock, app: &str, variant: &str) -> Res {
     }
     let mut compile = vec![app.to_string()];
     let mut seen = BTreeSet::from([app.to_string()]);
-    for name in [app, &test] {
-        for n in lock.list(&key("compile", name, variant)) {
-            if seen.insert(n.clone()) { compile.push(n.clone()); }
-        }
+    // The test compiler resolves the target dependencies together with the
+    // runner. Prepending the target graph would reintroduce older versions.
+    for n in lock.list(&key("compile", &test, variant)).iter()
+        .chain(lock.list(&key("compile", app, variant)).iter().filter(|n| n.starts_with("./"))) {
+        if seen.insert(n.clone()) { compile.push(n.clone()); }
     }
     lock.lists.insert(key("compile", &test, variant), compile);
     Ok(())
@@ -92,10 +103,10 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], assemb
     if m.dependencies_in(Scope::Device, &variant).any(|d| d.bucket == Bucket::Ksp) {
         return Err("device-test cannot run device-test annotation processors".into());
     }
-    runner(m)?;
-    let t = tests(m)?;
+    let t = tests(m, &variant)?;
+    runner(&t)?;
     let test = t.path.clone();
-    let how = How { instrument: Some((name.clone(), variant.name.clone())), ..how.clone() };
+    let how = How { instrument: BTreeSet::from([(name.clone(), variant.name.clone())]), ..how.clone() };
     let lock = crate::locked(root, &mut p, &name, &variant.name, &how, out)?;
     let notes = crate::moving::warnings(&p, &lock, &variant.name)?;
     if p.module(&test).is_some() { return Err(format!("module path {test} is reserved for device tests")); }
@@ -132,12 +143,19 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], assemb
         out('o', &format!("{}\n{}", apk.display(), test_apk.display()));
     }
     if !assemble {
+        let mut extras = vec![];
+        for (key, source) in &t.testing.runner_arguments {
+            if key == "class" && !only.is_empty() { continue; }
+            if key.is_empty() { return Err("empty instrumentation argument name".into()); }
+            extras.push((shell_word(key)?, shell_word(&e.p.outside.text(source)?)?));
+        }
         let adb = e.sdk_root()?.join("platform-tools/adb");
         let adb = crate::device::Adb { path: if adb.is_file() { &adb } else { Path::new("adb") }, serial: how.device.as_deref() };
         adb.install(&apk, false)?;
         adb.install(&test_apk, true)?;
         let mut args = vec!["shell", "am", "instrument", "-w", "-r"];
         if t.testing.animations_disabled { args.push("--no-window-animation"); }
+        for (key, value) in &extras { args.extend(["-e", key, value]); }
         let selector = format!("'{}'", only.join(","));
         if !only.is_empty() { args.extend(["-e", "class", &selector]); }
         let component = format!("'{test_id}/{runner}'");
@@ -275,6 +293,13 @@ mod checks {
         for kind in ["manifests", "runtime"] { assert_eq!(lock.list(&id(kind)), ["g:test:1"]); }
         lock.lists.insert(id("runtime"), vec!["g:shared:2".into()]);
         assert!(split(&mut lock, ":app", "demoDebug").is_err());
+    }
+
+    #[test]
+    fn runner_arguments_are_single_shell_words() {
+        assert_eq!(shell_word("it's $here").unwrap(), r"'it'\''s $here'");
+        assert_eq!(shell_word("").unwrap(), "''");
+        assert!(shell_word("a\0b").is_err());
     }
 
     #[test]

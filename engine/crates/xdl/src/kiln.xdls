@@ -208,6 +208,12 @@ record UnitTests {
 
 /// Tests on a device, in `src/androidTest`.
 record DeviceTests {
+  /// Application ID of the test APK. Defaults to the target ID plus .test.
+  applicationId: String?
+  /// Namespace for the test APK's generated classes.
+  namespace: String?
+  /// Values passed with am instrument -e. Use local properties for private values.
+  runnerArguments: [String: Text]?
   /// The class that runs them.
   runner: String?
   /// Switches the animations of the system off while they run.
@@ -361,6 +367,12 @@ record VariantDependencies {
 }
 
 record Flavor {
+  /// Overrides the application ID of the test APK.
+  testApplicationId: String?
+  /// Overrides the device test runner.
+  testRunner: String?
+  /// Device test arguments that override the default values by name.
+  runnerArguments: [String: Text]?
   /// Replaces the app default before suffixes are applied.
   applicationId: String?
   /// Version code in place of the app default.

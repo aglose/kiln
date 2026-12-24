@@ -173,6 +173,12 @@ def effective = { p, a, app, v ->
     cmake: attempt { a.externalNativeBuild.cmake.path } ? [ndk: a.ndkVersion, version: attempt { a.externalNativeBuild.cmake.version }] + ["arguments", "cFlags", "cppFlags", "targets", "abiFilters"].collectEntries { n -> [n, all { x -> x.externalNativeBuild.cmake."$n" }.flatten().unique()] } : null, splits: [attempt { a.splits.abi.enable } ? "abi" : null, attempt { a.splits.density.enable } ? "density" : null].findAll(),
     parts: app ? (attempt { a.dynamicFeatures.toList() } ?: []) + [attempt { a.assetPacks } ? "asset packs" : null, attempt { a.bundle.texture.enableSplit } ? "textures" : null, attempt { a.bundle.deviceTier.enableSplit } ? "device tiers" : null, attempt { a.bundle.countrySet.enableSplit } ? "countries" : null].findAll() : [],
     noCompress: ((attempt { a.androidResources.noCompress } ?: []) + none(task("process${cap(v)}Resources", "noCompress"))).unique(), locales: ((attempt { a.androidResources.localeFilters } ?: []) + all { it.resourceConfigurations }.flatten() + none(task("process${cap(v)}Resources", "localeFilters"))).unique(), localeConfig: attempt { a.androidResources.generateLocaleConfig } ?: false]
+  if (app) {
+    def args = [:]
+    all { it.testInstrumentationRunnerArguments }.each { args.putAll(it) }
+    result.device = [testApplicationId: last { it.testApplicationId }, runner: last { it.testInstrumentationRunner },
+      runnerArguments: holders(args)]
+  }
   result
 }
 // Constants for BuildConfig: type, value, and where the value comes from. A value that stands in no build file may be a secret; then only its name goes on.
@@ -203,6 +209,8 @@ def describe = { p ->
       buildTools: attempt { a.buildToolsVersion }, resourcePrefix: attempt { a.resourcePrefix }, desugar: a.compileOptions.coreLibraryDesugaringEnabled,
       features: [compose: attempt { a.buildFeatures.compose }, buildConfig: attempt { a.buildFeatures.buildConfig }, resValues: attempt { a.buildFeatures.resValues }, viewBinding: attempt { a.buildFeatures.viewBinding }, dataBinding: attempt { a.buildFeatures.dataBinding }, aidl: attempt { a.buildFeatures.aidl }, renderScript: attempt { a.buildFeatures.renderScript }, prefab: attempt { a.buildFeatures.prefab }, mlModelBinding: attempt { a.buildFeatures.mlModelBinding }],
       flavors: a.productFlavors.toList().sort { f -> (attempt { a.flavorDimensionList } ?: []).indexOf(f.dimension) }.collect { f -> [name: f.name, dimension: f.dimension,
+        testApplicationId: attempt { f.testApplicationId }, testRunner: attempt { f.testInstrumentationRunner },
+        runnerArguments: holders(attempt { f.testInstrumentationRunnerArguments }),
         applicationId: attempt { f.applicationId }, targetSdk: attempt { f.targetSdk }, versionCode: attempt { f.versionCode },
         versionName: attempt { f.versionName }, signing: attempt { f.signingConfig?.name }, minSdk: attempt { f.minSdk }, idSuffix: attempt { f.applicationIdSuffix }, nameSuffix: attempt { f.versionNameSuffix }, placeholders: holders(attempt { f.manifestPlaceholders }), keep: attempt { f.proguardFiles*.path }, consumerKeep: attempt { f.consumerProguardFiles*.path }, constants: constants(attempt { f.buildConfigFields })] },
       buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resValues: attempt { b.resValues.collectEntries { k, f -> [k, [f.type, f.value]] } }, placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
@@ -211,10 +219,9 @@ def describe = { p ->
       constants: constants(attempt { a.defaultConfig.buildConfigFields }), keep: attempt { a.defaultConfig.proguardFiles*.path }, consumerKeep: attempt { a.defaultConfig.consumerProguardFiles*.path }, jacoco: attempt { a.testCoverage.jacocoVersion }, selfInstrumenting: attempt { a.experimentalProperties["android.experimental.self-instrumenting"] as boolean },
       missing: attempt { a.defaultConfig.missingDimensionStrategies.collectEntries { k, d -> [k, [d.requested] + d.fallbacks.toList()] } }, keys: attempt { a.signingConfigs.collectEntries { [it.name, it.storeFile?.path] } },
       tests: [targetSdk: attempt { app ? null : a.testOptions.targetSdk }, resources: attempt { a.testOptions.unitTests.includeAndroidResources }, defaults: attempt { a.testOptions.unitTests.returnDefaultValues }, runner: attempt { a.defaultConfig.testInstrumentationRunner },
-        runnerArguments: attempt { ([a.defaultConfig] + a.productFlavors.toList()).any { it.testInstrumentationRunnerArguments } },
-        customTestId: attempt { ([a.defaultConfig] + a.productFlavors.toList()).any { it.testApplicationId } },
-        customNamespace: attempt { a.testNamespace != null && a.testNamespace != a.namespace + ".test" },
-        flavorRunner: attempt { a.productFlavors.any { it.testInstrumentationRunner && it.testInstrumentationRunner != a.defaultConfig.testInstrumentationRunner } },
+        runnerArguments: holders(attempt { a.defaultConfig.testInstrumentationRunnerArguments }),
+        testApplicationId: attempt { a.defaultConfig.testApplicationId },
+        testNamespace: attempt { a.testNamespace != a.namespace + ".test" ? a.testNamespace : null },
         orchestrator: attempt { a.testOptions.execution.toString().contains("ORCHESTRATOR") },
         noAnimations: attempt { a.testOptions.animationsDisabled }, devices: attempt { a.testOptions.managedDevices.localDevices.collectEntries { [it.name, [device: it.device, apiLevel: it.apiLevel, image: it.systemImageSource]] } }],
       lint: [baseline: attempt { a.lint.baseline ? p.projectDir.toPath().relativize(a.lint.baseline.toPath()).toString() : null }, xml: attempt { a.lint.xmlReport },
@@ -237,6 +244,12 @@ def describe = { p ->
     }
     m.compile = classpath(p, "${v}CompileClasspath"); m.runtime = app ? classpath(p, "${v}RuntimeClasspath") : null
     // The order for the manifests, which is also that of resources, from strong to weak.
+    // The tested app supplies some dependencies. Keep Gradle's complete
+    // graphs here so import can also detect conflicts with the target.
+    if (app && p.configurations.findByName("${v}AndroidTestCompileClasspath")) {
+      m.deviceCompile = classpath(p, "${v}AndroidTestCompileClasspath")
+      m.deviceRuntime = classpath(p, "${v}AndroidTestRuntimeClasspath")
+    }
     if (app) m.manifests = classpath(p, "${v}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
     m.desugarLib = classpath(p, "coreLibraryDesugaring", "jar")
   } else {
