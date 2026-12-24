@@ -245,5 +245,9 @@ impl Compare<'_> {
         self.sets("packaging pickFirst", texts(&p["pickFirsts"]), a.packaging.resource_pick_first.clone(), |_, _| "");
         self.sets("packaging merge", texts(&p["merges"]), more(&MERGES, &a.packaging.resource_merge), |_, _| "");
         self.line("compressed native libraries", shown(&p["legacyJni"]).filter(|v| v == "true"), on(a.packaging.compress_native), "");
+        let b = &a.bundle;
+        for (n, v) in [("splitAbi", b.split_abi), ("splitDensity", b.split_density), ("splitLanguage", b.split_language), ("archive", b.archive), ("libraries", b.libraries)] {
+            self.line(&format!("bundle {n}"), shown(&g["bundle"][n]).filter(|v| v == "false"), v.filter(|v| !v).map(|v| v.to_string()), "");
+        }
     }
 }

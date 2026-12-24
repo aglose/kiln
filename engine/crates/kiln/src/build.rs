@@ -13,7 +13,8 @@ impl<'a> Plan<'a> {
     }
 }
 /// What a build did.
-pub struct Built { pub apk: PathBuf, pub planned: usize, /// In the order they started; only those that worked.
+pub struct Built { /// The APK or the bundle.
+    pub file: PathBuf, pub planned: usize, /// In the order they started; only those that worked.
     pub ran: Vec<Worked> }
 pub struct Worked { pub step: String, pub start: f32, pub took: f32, pub why: String }
 
@@ -50,8 +51,8 @@ impl Engine {
         Ok(())
     }
     /// An error comes with the step that failed; `kiln` stands for what happens before the first one.
-    pub fn build(&self, app: &str) -> Result<Built, Vec<(String, String)>> { self.go(app).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
-    fn go(&self, app: &str) -> Res<Built> {
+    pub fn build(&self, app: &str, bundle: bool) -> Result<Built, Vec<(String, String)>> { self.go(app, bundle).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
+    fn go(&self, app: &str, bundle: bool) -> Res<Built> {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?; if app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
         let (used, libs) = self.parts(app)?; let mut roots = used.clone(); roots.push(app); let all = self.closure(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
         let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
@@ -78,14 +79,15 @@ impl Engine {
                 // R8 needs most of the memory that there is.
                 p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]), 40.0, 2600, move || self.shrink(app));
             } else { p.add(self, n(a, "one dex"), code, 3.0, 800, move || self.one_dex(app)); }
-            let done = [n(a, "shrink"), n(a, "one dex")]; p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app));
+            let done = [n(a, "shrink"), n(a, "one dex")]; p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); if !bundle { p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app)); }
             if !self.debuggable(app) { p.add(self, n(a, "profile"), [n(a, "library dex")], 1.0, 300, move || self.profile(app)); }
         }
-        let before: Vec<String> = p.steps.iter().map(|s| s.name.clone()).collect(); p.add(self, n(a, "apk"), before, 0.5, 100, move || self.apk(app).map(|_| ()));
+        if bundle && !self.shrinks(app)? { p.add(self, n(a, "bundle resources"), every("resources").into_iter().chain([n(a, "manifest")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.bundle_resources(app)); }
+        let before: Vec<String> = p.steps.iter().map(|s| s.name.clone()).collect(); p.add(self, n(a, if bundle { "bundle" } else { "apk" }), before, 0.5, 100, move || self.pack(app, bundle));
 
         let limits = Limits { at_once: self.threads, memory: 2600 }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
         let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step).cloned().or_else(|| (r.took > Duration::from_millis(200)).then(|| "not yet on this machine".into()))?, step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
-        Ok(Built { apk: self.at(&app.path).join(format!("{}-{}.apk", app.path.rsplit(':').next().unwrap(), self.v.name)), planned: p.steps.len(), ran })
+        Ok(Built { file: self.product(app, bundle), planned: p.steps.len(), ran })
     }
 }

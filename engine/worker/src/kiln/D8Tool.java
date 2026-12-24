@@ -50,6 +50,7 @@ public final class D8Tool implements Tools.Dexer {
             var parts = all(Tools.all(in, "in"), ".dex"); for (var f : parts) b.addDexProgramData(Files.readAllBytes(f), new PathOrigin(f));
             var globals = all(Tools.all(in, "globals"), ".globals"); b.addGlobalSyntheticsFiles(globals);
             if (parts.isEmpty() && globals.isEmpty()) throw new Tools.No("nothing to merge into " + to);
+            var about = Tools.opt(in, "about", null); if (about != null) b.setBuildMetadataConsumer(m -> { try { Files.writeString(Path.of(about), m.toJson()); } catch (IOException e) { throw new UncheckedIOException("cannot write " + about, e); } });
             go(say, "D8", () -> D8.run(b.build(), pool(in)), in); files.stale();
         }
         private static List<Path> all(List<String> in, String end) throws IOException {

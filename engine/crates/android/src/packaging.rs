@@ -194,7 +194,7 @@ pub const APK_EXCLUDES: &[&str] = &["/META-INF/*.kotlin_module"];
 pub const DEFAULT_MERGES: &[&str] = &["/META-INF/services/**", "jacoco-agent.properties"];
 
 /// File types that are packed already; Android's build stores them, some because apps open them without unpacking.
-const NO_COMPRESS: &[&str] = &[
+pub(crate) const NO_COMPRESS: &[&str] = &[
     ".jpg", ".jpeg", ".png", ".gif", ".opus", ".wav", ".mp2", ".mp3", ".ogg", ".aac", ".mpg", ".mpeg", ".mid", ".midi", ".smf", ".jet",
     ".rtttl", ".imy", ".xmf", ".mp4", ".m4a", ".m4v", ".3gp", ".3gpp", ".3g2", ".3gpp2", ".amr", ".awb", ".wma", ".wmv", ".webm", ".mkv",
     ".webp", ".tflite",

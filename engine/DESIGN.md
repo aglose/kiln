@@ -1,6 +1,6 @@
 # Kiln engine: a build system for Android and Kotlin that does not run Gradle
 
-Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK; app bundles, tests on a device and lint do not work yet. See [The test that decided](#the-test-that-decided).
+Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK or as an app bundle for Google Play; tests on a device and lint do not work yet. See [The test that decided](#the-test-that-decided).
 
 ## What it is
 
@@ -258,7 +258,17 @@ buildTypes [
 - **What R8 did** is in `.kiln/<variant>/app/`: `mapping.txt` with the old names, and in `r8/` the rules in effect, what was removed and what was kept.
 - **R8 always looks at the whole app**, so any change in the code runs it again. A build without a change does not.
 
-Not there yet: app bundles (`.aab`), sending `mapping.txt` to Crashlytics (Kiln says so), taking debug information out of native libraries, and the check `lintVital` that Gradle runs with every release.
+### App bundles
+
+`kiln build --variant release --bundle` writes the `.aab` that Google Play takes, instead of the APK. All steps up to R8 are the same, so whoever has built one of the two gets the other in about a second. Kiln writes the bundle and its signature itself, in Rust, without bundletool.
+
+- **Compared with Gradle's**: bundletool made the APKs for all devices from both bundles. For the shrunk test app all 237 APKs had the same contents, byte for byte. For Now in Android the classes were the same; what differed were line numbers inside XML files, the mark of the mapping in the dex files, and the note about git.
+- **Time**, for a clean Now in Android with nothing running, without `lintVital` (2 rounds): Gradle 193 and 189 s with 8 GB, Kiln with `--once` 144 and 141 s with 4.1 to 4.6 GB. Most of it is R8, which both use.
+- **How the store splits it** stands in the block `bundle`, for example `bundle { splitLanguage false }`; `kiln import` takes it over. Feature modules, asset packs and folders for some devices only are not supported, and Kiln says so.
+- **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums, but not which library brought another one along. `bundle { libraries false }` leaves the list out.
+- Names of source files are not in it, not even where Gradle leaves them.
+
+Not there yet: sending `mapping.txt` to Crashlytics (Kiln says so), the extra lines in `mapping.txt` with which the Compose plugin explains stack traces of shrunk composables, taking debug information out of native libraries, and the check `lintVital` that Gradle runs with every release.
 
 ## Tests
 
@@ -291,7 +301,7 @@ Now in Android's demo debug app without Gradle: at least 70% of the time on the 
 
 It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Since then Kiln also finds the libraries itself.
 
-Next: app bundles, a large app (DuckDuckGo), tests on a device, lint.
+Next: a large app (DuckDuckGo), tests on a device, lint.
 
 ## Known hard parts
 

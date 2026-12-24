@@ -283,6 +283,22 @@ trait Android {
   packaging: Packaging?
   /// The keys that sign the app, by name. `debug` always exists.
   signing: [String: SigningKey]?
+  /// How an app store makes APKs from the bundle (`kiln build --bundle`).
+  bundle: Bundle?
+}
+
+/// All of these are true when they are not written.
+record Bundle {
+  /// Leave native libraries for other processors out of the APK for a device.
+  splitAbi: Bool?
+  /// Leave images for other screens out.
+  splitDensity: Bool?
+  /// Leave texts in languages out that the device does not use.
+  splitLanguage: Bool?
+  /// Let the store take an app away that nobody opens, and keep its data.
+  archive: Bool?
+  /// Say in the bundle which libraries the app has, for the store's advice about them.
+  libraries: Bool?
 }
 
 type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant

@@ -150,6 +150,7 @@ pub struct Android {
     pub missing_dimensions: Vec<(String, Vec<String>)>,
     pub packaging: Packaging,
     pub signing: Vec<SigningKey>,
+    pub bundle: Bundle,
     // Of an app.
     pub application_id: Option<String>,
     pub version_code: Option<Given<i64>>,
@@ -228,6 +229,16 @@ pub struct Packaging {
     pub native_excludes: Vec<String>,
     pub native_pick_first: Vec<String>,
     pub compress_native: bool,
+}
+
+/// `None`: what is usual.
+#[derive(Clone, Debug, Default)]
+pub struct Bundle {
+    pub split_abi: Option<bool>,
+    pub split_density: Option<bool>,
+    pub split_language: Option<bool>,
+    pub archive: Option<bool>,
+    pub libraries: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1239,6 +1250,10 @@ impl<'e, 'a> Build<'e, 'a> {
                 a.packaging.native_pick_first = self.texts(x, "pickFirst");
                 a.packaging.compress_native = self.flag(x, "compressed");
             }
+        }
+        if let Some(b) = self.rec(r, "bundle") {
+            let on = |name| if let Some(Kind::Bool(v)) = self.one(b, name) { Some(*v) } else { None };
+            a.bundle = Bundle { split_abi: on("splitAbi"), split_density: on("splitDensity"), split_language: on("splitLanguage"), archive: on("archive"), libraries: on("libraries") };
         }
         for (name, i) in self.map(r, "signing") {
             let Val::Rec(k) = &i.val else { continue };
