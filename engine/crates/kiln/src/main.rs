@@ -35,8 +35,9 @@ kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       check the application's sources with Android SDK lint. --vital checks only fatal issues
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
-kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
+kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
       build the app and its src/androidTest APK. Install and run them on one device, or only build with --assemble-only
+      repeat --helper-apk to install signed helper APKs in order before the tests. They stay installed
 kiln test [MODULE...] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
       nothing new are not run again, unless --again says so. --only takes names such as FooTest, FooTest.saves or
@@ -74,12 +75,20 @@ fn run(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String>
     }
 }
 fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    let mut helpers = Vec::new();
     let mut plain = vec![]; let mut want = test::Want::default(); let mut opt = std::collections::HashMap::new(); let mut i = a.iter();
     while let Some(x) = i.next() { match x.strip_prefix("--") {
+        Some("helper-apk") => {
+            let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--helper-apk needs a file")?;
+            helpers.push(PathBuf::from(path));
+        }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
         Some(o @ ("variant" | "model" | "expect" | "device")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "vital" | "accept-gaps")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("vital") && plain.first() != Some(&"lint") { return Err("--vital is for kiln lint".into()); }
     let instrument = plain.first() == Some(&"device-test");
+    if !helpers.is_empty() && (!instrument || opt.contains_key("assemble-only")) {
+        return Err("--helper-apk is for device-test without --assemble-only".into());
+    }
     if opt.contains_key("assemble-only") && (!instrument || opt.contains_key("device") || !want.only.is_empty()) {
         return Err("--assemble-only is for device-test without --device or --only".into());
     }
@@ -91,7 +100,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     match plain[..] {
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
         ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
-        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, m.first().copied(), &how, &want.only, opt.contains_key("assemble-only"), out),
+        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, m.first().copied(), &how, &want.only, &helpers, opt.contains_key("assemble-only"), out),
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, m.first().copied(), &how, opt.contains_key("vital"), out),
         ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, m.first().copied(), &how, held, out),
         ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),

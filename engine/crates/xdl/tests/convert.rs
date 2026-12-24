@@ -167,7 +167,7 @@ fn features_of_large_apps() {
     }
     x["declared"]["api"].as_array_mut().unwrap().push(json!({"lib": "androidx.databinding:viewbinding:9.5.3"}));
     x["declared"]["lintChecks"] = json!([{"module": ":home"}]);
-    x["declared"]["androidTestUtil"] = json!([{"lib": "androidx.test:orchestrator:1.5"}]);
+    x["declared"]["androidTestUtil"] = json!([{"lib": "androidx.test:orchestrator:1.5", "transitive":false, "unsupportedArtifacts":true}]);
     x["android"]["features"] = json!({"viewBinding": true});
     x["android"]["placeholders"] = json!({"icon": {"type": "String", "value": "\"@mipmap/a\"", "from": null}, "key": {"type": "String", "value": null, "from": null}});
     x["android"]["sourceSets"] = json!({"main": {"java": ["/p/core/data/src/main/java"], "kotlin": ["/p/core/data/src/main/java", "/p/core/data/src/more"], "resources": ["/p/core/data/src/main/resources", "/p/scripts"], "assets": ["/p/core/data/build/made"]}});
@@ -207,6 +207,7 @@ fn variant_inputs_survive_import() {
     app["testEnvironments"] = json!({"com.example:multi":"standard-jvm"});
     app["declared"]["ksp"] = json!([{"lib":"com.example:main-processor:1"}]);
     app["declared"]["kspTest"] = json!([{"lib":"com.example:test-processor:1"}]);
+    app["declared"]["androidTestUtil"] = json!([{"files":["/p/core/data/local one.apk", "/p/shared/two.apk"]}]);
     app["android"]["lint"] = json!({"baseline":"../baseline.xml","release":true,"xml":true,"warningsAsErrors":true});
     app["declared"]["demoReleaseImplementation"] = json!([{"lib":"com.example:demo:1"}]);
     app["declared"]["compileOnlyApi"] = json!([{"lib":"com.example:headers:1"}]);
@@ -260,6 +261,10 @@ fn variant_inputs_survive_import() {
     assert_eq!(app.testing.include_classes, ["**/*.class"]);
     assert_eq!(app.testing.exclude_classes, ["ui/*.class", "**/screenshot/**"]);
     assert!(app.testing.separate_ksp);
+    use kiln_xdl::project::On;
+    assert_eq!(app.testing.helpers, [On::File("local one.apk".into()), On::File("../../shared/two.apk".into())]);
+    assert!(compare(&data, &p).iter().filter(|line| line.gradle.iter().chain(&line.kiln)
+        .any(|v| v.starts_with("androidTestUtil:"))).all(|line| line.same()));
     assert_eq!(app.testing.jvm_environments, [("com.example:multi".into(), "standard-jvm".into())]);
     let processors = |m: &kiln_xdl::project::Module| m.unit_tests().dependencies.iter()
         .map(|d| d.configuration()).filter(|n| n.starts_with("ksp")).collect::<Vec<_>>();

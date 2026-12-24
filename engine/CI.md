@@ -21,7 +21,7 @@ kiln lint --variant debug --locked
 
 Replace `debug` with the variant used at import. `--locked` prevents automatic lock updates. Strict import mode rejects stale or unverifiable imports, previously accepted gaps and a different variant. It treats a lock with neither an import record nor gaps as handwritten. Keep import records under review. It cannot discover every input a Gradle script may read. Keep a Gradle comparison job for changes to build logic, plugins or environment.
 
-For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run [formatting and static checks](STATIC_CHECKS.md) separately.
+For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. For prebuilt test helpers, declare local APKs with `androidTestUtil(files(...))` before import or repeat `--helper-apk fixtures/helper.apk` on the command line. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run [formatting and static checks](STATIC_CHECKS.md) separately.
 
 ## Reuse across machines
 
@@ -41,13 +41,34 @@ python3 engine/tests/scale.py seed "$transfer"
 python3 engine/tests/scale.py verify "$transfer"
 ```
 
-For the production import check, use JDK 21 and a fresh disposable checkout of [DuckDuckGo Android at the tested revision](https://github.com/duckduckgo/Android/tree/ab60c8c98e1cb9a130389416463ecaf555cec655). Run `python3 engine/tests/duckduckgo.py /path/to/checkout`. This invokes that revision's Gradle wrapper and writes import files in the checkout. It checks the exact known differences, the ordered runtime graph, device class path sizes and the build refusal. Review a changed diagnostic against Gradle before updating the expected result. Once all differences are resolved, replace the refusal assertion with an APK build and tests.
+For the production import check, use JDK 21 and a fresh disposable checkout of [DuckDuckGo Android at the tested revision](https://github.com/duckduckgo/Android/tree/ab60c8c98e1cb9a130389416463ecaf555cec655). Run `python3 engine/tests/duckduckgo.py /path/to/checkout`. This invokes that revision's Gradle wrapper and writes import files in the checkout. It checks the exact known differences, the ordered runtime graph, device class path sizes and the build refusal. Review a changed diagnostic against Gradle before updating the expected result. Keep the refusal assertion on the original checkout while the custom asset task remains unsupported.
 
 To reduce Maven Central requests, the DuckDuckGo job reuses the pinned revision's Gradle distribution, public dependencies and repository metadata from a successful main build. Each run generates a fresh model and lockfile. For Maven Central artifacts of at least 8 MiB without a checksum in the dependency metadata, Kiln checks Gradle's cached copy against the repository's SHA-256 before reusing it. A missing or mismatched checksum falls back to the normal download.
 
 Both production import checks retry HTTP 429 responses after 60 seconds and again after 120 seconds. A failure during Gradle setup restarts the import. If Gradle completed and Kiln was still resolving dependencies, the retry uses the same checkout's pending model. Comparison failures stop the job immediately.
 
 The DuckDuckGo job repeats the comparison for `playDebug`, `playRelease`, `fdroidRelease` and `internalDebug`. Pass `--variant` with one of those names to reproduce a single comparison. Use a fresh checkout per variant. DuckDuckGo disables `fdroidDebug` in Gradle.
+
+### Build and test DuckDuckGo
+
+The same job builds two disposable migrations of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.
+
+```sh
+python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant playDebug
+python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant internalDebug
+```
+
+The [fixture](tests/duckduckgo_build.py) selects the public fallback fonts and runs the original config patch task with fixed inputs. Play uses none. Internal uses two synthetic JSON files in a specified order. The fixture checks the generator script digest and output bytes before moving the files into the standard assets directory and removing that generator from the clone. The internal build supplies the ordered file names via a temporary `CONFIG_PATCHES` local property. Repeat the migration for different inputs. This recipe only covers the pinned revision.
+
+Each fresh import must match Gradle’s ordered app class paths with no accepted gaps. The locked build must produce a signed, aligned APK with four native architectures and the expected assets. A second locked build runs offline and must preserve the checksum with zero executed steps. The internal build must preserve the config patch order in Gradle’s and Kiln’s generated `BuildConfig`. Editing and reverting one patch must run only packaging and restore the original APK checksum.
+
+The offline `:settings-api` run must pass the same 14 test methods as Gradle’s `:settings-api:testDebugUnitTest`. The internal variant also compares the 16 `:privacy-config-internal` tests. The script compares JUnit XML by class and method and verifies the lock is unchanged.
+
+The job saves the verified internal APK to runner-local storage and starts a fresh headless Android 16 emulator. The [launch test](tests/duckduckgo_launch.py) requires the onboarding activity to resume. It refuses to replace an existing installation. To repeat this on a disposable Android 16 AVD, add `--save-apk internal.apk` to the internal build command and run `python3 engine/tests/duckduckgo_launch.py internal.apk --device emulator-5554` with the actual serial and `adb` on `PATH`.
+
+The job reports how many external libraries needed dex conversion. It shares only the public project's library dex and synthetic class outputs between runs, saving from successful pushes to main. It rebuilds the project from source on every run. A cache miss adds conversion work. Compare the counts in runs with and without a cache hit before drawing performance conclusions.
+
+### Compare Element X
 
 The [Element X job](../.github/workflows/engine-element.yml) runs weekly, on manual dispatch and on pull requests that change its workflow or test scripts. Other pull requests do not depend on the availability of its pinned nightly Matrix SDK. With JDK 21, Android platform 37.1 and Build Tools 36.0.0 installed, run the following in a fresh workspace.
 

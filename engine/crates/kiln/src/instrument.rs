@@ -1,8 +1,8 @@
 //! An instrumented test is a second application. It compiles against the first,
 //! but Android loads the target's code from its own APK when the runner starts.
 use crate::{engine::{Engine, Res}, files, lock::{key, Lock}, server::Out, How};
-use kiln_xdl::project::{Bucket, Features, Module, ModuleKind, Scope};
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use kiln_xdl::project::{Bucket, Features, Module, ModuleKind, On, Scope};
+use std::{collections::BTreeSet, path::{Path, PathBuf}, process::Command, sync::Arc};
 
 pub fn target(m: &Module) -> Option<&str> {
     if m.kind != ModuleKind::AndroidApplication { return None; }
@@ -87,7 +87,24 @@ pub fn split(lock: &mut Lock, app: &str, variant: &str) -> Res {
     Ok(())
 }
 
-pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], assemble: bool, out: &Out) -> Res {
+// Inspect the whole list before changing the device. An install with -r could
+// otherwise silently replace the target, runner, or an earlier helper.
+fn check_helpers(aapt: &Path, helpers: &[PathBuf], app: &str, test: &str) -> Res {
+    let mut packages = BTreeSet::new();
+    for apk in helpers {
+        let result = Command::new(aapt).args(["dump", "packagename"]).arg(apk).output().map_err(files::err(aapt))?;
+        let package = String::from_utf8_lossy(&result.stdout).trim().to_owned();
+        if !result.status.success() || !valid_name(&package) {
+            return Err(format!("--helper-apk {}: cannot read APK package name: {}", apk.display(), String::from_utf8_lossy(&result.stderr).trim()));
+        }
+        if package == app || package == test || !packages.insert(package.clone()) {
+            return Err(format!("--helper-apk {}: package {package} conflicts with the app, test APK or another helper", apk.display()));
+        }
+    }
+    Ok(())
+}
+
+pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], assemble: bool, out: &Out) -> Res {
     for pattern in only {
         let (class, method) = pattern.split_once('#').map_or((pattern.as_str(), None), |(c,m)| (c, Some(m)));
         if !valid_name(class) || method.is_some_and(|m| !valid_name(m) || m.contains('.')) {
@@ -99,7 +116,22 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], assemb
     let (name, variant) = crate::choose(&p, module, how)?;
     let m = p.module(&name).ok_or("missing target")?;
     if m.kind != ModuleKind::AndroidApplication { return Err("device-test needs an application module".into()); }
-    if !m.testing.helpers.is_empty() { return Err("device-test does not yet install androidTestUtil helpers such as Orchestrator".into()); }
+    let mut helpers = vec![];
+    for helper in &m.testing.helpers {
+        let On::File(file) = helper else {
+            return Err("device-test needs prebuilt androidTestUtil APK files. Use Gradle for project or Maven helpers and Orchestrator".into());
+        };
+        helpers.push(root.join(&m.dir).join(file));
+    }
+    helpers.extend_from_slice(extra_helpers);
+    if !assemble {
+        for p in &mut helpers {
+            if p.extension().is_none_or(|s| s != "apk") || !p.is_file() {
+                return Err(format!("testing.device.helpers or --helper-apk needs an existing .apk file: {}", p.display()));
+            }
+            *p = std::path::absolute(&*p).map_err(files::err(p))?;
+        }
+    }
     if m.dependencies_in(Scope::Device, &variant).any(|d| d.bucket == Bucket::Ksp) {
         return Err("device-test cannot run device-test annotation processors".into());
     }
@@ -151,6 +183,13 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], assemb
         }
         let adb = e.sdk_root()?.join("platform-tools/adb");
         let adb = crate::device::Adb { path: if adb.is_file() { &adb } else { Path::new("adb") }, serial: how.device.as_deref() };
+        if !helpers.is_empty() {
+            check_helpers(&e.aapt_file()?, &helpers, &e.app_id(app)?.0, &test_id)?;
+            for helper in &helpers {
+                adb.install(helper, true).map_err(|err| format!("--helper-apk {}: {err}", helper.display()))?;
+            }
+            report["helperApks"] = serde_json::json!(helpers);
+        }
         adb.install(&apk, false)?;
         adb.install(&test_apk, true)?;
         let mut args = vec!["shell", "am", "instrument", "-w", "-r"];

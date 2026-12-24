@@ -1457,7 +1457,13 @@ impl<'e, 'a> Build<'e, 'a> {
             t.test_id = self.text(d, "applicationId");
             t.test_namespace = self.text(d, "namespace");
             t.runner_arguments = self.text_map(d, "runnerArguments");
-            t.helpers = self.notations(d, "helpers");
+            for i in self.items(d, "helpers") {
+                match &i.val {
+                    Val::One(v) => t.helpers.extend(self.notation(v, i.at)),
+                    Val::Rec(r) => t.helpers.extend(self.texts(See(r), "files").into_iter().map(On::File)),
+                    _ => {}
+                }
+            }
             t.animations_disabled = self.flag(d, "animationsDisabled");
             for (name, i) in self.map(d, "managedDevices") {
                 let Val::Rec(m) = &i.val else { continue };

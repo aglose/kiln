@@ -431,6 +431,23 @@ fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
 /// Lists that CMake gets, in the model and in the build file.
 pub const NATIVE: [(&str, &str); 5] = [("arguments", "arguments"), ("cFlags", "cFlags"), ("cppFlags", "cppFlags"), ("targets", "targets"), ("abiFilters", "abis")];
 
+/// Only import prebuilt helper APKs that travel with the project. A generated
+/// APK might exist on the importing machine but need a Gradle task on CI.
+pub fn device_helper_files(root: &str, dir: &str, files: &Json) -> Option<Vec<String>> {
+    use std::path::{Component, Path};
+    let files = files.as_array().filter(|l| !l.is_empty())?;
+    let root = Path::new(root);
+    files.iter().map(|f| {
+        let relative = Path::new(f.as_str()?).strip_prefix(root).ok()?;
+        if !root.is_absolute() || relative.extension()? != "apk" || relative.components().any(|c|
+            c == Component::ParentDir || c.as_os_str() == "build" || c.as_os_str() == ".kiln") { return None; }
+        let path = relative.strip_prefix(dir).map_or_else(|_|
+            format!("{}{}", "../".repeat(Path::new(dir).components().count()), relative.display()),
+            |p| p.display().to_string());
+        Some(path)
+    }).collect()
+}
+
 /// Folders of a source set outside `src/<name>`, relative to the module. Folders in `build` are made by plugins.
 pub fn other_folders(root: &str, dir: &str, set: &str, kinds: &Json) -> Vec<(&'static str, String)> {
     let base = std::path::Path::new(root).join(dir);
@@ -791,6 +808,22 @@ impl Names<'_> {
                 if internal(c) {
                     continue;
                 }
+                if c == "androidTestUtil" {
+                    if let Some(files) = device_helper_files(self.root, &dir, &d["files"]) {
+                        let paths = files.iter().map(|p| quote(p)).collect::<Vec<_>>().join(", ");
+                        f.push(Fact::of("testing.device.helpers", format!("{{ files [{paths}] }}")));
+                    } else if !lib.is_empty() {
+                        // Keep unsupported dependencies visible. The import check reports
+                        // them and device-test refuses to run without those helpers.
+                        f.push(Fact::of("testing.device.helpers", self.library(&lib)));
+                    } else if let Some(module) = text(d, "module") {
+                        if !self.dirs.contains_key(module.as_str()) { return Err(format!("{path}, androidTestUtil: no module {module}")); }
+                        f.push(Fact::of("testing.device.helpers", format!(":projects{}", module.replace(':', "."))));
+                    } else {
+                        note("androidTestUtil needs prebuilt APKs in the project".into());
+                    }
+                    continue;
+                }
                 let value = self.dependency(d).map_err(|e| format!("{path}, {c}: {e}"))?;
                 let to_module = |name: &str| (c == name).then(|| value.clone());
                 if let Some(v) = to_module("coreLibraryDesugaring") {
@@ -799,8 +832,6 @@ impl Names<'_> {
                     f.push(Fact::one("lint.publish", v));
                 } else if let Some(v) = to_module("lintChecks") {
                     f.push(Fact::of("lint.checks", v));
-                } else if let Some(v) = to_module("androidTestUtil") {
-                    f.push(Fact::of("testing.device.helpers", v));
                 } else if let Some(v) = to_module("baselineProfile") {
                     f.push(Fact::one("baselineProfile.from", v));
                 } else if let Some(v) = to_module("testedApks") {

@@ -22,6 +22,29 @@ def digest(apk):
     return hashlib.sha256(apk.read_bytes()).digest()
 
 
+def reject(message, *args):
+    report = run(*args, success=False)
+    assert any(message in e["message"] for e in report["errors"]), report
+
+
+def helper(name):
+    """Make a test-only APK with a fresh label so stale installs cannot pass."""
+    manifest = root / "AndroidManifest.xml"
+    manifest.write_text(f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+        package="kiln.example.helper.{name}" android:versionCode="1">
+        <application android:hasCode="false" android:testOnly="true" android:label="{root.parent.name}"/>
+    </manifest>""")
+    unsigned, signed = root / f"unsigned {name}.apk", root / f"helper {name}.apk"
+    subprocess.run([tools / "aapt2", "link", "--manifest", manifest, "--min-sdk-version", "24",
+                    "--target-sdk-version", "36", "-I", tools.parents[1] / "platforms/android-36/android.jar",
+                    "-o", unsigned], check=True)
+    prefs = Path(os.environ.get("ANDROID_PREFS_ROOT") or os.environ.get("ANDROID_SDK_HOME") or Path.home())
+    home = Path(os.environ.get("ANDROID_USER_HOME") or prefs / ".android")
+    subprocess.run([tools / "apksigner", "sign", "--ks", home / "debug.keystore", "--ks-pass", "pass:android",
+                    "--ks-key-alias", "androiddebugkey", "--out", signed, unsigned], check=True)
+    return signed
+
+
 def check_results(result, expected):
     """Check that CI consumers get the same cases and status as the command."""
     counts = {status: list(expected.values()).count(status) for status in ("passed", "failed", "skipped")}
@@ -69,6 +92,12 @@ with TemporaryDirectory() as directory:
     shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,
                     ignore=shutil.ignore_patterns(".kiln"))
     app = root / "app"
+    manifest = app / "src/main/AndroidManifest.xml"
+    manifest.write_text(manifest.read_text().replace("<application ", """<queries>
+        <package android:name="kiln.example.helper.one"/>
+        <package android:name="kiln.example.helper.two"/>
+    </queries>
+    <application """))
     build = app / "kiln.xdl"
     build.write_text(build.read_text().replace("androidApplication {", """androidApplication {
   testing { device { runner "androidx.test.runner.AndroidJUnitRunner", animationsDisabled true,
@@ -99,10 +128,22 @@ class DeviceTest {
     extra.write_text("""package kiln.example;
 public class ExtraTest {
     @org.junit.Test public void failure() { org.junit.Assert.fail("debug <&>"); }
+    @org.junit.Test public void helpers() throws Exception {
+        android.content.pm.PackageManager pm = androidx.test.platform.app.InstrumentationRegistry
+            .getInstrumentation().getTargetContext().getPackageManager();
+        for (String name : new String[] {"one", "two"}) {
+            android.content.pm.ApplicationInfo app = pm.getApplicationInfo("kiln.example.helper." + name, 0);
+            org.junit.Assert.assertEquals("HELPER_LABEL", pm.getApplicationLabel(app).toString());
+        }
+    }
 }
-""")
+""".replace("HELPER_LABEL", root.parent.name))
     lock = root / "kiln.lock"
     original = lock.read_bytes()
+    reject("--helper-apk needs a file", "--helper-apk")
+    reject("--helper-apk needs a file", "--helper-apk", "--json")
+    reject("without --assemble-only", "--helper-apk", "test.apk", "--assemble-only")
+    reject("existing .apk", "--helper-apk", "missing.apk")
     run("--locked", "--assemble-only", success=False)
     assert original == lock.read_bytes()
     report = run("--assemble-only")
@@ -117,14 +158,36 @@ public class ExtraTest {
     assert manifest.find("application").get(android + "testOnly") == "true"
     subprocess.run(["kiln", "lock", "--offline"], cwd=root, check=True)
     locked = ["--offline", "--locked"]
+    invalid = [*locked, "--device", "no-such-device"]
+    (root / "invalid.apk").write_bytes(b"bad apk")
+    reject("cannot read APK package name", *invalid, "--helper-apk", "invalid.apk")
+    for built in (apk, tests):
+        reject("conflicts with the app", *invalid, "--helper-apk", built)
     if device:
         options = [*locked, "--device", device]
         target = "kiln.example.DeviceTest#target"
         skip = "kiln.example.DeviceTest#skip"
-        result = run(*options, success=False)
-        suite = check_results(result, {target: "passed", skip: "skipped", "kiln.example.ExtraTest#failure": "failed"})
+        helpers = "kiln.example.ExtraTest#helpers"
+        first, second = helper("one"), helper("two")
+        reject("another helper", *options, "--helper-apk", first, "--helper-apk", first.name)
+        result = run(*options, "--helper-apk", first.name, "--helper-apk", second, success=False)
+        assert [Path(p).resolve() for p in result["helperApks"]] == [first.resolve(), second.resolve()]
+        suite = check_results(result, {target: "passed", skip: "skipped", helpers: "passed",
+                                       "kiln.example.ExtraTest#failure": "failed"})
         assert "debug <&>" in suite.find("testcase/failure").text
         assert "debug <&>" in result["failures"][0]["trace"]
+        # Android must reject an unsigned replacement. Both helpers should still be installed.
+        reject("unsigned one.apk", *options, "--helper-apk", "unsigned one.apk", "--only", target)
+        check_results(run(*options, "--only", helpers), {helpers: "passed"})
+        # File helpers imported from Gradle are relative to the module. They
+        # precede explicit APKs and stay outside the app and runner classpaths.
+        original_build = build.read_text()
+        build.write_text(original_build.replace("device { runner", 'device { helpers [{ files ["../helper one.apk"] }], runner'))
+        reject("another helper", *options, "--helper-apk", first)
+        both = run(*options, "--helper-apk", second, "--only", helpers)
+        assert [Path(p).resolve() for p in both["helperApks"]] == [first.resolve(), second.resolve()]
+        check_results(both, {helpers: "passed"})
+        build.write_text(original_build)
         check_results(run(*options, "--only", target), {target: "passed"})
     extra.unlink()
     run(*locked, "--assemble-only")

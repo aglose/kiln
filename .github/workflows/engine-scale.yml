@@ -69,11 +69,13 @@ jobs:
           python3 "$GITHUB_WORKSPACE/engine/tests/scale.py" verify "$RUNNER_TEMP/transfer"
 
   duckduckgo:
-    name: Compare DuckDuckGo variants with Gradle
+    name: Compare four DuckDuckGo variants and build both debug APKs
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 75
     env:
       DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
+      GRADLE_OPTS: -Dorg.gradle.workers.max=4
+      ORG_GRADLE_PROJECT_useProprietaryFont: 'false'
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -97,10 +99,11 @@ jobs:
             ${{ runner.temp }}/ddg-gradle/caches/modules-2/files-*
             ${{ runner.temp }}/ddg-gradle/caches/modules-2/metadata-*
           key: ddg-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}
+      - name: Isolate the production project caches
+        run: |
+          echo "GRADLE_USER_HOME=$RUNNER_TEMP/ddg-gradle" >> "$GITHUB_ENV"
+          echo "KILN_STORE=$RUNNER_TEMP/ddg-store" >> "$GITHUB_ENV"
       - name: Check Play, F-Droid and internal class paths and enforce import refusals
-        env:
-          GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
-          GRADLE_OPTS: -Dorg.gradle.workers.max=4
         run: |
           # Share downloads, never the model, generated files or lock.
           for variant in playDebug playRelease fdroidRelease internalDebug; do
@@ -109,6 +112,33 @@ jobs:
             test "$(git -C "$project" rev-parse HEAD)" = "$DDG_REVISION"
             python3 engine/tests/duckduckgo.py "$project" --variant "$variant"
           done
+      - name: Install the native compiler and packaging tools
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358' 'build-tools;36.0.0'
+      - uses: actions/cache/restore@v5
+        id: libraries
+        with:
+          path: &duckduckgo-dex |
+            ${{ runner.temp }}/ddg-store/dex
+            ${{ runner.temp }}/ddg-store/synthetics
+          key: ddg-dex-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}-${{ hashFiles('engine/worker/src/**', 'engine/Cargo.lock', 'engine/crates/kiln/src/package.rs') }}
+      - name: Build and test fresh migrations with and without config patches
+        env:
+          KILN_THREADS: '3'
+          KILN_HEAP: 6g
+        run: |
+          python3 -u engine/tests/duckduckgo_build.py duckduckgo --variant playDebug
+          python3 -u engine/tests/duckduckgo_build.py duckduckgo --variant internalDebug --save-apk "$RUNNER_TEMP/internal.apk"
+      - name: Require DuckDuckGo onboarding on headless Android 16
+        env:
+          SYSTEM_IMAGE: 'system-images;android-36;google_apis;x86_64'
+        run: bash engine/tests/headless.sh python3 engine/tests/duckduckgo_launch.py "$RUNNER_TEMP/internal.apk"
+      - uses: actions/cache/save@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.libraries.outputs.cache-hit != 'true'
+        with:
+          path: *duckduckgo-dex
+          key: ${{ steps.libraries.outputs.cache-primary-key }}
       - uses: actions/cache/save@v5
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.downloads.outputs.cache-hit != 'true'
         with:
