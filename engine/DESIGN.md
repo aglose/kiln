@@ -287,6 +287,10 @@ buildTypes [
 
 An explicit build type key takes precedence over a flavor key. If neither supplies one, `unsigned true` on the build type leaves the APK or bundle unsigned for external signing. Imports preserve this setting when Gradle has no key. Older files without a signing choice still use the debug key. Installation and device tests require signed APKs.
 
+For an APK with `minSdk` 21 through 23, Kiln signs with v1 and v2 using the SDK's [apksigner](https://developer.android.com/tools/apksigner). APKs with JCEKS keys also use this tool. Choose `androidBuildTools "36.0.0"` in `tools` to match the tested version. Kiln passes the two single-line passwords on standard input. Signing takes place in a temporary folder beside the APK. A failed signing step leaves the previous APK in place. For app bundles signed with an RSA key in JCEKS, a separate JDK process signs the JAR signature file. It receives passwords through a private pipe and returns the signature and certificate chain. Kiln packages these with the same reproducible ZIP metadata it uses for JKS and PKCS12.
+
+For non-debuggable APKs with a baseline profile, Kiln writes dex metadata beside the APK under `profile/28/` and `profile/31/`. Each file has the APK's basename and the extension `.dm`. On `kiln run`, Kiln uses `adb install-multiple` to install the matching pair on Android API 28–30 or 31 and above. Older devices install just the APK.
+
 | Step | Done by |
 |---|---|
 | Keep rules of the app, its modules, its libraries, Hilt and the resources | Rust, with the same rules about versions of R8 and about options a library must not set as in Gradle |
@@ -316,11 +320,11 @@ The app's `packaging.nativeLibraries.ndk` selects an installed SDK NDK, falling 
 
 The build type's `debugSymbolLevel` accepts `"NONE"`, `"SYMBOL_TABLE"` and `"FULL"`. The defaults are none for debuggable builds and symbol tables for other builds. For APKs, the separate symbols are in `native-debug-symbols.zip` beside the APK. The JSON result includes its path as `nativeSymbols`. Bundles carry these files under `BUNDLE-METADATA/com.android.tools.build.debugsymbols/`.
 
-Kiln warns when it omits Crashlytics uploads or Compose stack trace metadata. No symbols or mappings are uploaded.
+For minified applications with the Compose plugin and Kotlin 2.4.21, the lock includes Kotlin's group mapping generator. Kiln reads the application's classes, its modules and its runtime libraries, adds Compose stack trace entries to the combined R8 and L8 mapping, and recomputes the mapping hash. A separate input file keeps a retry from appending entries twice. The bundle contains the same final mapping. Other compiler versions still get a warning for missing Compose metadata. Kiln warns about missing Crashlytics uploads. It does not upload symbols or mappings.
 
 ## Android lint
 
-`kiln lint` builds the selected application's classes and merged manifest, then runs `cmdline-tools/latest/bin/lint` from the Android SDK. The project descriptor in `.kiln/<variant>/<module>/lint/project.xml` lists the variant's Java, Kotlin, resources, manifests, class folders, compile class path and rule jars. It marks generated Java and Kotlin files, including KSP output, and test sources for the selected variant. The descriptor uses the production class path. Checks that require libraries available only to tests can differ from Gradle. It never needs a signing key. `--offline` applies to both dependency resolution and lint. With `checkDependencies`, Kiln checks project dependencies separately.
+`kiln lint` builds the selected application's classes and merged manifest, then runs `cmdline-tools/latest/bin/lint` from the Android SDK. The project descriptor in `.kiln/<variant>/<module>/lint/project.xml` lists the variant's Java, Kotlin, resources, manifests, class folders, compile class path and rule jars. It marks generated Java and Kotlin files, including KSP output, and test sources for the selected variant. The descriptor uses the production class path. Checks that require libraries available only to tests can differ from Gradle. It never needs a signing key. `--offline` applies to both dependency resolution and lint. With `checkDependencies`, Kiln gives SDK lint the app and its module dependencies together when they share the same lint settings, have no baseline and declare no separate checks. The combined report uses full source paths and appears under the app. Modules with different policies, custom check declarations or baselines retain separate reports. Unit and instrumentation tests with their own class paths still run separately.
 
 ```
 lint {
@@ -388,7 +392,7 @@ Kiln imports prebuilt APKs declared with Gradle's `androidTestUtil(files("fixtur
 
 Helpers are separate inputs. They are neither bundled into the app nor pinned by `kiln.lock`. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Keep Gradle for Maven or project helper dependencies, generated helpers and Android Test Orchestrator.
 
-Use a debuggable, unminified application with minSdk 24 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, run test annotation processors or support standalone test modules.
+Use a debuggable, unminified application with minSdk 21 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, run test annotation processors or support standalone test modules.
 
 ## Moving over
 

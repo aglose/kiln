@@ -23,6 +23,10 @@ Replace `debug` with the variant used at import. `--locked` prevents automatic l
 
 For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. For prebuilt test helpers, declare local APKs with `androidTestUtil(files(...))` before import or repeat `--helper-apk fixtures/helper.apk` on the command line. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run [formatting and static checks](STATIC_CHECKS.md) separately.
 
+For projects with `lint.checkDependencies`, collect the app report even when an individual library has no separate report. [The comparison fixture](tests/lint_compare.py) runs Gradle lint and SDK lint on an app that consumes one of its library’s layouts. Run `python3 engine/tests/lint_compare.py /path/to/gradle-9.9.4` with JDK 21, Android platform 36 and the SDK command-line tools installed. It compares detector, severity, file and line. Gradle build-script diagnostics are logged separately.
+
+The [signing fixture](tests/legacy_signing.py) verifies v1 and v2 on API 21 and 23 APKs, v2 on API 24 and the signatures of both the test and target APKs. It verifies a JCEKS-signed app bundle with `jarsigner` and checks that incorrect passwords leave the previous APK and bundle intact. The [device job](../.github/workflows/engine-device.yml) checks that Android 16 compiled a release fixture using the supplied dex metadata. No signing keys or APKs are uploaded by these checks.
+
 ## Reuse across machines
 
 Set `KILN_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) shows a complete restore and save for the public example. It saves only after a successful main-branch build. Pull requests restore the exact key and build offline on a hit. A missing entry falls back to a locked build with downloads. If an entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
@@ -64,9 +68,20 @@ Each fresh import must match Gradle’s ordered app class paths with no accepted
 
 The offline `:settings-api` run must pass the same 14 test methods as Gradle’s `:settings-api:testDebugUnitTest`. The internal variant also compares the 16 `:privacy-config-internal` tests. The script compares JUnit XML by class and method and verifies the lock is unchanged.
 
-The job saves the verified internal APK to runner-local storage and starts a fresh headless Android 16 emulator. The [launch test](tests/duckduckgo_launch.py) requires the onboarding activity to resume. It refuses to replace an existing installation. To repeat this on a disposable Android 16 AVD, add `--save-apk internal.apk` to the internal build command and run `python3 engine/tests/duckduckgo_launch.py internal.apk --device emulator-5554` with the actual serial and `adb` on `PATH`.
+The job saves the verified internal APK to runner-local storage and starts a fresh headless Android 16 emulator. The [launch test](tests/duckduckgo_launch.py) verifies the app's dex files before launch and requires the onboarding activity to resume. It then restarts with DuckDuckGo's benchmark flags to skip onboarding and checks that the browser renders a visible new tab. It refuses to replace an existing installation. To repeat this on a disposable Android 16 AVD, add `--save-apk internal.apk` to the internal build command and run `python3 engine/tests/duckduckgo_launch.py internal.apk --device emulator-5554` with the actual serial and `adb` on `PATH`.
 
-The job reports how many external libraries needed dex conversion. It shares only the public project's library dex and synthetic class outputs between runs, saving from successful pushes to main. It rebuilds the project from source on every run. A cache miss adds conversion work. Compare the counts in runs with and without a cache hit before drawing performance conclusions.
+The job reports how many external libraries needed dex conversion. It shares only the public project's library dex and synthetic class outputs between runs, saving from successful pushes to main. It rebuilds the project from source on every run. A cache miss adds conversion work. Weekly and manual runs build the edited internal APK again in an empty output directory and store with access only to the original downloads. The two APKs must match byte for byte. The clean build identifies all the library dex entries needed by the internal variant. The job counts entries restored from a previous run, entries added by Play and conversions performed during the internal build.
+
+### Compare DuckDuckGo releases
+
+The [release workflow](../.github/workflows/engine-release.yml) runs each variant on a separate runner. Each job builds Gradle’s original unsigned app before building the temporary migration with Kiln. Use the same toolchain and pinned revision as the debug builds. Allow space for both checkouts and R8 outputs.
+
+```sh
+KILN_HEAP=9g KILN_THREADS=3 python3 -u engine/tests/duckduckgo_release.py /path/to/checkout --variant fdroidRelease
+KILN_HEAP=9g KILN_THREADS=3 python3 -u engine/tests/duckduckgo_release.py /path/to/checkout --variant playRelease
+```
+
+The test uses an empty home directory for DuckDuckGo's optional CI signing and version files. It compares the decoded manifests, versions, SDK levels, 16 KiB native alignment, unsigned status, native library hashes, non-dex entry names and compression. It compares the sets of R8 class names, normalized configuration rules and seeds, and the Compose stack trace entries including duplicates. These checks do not establish identical dex instructions or resource values. It also checks that a locked offline rebuild preserves both the APK and lockfile.
 
 ### Compare Element X
 

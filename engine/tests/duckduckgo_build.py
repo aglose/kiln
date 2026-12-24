@@ -65,9 +65,9 @@ def migrate(root, patches):
             local.write("CONFIG_PATCHES=" + ",".join(patches) + "\n")
 
 
-def kiln(root, variant, *command):
+def kiln(root, variant, *command, env=None):
     result = subprocess.run(["kiln", *command, "--variant", variant, "--json"],
-                            cwd=root, text=True, stdout=subprocess.PIPE)
+                            cwd=root, text=True, stdout=subprocess.PIPE, env=env)
     data = json.loads(result.stdout)
     if result.returncode or not data["ok"]:
         raise RuntimeError(f"{command[0]} failed\n{result.stdout[:6000]}")
@@ -120,8 +120,6 @@ def compare_dex(restored, before, after, required, initial_count, clean_count):
 
 
 def compare_clean(root, variant, apk, edited, baseline):
-    from unittest.mock import patch
-
     restored, before, initial_count = baseline
     store = Path(os.environ["KILN_STORE"]).resolve()
     after = dex_keys(store)
@@ -132,8 +130,8 @@ def compare_clean(root, variant, apk, edited, baseline):
         fresh = Path(workspace) / "store"
         fresh.mkdir()
         (fresh / "files").symlink_to(store / "files", target_is_directory=True)
-        with patch.dict(os.environ, KILN_OUT=str(out), KILN_STORE=str(fresh)):
-            clean = kiln(root, variant, "build", "--once", "--locked", "--offline")
+        env = dict(os.environ, KILN_OUT=str(out), KILN_STORE=str(fresh))
+        clean = kiln(root, variant, "build", "--once", "--locked", "--offline", env=env)
         rebuilt = root / clean["apk"]
         assert rebuilt.resolve().is_relative_to(out.resolve()), rebuilt
         assert clean["signed"] and any(s["step"] == ":app apk" for s in clean["steps"])
