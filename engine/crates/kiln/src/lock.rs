@@ -10,7 +10,7 @@
 //! Kiln writes it when the build files ask for something else than before. Whoever has it needs to ask no repository what a library consists of.
 use crate::files::Store;
 use kiln_resolve::{graph::File, model::Id, repos::{Repos, ANYWHERE}};
-use kiln_xdl::project::{Module, Project};
+use kiln_xdl::project::{AndroidPlugin, Module, Project};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet, HashSet}, fmt::Write, path::PathBuf, sync::Mutex};
 
@@ -27,9 +27,23 @@ pub struct Lock { pub libraries: BTreeMap<String, Vec<Entry>>, /// `runtime :app
 pub fn key(kind: &str, module: &str, variant: &str) -> String { format!("{kind} {module} {variant}").trim_end().to_string() }
 
 /// The version of the Android tools whose behaviour the steps follow; `{tools}` is how its own libraries count.
-const VERSIONS: &[(&str, &str)] = &[("{agp}", crate::gaps::PLUGIN), ("{tools}", "32.3.2"), ("{perf}", "2.0.2")];
-/// For each system, because the one who writes `kiln.lock` may have another one than the one who builds.
-const AAPT2: (&str, [(&str, &str); 2]) = ("9.3.2-15703166", [("linux", "e772a3dae8354764f1b0793903218427f483982445207f2e4ffc8c2026755bd4"), ("osx", "1e35bc2ce18c3aae840be2a29659ce50d6043e907a44d98ee1cf375d044fa29c")]);
+fn versions(plugin: AndroidPlugin) -> [(&'static str, &'static str); 3] {
+    let tools = match plugin { AndroidPlugin::V9_3_2 => "32.3.2", AndroidPlugin::V9_5_3 => "32.5.3" };
+    [("{agp}", plugin.version()), ("{tools}", tools), ("{perf}", "2.0.2")]
+}
+/// Pin both hosts so a lock written on macOS can build on Linux and vice versa.
+fn aapt2(plugin: AndroidPlugin) -> (&'static str, [(&'static str, &'static str); 2]) {
+    match plugin {
+        AndroidPlugin::V9_3_2 => ("9.3.2-15703166", [
+            ("linux", "e772a3dae8354764f1b0793903218427f483982445207f2e4ffc8c2026755bd4"),
+            ("osx", "1e35bc2ce18c3aae840be2a29659ce50d6043e907a44d98ee1cf375d044fa29c"),
+        ]),
+        AndroidPlugin::V9_5_3 => ("9.5.3-16666295", [
+            ("linux", "fa1014cb1431622d292ef55ba870e75882ea19987bec541698b912f446a2d08f"),
+            ("osx", "a43df4c45549e8a877a8d61b130ee255669eec8a36064f2fc8cd58206457f2a3"),
+        ]),
+    }
+}
 const PROTOC: [&str; 4] = ["linux-x86_64", "linux-aarch_64", "osx-x86_64", "osx-aarch_64"];
 /// The version of JaCoCo that comes with the Android tools.
 const JACOCO: &str = "0.8.14";
@@ -92,13 +106,13 @@ impl Lock {
 
     /// Adds the tools that this project needs.
     pub fn tools(&mut self, p: &Project, repos: &Repos, store: &Store) -> Result<(), String> {
-        let mut v: Vec<(&str, String)> = VERSIONS.iter().filter(|x| x.0 != "{perf}" || p.modules.iter().any(|m| m.features.firebase_performance)).map(|(k, v)| (*k, v.to_string())).collect(); v.push(("{kotlin}", p.kotlin_version.clone())); v.extend(p.ksp_version.iter().map(|k| ("{ksp}", k.clone())));
+        let mut v: Vec<(&str, String)> = versions(p.android_plugin).iter().filter(|x| x.0 != "{perf}" || p.modules.iter().any(|m| m.features.firebase_performance)).map(|(k, v)| (*k, v.to_string())).collect(); v.push(("{kotlin}", p.kotlin_version.clone())); v.extend(p.ksp_version.iter().map(|k| ("{ksp}", k.clone())));
         if p.modules.iter().any(|m| m.features.compose.is_some()) { v.push(("{compose}", p.kotlin_version.clone())); } if p.modules.iter().any(|m| m.features.kotlin_serialization) { v.push(("{serialization}", p.kotlin_version.clone())); }
         if p.modules.iter().any(|m| m.features.parcelize) { v.push(("{parcelize}", p.kotlin_version.clone())); }
         let metro: BTreeSet<&str> = p.modules.iter().filter_map(|m| Some(m.features.metro.as_ref()?.version.as_str())).collect(); if metro.len() > 1 { return Err(format!("the modules use different versions of Metro ({}), and all modules share one compiler", metro.into_iter().collect::<Vec<_>>().join(", "))); } v.extend(metro.iter().map(|x| ("{metro}", x.to_string())));
         let hilt = ["hilt-android", "hilt-core"].iter().find_map(|n| { let s = format!("com.google.dagger:{n}:"); self.libraries.keys().filter_map(|k| k.strip_prefix(&s)).max_by(|a, b| kiln_resolve::version::compare(a, b)) }); v.extend(hilt.map(|h| ("{hilt}", h.to_string())));
         for (a, t) in self.apps() { if let Some(x) = p.module(&a).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
-        let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", VERSIONS.iter().find(|x| x.0 == "{agp}").unwrap().1.into())); }
+        let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", p.android_plugin.version().into())); }
         let mut want: Vec<(String, Vec<String>)> = vec![];
         for (tool, parts) in TOOLS {
             if *tool == "d8" {
@@ -119,7 +133,8 @@ impl Lock {
         });
         for g in got.into_inner().unwrap() { if let Some((n, e)) = g? { self.libraries.insert(n, vec![e]); } }
         for (t, l) in want { let l: Vec<String> = l.into_iter().map(|n| n.split('@').next().unwrap().to_string()).filter(|n| self.libraries.contains_key(n)).collect(); if l.is_empty() { return Err(format!("no repository has {t}")); } self.lists.insert(format!("tool {t}"), l); }
-        let mut l = vec![]; for (o, sum) in AAPT2.1 { let n = format!("com.android.tools.build:aapt2:{}:{o}", AAPT2.0); self.libraries.insert(n.clone(), vec![Entry { file: format!("aapt2-{}-{o}.jar", AAPT2.0), sum: sum.into(), from: repos.list.iter().find(|r| r.url == kiln_resolve::repos::GOOGLE).map_or(String::new(), |r| r.name.clone()), at: None }]); l.push(n); } self.lists.insert("tool aapt2".into(), l);
+        let (version, binaries) = aapt2(p.android_plugin);
+        let mut l = vec![]; for (o, sum) in binaries { let n = format!("com.android.tools.build:aapt2:{}:{o}", version); self.libraries.insert(n.clone(), vec![Entry { file: format!("aapt2-{}-{o}.jar", version), sum: sum.into(), from: repos.list.iter().find(|r| r.url == kiln_resolve::repos::GOOGLE).map_or(String::new(), |r| r.name.clone()), at: None }]); l.push(n); } self.lists.insert("tool aapt2".into(), l);
         Ok(())
     }
     /// Remembers for what it was made.
@@ -140,6 +155,11 @@ impl Lock {
         let (mut out, mut order) = (vec![], vec![]);
         for x in m["modules"].as_array().into_iter().flatten() {
             let path = x["path"].as_str().unwrap_or(""); let v = x["variant"].as_str().unwrap_or("");
+            // Older Gradle snapshots could select a disabled flavor and
+            // serialize null instead of a classpath. Empty arrays are valid.
+            if x["kind"] == "androidApplication" && (!x["compile"].is_array() || !x["runtime"].is_array()) {
+                out.push(format!("{path}: Gradle did not supply both compile and runtime class paths for {v}. Check that the variant is enabled"));
+            }
             for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"), ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"),
                 ("deviceCompile", "compile"), ("deviceRuntime", "runtime")] {
                 let Some(a) = x[theirs].as_array() else { continue };
@@ -175,7 +195,10 @@ pub fn agent(m: &Module, build_type: &str) -> Option<String> { m.features.covera
 pub fn for_users(m: &Module, variant: &str) -> bool { m.variants().into_iter().find(|v| v.name == variant).and_then(|v| m.android.as_ref()?.build_types.iter().find(|b| b.name == v.build_type)).is_some_and(|b| !b.debuggable || b.minify.is_some()) }
 fn short(l: &[String]) -> String { blake3::hash(l.join("\n").as_bytes()).to_hex()[..16].to_string() }
 /// What counts for all modules. A new Kiln with other tools counts too.
-fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {VERSIONS:?} {AAPT2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
+fn whole(p: &Project) -> String {
+    let versions = versions(p.android_plugin);
+    let aapt2 = aapt2(p.android_plugin);
+    let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
     short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
@@ -192,6 +215,20 @@ fn declared(m: &Module) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_app_graphs_are_not_empty_graphs() {
+        let l = Lock::default();
+        let mut model = serde_json::json!({"modules":[{
+            "kind":"androidApplication", "path":":app", "variant":"disabledDebug", "compile":[], "runtime":[]
+        }]});
+        assert!(l.against(&model).0.is_empty());
+        for graph in ["compile", "runtime"] {
+            model["modules"][0][graph] = Value::Null;
+            assert!(l.against(&model).0[0].contains("disabledDebug"));
+            model["modules"][0][graph] = serde_json::json!([]);
+        }
+    }
+
     #[test]
     fn compares_device_graphs_after_removing_only_target_runtime_components() {
         let mut l = Lock::default();

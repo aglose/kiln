@@ -253,7 +253,8 @@ fn variant_inputs_survive_import() {
     let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     let app = p.module(":core:data").unwrap();
-    assert_eq!(p.android_builder.as_deref(), Some("9.5.3"));
+    assert_eq!(p.android_plugin.version(), "9.5.3");
+    assert!(p.android_builder.is_none());
     assert_eq!(app.kotlin.module_name.as_deref(), Some("sample:core:data"));
     assert!(app.testing.junit_platform);
     assert_eq!(app.testing.include_classes, ["**/*.class"]);

@@ -70,15 +70,22 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
             if let Some(path) = x["path"].as_str() { how.instrument.insert((path.to_string(), v.clone())); }
         }
     }
-    let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), &how, out)?; let mut gaps = together(&gaps::find(m, &p)); let (more, order) = l.against(m); gaps.extend(more);
+    let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);
+    if !how.json { for note in &advice { out('o', note); } }
     if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }
-    else if !accept && !gaps.is_empty() { return Err(format!("Kiln would build something else than Gradle here:\n{}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --model .kiln/gradle.json --accept-gaps`; then every build names these differences.", list(&gaps))); }
+    else if !accept && !gaps.is_empty() {
+        let message = format!("Kiln would build something else than Gradle here:\n{}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --model .kiln/gradle.json --accept-gaps`; then every build names these differences.", list(&gaps));
+        if !how.json || advice.is_empty() { return Err(message); }
+        let errors = crate::Problem::all(root, &message).iter().map(crate::Problem::json).collect::<Vec<_>>();
+        out('o', &serde_json::json!({"ok":false, "errors":errors, "advice":advice}).to_string());
+        return Err(String::new());
+    }
     if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
     l.lists.insert("import".into(), vec![v, m["gradleInputs"].as_str().unwrap_or("unknown").into()]);
     files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     if how.json {
-        out('o', &serde_json::json!({"ok":true, "variant":l.list("import")[0], "gaps":l.list("gaps"), "order":order}).to_string());
+        out('o', &serde_json::json!({"ok":true, "variant":l.list("import")[0], "gaps":l.list("gaps"), "order":order, "advice":advice}).to_string());
     }
     Ok(())
 }
@@ -104,7 +111,7 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
                 if (tree || matches!(n.as_ref(), "gradle" | "build-logic" | "buildSrc" | "build-plugin")) && !n.starts_with('.') && n != "build" {
                     collect(&p, true, paths)?;
                 }
-            } else if n.ends_with(".gradle") || n.ends_with(".gradle.kts") || matches!(n.as_ref(), "gradle.properties" | "versions.properties" | "gradle.lockfile")
+            } else if n.ends_with(".gradle") || n.ends_with(".gradle.kts") || matches!(n.as_ref(), "gradle.properties" | "versions.properties" | "refreshVersions-extra-rules.txt" | "gradle.lockfile")
                 || tree && ["kt","java","groovy","toml","properties","kts"].contains(&p.extension().and_then(|s| s.to_str()).unwrap_or("")) {
                 paths.insert(p);
             }
@@ -180,6 +187,10 @@ mod tests {
         assert!(import_notes(&p, &l, "demoDebug", true).unwrap().is_empty());
         assert_eq!(import_notes(&p, &l, "release", false).unwrap().len(), 1);
         assert!(import_notes(&p, &l, "release", true).unwrap_err().contains("--variant release"));
+        write("refreshVersions-extra-rules.txt", "rule");
+        assert!(import_notes(&p, &l, "demoDebug", true).unwrap_err().contains("build files have changed"));
+        files::remove(&root.join("refreshVersions-extra-rules.txt")).unwrap();
+        assert!(import_notes(&p, &l, "demoDebug", true).unwrap().is_empty());
         write("buildSrc/src/main/kotlin/Settings.kt", "val x = 2");
         assert_eq!(import_notes(&p, &l, "release", false).unwrap().len(), 2);
         assert!(import_notes(&p, &l, "demoDebug", true).unwrap_err().contains("build files have changed"));

@@ -23,9 +23,18 @@ def choose = {
   def every = apps.collectMany { p ->
     def a = p.extensions.getByName("android"); def combos = [[]]
     dimsOf(a).each { d -> combos = combos.collectMany { c -> a.productFlavors.findAll { it.dimension == d }.sort { !attempt { it.isDefault } }.collect { c + [it] } } }
-    a.buildTypes.sort { !it.debuggable }.sort { it.name != "debug" }.collectMany { b -> combos.collect { c -> [name: joined(c*.name + [b.name]), flavors: c.collectEntries { [it.dimension, it.name] }, type: b] } }
+    // A flavor/build type combination can be disabled by variantFilter or
+    // beforeVariants. Only offer variants with real, resolvable classpaths.
+    a.buildTypes.sort { !it.debuggable }.sort { it.name != "debug" }.collectMany { b ->
+      combos.collect { c -> [name: joined(c*.name + [b.name]), flavors: c.collectEntries { [it.dimension, it.name] }, type: b] }
+    }.findAll { variant ->
+      ["CompileClasspath", "RuntimeClasspath"].every { suffix ->
+        p.configurations.findByName(variant.name + suffix)?.canBeResolved
+      }
+    }
   }
-  if (!every) throw new GradleException("no module of this project applies com.android.application")
+  if (!apps) throw new GradleException("no module of this project applies com.android.application")
+  if (!every) throw new GradleException("no enabled application variant has resolvable compile and runtime classpaths")
   def one = V ? every.find { it.name == V } : every[0]
   if (one == null) throw new GradleException("no application has the variant $V; there are: ${every*.name.unique().join(', ')}")
   V = one.name; flavorsOf = one.flavors; typeOf = one.type
@@ -448,6 +457,37 @@ if (gradle.parent == null) {
         } else unsupported << repo.name
       }
     }
-    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
+    // A root tool is advisory only for a reviewed release, and only when
+    // none of its tasks participate in the selected build. Record original
+    // JAR checksums, never installation paths or plugin configuration.
+    def root = gradle.rootProject
+    def rootTools = [:]
+    def fingerprint = { owner, id ->
+      def plugin = owner.plugins.findPlugin(id)
+      if (plugin == null) return null
+      def jar = new File(plugin.class.protectionDomain.codeSource.location.toURI())
+      if (!jar.isFile()) return null
+      java.security.MessageDigest.getInstance("SHA-256").digest(jar.bytes).encodeHex().toString()
+    }
+    attempt {
+      if (root.tasks.names.containsAll(["configureFulladle", "execFlank"]) &&
+          !checkedTasks.any { it.tokenize(":").last() ==~ /(?i).*(flank|fladle|fulladle).*/ }) {
+        rootTools.fulladle = fingerprint(root, "com.osacky.fulladle")
+      }
+    }
+    attempt {
+      if (root.tasks.names.contains("refreshVersions") &&
+          !checkedTasks.any { it.tokenize(":").last().startsWith("refreshVersions") }) {
+        def ext = gradle.settings.extensions.findByName("refreshVersions")
+        def versions = root.file("versions.properties")
+        def rules = ext.extraArtifactVersionKeyRules
+        if (versions.isFile() && (!ext.versionsPropertiesFile || ext.versionsPropertiesFile == versions) &&
+            (rules.empty || rules == [root.file("refreshVersions-extra-rules.txt").getText("UTF-8")])) {
+          rootTools.refreshCore = fingerprint(root, "de.fayard.refreshVersions-core")
+          rootTools.refreshSettings = fingerprint(gradle.settings, "de.fayard.refreshVersions")
+        }
+      }
+    }
+    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
   }
 }

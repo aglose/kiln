@@ -7,10 +7,52 @@ use kiln_xdl::project::{ConstantValue, KeepRules, Module, ModuleKind, Project, V
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
-/// The Android plugin whose behaviour the steps follow.
-pub const PLUGIN: &str = kiln_xdl::project::ANDROID_PLUGIN;
+// Reviewed JARs only. The model emits the corresponding fingerprint only
+// for a registered, inactive root tool with supported settings. Keep the
+// usual diagnostics for other releases, old models and same-named plugins.
+const FULLADLE: &str = "cec038896c0b27ed47885c7cc1fdde830985290f2ae41182fbd9f869ce6a88db";
+const REFRESH_CORE: &str = "e9b3dab3f7558414588bf0f3cebd8dbf5446bcc1923af14d1a9aa5660de49cd9";
+const REFRESH_SETTINGS: &str = "a1a31c5781ef1665356730c4a4957ae04fc0b0e9576e250599ee3e481aa93262";
 
-pub fn find(model: &Value, p: &Project) -> Vec<String> {
+// Gradle fills '_' during resolution. A missing declaration list or a
+// remaining placeholder means we cannot reproduce that part of the plugin.
+fn versions_resolved(model: &Value) -> bool {
+    let Some(modules) = model["modules"].as_array() else { return false };
+    !modules.is_empty() && modules.iter().all(|m| {
+        if m["kind"] == "none" { return true; }
+        let Some(declared) = m["declared"].as_object() else { return false };
+        declared.values().all(|deps| deps.as_array().is_some_and(|deps| deps.iter().all(|d| {
+            d["lib"].as_str().is_some_and(|lib| !lib.ends_with(":_")) || d["module"].is_string() || d["files"].is_array()
+        })))
+    })
+}
+
+fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
+    let mut unknown = kiln_xdl::convert::unknown_plugins(model);
+    let mut advice = vec![];
+    let tools = &model["rootTools"];
+    let plugins = words(&model["plugins"]);
+    let mut recognize = |class: &str, note| {
+        if plugins.contains(&class) {
+            let name = class.rsplit('.').next().unwrap();
+            if let Some(i) = unknown.iter().position(|u| u == name) {
+                unknown.remove(i);
+                advice.push(note);
+            }
+        }
+    };
+    if tools["fulladle"] == FULLADLE {
+        recognize("com.osacky.flank.gradle.FulladlePlugin",
+            "Fulladle 0.21.0 runs remote tests separately. Keep Gradle for Flank and Firebase Test Lab.");
+    }
+    if tools["refreshCore"] == REFRESH_CORE && tools["refreshSettings"] == REFRESH_SETTINGS && versions_resolved(model) {
+        recognize("de.fayard.refreshVersions.core.RefreshVersionsCorePlugin",
+            "refreshVersions 0.60.5 supplied dependency versions. Reimport after updating versions or version rules.");
+    }
+    (unknown, advice)
+}
+
+pub fn find(model: &Value, p: &Project) -> (Vec<String>, Vec<&'static str>) {
     let mut out = vec![]; let root = model["root"].as_str().unwrap_or(""); let mut plugins: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for name in words(&model["unverifiedFilters"]) {
         out.push(format!("Kiln cannot verify the content filters of repository {name}"));
@@ -18,14 +60,18 @@ pub fn find(model: &Value, p: &Project) -> Vec<String> {
     for name in words(&model["unverifiedIvy"]) {
         out.push(format!("Kiln cannot verify the layout of Ivy repository {name}"));
     }
-    for u in kiln_xdl::convert::unknown_plugins(model) { plugins.entry(u).or_default().push(":"); }
+    let (unknown, advice) = root_plugins(model);
+    for u in unknown { plugins.entry(u).or_default().push(":"); }
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or(""); for u in kiln_xdl::convert::unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
         let mut l = vec![]; settings(x, m, p, &mut l); if m.kind != ModuleKind::AndroidTest { module(x, m, p, root, &mut l); } out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
-        if let Some(v) = x["agp"].as_str().filter(|v| *v != PLUGIN && m.kind == ModuleKind::AndroidApplication) { out.push(format!("Kiln follows version {PLUGIN} of the Android plugin, and the project uses {v}")); }
+        let plugin = p.android_plugin.version();
+        if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && m.kind == ModuleKind::AndroidApplication) {
+            out.push(format!("Kiln follows version {plugin} of the Android plugin, and the project uses {v}"));
+        }
     }
-    out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); out
+    out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); (out, advice)
 }
 fn words(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
@@ -216,7 +262,7 @@ fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
         }
         check("compileSdk", a["compileSdk"].as_i64().is_some_and(|v| v != k.compile_sdk));
         if m.kind == ModuleKind::AndroidApplication {
-            check("D8/R8 builder version", x["agp"].as_str().is_some_and(|v| v != p.android_builder.as_deref().unwrap_or(PLUGIN)) && p.android_builder.is_some());
+            check("D8/R8 builder version", p.android_builder.as_deref().zip(x["agp"].as_str()).is_some_and(|(ours, theirs)| ours != theirs));
         }
         check("desugaring", a["desugar"].as_bool().is_some_and(|v| v != k.desugaring.is_some()));
         let pack = &a["packaging"];
@@ -313,13 +359,44 @@ fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn root_tools_require_reviewed_jars_and_resolved_versions() {
+        let model = serde_json::json!({
+            "plugins": ["com.osacky.flank.gradle.FulladlePlugin", "de.fayard.refreshVersions.core.RefreshVersionsCorePlugin"],
+            "rootTools": {"fulladle": FULLADLE, "refreshCore": REFRESH_CORE, "refreshSettings": REFRESH_SETTINGS},
+            "modules": [{"kind": "androidApplication", "declared": {"implementation": [{"lib": "a:b:1"}]}}]
+        });
+        let (unknown, advice) = root_plugins(&model);
+        assert!(unknown.is_empty());
+        assert_eq!(advice.len(), 2);
+        assert!(advice[0].contains("Fulladle 0.21.0"));
+        assert!(advice[1].contains("refreshVersions 0.60.5"));
+        for (jar, plugin) in [("fulladle", "FulladlePlugin"), ("refreshCore", "RefreshVersionsCorePlugin"),
+                              ("refreshSettings", "RefreshVersionsCorePlugin")] {
+            let mut changed = model.clone();
+            changed["rootTools"][jar] = "unreviewed".into();
+            assert_eq!(root_plugins(&changed).0, [plugin]);
+        }
+        let mut changed = model.clone();
+        changed["rootTools"] = Value::Null;
+        assert_eq!(root_plugins(&changed).0, ["FulladlePlugin", "RefreshVersionsCorePlugin"]);
+        let mut changed = model.clone();
+        changed["plugins"][0] = "other.FulladlePlugin".into();
+        assert_eq!(root_plugins(&changed).0, ["FulladlePlugin"]);
+        let mut changed = model;
+        changed["modules"][0]["declared"]["implementation"][0]["lib"] = "a:b:_".into();
+        assert_eq!(root_plugins(&changed).0, ["RefreshVersionsCorePlugin"]);
+        changed["modules"][0]["declared"] = Value::Null;
+        assert_eq!(root_plugins(&changed).0, ["RefreshVersionsCorePlugin"]);
+    }
+
     /// A small application as Gradle and the build file have it, with one thing changed in Gradle at a time.
     fn gaps(change: &str) -> Vec<String> {
         let d = std::env::temp_dir().join(format!("kiln-gaps-{}", crate::files::unique())); let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
         w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}\n"); w("shared/res/values/a.xml", "<resources/>");
         let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{"file":"/home/u/.android/debug.keystore"}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
-        merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p); crate::files::remove(&d).unwrap(); r
+        merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p).0; crate::files::remove(&d).unwrap(); r
     }
     #[test] fn nothing_is_dropped_in_silence() {
         assert!(gaps("{}").is_empty(), "{:?}", gaps("{}"));

@@ -28,6 +28,7 @@ pub struct Project {
     pub default_variant: Option<String>,
     pub kotlin_version: String,
     pub ksp_version: Option<String>,
+    pub android_plugin: AndroidPlugin,
     pub android_builder: Option<String>,
     pub android_build_tools: Option<String>,
     /// Sorted by path.
@@ -330,8 +331,18 @@ pub struct Features {
     pub roborazzi: bool,
 }
 
-/// The version of the Android plugin whose behaviour Kiln follows.
-pub const ANDROID_PLUGIN: &str = "9.3.2";
+/// Only versions with a matching set of tools and pinned AAPT2 binaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AndroidPlugin { #[default] V9_3_2, V9_5_3 }
+impl AndroidPlugin {
+    pub fn parse(version: &str) -> Option<Self> {
+        [Self::V9_3_2, Self::V9_5_3].into_iter().find(|p| p.version() == version)
+    }
+    pub const fn version(self) -> &'static str {
+        match self { Self::V9_3_2 => "9.3.2", Self::V9_5_3 => "9.5.3" }
+    }
+}
+pub const ANDROID_PLUGIN: &str = AndroidPlugin::V9_3_2.version();
 
 #[derive(Clone, Debug)]
 pub struct Compose {
@@ -898,6 +909,14 @@ impl<'a> Evaluated<'a> {
             default_variant: b.text(p, "defaultVariant"),
             kotlin_version: tools.and_then(|t| b.version(t, "kotlin")).unwrap_or_default(),
             ksp_version: tools.and_then(|t| b.version(t, "ksp")),
+            android_plugin: tools.and_then(|t| {
+                let version = b.version(t, "androidPlugin")?;
+                let plugin = AndroidPlugin::parse(&version);
+                if plugin.is_none() {
+                    b.error(b.get(t, "androidPlugin")?.at, format!("unsupported Android plugin {version}"), "use 9.3.2 or 9.5.3");
+                }
+                plugin
+            }).unwrap_or_default(),
             android_builder: tools.and_then(|t| b.version(t, "androidBuilder")),
             android_build_tools: tools.and_then(|t| b.text(t, "androidBuildTools")),
             modules: Vec::with_capacity(self.modules.len()),
@@ -908,7 +927,7 @@ impl<'a> Evaluated<'a> {
         let built = spread(&numbers, |&i| {
             let (m, (rec, preset)) = (&self.sources.modules[i], self.modules[i].as_ref()?);
             let mut b = Build { e: self, doc: &m.doc, file: Arc::from(m.doc.file.as_str()), own: own.clone(), errors: vec![] };
-            let module = b.module(m, rec, preset.map(|p| self.rules.presets[p].name), &project.kotlin_version);
+            let module = b.module(m, rec, preset.map(|p| self.rules.presets[p].name), &project.kotlin_version, project.android_plugin);
             Some((module, b.errors))
         });
         for (module, mut found) in built.into_iter().flatten() {
@@ -1303,7 +1322,7 @@ impl<'e, 'a> Build<'e, 'a> {
         }
     }
 
-    fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, kotlin: &str) -> Module {
+    fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, kotlin: &str, plugin: AndroidPlugin) -> Module {
         let r = self.see(rec);
         let kind = match &*self.e.s.scopes[rec.scope].block {
             "androidApplication" => ModuleKind::AndroidApplication,
@@ -1342,7 +1361,7 @@ impl<'e, 'a> Build<'e, 'a> {
             let from = self.at(Origin { by: By::File, pos: self.doc.blocks[0].span.start });
             deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
         }
-        let features = self.features(rec, types.as_deref());
+        let features = self.features(rec, types.as_deref(), plugin);
         let mut bring = |via: &'static str, bucket, group: &str, name: &str, version: &str, at: &'e Rec<'a>| {
             let mut from = self.at(at.at);
             from.order = order(at.at);
@@ -1717,7 +1736,7 @@ impl<'e, 'a> Build<'e, 'a> {
         done
     }
 
-    fn features(&mut self, rec: &'e Rec<'a>, types: Option<&[String]>) -> Features {
+    fn features(&mut self, rec: &'e Rec<'a>, types: Option<&[String]>, plugin: AndroidPlugin) -> Features {
         let s = self.e.s;
         let on = |name: &str| rec.ext(s, name).map(See);
         let no = Given::Here(false);
@@ -1747,7 +1766,7 @@ impl<'e, 'a> Build<'e, 'a> {
             room: on("room").map(|x| Room { schema_directory: self.text(x, "schemaDirectory"), generate_kotlin: self.flag(x, "generateKotlin") }),
             kotlin_serialization: on("kotlinSerialization").is_some(),
             parcelize: on("parcelize").is_some(),
-            view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| ANDROID_PLUGIN.into())),
+            view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| plugin.version().into())),
             native_code: on("nativeCode").map(|x| NativeCode {
                 cmake: self.text(x, "cmake").unwrap_or_default(),
                 ndk: self.text(x, "ndk").unwrap_or_default(),

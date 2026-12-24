@@ -158,3 +158,33 @@ with TemporaryDirectory() as directory:
         run("build", "fullRelease", *flags)
         run("build", "fullRelease", "--bundle", *flags)
         assert after == (apk.read_bytes(), archive.read_bytes(), bundle.read_bytes())
+
+    # Switching the Android plugin changes the whole tool set and packaged metadata.
+    config.write_text(original)
+    add("baseline-prof.txt", "Ltest/kiln/App;\n")
+    project = root / "kiln.xdl"
+    before = project.read_text()
+    for version in ("9.3.2", "9.5.3"):
+        if version == "9.5.3":
+            project.write_text(before.replace("tools {", 'tools { androidPlugin "9.5.3",'))
+            assert "kiln.lock" in str(run("build", "fullRelease", *flags, success=False))
+        run("build", "fullRelease")
+        run("build", "fullRelease", "--bundle", *flags)
+        lock = (root / "kiln.lock").read_text()
+        for artifact in ("builder", "gradle", "aapt2"):
+            assert f"com.android.tools.build:{artifact}:{version}" in lock, artifact
+        assert f"manifest-merger:32.{version[2:]}" in lock
+        with ZipFile(apk) as a, ZipFile(bundle) as b:
+            metadata = a.read("META-INF/com/android/build/gradle/app-metadata.properties")
+            assert f"androidGradlePluginVersion={version}\n".encode() in metadata
+            assert metadata == b.read("BUNDLE-METADATA/com.android.tools.build.gradle/app-metadata.properties")
+            for name in ("baseline.prof", "baseline.profm"):
+                profile = a.read("assets/dexopt/" + name)
+                assert profile and profile == b.read("BUNDLE-METADATA/com.android.tools.build.profiles/" + name)
+    switched = apk.read_bytes(), bundle.read_bytes()
+    shutil.rmtree(root / ".kiln")
+    run("build", "fullRelease", *flags)
+    run("build", "fullRelease", "--bundle", *flags)
+    assert switched == (apk.read_bytes(), bundle.read_bytes())
+    project.write_text(before.replace("tools {", 'tools { androidPlugin "99.0.0",'))
+    assert "unsupported Android plugin" in str(run("build", "fullRelease", *flags, success=False))
