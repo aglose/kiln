@@ -10,6 +10,7 @@ mod files;
 mod lock;
 mod lint;
 mod moving;
+mod symbols;
 mod package;
 mod release;
 #[allow(dead_code)] mod reach;
@@ -170,17 +171,21 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
         }
     }
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32();
+    let symbols = r.as_ref().ok().filter(|_| !how.bundle)
+        .map(|b| b.file.with_file_name(symbols::ARCHIVE)).filter(|p| p.is_file());
     if json {
         let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
         let mut v = match &r {
             Ok(b) => serde_json::json!({ "ok": true, "signed": !unsigned, "seconds": secs, (if how.bundle { "bundle" } else { "apk" }): b.file, "planned": b.planned, "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(), "warnings": list(&notes) }),
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
+        if let Some(path) = symbols { v["nativeSymbols"] = path.to_string_lossy().into_owned().into(); }
         if let Some(id) = launched { v["started"] = id.into(); }
         out('o', &format!("{v:#}")); return if r.is_ok() { Ok(()) } else { Err(String::new()) };
     }
     for n in &notes { out('o', &format!("warning: {n}")); }
     let b = r.map_err(|f| f.iter().map(|(s, e)| format!("{s} failed:\n{}", Problem::all(root, e).iter().map(Problem::to_string).collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n"))?;
+    if let Some(path) = symbols { out('o', &format!("native debug symbols in {}", path.display())); }
     if steps { for w in &b.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); } }
     out('o', &format!("{} steps ran of {}, {secs:.2} s\n{}", b.ran.len(), b.planned, b.file.display()));
     if let Some(id) = launched { out('o', &format!("started {id}")); } Ok(())

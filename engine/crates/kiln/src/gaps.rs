@@ -192,10 +192,11 @@ fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
         }
         check("desugaring", a["desugar"].as_bool().is_some_and(|v| v != k.desugaring.is_some()));
         let pack = &a["packaging"];
-        for (n, ours) in [("jniExcludes", &k.packaging.native_excludes), ("jniPickFirsts", &k.packaging.native_pick_first)] {
+        for (n, ours) in [("jniExcludes", &k.packaging.native_excludes), ("jniPickFirsts", &k.packaging.native_pick_first), ("keepDebugSymbols", &k.packaging.keep_debug_symbols)] {
             check(n, pack[n].is_array() && words(&pack[n]) != *ours);
         }
-        check("keepDebugSymbols (Kiln keeps all native debug symbols)", !words(&pack["keepDebugSymbols"]).is_empty());
+        check("custom ndkPath", pack["customNdk"] == true);
+        check("native packaging NDK", pack["ndk"].as_str().is_some_and(|n| Some(n) != k.packaging.ndk.as_deref()));
     }
     if !different.is_empty() { out.push(format!("these settings differ or are unsupported: {}", different.into_iter().collect::<Vec<_>>().join(", "))); }
 }
@@ -219,6 +220,9 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
                 out.push(if k.signing_for(v).is_none() { "Gradle signs this variant, Kiln leaves it unsigned" }
                     else { "Gradle leaves this variant unsigned, Kiln signs it" }.into());
             }
+        }
+        if b.get("debugSymbolLevel").is_some() && b["debugSymbolLevel"].as_str() != bt.debug_symbol_level.as_deref() {
+            out.push(format!("debugSymbolLevel differs for {}", v.name));
         }
         let want = expected("keep");
         let got: Vec<_> = k.rules_for(v).collect();

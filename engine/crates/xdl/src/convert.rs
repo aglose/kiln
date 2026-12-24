@@ -693,6 +693,9 @@ impl Names<'_> {
                 continue;
             }
             let at = |p: &str| format!("buildTypes[{name}].{p}");
+            if kind == "androidApplication" {
+                f.extend(quoted(x, "debugSymbolLevel").map(|v| Fact::one(at("debugSymbolLevel"), v)));
+            }
             if x["debuggable"] != (name == "debug") {
                 f.push(Fact::one(at("debuggable"), x["debuggable"].to_string()));
             }
@@ -852,6 +855,7 @@ impl Names<'_> {
         // What goes into the APK.
         let p = &a["packaging"];
         if kind == "androidApplication" {
+            f.extend(quoted(p, "ndk").map(|v| Fact::one("packaging.nativeLibraries.ndk", v)));
             for (name, path) in [("noCompress", "noCompress"), ("locales", "locales"), ("abiFilters", "nativeLibraries.abiFilters")] {
                 f.extend(list(p, name).filter_map(Json::as_str).map(|x| Fact::of(format!("packaging.{path}"), quote(x))));
             }
@@ -860,7 +864,7 @@ impl Names<'_> {
             let more = list(p, key).filter_map(Json::as_str).filter(|x| !own.contains(x));
             f.extend(more.map(|x| Fact::of(format!("packaging.resources.{to}"), quote(x))));
         }
-        for (key, to) in [("jniExcludes", "exclude"), ("jniPickFirsts", "pickFirst")] {
+        for (key, to) in [("jniExcludes", "exclude"), ("jniPickFirsts", "pickFirst"), ("keepDebugSymbols", "keepDebugSymbols")] {
             f.extend(list(p, key).filter_map(Json::as_str).map(|x| Fact::of(format!("packaging.nativeLibraries.{to}"), quote(x))));
         }
         if p["legacyJni"] == true {

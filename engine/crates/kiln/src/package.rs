@@ -237,13 +237,27 @@ impl Engine {
         let mut more: Vec<(&str, Vec<u8>)> = vec![]; if !debug { more.push(("META-INF/version-control-info.textproto", self.version_control().into_bytes())); if !bundle { for (n, f) in [("assets/dexopt/baseline.prof", "baseline.prof"), ("assets/dexopt/baseline.profm", "baseline.profm")] { let f = at.join("profile").join(f); if f.is_file() { more.push((n, fs::read(&f).map_err(err(&f))?)); } } } } let facts = if bundle { self.bundle_facts(app)? } else { vec![] }; k.extend(more.iter().chain(&facts).map(|m| hash([m.0.to_string(), blake3::hash(&m.1).to_hex().to_string()]))); if bundle { k.push(format!("{:?}", a.bundle)); }
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
+        let symbols = self.native_symbols(app)?;
+        k.push(symbols.key.clone());
+        if !debug && small && [app].into_iter().chain(mods.iter().copied()).any(|m| m.features.compose.is_some()) {
+            self.notes.lock().unwrap().insert(format!("{}: mapping.txt lacks Compose stack trace metadata", app.path));
+        }
         k.extend([self.hashes.of(&ap)?.to_hex().to_string(), self.min_sdk(app).to_string(), PLUGIN.into(), self.signature(app)?]); let id = hash(&k); let step = format!("{} {}", app.path, if bundle { "bundle" } else { "apk" });
-        self.keyed(&step, id, &[&out], || {
+        let archive = at.join(crate::symbols::ARCHIVE);
+        let mut outputs = vec![out.as_path()];
+        if !bundle && self.rec(&step).is_some_and(|r| r.gives.iter().any(|s| s == crate::symbols::ARCHIVE)) {
+            outputs.push(archive.as_path());
+        }
+        self.keyed(&step, id, &outputs, || {
             self.keyed(&format!("{} duplicates", app.path), hash(libs.iter().map(|l| self.sum(l)).chain([self.hashes.of(&rj)?.to_hex().to_string()])), &[], || {
                 let l = android(kiln_android::par_map(&classes, self.threads, |j| dupclasses::class_list(j)))?; let n: Vec<String> = classes.iter().map(|c| s(c)).collect(); android(dupclasses::check(&n.iter().map(String::as_str).zip(l.iter().map(Vec::as_slice)).collect::<Vec<_>>()))?; Ok(vec![])
             })?;
             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
-            let n = android(native::merge(&natives, &nr, &native::Options { abis: &pk.abi_filters, compressed: pk.compress_native, threads: self.threads }))?; self.notes.lock().unwrap().extend(n.warnings);
+            let mut n = android(native::merge(&natives, &nr, &native::Options { abis: &pk.abi_filters, compressed: pk.compress_native, threads: self.threads }))?;
+            let native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
+            if !debug && app.features.crashlytics.is_some() && !n.entries.is_empty() {
+                n.warnings.push(format!("{}: Kiln does not upload native symbols to Crashlytics", app.path));
+            }
             let mut e = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut e { x.stored |= kiln_android::packaging::is_stored(&x.name, &pk.no_compress); } } // R8 packs all of them.
             if small { if let Some(f) = &rest { e.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: kiln_android::packaging::is_stored(&x.name, &pk.no_compress), ..x })); } } else { e.extend(self.merged_java(app, &java)?); }
             e.extend(n.entries); e.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(PLUGIN); e.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
@@ -252,13 +266,23 @@ impl Engine {
             e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!self.unsigned(app)).then(|| self.signer(app)).transpose()?;
             if bundle {
                 let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::base(e))?; e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, pk.compress_native, &pk.no_compress)), stored: false });
+                for (name, data) in native_debug {
+                    e.push(Entry { name: format!("BUNDLE-METADATA/com.android.tools.build.debugsymbols/{name}"), source: Source::Bytes(data), stored: false });
+                }
                 for (n, b) in facts { e.push(Entry { name: format!("BUNDLE-METADATA/{n}"), source: Source::Bytes(b), stored: false }); }
                 let alias = if signer.is_some() { self.key(app)?.map_or(sign::DEBUG_ALIAS.into(), |k| k.2) } else { String::new() };
-                android(bundle::write(&out, e, signer.as_ref().map(|s| (s, alias.as_str())), self.threads))?; return Ok(vec![]);
+                android(bundle::write(&out, e, signer.as_ref().map(|s| (s, alias.as_str())), self.threads))?; return Ok(n.warnings);
+            }
+            if native_debug.is_empty() { remove(&archive)?; } else {
+                put(&archive, &android(kiln_android::zip::stored(&native_debug))?)?;
+                n.warnings.push(crate::symbols::ARCHIVE.into());
             }
             let state = at.join("apk-state");
-            android(apk::write(&out, e, &apk::Options { signer: signer.as_ref(), min_sdk: self.min_sdk(app) as u32, level: if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL }, threads: self.threads, state: Some(&state) }))?; Ok(vec![])
+            android(apk::write(&out, e, &apk::Options { signer: signer.as_ref(), min_sdk: self.min_sdk(app) as u32, level: if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL }, threads: self.threads, state: Some(&state) }))?; Ok(n.warnings)
         })?;
+        if let Some(rec) = self.rec(&step) {
+            self.notes.lock().unwrap().extend(rec.gives.into_iter().filter(|s| s != crate::symbols::ARCHIVE));
+        }
         Ok(())
     }
     /// The keystore of this variant with its password, the alias, and the password of the key. None: the debug key that Android's tools share.
