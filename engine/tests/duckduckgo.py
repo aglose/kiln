@@ -2,59 +2,64 @@
 import argparse
 import json
 from pathlib import Path
-import subprocess
-import time
+
+from import_ci import import_variant, refused
 
 
-def refused(root, *command):
-    process = subprocess.run(["kiln", *command, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
-    data = json.loads(process.stdout)
-    if process.returncode != 1 or data["ok"]:
-        raise AssertionError(f"Expected {command[0]} to refuse, got exit {process.returncode}")
-    return [e["message"] for e in data["errors"]]
+# Ordered application compile/runtime counts and instrumentation compile/runtime counts.
+GRAPHS = {
+    "playDebug": (343, 410, 372, 131),
+    "playRelease": (329, 393, 0, 0),
+    "fdroidRelease": (329, 373, 0, 0),
+    "internalDebug": (361, 434, 390, 131),
+}
 
 
-def import_play_debug(root):
-    # A throttled Gradle download fails before Kiln writes the import.
-    # Reuse completed downloads, but never retry a comparison failure.
-    for delay in (60, 120, None):
-        messages = refused(root, "import", "--variant", "playDebug")
-        if (delay is None or not messages or not messages[0].startswith("Gradle failed,")
-                or not any("Received status code 429" in m for m in messages)):
-            return messages
-        print(f"Gradle dependency download rate limited. Retrying in {delay}s.", flush=True)
-        time.sleep(delay)
+def compare(root, variant, messages, advice):
+    # The internal app reaches the task through its own dependency graph.
+    owner = ":app" if variant == "internalDebug" else ":privacy-config-internal"
+    expected = {
+        f"- {owner}: Kiln cannot verify Gradle's added actions on :privacy-config-internal:copyConfigPatches",
+        f"- {owner}: Kiln cannot verify Gradle's task :privacy-config-internal:copyConfigPatches wired to :privacy-config-internal:preBuild",
+        "- :privacy-config-internal: Gradle adds a source or generated directory that Kiln does not supply: privacy-config/privacy-config-internal/build/generated/assets/configPatches",
+    }
+    if (len(messages) != len(expected) + 2 or set(messages[1:-1]) != expected
+            or messages[0] != "Kiln would build something else than Gradle here:"
+            or not messages[-1].startswith("Say it in the build files")):
+        raise AssertionError("Unexpected import result\n" + "\n".join(messages[:12])[:2400])
+    assert sorted(note.split()[0] for note in advice) == ["Fulladle", "refreshVersions"], advice
+    model = json.loads((root / ".kiln/gradle.json").read_text())
+    assert model["variant"] == variant and len(model["modules"]) == 206
+    app = next(m for m in model["modules"] if m["path"] == ":app")
+    assert app["variant"] == variant and app["agp"] == "9.5.3"
+    lock = (root / "kiln.lock").read_text()
+    assert "com.android.tools.build:aapt2:9.5.3-16666295:" in lock
+    assert "com.android.tools.build:manifest-merger:32.5.3 " in lock
+    compile_count, runtime_count, device_compile, device_runtime = GRAPHS[variant]
+    for kind, count in [("compile", compile_count), ("runtime", runtime_count)]:
+        ranked = sorted(app[kind], key=lambda entry: entry["rank"])
+        gradle = [entry.get("module") or entry["lib"] for entry in ranked]
+        section = lock.split(f"[{kind} :app {variant}]\n")[1].split("\n[")[0]
+        kiln = [line.split("#")[0] for line in section.strip().splitlines()]
+        assert len(gradle) == count and kiln == gradle, f"{variant} {kind} graph changed"
+    assert len(app.get("deviceCompile") or []) == device_compile
+    assert len(app.get("deviceRuntime") or []) == device_runtime
+    assert "last import did not pass" in refused(root, "build", "--offline", "--locked")[0]
+    print(f"{variant} matched {compile_count} compile and {runtime_count} runtime entries in order. "
+          f"{len(expected)} known asset diagnostics blocked the build.")
 
 
-def check(root):
+def check(root, variant):
     if (root / "kiln.xdl").exists() or (root / ".kiln").exists():
         raise ValueError("Use a fresh disposable checkout")
-    messages = import_play_debug(root)
-    # This is a comparison test. Resolver failures and new gaps must fail CI.
-    expected = {
-        "- :privacy-config-internal: Kiln cannot verify Gradle's added actions on :privacy-config-internal:copyConfigPatches",
-        "- :privacy-config-internal: Kiln cannot verify Gradle's task :privacy-config-internal:copyConfigPatches wired to :privacy-config-internal:preBuild",
-        "- :privacy-config-internal: Gradle adds a source or generated directory that Kiln does not supply: privacy-config/privacy-config-internal/build/generated/assets/configPatches",
-        "- Kiln follows version 9.3.2 of the Android plugin, and the project uses 9.5.3",
-        "- the plugin FulladlePlugin (:): Kiln does not know what it does",
-        "- the plugin RefreshVersionsCorePlugin (:): Kiln does not know what it does",
-    }
-    if len(messages) != len(expected) + 2 or set(messages[1:-1]) != expected:
-        raise AssertionError("Unexpected import result\n" + "\n".join(messages[:12])[:2400])
-    model = json.loads((root / ".kiln/gradle.json").read_text())
-    assert model["variant"] == "playDebug" and len(model["modules"]) == 206
-    app = next(m for m in model["modules"] if m["path"] == ":app")
-    ranked = sorted(app["runtime"], key=lambda entry: entry["rank"])
-    gradle = [entry.get("module") or entry["lib"] for entry in ranked]
-    section = (root / "kiln.lock").read_text().split("[runtime :app playDebug]\n")[1].split("\n[")[0]
-    kiln = [line.split("#")[0] for line in section.strip().splitlines()]
-    assert len(gradle) == 410 and kiln == gradle, "DuckDuckGo runtime graph changed"
-    assert len(app["deviceCompile"]) == 372 and len(app["deviceRuntime"]) == 131
-    assert "last import did not pass" in refused(root, "build", "--offline", "--locked")[0]
-    print("206 modules, 410 ordered runtime entries, six known diagnostics, build blocked")
+    advice = []
+    messages = import_variant(root, variant, advice)
+    compare(root, variant, messages, advice)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
-    check(parser.parse_args().project.resolve())
+    parser.add_argument("--variant", choices=GRAPHS, default="playDebug")
+    args = parser.parse_args()
+    check(args.project.resolve(), args.variant)
