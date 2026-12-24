@@ -216,6 +216,9 @@ fn variant_inputs_survive_import() {
     a["flavors"][0]["runnerArguments"] = json!({"flag":"custom"});
     a["flavors"][0]["targetSdk"] = json!(35);
     a["flavors"][0]["signing"] = json!("debug");
+    a["packaging"]["ndk"] = json!("29.0.14206865");
+    a["packaging"]["keepDebugSymbols"] = json!(["**/libkeep.so"]);
+    a["buildTypes"][1]["debugSymbolLevel"] = json!("FULL");
     a["packaging"]["noCompress"] = json!([".dat"]);
     a["packaging"]["abiFilters"] = json!(["arm64-v8a"]);
     a["packaging"]["locales"] = json!(["fr"]);
@@ -242,6 +245,9 @@ fn variant_inputs_survive_import() {
     assert!(app.lint.check_release_builds && app.lint.xml_report && app.lint.warnings_as_errors);
     assert!(app.dependencies.iter().any(|d| !d.transitive));
     let a = app.android.as_ref().unwrap();
+    assert_eq!(a.packaging.ndk.as_deref(), Some("29.0.14206865"));
+    assert_eq!(a.packaging.keep_debug_symbols, ["**/libkeep.so"]);
+    assert_eq!(a.build_types.iter().find(|b| b.name == "release").unwrap().debug_symbol_level.as_deref(), Some("FULL"));
     assert_eq!(a.packaging.no_compress, [".dat"]);
     assert_eq!(a.packaging.abi_filters, ["arm64-v8a"]);
     assert_eq!(a.packaging.locales, ["fr"]);

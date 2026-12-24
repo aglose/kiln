@@ -214,6 +214,7 @@ def describe = { p ->
         applicationId: attempt { f.applicationId }, targetSdk: attempt { f.targetSdk }, versionCode: attempt { f.versionCode },
         versionName: attempt { f.versionName }, signing: attempt { f.signingConfig?.name }, minSdk: attempt { f.minSdk }, idSuffix: attempt { f.applicationIdSuffix }, nameSuffix: attempt { f.versionNameSuffix }, placeholders: holders(attempt { f.manifestPlaceholders }), keep: attempt { f.proguardFiles*.path }, consumerKeep: attempt { f.consumerProguardFiles*.path }, constants: constants(attempt { f.buildConfigFields })] },
       buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resValues: attempt { b.resValues.collectEntries { k, f -> [k, [f.type, f.value]] } }, placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
+        debugSymbolLevel: attempt { b.ndk.debugSymbolLevel?.toString()?.toUpperCase(Locale.ROOT) },
         unsigned: attempt { app && b.signingConfig == null && a.defaultConfig.signingConfig == null },
         fallbacks: attempt { b.matchingFallbacks.toList() }, keep: attempt { b.proguardFiles*.path }, consumerKeep: attempt { b.consumerProguardFiles*.path }] },
       constants: constants(attempt { a.defaultConfig.buildConfigFields }), keep: attempt { a.defaultConfig.proguardFiles*.path }, consumerKeep: attempt { a.defaultConfig.consumerProguardFiles*.path }, jacoco: attempt { a.testCoverage.jacocoVersion }, selfInstrumenting: attempt { a.experimentalProperties["android.experimental.self-instrumenting"] as boolean },
@@ -228,6 +229,7 @@ def describe = { p ->
         release: attempt { a.lint.checkReleaseBuilds }, warningsAsErrors: attempt { a.lint.warningsAsErrors }, abortOnError: attempt { a.lint.abortOnError },
         disable: attempt { a.lint.disable.toList() }, sarif: attempt { a.lint.sarifReport }, dependencies: attempt { a.lint.checkDependencies }],
       placeholders: holders(attempt { a.defaultConfig.manifestPlaceholders }), packaging: attempt { [
+        ndk: attempt { app ? a.ndkVersion : null }, customNdk: attempt { app && a.ndkPath != null },
         noCompress: attempt { a.androidResources.noCompress.toList() },
         locales: ((attempt { a.androidResources.localeFilters.toList() } ?: []) + (attempt { a.defaultConfig.resourceConfigurations.toList() } ?: [])).unique(),
         abiFilters: attempt { a.defaultConfig.ndk.abiFilters.toList() },
