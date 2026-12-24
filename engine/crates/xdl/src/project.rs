@@ -179,6 +179,7 @@ pub struct Android {
     pub desugaring: Option<Library>,
     pub placeholders: Vec<Placeholder>,
     pub res_values: Vec<Placeholder>,
+    pub generated_assets: Vec<(String, AssetCopy)>,
     /// None: no class `BuildConfig`.
     pub build_config: Option<Vec<Constant>>,
     /// In the order of the file; the first of a dimension is what a command picks when it does not say.
@@ -205,6 +206,17 @@ pub struct Android {
 
 /// What stands in a manifest for `${name}`.
 pub type Placeholder = (String, Given<String>);
+
+/// Deterministic files or folders copied into `assets/` before packaging.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct AssetCopy {
+    pub from: Vec<Given<String>>,
+    pub from_list: Option<Given<String>>,
+    pub into: String,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub flatten: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct Constant {
@@ -243,6 +255,7 @@ pub struct Flavor {
     pub build_config: Vec<Constant>,
     pub placeholders: Vec<Placeholder>,
     pub res_values: Vec<Placeholder>,
+    pub generated_assets: Vec<(String, AssetCopy)>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -263,6 +276,7 @@ pub struct BuildType {
     pub build_config: Vec<Constant>,
     pub placeholders: Vec<Placeholder>,
     pub res_values: Vec<Placeholder>,
+    pub generated_assets: Vec<(String, AssetCopy)>,
     pub fallbacks: Vec<String>,
 }
 
@@ -664,6 +678,13 @@ impl Android {
         let flavors = v.flavors.iter().rev().filter_map(|n| self.flavors.iter().find(|f| &f.name == n));
         self.res_values.iter().chain(flavors.flat_map(|f| &f.res_values))
             .chain(self.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.res_values))
+            .map(|(n, g)| (n.as_str(), g)).collect()
+    }
+
+    pub fn generated_assets_for(&self, v: &Variant) -> std::collections::BTreeMap<&str, &AssetCopy> {
+        let flavors = v.flavors.iter().rev().filter_map(|n| self.flavors.iter().find(|f| &f.name == n));
+        self.generated_assets.iter().chain(flavors.flat_map(|f| &f.generated_assets))
+            .chain(self.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.generated_assets))
             .map(|(n, g)| (n.as_str(), g)).collect()
     }
 
@@ -1491,6 +1512,44 @@ impl<'e, 'a> Build<'e, 'a> {
         self.map(r, field).filter_map(|(name, i)| Some((name, match &i.val { Val::One(_) => Given::Here(text_of(i)?), _ => Given::From(self.source(i)?) }))).collect()
     }
 
+    fn generated_assets(&mut self, r: See<'e, 'a>) -> Vec<(String, AssetCopy)> {
+        let mut out = vec![];
+        for (name, i) in self.map(r, "generatedAssets") {
+            let Val::Rec(rec) = &i.val else { continue };
+            let x = See(rec);
+            if name.is_empty() || name.contains(['/', '\\', '\0']) || matches!(name.as_str(), "." | "..") {
+                self.error(i.at, format!("invalid generatedAssets name '{name}'"), "use a simple name without path separators");
+                continue;
+            }
+            let has_from = self.get(x, "from").is_some();
+            let has_from_list = self.get(x, "fromList").is_some();
+            if !has_from && !has_from_list {
+                self.error(i.at, format!("generatedAssets '{name}' must specify 'from' or 'fromList'"), "add `from [\"...\"]` or `fromList { property \"...\", otherwise \"\" }`");
+                continue;
+            }
+            let from = self.items(x, "from").iter().filter_map(|item| match &item.val {
+                Val::One(_) => Some(Given::Here(text_of(item)?)),
+                _ => Some(Given::From(self.source(item)?)),
+            }).collect();
+            let from_list = self.given_text(x, "fromList");
+            let into = self.text(x, "into").unwrap_or_default();
+            if into.starts_with('/') || into.contains(['\\', '\0']) || into.split('/').any(|p| p == ".." || p == ".") {
+                let at = self.get(x, "into").map_or(i.at, |f| f.at);
+                self.error(at, format!("generatedAssets '{name}' has invalid 'into' path '{into}'"), "use a relative folder inside assets/ without '..'");
+                continue;
+            }
+            let include = self.texts(x, "include");
+            let exclude = self.texts(x, "exclude");
+            if include.iter().chain(&exclude).any(|p| p.is_empty() || p.contains('\0')) {
+                self.error(i.at, format!("generatedAssets '{name}' has an empty or invalid glob pattern"), "");
+                continue;
+            }
+            let flatten = self.flag(x, "flatten");
+            out.push((name, AssetCopy { from, from_list, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
+        }
+        out
+    }
+
     fn constants(&mut self, r: See<'e, 'a>) -> Vec<Constant> {
         let mut out = vec![];
         for (name, i) in self.map(r, "buildConfig") {
@@ -1533,6 +1592,7 @@ impl<'e, 'a> Build<'e, 'a> {
             desugaring: self.desugaring(r),
             placeholders: self.placeholders(r),
             res_values: self.text_map(r, "resValues"),
+            generated_assets: self.generated_assets(r),
             build_config: self.get(r, "buildConfig").is_some().then(|| self.constants(r)),
             ..Android::default()
         };
@@ -1561,6 +1621,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 build_config: self.constants(f),
                 placeholders: self.placeholders(f),
                 res_values: self.text_map(f, "resValues"),
+                generated_assets: self.generated_assets(f),
                 keep_rules: self.items(f, "keepRules").iter().filter_map(keep_rules).collect(),
                 consumer_keep_rules: self.texts(f, "consumerKeepRules"),
                 name,
@@ -1723,6 +1784,10 @@ impl<'e, 'a> Build<'e, 'a> {
                     for p in self.text_map(x, "resValues") {
                         b.res_values.retain(|o| o.0 != p.0);
                         b.res_values.push(p);
+                    }
+                    for g in self.generated_assets(x) {
+                        b.generated_assets.retain(|o| o.0 != g.0);
+                        b.generated_assets.push(g);
                     }
                     for p in self.placeholders(x) {
                         b.placeholders.retain(|o| o.0 != p.0);

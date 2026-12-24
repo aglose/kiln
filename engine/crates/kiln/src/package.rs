@@ -138,9 +138,122 @@ impl Engine {
         let mut own = vec![]; for x in mods { if let Some(y) = &x.android { own.push((y.namespace.clone(), self.table(x)?)); } }
         for l in libs { if let Some(y) = &self.library(l)?.1 { own.push((y.package.clone(), Arc::new(y.r_txt.as_ref().map_or(Ok(Table::default()), |p| android(Table::read_names(p)))?))); } } Ok(own)
     }
+    /// Whether this module declares generated assets for the selected variant or still has stale outputs to clean.
+    pub fn has_generated_assets(&self, m: &Module) -> bool {
+        if m.tests.is_some() || crate::instrument::target(m).is_some() { return false; }
+        m.android.as_ref().is_some_and(|a| !a.generated_assets_for(&self.variant(m)).is_empty())
+            || self.at(&m.path).join("generated-assets").exists()
+    }
+
+    fn resolve_asset_sources(&self, m: &Module, rule: &kiln_xdl::project::AssetCopy) -> Res<Vec<PathBuf>> {
+        let base = self.p.root.join(&m.dir);
+        let resolve = |raw: &str| {
+            let p = Path::new(raw);
+            if p.is_absolute() { crate::files::plain(p) } else { crate::files::plain(&base.join(p)) }
+        };
+        let mut out = vec![];
+        for entry in &rule.from {
+            let text = self.p.outside.text(entry)?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{}: generatedAssets `from` contains an empty path", m.path));
+            }
+            out.push(resolve(trimmed));
+        }
+        if let Some(list) = &rule.from_list {
+            let text = self.p.outside.text(list)?;
+            for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(resolve(part));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Deterministically copies declared generated asset inputs into `.kiln/<variant>/<module>/generated-assets`.
+    pub fn generated_assets(&self, m: &Module) -> Res {
+        if m.tests.is_some() || crate::instrument::target(m).is_some() { return Ok(()); }
+        let step = format!("{} assets", m.path);
+        let at = self.at(&m.path).join("generated-assets");
+        let rules = self.a(m)?.generated_assets_for(&self.variant(m));
+        if rules.is_empty() {
+            if at.exists() {
+                let t = Instant::now();
+                self.forget(&step)?;
+                remove(&at)?;
+                self.worked(&step, t, "removed generated assets");
+            }
+            return Ok(());
+        }
+        let mut all_planned: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut normalized: BTreeMap<String, PathBuf> = BTreeMap::new();
+        let mut key_parts: Vec<String> = vec![];
+        for (name, rule) in &rules {
+            let sources = self.resolve_asset_sources(m, rule)?;
+            key_parts.push(format!("rule:{name}:into={}:flatten={}:inc={:?}:exc={:?}", rule.into, rule.flatten, rule.include, rule.exclude));
+            let spec = assets::CopySpec {
+                sources,
+                into: rule.into.clone(),
+                include: rule.include.clone(),
+                exclude: rule.exclude.clone(),
+                flatten: rule.flatten,
+            };
+            let planned = android(assets::plan_copy(&spec))?;
+            for (dest, src) in planned {
+                let norm = dest.strip_suffix(".gz").unwrap_or(&dest).to_string();
+                if let Some(prev) = normalized.insert(norm, src.clone()) {
+                    return Err(format!("{}: duplicate generated asset '{dest}' from {} and {}", m.path, prev.display(), src.display()));
+                }
+                key_parts.push(format!("{dest}={}", s(&src)));
+                all_planned.insert(dest, src);
+            }
+        }
+        let mut files = BTreeMap::new();
+        for src in all_planned.values() {
+            files.insert(s(src), self.hashes.of(src)?.to_hex()[..32].to_string());
+        }
+        let r = Rec { key: hash(key_parts), files, gives: all_planned.keys().cloned().collect(), ..Default::default() };
+        let outputs_ok = if all_planned.is_empty() {
+            !at.exists()
+        } else {
+            at.is_dir() && list(&at, &|_| true).len() == all_planned.len() && all_planned.keys().all(|rel| at.join(rel).is_file())
+        };
+        let old = self.rec(&step).filter(|o| o.key == r.key && outputs_ok);
+        if old.as_ref().is_some_and(|o| o.files == r.files) {
+            return Ok(());
+        }
+        let why = self.why(old.as_ref(), &r);
+        let t = Instant::now();
+        self.forget(&step)?;
+        android(assets::stage_copy(&at, &all_planned))?;
+        self.done(&step, r);
+        self.worked(&step, t, why);
+        Ok(())
+    }
+
+    fn generated_asset_dir(&self, m: &Module) -> Res<Option<PathBuf>> {
+        if m.android.is_none() || m.tests.is_some() || crate::instrument::target(m).is_some() { return Ok(None); }
+        if self.has_generated_assets(m) {
+            self.generated_assets(m)?;
+        }
+        let d = self.at(&m.path).join("generated-assets");
+        Ok(d.is_dir().then_some(d))
+    }
+
     /// The folders with the assets of an application or of tests, the strongest last.
     pub fn asset_layers(&self, m: &Module) -> Res<Vec<PathBuf>> {
-        let mut l = vec![]; for n in self.libs("manifests", m).iter().rev() { if !n.starts_with(':') { l.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone())); } else { l.extend(self.folders(self.module(n)?, "assets")); } } l.extend(self.folders(m, "assets")); Ok(l)
+        let mut l = vec![];
+        for n in self.libs("manifests", m).iter().rev() {
+            if !n.starts_with(':') {
+                l.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone()));
+            } else {
+                let dep = self.module(n)?;
+                l.extend(self.folders(dep, "assets"));
+                l.extend(self.generated_asset_dir(dep)?);
+            }
+        }
+        l.extend(self.folders(m, "assets"));
+        l.extend(self.generated_asset_dir(m)?);
+        Ok(l)
     }
 
     pub fn measured(&self, app: &Module) -> bool { crate::lock::agent(app, &self.v.build_type).is_some() }
@@ -245,7 +358,7 @@ impl Engine {
         } else { self.release_dex(app)? };
         let layers = self.asset_layers(app)?; let rest = small.then(|| at.join("r8/java.jar")).filter(|f| f.is_file()); if let Some(f) = &rest { k.push(self.hashes.of(f)?.to_hex().to_string()); }
         let mut more: Vec<(&str, Vec<u8>)> = vec![]; if !debug { more.push(("META-INF/version-control-info.textproto", self.version_control().into_bytes())); if !bundle { for (n, f) in [("assets/dexopt/baseline.prof", "baseline.prof"), ("assets/dexopt/baseline.profm", "baseline.profm")] { let f = at.join("profile").join(f); if f.is_file() { more.push((n, fs::read(&f).map_err(err(&f))?)); } } } } let facts = if bundle { self.bundle_facts(app)? } else { vec![] }; k.extend(more.iter().chain(&facts).map(|m| hash([m.0.to_string(), blake3::hash(&m.1).to_hex().to_string()]))); if bundle { k.push(format!("{:?}", a.bundle)); }
-        for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
+        for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) || d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
         let abis = a.abis_for(&self.variant(app));
         k.push(format!("abis {abis:?}"));
@@ -416,3 +529,97 @@ impl Engine {
 /// What Android's build leaves out of every application unless the build file says otherwise.
 const DEFAULT_EXCLUDES: &[&str] = &["/META-INF/LICENSE", "/META-INF/LICENSE.txt", "/META-INF/MANIFEST.MF", "/META-INF/**/MANIFEST.MF", "/META-INF/NOTICE", "/META-INF/NOTICE.txt", "/META-INF/*.DSA", "/META-INF/*.EC", "/META-INF/*.SF", "/META-INF/*.RSA", "/META-INF/maven/**", "/META-INF/proguard/*", "/META-INF/com.android.tools/**",
     "/NOTICE", "/NOTICE.txt", "/LICENSE.txt", "/LICENSE", "**/.svn/**", "**/CVS/**", "**/SCCS/**", "**/.*/**", "**/.*", "**/*~", "**/thumbs.db", "**/picasa.ini", "**/about.html", "**/package.html", "**/overview.html", "**/protobuf.meta", "**/_*", "**/_*/**", "**/*.kotlin_metadata"];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{files::{unique, write, Store}, lock::Lock};
+
+    fn open_engine(root: &Path, props: &[(String, String)]) -> Engine {
+        let p = kiln_xdl::load(root, props).unwrap_or_else(|e| panic!("{e:?}"));
+        let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
+        let store = Arc::new(Store::open());
+        Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn generated_assets_step_tracks_edits_reverts_and_collisions() {
+        let root = std::env::temp_dir().join(format!("kiln-gen-assets-{}", unique()));
+        let w = |f: &str, b: &[u8]| write(&root.join(f), b).unwrap();
+        w("kiln.xdl", b"project {\n  name \"assets-test\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        w("app/kiln.xdl", br#"androidApplication {
+  applicationId "a.b"
+  versionCode 1
+  versionName "1"
+  namespace "a.b"
+  compileSdk 36
+  minSdk 24
+  generatedAssets [
+    configPatches: { fromList { property "config_patches", otherwise "" } },
+  ]
+}
+"#);
+        w("app/src/main/assets/static.txt", b"static");
+        w("app/patches/first.json", b"{\"v\":1}\n");
+        w("app/patches/second.json", b"{\"v\":2}\n");
+
+        let props = vec![("config_patches".into(), "patches/second.json,patches/first.json".into())];
+        let e = open_engine(&root, &props);
+        let app = e.module(":app").unwrap();
+        assert!(e.has_generated_assets(app));
+        e.generated_assets(app).unwrap();
+        assert!(e.ran.lock().unwrap().contains_key(":app assets"));
+        let out = e.at(":app").join("generated-assets");
+        assert_eq!(fs::read(out.join("first.json")).unwrap(), b"{\"v\":1}\n");
+        assert_eq!(fs::read(out.join("second.json")).unwrap(), b"{\"v\":2}\n");
+
+        // Unchanged run skips the step completely.
+        e.ran.lock().unwrap().clear();
+        e.generated_assets(app).unwrap();
+        assert!(e.ran.lock().unwrap().is_empty());
+
+        // Editing an input file re-runs and updates staged bytes; reverting restores them.
+        w("app/patches/second.json", b"{\"v\":42}\n");
+        e.hashes.fresh();
+        e.ran.lock().unwrap().clear();
+        e.generated_assets(app).unwrap();
+        assert!(e.ran.lock().unwrap().contains_key(":app assets"));
+        assert_eq!(fs::read(out.join("second.json")).unwrap(), b"{\"v\":42}\n");
+
+        w("app/patches/second.json", b"{\"v\":2}\n");
+        e.hashes.fresh();
+        e.ran.lock().unwrap().clear();
+        e.generated_assets(app).unwrap();
+        assert!(e.ran.lock().unwrap().contains_key(":app assets"));
+        assert_eq!(fs::read(out.join("second.json")).unwrap(), b"{\"v\":2}\n");
+
+        // Stray files inside the generated-assets directory are detected and cleaned.
+        write(&out.join("rogue.json"), b"rogue").unwrap();
+        e.ran.lock().unwrap().clear();
+        e.generated_assets(app).unwrap();
+        assert!(e.ran.lock().unwrap().contains_key(":app assets"));
+        assert!(!out.join("rogue.json").exists());
+
+        // asset_layers exposes both static assets and generated assets in order.
+        let layers = e.asset_layers(app).unwrap();
+        assert_eq!(layers.len(), 2);
+        assert!(layers[0].ends_with("src/main/assets") && layers[1] == out);
+
+        // Clearing config_patches removes the generated-assets directory cleanly.
+        e.save().unwrap();
+        let e2 = open_engine(&root, &[]);
+        e2.generated_assets(e2.module(":app").unwrap()).unwrap();
+        assert!(!e2.at(":app").join("generated-assets").exists());
+
+        // Duplicate destination filenames across two paths are refused.
+        w("app/dup/second.json", b"dup");
+        let e3 = open_engine(&root, &[("config_patches".into(), "patches/second.json,dup/second.json".into())]);
+        assert!(e3.generated_assets(e3.module(":app").unwrap()).unwrap_err().contains("duplicate generated asset"));
+
+        // Missing source files are refused instead of silently skipped.
+        let e4 = open_engine(&root, &[("config_patches".into(), "patches/missing.json".into())]);
+        assert!(e4.generated_assets(e4.module(":app").unwrap()).unwrap_err().contains("missing generated asset"));
+
+        remove(&root).unwrap();
+    }
+}

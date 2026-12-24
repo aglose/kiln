@@ -176,3 +176,62 @@ fn layers_assets() {
     d.file("app/data.bin", "clash");
     assert!(assets::merge(&layers, &[]).unwrap_err().0.contains("have the same name in the app"));
 }
+
+#[test]
+fn deterministic_generated_asset_copy_and_staging() {
+    let d = Dir::new();
+    d.file("patches/second.json", "{\"value\":2}\n");
+    d.file("patches/first.json", "{\"value\":1}\n");
+    d.file("tree/keep/a.json", "a");
+    d.file("tree/skip/b.json", "b");
+    d.file("tree/keep/notes.txt", "txt");
+    d.file("dup/second.json", "dup");
+
+    let spec = assets::CopySpec {
+        sources: vec![d.join("patches/second.json"), d.join("patches/first.json")],
+        into: "cfg".into(),
+        include: vec![],
+        exclude: vec![],
+        flatten: false,
+    };
+    let planned = assets::plan_copy(&spec).unwrap();
+    let keys: Vec<_> = planned.keys().map(String::as_str).collect();
+    assert_eq!(keys, ["cfg/first.json", "cfg/second.json"]);
+
+    let staged = d.join("out");
+    d.file("out/stale/old.json", "stale");
+    assets::stage_copy(&staged, &planned).unwrap();
+    assert!(!d.join("out/stale").exists());
+    let merged = assets::merge(&[staged.clone()], &[]).unwrap();
+    assert_eq!(texts(&merged), pairs(&[("assets/cfg/first.json", "{\"value\":1}\n"), ("assets/cfg/second.json", "{\"value\":2}\n")]));
+
+    // Updating a file and staging again matches a clean staging directory byte for byte.
+    d.file("patches/second.json", "{\"value\":42}\n");
+    assets::stage_copy(&staged, &planned).unwrap();
+    let clean = d.join("clean");
+    assets::stage_copy(&clean, &planned).unwrap();
+    assert_eq!(texts(&assets::merge(&[staged.clone()], &[]).unwrap()), texts(&assets::merge(&[clean], &[]).unwrap()));
+
+    // Directory filtering + flatten.
+    let tree_spec = assets::CopySpec {
+        sources: vec![d.join("tree")],
+        into: String::new(),
+        include: vec!["**/*.json".into()],
+        exclude: vec!["skip/**".into()],
+        flatten: true,
+    };
+    let tree_plan = assets::plan_copy(&tree_spec).unwrap();
+    assert_eq!(tree_plan.keys().map(String::as_str).collect::<Vec<_>>(), ["a.json"]);
+
+    // Empty plan cleans the destination folder completely.
+    assets::stage_copy(&staged, &std::collections::BTreeMap::new()).unwrap();
+    assert!(!staged.exists());
+
+    // Duplicate outputs, missing inputs, and path traversal are refused loudly.
+    let dup = assets::CopySpec { sources: vec![d.join("patches/second.json"), d.join("dup/second.json")], ..Default::default() };
+    assert!(assets::plan_copy(&dup).unwrap_err().0.contains("duplicate generated asset"));
+    let missing = assets::CopySpec { sources: vec![d.join("does-not-exist.json")], ..Default::default() };
+    assert!(assets::plan_copy(&missing).unwrap_err().0.contains("missing generated asset input"));
+    let bad_into = assets::CopySpec { sources: vec![d.join("patches/first.json")], into: "../escape".into(), ..Default::default() };
+    assert!(assets::plan_copy(&bad_into).unwrap_err().0.contains("invalid generated asset destination"));
+}

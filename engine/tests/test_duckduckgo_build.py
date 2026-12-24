@@ -1,5 +1,7 @@
-"""The pinned migration must not silently discard a task or generated output."""
+"""Verify the declarative copyConfigPatches migration and multi-module JUnit comparison."""
+from contextlib import redirect_stdout
 import hashlib
+import io
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,8 +17,22 @@ SCRIPT = """def getConfigPatchFiles() {
 android {
     // preserve settings
 }
-tasks.register('copyConfigPatches') { }
+tasks.register('copyConfigPatches') { doLast { } }
 """
+
+
+def write_junit_xml(directory, suites):
+    directory.mkdir(parents=True, exist_ok=True)
+    for classname, cases in suites.items():
+        body = []
+        for item in cases:
+            if isinstance(item, tuple):
+                name, tag = item
+                body.append(f'  <testcase classname="{classname}" name="{name}"><{tag}/></testcase>')
+            else:
+                body.append(f'  <testcase classname="{classname}" name="{item}"/>')
+        xml = f'<testsuite name="{classname}">\n' + "\n".join(body) + "\n</testsuite>\n"
+        (directory / f"TEST-{classname}.xml").write_text(xml, encoding="utf-8")
 
 
 class Migration(unittest.TestCase):
@@ -27,6 +43,7 @@ class Migration(unittest.TestCase):
         self.script = self.module / "build.gradle"
         self.script.write_text(SCRIPT)
         self.assets = self.module / "src/main/assets"
+        self.patches = self.module / fixture.PATCH_DIR
         self.output = self.module / "build/generated/assets/configPatches"
         digest = patch.object(fixture, "SCRIPT_SHA", hashlib.sha256(SCRIPT.encode()).hexdigest())
         digest.start()
@@ -35,17 +52,25 @@ class Migration(unittest.TestCase):
     def test_disabled(self):
         fixture.snapshot(self.module, {})
         self.assertFalse(self.assets.exists())
-        self.assertIn("preserve settings", self.script.read_text())
-        self.assertNotIn("tasks.register", self.script.read_text())
+        self.assertFalse(self.patches.exists())
+        script = self.script.read_text()
+        self.assertIn("preserve settings", script)
+        self.assertIn("tasks.register('copyConfigPatches', Copy)", script)
+        self.assertIn("from([])", script)
+        self.assertNotIn("doLast", script)
 
-    def test_preserve_order_and_bytes(self):
+    def test_preserve_order_and_bytes_with_declarative_copy(self):
         self.output.mkdir(parents=True)
         for name, content in reversed(list(fixture.PATCHES.items())):
             (self.output / name).write_bytes(content)
         fixture.snapshot(self.module, fixture.PATCHES)
         self.assertFalse(self.output.exists())
-        self.assertEqual({p.name: p.read_bytes() for p in self.assets.iterdir()}, fixture.PATCHES)
+        self.assertFalse(self.assets.exists())
+        self.assertEqual({p.name: p.read_bytes() for p in self.patches.iterdir()}, fixture.PATCHES)
         script = self.script.read_text()
+        self.assertIn("tasks.register('copyConfigPatches', Copy)", script)
+        self.assertIn("android.sourceSets.main.assets.srcDirs +=", script)
+        self.assertNotIn("doLast", script)
         self.assertLess(script.index("second.json"), script.index("first.json"))
 
     def test_changed_task(self):
@@ -64,4 +89,124 @@ class Migration(unittest.TestCase):
         self.assets.mkdir(parents=True)
         with self.assertRaisesRegex(ValueError, "Unexpected"):
             fixture.snapshot(self.module, {"a.json": b"{}"})
+        self.assets.rmdir()
+        self.patches.mkdir(parents=True)
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            fixture.snapshot(self.module, {"a.json": b"{}"})
         self.assertEqual(self.script.read_text(), SCRIPT)
+
+
+class MultiModuleTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_variant_module_selection(self):
+        play = fixture.test_modules("playDebug")
+        internal = fixture.test_modules("internalDebug")
+        self.assertEqual(len(play), 5)
+        self.assertEqual(len(internal), 6)
+        self.assertEqual(internal[:5], play)
+        self.assertEqual(internal[-1][0], ":privacy-config-internal")
+        self.assertEqual(fixture.test_modules("fdroidRelease"), ())
+        self.assertEqual(fixture.test_modules("playRelease"), ())
+        self.assertEqual(
+            fixture.gradle_test_tasks([(":settings-api", "settings/settings-api", 14, "testDebugUnitTest"),
+                                       (":lint-rules", "lint-rules", 10, "test")]),
+            [":settings-api:testDebugUnitTest", ":lint-rules:test"],
+        )
+
+    def test_compare_test_suite_supports_android_and_pure_jvm_modules_with_warm_reuse(self):
+        targets = (
+            (":settings-api", "settings/settings-api", 2, "testDebugUnitTest"),
+            (":pure-jvm", "pure/jvm", 1, "test"),
+        )
+        write_junit_xml(
+            fixture.gradle_results_dir(self.root, "settings/settings-api", "testDebugUnitTest"),
+            {"com.example.SettingsTest": ["first", "second"]},
+        )
+        write_junit_xml(
+            fixture.gradle_results_dir(self.root, "pure/jvm", "test"),
+            {"com.example.JvmTest": ["only"]},
+        )
+        kiln_a = self.root / ".kiln/playDebug/settings-api/xml"
+        kiln_b = self.root / ".kiln/playDebug/pure-jvm/xml"
+        write_junit_xml(kiln_a, {"com.example.SettingsTest": ["second", "first"]})
+        write_junit_xml(kiln_b, {"com.example.JvmTest": ["only"]})
+
+        calls = []
+
+        def fake_kiln(root, variant, *command, env=None):
+            calls.append((variant, command))
+            warm = len(calls) == 2
+            return {
+                "ok": True,
+                "passed": 3,
+                "failed": 0,
+                "skipped": 0,
+                "modules": [
+                    {"module": ":settings-api", "passed": 2, "failed": 0, "skipped": 0,
+                     "same": warm, "xml": str(kiln_a.relative_to(root))},
+                    {"module": ":pure-jvm", "passed": 1, "failed": 0, "skipped": 0,
+                     "same": warm, "xml": str(kiln_b.relative_to(root))},
+                ],
+            }
+
+        log = io.StringIO()
+        with patch.object(fixture, "kiln", side_effect=fake_kiln), redirect_stdout(log):
+            fixture.compare_test_suite(self.root, "playDebug", targets)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][1], ("test", ":settings-api", ":pure-jvm", "--once", "--locked", "--offline"))
+        self.assertIn("All 3 tests across 2 modules", log.getvalue())
+
+    def test_compare_test_suite_rejects_mismatches_missing_modules_and_skipped_cases(self):
+        targets = (
+            (":a", "a", 1, "testDebugUnitTest"),
+            (":b", "b", 1, "test"),
+        )
+        write_junit_xml(fixture.gradle_results_dir(self.root, "a", "testDebugUnitTest"), {"A": ["t1"]})
+        write_junit_xml(fixture.gradle_results_dir(self.root, "b", "test"), {"B": ["t2"]})
+        kiln_a = self.root / ".kiln/a/xml"
+        kiln_b = self.root / ".kiln/b/xml"
+        write_junit_xml(kiln_a, {"A": ["t1"]})
+        write_junit_xml(kiln_b, {"B": ["wrong"]})
+
+        # Mismatched test case name fails.
+        with patch.object(fixture, "kiln", return_value={
+            "ok": True, "passed": 2, "failed": 0, "skipped": 0,
+            "modules": [
+                {"module": ":a", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/a/xml"},
+                {"module": ":b", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/b/xml"},
+            ],
+        }), self.assertRaises(AssertionError):
+            fixture.compare_test_suite(self.root, "playDebug", targets)
+
+        # Missing module in Kiln report fails.
+        write_junit_xml(kiln_b, {"B": ["t2"]})
+        with patch.object(fixture, "kiln", return_value={
+            "ok": True, "passed": 2, "failed": 0, "skipped": 0,
+            "modules": [
+                {"module": ":a", "passed": 2, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/a/xml"},
+            ],
+        }), self.assertRaises(AssertionError):
+            fixture.compare_test_suite(self.root, "playDebug", targets)
+
+        # Warm run that re-executes (same=False) fails.
+        with patch.object(fixture, "kiln", return_value={
+            "ok": True, "passed": 2, "failed": 0, "skipped": 0,
+            "modules": [
+                {"module": ":a", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/a/xml"},
+                {"module": ":b", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/b/xml"},
+            ],
+        }), self.assertRaises(AssertionError):
+            fixture.compare_test_suite(self.root, "playDebug", targets)
+
+        # Skipped test case in XML fails.
+        write_junit_xml(kiln_b, {"B": [("t2", "skipped")]})
+        with self.assertRaises(AssertionError):
+            fixture.passed(kiln_b)
+
+        # Missing XML directory fails instead of returning an empty pass list.
+        with self.assertRaises(AssertionError):
+            fixture.passed(self.root / "no-such-xml")
