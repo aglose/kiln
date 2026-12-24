@@ -130,6 +130,10 @@ impl Engine {
         }
         Ok((f, k))
     }
+    /// Android's plugin keeps the names of parameters for Room's generator, whether the feature `room` or a plain dependency brings it.
+    fn java_args(&self, m: &Module) -> Vec<String> {
+        let mut a = java_args(m); if m.android.is_some() && self.libs("processors", m).iter().any(|l| l.starts_with("androidx.room:room-compiler")) { a.push("-parameters".into()); } a
+    }
     /// Code generators. They run when what they can see changed, not when any line did.
     pub fn ksp(&self, m: &Module) -> Res {
         let step = format!("{} ksp", m.path); let at = self.at(&m.path); let out = at.join("ksp"); let g = at.join("generated");
@@ -138,7 +142,7 @@ impl Engine {
         let mut files = self.hashed(&src, |f| if f.extension().is_some_and(|e| e == "kt") { if let Some(t) = stamp_of(f) { self.hashes.touch(f, t); } Ok(shape::kotlin(&fs::read(f).map_err(err(f))?).to_hex()[..32].to_string()) } else { self.content(f) })?;
         let version = self.p.kotlin_version.rsplit_once('.').map_or(self.p.kotlin_version.as_str(), |v| v.0); let dir = self.p.root.join(&m.dir); let mut q = Msg::step("ksp"); let mut schemas = None;
         for f in src.iter().filter(|f| f.extension().is_some_and(|e| e == "kt")) { q = q.with("source", s(f)); }
-        let roots: Vec<PathBuf> = ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).chain([g.join("java"), g.join("proto-java")].into_iter().filter(|d| d.is_dir())).collect();
+        let roots: Vec<PathBuf> = ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).chain([g.join("java"), g.join("binding"), g.join("proto-java")].into_iter().filter(|d| d.is_dir())).collect();
         for r in roots.iter().filter(|r| src.iter().any(|f| f.starts_with(r))) { q = q.with("java-root", s(r)); }
         let mut o: Vec<(String, String)> = m.processor_options.clone();
         if let Some(r) = &m.features.room { o.push(("room.generateKotlin".into(), r.generate_kotlin.to_string())); if let Some(d) = &r.schema_directory { let (from, to) = (dir.join(d), at.join("schemas")); o.push(("room.internal.schemaInput".into(), s(&from))); o.push(("room.internal.schemaOutput".into(), s(&to))); schemas = Some((from, to)); } }
@@ -195,6 +199,8 @@ impl Engine {
         let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).cloned().chain([c.key.clone(), self.tool_sum("kotlin")]));
         let snaps: Vec<String> = c.jars.iter().map(|j| match c.saw.iter().position(|x| self.at_of(&x.0) == *j) { Some(i) => Ok(c.saw[i].1.snap.clone()), None => self.library_snapshot(j).map(|p| s(&p)) }).collect::<Res<_>>()?;
         let mut r = Rec { key, files, saw: c.saw.clone(), compiled: snaps, gives: vec![] }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        // A process for one build leaves out Kotlin's own caches the first time: they cost time and are of use only if this folder stays and the module changes again.
+        let (ic, stays) = (at.join("ic"), crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)); let caches = stays || old.is_some(); let known = old.is_some() && ic.is_dir();
         let (mut modified, mut removed) = (vec![], vec![]);
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
@@ -209,7 +215,8 @@ impl Engine {
         let mut q = Msg([("step".to_string(), "kotlin".to_string())].into_iter().chain(q.0).collect());
         for (k, l) in [("plugin", &own), ("plugin-option", &po), ("arg", &a), ("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
-        q = q.with("out", s(&out)).with("ic", s(&at.join("ic"))).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if old.is_some() { "known" } else { "unknown" }).with("libs-same", same.to_string());
+        if caches { q = q.with("ic", s(&ic)); } else { remove(&ic)?; }
+        q = q.with("out", s(&out)).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if known { "known" } else { "unknown" }).with("libs-same", same.to_string());
         // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
         fs::create_dir_all(&at).map_err(err(&at))?; fs::write(&busy, b"").map_err(err(&busy))?; let e = self.call(q); self.new_names(&m.path);
         if e.is_ok() || self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; } e?;
@@ -222,7 +229,7 @@ impl Engine {
         let hand: Vec<PathBuf> = self.written(m).into_iter().filter(is_java).collect(); let mut src = hand.clone(); for d in [at.join("generated"), at.join("ksp")] { src.extend(list(&d, &|n| n.ends_with(".java"))); }
         if src.is_empty() { if self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let mut c = self.class_path(m, "compile")?; let id = format!("{} kotlin", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join("kotlin")); c.saw.push((id, v)); }
-        let a = java_args(m); let mut r = Rec { key: hash(a.iter().cloned().chain([c.key.clone()])), files: self.hashed(&src, |f| self.content(f))?, saw: c.saw.clone(), ..Default::default() };
+        let a = self.java_args(m); let mut r = Rec { key: hash(a.iter().cloned().chain([c.key.clone()])), files: self.hashed(&src, |f| self.content(f))?, saw: c.saw.clone(), ..Default::default() };
         let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir()) {
             if old.saw == r.saw { return Ok(()); }
             let cs = self.changed_classes(&old.saw, &r.saw)?; let mut go = !hand.is_empty() && !cs.is_empty();
@@ -237,7 +244,7 @@ impl Engine {
     pub fn hilt(&self, m: &Module) -> Res {
         let step = format!("{} hilt", m.path); let at = self.at(&m.path); let (out, src) = (at.join("hilt"), at.join("hilt-source")); let mut c = self.class_path(m, "runtime")?;
         for part in ["kotlin", "javac"] { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join(part)); c.saw.push((id, v)); } }
-        let mut a = java_args(m); if !a.contains(&"-parameters".to_string()) { a.push("-parameters".into()); } a.extend(hilt_options(m).filter(|o| !o.0.ends_with("projectType")).map(|(k, v)| format!("-A{k}={v}")));
+        let mut a = self.java_args(m); if !a.contains(&"-parameters".to_string()) { a.push("-parameters".into()); } a.extend(hilt_options(m).filter(|o| !o.0.ends_with("projectType")).map(|(k, v)| format!("-A{k}={v}")));
         // Most modules have tests that never ask Hilt for a component.
         if m.tests.is_some() && !self.own(m, &["kotlin", "javac"])?.iter().any(|c| c.keys().any(|n| n.starts_with(HILT[1]))) { if out.exists() { self.forget(&step)?; for d in [&out, &src, &at.join("hilt-generated")] { remove(d)?; } } return Ok(()); }
         // The component of the application is on the class path of its tests, and tells Hilt that it is done.
@@ -280,7 +287,7 @@ fn name(m: &Module) -> String { let n = |p: &str| p.rsplit(':').next().unwrap_or
 fn jvm(m: &Module) -> String { if m.java <= 8 { format!("1.{}", m.java) } else { m.java.to_string() } }
 fn java_args(m: &Module) -> Vec<String> {
     let v = m.java.to_string(); let mut a: Vec<String> = ["-source", &v, "-target", &v, "-encoding", "UTF-8", "-g", "-nowarn"].iter().map(|x| x.to_string()).collect();
-    if m.android.is_some() { a.push("-XDstringConcat=inline".into()); } if m.features.room.is_some() { a.push("-parameters".into()); } a
+    if m.android.is_some() { a.push("-XDstringConcat=inline".into()); } a
 }
 /// A text as Java writes it.
 pub fn java_text(t: &str) -> String { let mut o = String::from('"'); for c in t.chars() { match c { '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"), '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"), c => o.push(c) } } o.push('"'); o }
