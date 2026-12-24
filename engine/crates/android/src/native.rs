@@ -31,7 +31,6 @@ pub fn merge(inputs: &[Input], rules: &Rules, options: &Options) -> Result<Merge
         by_name.entry(f.name.clone()).or_default().push(f);
     }
     let (mut entries, mut warnings, mut errors) = (Vec::new(), Vec::new(), Vec::new());
-    let mut with_symbols = Vec::new();
     for (name, mut list) in by_name {
         match rules.action(&name) {
             Action::Exclude => continue,
@@ -59,16 +58,7 @@ pub fn merge(inputs: &[Input], rules: &Rules, options: &Options) -> Result<Merge
             warnings.push(format!("{name}: the project's own file {} replaces the one of a library", list[0].place()));
         }
         let source = list.swap_remove(0).source;
-        if has_symbols(&source)? {
-            with_symbols.push(name.clone());
-        }
         entries.push(Entry { name, source, stored: !options.compressed });
-    }
-    if !with_symbols.is_empty() {
-        warnings.push(format!(
-            "these native libraries have a symbol table, which only makes the app larger; Android's build removes it when it finds the NDK: {}",
-            with_symbols.join(", ")
-        ));
     }
     if !errors.is_empty() {
         errors.push("Say in the packaging section of the build file which one to use: jniLibs pickFirsts or excludes.".into());
@@ -78,7 +68,7 @@ pub fn merge(inputs: &[Input], rules: &Rules, options: &Options) -> Result<Merge
 }
 
 /// Whether an ELF file still has a symbol table (a section of type SHT_SYMTAB). Something that is not ELF has none.
-fn has_symbols(source: &Source) -> Result<bool> {
+pub fn has_symbols(source: &Source) -> Result<bool> {
     let read: Box<dyn Fn(u64, usize) -> Option<Vec<u8>>> = match source {
         Source::File(p) => {
             let f = std::fs::File::open(p).map_err(|e| Error::at(p, e))?;

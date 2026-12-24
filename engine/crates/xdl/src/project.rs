@@ -239,6 +239,7 @@ pub struct Flavor {
 
 #[derive(Debug, Default, Clone)]
 pub struct BuildType {
+    pub debug_symbol_level: Option<String>,
     pub consumer_keep_rules: Vec<String>,
     pub name: String,
     pub debuggable: bool,
@@ -283,6 +284,8 @@ pub struct Packaging {
     pub resource_merge: Vec<String>,
     pub native_excludes: Vec<String>,
     pub native_pick_first: Vec<String>,
+    pub ndk: Option<String>,
+    pub keep_debug_symbols: Vec<String>,
     pub compress_native: bool,
     /// Not said: compressed if the app runs on Android 8.1 or older.
     pub compress_dex: Option<bool>,
@@ -1491,6 +1494,8 @@ impl<'e, 'a> Build<'e, 'a> {
                 a.packaging.resource_merge = self.texts(x, "merge");
             }
             if let Some(x) = self.rec(p, "nativeLibraries") {
+                a.packaging.ndk = self.text(x, "ndk");
+                a.packaging.keep_debug_symbols = self.texts(x, "keepDebugSymbols");
                 a.packaging.abi_filters = self.texts(x, "abiFilters");
                 a.packaging.native_excludes = self.texts(x, "exclude");
                 a.packaging.native_pick_first = self.texts(x, "pickFirst");
@@ -1589,6 +1594,12 @@ impl<'e, 'a> Build<'e, 'a> {
                 if let Some(x) = rec {
                     if self.get(x, "debuggable").is_some() {
                         b.debuggable = self.flag(x, "debuggable");
+                    }
+                    if let Some(level) = self.text(x, "debugSymbolLevel") {
+                        if !matches!(level.as_str(), "NONE" | "SYMBOL_TABLE" | "FULL") {
+                            self.error(x.0.at, "unknown native debugSymbolLevel", "use NONE, SYMBOL_TABLE or FULL");
+                        }
+                        b.debug_symbol_level = Some(level);
                     }
                     b.minify = self.switch(x, "minify").or(b.minify);
                     b.shrink_resources = self.switch(x, "shrinkResources").or(b.shrink_resources);

@@ -104,3 +104,53 @@ with TemporaryDirectory() as directory:
     run("build", "fullRelease", *flags)
     run("build", "fullRelease", "--bundle", *flags)
     assert expected == (apk.read_bytes(), bundle.read_bytes())
+
+    # Exercise the NDK when installed. Compare each file with the tool output,
+    # including a library whose symbols the project explicitly keeps.
+    toolchains = sorted((tools.parents[1] / "ndk").glob("*/toolchains/llvm/prebuilt/*/bin/clang"))
+    if toolchains:
+        clang = toolchains[-1]
+        ndk = clang.parents[5].name
+        jni = root / "app/src/main/jniLibs/arm64-v8a"
+        lib = jni / "libdemo.so"
+        subprocess.run([clang, "--target=aarch64-linux-android24", "-fPIC", "-shared", "-g", "-x", "c",
+                        "-", "-o", lib], input=b"int example(int x) { return 3 * x; }", check=True)
+        intact = lib.read_bytes()
+        (jni / "libkeep.so").write_bytes(intact)
+        stripped = root / "stripped.so"
+        subprocess.run([clang.with_name("llvm-strip"), "--strip-unneeded", lib, "-o", stripped], check=True)
+        native = original.replace('nativeLibraries {', f'nativeLibraries {{ ndk "{ndk}", keepDebugSymbols ["**/libkeep.so"],')
+        config.write_text(native)
+        output = run("build", "fullRelease", *flags)
+        archive = Path(output["nativeSymbols"])
+        assert lib.read_bytes() == intact != stripped.read_bytes()
+        with ZipFile(apk) as contents:
+            assert contents.read("lib/arm64-v8a/libkeep.so") == intact
+            assert contents.read("lib/arm64-v8a/libdemo.so") == stripped.read_bytes()
+        for level, arg, ext in [("SYMBOL_TABLE", "--strip-debug", "sym"), ("FULL", "--only-keep-debug", "dbg")]:
+            config.write_text(native.replace("unsigned true", f'unsigned true, debugSymbolLevel "{level}"'))
+            expected = root / "symbols"
+            subprocess.run([clang.with_name("llvm-objcopy"), arg, lib, expected], check=True)
+            file = f"arm64-v8a/libdemo.so.{ext}"
+            run("build", "fullRelease", *flags)
+            with ZipFile(archive) as contents:
+                assert contents.namelist() == [file] and contents.read(file) == expected.read_bytes()
+            run("build", "fullRelease", "--bundle", *flags)
+            with ZipFile(bundle) as contents:
+                assert contents.read("BUNDLE-METADATA/com.android.tools.build.debugsymbols/" + file) == expected.read_bytes()
+        archive.unlink()
+        run("build", "fullRelease", *flags)
+        after = apk.read_bytes(), archive.read_bytes(), bundle.read_bytes()
+        config.write_text(native.replace("unsigned true", 'unsigned true, debugSymbolLevel "NONE"'))
+        assert "nativeSymbols" not in run("build", "fullRelease", *flags) and not archive.exists()
+        config.write_text(native.replace(ndk, "999.0.0"))
+        for _ in range(2):
+            missing = run("build", "fullRelease", *flags)
+            assert "ndk;999.0.0" in str(missing["warnings"])
+            with ZipFile(apk) as contents:
+                assert contents.read("lib/arm64-v8a/libdemo.so") == intact
+        config.write_text(native.replace("unsigned true", 'unsigned true, debugSymbolLevel "FULL"'))
+        shutil.rmtree(root / ".kiln")
+        run("build", "fullRelease", *flags)
+        run("build", "fullRelease", "--bundle", *flags)
+        assert after == (apk.read_bytes(), archive.read_bytes(), bundle.read_bytes())

@@ -249,7 +249,7 @@ The first build ever is long because every library is converted to dex once. Tha
 | Class changes | Hilt entry points (own classes), then Firebase Performance and JaCoCo (**all** classes, libraries too) |
 | Dex | D8: per class for modules, once per library |
 | Desugared Java library, global synthetics | L8 and D8, once per machine and version |
-| Java resources, native libraries, assets | Rust |
+| Java resources, native libraries, assets | Rust, with the selected NDK for native symbols |
 | Duplicate classes | Rust, from sorted lists; without merging, Android would silently take the first |
 | Package and sign | Rust; unchanged entries keep their compressed bytes |
 
@@ -300,7 +300,13 @@ An explicit build type key takes precedence over a flavor key. If neither suppli
 - **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums and dependency edges from the lock. Older locks need `kiln lock` to record these edges. `bundle { libraries false }` leaves the list out.
 - Names of source files are not in it, not even where Gradle leaves them.
 
-Not there yet: sending `mapping.txt` to Crashlytics (Kiln says so), the extra lines in `mapping.txt` with which the Compose plugin explains stack traces of shrunk composables, and taking debug information out of native libraries.
+### Native symbols
+
+The app's `packaging.nativeLibraries.ndk` selects an installed SDK NDK, falling back to the app's `nativeCode.ndk`. Kiln runs `llvm-strip --strip-unneeded` on copies of libraries with symbol tables. For libraries that should retain them, write `keepDebugSymbols ["**/libkeep.so"]` in `packaging.nativeLibraries`. The tool binaries and symbol settings participate in the packaging key. If the NDK is unavailable, Kiln warns and leaves the libraries intact.
+
+The build type's `debugSymbolLevel` accepts `"NONE"`, `"SYMBOL_TABLE"` and `"FULL"`. The defaults are none for debuggable builds and symbol tables for other builds. For APKs, the separate symbols are in `native-debug-symbols.zip` beside the APK. The JSON result includes its path as `nativeSymbols`. Bundles carry these files under `BUNDLE-METADATA/com.android.tools.build.debugsymbols/`.
+
+Kiln warns when it omits Crashlytics uploads or Compose stack trace metadata. No symbols or mappings are uploaded.
 
 ## Android lint
 

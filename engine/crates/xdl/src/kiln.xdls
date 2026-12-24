@@ -410,6 +410,8 @@ record Flavor {
 }
 
 record BuildType {
+  /// Separate native crash symbols. NONE, SYMBOL_TABLE or FULL. By default release builds keep a symbol table.
+  debugSymbolLevel: String?
   /// Another build type whose values this one starts from.
   like: Symbol?
   /// A debugger can look into the app. `debug` is, the others are not.
@@ -487,6 +489,10 @@ record PackagedFiles {
 }
 
 record PackagedLibraries {
+  /// Version of the SDK's NDK used to strip packaged libraries and extract debug information.
+  ndk: String?
+  /// Paths in the APK that should retain their full native symbols.
+  keepDebugSymbols: [String]?
   /// Include native libraries only for these ABIs. Empty keeps all.
   abiFilters: [String]?
   /// Patterns of files to leave out.
