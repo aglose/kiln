@@ -150,10 +150,13 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
         }
     }
-    let worlds: Vec<With> = worlds.into_iter().map(|projects| With { repos, projects }).collect(); let rules = rules(p); let done: Mutex<Vec<Option<Result<Vec<Item>, Vec<String>>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
+    let worlds: Vec<With> = worlds.into_iter().map(|projects| With { repos, projects }).collect(); let global = rules(p, None);
+    let scoped: HashMap<_, _> = p.modules.iter().filter(|m| !m.replace.is_empty())
+        .map(|m| (m.path.as_str(), rules(p, Some(m)))).collect();
+    let done: Mutex<Vec<Option<Result<Vec<Item>, Vec<String>>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
     repos.run(16, || {
         let resolve = |j: &Job| Graph::resolve((PROJECT.into(), j.m.tests.as_deref().unwrap_or(&j.m.path).into()),
-            j.root.clone(), &worlds[j.app], &j.request, &rules);
+            j.root.clone(), &worlds[j.app], &j.request, scoped.get(j.m.path.as_str()).unwrap_or(&global));
         net::spread((0..jobs.len()).rev().collect(), threads, |i, _| {
             let r = resolve(&jobs[i]);
             done.lock().unwrap()[i] = Some(r);
@@ -256,9 +259,9 @@ fn place(e: &str, j: &Job) -> Option<String> {
     j.on.iter().find_map(|d| match &d.on { On::Library(l) | On::Platform(l) if e.strip_prefix(&format!("{}:{}", l.group, l.name)).is_some_and(|r| r.starts_with([':', ' ', ','])) => Some(format!("{}:{}:1", d.from.file, d.from.line)), _ => None })
 }
 
-fn rules(p: &Project) -> Rules {
+fn rules(p: &Project, module: Option<&Module>) -> Rules {
     let mut r = Rules::default(); for l in &p.force { if let Some(v) = &l.version { r.force.insert((l.group.as_str().into(), l.name.as_str().into()), v.as_str().into()); } }
-    for (old, new) in &p.replace {
+    for (old, new) in p.replace.iter().chain(module.into_iter().flat_map(|m| &m.replace)) {
         let to = match new { On::Module(m) => ((PROJECT.into(), m.as_str().into()), "local".into()), On::Library(l) => ((l.group.as_str().into(), l.name.as_str().into()), l.version.as_deref().unwrap_or("").into()), _ => continue };
         r.replace.insert((old.0.as_str().into(), old.1.as_str().into()), to);
     }
@@ -339,7 +342,7 @@ fn explicit_artifacts_reach_the_graph_and_invalidate_the_lock() {
         let source = Repos::new(vec![Repo::new("test", &format!("file://{}/repo", root.display()))],
             Net::new(false, vec![]), &root.join("metadata"), None, HashMap::new());
         let graph = Graph::resolve((PROJECT.into(), ":bridge".into()), side("root", "", requests),
-            &source, &Request::jvm(Use::Compile, 17), &rules(project)).unwrap();
+            &source, &Request::jvm(Use::Compile, 17), &rules(project, None)).unwrap();
         let found = graph.iter().find(|i| &*i.id.0 == "sample").unwrap();
         assert_eq!(found.files.len(), 1);
         assert_eq!(&*found.files[0].name, file);
@@ -347,5 +350,39 @@ fn explicit_artifacts_reach_the_graph_and_invalidate_the_lock() {
     }
     assert!(load(r#"artifactType "jar", classifier "../invalid""#).is_err());
     assert!(load(r#"artifactType "zip""#).is_err());
+    crate::files::remove(&root).unwrap();
+}
+
+#[test]
+fn module_substitutions_override_only_the_owning_graph() {
+    let root = std::env::temp_dir().join(format!("kiln-rule-{}", crate::files::unique()));
+    crate::files::write(&root.join("kiln.xdl"), br#"project {
+  name "scope"
+  tools { kotlin "2.3.0" }
+  replace ["g:original": "g:shared:1"]
+}
+"#).unwrap();
+    let module = root.join("local/kiln.xdl");
+    let write = |n: &str| crate::files::write(&module, format!(r#"jvmLibrary {{
+  java 17
+  replace ["g:original": "g:local:{n}"]
+}}
+"#).as_bytes()).unwrap();
+    write("2");
+    crate::files::write(&root.join("other/kiln.xdl"), b"jvmLibrary { java 17 }\n").unwrap();
+    let p = kiln_xdl::load(&root, &[]).unwrap();
+    let key: Id = ("g".into(), "original".into());
+    let local = p.module(":local").unwrap();
+    for (m, name, version) in [(Some(local), "local", "2"), (Some(&local.unit_tests()), "local", "2"),
+        (p.module(":other"), "shared", "1"), (None, "shared", "1")] {
+        let selected = rules(&p, m);
+        let ((_, n), v) = &selected.replace[&key];
+        assert_eq!((&**n, &**v), (name, version));
+    }
+    let mut lock = Lock::default();
+    lock.note(&p);
+    write("3");
+    let changed = kiln_xdl::load(&root, &[]).unwrap();
+    assert!(lock.stale(&changed).unwrap().contains(":local"));
     crate::files::remove(&root).unwrap();
 }

@@ -252,6 +252,8 @@ record ManagedDevice {
 
 /// Everything Kiln compiles.
 trait Module {
+  /// Substitutions while resolving this module and its tests, including transitive requests.
+  replace: [String: Notation]?
   /// The Java version that the code may use and that the class files are for.
   java: Int = 17
   /// How Kotlin is compiled.

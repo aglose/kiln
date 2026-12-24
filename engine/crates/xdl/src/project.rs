@@ -73,6 +73,7 @@ pub enum ModuleKind {
 
 #[derive(Clone, Debug)]
 pub struct Module {
+    pub replace: Vec<((String, String), On)>,
     /// `:core:data`.
     pub path: String,
     /// `core/data`, relative to the project's root.
@@ -1346,7 +1347,8 @@ impl<'e, 'a> Build<'e, 'a> {
             let mut from = self.at(at.at);
             from.order = order(at.at);
             let on = On::Library(Library { group: group.into(), name: name.into(), version: Some(version.into()) });
-            if self.flag(See(at), "addLibraries") && !deps.iter().any(|d| (d.scope, d.bucket, &d.on) == (Scope::Main, bucket, &on)) {
+            // A declaration for just one variant cannot supply the others.
+            if self.flag(See(at), "addLibraries") && !deps.iter().any(|d| d.only.is_none() && (d.scope, d.bucket, &d.on) == (Scope::Main, bucket, &on)) {
                 deps.push(Dependency { scope: Scope::Main, bucket, only: None, on, exclude: vec![], transitive: true, artifact: None, from, via: Some(via) });
             }
         };
@@ -1384,6 +1386,7 @@ impl<'e, 'a> Build<'e, 'a> {
             None => Lint::default(),
         };
         Module {
+            replace: self.replace(r),
             path: m.path.clone(),
             dir: m.dir.clone(),
             file: m.doc.file.clone(),

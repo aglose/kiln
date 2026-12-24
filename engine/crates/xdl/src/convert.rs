@@ -212,7 +212,7 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     let ruled: Vec<(&str, &str, bool)> = model["rules"].as_object().into_iter().flatten().map(|(k, r)| (k.as_str(), r["to"].as_str().unwrap_or(""), r["forced"] == true)).filter(|r| r.0 != "org.jacoco:org.jacoco.agent").collect();
     let same = |r: &(&str, &str, bool)| r.1.strip_prefix(r.0).is_some_and(|v| v.starts_with(':'));
     let force: Vec<String> = ruled.iter().filter(|r| same(r) && (r.2 || !ruled.iter().any(|o| o.1 == r.1 && !same(o)))).map(|r| quote(r.1)).collect();
-    let replace: Vec<String> = ruled.iter().filter(|r| !same(r) && !r.1.is_empty()).map(|r| format!("{}: {}", quote(r.0), if r.1.starts_with(':') { format!(":projects{}", r.1.replace(':', ".")) } else { quote(r.1) })).collect();
+    let replace: Vec<String> = ruled.iter().filter(|r| !same(r) && !r.1.is_empty() && model["rules"][r.0]["scoped"] != true).map(|r| format!("{}: {}", quote(r.0), if r.1.starts_with(':') { format!(":projects{}", r.1.replace(':', ".")) } else { quote(r.1) })).collect();
     if !force.is_empty() {
         project += &format!("force [{}]\n", force.join(", "));
     }
@@ -528,6 +528,11 @@ impl Names<'_> {
         let a = &m["android"];
         let k = &m["tasks"]["kotlin"];
         let mut f: Vec<Fact> = vec![];
+        for (key, value) in m["replacements"].as_object().into_iter().flatten() {
+            if let Some(value) = value.as_str() {
+                f.push(Fact::one(format!("replace[{}]", quote(key)), quote(value)));
+            }
+        }
         let mut note = |t: String| notes.push(format!("{path}: {t}"));
 
         let mut features: BTreeSet<&str> = BTreeSet::new();

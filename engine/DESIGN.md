@@ -98,7 +98,9 @@ replace [
 ]
 ```
 
-Not yet: `-SNAPSHOT` versions and component metadata rules.
+A module can also declare `replace`. Its entries override the root rules when resolving that module and its tests. They do not follow the module into another module’s graph. Import uses module rules when another graph still resolves the original library or selects a different replacement library. Different resolved versions alone can arise from version conflicts. Import reports conflicting replacement libraries within one module.
+
+Snapshot versions and component metadata rules remain unsupported.
 
 `kiln.lock` lists every file from outside with its checksum and its repository, and the class paths, one thing per line, so a review shows exactly what an update changed. Kiln writes it when the dependencies in the build files change, and only then. A new machine reads it and downloads all files at once without asking any repository what a library consists of. `kiln build --locked`, for CI, refuses to change it.
 
