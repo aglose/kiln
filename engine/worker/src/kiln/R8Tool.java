@@ -21,7 +21,7 @@ public final class R8Tool implements Tools.Dexer {
 
     @Override public List<String[]> dex(Map<String, List<String>> in, List<Tools.Input> classes, Tools.Fn<String, byte[]> own, BiConsumer<String, String> out, BiConsumer<String, String> log) throws Exception {
         var to = Path.of(Tools.one(in, "out")); var reports = Path.of(Tools.one(in, "reports")); Files.createDirectories(reports); var dex = new D8Tool.Output(to, out);
-        for (var n : List.of("mapping.txt", "seeds.txt", "usage.txt", "configuration.txt", "resources.txt", "missing_rules.txt")) Files.deleteIfExists(reports.resolve(n));
+        for (var n : List.of("mapping.txt", "seeds.txt", "usage.txt", "configuration.txt", "resources.txt", "missing_rules.txt", "r8.json")) Files.deleteIfExists(reports.resolve(n));
         var say = new D8Tool.Say(log) {
             @Override public void error(Diagnostic d) {
                 if (d instanceof MissingDefinitionsDiagnostic m) {
@@ -36,6 +36,7 @@ public final class R8Tool implements Tools.Dexer {
         for (var r : Tools.all(in, "rules")) { int t = r.indexOf('\t'); var f = Path.of(r.substring(t + 1)); b.addProguardConfiguration(Files.readAllLines(f), new Named(r.substring(0, t), f)); }
         if (!Tools.all(in, "rule").isEmpty()) b.addProguardConfiguration(Tools.all(in, "rule"), Origin.unknown());
         b.setProguardMapOutputPath(reports.resolve("mapping.txt")).setProguardSeedsConsumer(file(reports, "seeds.txt")).setProguardUsageConsumer(file(reports, "usage.txt")).setProguardConfigurationConsumer(file(reports, "configuration.txt"));
+        b.setBuildMetadataConsumer(m -> { try { Files.writeString(reports.resolve("r8.json"), m.toJson()); } catch (IOException e) { throw new UncheckedIOException("cannot write " + reports, e); } });
         var javaOut = Tools.opt(in, "javaOut", null); var rest = javaOut == null ? null : new Rest(Path.of(javaOut));
         b.setProgramConsumer(new DexIndexedConsumer.ForwardingConsumer(dex.indexed(0)) { @Override public DataResourceConsumer getDataResourceConsumer() { return rest; } });
         boolean debug = Tools.on(in, "debug"); if (debug) b.addAssertionsConfiguration(AssertionsConfiguration.Builder::compileTimeEnableAllAssertions);

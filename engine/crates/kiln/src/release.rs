@@ -109,7 +109,7 @@ impl Engine {
     pub fn one_dex(&self, app: &Module) -> Res {
         let at = self.at(&app.path); let out = at.join("dex-all"); let (mods, libs) = self.parts(app)?; let all = self.libraries_dex(app)?; let mut from = vec![at.join("dex-classes"), at.join("dex-R")]; from.extend(mods.iter().map(|m| self.at(&m.path).join("dex-classes"))); for l in libs { from.extend(self.library_dex(app, l, &all)?); } from.retain(|d| d.is_dir());
         let (mut q, k) = self.d8("dex-merge", app)?; let mut k = vec![k]; for d in &from { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
-        self.keyed(&format!("{} one dex", app.path), hash(k), &[&out], || { for d in &from { q = q.with("in", s(d)).with("globals", s(d)); } self.call(q.with("out", s(&out)).with("threads", self.threads.to_string())).map(|_| vec![]) })?; Ok(())
+        self.keyed(&format!("{} one dex", app.path), hash(k), &[&out, &at.join("d8.json")], || { for d in &from { q = q.with("in", s(d)).with("globals", s(d)); } self.call(q.with("out", s(&out)).with("about", s(&at.join("d8.json"))).with("threads", self.threads.to_string())).map(|_| vec![]) })?; Ok(())
     }
     /// Java's newer library classes for older Android versions: those that the application uses.
     pub fn used_desugaring(&self, app: &Module) -> Res {
@@ -136,6 +136,19 @@ impl Engine {
             if !debug { run(&["optimize", &s(&now), "--shorten-resource-paths", &format!("--resource-path-shortening-map={}", s(&at.join("resource-names.txt"))), "-o", &s(&small)])?; let size = |f: &Path| fs::metadata(f).map(|m| m.len()).map_err(err(f)); if size(&small)? < size(&now)? { now = small.clone(); } }
             if now == from { fs::copy(&now, &out).map_err(err(&out))?; } else { fs::rename(&now, &out).map_err(err(&out))?; } remove(&plain)?; remove(&small)?; Ok(vec![])
         })?; Ok(())
+    }
+    /// The libraries of the application with their checksums, as a store reads it. Which library brought another one along is not in it.
+    pub fn library_list(&self, app: &Module) -> Res<Vec<u8>> {
+        let repos = crate::solve::repos(&self.p); let address = |n: &str| repos.iter().position(|r| r.name == n); let mut l = vec![]; for n in self.parts(app)?.1 {
+            let p: Vec<&str> = n.split(':').collect(); let [g, a, v, ..] = p[..] else { continue }; let e = self.lock.libraries.get(n).and_then(|e| e.first()); l.push(kiln_android::bundle::Library { group: g, name: a, version: v, sha256: e.map_or("", |e| &e.sum), repository: e.and_then(|e| address(&e.from)) });
+        } Ok(kiln_android::bundle::libraries(&l, &repos.iter().map(|r| r.url.as_str()).collect::<Vec<_>>()))
+    }
+    /// What a bundle says about how it was made; none of it reaches a device but the profile.
+    pub fn bundle_facts(&self, app: &Module) -> Res<Vec<(&'static str, Vec<u8>)>> {
+        let at = self.at(&app.path); let small = self.minified(app)?; let mut out = vec![("com.android.tools.build.gradle/app-metadata.properties", kiln_android::generated::app_metadata(crate::gaps::PLUGIN).1.into_bytes())];
+        if self.a(app)?.bundle.libraries != Some(false) { out.push(("com.android.tools.build.libraries/dependencies.pb", self.library_list(app)?)); }
+        let files = [(small, "com.android.tools.build.obfuscation/proguard.map", "mapping.txt"), (small, "com.android.tools/r8.json", "r8/r8.json"), (!small && !self.debuggable(app), "com.android.tools/d8.json", "d8.json"), (!self.debuggable(app), "com.android.tools.build.profiles/baseline.prof", "profile/baseline.prof"), (!self.debuggable(app), "com.android.tools.build.profiles/baseline.profm", "profile/baseline.profm")];
+        for (_, n, f) in files.into_iter().filter(|f| f.0) { let f = at.join(f); if f.is_file() { out.push((n, fs::read(&f).map_err(err(&f))?)); } } Ok(out)
     }
     /// Files that are no classes, as one jar for R8.
     pub fn java_files(&self, app: &Module) -> Res {

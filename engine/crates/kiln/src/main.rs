@@ -21,7 +21,7 @@ use server::Out;
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
-kiln build [MODULE] [--variant NAME] [--steps] [--json] [--once] [--offline] [--locked]
+kiln build [MODULE] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--offline] [--locked]
       build an application; without a module, the only one there is. --steps shows every step that ran, and why.
       --once keeps no process alive afterwards (also when CI is set). When the dependencies changed, Kiln finds the
       libraries and writes kiln.lock; with --locked, for CI, it refuses instead. --offline uses only what is on this machine
@@ -65,8 +65,8 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     let mut plain = vec![]; let mut want = test::Want::default(); let mut opt = std::collections::HashMap::new(); let mut i = a.iter();
     while let Some(x) = i.next() { match x.strip_prefix("--") {
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
-        Some(o @ ("variant" | "model" | "expect")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "check" | "dry-run" | "accept-gaps")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
-    let how = How { variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
+        Some(o @ ("variant" | "model" | "expect")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "accept-gaps")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+    let how = How { variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     match plain[..] {
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
         ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
@@ -98,7 +98,8 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     if let Err(fs::TryLockError::WouldBlock) = guard.try_lock() { out('e', "waiting for another build of this project"); guard.lock().map_err(files::err(&g))?; } Ok(guard)
 }
 /// How a command was asked for.
-#[derive(Default, Clone)] struct How { variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool }
+#[derive(Default, Clone)] struct How { variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
+    bundle: bool }
 fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
     // Who once asked for the libraries of tests keeps getting them.
     let plain = p.modules.iter().all(|m| m.tests.is_none()); if old.tests() { with_tests(p); }
@@ -128,11 +129,11 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     let e = engine(p, l, v, &app, held)?;
     e.notes.lock().unwrap().extend(e.lock.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")));
     let (n, b) = e.fetch(&[e.module(&app)?], how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
-    let r = e.build(&app); let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32();
+    let r = e.build(&app, how.bundle); let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32();
     if json {
         let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
         let v = match &r {
-            Ok(b) => serde_json::json!({ "ok": true, "seconds": secs, "apk": b.apk, "planned": b.planned, "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(), "warnings": list(&notes) }),
+            Ok(b) => serde_json::json!({ "ok": true, "seconds": secs, (if how.bundle { "bundle" } else { "apk" }): b.file, "planned": b.planned, "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(), "warnings": list(&notes) }),
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
         out('o', &format!("{v:#}")); return if r.is_ok() { Ok(()) } else { Err(String::new()) };
@@ -140,7 +141,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     for n in &notes { out('o', &format!("warning: {n}")); }
     let b = r.map_err(|f| f.iter().map(|(s, e)| format!("{s} failed:\n{}", Problem::all(root, e).iter().map(Problem::to_string).collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n"))?;
     if steps { for w in &b.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); } }
-    out('o', &format!("{} steps ran of {}, {secs:.2} s\n{}", b.ran.len(), b.planned, b.apk.display())); Ok(())
+    out('o', &format!("{} steps ran of {}, {secs:.2} s\n{}", b.ran.len(), b.planned, b.file.display())); Ok(())
 }
 /// An engine that knows this project as it is now, in this variant: the one from last time if it can still be used.
 fn engine<'e>(p: kiln_xdl::project::Project, l: Lock, v: kiln_xdl::project::Variant, app: &str, held: &'e mut Option<Engine>) -> Result<&'e mut Engine, String> {

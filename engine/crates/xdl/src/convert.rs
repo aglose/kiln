@@ -693,6 +693,11 @@ impl Names<'_> {
         if p["legacyJni"] == true {
             f.push(Fact::one("packaging.nativeLibraries.compressed", "true"));
         }
+        for n in ["splitAbi", "splitDensity", "splitLanguage", "archive", "libraries"] {
+            if a["bundle"][n] == false {
+                f.push(Fact::one(format!("bundle.{n}"), "false"));
+            }
+        }
         f.extend(deps);
         let unknown: &'static [&'static str] = match (m.get("android").is_some_and(|a| a.is_object()) || kind == "jvmLibrary", k.is_object()) {
             (true, true) => &[],

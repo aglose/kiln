@@ -66,6 +66,16 @@ jobs:
           "$tools/apksigner" verify "$apk" && "$tools/zipalign" -c 4 "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='kiln.example.MainActivity'"
           if [ "$(stat -c %s "$apk")" -gt 3000000 ]; then echo "R8 left too much"; exit 1; fi
           kiln build --locked --variant release | grep '^0 steps'
+      - name: Make the bundle for Google Play and let Google's tool judge it
+        run: |
+          kiln build --locked --variant release --bundle --steps | tee bundle.txt && grep '^[1-3] steps' bundle.txt
+          aab=.kiln/release/app/app-release.aab
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c
+          java -jar "$RUNNER_TEMP/bundletool.jar" validate --bundle="$aab" > /dev/null
+          jarsigner -verify "$aab" | grep '^jar verified'
+          java -jar "$RUNNER_TEMP/bundletool.jar" build-apks --mode=universal --bundle="$aab" --output="$RUNNER_TEMP/app.apks" && unzip -q -d "$RUNNER_TEMP/apks" "$RUNNER_TEMP/app.apks"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$RUNNER_TEMP/apks/universal.apk" | grep "launchable-activity: name='kiln.example.MainActivity'"
       - name: Change a line and build again
         run: |
           sed -i 's/Pressed once/Pressed a single time/' greeting/src/main/kotlin/kiln/example/greeting/Greeting.kt

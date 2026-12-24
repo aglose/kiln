@@ -6,6 +6,7 @@ pub mod aapt2;
 pub mod aar;
 pub mod apk;
 pub mod assets;
+pub mod bundle;
 pub mod dupclasses;
 pub mod error;
 pub mod generated;

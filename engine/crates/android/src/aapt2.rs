@@ -234,7 +234,8 @@ impl Aapt2 {
             a.extend(["--preferred-density".into(), d.into()]);
         }
         if l.proto {
-            a.push("--proto-format".into());
+            // Without the names of the source files, which are folders of this machine.
+            a.extend(["--proto-format", "--exclude-sources"].map(String::from));
         }
         if let Some(p) = l.keep_rules {
             a.extend(["--proguard-minimal-keep-rules".into(), "--proguard".into(), text(p)?]);
