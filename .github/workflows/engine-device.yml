@@ -36,6 +36,7 @@ jobs:
       - name: Run AndroidJUnitRunner and verify failure reporting, selection and clean rebuilds
         shell: bash
         run: |
+          export PATH="$ANDROID_HOME/platform-tools:$PATH"
           serial=emulator-5554
           log="$RUNNER_TEMP/emulator.log"
           adb start-server
