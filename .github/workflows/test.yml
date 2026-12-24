@@ -9,7 +9,7 @@ env:
   # Not a secret: it protects the setup of example/, a public project. In your own project this is a repository secret.
   EXAMPLE_KEY: MDEyMzQ1Njc4OWFiY2RlZg==
   # Everything that differs from run to run. axiom 0.11 reads the whole environment; see .claude/skills/kiln-tools.
-  HIDE: "GITHUB_* ACTIONS_* RUNNER_* INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_* ImageVersion SGX_AESM_ADDR"
+  HIDE: "GITHUB_* ACTIONS_* RUNNER_* INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_* ImageVersion SGX_AESM_ADDR HCA_*"
   COMPILE: testClasses
   EXPORT: axiomExportClasspath
 
