@@ -80,6 +80,7 @@ library org.jetbrains.kotlin:kotlin-daemon-embeddable:2.3.0 kotlin-daemon-embedd
 library org.jetbrains.kotlin:kotlin-reflect:2.3.0 kotlin-reflect-2.3.0.jar 714df4be819545ff4de1f36aa2183e0dea94b4c8cdf7ca29e9c89919baf36362 mavenCentral
 library org.jetbrains.kotlin:kotlin-script-runtime:2.3.0 kotlin-script-runtime-2.3.0.jar db826961371d6605318d9c4e4bfcdbfac94c3a0892cdcabd55224870fead57f1 mavenCentral
 library org.jetbrains.kotlin:kotlin-stdlib:2.3.0 kotlin-stdlib-2.3.0.jar 887587c91713250ad52fe14ad9166d042c33835049890e9437f355ffc5a195b1 mavenCentral
+library org.jetbrains.kotlin:kotlin-tooling-core:2.3.0 kotlin-tooling-core-2.3.0.jar 367142781299bc0f9120c1deec0e62934a1af9ea7f01aaa9c5a5354dc5d8d7d9 mavenCentral
 library org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1 kotlinx-coroutines-android-1.8.1.jar a134dacf4e6578b29b32e97aa50548d09cb45e3cb3551ce77ac27e55e265d8f5 mavenCentral
 library org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0 kotlinx-coroutines-android-1.9.0.jar bd783acd2f9738845d58380f46f45b5cde95d0cb03027d56725338b26bfc4d72 mavenCentral
 library org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0 kotlinx-coroutines-core-jvm-1.8.0.jar 9860906a1937490bf5f3b06d2f0e10ef451e65b95b269f22daf68a3d1f5065c5 mavenCentral
@@ -148,10 +149,10 @@ org.jetbrains:annotations:13.0
 org.hamcrest:hamcrest-core:1.3
 
 [made for]
-808c0afd3712b824
-:app 6418f0c3348bd15e
-:greeting ac5cae994baf6fbf
-:greeting@test ac5cae994baf6fbf
+1f51c460b0ba2781
+:app 59b756191dfccca5
+:greeting 2b164afb607f31e4
+:greeting@test 2b164afb607f31e4
 
 [manifests :app debug release]
 :greeting
@@ -298,6 +299,7 @@ org.jetbrains.kotlin:kotlin-script-runtime:2.3.0
 org.jetbrains.kotlin:kotlin-stdlib:2.3.0
 org.jetbrains.kotlin:kotlin-reflect:2.3.0
 org.jetbrains.kotlin:kotlin-build-tools-api:2.3.0
+org.jetbrains.kotlin:kotlin-tooling-core:2.3.0
 org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0
 org.jetbrains:annotations:13.0
 

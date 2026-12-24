@@ -199,8 +199,6 @@ impl Engine {
         let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).cloned().chain([c.key.clone(), self.tool_sum("kotlin")]));
         let snaps: Vec<String> = c.jars.iter().map(|j| match c.saw.iter().position(|x| self.at_of(&x.0) == *j) { Some(i) => Ok(c.saw[i].1.snap.clone()), None => self.library_snapshot(j).map(|p| s(&p)) }).collect::<Res<_>>()?;
         let mut r = Rec { key, files, saw: c.saw.clone(), compiled: snaps, gives: vec![] }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
-        // A process for one build leaves out Kotlin's own caches the first time: they cost time and are of use only if this folder stays and the module changes again.
-        let (ic, stays) = (at.join("ic"), crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)); let caches = stays || old.is_some(); let known = old.is_some() && ic.is_dir();
         let (mut modified, mut removed) = (vec![], vec![]);
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
@@ -215,8 +213,7 @@ impl Engine {
         let mut q = Msg([("step".to_string(), "kotlin".to_string())].into_iter().chain(q.0).collect());
         for (k, l) in [("plugin", &own), ("plugin-option", &po), ("arg", &a), ("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
-        if caches { q = q.with("ic", s(&ic)); } else { remove(&ic)?; }
-        q = q.with("out", s(&out)).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if known { "known" } else { "unknown" }).with("libs-same", same.to_string());
+        q = q.with("out", s(&out)).with("ic", s(&at.join("ic"))).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if old.is_some() { "known" } else { "unknown" }).with("libs-same", same.to_string());
         // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
         fs::create_dir_all(&at).map_err(err(&at))?; fs::write(&busy, b"").map_err(err(&busy))?; let e = self.call(q); self.new_names(&m.path);
         if e.is_ok() || self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; } e?;
