@@ -140,7 +140,7 @@ fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>
     if let [variant, stamp] = l.list("import") {
         if variant != v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
-        else if inputs(&p.root, p.modules.iter().filter(|m| m.tests.is_none()).map(|m| m.dir.as_str()))? != *stamp {
+        else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()))? != *stamp {
             notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {

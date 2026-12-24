@@ -45,12 +45,15 @@ def variantOf = { a ->
   def types = a.buildTypes*.name; joined(fl + [([typeOf.name] + (attempt { typeOf.matchingFallbacks } ?: []) + ["debug"]).find { it in types } ?: typeOf.name])
 }
 
+def isFixturesDep = { d -> d instanceof org.gradle.api.artifacts.ModuleDependency && attempt { d.requestedCapabilities.any { it.name.endsWith("-test-fixtures") } } == true }
+def isFixturesVariant = { rv -> attempt { rv?.capabilities?.any { it.name.endsWith("-test-fixtures") } } == true }
+
 // A classpath in Gradle's own order: modules of the build by path and variant, libraries by their name and file.
 def classpath = { p, name, kind = "android-classes-jar" ->
   def c = p.configurations.findByName(name); if (c == null || !c.canBeResolved) return null
   def files = [:]; def order = []
   def view = c.incoming.artifactView { it.lenient = true; it.componentFilter { !(it instanceof ProjectComponentIdentifier) } }.artifacts
-  view.artifacts.each { files.computeIfAbsent(it.id.componentIdentifier, { [] }) << it.file.path }
+  view.artifacts.each { files.computeIfAbsent([it.id.componentIdentifier, isFixturesVariant(it.variant)], { [] }) << it.file.path }
   // Rules that a script gives (force, substitute, useVersion) cannot be read, but what they did can.
   c.incoming.resolutionResult.allDependencies { d ->
     if (!(d.requested instanceof ModuleComponentSelector) || !(d instanceof ResolvedDependencyResult)) return
@@ -65,29 +68,38 @@ def classpath = { p, name, kind = "android-classes-jar" ->
         { a, b -> a.raised != b.raised ? (a.raised ? b : a) : (a.to <= b.to ? a : b) })
     }
   }
-  def seen = [] as Set; def queue = new ArrayDeque([c.incoming.resolutionResult.root])
-  seen << c.incoming.resolutionResult.root.id
+  def seen = [] as Set; def queue = new ArrayDeque([[c.incoming.resolutionResult.root, null]])
+  seen << [c.incoming.resolutionResult.root.id, name.toLowerCase().contains("testfixtures")]
   while (queue) {
-    def n = queue.poll()
-    n.dependencies.each { d ->
+    def (n, rv) = queue.poll()
+    def deps = (rv != null ? attempt { n.getDependenciesForVariant(rv) } : null) ?: n.dependencies
+    deps.each { d ->
       if (d instanceof UnresolvedDependencyResult) { order << [unresolved: d.attempted.displayName, why: String.valueOf(d.failure.message)]; return }
-      def s = d.selected; if (d.constraint || !seen.add(s.id)) return
-      queue << s
+      def s = d.selected; def tf = isFixturesVariant(d.resolvedVariant)
+      if (d.constraint || !seen.add([s.id, tf])) return
+      queue << [s, d.resolvedVariant]
       if (s.id instanceof ModuleComponentIdentifier) {
         def repo = attempt { s.repositoryName }
         if (repo) resolvedAt.computeIfAbsent(repo, { new java.util.concurrent.ConcurrentSkipListSet() }).add(s.id.displayName)
       }
-      if (s.id instanceof ProjectComponentIdentifier) order << [module: s.id.projectPath, variant: d.resolvedVariant.displayName]
-      else if (files[s.id]) order << [lib: s.id.displayName, files: files[s.id], deps: s.dependencies.findAll { it instanceof ResolvedDependencyResult && !it.constraint }.collect { it.selected.id.displayName }.unique()]
+      if (s.id instanceof ProjectComponentIdentifier) order << [module: tf ? "${s.id.projectPath}@testFixtures".toString() : s.id.projectPath, variant: d.resolvedVariant.displayName]
+      else if (files[[s.id, tf]]) order << [lib: s.id.displayName, testFixtures: tf ?: null, files: files[[s.id, tf]], deps: s.dependencies.findAll { it instanceof ResolvedDependencyResult && !it.constraint }.collect { it.selected.id.displayName }.unique()].findAll { it.value != null }
     }
   }
-  files.findAll { !(it.key instanceof ModuleComponentIdentifier) }.each { order << [lib: it.key.displayName, files: it.value, local: true] }
+  files.findAll { !(it.key[0] instanceof ModuleComponentIdentifier) }.each { order << [lib: it.key[0].displayName, files: it.value, local: true] }
   // The graph above is in the order it was walked. The compilers and the manifest merger get Gradle's order: whoever uses something before what it uses.
   def rank = [:]; def type = org.gradle.api.attributes.Attribute.of("artifactType", String)
   (p.extensions.findByName("android") != null && kind != "jar" ? [kind, "jar"] : ["jar"]).each { t ->
-    attempt { c.incoming.artifactView { it.lenient = true; it.attributes.attribute(type, t) }.artifacts.artifacts.each { a -> def i = a.id.componentIdentifier; rank.putIfAbsent(i instanceof ProjectComponentIdentifier ? i.projectPath : i.displayName, rank.size()) } }
+    attempt { c.incoming.artifactView { it.lenient = true; it.attributes.attribute(type, t) }.artifacts.artifacts.each { a ->
+      def i = a.id.componentIdentifier; def tf = isFixturesVariant(a.variant)
+      def key = i instanceof ProjectComponentIdentifier ? (tf ? "${i.projectPath}@testFixtures".toString() : i.projectPath) : (tf ? "${i.displayName}@testFixtures".toString() : i.displayName)
+      rank.putIfAbsent(key, rank.size())
+    } }
   }
-  order.collect { it + [rank: rank[it.module ?: it.lib]] }
+  order.collect {
+    def k = it.module ?: (it.testFixtures ? "${it.lib}@testFixtures".toString() : it.lib)
+    it + [rank: rank[k]]
+  }
 }
 def declared = { p ->
   def out = [:]
@@ -101,7 +113,7 @@ def declared = { p ->
   }
   p.configurations.findAll { it.canBeDeclared && !it.name.startsWith("_") && it.name != "kilnVersions" }.each { c ->
     def l = c.dependencies.collect { d ->
-      if (d instanceof org.gradle.api.artifacts.ProjectDependency) return [module: d.path, transitive: d.transitive]
+      if (d instanceof org.gradle.api.artifacts.ProjectDependency) return [module: d.path, testFixtures: isFixturesDep(d) ?: null, transitive: d.transitive, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
       if (d instanceof org.gradle.api.artifacts.FileCollectionDependency) return [files: attempt { d.files.files*.path }]
       def bom = attempt { d.attributes.getAttribute(org.gradle.api.attributes.Attribute.of("org.gradle.category", org.gradle.api.attributes.Category))?.name?.contains("platform") }
       def artifacts = attempt { d.artifacts.toList() }
@@ -109,6 +121,7 @@ def declared = { p ->
       def supported = artifact != null && artifact.name == d.name && artifact.extension in ["aar", "jar"] &&
           artifact.type == artifact.extension && !artifact.url && !bom
       [lib: "${d.group}:${d.name}" + (d.version ? ":${d.version == "_" ? given["$d.group:$d.name" as String] ?: "_" : d.version}" : ""), bom: bom ?: null,
+       testFixtures: isFixturesDep(d) ?: null,
        artifactType: supported ? artifact.extension : null, classifier: supported ? artifact.classifier : null,
        unsupportedArtifacts: artifacts && !supported ? true : null, transitive: attempt { d.transitive }, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
     }
@@ -373,6 +386,20 @@ def describe = { p ->
   } else {
     m.kind = "jvmLibrary"; m.compile = classpath(p, "compileClasspath")
     m.sourceSets = [main: [java: p.sourceSets.main.java.srcDirs*.path, kotlin: attempt { p.sourceSets.main.kotlin.srcDirs*.path }, resources: p.sourceSets.main.resources.srcDirs*.path]]
+    def tfSet = attempt { p.sourceSets.findByName("testFixtures") }
+    if (tfSet != null) {
+      m.sourceSets.testFixtures = [java: tfSet.java.srcDirs*.path, kotlin: attempt { tfSet.kotlin.srcDirs*.path }, resources: tfSet.resources.srcDirs*.path]
+    }
+  }
+  def hasFixtures = a != null ? (attempt { a.testFixtures.enable } == true) : p.plugins.hasPlugin("java-test-fixtures")
+  if (hasFixtures) {
+    m.testFixtures = true
+    if (a != null && attempt { a.testFixtures.androidResources } == true) m.testFixturesResources = true
+    def tfPrefix = a ? "${v}TestFixtures" : "testFixtures"
+    m.testFixturesCompile = classpath(p, "${tfPrefix}CompileClasspath")
+    m.testFixturesRuntime = classpath(p, "${tfPrefix}RuntimeClasspath")
+    def tfKsp = a ? "ksp${cap(v)}TestFixturesKotlinProcessorClasspath".toString() : "kspTestFixturesKotlinProcessorClasspath"
+    m.testFixturesProcessors = classpath(p, tfKsp, "jar")
   }
   m.processors = classpath(p, "ksp${cap(v)}KotlinProcessorClasspath", "jar") ?: classpath(p, "kspKotlinProcessorClasspath", "jar")
   // Modules whose tests on this computer have sources.
@@ -381,8 +408,10 @@ def describe = { p ->
     // What a plugin sets by itself is not here, and what names a folder of this machine cannot be.
     if (run != null) m.testRun = [
       includeClasses: attempt { run.includes.toList().sort() }, excludeClasses: attempt { run.excludes.toList().sort() },
-      filters: attempt { [run.filter.includePatterns, run.filter.excludePatterns].any { !it.empty } },
-      categories: attempt { ["includeCategories", "excludeCategories", "includeTags", "excludeTags", "includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
+      includeTests: attempt { run.filter.includePatterns.toList().sort() }, excludeTests: attempt { run.filter.excludePatterns.toList().sort() },
+      includeCategories: attempt { run.options.includeCategories.toList().sort() }, excludeCategories: attempt { run.options.excludeCategories.toList().sort() },
+      includeTags: attempt { run.options.includeTags.toList().sort() }, excludeTags: attempt { run.options.excludeTags.toList().sort() },
+      engines: attempt { ["includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
       forkEvery: attempt { run.forkEvery }, environmentChanged: attempt { run.environment != System.getenv() },
       heap: attempt { run.maxHeapSize }, arguments: attempt { run.jvmArgs.findAll { !it.contains(p.rootDir.path) } }, properties: attempt { (run.systemProperties.findAll { k, x -> k != "java.awt.headless" && x != null } + (p.plugins.any { it.class.name.contains("Roborazzi") } ? p.providers.gradlePropertiesPrefixedBy("roborazzi.").get() : [:])).collectEntries { k, x -> [k as String, x as String] }.findAll { k, x -> !x.contains(p.rootDir.path) } }, forks: attempt { run.maxParallelForks }, platform: attempt { run.testFramework.class.name.contains("JUnitPlatform") }]
     m.testCompile = classpath(p, "${u}CompileClasspath"); m.testRuntime = classpath(p, "${u}RuntimeClasspath")
@@ -407,11 +436,13 @@ if (gradle.parent == null) {
   def standIns = []
   gradle.projectsEvaluated {
     choose()
-    gradle.rootProject.allprojects.findAll { it.plugins.hasPlugin("java") }.each { p -> attempt {
-      def f = p.tasks.named("jar").get().archiveFile.get().asFile; if (f.exists()) return
-      def d = f.parentFile; while (d != p.projectDir && !d.exists()) { standIns << d; d = d.parentFile }
-      f.parentFile.mkdirs(); new java.util.zip.ZipOutputStream(new FileOutputStream(f)).close(); standIns.add(0, f)
-    } }
+    gradle.rootProject.allprojects.findAll { it.plugins.hasPlugin("java") }.each { p ->
+      ["jar", "testFixturesJar"].each { taskName -> attempt {
+        def f = p.tasks.named(taskName).get().archiveFile.get().asFile; if (f.exists()) return
+        def d = f.parentFile; while (d != p.projectDir && !d.exists()) { standIns << d; d = d.parentFile }
+        f.parentFile.mkdirs(); new java.util.zip.ZipOutputStream(new FileOutputStream(f)).close(); standIns.add(0, f)
+      } }
+    }
   }
   gradle.beforeProject { p ->
     ["com.android.application", "com.android.library"].each { id ->

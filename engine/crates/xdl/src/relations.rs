@@ -11,6 +11,9 @@ pub(crate) fn check(p: &Project) -> Vec<Diag> {
             if *to == m.path && d.scope == Scope::Main {
                 out.push(at(&d.from, format!("{to} depends on itself"), ""));
             } else if let Some(other) = p.module(to) {
+                if d.test_fixtures && other.testing.fixtures.as_ref().is_some_and(|f| !f.enabled) {
+                    out.push(at(&d.from, format!("{} has testFixtures disabled", other.path), format!("remove `enabled false` in {}", other.file)));
+                }
                 pair(m, other, d, &mut out);
             }
         }

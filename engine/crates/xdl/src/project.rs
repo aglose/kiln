@@ -84,6 +84,8 @@ pub struct Module {
     pub kind: ModuleKind,
     /// These are the tests of this module and not a module with a file; see `Module::unit_tests`.
     pub tests: Option<String>,
+    /// These are the test fixtures (`src/testFixtures`) of this module; see `Module::test_fixtures`.
+    pub fixtures_of: Option<String>,
     /// The preset it starts from.
     pub preset: Option<String>,
     /// The Java version of the sources and the class files.
@@ -139,12 +141,24 @@ pub struct Lint {
     pub publish: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fixtures {
+    pub enabled: bool,
+    pub android_resources: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
     pub separate_ksp: bool,
     pub jvm_environments: Vec<(String, String)>,
     pub include_classes: Vec<String>,
     pub exclude_classes: Vec<String>,
+    pub include_tests: Vec<String>,
+    pub exclude_tests: Vec<String>,
+    pub include_tags: Vec<String>,
+    pub exclude_tags: Vec<String>,
+    pub include_categories: Vec<String>,
+    pub exclude_categories: Vec<String>,
     pub junit_platform: bool,
     pub fork_every: usize,
     pub target_sdk: Option<i64>,
@@ -160,6 +174,7 @@ pub struct Testing {
     pub animations_disabled: bool,
     pub managed_devices: Vec<ManagedDevice>,
     pub helpers: Vec<On>,
+    pub fixtures: Option<Fixtures>,
 }
 
 #[derive(Debug, Clone)]
@@ -427,6 +442,8 @@ pub enum Scope {
     Unit,
     /// `src/androidTest`.
     Device,
+    /// `src/testFixtures`.
+    Fixtures,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -455,6 +472,8 @@ pub struct Dependency {
     /// The flavor, build type or full variant it is only for.
     pub only: Option<String>,
     pub on: On,
+    /// Request the `testFixtures` capability/variant of `on`.
+    pub test_fixtures: bool,
     /// Group, and name or all of the group.
     pub exclude: Vec<(String, Option<String>)>,
     pub transitive: bool,
@@ -503,6 +522,7 @@ impl Dependency {
             Scope::Main => "",
             Scope::Unit => "test",
             Scope::Device => "androidTest",
+            Scope::Fixtures => "testFixtures",
         };
         let only = self.only.as_deref().unwrap_or("");
         let parts = if self.bucket == Bucket::Ksp { ["ksp", scope, only] } else { [scope, only, bucket] };
@@ -540,17 +560,30 @@ impl Module {
         a.variants()
     }
 
+    pub fn is_synthetic(&self) -> bool {
+        self.tests.is_some() || self.fixtures_of.is_some()
+    }
+
+    pub fn owner(&self) -> Option<&str> {
+        self.tests.as_deref().or(self.fixtures_of.as_deref())
+    }
+
+    pub fn fixtures_android_resources(&self) -> bool {
+        self.fixtures_of.is_some() && self.testing.fixtures.as_ref().is_some_and(|f| f.android_resources)
+    }
+
     /// The tests on this computer as a module of their own, `:core:data@test`: they see what the module sees, the module itself and what is only for them.
     pub fn unit_tests(&self) -> Module {
         let mut m = self.clone();
         m.path = format!("{}@test", self.path);
         m.tests = Some(self.path.clone());
+        m.fixtures_of = None;
         // KSP can give tests their own processor path.
         m.dependencies.retain(|d| match d.scope {
             Scope::Main => matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly)
                 || d.bucket == Bucket::Ksp && !self.testing.separate_ksp,
             Scope::Unit => true,
-            Scope::Device => false,
+            Scope::Device | Scope::Fixtures => false,
         });
         // Of the features only those that change how code is compiled.
         m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(), ..Default::default() };
@@ -561,10 +594,25 @@ impl Module {
         m
     }
 
+    /// The test fixtures of this module as a module of their own, `:core:data@testFixtures`.
+    pub fn test_fixtures(&self) -> Module {
+        let mut m = self.clone();
+        m.path = format!("{}@testFixtures", self.path);
+        m.tests = None;
+        m.fixtures_of = Some(self.path.clone());
+        m.dependencies.retain(|d| d.scope == Scope::Fixtures);
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), ..Default::default() };
+        if let Some(a) = &mut m.android {
+            a.namespace.push_str(".testFixtures");
+            a.build_config = None;
+        }
+        m
+    }
+
     /// The dependencies that count in a variant: those for all, and those for its flavors and its build type.
     pub fn dependencies_in<'m>(&'m self, scope: Scope, v: &'m Variant) -> impl Iterator<Item = &'m Dependency> {
         self.dependencies.iter().filter(move |d| {
-            (d.scope == scope || self.tests.is_some() && scope == Scope::Main) && d.only.as_ref().is_none_or(|o| *o == v.build_type || *o == v.name || v.flavors.contains(o))
+            (d.scope == scope || (self.tests.is_some() || self.fixtures_of.is_some()) && scope == Scope::Main) && d.only.as_ref().is_none_or(|o| *o == v.build_type || *o == v.name || v.flavors.contains(o))
         })
     }
 }
@@ -1255,10 +1303,10 @@ impl<'e, 'a> Build<'e, 'a> {
         let Some(d) = self.rec(r, prop) else { return };
         for (name, bucket) in BUCKETS {
             for i in self.items(d, name) {
-                let mut add = |b: &mut Self, on: On, exclude: Vec<(String, Option<String>)>, transitive, artifact: Option<Artifact>| {
-                    let new = Dependency { scope, bucket, only: only.map(Into::into), on, exclude, transitive, artifact, from: b.at(i.at), via };
+                let mut add = |b: &mut Self, on: On, test_fixtures: bool, exclude: Vec<(String, Option<String>)>, transitive, artifact: Option<Artifact>| {
+                    let new = Dependency { scope, bucket, only: only.map(Into::into), on, test_fixtures, exclude, transitive, artifact, from: b.at(i.at), via };
                     // A feature and the module may name the same thing; it counts once.
-                    let same = |o: &Dependency| (o.scope, o.bucket, &o.only, &o.on, &o.exclude, o.transitive, &o.artifact) == (new.scope, new.bucket, &new.only, &new.on, &new.exclude, new.transitive, &new.artifact);
+                    let same = |o: &Dependency| (o.scope, o.bucket, &o.only, &o.on, o.test_fixtures, &o.exclude, o.transitive, &o.artifact) == (new.scope, new.bucket, &new.only, &new.on, new.test_fixtures, &new.exclude, new.transitive, &new.artifact);
                     if !out.iter().any(same) {
                         out.push(new);
                     }
@@ -1266,7 +1314,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 let r = match &i.val {
                     Val::One(v) => {
                         for on in self.notation(v, i.at) {
-                            add(self, on, vec![], true, None);
+                            add(self, on, false, vec![], true, None);
                         }
                         continue;
                     }
@@ -1276,12 +1324,27 @@ impl<'e, 'a> Build<'e, 'a> {
                 match &*self.e.s.scopes[r.0.scope].name {
                     "Platform" => {
                         if let Some(l) = self.library(r, "platform") {
-                            add(self, On::Platform(l), vec![], true, None);
+                            add(self, On::Platform(l), false, vec![], true, None);
                         }
                     }
                     "Files" => {
                         for f in self.texts(r, "files") {
-                            add(self, On::File(f), vec![], true, None);
+                            add(self, On::File(f), false, vec![], true, None);
+                        }
+                    }
+                    "TestFixtures" => {
+                        let mut exclude = vec![];
+                        for (x, e) in self.texts(r, "exclude").into_iter().zip(self.items(r, "exclude")) {
+                            let (group, name) = x.split_once(':').map_or((x.as_str(), None), |(g, n)| (g, Some(n)));
+                            if group.is_empty() || name.is_some_and(|n| n.is_empty() || n.contains(':')) {
+                                self.error(e.at, format!("\"{x}\" does not name what to leave out"), "write \"group:name\", or \"group\" for all of a group");
+                            }
+                            exclude.push((group.to_string(), name.map(Into::into)));
+                        }
+                        let transitive = self.flag(r, "transitive");
+                        let Some(Val::One(v)) = self.get(r, "testFixtures").map(|i| &i.val) else { continue };
+                        for on in self.notation(v, i.at) {
+                            add(self, on, true, exclude.clone(), transitive, None);
                         }
                     }
                     _ => {
@@ -1309,7 +1372,7 @@ impl<'e, 'a> Build<'e, 'a> {
                             if artifact.is_some() && !matches!(on, On::Library(_)) {
                                 self.error(i.at, "artifactType requires an external library", "select a library by its coordinates");
                             }
-                            add(self, on, exclude.clone(), transitive, artifact.clone());
+                            add(self, on, false, exclude.clone(), transitive, artifact.clone());
                         }
                     }
                 }
@@ -1323,6 +1386,7 @@ impl<'e, 'a> Build<'e, 'a> {
         if let Some(t) = self.rec(r, "testDependencies") {
             self.dependencies(t, "unit", Scope::Unit, only, via, out);
             self.dependencies(t, "device", Scope::Device, only, via, out);
+            self.dependencies(t, "fixtures", Scope::Fixtures, only, via, out);
         }
     }
 
@@ -1354,8 +1418,8 @@ impl<'e, 'a> Build<'e, 'a> {
             deps[before..].iter_mut().for_each(|d| d.from.order = order(e.at));
         }
         // Named by the module too, a library stands where the module names it.
-        let named: Vec<_> = deps.iter().filter(|d| d.via.is_none()).map(|d| (d.scope, d.bucket, d.only.clone(), d.on.clone())).collect();
-        deps.retain(|d| d.via.is_none() || !named.iter().any(|n| n.0 == d.scope && n.1 == d.bucket && n.2 == d.only && n.3 == d.on));
+        let named: Vec<_> = deps.iter().filter(|d| d.via.is_none()).map(|d| (d.scope, d.bucket, d.only.clone(), d.on.clone(), d.test_fixtures)).collect();
+        deps.retain(|d| d.via.is_none() || !named.iter().any(|n| n.0 == d.scope && n.1 == d.bucket && n.2 == d.only && n.3 == d.on && n.4 == d.test_fixtures));
         // In the order of the files; what a feature brings stands where the feature does. Of two libraries with the same class or resource the first wins.
         deps.sort_by_key(|d| d.from.order);
         // Kotlin's own library comes with the compiler, unless the module names it.
@@ -1363,7 +1427,7 @@ impl<'e, 'a> Build<'e, 'a> {
         if !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {
             let on = On::Library(Library { group: "org.jetbrains.kotlin".into(), name: "kotlin-stdlib".into(), version: Some(kotlin.into()) });
             let from = self.at(Origin { by: By::File, pos: self.doc.blocks[0].span.start });
-            deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
+            deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
         }
         let features = self.features(rec, types.as_deref(), plugin);
         let mut bring = |via: &'static str, bucket, group: &str, name: &str, version: &str, at: &'e Rec<'a>| {
@@ -1371,8 +1435,8 @@ impl<'e, 'a> Build<'e, 'a> {
             from.order = order(at.at);
             let on = On::Library(Library { group: group.into(), name: name.into(), version: Some(version.into()) });
             // A declaration for just one variant cannot supply the others.
-            if self.flag(See(at), "addLibraries") && !deps.iter().any(|d| d.only.is_none() && (d.scope, d.bucket, &d.on) == (Scope::Main, bucket, &on)) {
-                deps.push(Dependency { scope: Scope::Main, bucket, only: None, on, exclude: vec![], transitive: true, artifact: None, from, via: Some(via) });
+            if self.flag(See(at), "addLibraries") && !deps.iter().any(|d| d.only.is_none() && !d.test_fixtures && (d.scope, d.bucket, &d.on) == (Scope::Main, bucket, &on)) {
+                deps.push(Dependency { scope: Scope::Main, bucket, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some(via) });
             }
         };
         if let (Some(v), Some(x)) = (&features.view_binding, rec.ext(self.e.s, "viewBinding")) {
@@ -1408,6 +1472,12 @@ impl<'e, 'a> Build<'e, 'a> {
             },
             None => Lint::default(),
         };
+        let testing = self.testing(r);
+        if kind == ModuleKind::JvmLibrary && testing.fixtures.as_ref().is_some_and(|f| f.android_resources) {
+            if let Some(i) = self.rec(r, "testing").and_then(|t| self.rec(t, "fixtures")).and_then(|f| self.get(f, "androidResources")) {
+                self.error(i.at, format!("{} has no Android, so testFixtures cannot have androidResources", m.path), "remove `androidResources` or make it an androidLibrary");
+            }
+        }
         Module {
             replace: self.replace(r),
             path: m.path.clone(),
@@ -1415,13 +1485,14 @@ impl<'e, 'a> Build<'e, 'a> {
             file: m.doc.file.clone(),
             kind,
             tests: None,
+            fixtures_of: None,
             preset: preset.map(Into::into),
             java: self.int(r, "java").unwrap_or_default(),
             kotlin,
             processor_options: self.map(r, "processorOptions").filter_map(|(k, v)| Some((k, text_of(v)?))).collect(),
             dependencies: deps,
             sources: self.map(r, "sources").filter_map(|(k, i)| if let Val::Rec(x) = &i.val { Some((k, See(x))) } else { None }).map(|(k, x)| (k, ["kotlin", "resources", "assets", "res", "jniLibs"].into_iter().flat_map(|w| self.texts(x, w).into_iter().map(move |d| (w, d))).collect())).collect(),
-            testing: self.testing(r),
+            testing,
             lint,
             android,
             features,
@@ -1443,6 +1514,12 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             t.include_classes = self.texts(u, "includeClasses");
             t.exclude_classes = self.texts(u, "excludeClasses");
+            t.include_tests = self.texts(u, "includeTests");
+            t.exclude_tests = self.texts(u, "excludeTests");
+            t.include_tags = self.texts(u, "includeTags");
+            t.exclude_tags = self.texts(u, "excludeTags");
+            t.include_categories = self.texts(u, "includeCategories");
+            t.exclude_categories = self.texts(u, "excludeCategories");
             t.include_android_resources = self.flag(u, "includeAndroidResources");
             t.junit_platform = self.flag(u, "junitPlatform");
             if let Some(n) = self.int(u, "forkEvery") {
@@ -1455,6 +1532,12 @@ impl<'e, 'a> Build<'e, 'a> {
             t.heap = self.text(u, "heap");
             t.jvm_arguments = self.texts(u, "jvmArguments");
             t.system_properties = self.map(u, "systemProperties").filter_map(|(k, v)| Some((k, text_of(v)?))).collect();
+        }
+        if let Some(f) = self.rec(r, "fixtures") {
+            t.fixtures = Some(Fixtures {
+                enabled: self.flag(f, "enabled"),
+                android_resources: self.flag(f, "androidResources"),
+            });
         }
         if let Some(d) = self.rec(r, "device") {
             t.runner = self.text(d, "runner");

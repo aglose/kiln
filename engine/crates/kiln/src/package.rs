@@ -14,7 +14,7 @@ impl Engine {
 
     /// Resources that plugins of an application generate, as folders. Weaker than none: they come after the app's own.
     fn generated_res(&self, m: &Module) -> Res<Vec<PathBuf>> {
-        if m.tests.is_some() || crate::instrument::target(m).is_some() { return Ok(vec![]); }
+        if m.is_synthetic() || crate::instrument::target(m).is_some() { return Ok(vec![]); }
         let at = self.at(&m.path).join("generated-res"); let dir = self.p.root.join(&m.dir); let mut out = vec![]; let debug = self.debuggable(m); let bytes = |l: generated::ResFiles| -> Vec<(String, Vec<u8>)> { l.into_iter().map(|(n, t)| (n, t.into_bytes())).collect() };
         let mut add = |n: &str, files: &[(String, Vec<u8>)]| -> Res { let d = at.join(n); let want: BTreeSet<PathBuf> = files.iter().map(|f| d.join(&f.0)).collect(); for f in list(&d, &|_| true) { if !want.contains(&f) { remove(&f)?; } } for (f, t) in files { put(&d.join(f), t)?; } out.push(d); Ok(()) };
         let values = self.a(m)?.res_values_for(&self.variant(m)).into_iter()
@@ -79,8 +79,16 @@ impl Engine {
 
     pub fn manifest(&self, m: &Module) -> Res {
         if let Some(t) = &m.tests { return self.test_manifest(m, self.module(t)?); }
-        let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src"); let app = m.kind == ModuleKind::AndroidApplication; let (id, code, name) = self.app_id(m)?; let mut files = vec![src.join("main/AndroidManifest.xml")];
+        let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src"); let app = m.kind == ModuleKind::AndroidApplication && m.fixtures_of.is_none(); let (id, code, name) = if m.fixtures_of.is_some() { (a.namespace.clone(), None, None) } else { self.app_id(m)? }; let mut files = vec![src.join("main/AndroidManifest.xml")];
         let test = crate::instrument::target(m);
+        if m.fixtures_of.is_some() {
+            let own = src.join("testFixtures/AndroidManifest.xml");
+            if own.is_file() { files[0] = own; } else {
+                let stub = self.at(&m.path).join("fixtures-manifest.xml");
+                put(&stub, b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\"/>\n")?;
+                files[0] = stub;
+            }
+        }
         if let Some(target) = test {
             let package = self.app_id(self.module(target)?)?.0;
             let runner = crate::instrument::runner(m)?;
@@ -104,7 +112,7 @@ impl Engine {
         let (mut layers, mut k): (Vec<PathBuf>, Vec<String>) = (vec![], vec![]);
         // The strongest last: a consumer after what it uses.
         for n in self.libs("manifests", m).iter().rev().chain(Some(&m.path).filter(|_| m.tests.is_none())) {
-            if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } let r = self.rec(&format!("{n} resources")).ok_or("the resources of a module are missing")?; layers.extend(r.gives.iter().map(PathBuf::from)); k.push(hash(r.files.iter().flat_map(|(a, b)| [a, b]))); } else if let Some(z) = self.library_resources(n)? { k.push(s(&z)); layers.push(z); }
+            if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } let r = self.rec(&format!("{n} resources")).ok_or("the resources of a module are missing")?; layers.extend(r.gives.iter().map(PathBuf::from)); k.push(hash(r.files.iter().flat_map(|(a, b)| [a, b]))); } else if let Some(z) = self.library_resources(n)? { k.push(s(&z)); layers.push(z); }
         }
         Ok((layers, k))
     }
@@ -135,7 +143,7 @@ impl Engine {
 
     /// The names of the resources of modules and libraries, with the package of each.
     pub fn tables_of(&self, mods: &[&Module], libs: &[&str]) -> Res<Vec<(String, Arc<Table>)>> {
-        let mut own = vec![]; for x in mods { if let Some(y) = &x.android { own.push((y.namespace.clone(), self.table(x)?)); } }
+        let mut own = vec![]; for x in mods { if let Some(y) = &x.android { if x.fixtures_of.is_none() || x.fixtures_android_resources() { own.push((y.namespace.clone(), self.table(x)?)); } } }
         for l in libs { if let Some(y) = &self.library(l)?.1 { own.push((y.package.clone(), Arc::new(y.r_txt.as_ref().map_or(Ok(Table::default()), |p| android(Table::read_names(p)))?))); } } Ok(own)
     }
     /// The folders with the assets of an application or of tests, the strongest last.

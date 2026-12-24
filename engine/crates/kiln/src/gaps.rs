@@ -112,9 +112,15 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
 fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     let (a, e) = (&x["android"], &x["effective"]);
     // Folders with sources in places Kiln does not look at.
-    let base = Path::new(root).join(&m.dir); let all: Vec<&str> = if m.android.is_some() { words(&e["sets"]) } else { vec!["main"] }; let sets = if m.android.is_some() { &a["sourceSets"] } else { &x["sourceSets"] };
+    let base = Path::new(root).join(&m.dir);
+    let mut all: Vec<String> = if m.android.is_some() { words(&e["sets"]).into_iter().map(String::from).collect() } else { vec!["main".into()] };
+    if x["testFixtures"] == true {
+        let tf_sets: Vec<String> = all.iter().enumerate().map(|(i, s)| if i == 0 { "testFixtures".into() } else { format!("testFixtures{}", kiln_xdl::project::upper(s)) }).collect();
+        all.extend(tf_sets);
+    }
+    let sets = if m.android.is_some() { &a["sourceSets"] } else { &x["sourceSets"] };
     let mut odd = BTreeSet::new();
-    for s in &all { for (kind, dirs) in sets[*s].as_object().into_iter().flatten() {
+    for s in &all { for (kind, dirs) in sets[s.as_str()].as_object().into_iter().flatten() {
         if kind == "manifest" { if let Some(f) = dirs.as_str().filter(|f| Path::new(f).is_file() && Path::new(f) != base.join("src").join(s).join("AndroidManifest.xml")) { odd.insert(f.to_string()); } continue; }
         let usual: Vec<_> = match kind.as_str() { "jni" => vec!["jniLibs"], "java" | "kotlin" => vec!["java", "kotlin"], k => vec![k] }.iter().map(|k| base.join("src").join(s).join(k)).collect();
         for d in words(dirs) { let d = Path::new(d); let k = match kind.as_str() { "jni" => "jniLibs", "java" => "kotlin", k => k }; if m.sources.iter().filter(|x| x.0 == *s).flat_map(|x| &x.1).any(|x| x.0 == k && crate::files::plain(&base.join(&x.1)) == crate::files::plain(d)) { continue; } // Kiln runs protoc itself.
@@ -363,20 +369,27 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         check("animationsDisabled", device["noAnimations"].as_bool().is_some_and(|b| b != t.animations_disabled));
         check("testInstrumentationRunner", device["runner"].as_str().is_some_and(|r| r != t.runner.as_deref().unwrap_or("android.test.InstrumentationTestRunner")));
     }
+    check("testFixtures", (x["testFixtures"] == true) != t.fixtures.as_ref().is_some_and(|f| f.enabled));
+    check("testFixtures androidResources", (x["testFixturesResources"] == true) != t.fixtures.as_ref().is_some_and(|f| f.android_resources));
     check("unit test JVM environment constraints", x["unsupportedTestEnvironment"] == true ||
         x["testEnvironments"].as_object().map_or(0, |e| e.len()) != t.jvm_environments.len() ||
         t.jvm_environments.iter().any(|(k,v)| x["testEnvironments"][k] != *v));
     check("unit test KSP inheritance", x["separateTestKsp"].as_bool().is_some_and(|b| b != t.separate_ksp));
     if run.is_object() {
-        for (field, patterns) in [("includeClasses", &t.include_classes), ("excludeClasses", &t.exclude_classes)] {
-            check(&format!("test {field}"), run[field].is_array() && words(&run[field]).into_iter().collect::<BTreeSet<_>>()
+        for (field, patterns) in [
+            ("includeClasses", &t.include_classes), ("excludeClasses", &t.exclude_classes),
+            ("includeTests", &t.include_tests), ("excludeTests", &t.exclude_tests),
+            ("includeTags", &t.include_tags), ("excludeTags", &t.exclude_tags),
+            ("includeCategories", &t.include_categories), ("excludeCategories", &t.exclude_categories),
+        ] {
+            check(&format!("test {field}"), words(&run[field]).into_iter().collect::<BTreeSet<_>>()
                 != patterns.iter().map(String::as_str).collect());
         }
         check("test heap", run["heap"].as_str().unwrap_or("512m") != t.heap.as_deref().unwrap_or("512m"));
         check("test JVM arguments", words(&run["arguments"]).into_iter().filter(|a| !a.starts_with("--add-opens=java.base/java.io=")).ne(t.jvm_arguments.iter().map(String::as_str)));
         let props = run["properties"].as_object();
         check("test system properties", props.map_or(0, |p| p.len()) != t.system_properties.len() || t.system_properties.iter().any(|(k,v)| run["properties"][k] != *v));
-        for name in ["filters", "categories", "environmentChanged"] { check(&format!("test {name}"), run[name] == true); }
+        for name in ["filters", "categories", "engines", "environmentChanged"] { check(&format!("test {name}"), run[name] == true); }
         check("test forkEvery", run["forkEvery"].as_u64().unwrap_or(0) != t.fork_every as u64);
         if run["platform"] == true && !x["testRuntime"].as_array().into_iter().flatten().any(|l| l["lib"].as_str().is_some_and(|v| v.starts_with("org.junit.platform:junit-platform-launcher:"))) {
             out.push("JUnit Platform needs junit-platform-launcher on the test runtime class path".into());
@@ -616,6 +629,15 @@ mod tests {
             (r#"{"testRun":{"environmentChanged":true}}"#, "environmentChanged"),
             (r#"{"testRun":{"filters":true}}"#, "filters"),
             (r#"{"testRun":{"categories":true}}"#, "categories"),
+            (r#"{"testRun":{"engines":true}}"#, "engines"),
+            (r#"{"testRun":{"includeTests":["PRIVATE"]}}"#, "test includeTests"),
+            (r#"{"testRun":{"excludeTests":["PRIVATE"]}}"#, "test excludeTests"),
+            (r#"{"testRun":{"includeTags":["PRIVATE"]}}"#, "test includeTags"),
+            (r#"{"testRun":{"excludeTags":["PRIVATE"]}}"#, "test excludeTags"),
+            (r#"{"testRun":{"includeCategories":["PRIVATE"]}}"#, "test includeCategories"),
+            (r#"{"testRun":{"excludeCategories":["PRIVATE"]}}"#, "test excludeCategories"),
+            (r#"{"testFixtures":true}"#, "testFixtures"),
+            (r#"{"testFixtures":true,"testFixturesResources":true}"#, "testFixtures androidResources"),
             (r#"{"testRun":{"forkEvery":10}}"#, "forkEvery"),
         ] {
             let r = gaps(change).join("\n");

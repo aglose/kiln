@@ -107,7 +107,7 @@ impl Lock {
     pub fn apps(&self) -> BTreeSet<(String, String)> { self.lists.keys().filter_map(|k| { let p: Vec<&str> = k.split(' ').collect(); (p[0] == "runtime" && p.len() == 3 && !p[1].contains('@')).then(|| (p[1].into(), p[2].into())) }).collect() }
 
     /// Whether it has the libraries of tests, too.
-    pub fn tests(&self) -> bool { self.list("made for").iter().any(|l| l.contains("@test ")) }
+    pub fn tests(&self) -> bool { self.list("made for").iter().any(|l| l.contains("@test ") || l.contains("@testFixtures ")) }
 
     /// The names of what a tool consists of on this system, in order. An empty list means that this project does not have it.
     pub fn parts(&self, tool: &str) -> impl Iterator<Item = &String> { let arch = format!("{}-{}", os(), if std::env::consts::ARCH == "aarch64" { "aarch_64" } else { "x86_64" }); self.list(&format!("tool {tool}")).iter().filter(move |n| n.split(':').nth(3).is_none_or(|c| c == os() || c == arch)) }
@@ -158,8 +158,8 @@ impl Lock {
     pub fn stale(&self, p: &Project) -> Option<String> {
         let l = self.list("made for"); if l.is_empty() { return Some("it does not say what it was made for".into()); } if l[0] != whole(p) { return Some("the versions of the tools, the repositories or the rules for libraries changed".into()); }
         // A build does not mind what there is for tests. For them, all modules with tests must be there.
-        let tests = p.modules.iter().any(|m| m.tests.is_some()); if tests && !self.tests() { return Some("it has no libraries for tests yet".into()); }
-        let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().filter(|l| tests || !l.contains("@test ")).cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
+        let tests = p.modules.iter().any(|m| m.is_synthetic()); if tests && !self.tests() { return Some("it has no libraries for tests yet".into()); }
+        let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().filter(|l| tests || !l.contains("@test ") && !l.contains("@testFixtures ")).cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
         (!bad.is_empty()).then(|| { let l: Vec<&str> = bad.iter().take(5).copied().collect(); format!("the dependencies of {}{} changed", l.join(", "), if bad.len() > 5 { format!(" and {} more", bad.len() - 5) } else { String::new() }) })
     }
 
@@ -175,29 +175,38 @@ impl Lock {
             if x["kind"] == "androidApplication" && (!x["compile"].is_array() || !x["runtime"].is_array()) {
                 out.push(format!("{path}: Gradle did not supply both compile and runtime class paths for {v}. Check that the variant is enabled"));
             }
-            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"), ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"),
+            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"),
+                ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"),
+                ("testFixturesCompile", "compile"), ("testFixturesRuntime", "runtime"), ("testFixturesProcessors", "processors"),
                 ("deviceCompile", "compile"), ("deviceRuntime", "runtime")] {
                 let Some(a) = x[theirs].as_array() else { continue };
                 let device = theirs.starts_with("device");
-                let test = if device { format!("{path}@androidTest") } else { format!("{path}@test") };
-                let path = if device || theirs.starts_with("test") { &test } else { path };
+                let fixtures = theirs.starts_with("testFixtures");
+                let unit = theirs.starts_with("test") && !fixtures;
+                let test = if device { format!("{path}@androidTest") } else if fixtures { format!("{path}@testFixtures") } else { format!("{path}@test") };
+                let path = if device || fixtures || unit { &test } else { path };
                 let none = vec![];
-                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || theirs.starts_with("test")).then_some(&none)) else { continue };
+                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit).then_some(&none)) else { continue };
                 // Gradle resolves the test runtime with its target. Compare only
                 // what would remain after removing the target's exact components.
                 let supplied: HashSet<&str> = x["runtime"].as_array().filter(|_| theirs == "deviceRuntime")
                     .into_iter().flatten().filter_map(|e| e["module"].as_str().or(e["lib"].as_str())).collect();
                 let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
                 for (i, e) in a.iter().enumerate() {
-                    let name = e["module"].as_str().or(e["lib"].as_str()).unwrap_or("").to_string(); if supplied.contains(name.as_str()) || !seen.insert(name.clone()) || e["module"].is_null() && e["files"].as_array().is_none_or(|f| f.is_empty()) { continue; } names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name.clone()));
+                    let name = e["module"].as_str().or(e["lib"].as_str()).unwrap_or("").to_string(); let tf = e["testFixtures"] == true;
+                    if supplied.contains(name.as_str()) || !seen.insert((name.clone(), tf)) || e["module"].is_null() && e["files"].as_array().is_none_or(|f| f.is_empty()) { continue; } names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name.clone()));
                     let file = |f: &str| f.rsplit('/').next().unwrap_or("").to_string(); let want: BTreeSet<String> = e["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(file).collect();
-                    if let Some(n) = mine.iter().find(|n| n.split('#').next() == Some(&name)).filter(|_| e["module"].is_null()) { let got: BTreeSet<String> = self.libraries.get(n).into_iter().flatten().map(|f| f.file.clone()).collect(); if got != want { out.push(format!("{path}: Gradle takes {} from {name}, and Kiln {}", say(&want), say(&got))); } }
+                    let matching = mine.iter().filter(|n| n.split('#').next() == Some(&name)).collect::<Vec<_>>();
+                    if !matching.is_empty() && e["module"].is_null() {
+                        let exact = matching.iter().any(|n| self.libraries.get(*n).into_iter().flatten().map(|f| f.file.clone()).collect::<BTreeSet<_>>() == want);
+                        if !exact { let got: BTreeSet<String> = self.libraries.get(matching[0]).into_iter().flatten().map(|f| f.file.clone()).collect(); out.push(format!("{path}: Gradle takes {} from {name}, and Kiln {}", say(&want), say(&got))); }
+                    }
                 }
                 for e in a.iter().filter(|e| e["unresolved"].is_string()) { let s = format!("Gradle itself does not find {} ({})", e["unresolved"].as_str().unwrap(), e["why"].as_str().unwrap_or("no reason given")); if !out.contains(&s) { out.push(s); } }
-                names.sort(); let me = path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-"); // Gradle adds a module to the class path of its tests in different ways.
+                names.sort(); let me = if fixtures { "-" } else { path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-") }; // Gradle adds a module to the class path of its tests in different ways.
                 let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), kiln.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
-                let to = if less.is_empty() && more.is_empty() && (ours != "runtime" || theirs.starts_with("test")) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != kiln.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
+                let to = if less.is_empty() && more.is_empty() && (ours != "runtime" || unit || fixtures) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != kiln.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
             }
         }
         (out, order)
@@ -219,7 +228,8 @@ fn whole(p: &Project) -> String {
     short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
-    let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {:?} {}", d.scope, d.configuration(), d.on, d.exclude, d.transitive)).collect();
+    let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {} {:?} {}", d.scope, d.configuration(), d.on, d.test_fixtures, d.exclude, d.transitive)).collect();
+    if let Some(f) = &m.testing.fixtures { l.push(format!("fixtures {} {}", f.enabled, f.android_resources)); }
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
     l.extend(m.dependencies.iter().enumerate().filter_map(|(i, d)| d.artifact.as_ref().map(|a| format!("artifact {i} {a:?}"))));
@@ -272,4 +282,26 @@ mod tests {
         let t = l.text(); assert!(t.contains("[runtime :app demoDebug prodDebug]"), "{t}"); let r = Lock::parse(&t).unwrap(); assert_eq!((r.text(), &r.lists, &r.libraries), (t, &l.lists, &l.libraries)); assert_eq!(r.apps().len(), 3); assert!(Lock::parse("nonsense here").unwrap_err().starts_with("kiln.lock:1: "));
     }
     #[test] fn tools_for_this_system() { let mut l = Lock::default(); l.lists.insert("tool aapt2".into(), ["linux", "osx"].map(|o| format!("a:b:1:{o}")).into()); l.lists.insert("tool y".into(), vec!["a:c:1".into()]); assert_eq!(l.parts("aapt2").count(), 1); assert_eq!(l.parts("y").count(), 1); }
+
+    #[test]
+    fn compares_test_fixtures_graphs_and_owner_entries() {
+        let mut l = Lock::default();
+        l.lists.insert(key("compile", ":lib@testFixtures", "debug"), vec![":lib".into(), "g:api:1".into()]);
+        l.lists.insert(key("runtime", ":lib@testFixtures", "debug"), vec![":lib".into(), "g:api:1".into(), "g:impl:1".into()]);
+        l.lists.insert(key("compile", ":app@test", "debug"), vec![":app".into(), ":lib@testFixtures".into(), ":lib".into(), "g:api:1".into()]);
+        l.libraries.insert("g:api:1".into(), vec![Entry { file: "api-1.jar".into(), sum: "00".into(), from: "".into(), at: None }]);
+        l.libraries.insert("g:impl:1".into(), vec![Entry { file: "impl-1.jar".into(), sum: "00".into(), from: "".into(), at: None }]);
+        let mut model = serde_json::json!({"modules":[
+            {"path":":lib", "variant":"debug",
+             "testFixturesCompile":[{"module":":lib"},{"lib":"g:api:1","files":["/c/api-1.jar"]}],
+             "testFixturesRuntime":[{"module":":lib"},{"lib":"g:api:1","files":["/c/api-1.jar"]},{"lib":"g:impl:1","files":["/c/impl-1.jar"]}]},
+            {"path":":app", "variant":"debug",
+             "testCompile":[{"module":":lib@testFixtures"},{"module":":lib"},{"lib":"g:api:1","files":["/c/api-1.jar"]}]}
+        ]});
+        assert_eq!(l.against(&model), (vec![], vec![]));
+        model["modules"][0]["testFixturesCompile"].as_array_mut().unwrap().push(serde_json::json!({"lib":"g:extra:1","files":["/c/extra-1.jar"]}));
+        let (gaps, _) = l.against(&model);
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0].contains(":lib@testFixtures") && gaps[0].contains("g:extra:1"), "{gaps:?}");
+    }
 }

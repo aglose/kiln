@@ -203,7 +203,7 @@ impl Engine {
     fn start_worker(&self) -> Res<&Worker> {
         let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
         let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| {
-            let modules = self.p.modules.iter().filter(|m| m.tests.is_none()).count();
+            let modules = self.p.modules.iter().filter(|m| !m.is_synthetic()).count();
             default_heap(modules, machine_memory()).into()
         }); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));

@@ -22,7 +22,7 @@ impl Engine {
     pub fn libs(&self, kind: &str, m: &Module) -> &[String] { self.lock.list(&crate::lock::key(kind, &m.path, &self.variant(m).name)) }
     /// The names of the source sets, the weakest first. Of two flavors that of the first dimension wins.
     pub fn sets(&self, m: &Module) -> Vec<String> {
-        let prefix = if m.tests.is_some() { Some("test") } else { crate::instrument::target(m).map(|_| "androidTest") };
+        let prefix = if m.tests.is_some() { Some("test") } else if m.fixtures_of.is_some() { Some("testFixtures") } else { crate::instrument::target(m).map(|_| "androidTest") };
         self.source_sets(m, prefix)
     }
     fn source_sets(&self, m: &Module, prefix: Option<&str>) -> Vec<String> {
@@ -224,9 +224,16 @@ impl Engine {
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
         if m.android.is_some() { a.push("-no-jdk".into()); } else { a.extend(["-jdk-home".into(), s(&self.java)]); }
         // The Android plugin adds these two by itself.
-        if m.kind == ModuleKind::AndroidApplication && m.tests.is_none() { a.push("-Xuse-inline-scopes-numbers".into()); }
-        // Tests may use what is internal in their module.
-        if let Some(t) = m.tests.as_deref().or_else(|| crate::instrument::target(m)) { a.push(format!("-Xfriend-paths={}", ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).join(","))); }
+        if m.kind == ModuleKind::AndroidApplication && !m.is_synthetic() { a.push("-Xuse-inline-scopes-numbers".into()); }
+        // Tests and testFixtures may use what is internal in their module.
+        if let Some(t) = m.owner().or_else(|| crate::instrument::target(m)) {
+            let mut friends: Vec<String> = ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).into();
+            if m.tests.is_some() {
+                let tf = format!("{t}@testFixtures");
+                if self.p.module(&tf).is_some() { friends.extend(["kotlin", "javac"].map(|p| s(&self.at(&tf).join(p)))); }
+            }
+            a.push(format!("-Xfriend-paths={}", friends.join(",")));
+        }
         if m.features.compose.is_some() { a.push("-Xallow-unstable-dependencies".into()); }
         let mut q = self.kotlin_tools()?; let plugins = |t: &str| -> Res<Vec<String>> { Ok(self.tool(t)?.iter().map(|p| s(p)).collect()) }; let mut own = vec![]; let mut po = vec![];
         if let Some(x) = &m.features.compose { own.extend(plugins("compose")?); let p = "androidx.compose.compiler.plugins.kotlin:"; po.push(format!("{p}sourceInformation=true")); po.push(format!("{p}traceMarkersEnabled=true")); for f in &x.stability_files { let f = self.p.root.join(f); po.push(format!("{p}stabilityConfigurationPath={}", f.display()));}
@@ -319,7 +326,12 @@ fn hilt_options(m: &Module) -> impl Iterator<Item = (&'static str, &'static str)
 /// `demo` and `debug` to `demoDebug`.
 fn joined<'a>(parts: impl IntoIterator<Item = &'a String>) -> String { parts.into_iter().fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) }) }
 /// The name Kotlin puts into its class files: that of the folder, as in Gradle.
-pub fn name(m: &Module) -> String { let n = |p: &str| m.kotlin.module_name.clone().unwrap_or_else(|| p.rsplit(':').next().unwrap_or(p).to_string()); match &m.tests { None => n(&m.path), Some(t) if m.android.is_some() => n(t), Some(t) => format!("{}_test", n(t)) } }
+pub fn name(m: &Module) -> String {
+    let n = |p: &str| m.kotlin.module_name.clone().unwrap_or_else(|| p.rsplit(':').next().unwrap_or(p).to_string());
+    if let Some(t) = &m.tests { if m.android.is_some() { n(t) } else { format!("{}_test", n(t)) } }
+    else if let Some(t) = &m.fixtures_of { if m.android.is_some() { n(t) } else { format!("{}_testFixtures", n(t)) } }
+    else { n(&m.path) }
+}
 fn jvm(m: &Module) -> String { if m.java <= 8 { format!("1.{}", m.java) } else { m.java.to_string() } }
 fn java_args(m: &Module) -> Vec<String> {
     let v = m.java.to_string(); let mut a: Vec<String> = ["-source", &v, "-target", &v, "-encoding", "UTF-8", "-g", "-nowarn"].iter().map(|x| x.to_string()).collect();

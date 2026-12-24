@@ -29,7 +29,7 @@ impl Engine {
     pub fn test(&self, of: &[&str], want: &Want, tell: &(dyn Fn(&Outcome) + Sync)) -> Res<Tested> {
         let tests: Vec<&Module> = of.iter().map(|m| self.module(m)).collect::<Res<_>>()?; let mut roots: Vec<&Module> = vec![]; let mut wants_manifest: BTreeSet<&str> = BTreeSet::new(); let mut apps: Vec<&Module> = vec![];
         for t in &tests {
-            let (used, _) = self.parts(t)?; if self.sees_resources(t) { wants_manifest.extend(used.iter().map(|m| m.path.as_str())); }
+            let (used, _) = self.parts(t)?; if self.sees_resources(t) { wants_manifest.extend(used.iter().filter(|m| m.fixtures_of.is_none() || m.fixtures_android_resources()).map(|m| m.path.as_str())); }
             if t.kind == ModuleKind::AndroidApplication { let a = self.tested(t)?; roots.extend(self.parts(a)?.0); wants_manifest.extend(self.parts(a)?.0.iter().map(|m| m.path.as_str())); wants_manifest.remove(a.path.as_str()); apps.push(a); }
             roots.extend(used); roots.push(t);
         }
@@ -92,7 +92,7 @@ impl Engine {
             for (n, x) in a.placeholders_for(&self.variant(m)) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
         }
         if app { for x in self.sets(m).iter().skip(1).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } } }
-        for n in self.libs("manifests", t) { if *n == m.path && app { continue; } let f = if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
+        for n in self.libs("manifests", t) { if *n == m.path && app { continue; } let f = if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
         let mut k: Vec<String> = q.0.iter().map(|x| x.1.clone()).collect(); for f in &files { k.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() }); } k.push(self.tool_sum("manifest"));
         self.keyed(&format!("{} manifest", t.path), hash(k), &[&out], || { for f in self.tool("manifest")? { q = q.with("tool", s(&f)); } self.call(q).map(|_| vec![]) })?; Ok(())
     }
@@ -178,6 +178,7 @@ impl Engine {
 
     fn run_tests(&self, t: &Module, want: &Want) -> Res<Outcome> {
         let platform = framework(t.testing.junit_platform, self.libs("compile", t), self.libs("runtime", t))?;
+        check_filter_framework(platform, &t.testing)?;
         let step = format!("{} test", t.path); let at = self.at(&t.path); let m = self.tested(t)?; let (cp, mut k) = self.test_class_path(t)?; let dir = self.p.root.join(&m.dir); let xml = at.join("results"); let said = at.join("results.txt");
         let mut o: Vec<String> = [&format!("-Xmx{}", t.testing.heap.as_deref().unwrap_or("512m")), "-ea", "-Dfile.encoding=UTF-8", "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC"].iter().map(|x| x.to_string()).collect(); if t.android.is_some() { o.extend(["-Djava.awt.headless=true".into(), "--add-opens=java.base/java.io=ALL-UNNAMED".into()]); } o.extend(t.testing.jvm_arguments.iter().cloned());
         if t.features.roborazzi { let b = at.join("roborazzi"); o.extend([("output.dir", b.join("images")), ("compare.output.dir", b.join("images")), ("result.dir", b.join("results")), ("project.path", dir.clone())].iter().map(|(n, d)| format!("-Droborazzi.{n}={}", d.display()))); }
@@ -187,7 +188,11 @@ impl Engine {
         // A test may read any file beside the sources, such as a picture to compare with.
         for x in self.sets(t) { let d = dir.join("src").join(x); for (f, h) in self.hashes.tree(&d)? { if !f.ends_with(".kt") && !f.ends_with(".java") { k.push(f); k.push(h.to_hex().to_string()); } } }
         let batch = t.testing.fork_every;
-        k.push(format!("forkEvery={batch} classes={:?} except={:?}", t.testing.include_classes, t.testing.exclude_classes));
+        k.push(format!("forkEvery={batch} classes={:?} except={:?} tests={:?} exceptTests={:?} tags={:?} exceptTags={:?} categories={:?} exceptCategories={:?}",
+            t.testing.include_classes, t.testing.exclude_classes,
+            t.testing.include_tests, t.testing.exclude_tests,
+            t.testing.include_tags, t.testing.exclude_tags,
+            t.testing.include_categories, t.testing.exclude_categories));
         k.extend(o.iter().cloned()); k.extend([s(&self.java), hash([RUNNER, if platform { PLATFORM } else { JUNIT4 }])]); let key = hash(k); let secs = |r: &Rec| r.gives.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
         if want.only.is_empty() && !want.again { if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) { return Ok(Outcome { module: m.path.clone(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml }); } }
         let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = if platform {
@@ -215,6 +220,12 @@ impl Engine {
             fs::create_dir_all(&tmp).map_err(err(&tmp))?;
             let mut a = format!("out\t{}\nxml\t{}\n", s(output), s(&xml));
             for p in &want.only { a += &format!("only\t{p}\n"); }
+            for p in &t.testing.include_tests { a += &format!("includeTest\t{p}\n"); }
+            for p in &t.testing.exclude_tests { a += &format!("excludeTest\t{p}\n"); }
+            for tag in &t.testing.include_tags { a += &format!("includeTag\t{tag}\n"); }
+            for tag in &t.testing.exclude_tags { a += &format!("excludeTag\t{tag}\n"); }
+            for cat in &t.testing.include_categories { a += &format!("includeCategory\t{cat}\n"); }
+            for cat in &t.testing.exclude_categories { a += &format!("excludeCategory\t{cat}\n"); }
             for c in &skip { a += &format!("skip\t{c}\n"); }
             for c in classes { a += &format!("class\t{c}\n"); }
             put(&ask, a.as_bytes())?;
@@ -298,6 +309,16 @@ fn framework(platform: bool, compile: &[String], runtime: &[String]) -> Res<bool
     Ok(true)
 }
 
+fn check_filter_framework(platform: bool, testing: &kiln_xdl::project::Testing) -> Res<()> {
+    if platform && (!testing.include_categories.is_empty() || !testing.exclude_categories.is_empty()) {
+        return Err("includeCategories and excludeCategories require JUnit 4 (remove testing.unit.junitPlatform or use includeTags/excludeTags)".into());
+    }
+    if !platform && (!testing.include_tags.is_empty() || !testing.exclude_tags.is_empty()) {
+        return Err("includeTags and excludeTags require JUnit Platform (set testing.unit.junitPlatform true)".into());
+    }
+    Ok(())
+}
+
 /// Megabytes of a heap written as Java takes it, such as `2g`. Java's own unit is a byte.
 fn megabytes(heap: Option<&str>) -> u32 {
     let h = heap.unwrap_or("512m").trim().to_lowercase(); let (n, unit) = h.split_at(h.find(|c: char| !c.is_ascii_digit()).unwrap_or(h.len())); let n: u64 = n.parse().unwrap_or(512 << 20);
@@ -348,5 +369,18 @@ mod tests {
         assert!(framework(true, &jupiter, &libs).unwrap_err().contains("vintage"));
         libs.push("org.junit.vintage:junit-vintage-engine:5".into());
         assert_eq!(framework(false, &jupiter, &libs), Ok(true));
+    }
+    #[test]
+    fn rejects_mismatched_tags_and_categories_for_framework() {
+        let mut t = kiln_xdl::project::Testing::default();
+        assert_eq!(check_filter_framework(false, &t), Ok(()));
+        assert_eq!(check_filter_framework(true, &t), Ok(()));
+        t.include_tags = vec!["fast".into()];
+        assert!(check_filter_framework(false, &t).unwrap_err().contains("JUnit Platform"));
+        assert_eq!(check_filter_framework(true, &t), Ok(()));
+        t.include_tags.clear();
+        t.exclude_categories = vec!["com.example.Slow".into()];
+        assert!(check_filter_framework(true, &t).unwrap_err().contains("JUnit 4"));
+        assert_eq!(check_filter_framework(false, &t), Ok(()));
     }
 }
