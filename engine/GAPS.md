@@ -109,7 +109,7 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 ## 5. What was not tried
 
 - The release build, the tests and the other variants of DuckDuckGo.
-- Whether DuckDuckGo's app starts. Its APK passes Android's checks of signature and alignment; a start on an emulator is being tried.
+- Whether DuckDuckGo's app starts. Its APK passes Android's checks of signature and alignment. On an emulator without hardware acceleration it was installed and its code ran without a crash, but Android stopped it for answering too slowly, before a first screen was seen. Gradle's APK was not tried there.
 - Real devices. The small app and Now in Android ran only on an emulator without pictures.
 - macOS. Windows does not work.
 - A company's network: mirrors, logins and proxies are supported by tests, not by experience.
