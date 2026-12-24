@@ -17,6 +17,8 @@ jobs:
     name: Android 16 headless device tests
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      SYSTEM_IMAGE: 'system-images;android-36;google_apis;x86_64'
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -29,14 +31,17 @@ jobs:
       - name: Prepare a disposable Android 16 device
         run: |
           sudo chown "$USER" /dev/kvm
-          image='system-images;android-36;google_apis;x86_64'
           tools="$ANDROID_HOME/cmdline-tools/latest/bin"
-          "$tools/sdkmanager" "emulator" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "$image"
-          echo no | "$tools/avdmanager" create avd --name kiln --package "$image"
+          "$tools/sdkmanager" "emulator" "platform-tools" "platforms;android-36" "build-tools;36.0.0" "$SYSTEM_IMAGE"
       - name: Run AndroidJUnitRunner and verify failure reporting, selection and clean rebuilds
         shell: bash
         run: |
           export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+            --name kiln --package "$SYSTEM_IMAGE"
+          "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx kiln
           serial=emulator-5554
           log="$RUNNER_TEMP/emulator.log"
           adb start-server

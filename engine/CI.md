@@ -42,3 +42,5 @@ python3 engine/tests/scale.py verify "$transfer"
 ```
 
 For the production import check, use JDK 21 and a fresh disposable checkout of [DuckDuckGo Android at the tested revision](https://github.com/duckduckgo/Android/tree/ab60c8c98e1cb9a130389416463ecaf555cec655). Run `python3 engine/tests/duckduckgo.py /path/to/checkout`. This invokes that revision's Gradle wrapper and writes import files in the checkout. It checks the exact known differences, the ordered runtime graph, device class path sizes and the build refusal. Review a changed diagnostic against Gradle before updating the expected result. Once all differences are resolved, replace the refusal assertion with an APK build and tests.
+
+To reduce Maven Central requests, the DuckDuckGo job reuses the pinned revision's Gradle distribution, public dependencies and repository metadata from a successful main build. Each run generates a fresh model and lockfile. If Gradle reports HTTP 429 while downloading dependencies, the check retries after 60 seconds and again after 120 seconds. Comparison failures stop the job immediately.

@@ -72,6 +72,8 @@ jobs:
     name: Compare DuckDuckGo playDebug with Gradle
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    env:
+      DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -83,10 +85,25 @@ jobs:
       - uses: actions/checkout@v6
         with:
           repository: duckduckgo/Android
-          ref: ab60c8c98e1cb9a130389416463ecaf555cec655
+          ref: ${{ env.DDG_REVISION }}
           path: duckduckgo
           persist-credentials: false
+      # Keep the model and comparison fresh while reducing Maven Central traffic.
+      - uses: actions/cache/restore@v5
+        id: downloads
+        with:
+          path: &duckduckgo-downloads |
+            ${{ runner.temp }}/ddg-gradle/wrapper/dists
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/files-*
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/metadata-*
+          key: ddg-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}
       - name: Check class paths and enforce the import refusal
         env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
           GRADLE_OPTS: -Dorg.gradle.workers.max=4
         run: python3 engine/tests/duckduckgo.py duckduckgo
+      - uses: actions/cache/save@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.downloads.outputs.cache-hit != 'true'
+        with:
+          path: *duckduckgo-downloads
+          key: ${{ steps.downloads.outputs.cache-primary-key }}

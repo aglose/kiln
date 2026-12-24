@@ -3,6 +3,7 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import time
 
 
 def refused(root, *command):
@@ -13,10 +14,22 @@ def refused(root, *command):
     return [e["message"] for e in data["errors"]]
 
 
+def import_play_debug(root):
+    # A throttled Gradle download fails before Kiln writes the import.
+    # Reuse completed downloads, but never retry a comparison failure.
+    for delay in (60, 120, None):
+        messages = refused(root, "import", "--variant", "playDebug")
+        if (delay is None or not messages or not messages[0].startswith("Gradle failed,")
+                or not any("Received status code 429" in m for m in messages)):
+            return messages
+        print(f"Gradle dependency download rate limited. Retrying in {delay}s.", flush=True)
+        time.sleep(delay)
+
+
 def check(root):
     if (root / "kiln.xdl").exists() or (root / ".kiln").exists():
         raise ValueError("Use a fresh disposable checkout")
-    messages = refused(root, "import", "--variant", "playDebug")
+    messages = import_play_debug(root)
     # This is a comparison test. Resolver failures and new gaps must fail CI.
     expected = {
         "- :privacy-config-internal: Kiln cannot verify Gradle's added actions on :privacy-config-internal:copyConfigPatches",
