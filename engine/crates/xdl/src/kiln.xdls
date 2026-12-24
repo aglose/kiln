@@ -175,6 +175,8 @@ record VariantAdditions {
 // Tests.
 
 record Testing {
+  /// The version of Android that the tests of a library say they are made for. An application's own counts for its tests.
+  targetSdk: Int?
   /// Tests on this computer, in `src/test`.
   unit: UnitTests?
   /// Tests on a device, in `src/androidTest`.
@@ -185,6 +187,14 @@ record Testing {
 record UnitTests {
   /// Gives the tests the app's resources, which Robolectric needs.
   includeAndroidResources: Bool = false
+  /// Methods of Android that nobody replaced give null, zero or false instead of an error.
+  returnDefaultValues: Bool = false
+  /// The most memory one test process may use for objects, such as `"1g"`.
+  heap: String = "512m"
+  /// More arguments for Java.
+  jvmArguments: [String]?
+  /// What tests read with `System.getProperty`.
+  systemProperties: [String: String]?
 }
 
 /// Tests on a device, in `src/androidTest`.

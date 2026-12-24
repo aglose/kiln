@@ -495,10 +495,17 @@ impl Names<'_> {
         let t = &a["tests"];
         let runner = text(t, "runner").filter(|r| !r.starts_with("android.test."));
         f.extend(runner.map(|r| Fact::one("testing.device.runner", quote(&r))));
-        for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
+        for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["defaults"], "testing.unit.returnDefaultValues"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
             if on == &true && (path != "selfInstrumenting" || kind == "androidTest") {
                 f.push(Fact::one(path, "true"));
             }
+        }
+        let run = &m["testRun"];
+        f.extend(number(t, "targetSdk").map(|v| Fact::one("testing.targetSdk", v)));
+        f.extend(text(run, "heap").filter(|h| h != "512m").map(|h| Fact::one("testing.unit.heap", quote(&h))));
+        f.extend(list(run, "arguments").filter_map(Json::as_str).filter(|x| !x.starts_with("--add-opens=java.base/java.io=")).map(|x| Fact::of("testing.unit.jvmArguments", quote(x))));
+        for (n, v) in run["properties"].as_object().into_iter().flatten().filter_map(|(n, v)| Some((n, v.as_str()?))) {
+            f.push(Fact::one(format!("testing.unit.systemProperties[{}]", quote(n)), quote(v)));
         }
         for (n, d) in t["devices"].as_object().into_iter().flatten() {
             if let (Some(device), Some(level)) = (text(d, "device"), d["apiLevel"].as_i64()) {

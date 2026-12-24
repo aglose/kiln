@@ -1,13 +1,13 @@
 //! Which steps an application needs, and the order they may run in.
-use crate::{engine::{Engine, Res}, sched::{self, Limits, Step}};
+use crate::{engine::{hash, Engine, Res}, sched::{self, Limits, Step}};
 use kiln_xdl::project::{Module, ModuleKind};
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::PathBuf, sync::atomic::Ordering::Relaxed, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::PathBuf, time::Duration};
 
-type Do<'a> = Box<dyn Fn() -> Res + Sync + 'a>;
+pub type Do<'a> = Box<dyn Fn() -> Res + Sync + 'a>;
 #[derive(Default)]
-struct Plan<'a> { steps: Vec<Step>, run: Vec<Do<'a>>, at: HashMap<String, usize> }
+pub struct Plan<'a> { pub steps: Vec<Step>, pub run: Vec<Do<'a>>, at: HashMap<String, usize> }
 impl<'a> Plan<'a> {
-    fn add(&mut self, e: &Engine, name: String, after: impl IntoIterator<Item = String>, guess: f32, memory: u32, run: impl Fn() -> Res + Sync + 'a) {
+    pub fn add(&mut self, e: &Engine, name: String, after: impl IntoIterator<Item = String>, guess: f32, memory: u32, run: impl Fn() -> Res + Sync + 'a) {
         // A step that is not in the plan has nothing to wait for, for example the resources of a module without Android.
         let after = after.into_iter().filter_map(|a| self.at.get(&a).copied()).collect(); let cost = e.took(&name).unwrap_or(guess); self.at.insert(name.clone(), self.steps.len()); self.steps.push(Step { name, after, cost, memory }); self.run.push(Box::new(run));
     }
@@ -19,19 +19,35 @@ pub struct Worked { pub step: String, pub start: f32, pub took: f32, pub why: St
 
 impl Engine {
     /// The modules a module compiles against, directly or through others, each after those it uses.
-    fn closure<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> {
+    pub fn closure<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> {
         fn go<'a>(e: &'a Engine, m: &'a Module, way: &mut Vec<&'a str>, out: &mut Vec<&'a Module>, seen: &mut BTreeSet<&'a str>) -> Res {
             if way.contains(&m.path.as_str()) { return Err(format!("these modules use each other: {} -> {}", way.join(" -> "), m.path)); } if !seen.insert(&m.path) { return Ok(()); }
             way.push(&m.path); for n in e.libs("compile", m).iter().filter(|n| n.starts_with(':')) { go(e, e.module(n)?, way, out, seen)?; } way.pop(); out.push(m); Ok(())
         }
         let (mut out, mut seen) = (vec![], BTreeSet::new()); for m in of { go(self, m, &mut vec![], &mut out, &mut seen)?; } Ok(out)
     }
-    /// Gets what this machine does not have yet of the files that this application needs. Gives how many and how large.
-    pub fn fetch(&self, app: &str, offline: bool) -> Res<(usize, u64)> {
-        if self.complete.load(Relaxed) { return Ok((0, 0)); } let app = self.module(app)?; let (used, libs) = self.parts(app)?; let mut roots = used; roots.push(app); let mut want: Vec<&str> = libs;
-        for m in self.closure(&roots)? { for k in ["compile", "processors"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } } for k in ["manifests", "desugaring"] { want.extend(self.libs(k, app).iter().map(String::as_str)); }
+    /// Gets what this machine does not have yet of the files that these applications or tests need. Gives how many and how large.
+    pub fn fetch(&self, of: &[&Module], offline: bool) -> Res<(usize, u64)> {
+        let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
+        for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
+        for m in self.closure(&roots)? { for k in ["compile", "processors"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
         for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")) { want.extend(self.lock.parts(t).map(String::as_str)); }
-        let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.store(true, Relaxed); Ok(r)
+        let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.lock().unwrap().insert(id); Ok(r)
+    }
+    /// Everything up to the class files of these modules, which come after those they use. `manifests`: the modules whose manifest somebody needs.
+    pub fn compile_steps<'a>(&'a self, p: &mut Plan<'a>, all: &[&'a Module], manifests: &BTreeSet<&str>) -> Res {
+        let n = |m: &str, k: &str| format!("{m} {k}"); let mut snaps: BTreeMap<PathBuf, String> = BTreeMap::new();
+        for m in all { let m: &Module = m; for j in self.class_path(m, "compile")?.libs { if !snaps.contains_key(&j) { let k = n(&j.to_string_lossy(), "snapshot"); let f = j.clone(); p.add(self, k.clone(), [], 0.3, 200, move || self.library_snapshot(&f).map(|_| ())); snaps.insert(j, k); } } }
+        for m in all.iter().copied() {
+            let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
+            p.add(self, n(a, "generate"), [], 0.0, 0, move || self.generate(m));
+            if m.android.is_some() && m.tests.is_none() { p.add(self, n(a, "resources"), [], 0.2, 20, move || self.resources(m)); if manifests.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); } }
+            // A module that had these steps and lost them must still clean up; the steps see that by themselves.
+            if self.has_ksp(m) { p.add(self, n(a, "ksp"), wait.clone(), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
+            wait.extend(self.class_path(m, "compile")?.libs.iter().map(|j| snaps[j].clone()));
+            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m)); p.add(self, n(a, "javac"), [n(a, "generate"), n(a, "ksp"), n(a, "kotlin")], 0.3, 150, move || self.javac(m));
+        }
+        Ok(())
     }
     /// An error comes with the step that failed; `kiln` stands for what happens before the first one.
     pub fn build(&self, app: &str) -> Result<Built, Vec<(String, String)>> { self.go(app).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
@@ -41,22 +57,13 @@ impl Engine {
         let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
         let from: Vec<&str> = from.into_iter().collect(); kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
 
-        let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}"); let mut snaps: BTreeMap<PathBuf, String> = BTreeMap::new();
-        for m in &all { let m: &Module = m; for j in self.class_path(m, "compile")?.libs { if !snaps.contains_key(&j) { let k = n(&j.to_string_lossy(), "snapshot"); let f = j.clone(); p.add(self, k.clone(), [], 0.3, 200, move || self.library_snapshot(&f).map(|_| ())); snaps.insert(j, k); } } }
+        let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}");
         let common = std::sync::Arc::new(self.libraries_dex(app)?); for l in &libs {
             let x = self.library(l)?; let l: &str = l; if x.1.as_ref().is_some_and(|a| a.res.is_some()) { p.add(self, n(l, "res"), [], 0.1, 50, move || self.library_resources(l).map(|_| ())); }
             let size = x.0.iter().filter_map(|j| std::fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() as f32 / 1e6; if !x.0.is_empty() { let c = common.clone(); p.add(self, n(l, "dex"), [], size * 2.5, 100 + (size * 60.0).min(1200.0) as u32, move || self.library_dex(app, l, &c).map(|_| ())); }
         }
         p.add(self, n(&app.path, "fixed dex"), [], 5.0, 400, move || self.fixed_dex(app).map(|_| ()));
-        for m in all.iter().copied() {
-            let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
-            p.add(self, n(a, "generate"), [], 0.0, 0, move || self.generate(m));
-            if m.android.is_some() { p.add(self, n(a, "resources"), [], 0.2, 20, move || self.resources(m)); if used.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); } }
-            // A module that had these steps and lost them must still clean up; the steps see that by themselves.
-            if self.has_ksp(m) { p.add(self, n(a, "ksp"), wait.clone(), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
-            wait.extend(self.class_path(m, "compile")?.libs.iter().map(|j| snaps[j].clone()));
-            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m)); p.add(self, n(a, "javac"), [n(a, "generate"), n(a, "ksp"), n(a, "kotlin")], 0.3, 150, move || self.javac(m));
-        }
+        self.compile_steps(&mut p, &all, &used)?;
         let every = |k: &'static str| -> Vec<String> { all.iter().map(|m| n(&m.path, k)).collect() }; let a = app.path.as_str();
         p.add(self, n(a, "manifest"), every("manifest"), 0.5, 50, move || self.manifest(app));
         p.add(self, n(a, "link"), every("resources").into_iter().chain([n(a, "manifest")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(app)); p.add(self, n(a, "R dex"), [n(a, "link")], 0.5, 200, move || self.r_dex(app));

@@ -22,6 +22,7 @@ impl Engine {
     pub fn libs(&self, kind: &str, m: &Module) -> &[String] { self.lock.list(&crate::lock::key(kind, &m.path, &self.variant(m).name)) }
     /// The names of the source sets, the weakest first. Of two flavors that of the first dimension wins.
     pub fn sets(&self, m: &Module) -> Vec<String> {
+        if m.tests.is_some() { let main = Module { tests: None, ..m.clone() }; return self.sets(&main).iter().enumerate().map(|(i, x)| if i == 0 { "test".into() } else { format!("test{}", upper(x)) }).collect(); }
         let mut s = vec!["main".to_string()]; if m.android.is_none() { return s; } let v = self.variant(m); s.extend(v.flavors.iter().rev().cloned()); if v.flavors.len() > 1 { s.push(joined(&v.flavors)); } if !v.flavors.is_empty() { s.push(v.build_type.clone()); } s.push(v.name); s
     }
     pub fn min_sdk(&self, m: &Module) -> i64 { m.android.as_ref().map_or(0, |a| self.variant(m).flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)).find_map(|f| f.min_sdk).unwrap_or(a.min_sdk)) }
@@ -72,7 +73,7 @@ impl Engine {
         // What a feature made that the module no longer has must not be compiled any more.
         for f in list(&at.join("java"), &|_| true) { if Some(&f) != own.as_ref() { remove(&f)?; } }
         let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if !self.has_ksp(m) { gone.push(("ksp", self.at(&m.path).join("ksp"))); }
-        if m.features.hilt.is_none() && m.kind == ModuleKind::AndroidApplication { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
+        if m.features.hilt.is_none() && (m.kind == ModuleKind::AndroidApplication || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
             let roots = self.folders(m, "proto"); let files: Vec<PathBuf> = roots.iter().flat_map(|r| list(r, &|n| n.ends_with(".proto"))).collect(); let h = self.hashed(&files, |f| self.content(f))?; let (j, k) = (at.join("proto-java"), at.join("proto-kotlin"));
@@ -114,7 +115,7 @@ impl Engine {
         if m.features.hilt.is_some() && m.android.is_some() { o.extend(hilt_options(m).map(|(a, b)| (a.into(), b.into()))); }
         for (a, b) in &o { q = q.with("option", format!("{a}={b}")); }
         if m.android.is_none() { q = q.with("jdk", s(&self.java)); }
-        q = q.with("out", s(&out)).with("cache", s(&at.join("ksp-cache"))).with("project", s(&dir)).with("module", name(m)).with("language", version).with("api", version).with("jvm-target", jvm(m)).with("incremental", "false");
+        q = q.with("out", s(&out)).with("cache", s(&at.join("ksp-cache"))).with("project", s(&dir)).with("module", &name(m)).with("language", version).with("api", version).with("jvm-target", jvm(m)).with("incremental", "false");
         let processors = self.libs("processors", m); let key = hash(q.0.iter().filter(|x| x.0 != "source").map(|x| format!("{}={}", x.0, x.1)).chain(processors.iter().map(|p| self.sum(p))).chain([c.key.clone(), self.tool_sum("worker")]));
         let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
         let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir()) {
@@ -138,17 +139,19 @@ impl Engine {
         if let Some((from, to)) = &schemas { for f in json(to) { let t = from.join(below(&f, to)); if put(&t, &fs::read(&f).map_err(err(&f))?)? { self.hashes.mine(&t); r.files.insert(s(&t), self.content(&t)?); } } }
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
-    fn own(&self, m: &Module, parts: &[&str]) -> Res<Vec<std::sync::Arc<crate::engine::Classes>>> { parts.iter().filter_map(|p| self.ver(&format!("{} {p}", m.path))).map(|v| self.classes(&v)).collect() }
+    pub fn own(&self, m: &Module, parts: &[&str]) -> Res<Vec<std::sync::Arc<crate::engine::Classes>>> { parts.iter().filter_map(|p| self.ver(&format!("{} {p}", m.path))).map(|v| self.classes(&v)).collect() }
 
     pub fn kotlin(&self, m: &Module) -> Res {
         let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin"); let c = self.class_path(m, "compile")?;
         let mut src = self.written(m); for d in [at.join("generated"), at.join("ksp")] { src.extend(list(&d, &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
         if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if self.ver(&format!("{} kotlin", m.path)).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
-        let files = self.hashed(&src, |f| self.content(f))?; let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", name(m)].iter().map(|x| x.to_string()).collect();
+        let files = self.hashed(&src, |f| self.content(f))?; let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
         if m.android.is_some() { a.push("-no-jdk".into()); } else { a.extend(["-jdk-home".into(), s(&self.java)]); }
         // The Android plugin adds these two by itself.
-        if m.kind == ModuleKind::AndroidApplication { a.push("-Xuse-inline-scopes-numbers".into()); }
+        if m.kind == ModuleKind::AndroidApplication && m.tests.is_none() { a.push("-Xuse-inline-scopes-numbers".into()); }
+        // Tests may use what is internal in their module.
+        if let Some(t) = &m.tests { a.push(format!("-Xfriend-paths={}", ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).join(","))); }
         if m.features.compose.is_some() { a.push("-Xallow-unstable-dependencies".into()); }
         let mut q = self.kotlin_tools()?; let plugins = |t: &str| -> Res<Vec<String>> { Ok(self.tool(t)?.iter().map(|p| s(p)).collect()) }; let mut own = vec![]; let mut po = vec![];
         if let Some(x) = &m.features.compose { own.extend(plugins("compose")?); let p = "androidx.compose.compiler.plugins.kotlin:"; po.push(format!("{p}sourceInformation=true")); po.push(format!("{p}traceMarkersEnabled=true")); for f in &x.stability_files { let f = self.p.root.join(f); po.push(format!("{p}stabilityConfigurationPath={}", f.display()));}
@@ -202,6 +205,10 @@ impl Engine {
         let step = format!("{} hilt", m.path); let at = self.at(&m.path); let (out, src) = (at.join("hilt"), at.join("hilt-source")); let mut c = self.class_path(m, "runtime")?;
         for part in ["kotlin", "javac"] { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join(part)); c.saw.push((id, v)); } }
         let mut a = java_args(m); if !a.contains(&"-parameters".to_string()) { a.push("-parameters".into()); } a.extend(hilt_options(m).filter(|o| !o.0.ends_with("projectType")).map(|(k, v)| format!("-A{k}={v}")));
+        // Most modules have tests that never ask Hilt for a component.
+        if m.tests.is_some() && !self.own(m, &["kotlin", "javac"])?.iter().any(|c| c.keys().any(|n| n.starts_with(HILT[1]))) { if out.exists() { self.forget(&step)?; for d in [&out, &src, &at.join("hilt-generated")] { remove(d)?; } } return Ok(()); }
+        // The component of the application is on the class path of its tests, and tells Hilt that it is done.
+        if let Some(d) = m.tests.as_ref().map(|t| self.at(t).join("hilt")).filter(|d| d.is_dir()) { c.key = hash(self.hashes.tree(&d)?.iter().map(|f| f.1.to_hex().to_string()).chain([c.key.clone()])); c.jars.push(d); }
         let processors = self.libs("processors", m); let key = hash(a.iter().cloned().chain(processors.iter().map(|p| self.sum(p))).chain([c.key.clone(), self.tool_sum("hilt")])); let r = Rec { key, saw: c.saw.clone(), ..Default::default() };
         let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && out.is_dir()) {
             if old.saw == r.saw { return Ok(()); }
@@ -219,7 +226,7 @@ impl Engine {
     }
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
-    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac"]; if m.kind == ModuleKind::AndroidApplication && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
+    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac"]; if (m.kind == ModuleKind::AndroidApplication || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
 }
 
 /// A class path in order.
@@ -236,7 +243,7 @@ fn hilt_options(m: &Module) -> impl Iterator<Item = (&'static str, &'static str)
 /// `demo` and `debug` to `demoDebug`.
 fn joined<'a>(parts: impl IntoIterator<Item = &'a String>) -> String { parts.into_iter().fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) }) }
 /// The name Kotlin puts into its class files: that of the folder, as in Gradle.
-fn name(m: &Module) -> &str { m.path.rsplit(':').next().unwrap_or(&m.path) }
+fn name(m: &Module) -> String { let n = |p: &str| p.rsplit(':').next().unwrap_or(p).to_string(); match &m.tests { None => n(&m.path), Some(t) if m.android.is_some() => n(t), Some(t) => format!("{}_test", n(t)) } }
 fn jvm(m: &Module) -> String { if m.java <= 8 { format!("1.{}", m.java) } else { m.java.to_string() } }
 fn java_args(m: &Module) -> Vec<String> {
     let v = m.java.to_string(); let mut a: Vec<String> = ["-source", &v, "-target", &v, "-encoding", "UTF-8", "-g", "-nowarn"].iter().map(|x| x.to_string()).collect();

@@ -12,6 +12,7 @@ mod sched;
 mod server;
 mod shape;
 mod solve;
+mod test;
 mod worker;
 use engine::Engine;
 use lock::Lock;
@@ -23,6 +24,10 @@ kiln build [MODULE] [--variant NAME] [--steps] [--json] [--once] [--offline] [--
       build an application; without a module, the only one there is. --steps shows every step that ran, and why.
       --once keeps no process alive afterwards (also when CI is set). When the dependencies changed, Kiln finds the
       libraries and writes kiln.lock; with --locked, for CI, it refuses instead. --offline uses only what is on this machine
+kiln test [MODULE...] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
+      run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
+      nothing new are not run again, unless --again says so. --only takes names such as FooTest, FooTest.saves or
+      com.a.*, and may repeat. --define sets a property for this run, such as roborazzi.test.record=true
 kiln lock [MODULE] [--variant NAME] [--offline]
       find the libraries again and write kiln.lock, for all variants it knows and the one named here
 kiln check                  read all build files and report every error
@@ -42,7 +47,7 @@ fn main() -> ExitCode {
     let a: Vec<String> = std::env::args().skip(1).collect(); let out: Out = Arc::new(|k, t| if k == 'e' { eprintln!("{t}") } else { println!("{t}") });
     let here = |out: &Out| match run(&a, &mut None, out) { Ok(()) => 0, Err(e) => { if !e.is_empty() { out('e', &e); } 1 } };
     let code = match a.first().map(String::as_str) {
-        Some(c @ ("build" | "stop")) if !a.iter().any(|x| x == "--once") && (c == "stop" || std::env::var_os("CI").is_none_or(|v| v.is_empty())) => match root().and_then(|r| server::ask(&r, &a, c == "build")) { Ok(Some(c)) => c, Ok(None) if c == "stop" => 0, Ok(None) => here(&out), Err(e) => { eprintln!("{e}"); 1 } },
+        Some(c @ ("build" | "test" | "stop")) if !a.iter().any(|x| x == "--once") && (c == "stop" || std::env::var_os("CI").is_none_or(|v| v.is_empty())) => match root().and_then(|r| server::ask(&r, &a, c != "stop")) { Ok(Some(c)) => c, Ok(None) if c == "stop" => 0, Ok(None) => here(&out), Err(e) => { eprintln!("{e}"); 1 } },
         Some("serve") => match root().and_then(|r| server::serve(&r, |a, e, out| match run(a, e, out) { Ok(()) => 0, Err(x) => { if !x.is_empty() { out('e', &x); } 1 } })) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } },
         _ => here(&out),
     };
@@ -56,13 +61,16 @@ fn run(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String>
     }
 }
 fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
-    let mut plain = vec![]; let mut opt = std::collections::HashMap::new(); let mut i = a.iter();
-    while let Some(x) = i.next() { match x.strip_prefix("--") { Some(o @ ("variant" | "model" | "expect")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "check" | "dry-run" | "accept-gaps")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+    let mut plain = vec![]; let mut want = test::Want::default(); let mut opt = std::collections::HashMap::new(); let mut i = a.iter();
+    while let Some(x) = i.next() { match x.strip_prefix("--") {
+        Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
+        Some(o @ ("variant" | "model" | "expect")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "check" | "dry-run" | "accept-gaps")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     let how = How { variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     match plain[..] {
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
         ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
         ["build", ref m @ ..] if m.len() < 2 => build(&root()?, m.first().copied(), &how, held, out),
+        ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),
         ["lock", ref m @ ..] if m.len() < 2 => { let r = root()?; let _guard = alone(&r, out)?; let mut p = load(&r)?; let old = read_lock(&r)?.unwrap_or_default(); let mut apps = known(&p, &old); if apps.is_empty() || !m.is_empty() || how.variant.is_some() { let (a, v) = choose(&p, m.first().copied(), &how)?; apps.insert((a, v.name)); } write_lock(&r, &mut p, &old, apps, &how, out).map(|_| ()) }
         ["check"] => edit::check(&root()?, opt.contains_key("json"), out),
         ["show", ref m @ ..] if m.len() < 2 => edit::show(&root()?, m.first().copied(), opt.contains_key("json"), out),
@@ -116,9 +124,9 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
     // Two builds must not write the same files. The lock ends with this function or this process.
     let _guard = alone(root, out)?; let mut p = load(root)?; let (app, v) = choose(&p, module, how)?; let l = locked(root, &mut p, &app, &v.name, how, out)?;
-    let e = match held { Some(e) if e.v.name == v.name && e.usable(&l) => { e.again(p, l, &app)?; e } _ => { *held = None; held.insert(Engine::open(p, l, v, &app, Arc::new(files::Store::open()))?) } };
+    let e = engine(p, l, v, &app, held)?;
     e.notes.lock().unwrap().extend(e.lock.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")));
-    let (n, b) = e.fetch(&app, how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
+    let (n, b) = e.fetch(&[e.module(&app)?], how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
     let r = e.build(&app); let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32();
     if json {
         let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
@@ -132,6 +140,37 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     let b = r.map_err(|f| f.iter().map(|(s, e)| format!("{s} failed:\n{}", Problem::all(root, e).iter().map(Problem::to_string).collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n"))?;
     if steps { for w in &b.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); } }
     out('o', &format!("{} steps ran of {}, {secs:.2} s\n{}", b.ran.len(), b.planned, b.apk.display())); Ok(())
+}
+/// An engine that knows this project as it is now, in this variant: the one from last time if it can still be used.
+fn engine<'e>(p: kiln_xdl::project::Project, l: Lock, v: kiln_xdl::project::Variant, app: &str, held: &'e mut Option<Engine>) -> Result<&'e mut Engine, String> {
+    if held.as_ref().is_none_or(|e| e.v.name != v.name || !e.usable(&l)) { *held = None; return Ok(held.insert(Engine::open(p, l, v, app, Arc::new(files::Store::open()))?)); }
+    let e = held.as_mut().unwrap(); e.again(p, l, app)?; Ok(e)
+}
+fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    use test::How as H; let t = std::time::Instant::now(); let json = how.json; let _guard = alone(root, out)?; let mut p = load(root)?; with_tests(&mut p); let (app, v) = choose(&p, None, how)?;
+    let all: Vec<String> = p.modules.iter().filter(|m| m.tests.is_some()).map(|m| m.path.clone()).collect(); for m in of { p.module(m).ok_or_else(|| format!("there is no module {m}"))?; if !all.contains(&format!("{m}@test")) { return Err(format!("{m} has no tests in src/test")); } }
+    let of: Vec<String> = if of.is_empty() { all } else { of.iter().map(|m| format!("{m}@test")).collect() }; if of.is_empty() { return Err("this project has no tests in src/test".into()); } let of: Vec<&str> = of.iter().map(String::as_str).collect();
+    let l = locked(root, &mut p, &app, &v.name, how, out)?; let e = engine(p, l, v, &app, held)?;
+    let mut need = of.iter().map(|m| e.module(m)).collect::<Result<Vec<_>, _>>()?; let apps: Vec<_> = need.iter().filter(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication).map(|m| e.module(m.tests.as_ref().unwrap())).collect::<Result<_, _>>()?; need.extend(apps);
+    let (n, b) = e.fetch(&need, how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
+    let show = |c: &test::Case| { let at = test::place(c).map_or(String::new(), |p| format!(" ({p})")); format!("  FAILED {}.{}{at}\n    {}", c.class, c.name, c.message.trim_end().replace('\n', "\n    ")) };
+    let r = e.test(&of, want, &|o| if !json && !o.same && !o.cases.is_empty() { let (bad, skipped) = (o.count(H::Failed), o.count(H::Skipped)); out('o', &format!("{:6.2} s  {}: {} passed{}{}", o.seconds, o.module, o.count(H::Passed), if bad > 0 { format!(", {bad} failed") } else { String::new() }, if skipped > 0 { format!(", {skipped} skipped") } else { String::new() })); for c in o.cases.iter().filter(|c| c.how == H::Failed) { out('o', &show(c)); } })?;
+    let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32(); let sum = |h: H| r.outcomes.iter().map(|o| o.count(h.clone())).sum::<usize>(); let (good, bad, skipped) = (sum(H::Passed), sum(H::Failed), sum(H::Skipped)); let none = good + bad + skipped == 0 && !want.only.is_empty() && r.broken.is_empty();
+    if json {
+        let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
+        let v = serde_json::json!({ "ok": bad == 0 && r.broken.is_empty() && !none, "seconds": secs, "passed": good, "failed": bad, "skipped": skipped,
+            "failures": r.outcomes.iter().flat_map(|o| o.cases.iter().filter(|c| c.how == H::Failed).map(|c| serde_json::json!({ "module": o.module, "class": c.class, "name": c.name, "at": test::place(c), "message": c.message, "trace": c.trace }))).collect::<Vec<_>>(),
+            "modules": r.outcomes.iter().map(|o| serde_json::json!({ "module": o.module, "passed": o.count(H::Passed), "failed": o.count(H::Failed), "skipped": o.count(H::Skipped), "seconds": o.seconds, "same": o.same, "xml": o.xml })).collect::<Vec<_>>(),
+            "broken": r.broken.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) });
+        out('o', &format!("{v:#}")); return if v["ok"] == true { Ok(()) } else { Err(String::new()) };
+    }
+    for n in &notes { out('o', &format!("warning: {n}")); }
+    let same: Vec<_> = r.outcomes.iter().filter(|o| o.same).collect(); if !same.is_empty() { out('o', &format!("nothing new for {} modules with {} tests, which passed before", same.len(), same.iter().map(|o| o.cases.len()).sum::<usize>())); }
+    if how.steps { let ran = e.ran.lock().unwrap(); for (s, why) in ran.iter() { out('o', &format!("{:7.2}  {s:44} {why}", e.took(s).unwrap_or(0.0))); } }
+    if none { return Err(format!("no test has a name like {}", want.only.join(" or "))); }
+    let text = format!("{} tests: {good} passed{}{}, {secs:.2} s ({} steps ran of {})", good + bad + skipped, if bad > 0 { format!(", {bad} failed") } else { String::new() }, if skipped > 0 { format!(", {skipped} skipped") } else { String::new() }, r.worked, r.planned);
+    if !r.broken.is_empty() { return Err(format!("{}\n\n{text}, not counting the modules above", r.broken.iter().map(|(s, e)| format!("{s} failed:\n{}", Problem::all(root, e).iter().map(Problem::to_string).collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n"))); }
+    if bad > 0 { Err(text) } else { out('o', &text); Ok(()) }
 }
 /// A message, taken apart: a compiler writes `file:///root/a/B.kt:59:38 text`, Kiln itself `a/kiln.xdl:5:3: text` and perhaps `  fix: ...` below.
 struct Problem { file: Option<String>, line: Option<u32>, column: Option<u32>, text: String, fix: Option<String> }

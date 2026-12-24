@@ -114,7 +114,12 @@ pub struct Lint {
 
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
+    pub target_sdk: Option<i64>,
     pub include_android_resources: bool,
+    pub return_default_values: bool,
+    pub heap: Option<String>,
+    pub jvm_arguments: Vec<String>,
+    pub system_properties: Vec<(String, String)>,
     pub runner: Option<String>,
     pub animations_disabled: bool,
     pub managed_devices: Vec<ManagedDevice>,
@@ -1132,8 +1137,13 @@ impl<'e, 'a> Build<'e, 'a> {
     fn testing(&mut self, r: See<'e, 'a>) -> Testing {
         let mut t = Testing::default();
         let Some(r) = self.rec(r, "testing") else { return t };
+        t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
             t.include_android_resources = self.flag(u, "includeAndroidResources");
+            t.return_default_values = self.flag(u, "returnDefaultValues");
+            t.heap = self.text(u, "heap");
+            t.jvm_arguments = self.texts(u, "jvmArguments");
+            t.system_properties = self.map(u, "systemProperties").filter_map(|(k, v)| Some((k, text_of(v)?))).collect();
         }
         if let Some(d) = self.rec(r, "device") {
             t.runner = self.text(d, "runner");
