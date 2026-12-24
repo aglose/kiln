@@ -130,9 +130,9 @@ impl Engine {
         }
         Ok((f, k))
     }
-    /// Android's plugin keeps the names of parameters for Room's generator, whether the feature `room` or a plain dependency brings it.
+    /// Android's plugin keeps the names of parameters for Room's generator, whether the feature `room` or a plain dependency brings it. Libraries that only share its name, such as `room-compiler-processing`, do not count.
     fn java_args(&self, m: &Module) -> Vec<String> {
-        let mut a = java_args(m); if m.android.is_some() && self.libs("processors", m).iter().any(|l| l.starts_with("androidx.room:room-compiler")) { a.push("-parameters".into()); } a
+        let mut a = java_args(m); if m.android.is_some() && self.libs("processors", m).iter().any(|l| l.starts_with("androidx.room:room-compiler:")) { a.push("-parameters".into()); } a
     }
     /// Code generators. They run when what they can see changed, not when any line did.
     pub fn ksp(&self, m: &Module) -> Res {
