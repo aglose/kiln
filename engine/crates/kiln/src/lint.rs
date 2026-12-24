@@ -1,7 +1,7 @@
 //! Run SDK lint on the selected variant without asking Gradle for a lint model.
 use crate::{build::Plan, engine::{android, Engine, Res}, files::{self, err}, sched::{self, Limits}, server::Out, How};
 use kiln_android::zip::{self, Archive};
-use kiln_xdl::project::{Module, ModuleKind, On, Scope};
+use kiln_xdl::project::{Bucket, Module, ModuleKind, On, Scope};
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBuf}, process::Command, sync::Arc};
 
 pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out) -> Res {
@@ -46,6 +46,8 @@ pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
     }
     if errors.is_empty() { Ok(()) } else { Err(format!("fatal lint checks failed:\n{}", errors.join("\n"))) }
 }
+
+enum Report { Module, Combined, Test }
 
 fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serde_json::Value>> {
     let sdk = e.sdk_root()?;
@@ -105,6 +107,19 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     crate::solve::fetch(&e.p, &e.lock, targets.iter().flat_map(|m| e.libs("lint", m).iter().map(String::as_str)), &e.store, offline)?;
     roots.extend(used);
     e.prepare_lint(app, &roots)?;
+    // Lint can only decide whether a library resource is unused in the
+    // context of the consuming app. A combined invocation has one CLI policy
+    // and baseline, so retain isolated reports when modules need their own.
+    let joint = targets.len() > 1 && app.kind == ModuleKind::AndroidApplication && targets.iter().all(|m| {
+        let l = &m.lint;
+        l.baseline.is_none() && l.checks.is_empty() && l.publish.is_none()
+            && !e.p.root.join(&m.dir).join("lint.xml").is_file()
+            && l.disable == app.lint.disable && l.warnings_as_errors == app.lint.warnings_as_errors
+            && l.allow_errors == app.lint.allow_errors && l.xml_report == app.lint.xml_report
+            && l.sarif_report == app.lint.sarif_report
+    });
+    let linked = if joint { targets.iter().map(|m| m.path.as_str()).collect() } else { BTreeSet::new() };
+    let mut production = String::new();
     let mut reports = vec![];
     for m in targets {
         let mut sources = e.test_sources(m);
@@ -112,11 +127,23 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
         for (_, files) in &separate {
             for f in files { sources.remove(f); }
         }
-        reports.push(e.check_lint(m, m, sources, &tool, &sdk, vital, offline)?);
+        let xml = e.lint_module(m, m, sources, &linked)?;
+        if joint {
+            production.push_str(&xml);
+            if m.path != app.path {
+                // A previous isolated run may have left separate reports.
+                let out = e.at(&m.path).join(if vital { "lint-vital" } else { "lint" });
+                for file in ["project.xml", "results.xml", "results.sarif"] { files::remove(&out.join(file))?; }
+            }
+        } else {
+            reports.push(e.check_lint(m, &xml, Report::Module, &tool, &sdk, vital, offline)?);
+        }
         for (t, files) in separate {
-            reports.push(e.check_lint(&t, m, files.into_iter().collect(), &tool, &sdk, false, offline)?);
+            let xml = e.lint_module(&t, m, files.into_iter().collect(), &BTreeSet::new())?;
+            reports.push(e.check_lint(&t, &xml, Report::Test, &tool, &sdk, false, offline)?);
         }
     }
+    if joint { reports.insert(0, e.check_lint(app, &production, Report::Combined, &tool, &sdk, vital, offline)?); }
     Ok(reports)
 }
 
@@ -209,14 +236,12 @@ impl Engine {
         Ok(jars)
     }
 
-    fn check_lint(&self, m: &Module, parent: &Module, tests: BTreeSet<PathBuf>, tool: &Path, sdk: &Path, vital: bool, offline: bool) -> Res<serde_json::Value> {
+    fn lint_module(&self, m: &Module, parent: &Module, tests: BTreeSet<PathBuf>, linked: &BTreeSet<&str>) -> Res<String> {
         let test = m.path != parent.path;
         let dir = self.p.root.join(&m.dir);
         let at = self.at(&m.path);
-        let out = at.join(if vital { "lint-vital" } else { "lint" });
-        let model = out.join("project.xml");
         let path = |p: &Path| escape(&p.to_string_lossy());
-        let mut xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n", path(&self.p.root), path(sdk));
+        let mut xml = String::new();
         write!(xml, "<module name=\"{}\" dir=\"{}\" android=\"{}\" library=\"{}\"", escape(&m.path), path(&dir), m.android.is_some(), test || m.kind != ModuleKind::AndroidApplication).unwrap();
         if test { xml.push_str(r#" test="true""#); }
         if let Some(a) = &m.android { write!(xml, " compile-sdk-version=\"{}\"", a.compile_sdk).unwrap(); }
@@ -250,17 +275,39 @@ impl Engine {
         }
         for j in self.class_path(m, "compile")?.jars { item("classpath", &j); }
         for jar in self.lint_checks(parent)? { item("lint-checks", &jar); }
-        xml.push_str("</module>\n</project>\n");
+        if !linked.is_empty() {
+            let v = self.variant(m);
+            let deps: BTreeSet<_> = m.dependencies_in(Scope::Main, &v).filter_map(|d| match &d.on {
+                On::Module(n) if matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly)
+                    && linked.contains(n.as_str()) => Some(n),
+                _ => None,
+            }).collect();
+            for dep in deps { writeln!(xml, "<dep module=\"{}\"/>", escape(dep)).unwrap(); }
+        }
+        xml.push_str("</module>\n");
+        Ok(xml)
+    }
+
+    fn check_lint(&self, m: &Module, modules: &str, report: Report, tool: &Path, sdk: &Path, vital: bool, offline: bool) -> Res<serde_json::Value> {
+        let dir = self.p.root.join(&m.dir);
+        let at = self.at(&m.path);
+        let out = at.join(if vital { "lint-vital" } else { "lint" });
+        let model = out.join("project.xml");
+        let path = |p: &Path| escape(&p.to_string_lossy());
+        let xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n{modules}</project>\n", path(&self.p.root), path(sdk));
         files::put(&model, xml.as_bytes())?;
         let mut cmd = Command::new(tool);
         cmd.current_dir(&dir).env("JAVA_HOME", &self.java).args(["--quiet", "--text", "stdout", "--sdk-home"]).arg(sdk).arg("--project").arg(&model);
         let l = &m.lint;
+        // Lint otherwise prints library paths relative to each possibly
+        // different module, making an aggregate report ambiguous.
+        if matches!(report, Report::Combined) { cmd.arg("--fullpath"); }
         if offline { cmd.arg("--offline"); }
         if vital { cmd.arg("--fatalOnly"); }
         if !l.allow_errors { cmd.arg("--exitcode"); }
         if l.warnings_as_errors { cmd.arg("-Werror"); }
         let mut disabled = l.disable.clone();
-        if !test && m.kind == ModuleKind::AndroidApplication {
+        if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication {
             let manifest = at.join("AndroidManifest.xml");
             if versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?) && !disabled.iter().any(|s| s == "MissingVersion") {
                 disabled.push("MissingVersion".into());
