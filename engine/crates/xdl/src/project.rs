@@ -39,7 +39,8 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Repository {
     pub at: Address,
-    /// Groups or `group:name`, with `*` for anything. Empty: everything.
+    pub module_directory: Option<String>,
+    /// Group, group:name or group:name:version, with `*` for anything. Empty: everything.
     pub only: Vec<String>,
     pub except: Vec<String>,
     pub exclusive: bool,
@@ -1117,7 +1118,19 @@ impl<'e, 'a> Build<'e, 'a> {
             if exclusive && only.is_empty() {
                 self.error(i.at, "an exclusive repository must say for what", "add `only [\"com.company.*\"]`");
             }
-            all.push(Repository { at, only, except: self.texts(x, "except"), exclusive, access });
+            let module_directory = self.text(x, "moduleDirectory");
+            if let Some(dir) = &module_directory {
+                let plain = dir.replace("[revision]", "version");
+                if !dir.contains("[revision]") || plain.split('/').any(|s| s.is_empty() || s == "." || s.contains("..")
+                    || !s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))) {
+                    self.error(i.at, "invalid moduleDirectory", "use a relative directory such as sdk-[revision]");
+                }
+                if !exclusive || only.is_empty() || only.iter().any(|c| c.split(':').count() != 3
+                    || c.split(':').any(|s| s.is_empty() || s.contains('*'))) {
+                    self.error(i.at, "moduleDirectory needs exclusive, exact coordinates", "use only with group:name:version and exclusive true");
+                }
+            }
+            all.push(Repository { at, only, except: self.texts(x, "except"), exclusive, access, module_directory });
         }
         for (r, i) in all.iter().zip(self.items(r, "repositories")) {
             let Address::Url(u) = &r.at else { continue };

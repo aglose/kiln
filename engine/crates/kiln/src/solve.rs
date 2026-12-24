@@ -50,7 +50,7 @@ pub fn repos(p: &Project) -> Vec<Repo> {
     let alone: Vec<&String> = p.repositories.iter().filter(|r| r.exclusive).flat_map(|r| &r.only).collect();
     p.repositories.iter().map(|r| {
         let new = match &r.at { Address::Google => Repo::new("google", GOOGLE), Address::MavenCentral => Repo::new("mavenCentral", CENTRAL), Address::GradlePluginPortal => Repo::new("gradlePluginPortal", PLUGINS), Address::Url(u) => { let r = Repo::new("", u); Repo { name: r.url.clone(), ..r } } };
-        Repo { only: r.only.clone(), not: r.except.iter().chain(alone.iter().copied().filter(|o| !r.exclusive || !r.only.contains(o))).cloned().collect(), ..new }
+        Repo { module_directory: r.module_directory.clone(), only: r.only.clone(), not: r.except.iter().chain(alone.iter().copied().filter(|o| !r.exclusive || !r.only.contains(o))).cloned().collect(), ..new }
     }).collect()
 }
 /// The connection with the logins that the build files name. They are looked up only now, and never written anywhere.
@@ -264,8 +264,9 @@ pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, s
 }
 fn get(net: &Net, repos: &[Repo], n: &str, e: &Entry, store: &Store) -> Res<PathBuf> {
     let mut x = n.split('#').next().unwrap().split(':'); let (g, a, v) = (x.next().unwrap_or(""), x.next().unwrap_or(""), x.next().unwrap_or("")); let mut why = vec![]; let known = repos.iter().any(|r| r.name == e.from);
-    for r in repos.iter().filter(|r| !known || r.name == e.from) {
-        let url = kiln_resolve::repos::join(&format!("{}{}/{a}/{v}/", r.url, g.replace('.', "/")), e.at.as_deref().unwrap_or(&e.file));
+    let id = (g.into(), a.into());
+    for r in repos.iter().filter(|r| (!known || r.name == e.from) && r.allows(&id, v)) {
+        let url = r.artifact_url(&id, v, e.at.as_deref().unwrap_or(&e.file))?;
         match net.get(&url) {
             Ok(Some(b)) => { let s = net::sha256(&b); if s != e.sum { why.push(format!("{url} has the checksum {s}, and {} says {}", crate::lock::FILE, e.sum)); continue; } let to = store.dir.join("files").join(&s).join(&e.file); net::write(&to, &b)?; return Ok(to); }
             Ok(None) => why.push(format!("{url} is not there")), Err(x) => why.push(x.to_string()),

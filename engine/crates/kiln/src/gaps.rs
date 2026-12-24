@@ -12,6 +12,12 @@ pub const PLUGIN: &str = kiln_xdl::project::ANDROID_PLUGIN;
 
 pub fn find(model: &Value, p: &Project) -> Vec<String> {
     let mut out = vec![]; let root = model["root"].as_str().unwrap_or(""); let mut plugins: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for name in words(&model["unverifiedFilters"]) {
+        out.push(format!("Kiln cannot verify the content filters of repository {name}"));
+    }
+    for name in words(&model["unverifiedIvy"]) {
+        out.push(format!("Kiln cannot verify the layout of Ivy repository {name}"));
+    }
     for u in kiln_xdl::convert::unknown_plugins(model) { plugins.entry(u).or_default().push(":"); }
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or(""); for u in kiln_xdl::convert::unknown_plugins(x) { plugins.entry(u).or_default().push(path); }

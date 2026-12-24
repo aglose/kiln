@@ -82,6 +82,10 @@ repositories [
 
 `exclusive` means that nobody else is asked for these libraries, so nobody can slip in one of the same name elsewhere. A login is sent to its repository only, never over plain http, never along to where the repository redirects, and stands in no file that Kiln writes.
 
+Both `only` and `except` accept a group, `group:name` or `group:name:version`. A star matches any text in its part. Import translates simple filters and common Gradle regular expressions for prefixes, subgroups and suffixes. For an expression it cannot translate, it reports the gap and limits the repository to the coordinates observed there.
+
+Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "sdk-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
+
 Kiln resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Rules that a Gradle script would write by hand are two lists in the root file:
 
 ```

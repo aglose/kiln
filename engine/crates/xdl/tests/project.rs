@@ -407,7 +407,11 @@ fn repositories() {
     assert!(r[2].exclusive && r[2].only == ["com.b.*"] && matches!(&r[2].access, Some(Access::Login { user: Given::From(u), .. }) if u.name == "U"));
     assert_eq!(r[3].except, ["com.b.*"]);
     assert!(matches!(&r[4].access, Some(Access::Token { header, before: "", .. }) if header == "Private-Token"));
-    for (bad, says) in [(r#"{ url "https://x.example", user "u" }"#, "not a whole login"), (r#"{ url "https://x.example", exclusive true }"#, "must say for what"), (r#""https://u:p@x.example/m2""#, "not the address of a repository"), (r#""libs""#, "not the address of a repository")] {
+    for (bad, says) in [
+        (r#"{ url "https://x.example", moduleDirectory "../[revision]", only ["a:b:1"], exclusive true }"#, "invalid moduleDirectory"),
+        (r#"{ url "https://x.example", moduleDirectory "sdk-[revision]", only ["a:b:*"], exclusive true }"#, "exact coordinates"),
+        (r#"{ url "https://x.example", moduleDirectory "sdk-[revision]", only ["a:b:1"] }"#, "exact coordinates"),
+        (r#"{ url "https://x.example", user "u" }"#, "not a whole login"), (r#"{ url "https://x.example", exclusive true }"#, "must say for what"), (r#""https://u:p@x.example/m2""#, "not the address of a repository"), (r#""libs""#, "not the address of a repository")] {
         let e = errors(&with(bad), &[]);
         assert!(e.contains(says), "{e}");
     }
