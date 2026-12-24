@@ -81,7 +81,12 @@ impl Repos {
             if r.url == GOOGLE && !self.net.offline && !self.at_google(&id.0) { asked.push((i, false)); continue; }
             match self.net.get(&format!("{}{}{file}", r.url, Repos::folder(id, v))) {
                 Ok(Some(b)) => { write(&own, &b)?; for (o, sure) in asked { if sure { write(&self.kept(o, id, v, "none"), b"")?; } } return Ok((b, i)); }
-                Ok(None) => asked.push((i, true)), Err(net::Failure::Refused(e)) => { problem.get_or_insert(e); } Err(e) => return Err(e.to_string()),
+                Ok(None) => asked.push((i, true)),
+                Err(net::Failure::Refused(e)) => { problem.get_or_insert(e); }
+                // Online resolution can skip Google via its group index. With no
+                // index offline, a later eligible repository can still have the POM.
+                Err(e) if self.net.offline && !r.url.starts_with("file:") => { problem.get_or_insert(e.to_string()); }
+                Err(e) => return Err(e.to_string()),
             }
         }
         if problem.is_none() { for &(i, sure) in &asked { if sure { if let Some(b) = self.surely(&format!("{}{}{file}", self.list[i].url, Repos::folder(id, v))).map_err(|e| e.to_string())? { write(&self.kept(i, id, v, "pom"), &b)?; return Ok((b, i)); } } } }
@@ -153,6 +158,21 @@ mod tests {
     use super::*;
     #[test] fn filters() { let r = Repo { only: vec!["androidx.*".into(), "com.google.firebase".into()], not: vec!["*:secret-*".into()], ..Repo::new("g", "https://x/y") }; let may = |g: &str, n: &str| r.may(&(g.into(), n.into())); assert!(may("androidx.core", "core") && may("com.google.firebase", "x") && !may("com.google.firebase.x", "x") && !may("androidx.core", "secret-core")); assert_eq!(r.url, "https://x/y/"); }
     #[test] fn addresses() { assert_eq!(join("https://h/a/33-jre/", "../33-android/x.jar"), "https://h/a/33-android/x.jar"); }
+    #[test]
+    fn offline_looks_in_later_eligible_caches_without_gradle() {
+        let dir = std::env::temp_dir().join(format!("kiln-offline-{}", std::process::id()));
+        let id = ("org.example".into(), "library".into());
+        let mut repos = Repos::new(vec![Repo::new("google", GOOGLE), Repo::new("central", CENTRAL)],
+            Net::new(true, vec![]), &dir, None, HashMap::new());
+        write(&repos.kept(1, &id, "1", "pom"), b"cached").unwrap();
+        assert_eq!(repos.find_pom(&id, "1").unwrap(), (b"cached".to_vec(), 1));
+        assert!(!repos.kept(0, &id, "1", "none").exists());
+        repos.list[1].not.push("org.example".into());
+        assert!(repos.find_pom(&id, "1").unwrap_err().contains("may not use the network"));
+        assert_eq!(repos.requests().0, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test] fn a_whole_project_from_a_folder() {
         let d = std::env::temp_dir().join(format!("kiln-repo-{}", std::process::id())); let _ = fs::remove_dir_all(&d); let pom = |g: &str, n: &str, v: &str, deps: &str| write(&d.join("repo").join(g).join(n).join(v).join(format!("{n}-{v}.pom")), format!("<project><groupId>{g}</groupId><artifactId>{n}</artifactId><version>{v}</version><dependencies>{deps}</dependencies></project>").as_bytes()).unwrap();
         let dep = |g: &str, n: &str, v: &str| format!("<dependency><groupId>{g}</groupId><artifactId>{n}</artifactId><version>{v}</version></dependency>");

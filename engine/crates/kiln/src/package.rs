@@ -70,10 +70,18 @@ impl Engine {
     pub fn manifest(&self, m: &Module) -> Res {
         if let Some(t) = &m.tests { return self.test_manifest(m, self.module(t)?); }
         let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src"); let app = m.kind == ModuleKind::AndroidApplication; let (id, code, name) = self.app_id(m)?; let mut files = vec![src.join("main/AndroidManifest.xml")];
+        let test = crate::instrument::target(m);
+        if let Some(target) = test {
+            let package = self.app_id(self.module(target)?)?.0;
+            let runner = crate::instrument::runner(m)?;
+            let main = self.at(&m.path).join("instrumentation.xml");
+            put(&main, crate::instrument::manifest(&package, runner)?.as_bytes())?;
+            files[0] = main;
+        }
         let mut q = Msg::step("manifest").with("kind", if app { "application" } else { "library" }).with("namespace", &a.namespace).with("package", if app { &id } else { &a.namespace }).with("main", s(&files[0])).with("out", s(&out)); 
         q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = a.target_sdk { q = q.with("targetSdk", t.to_string()); }
         for (n, x) in a.placeholders_for(&self.variant(m)) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
-        for x in self.sets(m).iter().skip(1).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
+        for x in self.sets(m).iter().skip(usize::from(test.is_none())).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
             q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(m).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
             for n in self.libs("manifests", m) { let f = if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }

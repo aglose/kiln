@@ -148,6 +148,15 @@ fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
         ("returnDefaultValues", &a["tests"]["defaults"], t.return_default_values), ("JUnit Platform", &run["platform"], t.junit_platform)] {
         check(name, g.as_bool().is_some_and(|v| v != ours));
     }
+    if m.kind == ModuleKind::AndroidApplication {
+        let device = &a["tests"];
+        for (flag, label) in [("runnerArguments", "testInstrumentationRunnerArguments"), ("customTestId", "testApplicationId"),
+            ("customNamespace", "testNamespace"), ("flavorRunner", "flavor testInstrumentationRunner"), ("orchestrator", "Android Test Orchestrator")] {
+            check(label, device[flag] == true);
+        }
+        check("animationsDisabled", device["noAnimations"].as_bool().is_some_and(|b| b != t.animations_disabled));
+        check("testInstrumentationRunner", device["runner"].as_str().is_some_and(|r| r != t.runner.as_deref().unwrap_or("android.test.InstrumentationTestRunner")));
+    }
     if run.is_object() {
         check("test heap", run["heap"].as_str().unwrap_or("512m") != t.heap.as_deref().unwrap_or("512m"));
         check("test JVM arguments", words(&run["arguments"]).into_iter().filter(|a| !a.starts_with("--add-opens=java.base/java.io=")).ne(t.jvm_arguments.iter().map(String::as_str)));
@@ -254,6 +263,10 @@ mod tests {
             (r#"{"variantSources":{"assets":["ROOT/app/build/generated/extra"]}}"#, "generated/extra"),
             (r#"{"extraWork":["added actions on :app:compileDebugKotlin"]}"#, "compileDebugKotlin"),
             (r#"{"extraWork":["task :app:rewrite wired to :app:dexBuilderDebug"]}"#, ":app:rewrite"),
+            (r#"{"android":{"tests":{"runnerArguments":true}}}"#, "testInstrumentationRunnerArguments"),
+            (r#"{"android":{"tests":{"customTestId":true}}}"#, "testApplicationId"),
+            (r#"{"android":{"tests":{"customNamespace":true}}}"#, "testNamespace"),
+            (r#"{"android":{"tests":{"runner":"PRIVATE"}}}"#, "testInstrumentationRunner"),
             (r#"{"android":{"lint":{"baseline":"PRIVATE"}}}"#, "lint baseline"),
             (r#"{"plugins":["ConventionPlugin_Decorated"]}"#, "ConventionPlugin"),
             (r#"{"plugins":["com.android.custom.Extra"]}"#, "Extra"),

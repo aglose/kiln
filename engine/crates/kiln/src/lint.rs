@@ -68,6 +68,16 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
 }
 
+// Standalone lint checks the source manifest for both fields. Kiln injects
+// them at merge time. Leave the SDK check enabled if either is absent.
+fn versioned(manifest: &str) -> bool {
+    let Ok(doc) = roxmltree::Document::parse(manifest) else { return false };
+    let root = doc.root_element();
+    root.has_tag_name("manifest") && ["versionCode", "versionName"].iter().all(|key| {
+        root.attribute(("http://schemas.android.com/apk/res/android", *key)).is_some_and(|v| !v.trim().is_empty())
+    })
+}
+
 impl Engine {
     // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
     fn prepare_lint(&self, app: &Module, roots: &[&Module]) -> Res {
@@ -157,15 +167,16 @@ impl Engine {
             let attr = if f.is_dir() { "dir" } else { "file" };
             writeln!(xml, "<{kind} {attr}=\"{}\"/>", path(f)).unwrap();
         };
-        for kind in ["java", "kotlin", "res"] {
-            // The CLI project descriptor takes individual files. Passing only the
-            // res directory silently omits layout checks on some SDK versions.
-            for d in self.folders(m, kind) {
-                let resource = kind == "res";
-                for f in files::list(&d, &|n| resource || n.ends_with(".kt") || n.ends_with(".java")) {
-                    item(if resource { "resource" } else { "src" }, &f);
-                }
+        for f in self.written(m) { item("src", &f); }
+        for f in self.test_sources(m) { item(r#"src test="true""#, &f); }
+        for folder in ["generated", "ksp"] {
+            for f in files::list(&at.join(folder), &|n| n.ends_with(".java") || n.ends_with(".kt")) {
+                item(r#"src generated="true""#, &f);
             }
+        }
+        // A directory alone silently omits layout checks on some SDK versions.
+        for d in self.folders(m, "res") {
+            for f in files::list(&d, &|_| true) { item("resource", &f); }
         }
         if m.android.is_some() {
             for set in self.sets(m) {
@@ -186,7 +197,14 @@ impl Engine {
         if vital { cmd.arg("--fatalOnly"); }
         if !l.allow_errors { cmd.arg("--exitcode"); }
         if l.warnings_as_errors { cmd.arg("-Werror"); }
-        if !l.disable.is_empty() { cmd.arg("--disable").arg(l.disable.join(",")); }
+        let mut disabled = l.disable.clone();
+        if m.kind == ModuleKind::AndroidApplication {
+            let manifest = at.join("AndroidManifest.xml");
+            if versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?) && !disabled.iter().any(|s| s == "MissingVersion") {
+                disabled.push("MissingVersion".into());
+            }
+        }
+        if !disabled.is_empty() { cmd.arg("--disable").arg(disabled.join(",")); }
         if let Some(f) = &l.baseline {
             let file = dir.join(f);
             if !file.is_file() { return Err(format!("lint baseline is missing: {}", file.display())); }
@@ -203,5 +221,21 @@ impl Engine {
         if r.status.success() && reports.iter().any(|p| !p.is_file()) { return Err(format!("{}: lint did not write its report: {text}", m.path)); }
         reports.retain(|p| p.is_file());
         Ok(serde_json::json!({"module":m.path, "ok":r.status.success(), "text":text, "files":reports}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::versioned;
+
+    #[test]
+    fn missing_version_requires_both_attributes_on_the_manifest() {
+        let xml = |attrs: &str| format!(r#"<manifest xmlns:a="http://schemas.android.com/apk/res/android" {attrs}/>"#);
+        assert!(versioned(&xml(r#"a:versionName="1.0" a:versionCode="1""#)));
+        for attrs in ["", r#"a:versionCode="2""#, r#"a:versionName="1""#,
+            r#"a:versionCode="2" a:versionName=" ""#, r#"versionCode="2" versionName="1""#] {
+            assert!(!versioned(&xml(attrs)));
+        }
+        assert!(!versioned("<manifest"));
     }
 }

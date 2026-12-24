@@ -4,7 +4,7 @@ description: Move an Android project from Gradle to the Kiln engine, which build
 ---
 # Build a project without Gradle
 
-The engine in `engine/` builds debug and release APKs and app bundles and runs unit tests without Gradle. Android SDK lint runs through `kiln lint`. Tests on a device still use Gradle, so keep the Gradle files. Kiln only adds files named `kiln.xdl` and `kiln.lock` and the ignored folder `.kiln/`.
+The engine in `engine/` builds debug and release APKs and app bundles and runs unit tests without Gradle. Android SDK lint runs through `kiln lint`. For application tests on a connected device use `kiln device-test`. Keep the Gradle files for Android Studio, unsupported tests and comparisons. Kiln only adds files named `kiln.xdl` and `kiln.lock` and the ignored folder `.kiln/`.
 
 You need: a project that its own Gradle builds on this machine, Kotlin 2.3 or newer, a JDK 17 or newer in `JAVA_HOME`, `ANDROID_HOME`, Rust (`cargo`), and disk for a second copy of the project's libraries.
 
@@ -21,7 +21,8 @@ You need: a project that its own Gradle builds on this machine, Kotlin 2.3 or ne
 6. **Check lint.** Install Android SDK Command-line Tools (latest). Compare `kiln lint --variant NAME --json` with the same variant in Gradle. Check the baseline, custom checks and any warnings about skipped rules. Imported `lint.checkReleaseBuilds` runs fatal checks before a non-debuggable build. Use `kiln lint --vital --variant NAME` to run those checks separately.
 7. **Build the release**, if the project has one. First compare it with `kiln import --variant release`, then run `kiln build --variant release`, and with `--bundle` for the `.aab` that Google Play takes. Compare `r8/configuration.txt` and `mapping.txt` in `.kiln/release/app/` with Gradle's in `app/build/outputs/mapping/`: the same rules, the same classes kept. Then start the app and use it, because R8's mistakes only show there. The key's passwords come from `{ env "NAME" }`.
 8. **Run the tests.** `./gradlew testDebugUnitTest --continue` (with the project's variant), then `kiln test`. Compare names and results, not only the numbers: Gradle's are in `*/build/test-results`, Kiln's in `.kiln/<variant>/**/results`, both as JUnit XML. A test that fails with both is not Kiln's; report every other difference. `kiln test :module --only Class.method --json` gives an agent one test and its failure with file and line.
-9. **Measure**, with the same edit for both tools, nothing else running, at least three rounds, the middle value: no change, a change inside a function, a new function, a clean build. Report where Kiln is slower first.
+9. **Compare device tests** when the app has `src/androidTest`. Use an unminified debug variant with minSdk 24 or newer. Check the runner and its dependencies, then run `kiln device-test :app --variant NAME --assemble-only` to lock the test dependencies and build both APKs. With a test device selected, run `kiln device-test :app --variant NAME --locked --device SERIAL`. This installs both APKs. Compare the JUnit XML in `.kiln/<variant>/app@androidTest/results` with Gradle's connected tests on that device. Keep Gradle for Orchestrator, managed device provisioning and standalone test modules.
+10. **Measure**, with the same edit for both tools, nothing else running, at least three rounds, the middle value: no change, a change inside a function, a new function, a clean build. Report where Kiln is slower first.
 
 `kiln show :module` prints every value in effect and the line it comes from. `kiln edit` changes build files and refuses to add an error. All commands have `--json`.
 
