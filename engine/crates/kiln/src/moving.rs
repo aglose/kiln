@@ -70,7 +70,7 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
             if let Some(path) = x["path"].as_str() { how.instrument.insert((path.to_string(), v.clone())); }
         }
     }
-    let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);
+    let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p, &l); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);
     if !how.json { for note in &advice { out('o', note); } }
     if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }

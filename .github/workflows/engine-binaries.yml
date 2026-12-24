@@ -4,8 +4,14 @@ on:
     paths: [engine/**, LICENSE, .github/workflows/engine-binaries.yml]
   push:
     branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
     paths: [engine/**, LICENSE, .github/workflows/engine-binaries.yml]
   workflow_dispatch:
+    inputs:
+      draft_version:
+        description: 'Optional. From main, attach both archives to an existing draft at this tag (vX.Y.Z). Leave empty for artifacts only.'
+        type: string
+        required: false
 permissions: { contents: read }
 
 jobs:
@@ -14,35 +20,54 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Reserve macOS runners for main and manual builds.
+        # Reserve macOS runners for main, tags and manual builds.
         platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64"]' || '["linux-x64","macos-arm64"]') }}
     runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || 'ubuntu-24.04' }}
     timeout-minutes: 20
     env:
-      NAME: kiln-${{ matrix.platform }}
+      PLATFORM: ${{ matrix.platform }}
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.draft_version || '' }}
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
+      - name: Validate the requested version
+        shell: bash
+        run: |
+          if [[ -n "$VERSION" && ! "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected a stable version tag such as v1.2.3"
+            exit 1
+          fi
+          if [[ -n "$DRAFT_VERSION" && "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Select main to attach archives to a draft"
+            exit 1
+          fi
+          echo "NAME=kiln-${VERSION:+$VERSION-}$PLATFORM" >> "$GITHUB_ENV"
+        env:
+          DRAFT_VERSION: ${{ inputs.draft_version }}
       - run: cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
       - name: Package the executable and verify the download outside the checkout
         shell: bash
         run: |
-          case "$NAME:$(uname -sm)" in
-            "kiln-linux-x64:Linux x86_64"|"kiln-macos-arm64:Darwin arm64") ;;
+          case "$PLATFORM:$(uname -sm)" in
+            "linux-x64:Linux x86_64"|"macos-arm64:Darwin arm64") ;;
             *) echo "Unexpected runner for $NAME"; exit 1 ;;
           esac
           work=$(mktemp -d "$RUNNER_TEMP/kiln.XXXXXXXX")
           mkdir "$work/$NAME" "$work/install" "$work/example" "$RUNNER_TEMP/dist"
           cp engine/target/release/kiln LICENSE "$work/$NAME/"
           git rev-parse HEAD > "$work/$NAME/COMMIT"
+          echo "${VERSION:-snapshot}" > "$work/$NAME/VERSION"
           git archive HEAD:engine/example | tar -xf - -C "$work/example"
 
           # A tarball preserves the executable bit across artifact downloads.
-          cd "$RUNNER_TEMP/dist"
-          tar -czf "$NAME.tar.gz" -C "$work" "$NAME"
+          pushd "$RUNNER_TEMP/dist"
+          # Suppress macOS AppleDouble metadata files.
+          COPYFILE_DISABLE=1 tar -czf "$NAME.tar.gz" -C "$work" "$NAME"
           shasum -a 256 "$NAME.tar.gz" > SHA256SUMS
-          shasum -a 256 -c SHA256SUMS
-          tar -xzf "$NAME.tar.gz" -C "$work/install"
+          popd
+          python3 engine/tests/verify_archive.py "$RUNNER_TEMP/dist" "$PLATFORM" "$VERSION" "$GITHUB_SHA"
+          tar -xzf "$RUNNER_TEMP/dist/$NAME.tar.gz" -C "$work/install"
+          cmp engine/target/release/kiln "$work/install/$NAME/kiln"
           cd "$work/example"
           cli="$work/install/$NAME/kiln"
           echo "KILN_CLI=$cli" >> "$GITHUB_ENV"
@@ -88,3 +113,60 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
+
+  draft:
+    name: Attach verified archives to a draft
+    needs: package
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.draft_version != ''
+    permissions: { contents: write }
+    concurrency: engine-draft-${{ inputs.draft_version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ inputs.draft_version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Require the existing tag to point to this exact commit
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse --verify "refs/tags/$VERSION^{commit}")" = "$GITHUB_SHA" || {
+            echo "Tag $VERSION must already point to $GITHUB_SHA"
+            exit 1
+          }
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kiln-${{ inputs.draft_version }}-*
+          path: ${{ runner.temp }}/packages
+      - name: Recheck both downloads against the tagged source
+        run: |
+          mkdir "$RUNNER_TEMP/assets"
+          for platform in linux-x64 macos-arm64; do
+            name="kiln-$VERSION-$platform"
+            dir="$RUNNER_TEMP/packages/$name"
+            python3 engine/tests/verify_archive.py "$dir" "$platform" "$VERSION" "$GITHUB_SHA"
+            cp "$dir/$name.tar.gz" "$RUNNER_TEMP/assets/"
+            cp "$dir/SHA256SUMS" "$RUNNER_TEMP/assets/$name.tar.gz.sha256"
+          done
+      - name: Upload only missing assets to an existing draft
+        working-directory: ${{ runner.temp }}/assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release="$RUNNER_TEMP/release.json"
+          gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets > "$release"
+          jq -e --arg tag "$VERSION" '.isDraft == true and .tagName == $tag' "$release" >/dev/null || {
+            echo "Expected a draft release for $VERSION"
+            exit 1
+          }
+          files=(*.tar.gz *.tar.gz.sha256)
+          test "${#files[@]}" -eq 4
+          for file in "${files[@]}"; do
+            jq -e --arg file "$file" 'all(.assets[]; .name != $file)' "$release" >/dev/null || {
+              echo "Refusing to replace $file"
+              exit 1
+            }
+          done
+          gh release upload "$VERSION" --repo "$GITHUB_REPOSITORY" "${files[@]}"

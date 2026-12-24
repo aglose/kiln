@@ -27,7 +27,14 @@ def compare(root, variant, messages, advice):
             or messages[0] != "Kiln would build something else than Gradle here:"
             or not messages[-1].startswith("Say it in the build files")):
         raise AssertionError("Unexpected import result\n" + "\n".join(messages[:12])[:2400])
-    assert sorted(note.split()[0] for note in advice) == ["Fulladle", "refreshVersions"], advice
+    assert sorted(note.split()[0] for note in advice) == ["Fulladle", "androidTestUtil", "refreshVersions"], advice
+    compile_count, runtime_count = compare_graph(root, variant)
+    assert "last import did not pass" in refused(root, "build", "--offline", "--locked")[0]
+    print(f"{variant} matched {compile_count} compile and {runtime_count} runtime entries in order. "
+          f"{len(expected)} known asset diagnostics blocked the build.")
+
+
+def compare_graph(root, variant):
     model = json.loads((root / ".kiln/gradle.json").read_text())
     assert model["variant"] == variant and len(model["modules"]) == 206
     app = next(m for m in model["modules"] if m["path"] == ":app")
@@ -44,9 +51,7 @@ def compare(root, variant, messages, advice):
         assert len(gradle) == count and kiln == gradle, f"{variant} {kind} graph changed"
     assert len(app.get("deviceCompile") or []) == device_compile
     assert len(app.get("deviceRuntime") or []) == device_runtime
-    assert "last import did not pass" in refused(root, "build", "--offline", "--locked")[0]
-    print(f"{variant} matched {compile_count} compile and {runtime_count} runtime entries in order. "
-          f"{len(expected)} known asset diagnostics blocked the build.")
+    return compile_count, runtime_count
 
 
 def check(root, variant):

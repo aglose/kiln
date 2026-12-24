@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 
 def write(path, text):
@@ -29,6 +30,14 @@ buildscript {
 }
 """)
         write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+        # A project-local compiler plugin masquerading as a routine support JAR.
+        # The model must expose the actual file without loading its provider.
+        plugin = root / "app/annotations-13.0.jar"
+        with ZipFile(plugin, "w") as jar:
+            jar.writestr("META-INF/services/org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar",
+                         "example.HiddenRegistrar\n")
+        helper = root / "app/fixtures/local helper.apk"
+        write(helper, "Model only. Do not install.")
         write(root / "app/build.gradle", """\
 plugins { id "com.android.application" }
 androidComponents.beforeVariants(androidComponents.selector().withBuildType("disabled")) { it.enable = false }
@@ -44,10 +53,14 @@ android {
         versionName "1"
     }
 }
-dependencies { implementation project(":shared") }
+dependencies {
+    implementation project(":shared")
+    androidTestUtil files("fixtures/local helper.apk")
+}
 evaluationDependsOn(":tools")
 def stagedWork = project(":tools").tasks.named("prepare").get()
 tasks.configureEach { task ->
+    if (task.name == "compileDebugKotlin") task.pluginClasspath.from(files("annotations-13.0.jar"))
     if (task.name == "preDebugBuild") {
         task.dependsOn stagedWork
         task.finalizedBy ":tools:finish"
@@ -74,6 +87,10 @@ tasks.register("unrelated") { doLast guard }
                        env=dict(os.environ, KILN_MODEL=str(model), KILN_VARIANT="debug"))
         data = json.loads(model.read_text(encoding="utf-8"))
         modules = {mod["path"]: mod for mod in data["modules"]}
+        helpers = modules[":app"]["declared"]["androidTestUtil"]
+        assert [h.get("files") for h in helpers] == [[str(helper.resolve())]], helpers
+        jars = modules[":app"]["tasks"]["kotlin"]["pluginJars"]
+        assert plugin.resolve() in [Path(jar).resolve() for jar in jars], jars
         work = modules[":app"]["extraWork"]
         assert "task :tools:rewrite wired to :tools:stage" in work, work
         assert "task :tools:checkClasses wired to :tools:finish" in work, work

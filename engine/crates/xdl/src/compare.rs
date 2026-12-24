@@ -42,7 +42,7 @@ pub fn compare(model: &Json, p: &Project) -> Vec<Line> {
             continue;
         };
         let mut c = Compare { p, m, out: vec![] };
-        c.dependencies(t);
+        c.dependencies(t, model["root"].as_str().unwrap_or_default());
         c.settings(t);
         out.append(&mut c.out);
     }
@@ -94,10 +94,16 @@ impl Compare<'_> {
         }
     }
 
-    fn dependencies(&mut self, t: &Json) {
+    fn dependencies(&mut self, t: &Json, root: &str) {
         let mut theirs = vec![];
         for (c, all) in t["declared"].as_object().into_iter().flatten().filter(|c| !internal(c.0)) {
             for d in all.as_array().into_iter().flatten() {
+                if c == "androidTestUtil" {
+                    if let Some(files) = crate::convert::device_helper_files(root, &self.m.dir, &d["files"]) {
+                        theirs.extend(files.into_iter().map(|path| format!("androidTestUtil: {path}")));
+                        continue;
+                    }
+                }
                 if self.m.features.metro.is_some() && metro_runtime(c, d["lib"].as_str().unwrap_or("")) {
                     continue;
                 }
@@ -128,7 +134,7 @@ impl Compare<'_> {
             ours.extend(a.desugaring.iter().map(|l| format!("coreLibraryDesugaring: {l}")));
             ours.extend(a.tested_app.iter().map(|m| format!("testedApks: {m}")));
         }
-        let named = |on: &On| match on { On::Module(m) => m.clone(), On::Library(l) => l.to_string(), _ => String::new() };
+        let named = |on: &On| match on { On::Module(m) | On::File(m) => m.clone(), On::Library(l) => l.to_string(), _ => String::new() };
         ours.extend(self.m.lint.checks.iter().map(|x| format!("lintChecks: {}", named(x))));
         ours.extend(self.m.testing.helpers.iter().map(|x| format!("androidTestUtil: {}", named(x))));
         ours.extend(self.m.lint.publish.iter().map(|m| format!("lintPublish: {m}")));

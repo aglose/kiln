@@ -127,6 +127,7 @@ record FromEnvironment {
 /// `:libs.x.y` for a library or a bundle in `gradle/libs.versions.toml`, `:projects.x.y` for the module in the folder
 /// `x/y`, or "group:name:version".
 type Notation = Symbol | String
+type DeviceHelper = Symbol | String | Files
 
 type Dependency = Symbol | String | Platform | Library | Files
 
@@ -236,8 +237,8 @@ record DeviceTests {
   runner: String?
   /// Switches the animations of the system off while they run.
   animationsDisabled: Bool = false
-  /// Apps that are installed next to the tests, such as `androidx.test:orchestrator`.
-  helpers: [Notation]?
+  /// Prebuilt APKs relative to this module. Library and project references still require Gradle.
+  helpers: [DeviceHelper]?
   /// Emulators that Kiln starts for the tests, by name.
   managedDevices: [String: ManagedDevice]?
 }

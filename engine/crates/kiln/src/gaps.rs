@@ -1,9 +1,9 @@
 //! Where Kiln would build something else than Gradle, as far as Gradle's own model shows it.
 //!
 //! Kiln does not have a word for everything Android's plugin can do. That is no harm as long as nobody finds out from a wrong app: `kiln import` lists every such place.
-use crate::compile::java_text;
+use crate::{compile::java_text, files, lock::Lock};
 use kiln_xdl::convert::NATIVE;
-use kiln_xdl::project::{ConstantValue, KeepRules, Module, ModuleKind, Project, Variant};
+use kiln_xdl::project::{ConstantValue, Features, KeepRules, Module, ModuleKind, On, Project, Variant};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
@@ -27,8 +27,28 @@ fn versions_resolved(model: &Value) -> bool {
     })
 }
 
-fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
+// Conversion infers features from the short class name. Do not let a
+// same-named convention plugin stand in for a compiler integration.
+fn unknown_plugins(model: &Value) -> Vec<String> {
     let mut unknown = kiln_xdl::convert::unknown_plugins(model);
+    for plugin in words(&model["plugins"]) {
+        let Some((package, name)) = plugin.trim_end_matches("_Decorated").rsplit_once('.') else { continue };
+        let expected = match name {
+            "ComposeCompilerGradleSubplugin" => "org.jetbrains.kotlin.compose.compiler.gradle",
+            "SerializationGradleSubplugin" => "org.jetbrains.kotlinx.serialization.gradle",
+            "ParcelizeSubplugin" => "org.jetbrains.kotlin.gradle.internal",
+            "MetroGradleSubplugin" => "dev.zacsweers.metro.gradle",
+            "KspGradleSubplugin" => "com.google.devtools.ksp.gradle",
+            "ScriptingKotlinGradleSubplugin" | "ScriptingGradleSubplugin" => "org.jetbrains.kotlin.gradle.scripting.internal",
+            _ => continue,
+        };
+        if package != expected { unknown.push(name.into()); }
+    }
+    unknown
+}
+
+fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
+    let mut unknown = unknown_plugins(model);
     let mut advice = vec![];
     let tools = &model["rootTools"];
     let plugins = words(&model["plugins"]);
@@ -52,7 +72,7 @@ fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
     (unknown, advice)
 }
 
-pub fn find(model: &Value, p: &Project) -> (Vec<String>, Vec<&'static str>) {
+pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'static str>) {
     let mut out = vec![]; let root = model["root"].as_str().unwrap_or(""); let mut plugins: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for name in words(&model["unverifiedFilters"]) {
         out.push(format!("Kiln cannot verify the content filters of repository {name}"));
@@ -60,12 +80,18 @@ pub fn find(model: &Value, p: &Project) -> (Vec<String>, Vec<&'static str>) {
     for name in words(&model["unverifiedIvy"]) {
         out.push(format!("Kiln cannot verify the layout of Ivy repository {name}"));
     }
-    let (unknown, advice) = root_plugins(model);
+    let mut jars = CompilerJars { lock, known: BTreeMap::new(), cache: files::Store::open().gradle };
+    let (unknown, mut advice) = root_plugins(model);
+    // These dependencies are only installed by device-test. Keep their exact
+    // declarations and block that command until we can install them.
+    if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| !matches!(h, On::File(_)))) {
+        advice.push("androidTestUtil declares Maven or project helpers. Keep Gradle for device tests in those modules.");
+    }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
     for x in model["modules"].as_array().into_iter().flatten() {
-        let path = x["path"].as_str().unwrap_or(""); for u in kiln_xdl::convert::unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
+        let path = x["path"].as_str().unwrap_or(""); for u in unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
-        let mut l = vec![]; settings(x, m, p, &mut l); if m.kind != ModuleKind::AndroidTest { module(x, m, p, root, &mut l); } out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
+        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); if m.kind != ModuleKind::AndroidTest { module(x, m, p, root, &mut l); } out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
         if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && m.kind == ModuleKind::AndroidApplication) {
             out.push(format!("Kiln follows version {plugin} of the Android plugin, and the project uses {v}"));
@@ -168,8 +194,87 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
         if k.build_config.is_none() { out.push("Gradle gives it a class BuildConfig, and the build files do not".into()); }
     }
 }
+// The same classpath is shared by many modules. Check each file once,
+// then check the feature that enables it separately for each module.
+struct CompilerJars<'a> {
+    lock: &'a Lock,
+    cache: std::path::PathBuf,
+    known: BTreeMap<String, Option<&'static str>>,
+}
+
+impl CompilerJars<'_> {
+    fn supported(&mut self, paths: &Value, features: &Features, kotlin: &str) -> bool {
+        let Some(paths) = paths.as_array() else { return false };
+        let mut enabled = BTreeSet::new();
+        for path in paths {
+            let Some(path) = path.as_str() else { return false };
+            if !self.known.contains_key(path) {
+                let tool = self.inspect(Path::new(path), kotlin);
+                self.known.insert(path.into(), tool);
+            }
+            let Some(tool) = self.known[path] else { return false };
+            if tool != "support" && !enabled.insert(tool) { return false; }
+        }
+        enabled.contains("compose") == features.compose.is_some() &&
+            enabled.contains("serialization") == features.kotlin_serialization &&
+            enabled.contains("parcelize") == features.parcelize &&
+            enabled.contains("metro") == features.metro.is_some()
+    }
+
+    fn inspect(&self, jar: &Path, kotlin: &str) -> Option<&'static str> {
+        // Only the exact compiler artifacts Kiln selected can enable these
+        // features. A local JAR with the same name and registrar is not enough.
+        if !jar.is_file() { return None; }
+        let name = jar.file_name()?.to_str()?;
+        for tool in ["compose", "serialization", "parcelize", "metro"] {
+            for id in self.lock.parts(tool) {
+                for file in self.lock.libraries.get(id)? {
+                    if file.file == name {
+                        return (files::sha256(jar).ok()? == file.sum).then_some(tool);
+                    }
+                }
+            }
+        }
+        // Gradle also puts runtime libraries and Kotlin's default scripting
+        // plugin on this path. Some are absent from Kiln's own tool graph.
+        // Require a known module from Gradle's cache, not a filename prefix.
+        let canonical = jar.canonicalize().ok()?;
+        let path = canonical.strip_prefix(self.cache.canonicalize().ok()?).ok()?.to_str()?;
+        let fields: Vec<_> = path.split('/').collect();
+        let [group, artifact, version, _, file] = fields.as_slice() else { return None };
+        if *file != format!("{artifact}-{version}.jar") { return None; }
+        match (*group, *artifact) {
+            ("org.jetbrains.kotlin", "kotlin-stdlib" | "kotlin-stdlib-jdk7" | "kotlin-stdlib-jdk8" | "kotlin-reflect" |
+                "kotlin-script-runtime" | "kotlin-daemon-embeddable" | "kotlin-compiler-embeddable" | "kotlin-build-tools-api") |
+            ("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm") | ("org.jetbrains", "annotations") |
+            ("com.google.devtools.ksp", "symbol-processing-api") => {}
+            ("org.jetbrains.kotlin", "kotlin-scripting-compiler-embeddable" | "kotlin-scripting-compiler-impl-embeddable" |
+                "kotlin-scripting-jvm" | "kotlin-scripting-common") if *version == kotlin => {}
+            _ => return None,
+        }
+        if let Some(entries) = self.lock.libraries.get(&format!("{group}:{artifact}:{version}")) {
+            let sum = files::sha256(jar).ok()?;
+            if !entries.iter().any(|e| e.file == name && e.sum == sum) { return None; }
+        }
+        let archive = kiln_android::zip::Archive::open(jar).ok()?;
+        for e in &archive.entries {
+            let Some(service) = e.name.strip_prefix("META-INF/services/org.jetbrains.kotlin.compiler.plugin.") else { continue };
+            if *artifact != "kotlin-scripting-compiler-embeddable" || e.size > 4096 { return None; }
+            let provider = match service {
+                "CommandLineProcessor" => "ScriptingCommandLineProcessor",
+                "CompilerPluginRegistrar" => "ScriptingK2CompilerPluginRegistrar",
+                "ComponentRegistrar" => "ScriptingCompilerConfigurationComponentRegistrar",
+                _ => return None,
+            };
+            let contents = String::from_utf8(archive.read(e).ok()?).ok()?;
+            if contents.trim() != format!("org.jetbrains.kotlin.scripting.compiler.plugin.{provider}") { return None; }
+        }
+        Some("support")
+    }
+}
+
 /// Only report names. Arguments, properties, aliases and placeholder values can be private.
-fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
+fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJars, out: &mut Vec<String>) {
     let (a, tasks, run) = (&x["android"], &x["tasks"], &x["testRun"]);
     for work in words(&x["extraWork"]) {
         out.push(format!("Kiln cannot verify Gradle's {work}"));
@@ -206,16 +311,42 @@ fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
             check("Kotlin compiler plugin options", true);
         }
     }
-    for jar in words(&kt["pluginJars"]) {
-        let name = jar.rsplit('/').next().unwrap_or(jar);
-        let known = ["kotlin-stdlib-", "kotlin-reflect-", "kotlin-script-runtime-", "kotlin-scripting-", "kotlin-daemon-", "kotlin-compiler-embeddable-", "kotlin-build-tools-", "kotlinx-coroutines-", "annotations-", "symbol-processing-api-"].iter().any(|prefix| name.starts_with(prefix))
-            || m.features.compose.is_some() && name.starts_with("kotlin-compose-compiler-plugin-")
-            || m.features.kotlin_serialization && name.starts_with("kotlin-serialization-compiler-plugin-")
-            || m.features.parcelize && name.starts_with("kotlin-parcelize-compiler-")
-            || m.features.metro.as_ref().is_some_and(|v| name == format!("compiler-{}.jar", v.version));
-        check("Kotlin compiler plugins", !known);
+    if let Some(paths) = kt.get("pluginJars") {
+        check("Kotlin compiler plugins", !jars.supported(paths, &m.features, &p.kotlin_version));
     }
+    check("Kotlin compiler plugins", words(&kt["free"]).iter().any(|arg|
+        *arg == "-Xplugin" || arg.starts_with("-Xplugin=") || *arg == "-Xcompiler-plugin" || arg.starts_with("-Xcompiler-plugin=")));
     let t = &m.testing;
+    let declared = &x["declared"]["androidTestUtil"];
+    if !declared.is_null() || !t.helpers.is_empty() {
+        let expected = declared.as_array().and_then(|deps| {
+            let mut helpers = vec![];
+            for d in deps {
+                if let Some(lib) = d["lib"].as_str() {
+                    helpers.push(On::Library(kiln_xdl::catalog::Library::parse(lib)?));
+                } else if let Some(module) = d["module"].as_str() {
+                    helpers.push(On::Module(module.into()));
+                } else {
+                    let files = kiln_xdl::convert::device_helper_files(root, &m.dir, &d["files"])?;
+                    if m.kind != ModuleKind::AndroidApplication { return None; }
+                    let project = p.root.canonicalize().ok()?;
+                    for file in &files {
+                        let resolved = project.join(&m.dir).join(file).canonicalize().ok()?;
+                        let relative = resolved.strip_prefix(&project).ok()?;
+                        if !resolved.is_file() || relative.iter().any(|part| part == "build" || part == ".kiln") {
+                            return None;
+                        }
+                    }
+                    helpers.extend(files.into_iter().map(On::File));
+                }
+            }
+            Some(helpers)
+        });
+        match expected {
+            Some(helpers) => check("androidTestUtil helpers", helpers != t.helpers),
+            None => out.push("androidTestUtil files must be prebuilt APKs in the application project".into()),
+        }
+    }
     for (name, g, ours) in [("includeAndroidResources", &a["tests"]["resources"], t.include_android_resources),
         ("returnDefaultValues", &a["tests"]["defaults"], t.return_default_values), ("JUnit Platform", &run["platform"], t.junit_platform)] {
         check(name, g.as_bool().is_some_and(|v| v != ours));
@@ -360,6 +491,38 @@ fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() 
 mod tests {
     use super::*;
     #[test]
+    fn compiler_plugins_require_the_locked_bytes_and_the_enabled_feature() {
+        let dir = std::env::temp_dir().join(files::unique());
+        let name = "kotlin-parcelize-compiler-2.4.21.jar";
+        let jar = dir.join(name);
+        let service = "META-INF/services/org.jetbrains.kotlin.compiler.plugin.CompilerPluginRegistrar";
+        let bytes = |code| kiln_android::zip::stored(&[
+            (service.into(), b"org.jetbrains.kotlin.parcelize.ParcelizeComponentRegistrar".to_vec()),
+            ("org/jetbrains/kotlin/parcelize/ParcelizeComponentRegistrar.class".into(), vec![code]),
+        ]).unwrap();
+        files::write(&jar, &bytes(1)).unwrap();
+        let id = "org.jetbrains.kotlin:kotlin-parcelize-compiler:2.4.21";
+        let sum = files::sha256(&jar).unwrap();
+        let lock = Lock::parse(&format!("library {id} {name} {sum}\n[tool parcelize]\n{id}\n")).unwrap();
+        let mut jars = CompilerJars { lock: &lock, cache: dir.join("cache"), known: BTreeMap::new() };
+        let features = Features { parcelize: true, ..Features::default() };
+        let paths = serde_json::json!([jar]);
+        assert!(jars.supported(&paths, &features, "2.4.21"));
+        assert!(!jars.supported(&paths, &Features::default(), "2.4.21"));
+        assert!(!jars.supported(&serde_json::json!([]), &features, "2.4.21"));
+        let other = dir.join("custom").join(name);
+        files::write(&other, &bytes(2)).unwrap();
+        assert!(!jars.supported(&serde_json::json!([other]), &features, "2.4.21"));
+
+        let support = jars.cache.join("org.jetbrains/annotations/13.0/hash/annotations-13.0.jar");
+        files::write(&support, &kiln_android::zip::stored(&[]).unwrap()).unwrap();
+        assert_eq!(jars.inspect(&support, "2.4.21"), Some("support"));
+        files::write(&support, &bytes(2)).unwrap();
+        assert_eq!(jars.inspect(&support, "2.4.21"), None);
+        files::remove(&dir).unwrap();
+    }
+
+    #[test]
     fn root_tools_require_reviewed_jars_and_resolved_versions() {
         let model = serde_json::json!({
             "plugins": ["com.osacky.flank.gradle.FulladlePlugin", "de.fayard.refreshVersions.core.RefreshVersionsCorePlugin"],
@@ -396,7 +559,16 @@ mod tests {
         w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}\n"); w("shared/res/values/a.xml", "<resources/>");
         let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{"file":"/home/u/.android/debug.keystore"}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
-        merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p).0; crate::files::remove(&d).unwrap(); r
+        merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
+    }
+    #[test]
+    fn import_rejects_unresolved_device_helpers() {
+        for dep in [r#"{"lib":"androidx.test:orchestrator:1.5.0"}"#, r#"{"module":":other"}"#,
+                    r#"{"files":null}"#, r#"{"files":["ROOT/app/missing.apk"]}"#,
+                    r#"{"files":["ROOT/app/build/outputs/debug.apk"]}"#, r#"{"files":["ROOT/shared/res/values/a.xml"]}"#] {
+            let change = format!(r#"{{"declared":{{"androidTestUtil":[{dep}]}}}}"#);
+            assert!(gaps(&change).iter().any(|g| g.contains("androidTestUtil")), "{dep}");
+        }
     }
     #[test] fn nothing_is_dropped_in_silence() {
         assert!(gaps("{}").is_empty(), "{:?}", gaps("{}"));
@@ -433,6 +605,10 @@ mod tests {
             (r#"{"effective":{"signing":{"alias":"PRIVATE","schemes":[null,false]}}}"#, "alias"),
             (r#"{"tasks":{"java":{"args":["PRIVATE"]}}}"#, "compiler arguments"),
             (r#"{"tasks":{"kotlin":{"progressive":true}}}"#, "progressive"),
+            (r#"{"plugins":["custom.ParcelizeSubplugin_Decorated"]}"#, "ParcelizeSubplugin"),
+            (r#"{"tasks":{"kotlin":{"pluginJars":["PRIVATE/annotations-13.0.jar"]}}}"#, "Kotlin compiler plugins"),
+            (r#"{"tasks":{"kotlin":{"pluginJars":null}}}"#, "Kotlin compiler plugins"),
+            (r#"{"tasks":{"kotlin":{"free":["-Xplugin=PRIVATE"]}}}"#, "Kotlin compiler plugins"),
             (r#"{"testRun":{"environmentChanged":true}}"#, "environmentChanged"),
             (r#"{"testRun":{"filters":true}}"#, "filters"),
             (r#"{"testRun":{"categories":true}}"#, "categories"),
