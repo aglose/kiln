@@ -27,14 +27,8 @@ def diagnostics(messages):
         "- :app: Kiln cannot verify Gradle's task :app:copyFdroidDebugLicenseeReportToAssets wired to :app:mergeFdroidDebugAssets",
         "- :app: Kiln cannot verify Gradle's task :app:licenseeAndroidFdroidDebug wired to :app:copyFdroidDebugLicenseeReportToAssets",
         "- :app: splits are not supported: abi",
-        "- :app: resValues differ or cannot be verified: string/app_name, string/login_redirect_scheme",
-        "- :app: manifest placeholders differ or cannot be verified: elementMobileLinkPath",
-        "- :app: versionCode is 202612030 in Gradle and 20261203 in the build files",
         "- :app: Gradle signs with /app/signature/debug.keystore, and the build files do not",
         "- :app: these fields of BuildConfig are not the same in Gradle and in the build files: GIT_BRANCH_NAME, GIT_REVISION",
-        "- :features:login:impl: manifest placeholders differ or cannot be verified: elementClassicPackage",
-        "- :features:login:impl: these fields of BuildConfig are not the same in Gradle and in the build files: elementClassicPackage, elementMobileLinkPath",
-        "- :libraries:matrix:api: these fields of BuildConfig are not the same in Gradle and in the build files: OAUTH_CLIENT_URI_PATH",
     })
     for module, database in [("cachestore", "Cache"), ("push", "Push"), ("session-storage", "Session")]:
         path = f":libraries:{module}:impl"
@@ -63,6 +57,24 @@ def compare(root, messages):
     if model["variant"] != VARIANT or Counter(m["kind"] for m in modules) != expected:
         raise AssertionError("Element X variant or module graph changed")
     app = next(m for m in modules if m["path"] == ":app")
+    login = next(m for m in modules if m["path"] == ":features:login:impl")
+    matrix = next(m for m in modules if m["path"] == ":libraries:matrix:api")
+    assert app["effective"]["resourceValues"]["string/app_name"]["value"] == '"Element X dbg"'
+    assert app["effective"]["resourceValues"]["string/login_redirect_scheme"]["value"] == '"io.element.android.debug"'
+    assert app["effective"]["placeholderValues"]["elementMobileLinkPath"]["value"] == '"/element/"'
+    assert login["effective"]["placeholderValues"]["elementClassicPackage"]["value"] == '"im.vector.app.debug"'
+    assert login["android"]["constantsInEffect"]["elementMobileLinkPath"]["value"] == '"/element/"'
+    assert matrix["android"]["constantsInEffect"]["OAUTH_CLIENT_URI_PATH"]["value"] == '"apps/android"'
+    app_xdl = (root / "app/kiln.xdl").read_text()
+    assert app["android"]["declaredVersionCode"] == 20261203
+    assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 202612030
+    assert "versionCode 202612030" in app_xdl
+    assert '"string/app_name": "Element X dbg"' in app_xdl
+    assert '"string/login_redirect_scheme": "io.element.android.debug"' in app_xdl
+    assert 'OAUTH_CLIENT_URI_PATH: "apps/android"' in (root / "libraries/matrix/api/kiln.xdl").read_text()
+    for field in ("GIT_REVISION", "GIT_BRANCH_NAME"):
+        assert app["android"]["constantsInEffect"][field]["value"] is None
+        assert f'{field}: {{ localProperty "{field}" }}' in app_xdl
     lock = (root / "kiln.lock").read_text()
     if app["agp"] != "9.5.3" or 'androidPlugin "9.5.3"' not in (root / "kiln.xdl").read_text():
         raise AssertionError("Element X did not import the 9.5.3 Android plugin profile")
@@ -95,7 +107,7 @@ def compare(root, messages):
             raise AssertionError(f"{field} order differs from Gradle")
     if "last import did not pass" not in refused(root, "build", "--locked", "--offline")[0]:
         raise AssertionError("The import refusal did not block the build")
-    print("270 modules, 465 ordered runtime entries, 35 known diagnostics, build blocked")
+    print("270 modules, 465 ordered runtime entries, 29 known diagnostics, build blocked")
 
 
 def check(root):
