@@ -46,6 +46,9 @@ record Tools {
 
   /// The Android build tools, as `sdkmanager` names them.
   androidBuildTools: String?
+
+  /// Version of com.android.tools.build:builder supplying D8, L8 and R8.
+  androidBuilder: Version?
 }
 
 /// A version, or its name in `gradle/libs.versions.toml` such as `:libs.versions.kotlin`.
@@ -185,6 +188,10 @@ record Testing {
 
 /// Tests on this computer, in `src/test`.
 record UnitTests {
+  /// Use the JUnit Platform launcher and engines on the test runtime class path.
+  junitPlatform: Bool = false
+  /// Start a new JVM after this many test classes. Zero runs the module together.
+  forkEvery: Int = 0
   /// Gives the tests the app's resources, which Robolectric needs.
   includeAndroidResources: Bool = false
   /// Methods of Android that nobody replaced give null, zero or false instead of an error.
@@ -255,6 +262,8 @@ record Sources {
 }
 
 record Kotlin {
+  /// Name used in Kotlin metadata and internal JVM member names.
+  moduleName: String?
   /// Annotations whose use needs no `@OptIn`.
   optIn: [String]?
   /// More arguments for the compiler, as it writes them.
@@ -264,6 +273,14 @@ record Kotlin {
 }
 
 record Lint {
+  /// Existing Android lint baseline, relative to the module.
+  baseline: String?
+  /// Run fatal checks before packaging a non-debuggable app.
+  checkReleaseBuilds: Bool = false
+  /// Treat lint warnings as errors.
+  warningsAsErrors: Bool = false
+  /// Report errors without stopping the lint command.
+  allowErrors: Bool = false
   /// Writes what it finds as XML.
   xmlReport: Bool = false
   /// Writes what it finds as SARIF, which code hosts show.
@@ -345,6 +362,10 @@ record Flavor {
   buildConfig: [String: BuildConfigValue]?
   /// More of them, or other values for those of the module.
   manifestPlaceholders: [String: Text]?
+  /// Additional rules for the app when this flavor is selected.
+  keepRules: [KeepRules]?
+  /// Additional rules for apps using this variant of a library.
+  consumerKeepRules: [String]?
   /// What only its code uses.
   dependencies: Dependencies?
   /// What only its tests use.
@@ -372,6 +393,8 @@ record BuildType {
   buildConfig: [String: BuildConfigValue]?
   /// More placeholders for the manifest, or other values for those of the module.
   manifestPlaceholders: [String: Text]?
+  /// Additional rules for apps using this variant of a library.
+  consumerKeepRules: [String]?
   /// Which build type to take from modules that do not have this one, best first.
   fallbacks: [Symbol]?
   /// What only its code uses.
@@ -432,6 +455,8 @@ record PackagedLibraries {
 /// An app.
 root AndroidApplication with Android & Module {
   androidApplication {
+    /// Rules common to all variants, before flavor and build type rules.
+    keepRules: [KeepRules]?
     /// The name of the app on the device and in the Play Store.
     applicationId: String
     /// The number that must grow with each release.

@@ -186,3 +186,57 @@ fn features_of_large_apps() {
     let c = d.features.native_code.as_ref().unwrap();
     assert_eq!((c.ndk.as_str(), c.cmake_version.as_str(), &c.cpp_flags[..]), ("30.0.1", "3.22.1", &["-O2".to_string()][..]));
 }
+
+#[test]
+fn variant_inputs_survive_import() {
+    use kiln_xdl::project::KeepRules;
+    let mut data = model();
+    let app = &mut data["modules"][0];
+    app["kind"] = json!("androidApplication");
+    app["agp"] = json!("9.5.3");
+    app["tasks"]["kotlin"]["moduleName"] = json!("sample:core:data");
+    app["testRun"] = json!({"platform":true,"forkEvery":100});
+    app["android"]["lint"] = json!({"baseline":"../baseline.xml","release":true,"xml":true,"warningsAsErrors":true});
+    app["declared"]["implementation"] = json!([{"lib":"com.example:standalone:1", "transitive":false}]);
+    let a = &mut app["android"];
+    a["resourcePrefix"] = Value::Null;
+    a["applicationId"] = json!("org.example.app");
+    a["versionCode"] = json!(1);
+    a["keep"] = json!(["/p/shared/common.pro"]);
+    a["flavors"][0]["keep"] = json!(["/p/core/data/demo.pro"]);
+    a["flavors"][0]["placeholders"] = json!({"host":{"value":"\"demo.example\""}});
+    a["placeholders"] = json!({"host":{"value":"\"common.example\""}});
+    a["buildTypes"][1]["keep"] = json!(["/p/core/data/user.pro"]);
+    a["packaging"]["jniExcludes"] = json!(["**/libunwanted.so"]);
+    a["packaging"]["jniPickFirsts"] = json!(["**/libc++_shared.so"]);
+    let lib = &mut data["modules"][1]["android"];
+    lib["consumerKeep"] = json!(["/p/core/keys/base.pro"]);
+    lib["flavors"][0]["consumerKeep"] = json!(["/p/core/keys/demo.pro"]);
+    lib["buildTypes"][1]["consumerKeep"] = json!(["/p/core/keys/user.pro"]);
+    let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let app = p.module(":core:data").unwrap();
+    assert_eq!(p.android_builder.as_deref(), Some("9.5.3"));
+    assert_eq!(app.kotlin.module_name.as_deref(), Some("sample:core:data"));
+    assert!(app.testing.junit_platform);
+    assert_eq!(app.testing.fork_every, 100);
+    assert_eq!(app.lint.baseline.as_deref(), Some("../baseline.xml"));
+    assert!(app.lint.check_release_builds && app.lint.xml_report && app.lint.warnings_as_errors);
+    assert!(app.dependencies.iter().any(|d| !d.transitive));
+    let a = app.android.as_ref().unwrap();
+    assert_eq!(a.packaging.native_excludes, ["**/libunwanted.so"]);
+    assert_eq!(a.packaging.native_pick_first, ["**/libc++_shared.so"]);
+    assert_eq!(p.outside.text(&a.flavors[0].placeholders[0].1).unwrap(), "demo.example");
+    let lib = p.module(":core:keys").unwrap().android.as_ref().unwrap();
+    for v in app.variants() {
+        assert_eq!(p.outside.text(a.placeholders_for(&v)["host"]).unwrap(), if v.flavors == ["demo"] { "demo.example" } else { "common.example" });
+        let mut want = vec![KeepRules::File("../../shared/common.pro".into())];
+        let mut consumer = vec!["base.pro"];
+        if v.flavors == ["demo"] { want.push(KeepRules::File("demo.pro".into())); consumer.push("demo.pro"); }
+        if v.build_type == "release" { want.push(KeepRules::File("user.pro".into())); consumer.push("user.pro"); }
+        assert_eq!(a.rules_for(&v).cloned().collect::<Vec<_>>(), want);
+        assert_eq!(lib.consumer_rules_for(&v).cloned().collect::<Vec<_>>(), consumer);
+    }
+}

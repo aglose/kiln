@@ -51,7 +51,7 @@ impl Worker {
         let gone = || {
             // Without the exit code it could look like a mistake in the project: 137 and 9 mean that the system stopped it, mostly for lack of memory.
             let how = self.child.lock().unwrap().wait().map_or_else(|e| e.to_string(), |s| s.to_string()); let t = std::fs::read(&self.log).unwrap_or_default(); let t = String::from_utf8_lossy(&t); let t: Vec<&str> = t.lines().filter(|l| !l.trim_start().starts_with("at ")).collect();
-            let hint = if how.contains("signal: 9") { "; most likely the machine ran out of memory (KILN_HEAP and KILN_THREADS make Kiln use less)" } else if how.contains("status: 3") { ": it ran out of memory. KILN_HEAP gives it more than the usual 3g, KILN_THREADS=2 lets it do less at once" } else { "" };
+            let hint = if how.contains("signal: 9") { "; most likely the machine ran out of memory (KILN_HEAP and KILN_THREADS make Kiln use less)" } else if how.contains("status: 3") { ": it ran out of memory. KILN_HEAP sets the maximum Java heap, KILN_THREADS=2 lets it do less at once" } else { "" };
             Failed(vec![Note { error: true, text: format!("the compiler process ended unexpectedly ({how}){hint}\n{}\n(all of it: {})", t[t.len().saturating_sub(8)..].join("\n"), self.log.display()) }])
         };
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed); let (tx, rx) = mpsc::channel(); let mut b = vec![]; m.write(id, &mut b);

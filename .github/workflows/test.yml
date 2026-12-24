@@ -83,6 +83,12 @@ jobs:
           python3 -c 'import json; s = [x["step"] for x in json.load(open("again.json"))["steps"]]; assert ":greeting kotlin" in s and ":app kotlin" not in s, s'
           kiln build --locked | grep '^0 steps'
           git checkout greeting
+      - name: Run JUnit 4 and Jupiter together and catch a missing engine
+        run: python3 ../tests/junit.py
+      - name: Add and remove the only class in a module
+        run: python3 ../tests/empty_dex.py
+      - name: Check SDK lint and the fatal release check
+        run: python3 ../tests/lint.py
       - name: Run the tests, then only what a change can reach
         run: |
           kiln test --locked --steps | tee tests.txt && grep '^2 tests: 2 passed' tests.txt

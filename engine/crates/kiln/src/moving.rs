@@ -2,6 +2,7 @@
 use crate::{files, gaps, load, lock::{self, Lock}, server::Out, solve, write_lock, How};
 use kiln_xdl::{catalog::{self, Catalog}, convert::convert, project::FILE};
 use serde_json::Value;
+use kiln_xdl::project::Project;
 use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}};
 
 const SCRIPT: &str = include_str!("../../../import/model.init.gradle");
@@ -29,7 +30,14 @@ fn ask_gradle(root: &Path, to: &Path, how: &How, out: &Out) -> Res<()> {
 pub fn import(model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<()> {
     let root = match model { Some(_) => crate::root().or_else(|_| gradle_root())?, None => gradle_root()? }; let _guard = crate::alone(&root, out)?;
     let file = match model { Some(m) => m.to_path_buf(), None => { let f = crate::engine::out_dir(&root).join("gradle.json"); ask_gradle(&root, &f, how, out)?; f } };
-    let m: Value = serde_json::from_slice(&fs::read(&file).map_err(files::err(&file))?).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut m: Value = serde_json::from_slice(&fs::read(&file).map_err(files::err(&file))?).map_err(|e| format!("{}: {e}", file.display()))?;
+    if model.is_none() {
+        m["gradleInputs"] = inputs(&root, m["modules"].as_array().into_iter().flatten().filter(|x| x["kind"] != "none").filter_map(|x| x["dir"].as_str()))?.into();
+        files::write(&file, &serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
+    }
+    // A failed first comparison leaves editable files. Never let a build auto-lock them
+    // as though the user had written them by hand, even if kiln.lock is removed.
+    files::write(&root.join(PENDING), b"Run kiln import again to finish the comparison.\n")?;
     let say = |t: String| if !how.json { out('o', &t); };
     if !root.join(FILE).exists() {
         let toml = root.join(catalog::FILE); let text = match fs::read_to_string(&toml) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(files::err(&toml)(e)) };
@@ -39,7 +47,8 @@ pub fn import(model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<(
         for (f, t) in done.files.iter().rev() { files::write(&root.join(f), t.as_bytes())?; }
         say(format!("wrote {} build files, all named {FILE}", done.files.len())); if !done.notes.is_empty() { say(format!("Worth a look:\n{}", list(&together(&done.notes)))); }
     }
-    compare(&root, &m, accept, how, out)
+    compare(&root, &m, accept, how, out)?;
+    files::remove(&root.join(PENDING))
 }
 /// What is the same in many modules is said once: `:a, :b and 5 more: text`.
 fn together(l: &[String]) -> Vec<String> {
@@ -53,9 +62,107 @@ fn list(l: &[String]) -> String { l.iter().map(|g| format!("- {g}")).collect::<V
 fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()> {
     let mut p = load(root)?; crate::with_tests(&mut p); let v = m["variant"].as_str().unwrap_or("").to_string();
     let apps: Vec<(String, String)> = solve::apps(&p).into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.clone())).collect(); if apps.is_empty() { return Err(format!("no application has the variant {v}")); }
-    let mut l = write_lock(root, &mut p, &Lock::default(), apps.into_iter().collect(), how, out)?; let mut gaps = gaps::find(m, &p); let (more, order) = l.against(m); gaps.extend(more);
-    if !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
-    if gaps.is_empty() { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); return Ok(()); }
-    if !accept { return Err(format!("Kiln would build something else than Gradle here:\n{}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --model .kiln/gradle.json --accept-gaps`; then every build names these differences.", list(&gaps))); }
-    l.lists.insert("gaps".into(), gaps); files::write(&root.join(lock::FILE), l.text().as_bytes())
+    let mut pending = Lock::default();
+    pending.lists.insert("import".into(), vec!["pending".into()]);
+    let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), how, out)?; let mut gaps = together(&gaps::find(m, &p)); let (more, order) = l.against(m); gaps.extend(more);
+    if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
+    if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }
+    else if !accept && !gaps.is_empty() { return Err(format!("Kiln would build something else than Gradle here:\n{}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --model .kiln/gradle.json --accept-gaps`; then every build names these differences.", list(&gaps))); }
+    if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
+    l.lists.insert("import".into(), vec![v, m["gradleInputs"].as_str().unwrap_or("unknown").into()]);
+    files::write(&root.join(lock::FILE), l.text().as_bytes())?;
+    if how.json {
+        out('o', &serde_json::json!({"ok":true, "variant":l.list("import")[0], "gaps":l.list("gaps"), "order":order}).to_string());
+    }
+    Ok(())
+}
+
+const PENDING: &str = ".kiln/import-pending";
+
+pub fn check(root: &Path, l: &Lock) -> Res<()> {
+    if root.join(PENDING).try_exists().map_err(files::err(&root.join(PENDING)))? || l.list("import").first().is_some_and(|s| s == "pending") {
+        return Err("the last import did not pass its comparison with Gradle. Fix the differences and run `kiln import` again before building or locking".into());
+    }
+    Ok(())
+}
+
+/// Only project build inputs, never a user's Gradle home, generated outputs or local properties.
+fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String> {
+    fn collect(dir: &Path, tree: bool, paths: &mut std::collections::BTreeSet<PathBuf>) -> Res<()> {
+        if !dir.is_dir() { return Ok(()); }
+        for entry in fs::read_dir(dir).map_err(files::err(dir))? {
+            let e = entry.map_err(files::err(dir))?;
+            let p = e.path();
+            let n = e.file_name(); let n = n.to_string_lossy();
+            if e.file_type().map_err(files::err(&p))?.is_dir() {
+                if (tree || matches!(n.as_ref(), "gradle" | "build-logic" | "buildSrc" | "build-plugin")) && !n.starts_with('.') && n != "build" {
+                    collect(&p, true, paths)?;
+                }
+            } else if n.ends_with(".gradle") || n.ends_with(".gradle.kts") || matches!(n.as_ref(), "gradle.properties" | "versions.properties" | "gradle.lockfile")
+                || tree && ["kt","java","groovy","toml","properties","kts"].contains(&p.extension().and_then(|s| s.to_str()).unwrap_or("")) {
+                paths.insert(p);
+            }
+        }
+        Ok(())
+    }
+    let mut paths = std::collections::BTreeSet::new();
+    collect(root, false, &mut paths)?;
+    for dir in modules { collect(&root.join(dir), false, &mut paths)?; }
+    let mut parts = vec![];
+    for f in paths {
+        parts.push(f.strip_prefix(root).unwrap_or(&f).to_string_lossy().into_owned());
+        parts.push(files::sha256(&f)?);
+    }
+    Ok(crate::engine::hash(parts))
+}
+
+pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
+    let mut notes: Vec<_> = l.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")).collect();
+    if let [variant, stamp] = l.list("import") {
+        if variant != v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {v}` to check this variant")); }
+        if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
+        else if inputs(&p.root, p.modules.iter().filter(|m| m.tests.is_none()).map(|m| m.dir.as_str()))? != *stamp {
+            notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
+        }
+    }
+    Ok(notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refusal_survives_reopening_and_removing_the_lock() {
+        let root = std::env::temp_dir().join(files::unique());
+        let mut l = Lock::default();
+        l.lists.insert("import".into(), vec!["pending".into()]);
+        assert!(check(&root, &Lock::parse(&l.text()).unwrap()).is_err());
+        files::write(&root.join(PENDING), b"").unwrap();
+        assert!(check(&root, &Lock::default()).is_err());
+        files::remove(&root.join(PENDING)).unwrap();
+        assert!(check(&root, &Lock::default()).is_ok());
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn variant_and_gradle_inputs_are_checked_independently() {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("kiln.xdl", "project { name \"sample\", tools { kotlin \"2.3.0\" } }");
+        write("app/kiln.xdl", "jvmLibrary { java 17 }");
+        write("app/build.gradle.kts", "plugins {}");
+        write("buildSrc/src/main/kotlin/Settings.kt", "val x = 1");
+        let p = kiln_xdl::load(&root, &[]).unwrap();
+        let mut l = Lock::default();
+        l.lists.insert("import".into(), vec!["demoDebug".into(), inputs(&root, ["app"].into_iter()).unwrap()]);
+        let l = Lock::parse(&l.text()).unwrap();
+        write("app/src/main/kotlin/A.kt", "class A");
+        write("buildSrc/build/Foo.kt", "class Foo");
+        assert!(warnings(&p, &l, "demoDebug").unwrap().is_empty());
+        assert_eq!(warnings(&p, &l, "release").unwrap().len(), 1);
+        write("buildSrc/src/main/kotlin/Settings.kt", "val x = 2");
+        assert_eq!(warnings(&p, &l, "release").unwrap().len(), 2);
+        files::remove(&root).unwrap();
+    }
 }

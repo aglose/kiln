@@ -1,7 +1,7 @@
 //! Which steps an application needs, and the order they may run in.
 use crate::{engine::{hash, Engine, Res}, sched::{self, Limits, Step}};
 use kiln_xdl::project::{Module, ModuleKind};
-use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::PathBuf, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet, HashMap}, path::PathBuf};
 
 pub type Do<'a> = Box<dyn Fn() -> Res + Sync + 'a>;
 #[derive(Default)]
@@ -92,7 +92,7 @@ impl Engine {
 
         let limits = Limits { at_once: self.threads, memory: 2600 }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
-        let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step).cloned().or_else(|| (r.took > Duration::from_millis(200)).then(|| "not yet on this machine".into()))?, step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step)?.clone(), step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
         Ok(Built { file: self.product(app, bundle), planned: p.steps.len(), ran })
     }
 }

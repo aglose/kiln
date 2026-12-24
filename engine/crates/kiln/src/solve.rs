@@ -76,6 +76,9 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, repos: &Repos, stor
         let mut todo: Vec<&Module> = p.modules.iter().filter(|m| m.tests.is_some()).chain([app]).collect(); let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
         while let Some(m) = todo.pop() {
             if used.contains_key(m.path.as_str()) { continue; } let own = variant_of(p, path, &v, m);
+            for n in m.lint.checks.iter().filter_map(|c| if let On::Module(n) = c { Some(n) } else { None }).chain(&m.lint.publish) {
+                todo.push(p.module(n).ok_or_else(|| format!("{}: unknown lint module {n}", m.path))?);
+            }
             for d in m.dependencies_in(Scope::Main, &own) { if let On::Module(n) = &d.on { todo.push(p.module(n).ok_or_else(|| format!("{}:{}: there is no module {n}", d.from.file, d.from.line))?); } } todo.extend(m.tests.as_ref().and_then(|t| p.module(t))); used.insert(&m.path, (m, own));
         }
         // An application that is measured carries the agent with it.
@@ -90,6 +93,13 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, repos: &Repos, stor
             // With Android the tests reach what the module needs at run time through the module, and only for compiling they have it for themselves, too.
             // Tests see their module as a dependency that nobody writes down. With Android it is one of the class path itself, whose name counts for the order; else it comes first.
             let own_module = |kind: &str| m.tests.as_ref().map(|t| (if m.android.is_some() { format!("{}UnitTest{kind}Classpath", v.name) } else { String::new() }, Dep { group: PROJECT.into(), name: t.as_str().into(), version: Want::of("local"), ..Default::default() }));
+            let checks: Vec<_> = m.lint.checks.iter().filter_map(|c| match c {
+                On::Library(l) => Some(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(l.version.as_deref().unwrap_or("")), ..Default::default() }),
+                _ => None,
+            }).collect();
+            if !checks.is_empty() && seen.insert(id("lint")) {
+                jobs.push(Job { key: id("lint"), m, request: Request::nothing(), root: side("root", "", checks), app: w, first: vec![], manifests: None, on: vec![] });
+            }
             if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_module("Compile").into_iter().chain(parcelize(m, v, "Compile")))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
             if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
             if m.tests.is_some() && seen.insert(id("runtime")) {

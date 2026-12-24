@@ -1,5 +1,5 @@
 //! Tests on this computer: what their processes get to see, and what they said. The tests of a module are compiled as a module of their own, see `Module::unit_tests`.
-use crate::{build::Plan, engine::{android, hash, s, Engine, Rec, Res, RUNNER}, files::{err, list, put, remove}, sched::{self, Limits}, shape::{self, Refs}, worker::Msg};
+use crate::{build::Plan, engine::{android, hash, machine_memory, s, Engine, Rec, Res, RUNNER, JUNIT4, PLATFORM}, files::{err, list, put, remove}, sched::{self, Limits}, shape::{self, Refs}, worker::Msg};
 use kiln_android::{apk, assets, mockable, rclass, symbols::Table, zip::{self, Archive}};
 use kiln_xdl::project::{Module, ModuleKind};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Mutex, time::Instant};
@@ -88,6 +88,9 @@ impl Engine {
         };
         let id = if app { self.app_id(m)?.0 } else { self.a(t)?.namespace.clone() }; let mut files = vec![main.clone()];
         let mut q = Msg::step("manifest").with("kind", "application").with("namespace", if app { &a.namespace } else { &id }).with("package", &id).with("main", s(&main)).with("out", s(&out)).with("minSdk", min.to_string()).with("targetSdk", target.to_string()).with("compileSdk", a.compile_sdk.to_string()).with("debug", "true").with("legacyJni", "none");
+        if app {
+            for (n, x) in a.placeholders_for(&self.variant(m)) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
+        }
         if app { for x in self.sets(m).iter().skip(1).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } } }
         for n in self.libs("manifests", t) { if *n == m.path && app { continue; } let f = if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
         let mut k: Vec<String> = q.0.iter().map(|x| x.1.clone()).collect(); for f in &files { k.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() }); } k.push(self.tool_sum("manifest"));
@@ -131,16 +134,29 @@ impl Engine {
         Ok(self.shared("mockable", &key, |d| { let f = d.join("android.jar"); fs::write(&f, android(mockable::jar(&boot, defaults, self.threads))?).map_err(err(&f)) })?.join("android.jar"))
     }
     /// Kiln's runner, compiled against the project's JUnit.
-    fn runner(&self, t: &Module) -> Res<PathBuf> {
-        let libs = self.libs("runtime", t); let Some(j) = libs.iter().find(|l| l.starts_with("junit:junit:")) else { return Err(if libs.iter().any(|l| l.starts_with("org.junit.jupiter:") || l.starts_with("org.junit.platform:")) { "these tests are for JUnit 5; Kiln can only run JUnit 4 so far".into() } else { "these tests have no JUnit: add it to testDependencies { unit { implementation […] } }".into() }) };
-        self.shared("runner", &hash([self.sum(j), s(&self.java)]), |d| {
-            let src = d.join("Tests.java"); fs::write(&src, RUNNER).map_err(err(&src))?; let mut q = Msg::step("javac").with("arg", "--release").with("arg", "17").with("arg", "-nowarn").with("source", s(&src)).with("out", s(d)); for f in &self.library(j)?.0 { q = q.with("lib", s(f)); } self.call(q)?; remove(&src)
+    fn runner(&self, t: &Module, platform: bool) -> Res<PathBuf> {
+        let libs: Vec<_> = self.libs("runtime", t).iter().filter(|l| if platform {
+            l.starts_with("org.junit.platform:") || l.starts_with("org.opentest4j:") || l.starts_with("org.apiguardian:")
+        } else { l.starts_with("junit:junit:") }).collect();
+        if libs.is_empty() { return Err("these tests have no JUnit: add it to testDependencies { unit { implementation […] } }".into()); }
+        let (name, source) = if platform { ("Platform", PLATFORM) } else { ("JUnit4", JUNIT4) };
+        let key = hash(libs.iter().map(|l| self.sum(l)).chain([s(&self.java), name.into()]));
+        self.shared("runner", &key, |d| {
+            let src = d.join("Tests.java"); let framework = d.join(format!("{name}.java"));
+            fs::write(&src, RUNNER).map_err(err(&src))?;
+            fs::write(&framework, source).map_err(err(&framework))?;
+            let mut q = Msg::step("javac").with("arg", "--release").with("arg", "17").with("arg", "-nowarn").with("source", s(&src)).with("source", s(&framework)).with("out", s(d));
+            for l in libs { for f in &self.library(l)?.0 { q = q.with("lib", s(f)); } }
+            self.call(q)?; remove(&src)?; remove(&framework)
         })
     }
 
     /// The classes that hold tests, found as Gradle finds them: by JUnit's marks, also on what they inherit, without loading a class.
     fn test_classes(&self, t: &Module) -> Res<Vec<String>> {
         let mut all: BTreeMap<String, Refs> = BTreeMap::new(); for d in ["kotlin", "javac"] { let d = self.at(&t.path).join(d); for f in list(&d, &|n| n.ends_with(".class")) { let r = shape::refs(&fs::read(&f).map_err(err(&f))?)?; all.insert(r.name.clone(), r); } }
+        if let Some(r) = all.values().find(|r| r.declared.iter().any(|n| n.starts_with("org/junit/jupiter/") || n.starts_with("org/junit/platform/suite/"))) {
+            return Err(format!("{} uses JUnit Platform. Set testing.unit.junitPlatform and add the launcher and test engines", r.name));
+        }
         let marked = |r: &Refs| [TEST, RUN_WITH].iter().any(|m| r.declared.binary_search_by(|d| d.as_str().cmp(m)).is_ok()); let mut memo: BTreeMap<String, bool> = BTreeMap::new(); let mut out = vec![];
         for r in all.values().filter(|r| r.access & 0x600 == 0) {
             let mut way = vec![r.name.clone()]; let mut up = Some(r.clone()); let mut yes = false;
@@ -161,6 +177,7 @@ impl Engine {
     }
 
     fn run_tests(&self, t: &Module, want: &Want) -> Res<Outcome> {
+        let platform = framework(t.testing.junit_platform, self.libs("compile", t), self.libs("runtime", t))?;
         let step = format!("{} test", t.path); let at = self.at(&t.path); let m = self.tested(t)?; let (cp, mut k) = self.test_class_path(t)?; let dir = self.p.root.join(&m.dir); let xml = at.join("results"); let said = at.join("results.txt");
         let mut o: Vec<String> = [&format!("-Xmx{}", t.testing.heap.as_deref().unwrap_or("512m")), "-ea", "-Dfile.encoding=UTF-8", "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC"].iter().map(|x| x.to_string()).collect(); if t.android.is_some() { o.extend(["-Djava.awt.headless=true".into(), "--add-opens=java.base/java.io=ALL-UNNAMED".into()]); } o.extend(t.testing.jvm_arguments.iter().cloned());
         if t.features.roborazzi { let b = at.join("roborazzi"); o.extend([("output.dir", b.join("images")), ("compare.output.dir", b.join("images")), ("result.dir", b.join("results")), ("project.path", dir.clone())].iter().map(|(n, d)| format!("-Droborazzi.{n}={}", d.display()))); }
@@ -169,16 +186,53 @@ impl Engine {
         o.extend(t.testing.system_properties.iter().chain(&want.define).map(|(a, b)| format!("-D{a}={b}")));
         // A test may read any file beside the sources, such as a picture to compare with.
         for x in self.sets(t) { let d = dir.join("src").join(x); for (f, h) in self.hashes.tree(&d)? { if !f.ends_with(".kt") && !f.ends_with(".java") { k.push(f); k.push(h.to_hex().to_string()); } } }
-        k.extend(o.iter().cloned()); k.extend([s(&self.java), hash([RUNNER])]); let key = hash(k); let secs = |r: &Rec| r.gives.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
+        let batch = t.testing.fork_every;
+        k.push(format!("forkEvery={batch}"));
+        k.extend(o.iter().cloned()); k.extend([s(&self.java), hash([RUNNER, if platform { PLATFORM } else { JUNIT4 }])]); let key = hash(k); let secs = |r: &Rec| r.gives.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
         if want.only.is_empty() && !want.again { if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) { return Ok(Outcome { module: m.path.clone(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml }); } }
-        let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = self.test_classes(t)?; remove(&xml)?; remove(&said)?; remove(&tmp)?; for d in [&xml, &tmp] { fs::create_dir_all(d).map_err(err(d))?; } let now = Instant::now();
+        let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = if platform {
+            ["kotlin", "javac"].iter().map(|d| at.join(d)).filter(|d| d.is_dir()).map(|d| s(&d)).collect()
+        } else { self.test_classes(t)? }; remove(&xml)?; remove(&said)?; remove(&tmp)?; for d in [&xml, &tmp] { fs::create_dir_all(d).map_err(err(d))?; } let now = Instant::now();
         if classes.is_empty() { return Ok(Outcome { module: m.path.clone(), cases: vec![], seconds: 0.0, same: false, xml }); }
-        let runner = self.runner(t)?; let ask = at.join("ask.txt"); let args = at.join("java-args.txt"); let log = at.join("test.log");
-        let mut a = format!("out\t{}\nxml\t{}\n", s(&said), s(&xml)); for p in &want.only { a += &format!("only\t{p}\n"); } for c in &classes { a += &format!("class\t{c}\n"); } put(&ask, a.as_bytes())?;
-        let quoted = |x: &str| format!("\"{}\"\n", x.replace('\\', "\\\\").replace('"', "\\\"")); let mut a = String::new(); for x in &o { a += &quoted(x); } a += "-cp\n"; a += &quoted(&cp.iter().chain([&runner]).map(|p| s(p)).collect::<Vec<_>>().join(":")); a += "kiln.run.Tests\n"; a += &quoted(&s(&ask)); put(&args, a.as_bytes())?;
-        let f = fs::File::create(&log).map_err(err(&log))?; let mut c = Command::new(self.java.join("bin/java")); if let Ok(r) = self.sdk_root() { c.env("ANDROID_HOME", r); } let mut c = c.arg(format!("@{}", args.display())).current_dir(&dir).stdin(Stdio::piped()).stdout(f.try_clone().map_err(err(&log))?).stderr(f).spawn().map_err(|e| format!("cannot start Java: {e}"))?;
-        // The process ends when this end of its input closes, so it never outlives Kiln.
-        let hold = c.stdin.take(); let end = c.wait().map_err(|e| e.to_string())?; drop(hold); remove(&tmp)?; let (mut cases, open) = if said.is_file() { read(&said)? } else { (vec![], None) };
+        let runner = self.runner(t, platform)?; let ask = at.join("ask.txt"); let args = at.join("java-args.txt"); let log = at.join("test.log");
+        let quoted = |x: &str| format!("\"{}\"\n", x.replace('\\', "\\\\").replace('"', "\\\"")); let mut a = String::new(); for x in &o { a += &quoted(x); } a += "-cp\n"; a += &quoted(&cp.iter().chain([&runner]).map(|p| s(p)).collect::<Vec<_>>().join(":")); a += if platform { "kiln.run.Platform\n" } else { "kiln.run.JUnit4\n" }; a += &quoted(&s(&ask)); put(&args, a.as_bytes())?;
+        let log_file = fs::File::create(&log).map_err(err(&log))?;
+        let launch = |classes: &[String], output: &Path, mode: &str| -> Res<std::process::ExitStatus> {
+            remove(&tmp)?;
+            fs::create_dir_all(&tmp).map_err(err(&tmp))?;
+            let mut a = format!("out\t{}\nxml\t{}\n", s(output), s(&xml));
+            for p in &want.only { a += &format!("only\t{p}\n"); }
+            for c in classes { a += &format!("class\t{c}\n"); }
+            put(&ask, a.as_bytes())?;
+            let mut cmd = Command::new(self.java.join("bin/java"));
+            if let Ok(r) = self.sdk_root() { cmd.env("ANDROID_HOME", r); }
+            cmd.arg(format!("@{}", args.display()));
+            if !mode.is_empty() { cmd.arg(mode); }
+            let copy = || log_file.try_clone().map_err(err(&log));
+            let mut child = cmd.current_dir(&dir).stdin(Stdio::piped()).stdout(copy()?).stderr(copy()?)
+                .spawn().map_err(|e| format!("cannot start Java: {e}"))?;
+            let hold = child.stdin.take();
+            let status = child.wait().map_err(|e| e.to_string());
+            drop(hold);
+            status
+        };
+        let classes = if platform && batch > 0 {
+            let names = at.join("discovered.txt");
+            remove(&names)?;
+            if !launch(&classes, &names, "discover")?.success() {
+                return Err(format!("JUnit discovery failed: {}", fs::read_to_string(&log).unwrap_or_default()));
+            }
+            fs::read_to_string(&names).map_err(err(&names))?.lines().map(String::from).collect()
+        } else { classes };
+        let mut end = None;
+        for group in classes.chunks(if batch == 0 { usize::MAX } else { batch }) {
+            let status = launch(group, &said, if platform && batch > 0 { "batch" } else { "" })?;
+            end = Some(status);
+            if !status.success() { break; }
+        }
+        remove(&tmp)?;
+        let Some(end) = end else { return Ok(Outcome { module: m.path.clone(), cases: vec![], seconds: now.elapsed().as_secs_f32(), same: false, xml }); };
+        let (mut cases, open) = read(&said).or_else(|e| if end.success() { Err(e) } else { Ok((vec![], None)) })?;
         if !end.success() || open.is_some() {
             let t = fs::read_to_string(&log).unwrap_or_default(); let l: Vec<&str> = t.lines().filter(|l| !l.starts_with("Picked up ")).collect(); let tail = l[l.len().saturating_sub(20)..].join("\n");
             if cases.is_empty() && open.is_none() { return Err(format!("the process for the tests did not start ({end}):\n{tail}")); } cases.push(Case { class: open.unwrap_or_else(|| m.path.clone()), name: "the process".into(), how: How::Failed, ms: 0, message: format!("the process that ran the tests ended in the middle ({end})"), trace: tail });
@@ -188,18 +242,22 @@ impl Engine {
     }
 }
 
+/// Decide before looking for JUnit 4 annotations or returning an old test result.
+fn framework(platform: bool, compile: &[String], runtime: &[String]) -> Res<bool> {
+    let has = |prefix: &str| runtime.iter().any(|l| l.starts_with(prefix));
+    let jupiter = compile.iter().chain(runtime).any(|l| l.starts_with("org.junit.jupiter:") || l.starts_with("org.jetbrains.kotlin:kotlin-test-junit5:"));
+    if !platform && !jupiter { return Ok(false); }
+    if !has("org.junit.platform:junit-platform-launcher:") { return Err("JUnit 5 requires org.junit.platform:junit-platform-launcher on the test runtime class path".into()); }
+    if jupiter && !has("org.junit.jupiter:junit-jupiter-engine:") { return Err("JUnit 5 requires org.junit.jupiter:junit-jupiter-engine on the test runtime class path".into()); }
+    if has("junit:junit:") && !has("org.junit.vintage:junit-vintage-engine:") { return Err("running JUnit 4 tests on JUnit Platform requires org.junit.vintage:junit-vintage-engine".into()); }
+    Ok(true)
+}
+
 /// Megabytes of a heap written as Java takes it, such as `2g`. Java's own unit is a byte.
 fn megabytes(heap: Option<&str>) -> u32 {
     let h = heap.unwrap_or("512m").trim().to_lowercase(); let (n, unit) = h.split_at(h.find(|c: char| !c.is_ascii_digit()).unwrap_or(h.len())); let n: u64 = n.parse().unwrap_or(512 << 20);
     (match unit { "g" => n << 10, "m" => n, "k" => n >> 10, _ => n >> 20 }).min(1 << 20) as u32
 }
-/// Megabytes of memory that this machine has.
-fn machine_memory() -> u32 {
-    let n = |t: &str| t.split_whitespace().find_map(|x| x.parse::<u64>().ok());
-    if let Some(k) = fs::read_to_string("/proc/meminfo").ok().and_then(|t| n(t.lines().next()?)) { return (k >> 10) as u32; }
-    Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok().and_then(|o| n(&String::from_utf8_lossy(&o.stdout))).map_or(8192, |b| (b >> 20) as u32)
-}
-
 /// What the runner wrote, and the class that it was at when it ended too early.
 fn read(f: &Path) -> Res<(Vec<Case>, Option<String>)> {
     let t = fs::read_to_string(f).map_err(err(f))?; let mut cases = vec![]; let mut open = None; let plain = |x: &str| { let mut o = String::new(); let mut c = x.chars(); while let Some(a) = c.next() { if a == '\\' { match c.next() { Some('n') => o.push('\n'), Some('t') => o.push('\t'), Some(b) => o.push(b), None => {} } } else { o.push(a); } } o };
@@ -221,5 +279,18 @@ mod tests {
     #[test] fn finds_the_line_of_a_failure() {
         let c = Case { class: "a.FooTest".into(), name: "x".into(), how: How::Failed, ms: 0, message: String::new(), trace: "java.lang.AssertionError: no\n\tat org.junit.Assert.fail(Assert.java:89)\n\tat a.FooTestOther.x(O.kt:1)\n\tat app//a.FooTest$x$1.invokeSuspend(FooTest.kt:31)\n\tat a.FooTest.x(FooTest.kt:20)".into() };
         assert_eq!(place(&c).as_deref(), Some("FooTest.kt:31"));
+    }
+    #[test]
+    fn never_run_just_the_junit4_half() {
+        let jupiter = ["org.junit.jupiter:junit-jupiter-api:5".into()];
+        let mut libs = vec!["junit:junit:4".into()];
+        assert_eq!(framework(false, &[], &libs), Ok(false));
+        assert!(framework(false, &jupiter, &libs).unwrap_err().contains("launcher"));
+        libs.push("org.junit.platform:junit-platform-launcher:1".into());
+        assert!(framework(true, &jupiter, &libs).unwrap_err().contains("jupiter-engine"));
+        libs.push("org.junit.jupiter:junit-jupiter-engine:5".into());
+        assert!(framework(true, &jupiter, &libs).unwrap_err().contains("vintage"));
+        libs.push("org.junit.vintage:junit-vintage-engine:5".into());
+        assert_eq!(framework(false, &jupiter, &libs), Ok(true));
     }
 }

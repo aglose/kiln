@@ -28,6 +28,7 @@ pub struct Project {
     pub default_variant: Option<String>,
     pub kotlin_version: String,
     pub ksp_version: Option<String>,
+    pub android_builder: Option<String>,
     pub android_build_tools: Option<String>,
     /// Sorted by path.
     pub modules: Vec<Module>,
@@ -114,6 +115,7 @@ pub struct NativeCode {
 
 #[derive(Clone, Debug, Default)]
 pub struct Kotlin {
+    pub module_name: Option<String>,
     pub opt_in: Vec<String>,
     pub arguments: Vec<String>,
     pub warnings_as_errors: Option<Given<bool>>,
@@ -121,6 +123,10 @@ pub struct Kotlin {
 
 #[derive(Clone, Debug, Default)]
 pub struct Lint {
+    pub baseline: Option<String>,
+    pub check_release_builds: bool,
+    pub warnings_as_errors: bool,
+    pub allow_errors: bool,
     pub xml_report: bool,
     pub sarif_report: bool,
     pub check_dependencies: bool,
@@ -132,6 +138,8 @@ pub struct Lint {
 
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
+    pub junit_platform: bool,
+    pub fork_every: usize,
     pub target_sdk: Option<i64>,
     pub include_android_resources: bool,
     pub return_default_values: bool,
@@ -172,6 +180,7 @@ pub struct Android {
     pub signing: Vec<SigningKey>,
     pub bundle: Bundle,
     // Of an app.
+    pub keep_rules: Vec<KeepRules>,
     pub application_id: Option<String>,
     pub version_code: Option<Given<i64>>,
     pub version_name: Option<Given<String>>,
@@ -204,6 +213,8 @@ pub enum ConstantValue {
 
 #[derive(Clone, Debug, Default)]
 pub struct Flavor {
+    pub keep_rules: Vec<KeepRules>,
+    pub consumer_keep_rules: Vec<String>,
     pub name: String,
     pub dimension: String,
     pub application_id_suffix: Option<String>,
@@ -215,6 +226,7 @@ pub struct Flavor {
 
 #[derive(Debug, Default, Clone)]
 pub struct BuildType {
+    pub consumer_keep_rules: Vec<String>,
     pub name: String,
     pub debuggable: bool,
     pub minify: Option<Given<bool>>,
@@ -520,6 +532,28 @@ impl Module {
 }
 
 impl Android {
+    /// Resolve only the winning value. A shadowed default can reference a local
+    /// property that this flavor does not require.
+    pub fn placeholders_for(&self, v: &Variant) -> std::collections::BTreeMap<&str, &Given<String>> {
+        let flavors = v.flavors.iter().rev().filter_map(|n| self.flavors.iter().find(|f| f.name == *n));
+        self.placeholders.iter().chain(flavors.flat_map(|f| &f.placeholders))
+            .chain(self.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.placeholders))
+            .map(|(n,g)| (n.as_str(), g)).collect()
+    }
+
+
+    pub fn rules_for<'a>(&'a self, v: &'a Variant) -> impl Iterator<Item = &'a KeepRules> {
+        self.keep_rules.iter()
+            .chain(v.flavors.iter().filter_map(|n| self.flavors.iter().find(|f| f.name == *n)).flat_map(|f| &f.keep_rules))
+            .chain(self.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.keep_rules))
+    }
+
+    pub fn consumer_rules_for<'a>(&'a self, v: &'a Variant) -> impl Iterator<Item = &'a String> {
+        self.consumer_keep_rules.iter()
+            .chain(v.flavors.iter().filter_map(|n| self.flavors.iter().find(|f| f.name == *n)).flat_map(|f| &f.consumer_keep_rules))
+            .chain(self.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.consumer_keep_rules))
+    }
+
     /// In the order in which the flavors first name them.
     pub fn dimensions(&self) -> Vec<&str> {
         let mut out: Vec<&str> = vec![];
@@ -754,6 +788,7 @@ impl<'a> Evaluated<'a> {
             default_variant: b.text(p, "defaultVariant"),
             kotlin_version: tools.and_then(|t| b.version(t, "kotlin")).unwrap_or_default(),
             ksp_version: tools.and_then(|t| b.version(t, "ksp")),
+            android_builder: tools.and_then(|t| b.version(t, "androidBuilder")),
             android_build_tools: tools.and_then(|t| b.text(t, "androidBuildTools")),
             modules: Vec::with_capacity(self.modules.len()),
             outside: Outside::default(),
@@ -1194,12 +1229,17 @@ impl<'e, 'a> Build<'e, 'a> {
             }
         }
         let kotlin = self.rec(r, "kotlin").map_or_else(Kotlin::default, |k| Kotlin {
+            module_name: self.text(k, "moduleName"),
             opt_in: self.texts(k, "optIn"),
             arguments: self.texts(k, "compilerArguments"),
             warnings_as_errors: self.switch(k, "warningsAsErrors"),
         });
         let lint = match self.rec(r, "lint") {
             Some(l) => Lint {
+                baseline: self.text(l, "baseline"),
+                check_release_builds: self.flag(l, "checkReleaseBuilds"),
+                warnings_as_errors: self.flag(l, "warningsAsErrors"),
+                allow_errors: self.flag(l, "allowErrors"),
                 xml_report: self.flag(l, "xmlReport"),
                 sarif_report: self.flag(l, "sarifReport"),
                 check_dependencies: self.flag(l, "checkDependencies"),
@@ -1234,6 +1274,13 @@ impl<'e, 'a> Build<'e, 'a> {
         t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
             t.include_android_resources = self.flag(u, "includeAndroidResources");
+            t.junit_platform = self.flag(u, "junitPlatform");
+            if let Some(n) = self.int(u, "forkEvery") {
+                match usize::try_from(n) {
+                    Ok(n) => t.fork_every = n,
+                    Err(_) => self.error(self.get(u, "forkEvery").unwrap().at, "forkEvery must be non-negative", "use zero for one JVM per module"),
+                }
+            }
             t.return_default_values = self.flag(u, "returnDefaultValues");
             t.heap = self.text(u, "heap");
             t.jvm_arguments = self.texts(u, "jvmArguments");
@@ -1320,6 +1367,8 @@ impl<'e, 'a> Build<'e, 'a> {
                 min_sdk: self.int(f, "minSdk"),
                 build_config: self.constants(f),
                 placeholders: self.placeholders(f),
+                keep_rules: self.items(f, "keepRules").iter().filter_map(keep_rules).collect(),
+                consumer_keep_rules: self.texts(f, "consumerKeepRules"),
                 name,
             });
         }
@@ -1369,6 +1418,7 @@ impl<'e, 'a> Build<'e, 'a> {
             ModuleKind::AndroidApplication => {
                 a.application_id = self.text(r, "applicationId");
                 a.version_code = self.given(r, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None });
+                a.keep_rules = self.items(r, "keepRules").iter().filter_map(keep_rules).collect();
                 a.version_name = self.given_text(r, "versionName");
             }
             ModuleKind::AndroidLibrary => {
@@ -1430,6 +1480,7 @@ impl<'e, 'a> Build<'e, 'a> {
                     }
                     b.minify = self.switch(x, "minify").or(b.minify);
                     b.shrink_resources = self.switch(x, "shrinkResources").or(b.shrink_resources);
+                    if self.get(x, "consumerKeepRules").is_some() { b.consumer_keep_rules = self.texts(x, "consumerKeepRules"); }
                     if self.get(x, "keepRules").is_some() {
                         b.keep_rules = self.items(x, "keepRules").iter().filter_map(keep_rules).collect();
                     }

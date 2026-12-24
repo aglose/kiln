@@ -65,18 +65,24 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
 }
 /// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
 const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("AsmChange" "Calls23" "Calls24" "ClassFiles" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
-/// What runs JUnit 4 in the processes of the tests.
+/// Common reporting and the two runners, compiled only against the chosen framework.
+pub const JUNIT4: &str = include_str!("../../../worker/src/kiln/run/JUnit4.java");
+pub const PLATFORM: &str = include_str!("../../../worker/src/kiln/run/Platform.java");
 pub const RUNNER: &str = include_str!("../../../worker/src/kiln/run/Tests.java");
 /// Lists the steps whose files were touched since `state.json` was written.
 const BUSY: &str = "busy";
 
 impl Engine {
     pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>) -> Res<Engine> {
+        let mut version = p.kotlin_version.split('.');
+        if let (Some(major), Some(minor)) = (version.next().and_then(|v| v.parse::<u32>().ok()), version.next().and_then(|v| v.parse::<u32>().ok())) {
+            if (major, minor) < (2, 3) { return Err(format!("Kotlin {} lacks the Build Tools API used by Kiln. Use Kotlin 2.3 or newer", p.kotlin_version)); }
+        }
         let java = match std::env::var_os("JAVA_HOME") { Some(h) if !h.is_empty() => PathBuf::from(h), _ => { let j = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("java")).find(|f| f.is_file())).ok_or("no Java found: set JAVA_HOME to a JDK")?; fs::canonicalize(&j).map_err(err(&j))?.ancestors().nth(2).unwrap().to_path_buf() } };
         if !java.join("bin/javac").is_file() { return Err(format!("{} is not a JDK (it has no bin/javac): set JAVA_HOME", java.display())); }
         let name = if v.name.is_empty() { "main" } else { &v.name }; let out = out_dir(&p.root); let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
         // Whoever changes Kiln changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
-        let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into()]));
+        let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
@@ -93,7 +99,7 @@ impl Engine {
     }
 
     /// False if the compilers have ended, or if the project now wants others.
-    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
+    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("d8") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
 
     pub fn rec(&self, step: &str) -> Option<Rec> { self.saved.lock().unwrap().steps.get(step).cloned() }
     pub fn done(&self, step: &str, r: Rec) { self.saved.lock().unwrap().steps.insert(step.into(), r); }
@@ -119,6 +125,15 @@ impl Engine {
     pub fn keyed(&self, step: &str, key: String, outs: &[&Path], run: impl FnOnce() -> Res<Vec<String>>) -> Res<bool> {
         if self.rec(step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(false); }
         let why = if self.rec(step).is_some() { "something it reads changed" } else { "first time" }; self.forget(step)?; let t = Instant::now(); let gives = run()?; self.done(step, Rec { key, gives, ..Default::default() }); self.worked(step, t, why); Ok(true)
+    }
+    /// A scheduled step that fills the shared store. A slow cache lookup is still a hit.
+    pub fn shared_step(&self, step: &str, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
+        self.shared(kind, key, |d| {
+            let t = Instant::now();
+            make(d)?;
+            self.worked(step, t, "not yet on this machine");
+            Ok(())
+        })
     }
     /// Something that is the same for everyone with the same key; made once per machine. `make` gets a new folder to fill.
     pub fn shared(&self, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
@@ -187,7 +202,10 @@ impl Engine {
     }
     fn start_worker(&self) -> Res<&Worker> {
         let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
-        let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| "3g".into()); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
+        let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| {
+            let modules = self.p.modules.iter().filter(|m| m.tests.is_none()).count();
+            default_heap(modules, machine_memory()).into()
+        }); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
@@ -262,4 +280,28 @@ impl Engine {
         for e in fs::read_dir(self.dir.join("classes")).into_iter().flatten().flatten() { if !cl.contains(e.file_name().to_string_lossy().as_ref()) { let _ = fs::remove_file(e.path()); } }
         self.classes.lock().unwrap().retain(|k, _| cl.contains(k.as_str()));
     }
+}
+
+/// Megabytes of memory that this machine has.
+pub fn machine_memory() -> u32 {
+    let n = |t: &str| t.split_whitespace().find_map(|x| x.parse::<u64>().ok());
+    if let Some(k) = fs::read_to_string("/proc/meminfo").ok().and_then(|t| n(t.lines().next()?)) { let mut mb = k >> 10;
+        for f in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
+            if let Some(bytes) = fs::read_to_string(f).ok().and_then(|v| n(&v)) { mb = mb.min(bytes >> 20); }
+        }
+        return mb as u32; }
+    std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok().and_then(|o| n(&String::from_utf8_lossy(&o.stdout))).map_or(8192, |b| (b >> 20) as u32)
+}
+
+/// The measured large build used 8.1 GB total at 6g. Leave room for the OS
+/// and other build processes, including on runners with a container limit.
+fn default_heap(modules: usize, memory_mb: u32) -> &'static str {
+    if modules >= 200 && memory_mb >= 15 * 1024 { "6g" } else { "3g" }
+}
+
+#[test]
+fn only_large_builds_with_room_get_a_larger_heap() {
+    assert_eq!(default_heap(214, 16 * 1024), "6g");
+    assert_eq!(default_heap(214, 8 * 1024), "3g");
+    assert_eq!(default_heap(36, 16 * 1024), "3g");
 }

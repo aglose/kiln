@@ -76,7 +76,18 @@ const PLUGINS: [(&str, &str); 30] = [
 /// The plugins of a module that Kiln does not know, so nobody can say what they add to an app.
 pub fn unknown_plugins(m: &Json) -> Vec<String> {
     let class = |p: &str| p.trim_end_matches("_Decorated").rsplit('.').next().unwrap_or(p).to_string();
-    let known = |p: &str| !p.contains('.') || p.starts_with("org.gradle.") || p.starts_with("com.android.") || PLUGINS.iter().any(|x| x.0 == class(p));
+    let known = |p: &str| {
+        let p = p.trim_end_matches("_Decorated");
+        if !p.contains('.') { return false; }
+        let name = class(p);
+        if p.starts_with("org.gradle.") {
+            return matches!(name.as_str(), "HelpTasksPlugin" | "SoftwareReportingTasksPlugin" | "BuildInitPlugin" | "WrapperPlugin"
+                | "LifecycleBasePlugin" | "BasePlugin" | "JvmEcosystemPlugin" | "ReportingBasePlugin" | "JvmToolchainsPlugin"
+                | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin");
+        }
+        if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin") { return true; }
+        PLUGINS.iter().any(|x| x.0 == name)
+    };
     list(m, "plugins").filter_map(Json::as_str).filter(|p| !known(p)).map(class).collect()
 }
 
@@ -213,6 +224,9 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     let build_tools: BTreeSet<String> = all.iter().filter_map(|m| text(&m["android"], "buildTools")).collect();
     if let Some(v) = build_tools.last() {
         tools.push(format!("androidBuildTools {}", quote(v)));
+    }
+    if let Some(v) = all.iter().find(|m| m["kind"] == "androidApplication").and_then(|m| text(m, "agp")).filter(|v| v != crate::project::ANDROID_PLUGIN) {
+        tools.push(format!("androidBuilder {}", quote(&v)));
     }
     project += &format!("tools {{ {} }}\n", tools.join(", "));
     let odd: Vec<_> = modules.iter().filter(|m| m.path[1..].replace(':', "/") != m.dir).collect();
@@ -461,7 +475,9 @@ impl Names<'_> {
 
     fn dependency(&self, d: &Json) -> Result<String, String> {
         if let Some(m) = text(d, "module") {
-            return self.dirs.contains_key(m.as_str()).then(|| format!(":projects{}", m.replace(':', "."))).ok_or(format!("no module {m}"));
+            if !self.dirs.contains_key(m.as_str()) { return Err(format!("no module {m}")); }
+            let name = format!(":projects{}", m.replace(':', "."));
+            return Ok(if d["transitive"] == false { format!("{{ library {name}, transitive false }}") } else { name });
         }
         if d.get("files").is_some() {
             let files: Vec<_> = list(d, "files").filter_map(Json::as_str).map(|f| quote(self.relative(f))).collect();
@@ -532,6 +548,7 @@ impl Names<'_> {
         if let (Some(j), Some(t)) = (&java, text(k, "jvmTarget").filter(|t| Some(t) != java.as_ref())) {
             note(format!("Java is compiled for {j} and Kotlin for {t}; Kiln has one version for both"));
         }
+        one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != path.rsplit(':').next()).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
         for x in ["resValues", "dataBinding", "aidl"] {
             if a["features"][x] == true {
@@ -567,6 +584,8 @@ impl Names<'_> {
             }
         }
         let run = &m["testRun"];
+        if let Some(n) = run["forkEvery"].as_u64().filter(|n| *n > 0) { f.push(Fact::one("testing.unit.forkEvery", n.to_string())); }
+        if run["platform"] == true { f.push(Fact::one("testing.unit.junitPlatform", "true")); }
         f.extend(number(t, "targetSdk").map(|v| Fact::one("testing.targetSdk", v)));
         f.extend(text(run, "heap").filter(|h| h != "512m").map(|h| Fact::one("testing.unit.heap", quote(&h))));
         f.extend(list(run, "arguments").filter_map(Json::as_str).filter(|x| !x.starts_with("--add-opens=java.base/java.io=")).map(|x| Fact::of("testing.unit.jvmArguments", quote(x))));
@@ -579,15 +598,32 @@ impl Names<'_> {
                 f.push(Fact::one(format!("testing.device.managedDevices[{n}]"), format!("{{ device {}, apiLevel {level}{image} }}", quote(&device))));
             }
         }
+        if let Some(b) = text(&a["lint"], "baseline") { f.push(Fact::one("lint.baseline", quote(&b))); }
+        if a["lint"]["release"] == true { f.push(Fact::one("lint.checkReleaseBuilds", "true")); }
+        if a["lint"]["xml"] == true { f.push(Fact::one("lint.xmlReport", "true")); }
+        if a["lint"]["warningsAsErrors"] == true { f.push(Fact::one("lint.warningsAsErrors", "true")); }
+        if a["lint"]["abortOnError"] == false { f.push(Fact::one("lint.allowErrors", "true")); }
         f.extend(list(&a["lint"], "disable").filter_map(Json::as_str).map(|x| Fact::of("lint.disable", quote(x))));
         for (d, l) in a["missing"].as_object().into_iter().flatten() {
             let names: Vec<String> = l.as_array().into_iter().flatten().filter_map(Json::as_str).map(|n| format!(":{n}")).collect();
             f.push(Fact::one(format!("missingDimensions[{d}]"), format!("[{}]", names.join(", "))));
         }
-        let in_module = |p: &str| { let r = self.relative(p); r.strip_prefix(dir.as_str()).map_or(r, |r| r.trim_start_matches('/')).to_string() };
-        if kind == "androidLibrary" {
-            f.extend(list(a, "consumerKeep").filter_map(Json::as_str).map(|p| Fact::of("consumerKeepRules", quote(&in_module(p)))));
-        }
+        let in_module = |p: &str| {
+            let r = self.relative(p);
+            if r.starts_with('/') { return r.to_string(); }
+            r.strip_prefix(&format!("{dir}/")).map_or_else(|| format!("{}{r}", "../".repeat(dir.split('/').count())), String::from)
+        };
+        let rules = |at: &str, x: &Json, f: &mut Vec<Fact>| {
+            if kind == "androidLibrary" {
+                f.extend(list(x, "consumerKeep").filter_map(Json::as_str).map(|p| Fact::of(format!("{at}consumerKeepRules"), quote(&in_module(p)))));
+            } else if kind == "androidApplication" {
+                for p in list(x, "keep").filter_map(Json::as_str) {
+                    let name = p.rsplit('/').next().unwrap_or(p);
+                    f.push(Fact::of(format!("{at}keepRules"), if name.starts_with("proguard-android-optimize.txt") { ":androidOptimize".into() } else if name.starts_with("proguard-android.txt") { ":android".into() } else { quote(&in_module(p)) }));
+                }
+            }
+        };
+        rules("", a, &mut f);
         let mut keys = BTreeSet::new();
 
         // Settings of features, which come after the features themselves.
@@ -626,6 +662,7 @@ impl Names<'_> {
             f.extend(number(x, "minSdk").map(|v| Fact::one(at("minSdk"), v)));
             constants(&at(""), &x["constants"], &mut f);
             placeholders(&at(""), &x["placeholders"], &mut f);
+            rules(&at(""), x, &mut f);
             flavors.push(name);
         }
         let mut measured = vec![];
@@ -649,6 +686,7 @@ impl Names<'_> {
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             constants(&at(""), &x["constants"], &mut f);
             placeholders(&at(""), &x["placeholders"], &mut f);
+            rules(&at(""), x, &mut f);
             if x["shrink"] == true {
                 f.push(Fact::one(at("shrinkResources"), "true"));
             }
@@ -657,10 +695,6 @@ impl Names<'_> {
                 f.push(Fact::one(at("fallbacks"), format!("[{}]", fallbacks.join(", "))));
             }
             if kind == "androidApplication" {
-                for p in list(x, "keep").filter_map(Json::as_str) {
-                    let name = p.rsplit('/').next().unwrap_or(p);
-                    f.push(Fact::of(at("keepRules"), if name.starts_with("proguard-android-optimize.txt") { ":androidOptimize".into() } else if name.starts_with("proguard-android.txt") { ":android".into() } else { quote(&in_module(p)) }));
-                }
                 if let Some(s) = text(x, "signing").filter(|s| s != "debug" || name != "debug") {
                     f.push(Fact::one(at("signing"), format!(":{s}")));
                     if s != "debug" && keys.insert(s.clone()) {
@@ -798,6 +832,9 @@ impl Names<'_> {
         for (key, to, own) in [("excludes", "exclude", &EXCLUDES[..]), ("pickFirsts", "pickFirst", &[]), ("merges", "merge", &MERGES)] {
             let more = list(p, key).filter_map(Json::as_str).filter(|x| !own.contains(x));
             f.extend(more.map(|x| Fact::of(format!("packaging.resources.{to}"), quote(x))));
+        }
+        for (key, to) in [("jniExcludes", "exclude"), ("jniPickFirsts", "pickFirst")] {
+            f.extend(list(p, key).filter_map(Json::as_str).map(|x| Fact::of(format!("packaging.nativeLibraries.{to}"), quote(x))));
         }
         if p["legacyJni"] == true {
             f.push(Fact::one("packaging.nativeLibraries.compressed", "true"));
