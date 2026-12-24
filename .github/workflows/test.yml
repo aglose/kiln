@@ -103,6 +103,8 @@ jobs:
         run: python3 ../tests/device.py
       - name: Check signing, flavors, packaging filters and release rebuilds
         run: python3 ../tests/release.py
+      - name: Check Compose stack trace mappings in a minified APK and bundle
+        run: python3 ../tests/compose_mapping.py
       - name: Verify APK signing from Android 5 and JCEKS bundle signatures
         run: python3 ../tests/legacy_signing.py
       - name: Run the tests, then only what a change can reach

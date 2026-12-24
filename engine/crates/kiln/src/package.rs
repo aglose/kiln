@@ -251,7 +251,7 @@ impl Engine {
         k.push(format!("abis {abis:?}"));
         let symbols = self.native_symbols(app)?;
         k.push(symbols.key.clone());
-        if !debug && small && [app].into_iter().chain(mods.iter().copied()).any(|m| m.features.compose.is_some()) {
+        if !debug && small && !self.compose_mapping_enabled(app) && [app].into_iter().chain(mods.iter().copied()).any(|m| m.features.compose.is_some()) {
             self.notes.lock().unwrap().insert(format!("{}: mapping.txt lacks Compose stack trace metadata", app.path));
         }
         // Android's signer also supports JCEKS stores, irrespective of the filename.

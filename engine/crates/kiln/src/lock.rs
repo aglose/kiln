@@ -47,6 +47,18 @@ fn aapt2(plugin: AndroidPlugin) -> (&'static str, [(&'static str, &'static str);
 const PROTOC: [&str; 4] = ["linux-x86_64", "linux-aarch_64", "osx-x86_64", "osx-aarch_64"];
 /// The version of JaCoCo that comes with the Android tools.
 const JACOCO: &str = "0.8.14";
+// The Compose compiler plugin supplies a separate mapping generator. Only
+// enable the version whose mapping format has been compared with Gradle.
+const COMPOSE_MAPPING: &[&str] = &[
+    "org.jetbrains.kotlin:compose-group-mapping:2.4.21",
+    "org.jetbrains.kotlin:kotlin-stdlib:2.2.21",
+    "org.ow2.asm:asm:9.9.1", "org.ow2.asm:asm-tree:9.9.1",
+];
+fn compose_mapping(p: &Project) -> bool {
+    p.kotlin_version == "2.4.21" && p.modules.iter().any(|m| m.features.compose.is_some()
+        && m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.minify.is_some())))
+}
+
 /// What the steps need besides the project's own libraries. `{kotlin}` and the like are replaced; a tool is only there if everything in its first line has a version.
 const TOOLS: &[(&str, &[&str])] = &[
     ("kotlin", &["org.jetbrains.kotlin:kotlin-build-tools-impl:{kotlin}", "org.jetbrains.kotlin:kotlin-compiler-embeddable:{kotlin}", "org.jetbrains.kotlin:kotlin-compiler-runner:{kotlin}", "org.jetbrains.kotlin:kotlin-daemon-client:{kotlin}", "org.jetbrains.kotlin:kotlin-daemon-embeddable:{kotlin}",
@@ -114,6 +126,9 @@ impl Lock {
         for (a, t) in self.apps() { if let Some(x) = p.module(&a).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
         let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", p.android_plugin.version().into())); }
         let mut want: Vec<(String, Vec<String>)> = vec![];
+        if users && compose_mapping(p) {
+            want.push(("compose-mapping".into(), COMPOSE_MAPPING.iter().map(|s| s.to_string()).collect()));
+        }
         for (tool, parts) in TOOLS {
             if *tool == "d8" {
                 if let Some(version) = &p.android_builder {
@@ -200,6 +215,7 @@ fn whole(p: &Project) -> String {
     let aapt2 = aapt2(p.android_plugin);
     let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
+    if compose_mapping(p) { inputs.push(format!("compose-mapping {COMPOSE_MAPPING:?}")); }
     short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {

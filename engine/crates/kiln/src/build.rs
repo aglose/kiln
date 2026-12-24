@@ -85,6 +85,9 @@ impl Engine {
                 p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]), 40.0, 2600, move || self.shrink(app));
             } else { p.add(self, n(a, "one dex"), code, 3.0, 800, move || self.one_dex(app)); }
             let done = [n(a, "shrink"), n(a, "one dex")]; p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); if !bundle { p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app)); }
+            if small && self.compose_mapping_enabled(app) {
+                p.add(self, n(a, "compose mapping"), [n(a, "library dex")], 1.0, 300, move || self.compose_mapping(app));
+            }
             if !self.debuggable(app) { p.add(self, n(a, "profile"), [n(a, "library dex")], 1.0, 300, move || self.profile(app)); }
         }
         if bundle && !self.shrinks(app)? { p.add(self, n(a, "bundle resources"), every("resources").into_iter().chain([n(a, "manifest")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.bundle_resources(app)); }
