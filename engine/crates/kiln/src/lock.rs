@@ -110,7 +110,7 @@ impl Lock {
     pub fn note(&mut self, p: &Project) { self.lists.insert("made for".into(), std::iter::once(whole(p)).chain(p.modules.iter().map(|m| format!("{} {}", m.path, declared(m)))).collect()); }
     /// Why the class paths may be wrong: the build files say something else than when it was made. None: they are right.
     pub fn stale(&self, p: &Project) -> Option<String> {
-        let l = self.list("made for"); if l.is_empty() { return Some("it does not say what it was made for".into()); } if l[0] != whole(p) { return Some("the versions of the tools or the repositories changed".into()); }
+        let l = self.list("made for"); if l.is_empty() { return Some("it does not say what it was made for".into()); } if l[0] != whole(p) { return Some("the versions of the tools, the repositories or the rules for libraries changed".into()); }
         let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
         (!bad.is_empty()).then(|| { let l: Vec<&str> = bad.iter().take(5).copied().collect(); format!("the dependencies of {}{} changed", l.join(", "), if bad.len() > 5 { format!(" and {} more", bad.len() - 5) } else { String::new() }) })
     }
@@ -129,6 +129,7 @@ impl Lock {
                     let file = |f: &str| f.rsplit('/').next().unwrap_or("").to_string(); let want: BTreeSet<String> = e["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(file).collect();
                     if let Some(n) = mine.iter().find(|n| n.split('#').next() == Some(&name)).filter(|_| e["module"].is_null()) { let got: BTreeSet<String> = self.libraries.get(n).into_iter().flatten().map(|f| f.file.clone()).collect(); if got != want { out.push(format!("{path}: Gradle takes {} from {name}, and Kiln {}", say(&want), say(&got))); } }
                 }
+                for e in a.iter().filter(|e| e["unresolved"].is_string()) { let s = format!("Gradle itself does not find {} ({})", e["unresolved"].as_str().unwrap(), e["why"].as_str().unwrap_or("no reason given")); if !out.contains(&s) { out.push(s); } }
                 names.sort(); let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), kiln.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
                 let to = if less.is_empty() && more.is_empty() && ours != "runtime" { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| gradle[i] != kiln[i]).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln[i], gradle[i]) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
@@ -142,7 +143,7 @@ fn say(l: &BTreeSet<String>) -> String { if l.is_empty() { "nothing".into() } el
 pub fn agent(m: &Module, build_type: &str) -> Option<String> { m.features.coverage.as_ref().filter(|c| c.measured_in.is_empty() && build_type == "debug" || c.measured_in.iter().any(|b| b == build_type)).map(|c| c.jacoco.clone().unwrap_or(JACOCO.into())) }
 fn short(l: &[String]) -> String { blake3::hash(l.join("\n").as_bytes()).to_hex()[..16].to_string() }
 /// What counts for all modules. A new Kiln with other tools counts too.
-fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); short(&[format!("{:?} {:?} {r:?} {:?} {VERSIONS:?} {AAPT2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC)]) }
+fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); short(&[format!("{:?} {:?} {r:?} {:?} {:?} {:?} {VERSIONS:?} {AAPT2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {:?} {}", d.scope, d.configuration(), d.on, d.exclude, d.transitive)).collect();

@@ -2,7 +2,7 @@
 //!
 //! The dependencies come from the build files; what the plugins of Android and Kotlin add to them for themselves is added here in the same places, because the order of a class path depends on it.
 use crate::{compile::variant_of, engine::Res, files::Store, lock::{agent, Entry, Lock}};
-use kiln_resolve::{choose::{Request, Use}, graph::{Graph, Item, Source}, model::{Component, Dep, Files, Id, Named, Text, Variant as Side, Want, CATEGORY, PROJECT, USAGE}, net::{self, Net}, repos::{Repo, Repos, CENTRAL, GOOGLE, PLUGINS}, version::Ask};
+use kiln_resolve::{choose::{Request, Use}, graph::{Graph, Item, Rules, Source}, model::{Component, Dep, Files, Id, Named, Text, Variant as Side, Want, CATEGORY, PROJECT, USAGE}, net::{self, Net}, repos::{Repo, Repos, CENTRAL, GOOGLE, PLUGINS}, version::Ask};
 use kiln_xdl::project::{Access, Address, Bucket, Dependency, Module, ModuleKind, On, Project, Scope, Variant};
 use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, path::PathBuf, sync::{Arc, Mutex}};
 
@@ -85,8 +85,8 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, repos: &Repos, stor
             }
         }
     }
-    let worlds: Vec<With> = worlds.into_iter().map(|projects| With { repos, projects }).collect(); let force = HashMap::new(); let done: Mutex<Vec<Option<Result<Vec<Item>, Vec<String>>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
-    repos.run(16, || net::spread((0..jobs.len()).rev().collect(), threads, |i, _| { let j = &jobs[i]; let r = Graph::resolve((PROJECT.into(), j.m.path.as_str().into()), j.root.clone(), &worlds[j.app], &j.request, &force); done.lock().unwrap()[i] = Some(r); }));
+    let worlds: Vec<With> = worlds.into_iter().map(|projects| With { repos, projects }).collect(); let rules = rules(p); let done: Mutex<Vec<Option<Result<Vec<Item>, Vec<String>>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
+    repos.run(16, || net::spread((0..jobs.len()).rev().collect(), threads, |i, _| { let j = &jobs[i]; let r = Graph::resolve((PROJECT.into(), j.m.path.as_str().into()), j.root.clone(), &worlds[j.app], &j.request, &rules); done.lock().unwrap()[i] = Some(r); }));
     let mut got = vec![]; let mut bad: Vec<(String, String, Vec<String>)> = vec![];
     for (j, r) in jobs.iter().zip(done.into_inner().unwrap()) {
         match r.unwrap() { Ok(l) => got.push(l), Err(e) => { got.push(vec![]); for e in e {
@@ -123,6 +123,14 @@ fn place(e: &str, j: &Job) -> Option<String> {
     j.on.iter().find_map(|d| match &d.on { On::Library(l) | On::Platform(l) if e.strip_prefix(&format!("{}:{}", l.group, l.name)).is_some_and(|r| r.starts_with([':', ' ', ','])) => Some(format!("{}:{}:1", d.from.file, d.from.line)), _ => None })
 }
 
+fn rules(p: &Project) -> Rules {
+    let mut r = Rules::default(); for l in &p.force { if let Some(v) = &l.version { r.force.insert((l.group.as_str().into(), l.name.as_str().into()), v.as_str().into()); } }
+    for (old, new) in &p.replace {
+        let to = match new { On::Module(m) => ((PROJECT.into(), m.as_str().into()), "local".into()), On::Library(l) => ((l.group.as_str().into(), l.name.as_str().into()), l.version.as_deref().unwrap_or("").into()), _ => continue };
+        r.replace.insert((old.0.as_str().into(), old.1.as_str().into()), to);
+    }
+    r
+}
 /// Which applications there are to choose from.
 pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication).map(|m| m.path.as_str()).collect() }
 

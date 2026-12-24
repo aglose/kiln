@@ -5,6 +5,7 @@ mod engine;
 mod gaps;
 mod files;
 mod lock;
+mod moving;
 mod package;
 #[allow(dead_code)] mod reach;
 mod sched;
@@ -30,9 +31,11 @@ kiln edit MODULE [--dry-run] [--expect HASH] OPERATIONS
       change a build file by operations, a JSON list such as [{\"op\":\"add\",\"path\":\"dependencies.implementation\",\"value\":\":libs.junit\"}].
       Nothing is written if the result has an error
 kiln fmt [--check] FILE...  bring build files into the usual form
-kiln import --model FILE [--accept-gaps]
-      write kiln.lock and compare everything with what Gradle does. Fails when Kiln would build something else;
-      with --accept-gaps it writes the differences into kiln.lock, and every build names them
+kiln import [--variant NAME] [--accept-gaps]
+      move a Gradle project over: run its Gradle once, write the build files that are not there yet and kiln.lock, and
+      compare everything with what Gradle does. Changes nothing of Gradle's. Fails when Kiln would build something else;
+      with --accept-gaps it writes the differences into kiln.lock instead, and every build names them.
+      --model FILE takes what an earlier run saw, such as .kiln/gradle.json, and does not start Gradle
 kiln stop                   end the process that keeps the compilers warm";
 
 fn main() -> ExitCode {
@@ -58,7 +61,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     let how = How { variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     match plain[..] {
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
-        ["import"] => { let m = opt.get("model").ok_or("kiln import needs --model FILE for now")?; import(&root()?, Path::new(m), opt.contains_key("accept-gaps"), &how, out) }
+        ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
         ["build", ref m @ ..] if m.len() < 2 => build(&root()?, m.first().copied(), &how, held, out),
         ["lock", ref m @ ..] if m.len() < 2 => { let r = root()?; let _guard = alone(&r, out)?; let p = load(&r)?; let old = read_lock(&r)?.unwrap_or_default(); let mut apps = known(&p, &old); if apps.is_empty() || !m.is_empty() || how.variant.is_some() { let (a, v) = choose(&p, m.first().copied(), &how)?; apps.insert((a, v.name)); } write_lock(&r, &p, &old, apps, &how, out).map(|_| ()) }
         ["check"] => edit::check(&root()?, opt.contains_key("json"), out),
@@ -76,22 +79,11 @@ fn root() -> Result<PathBuf, String> {
 fn load(root: &Path) -> Result<kiln_xdl::project::Project, String> { edit::all(kiln_xdl::load(root, &[])) }
 /// One command at a time may write to a project. Ends with the value or this process.
 fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
-    let d = engine::out_dir(root); fs::create_dir_all(&d).map_err(files::err(&d))?; let g = d.join("lock"); let guard = fs::File::create(&g).map_err(files::err(&g))?;
+    let d = engine::out_dir(root); fs::create_dir_all(&d).map_err(files::err(&d))?; let g = d.join(".gitignore"); if !g.exists() { files::write(&g, b"*\n")?; } let g = d.join("lock"); let guard = fs::File::create(&g).map_err(files::err(&g))?;
     if let Err(fs::TryLockError::WouldBlock) = guard.try_lock() { out('e', "waiting for another build of this project"); guard.lock().map_err(files::err(&g))?; } Ok(guard)
 }
 /// How a command was asked for.
 #[derive(Default, Clone)] struct How { variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool }
-/// Compares what Kiln would build with what Gradle did.
-fn import(root: &Path, model: &Path, accept: bool, how: &How, out: &Out) -> Result<(), String> {
-    let p = load(root)?; let m: serde_json::Value = serde_json::from_slice(&fs::read(model).map_err(files::err(model))?).map_err(|e| format!("{}: {e}", model.display()))?;
-    let v = m["variant"].as_str().unwrap_or("").to_string(); let apps: Vec<(String, String)> = solve::apps(&p).into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.clone())).collect(); if apps.is_empty() { return Err(format!("no application has the variant {v}")); }
-    let mut l = write_lock(root, &p, &Lock::default(), apps.into_iter().collect(), how, out)?; let mut gaps = gaps::find(&m, &p); let (more, order) = l.against(&m); gaps.extend(more);
-    if !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", order.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n"))); }
-    if gaps.is_empty() { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); return Ok(()); }
-    let all = gaps.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n");
-    if !accept { return Err(format!("Kiln would build something else than Gradle here:\n{all}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --accept-gaps`; then every build names these differences.")); }
-    l.lists.insert("gaps".into(), gaps); files::write(&root.join(lock::FILE), l.text().as_bytes())
-}
 fn write_lock(root: &Path, p: &kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
     let t = std::time::Instant::now(); let store = files::Store::open(); let r = solve::open(p, &store, how.offline)?; let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut l = solve::solve(p, &apps, &r, &store, threads)?; if let Some(g) = old.lists.get("gaps") { l.lists.insert("gaps".into(), g.clone()); }
@@ -109,7 +101,7 @@ fn locked(root: &Path, p: &kiln_xdl::project::Project, app: &str, v: &str, how: 
 fn known(p: &kiln_xdl::project::Project, l: &Lock) -> BTreeSet<(String, String)> { l.apps().into_iter().filter(|(a, v)| p.module(a).is_some_and(|m| m.variants().iter().any(|x| x.name == *v))).collect() }
 /// The application and the variant that a command is about.
 fn choose(p: &kiln_xdl::project::Project, module: Option<&str>, how: &How) -> Result<(String, kiln_xdl::project::Variant), String> {
-    let all = solve::apps(p); let app = match (module, &all[..]) { (Some(m), _) => m.to_string(), (None, [x]) => x.to_string(), (None, []) => return Err("this project has no application".into()), _ => return Err(format!("which application? There are: {}", all.join(", "))) }; let m = p.module(&app).ok_or_else(|| format!("there is no module {app}"))?;
+    let all = solve::apps(p); let app = match (module, &all[..]) { (Some(m), _) => m.to_string(), (None, [x]) => x.to_string(), (None, l) if l.contains(&":app") => ":app".into(), (None, []) => return Err("this project has no application".into()), _ => return Err(format!("which application? There are: {}", all.join(", "))) }; let m = p.module(&app).ok_or_else(|| format!("there is no module {app}"))?;
     let all = m.variants(); let v = match how.variant.as_ref().or(p.default_variant.as_ref().filter(|d| all.iter().any(|v| v.name == **d))) { Some(n) => all.iter().find(|v| v.name == *n).ok_or_else(|| format!("{app} has no variant {n}. There are: {}", all.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")))?, None => all.first().ok_or_else(|| format!("{app} has no variants"))? }; Ok((app, v.clone()))
 }
 fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {

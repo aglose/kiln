@@ -31,9 +31,9 @@ project {
 
   presets [
     screen: androidLibrary {
+      dependencies { implementation { append [:projects.core.data] } }
       compose {}
       hilt {}
-      dependencies { implementation { append [:projects.core.data] } }
       testDependencies { unit { implementation { append [:libs.truth] } } }
     },
   ]

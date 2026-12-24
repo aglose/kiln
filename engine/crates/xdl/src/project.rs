@@ -21,6 +21,10 @@ pub struct Project {
     pub root: PathBuf,
     pub name: String,
     pub repositories: Vec<Repository>,
+    /// Libraries whose version counts whatever anything else asks for.
+    pub force: Vec<Library>,
+    /// Group and name, and what is taken in its place wherever it is asked for: a library with a version, or a module.
+    pub replace: Vec<((String, String), On)>,
     pub default_variant: Option<String>,
     pub kotlin_version: String,
     pub ksp_version: Option<String>,
@@ -645,6 +649,8 @@ impl<'a> Evaluated<'a> {
             root: self.sources.root.clone(),
             name: b.text(p, "name").unwrap_or_default(),
             repositories: b.repositories(p),
+            force: b.force(p),
+            replace: b.replace(p),
             default_variant: b.text(p, "defaultVariant"),
             kotlin_version: tools.and_then(|t| b.version(t, "kotlin")).unwrap_or_default(),
             ksp_version: tools.and_then(|t| b.version(t, "ksp")),
@@ -810,6 +816,39 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             _ => None,
         }
+    }
+
+    fn force(&mut self, r: See<'e, 'a>) -> Vec<Library> {
+        let mut all = vec![];
+        for i in self.items(r, "force") {
+            let Val::One(v) = &i.val else { continue };
+            for on in self.notation(v, i.at) {
+                match on {
+                    On::Library(l) if l.version.is_some() => all.push(l),
+                    _ => self.error(i.at, "a forced library needs its version", "write \"group:name:version\""),
+                }
+            }
+        }
+        all
+    }
+
+    fn replace(&mut self, r: See<'e, 'a>) -> Vec<((String, String), On)> {
+        let mut all = vec![];
+        for (name, i) in self.map(r, "replace").collect::<Vec<_>>() {
+            let Val::One(v) = &i.val else { continue };
+            let old = name.split_once(':').filter(|(g, n)| !g.is_empty() && !n.is_empty() && !n.contains(':'));
+            let Some((group, name)) = old else {
+                self.error(i.at, format!("\"{name}\" is not a library"), "on the left stands \"group:name\", without a version");
+                continue;
+            };
+            match &self.notation(v, i.at)[..] {
+                [on @ On::Module(_)] => all.push(((group.into(), name.into()), on.clone())),
+                [on @ On::Library(l)] if l.version.is_some() => all.push(((group.into(), name.into()), on.clone())),
+                [] => {}
+                _ => self.error(i.at, "what comes in its place is one library with its version, or a module", "write \"group:name:version\" or :projects.folder"),
+            }
+        }
+        all
     }
 
     fn repositories(&mut self, r: See<'e, 'a>) -> Vec<Repository> {
@@ -1017,6 +1056,9 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             deps[before..].iter_mut().for_each(|d| d.from.order = order(e.at));
         }
+        // Named by the module too, a library stands where the module names it.
+        let named: Vec<_> = deps.iter().filter(|d| d.via.is_none()).map(|d| (d.scope, d.bucket, d.only.clone(), d.on.clone())).collect();
+        deps.retain(|d| d.via.is_none() || !named.iter().any(|n| n.0 == d.scope && n.1 == d.bucket && n.2 == d.only && n.3 == d.on));
         // In the order of the files; what a feature brings stands where the feature does. Of two libraries with the same class or resource the first wins.
         deps.sort_by_key(|d| d.from.order);
         // Kotlin's own library comes with the compiler, unless the module names it.

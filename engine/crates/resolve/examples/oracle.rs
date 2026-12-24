@@ -35,13 +35,13 @@ fn main() {
     let mut projects = HashMap::new(); for m in &ms { projects.insert((PROJECT.into(), Text::from(m.path)), Arc::new(Component { from: usize::MAX, variants: vec![variant("api", "java-api", m.deps(&m.names(&["api", "compileOnlyApi"], ""))), variant("runtime", "java-runtime", m.deps(&m.names(&["api", "implementation", "runtimeOnly"], "RuntimeClasspath")))] })); }
     let r = Repos::new(vec![Repo::new("google", GOOGLE), Repo::new("central", CENTRAL), Repo::new("plugins", PLUGINS)], Net::new(!online, vec![]), Path::new(&a[2]), Some(a[1].clone().into()), projects);
     let mut jobs = vec![]; for m in &ms { for k in ["compile", "runtime", "processors", "desugarLib"] { if m.m[k].as_array().is_some_and(|l| !l.is_empty()) { jobs.push((m, k)); } } }
-    let force = HashMap::new(); let t = Instant::now(); let mut steps = 0;
+    let rules = Default::default(); let t = Instant::now(); let mut steps = 0;
     let got: Vec<Result<Vec<Item>, Vec<String>>> = r.run(16, || jobs.iter().map(|(m, k)| {
         let (names, req) = match *k {
             "compile" => (m.names(&["api", "implementation", "compileOnly", "compileOnlyApi"], "CompileClasspath"), if m.jvm { Request::jvm(Use::Compile, 17) } else { Request::android(Use::Compile, "debug", &[]) }),
             "runtime" => (m.names(&["api", "implementation", "runtimeOnly"], "RuntimeClasspath"), Request::android(Use::Runtime, "debug", &[])),
             "processors" => (m.names(&["ksp"], ""), Request::nothing()), _ => (vec!["coreLibraryDesugaring".into()], Request::nothing()) };
-        let x = Graph::resolve((PROJECT.into(), m.path.into()), variant("root", "", m.deps(&names)), &r, &req, &force); steps += 1; x
+        let x = Graph::resolve((PROJECT.into(), m.path.into()), variant("root", "", m.deps(&names)), &r, &req, &rules); steps += 1; x
     }).collect());
     let took = t.elapsed(); let (mut same, mut bad) = (0, 0); let mut sums: BTreeMap<&str, (u32, u32)> = BTreeMap::new();
     for ((m, k), g) in jobs.iter().zip(&got) {

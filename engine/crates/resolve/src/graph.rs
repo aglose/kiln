@@ -28,7 +28,7 @@ impl Filter {
 }
 type Strict = Rc<BTreeSet<usize>>;
 
-#[derive(PartialEq, Eq, Hash)] struct Key { module: usize, version: Want, attributes: Vec<(Text, Text)>, capabilities: Vec<Id>, ignore: bool }
+#[derive(PartialEq, Eq, Hash)] struct Key { module: usize, asked: Option<Id>, version: Want, attributes: Vec<(Text, Text)>, capabilities: Vec<Id>, ignore: bool }
 struct Selector { module: usize, want: Want, ask: Ask, force: bool, limits: bool, attributes: Vec<(Text, Text)>, uses: u32, resolved: bool, reusable: bool, marked: bool, result: Option<Result<Text, String>> }
 struct Module { id: Id, selectors: Vec<usize>, forced: bool, defer: bool, versions: Vec<usize>, selected: Option<usize>, hard: u32, waiting: Vec<usize>, unattached: Vec<usize>, changes: u32 }
 struct Comp { module: usize, version: Text, nodes: Vec<usize>, refused: bool, what: Option<Result<Arc<Component>, String>> }
@@ -36,7 +36,14 @@ struct Edge { from: usize, dep: u32, module: usize, limits: bool, endorse: bool,
 struct Node { comp: usize, what: Arc<Component>, variant: usize, root: bool, incoming: Vec<usize>, outgoing: Vec<usize>, queued: bool, through: u32, edges: Option<Rc<Vec<usize>>>, allowed: Option<Rc<Vec<usize>>>, activated: Vec<(usize, Vec<usize>)>, upcoming: Vec<usize>, again: Vec<usize>, visited: bool, before: Option<(Rc<Filter>, Strict)>, filter: Option<(usize, Rc<Filter>)>, above: Strict, own: Option<Strict>, endorsed: Option<Strict>, exclude: Rc<Filter> }
 impl Node { fn v(&self) -> &Variant { &self.what.variants[self.variant] } }
 
-pub struct Graph<'a> { source: &'a dyn Source, request: &'a Request, force: &'a HashMap<Id, Text>, modules: Vec<Module>, ids: HashMap<Id, usize>, comps: Vec<Comp>, nodes: Vec<Node>, edges: Vec<Edge>, selectors: Vec<Selector>, keys: HashMap<Key, usize>, queue: VecDeque<usize>, strict: bool, none: Rc<Filter>, nothing: Strict, pub steps: usize }
+/// What the project says about libraries wherever they are asked for.
+#[derive(Debug, Default)]
+pub struct Rules { /// This version, whatever others ask for.
+    pub force: HashMap<Id, Text>, /// Another library, or a module, in its place.
+    pub replace: HashMap<Id, (Id, Text)> }
+impl Rules { fn target(&self, d: &Dep) -> Id { let id = (d.group.clone(), d.name.clone()); self.replace.get(&id).map_or(id, |r| r.0.clone()) } }
+
+pub struct Graph<'a> { source: &'a dyn Source, request: &'a Request, rules: &'a Rules, modules: Vec<Module>, ids: HashMap<Id, usize>, comps: Vec<Comp>, nodes: Vec<Node>, edges: Vec<Edge>, selectors: Vec<Selector>, keys: HashMap<Key, usize>, queue: VecDeque<usize>, strict: bool, none: Rc<Filter>, nothing: Strict, pub steps: usize }
 
 /// One thing on the class path.
 #[derive(Debug, Clone)]
@@ -51,9 +58,9 @@ pub struct File { pub name: Text, /// Relative to the folder of the version.
 
 impl<'a> Graph<'a> {
     /// `root` is what the class path asks for, in Gradle's order: by the name of the configuration, in each first dependencies, then constraints.
-    pub fn resolve(id: Id, root: Variant, source: &'a dyn Source, request: &'a Request, force: &'a HashMap<Id, Text>) -> Result<Vec<Item>, Vec<String>> { let mut g = Graph::new(id, root, source, request, force); g.run(); let bad = g.errors(); if bad.is_empty() { Ok(g.items()) } else { Err(bad) } }
-    fn new(id: Id, root: Variant, source: &'a dyn Source, request: &'a Request, force: &'a HashMap<Id, Text>) -> Graph<'a> {
-        let nothing: Strict = Default::default(); let mut g = Graph { source, request, force, modules: vec![], ids: HashMap::new(), comps: vec![], nodes: vec![], edges: vec![], selectors: vec![], keys: HashMap::new(), queue: VecDeque::new(), strict: false, none: Rc::new(Filter::default()), nothing, steps: 0 };
+    pub fn resolve(id: Id, root: Variant, source: &'a dyn Source, request: &'a Request, rules: &'a Rules) -> Result<Vec<Item>, Vec<String>> { let mut g = Graph::new(id, root, source, request, rules); g.run(); let bad = g.errors(); if bad.is_empty() { Ok(g.items()) } else { Err(bad) } }
+    fn new(id: Id, root: Variant, source: &'a dyn Source, request: &'a Request, rules: &'a Rules) -> Graph<'a> {
+        let nothing: Strict = Default::default(); let mut g = Graph { source, request, rules, modules: vec![], ids: HashMap::new(), comps: vec![], nodes: vec![], edges: vec![], selectors: vec![], keys: HashMap::new(), queue: VecDeque::new(), strict: false, none: Rc::new(Filter::default()), nothing, steps: 0 };
         let m = g.module(&id); let what = Arc::new(Component { variants: vec![root], from: usize::MAX }); let c = g.comp(m, &"local".into()); g.modules[m].selected = Some(c); let n = g.add_node(c, what, 0, true); g.more(n); g
     }
     fn module(&mut self, id: &Id) -> usize { if let Some(&m) = self.ids.get(id) { return m; } let m = self.modules.len(); self.modules.push(Module { id: id.clone(), selectors: vec![], forced: false, defer: false, versions: vec![], selected: None, hard: 0, waiting: vec![], unattached: vec![], changes: 0 }); self.ids.insert(id.clone(), m); m }
@@ -124,9 +131,9 @@ impl<'a> Graph<'a> {
         let x = &mut self.selectors[s]; let mut needs = false; if x.resolved { x.reusable = true; needs = !std::mem::replace(&mut x.marked, true); } x.resolved = false; needs
     }
     fn selector_for(&mut self, e: usize) -> usize {
-        let (from, module, limits) = { let x = &self.edges[e]; (x.from, x.module, x.limits) }; let d = self.dep(e); let forced = self.force.get(&self.modules[module].id); let force = d.force || forced.is_some(); let ignore = !force && self.nodes[from].above.contains(&module);
-        let k = Key { module, version: d.version.clone(), attributes: d.attributes.clone(), capabilities: d.capabilities.clone(), ignore }; if let Some(&s) = self.keys.get(&k) { if force && !self.selectors[s].force { self.selectors[s].force = true; self.selectors[s].resolved = false; } return s; }
-        let want = if ignore { Want::default() } else if let Some(v) = forced { Want::of(v) } else { d.version.clone() }; let ask = Ask::parse(if want.strictly.is_empty() { &want.requires } else { &want.strictly }); let attributes = d.attributes.clone();
+        let (from, module, limits) = { let x = &self.edges[e]; (x.from, x.module, x.limits) }; let d = self.dep(e); let forced = self.rules.force.get(&self.modules[module].id); let other = if self.rules.replace.is_empty() { None } else { self.rules.replace.get_key_value(&(d.group.clone(), d.name.clone())) }; let force = d.force || forced.is_some(); let ignore = !force && self.nodes[from].above.contains(&module);
+        let k = Key { module, asked: other.map(|o| o.0.clone()), version: d.version.clone(), attributes: d.attributes.clone(), capabilities: d.capabilities.clone(), ignore }; if let Some(&s) = self.keys.get(&k) { if force && !self.selectors[s].force { self.selectors[s].force = true; self.selectors[s].resolved = false; } return s; }
+        let want = if ignore { Want::default() } else if let Some(v) = forced.or(other.map(|o| &o.1.1)) { Want::of(v) } else { d.version.clone() }; let ask = Ask::parse(if want.strictly.is_empty() { &want.requires } else { &want.strictly }); let attributes = d.attributes.clone();
         let s = self.selectors.len(); self.selectors.push(Selector { module, want, ask, force, limits, attributes, uses: 0, resolved: false, reusable: false, marked: false, result: None }); self.keys.insert(k, s); s
     }
     fn compute_selector(&mut self, e: usize, defer: bool) -> bool { let new = self.selector_for(e); if self.edges[e].selector == Some(new) { return false; } if let Some(s) = self.edges[e].selector.take() { self.release(s); } self.use_selector(new, defer); self.edges[e].selector = Some(new); true }
@@ -191,8 +198,8 @@ impl<'a> Graph<'a> {
     }
     fn allowed(&mut self, n: usize, f: &Filter) -> Rc<Vec<usize>> {
         let l = self.all_edges(n); let what = self.nodes[n].what.clone(); let deps = &what.variants[self.nodes[n].variant].deps;
-        let keep: Vec<usize> = l.iter().copied().filter(|&e| f.empty() || { let d = &deps[self.edges[e].dep as usize]; !f.has(&(d.group.clone(), d.name.clone())) }).collect();
-        for &e in &keep { if self.edges[e].module == usize::MAX { let d = &deps[self.edges[e].dep as usize]; let m = self.module(&(d.group.clone(), d.name.clone())); self.edges[e].module = m; } } if keep.len() == l.len() { l } else { Rc::new(keep) }
+        let keep: Vec<usize> = l.iter().copied().filter(|&e| f.empty() || { let d = &deps[self.edges[e].dep as usize]; !f.has(&self.rules.target(d)) }).collect();
+        for &e in &keep { if self.edges[e].module == usize::MAX { let d = &deps[self.edges[e].dep as usize]; let m = self.module(&self.rules.target(d)); self.edges[e].module = m; } } if keep.len() == l.len() { l } else { Rc::new(keep) }
     }
     fn visit(&mut self, n: usize, found: &mut Vec<usize>) {
         let f = self.filter(n); let above = self.nodes[n].above.clone(); let now = Some((f.clone(), above.clone()));

@@ -412,3 +412,17 @@ fn repositories() {
         assert!(e.contains(says), "{e}");
     }
 }
+
+#[test]
+fn rules_for_libraries() {
+    let with = |r: &str| ROOT.replace("  tools {", &format!("  {r}\n  tools {{"));
+    let p = Evaluated::new(&sources_with(&with(r#"force ["a:b:1"]
+  replace ["c:d": "e:f:2", "g:h": :projects.core.data]"#), &[]).unwrap()).project().unwrap();
+    assert_eq!(p.force.iter().map(|l| l.to_string()).collect::<Vec<_>>(), ["a:b:1"]);
+    assert_eq!(p.replace[1], (("g".into(), "h".into()), On::Module(":core:data".into())));
+    assert!(matches!(&p.replace[0].1, On::Library(l) if l.to_string() == "e:f:2"));
+    for (bad, says) in [(r#"force ["a:b"]"#, "needs its version"), (r#"replace ["a:b:1": "c:d:1"]"#, "is not a library"), (r#"replace ["a:b": "c:d"]"#, "one library with its version")] {
+        let e = errors(&with(bad), &[]);
+        assert!(e.contains(says), "{e}");
+    }
+}

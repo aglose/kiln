@@ -148,6 +148,14 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
         let names = Names { catalog, dirs: &known, root: &root };
         modules.push(names.module(m, &mut notes, &mut idle)?);
     }
+    // Which library stands where in Gradle, before anything is shared.
+    let places: Vec<Places> = modules.iter().map(|m| {
+        let mut p = Places::new();
+        for f in m.facts.iter().filter(|f| f.element && f.path.starts_with("dependencies.")) {
+            p.entry(f.path.clone()).or_default().push(f.value.clone());
+        }
+        p
+    }).collect();
     let mut rules = defaults(&mut modules);
     let first_preset = rules.len();
     presets(&mut modules, &mut rules);
@@ -173,12 +181,26 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     if !list.is_empty() && list != [":google", ":mavenCentral"] {
         project += &format!("repositories [{}]\n", list.join(", "));
     }
+    // What the rules did, as far as Gradle says it. A library that another one was replaced by counts as ruled, too.
+    let ruled: Vec<(&str, &str, bool)> = model["rules"].as_object().into_iter().flatten().map(|(k, r)| (k.as_str(), r["to"].as_str().unwrap_or(""), r["forced"] == true)).filter(|r| r.0 != "org.jacoco:org.jacoco.agent").collect();
+    let same = |r: &(&str, &str, bool)| r.1.strip_prefix(r.0).is_some_and(|v| v.starts_with(':'));
+    let force: Vec<String> = ruled.iter().filter(|r| same(r) && (r.2 || !ruled.iter().any(|o| o.1 == r.1 && !same(o)))).map(|r| quote(r.1)).collect();
+    let replace: Vec<String> = ruled.iter().filter(|r| !same(r) && !r.1.is_empty()).map(|r| format!("{}: {}", quote(r.0), if r.1.starts_with(':') { format!(":projects{}", r.1.replace(':', ".")) } else { quote(r.1) })).collect();
+    if !force.is_empty() {
+        project += &format!("force [{}]\n", force.join(", "));
+    }
+    if !replace.is_empty() {
+        project += &format!("replace [{}]\n", replace.join(", "));
+    }
     let mut tools = vec![];
     for (name, id) in [("kotlin", "org.jetbrains.kotlin"), ("ksp", "com.google.devtools.ksp")] {
-        let version = catalog.plugins.values().find(|p| p.0.starts_with(id)).and_then(|p| p.1.as_deref());
+        let mut seen: Vec<String> = all.iter().filter_map(|m| text(&m["versions"], name)).collect();
+        seen.sort_by_key(|v| std::cmp::Reverse(all.iter().filter(|m| m["versions"][name] == **v).count()));
+        let version = seen.first().map(String::as_str).or_else(|| catalog.plugins.values().find(|p| p.0.starts_with(id)).and_then(|p| p.1.as_deref()));
         match (version, catalog.version(name)) {
             (Some(v), Ok(w)) if v == w => tools.push(format!("{name} :libs.versions.{name}")),
             (Some(v), _) => tools.push(format!("{name} {}", quote(v))),
+            _ if name == "ksp" && !all.iter().any(|m| m["declared"].as_object().is_some_and(|d| d.keys().any(|k| k.starts_with("ksp")))) => {}
             _ => notes.push(format!("the version of {name} is not in the catalog; write it in `tools`")),
         }
     }
@@ -195,7 +217,12 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     let body = |r: &Rule| -> Result<String, String> {
         let scope = r.on.as_ref().unwrap_or(&r.head);
         let id = s.scope(scope).or_else(|| s.root(scope)).ok_or_else(|| format!("the schema has no {scope}"))?;
-        Tree::of(&r.facts)?.block(s, &Scoped::of(s, id), &|_| true, true, "")
+        let mut facts = r.facts.clone();
+        let order = match r.on.as_ref().and(r.modules.first()) {
+            Some(&i) => arrange(&mut facts, &places[i], &|x| brought(&rules, i, &modules[i], x, true)),
+            None => vec![],
+        };
+        Tree::of(&facts)?.arranged(s, &Scoped::of(s, id), &|_| true, true, "", &order)
     };
     for (name, rules) in [("defaults", &rules[..first_preset]), ("presets", &rules[first_preset..])] {
         if rules.is_empty() {
@@ -224,7 +251,8 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
             notes.push(format!("{}: its namespace is not in the model; write it by hand", m.path));
         }
         facts.dedup();
-        let text = Tree::of(&facts)?.block(s, &Scoped::of(s, root), &shared, false, "")?;
+        let order = arrange(&mut facts, &places[i], &|x| brought(&rules, i, m, x, false));
+        let text = Tree::of(&facts)?.arranged(s, &Scoped::of(s, root), &shared, false, "", &order)?;
         let file = format!("{}/{FILE}", m.dir);
         files.push((file.clone(), tidy(&file, &format!("{} {text}\n", preset.map_or(&m.kind, |p| &p.head)))?));
     }
@@ -242,6 +270,40 @@ fn text(o: &Json, key: &str) -> Option<String> {
 
 fn list<'j>(o: &'j Json, key: &str) -> impl Iterator<Item = &'j Json> {
     o.get(key).and_then(Json::as_array).into_iter().flatten()
+}
+
+/// The dependencies of a module by list, in Gradle's order.
+type Places = BTreeMap<String, Vec<String>>;
+
+/// The libraries that a feature brings into a module, with their lists.
+fn brought(rules: &[Rule], i: usize, m: &Module, feature: &str, preset: bool) -> Vec<(String, String)> {
+    let without = m.facts.iter().any(|f| f.path == format!("{feature}.addLibraries"));
+    rules.iter().filter(|r| !without && r.feature.as_deref() == Some(feature) && r.modules.contains(&i) && (preset || applies(r, i, m))).flat_map(|r| &r.facts).filter(|f| f.element && f.path.starts_with("dependencies.")).map(|f| (f.path.clone(), f.value.clone())).collect()
+}
+
+/// What stands first counts first, so each feature goes before or after the block's own dependencies, as in Gradle.
+/// Where it stands among them, its libraries are named there. The result is the order of the features and `dependencies`.
+fn arrange(facts: &mut Vec<Fact>, places: &Places, brings: &dyn Fn(&str) -> Vec<(String, String)>) -> Vec<String> {
+    let at = |p: &str, v: &str| places.get(p).and_then(|l| l.iter().position(|x| x == v));
+    let own: Vec<(String, usize)> = facts.iter().filter(|f| f.element && f.path.starts_with("dependencies.")).filter_map(|f| Some((f.path.clone(), at(&f.path, &f.value)?))).collect();
+    let (mut before, mut after) = (vec![], vec![]);
+    for x in facts.iter().filter(|f| f.feature()).map(|f| f.path.clone()).collect::<Vec<_>>() {
+        let libraries: Vec<(String, String, usize)> = brings(&x).into_iter().filter_map(|(p, v)| at(&p, &v).map(|n| (p, v, n))).collect();
+        let Some(first) = libraries.iter().map(|l| (!l.0.ends_with(".implementation"), l.2)).min() else { continue };
+        if libraries.iter().all(|l| own.iter().all(|o| o.0 != l.0 || l.2 < o.1)) {
+            before.push((first, x));
+            continue;
+        }
+        after.push((first, x));
+        for (p, v, n) in libraries {
+            // Those behind everything else can stay with the feature.
+            let Some(i) = facts.iter().position(|f| f.element && f.path == p && at(&p, &f.value).is_some_and(|m| m > n)) else { continue };
+            facts.insert(i, Fact::of(p, v));
+        }
+    }
+    before.sort();
+    after.sort();
+    before.into_iter().map(|b| b.1).chain(["dependencies".to_string()]).chain(after.into_iter().map(|a| a.1)).collect()
 }
 
 /// The path that a rule's fact has in a module.
@@ -305,8 +367,28 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
 
 /// Configurations that belong to Gradle or a plugin, not to the build file.
 pub(crate) fn internal(configuration: &str) -> bool {
-    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "unified", "hiltAnno", "hiltComp", "protobufTools"];
-    starts.iter().any(|s| configuration.starts_with(s)) || configuration.ends_with("Classpath") || configuration.contains("CompilerPlugin")
+    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools"];
+    starts.iter().any(|s| configuration.starts_with(s)) || configuration.ends_with("Classpath") || configuration.ends_with("ClasspathForLint") || configuration.contains("CompilerPlugin")
+}
+
+/// Constants for `BuildConfig`, as `import/model.init.gradle` describes them.
+fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
+    for (n, c) in all.as_object().into_iter().flatten() {
+        let (ty, value) = (text(c, "type").unwrap_or_default(), c["value"].as_str());
+        let plain = value.and_then(|v| match ty.as_str() {
+            "String" | "java.lang.String" => v.strip_prefix('"')?.strip_suffix('"').filter(|s| !s.contains(['"', '\\'])).map(quote),
+            "boolean" => matches!(v, "true" | "false").then(|| v.to_string()),
+            "int" => v.parse::<i32>().ok().map(|n| n.to_string()),
+            _ => None,
+        });
+        let java = value.map(|v| format!("{{ type {}, value {} }}", quote(&ty), quote(v)));
+        let v = match (c["from"] == "local" || value.is_none(), plain) {
+            (true, Some(p)) => format!("{{ localProperty {}, otherwise {p} }}", quote(n)),
+            (true, None) => format!("{{ localProperty {} }}", quote(n)),
+            (false, p) => p.or(java).unwrap_or_default(),
+        };
+        f.push(Fact::one(format!("{at}buildConfig[{n}]"), v));
+    }
 }
 
 impl Names<'_> {
@@ -390,15 +472,50 @@ impl Names<'_> {
             note(format!("Java is compiled for {j} and Kotlin for {t}; Kiln has one version for both"));
         }
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
-        if a["features"]["buildConfig"] == true {
-            one("buildConfig", Some("[:]".into()));
-            note("it has a class BuildConfig, but the model does not say with which fields; write them by hand".into());
-        }
         for x in ["resValues", "viewBinding", "dataBinding", "aidl"] {
             if a["features"][x] == true {
                 note(format!("Kiln does not have the build feature {x} yet"));
             }
         }
+
+        // Constants. What a script adds to the variants alone shows only in the end; it goes to the whole module.
+        let own = ["DEBUG", "APPLICATION_ID", "LIBRARY_PACKAGE_NAME", "BUILD_TYPE", "VERSION_CODE", "VERSION_NAME"];
+        let said: Vec<&Json> = std::iter::once(&a["constants"]).chain(list(a, "flavors").map(|x| &x["constants"])).chain(list(a, "buildTypes").map(|x| &x["constants"])).collect();
+        if a["features"]["buildConfig"] == true {
+            constants("", &a["constants"], &mut f);
+            for (n, c) in a["constantsInEffect"].as_object().into_iter().flatten().filter(|(n, _)| !own.contains(&n.as_str()) && !n.starts_with("FLAVOR") && !said.iter().any(|s| s.get(n.as_str()).is_some())) {
+                constants("", &serde_json::json!({ n.as_str(): c }), &mut f);
+            }
+            if !f.iter().any(|x| x.path.starts_with("buildConfig")) {
+                f.push(Fact::one("buildConfig", "[:]"));
+            }
+        }
+
+        // Tests and lint.
+        let t = &a["tests"];
+        let runner = text(t, "runner").filter(|r| !r.starts_with("android.test."));
+        f.extend(runner.map(|r| Fact::one("testing.device.runner", quote(&r))));
+        for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
+            if on == &true && (path != "selfInstrumenting" || kind == "androidTest") {
+                f.push(Fact::one(path, "true"));
+            }
+        }
+        for (n, d) in t["devices"].as_object().into_iter().flatten() {
+            if let (Some(device), Some(level)) = (text(d, "device"), d["apiLevel"].as_i64()) {
+                let image = text(d, "image").filter(|i| i != "aosp" && !i.is_empty()).map_or(String::new(), |i| format!(", image {}", quote(&i)));
+                f.push(Fact::one(format!("testing.device.managedDevices[{n}]"), format!("{{ device {}, apiLevel {level}{image} }}", quote(&device))));
+            }
+        }
+        f.extend(list(&a["lint"], "disable").filter_map(Json::as_str).map(|x| Fact::of("lint.disable", quote(x))));
+        for (d, l) in a["missing"].as_object().into_iter().flatten() {
+            let names: Vec<String> = l.as_array().into_iter().flatten().filter_map(Json::as_str).map(|n| format!(":{n}")).collect();
+            f.push(Fact::one(format!("missingDimensions[{d}]"), format!("[{}]", names.join(", "))));
+        }
+        let in_module = |p: &str| { let r = self.relative(p); r.strip_prefix(dir.as_str()).map_or(r, |r| r.trim_start_matches('/')).to_string() };
+        if kind == "androidLibrary" {
+            f.extend(list(a, "consumerKeep").filter_map(Json::as_str).map(|p| Fact::of("consumerKeepRules", quote(&in_module(p)))));
+        }
+        let mut keys = BTreeSet::new();
 
         // Flavors and build types.
         let (mut flavors, mut types) = (vec![], vec![]);
@@ -409,6 +526,7 @@ impl Names<'_> {
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             f.extend(number(x, "minSdk").map(|v| Fact::one(at("minSdk"), v)));
+            constants(&at(""), &x["constants"], &mut f);
             flavors.push(name);
         }
         let mut measured = vec![];
@@ -430,7 +548,30 @@ impl Names<'_> {
             }
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
-            for (what, v) in [("fields for BuildConfig", &x["buildConfigFields"]), ("resValues", &x["resValues"]), ("placeholders", &x["placeholders"])] {
+            constants(&at(""), &x["constants"], &mut f);
+            if x["shrink"] == true {
+                f.push(Fact::one(at("shrinkResources"), "true"));
+            }
+            let fallbacks: Vec<String> = list(x, "fallbacks").filter_map(Json::as_str).map(|n| format!(":{n}")).collect();
+            if !fallbacks.is_empty() {
+                f.push(Fact::one(at("fallbacks"), format!("[{}]", fallbacks.join(", "))));
+            }
+            if kind == "androidApplication" {
+                for p in list(x, "keep").filter_map(Json::as_str) {
+                    let name = p.rsplit('/').next().unwrap_or(p);
+                    f.push(Fact::of(at("keepRules"), if name.starts_with("proguard-android-optimize.txt") { ":androidOptimize".into() } else if name.starts_with("proguard-android.txt") { ":android".into() } else { quote(&in_module(p)) }));
+                }
+                if let Some(s) = text(x, "signing").filter(|s| s != "debug" || name != "debug") {
+                    f.push(Fact::one(at("signing"), format!(":{s}")));
+                    if s != "debug" && keys.insert(s.clone()) {
+                        let var = |what: &str| format!("{{ env {} }}", quote(&format!("{}_{what}", s.to_uppercase())));
+                        let store = text(&a["keys"], &s).map_or_else(|| var("STORE_FILE"), |p| quote(&in_module(&p)));
+                        f.push(Fact::one(format!("signing[{s}]"), format!("{{ storeFile {store}, storePassword {}, keyAlias {}, keyPassword {} }}", var("STORE_PASSWORD"), var("KEY_ALIAS"), var("KEY_PASSWORD"))));
+                        note(format!("the key {s} needs its passwords from the environment; its entry in `signing` says under which names"));
+                    }
+                }
+            }
+            for (what, v) in [("resValues", &x["resValues"]), ("placeholders", &x["placeholders"])] {
                 if v.as_object().is_some_and(|o| !o.is_empty()) {
                     note(format!("build type {name} has {what}; write them by hand"));
                 }
@@ -489,6 +630,9 @@ impl Names<'_> {
             note("it applies KSP, but has no code generator; Kiln does not run it".into());
         }
         f.extend(features.iter().map(|x| Fact::one(*x, "{}")));
+        if let Some(v) = text(a, "jacoco").filter(|v| !measured.is_empty() && v != "0.8.14") {
+            f.push(Fact::one("coverage.jacoco", quote(&v)));
+        }
         if !measured.is_empty() && measured != [":debug"] {
             f.push(Fact::one("coverage.measuredIn", format!("[{}]", measured.join(", "))));
         }
@@ -514,8 +658,15 @@ impl Names<'_> {
                 Some(p) => f.push(Fact::one("protobuf.protoc", p)),
                 None => note("the version of protoc is not in the model; write it by hand".into()),
             }
+            let said = m["tasks"]["proto"]["builtins"].as_array().filter(|l| !l.is_empty());
+            if let Some(l) = said {
+                lite = l.iter().any(|b| list(b, "options").any(|o| o == "lite"));
+                for_kotlin = l.iter().any(|b| b["name"] == "kotlin");
+            }
             f.extend([("lite", lite), ("kotlin", for_kotlin)].into_iter().filter(|x| x.1).map(|x| Fact::one(format!("protobuf.{}", x.0), "true")));
-            note("whether protobuf generates the lite form and Kotlin is read from its library; check it".into());
+            if said.is_none() {
+                note("whether protobuf generates the lite form and Kotlin is read from its library; check it".into());
+            }
         }
         for arg in list(k, "free").filter_map(Json::as_str) {
             if let Some(name) = arg.strip_prefix("-opt-in=") {
@@ -759,9 +910,20 @@ impl Tree {
 
     /// `shared(path)`: another rule also has the list or the map there, so this one adds to it.
     fn block(&self, s: &'static Schema, scope: &Scoped<'static>, shared: &dyn Fn(&str) -> bool, rule: bool, path: &str) -> Result<String, String> {
+        self.arranged(s, scope, shared, rule, path, &[])
+    }
+
+    /// Those in `order` take the places of each other so that they stand in this order.
+    fn arranged(&self, s: &'static Schema, scope: &Scoped<'static>, shared: &dyn Fn(&str) -> bool, rule: bool, path: &str, order: &[String]) -> Result<String, String> {
         let Tree::Block(props) = self else { return Err(format!("{path} is not a block")) };
         let mut props: Vec<_> = props.iter().map(|(n, t)| rank(s, scope, n).map(|r| (r, n, t)).ok_or(format!("{} has no {n}", if path.is_empty() { "the module" } else { path }))).collect::<Result<_, _>>()?;
         props.sort_by_key(|p| p.0);
+        let slots: Vec<usize> = (0..props.len()).filter(|&i| order.contains(props[i].1)).collect();
+        let mut moved: Vec<_> = slots.iter().map(|&i| (props[i].1, props[i].2)).collect();
+        moved.sort_by_key(|m| order.iter().position(|o| o == m.0));
+        for (&i, (n, t)) in slots.iter().zip(moved) {
+            props[i] = (props[i].0, n, t);
+        }
         let top = path.is_empty();
         let mut out = vec![];
         let mut group = 0;

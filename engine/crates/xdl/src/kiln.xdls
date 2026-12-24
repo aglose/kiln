@@ -10,6 +10,13 @@ root Project {
     /// it needs, such as `{ url "https://maven.company.com/m2", user { env "MAVEN_USER" }, password { env "MAVEN_PASSWORD" } }`.
     repositories: [Repository] = [:google, :mavenCentral]
 
+    /// These versions count, whatever anything else asks for: `["org.objenesis:objenesis:2.6"]`.
+    force: [Notation]?
+
+    /// Wherever the library on the left is asked for, the one on the right is taken, or a module of this project:
+    /// `["com.google.guava:listenablefuture": "com.google.guava:guava:33.4.0-android"]`.
+    replace: [String: Notation]?
+
     /// What a command builds when it names no variant, such as "demoDebug".
     defaultVariant: String?
 
