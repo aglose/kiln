@@ -26,7 +26,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with: { cache-read-only: false, cache-overwrite-existing: true }
       - working-directory: app
-        run: ./gradlew $CMD --console=plain > ../log 2>&1 || { tail -50 ../log; exit 1; }
+        run: |
+          read -r -a args <<< "$CMD"
+          ./gradlew "${args[@]}" --console=plain > ../log 2>&1 || { tail -50 ../log; exit 1; }
   save:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -43,10 +45,11 @@ jobs:
         working-directory: app
         run: |
           lscpu | grep "Model name"
-          kilnw $CMD > ../log 2>&1 || { tail -50 ../log; exit 1; }
+          read -r -a args <<< "$CMD"
+          kilnw "${args[@]}" > ../log 2>&1 || { tail -50 ../log; exit 1; }
           grep ^kiln ../log; ls -l ~/.cache/kiln-store-any/*; test -f ~/.cache/kiln-store-any/*/warm.json
       - run: |   # nothing may write there while it is packed
-          pkill java || true; for i in $(seq 100); do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
+          pkill java || true; for _ in {1..100}; do pgrep -x java > /dev/null || break; sleep 0.2; done; pkill -9 java || true
           rm -rf ~/.gradle/daemon ~/.gradle/caches/build-cache-*
       - uses: actions/cache/save@v5
         with: { path: "~/.gradle", key: "home-${{ github.run_id }}" }

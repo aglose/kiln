@@ -1,0 +1,90 @@
+name: Engine binaries
+on:
+  pull_request:
+    paths: [engine/**, LICENSE, .github/workflows/engine-binaries.yml]
+  push:
+    branches: [main]
+    paths: [engine/**, LICENSE, .github/workflows/engine-binaries.yml]
+  workflow_dispatch:
+permissions: { contents: read }
+
+jobs:
+  package:
+    name: Package ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Reserve macOS runners for main and manual builds.
+        platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64"]' || '["linux-x64","macos-arm64"]') }}
+    runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    env:
+      NAME: kiln-${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - run: cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+      - name: Package the executable and verify the download outside the checkout
+        shell: bash
+        run: |
+          case "$NAME:$(uname -sm)" in
+            "kiln-linux-x64:Linux x86_64"|"kiln-macos-arm64:Darwin arm64") ;;
+            *) echo "Unexpected runner for $NAME"; exit 1 ;;
+          esac
+          work=$(mktemp -d "$RUNNER_TEMP/kiln.XXXXXXXX")
+          mkdir "$work/$NAME" "$work/install" "$work/example" "$RUNNER_TEMP/dist"
+          cp engine/target/release/kiln LICENSE "$work/$NAME/"
+          git rev-parse HEAD > "$work/$NAME/COMMIT"
+          git archive HEAD:engine/example | tar -xf - -C "$work/example"
+
+          # A tarball preserves the executable bit across artifact downloads.
+          cd "$RUNNER_TEMP/dist"
+          tar -czf "$NAME.tar.gz" -C "$work" "$NAME"
+          shasum -a 256 "$NAME.tar.gz" > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+          tar -xzf "$NAME.tar.gz" -C "$work/install"
+          cd "$work/example"
+          cli="$work/install/$NAME/kiln"
+          echo "KILN_CLI=$cli" >> "$GITHUB_ENV"
+          "$cli" check
+          "$cli" show :app --json > app.json
+          python3 -c 'import json; assert json.load(open("app.json"))["kind"] == "androidApplication"'
+      - uses: actions/setup-java@v5
+        if: runner.os == 'Linux'
+        with: { distribution: temurin, java-version: 17 }
+      # Only this public example uses the shared cache. Pull requests never save it.
+      - uses: actions/cache/restore@v5
+        if: runner.os == 'Linux'
+        id: store
+        with:
+          path: &engine-store |
+            ${{ runner.temp }}/kiln-store/files
+            ${{ runner.temp }}/kiln-store/dex
+            ${{ runner.temp }}/kiln-store/synthetics
+            ${{ runner.temp }}/kiln-store/resources
+          key: kiln-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-${{ hashFiles('engine/example/kiln.lock', 'engine/worker/src/**', 'engine/Cargo.lock') }}
+      - name: Build the example with the extracted CLI, offline on a cache hit
+        if: runner.os == 'Linux'
+        working-directory: engine/example
+        env:
+          KILN_STORE: ${{ runner.temp }}/kiln-store
+          GRADLE_USER_HOME: ${{ runner.temp }}/empty-gradle
+          CACHE_HIT: ${{ steps.store.outputs.cache-hit }}
+          KILN_STRICT_IMPORT: '1'
+        run: |
+          flags=(--locked --once)
+          if [[ "$CACHE_HIT" == true ]]; then flags+=(--offline); fi
+          "$KILN_CLI" build "${flags[@]}"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify .kiln/debug/app/app-debug.apk
+      - uses: actions/cache/save@v5
+        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.store.outputs.cache-hit != 'true'
+        with:
+          path: *engine-store
+          key: ${{ steps.store.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.NAME }}
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

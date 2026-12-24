@@ -30,6 +30,7 @@ kiln build [MODULE] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--o
       build an application; without a module, the only one there is. --steps shows every step that ran, and why.
       --once keeps no process alive afterwards (also when CI is set). When the dependencies changed, Kiln finds the
       libraries and writes kiln.lock; with --locked, for CI, it refuses instead. --offline uses only what is on this machine
+      KILN_STRICT_IMPORT=1 makes build, test, run, device-test and lint reject stale imports and recorded gaps.
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       check the application's sources with Android SDK lint. --vital checks only fatal issues
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]

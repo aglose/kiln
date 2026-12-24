@@ -1,14 +1,25 @@
 //! Run SDK lint on the selected variant without asking Gradle for a lint model.
 use crate::{build::Plan, engine::{android, Engine, Res}, files::{self, err}, sched::{self, Limits}, server::Out, How};
 use kiln_android::zip::{self, Archive};
-use kiln_xdl::project::{Module, ModuleKind, On};
+use kiln_xdl::project::{Module, ModuleKind, On, Scope};
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBuf}, process::Command, sync::Arc};
 
 pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out) -> Res {
     let _guard = crate::alone(root, out)?;
     let mut p = crate::load(root)?;
     let (name, variant) = crate::choose(&p, module, how)?;
-    let lock = crate::locked(root, &mut p, &name, &variant.name, how, out)?;
+    let mut how = how.clone();
+    if !vital {
+        let app = p.module(&name).unwrap();
+        if app.kind == ModuleKind::AndroidApplication && app.dependencies_in(Scope::Device, &variant).next().is_some() {
+            how.instrument.insert((name.clone(), variant.name.clone()));
+        }
+        if p.modules.iter().filter(|m| m.path == name || app.lint.check_dependencies)
+            .any(|m| m.dependencies.iter().any(|d| d.scope == Scope::Unit)) {
+            crate::with_tests(&mut p);
+        }
+    }
+    let lock = crate::locked(root, &mut p, &name, &variant.name, &how, out)?;
     let notes = crate::moving::warnings(&p, &lock, &variant.name)?;
     let e = Engine::open(p, lock, variant, &name, Arc::new(files::Store::open()))?;
     e.notes.lock().unwrap().extend(notes);
@@ -57,11 +68,56 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
         if m.kind != ModuleKind::JvmLibrary { return Err(format!("{n}: lint checks need a JVM library")); }
         roots.push(m);
     }
+    // SDK lint resolves classes across modules in a single descriptor.
+    // Analyze test dependencies separately so they cannot change the
+    // meaning of production sources, or of the other test set.
+    let mut tests = BTreeMap::new();
+    if !vital {
+        for &m in &targets {
+            let v = e.variant(m);
+            if m.dependencies_in(Scope::Unit, &v).next().is_some() {
+                if let Some(t) = e.p.module(&format!("{}@test", m.path)) {
+                    let files = e.written(t);
+                    if !files.is_empty() { tests.entry(&m.path).or_insert_with(Vec::new).push((t.clone(), files)); }
+                }
+            }
+            if m.path == app.path && m.kind == ModuleKind::AndroidApplication &&
+                m.dependencies_in(Scope::Device, &v).next().is_some() {
+                let mut t = m.clone();
+                t.path.push_str("@androidTest");
+                t.android.as_mut().unwrap().tested_app = Some(m.path.clone());
+                let files = e.written(&t);
+                if !files.is_empty() { tests.entry(&m.path).or_insert_with(Vec::new).push((t, files)); }
+            }
+        }
+    }
+    let mut test_libraries = BTreeSet::new();
+    let mut projects = BTreeSet::new();
+    for (t, _) in tests.values().flatten() {
+        for n in e.libs("compile", t) {
+            if n.starts_with(':') { projects.insert(n); }
+            else if !n.starts_with("./") { test_libraries.insert(n.as_str()); }
+        }
+    }
+    for n in projects { roots.push(e.module(n)?); }
+    crate::solve::fetch(&e.p, &e.lock, test_libraries.into_iter(), &e.store, offline)?;
     e.fetch(&roots, offline)?;
     crate::solve::fetch(&e.p, &e.lock, targets.iter().flat_map(|m| e.libs("lint", m).iter().map(String::as_str)), &e.store, offline)?;
     roots.extend(used);
     e.prepare_lint(app, &roots)?;
-    targets.into_iter().map(|m| e.check_lint(m, &tool, &sdk, vital, offline)).collect()
+    let mut reports = vec![];
+    for m in targets {
+        let mut sources = e.test_sources(m);
+        let separate = tests.remove(&m.path).unwrap_or_default();
+        for (_, files) in &separate {
+            for f in files { sources.remove(f); }
+        }
+        reports.push(e.check_lint(m, m, sources, &tool, &sdk, vital, offline)?);
+        for (t, files) in separate {
+            reports.push(e.check_lint(&t, m, files.into_iter().collect(), &tool, &sdk, false, offline)?);
+        }
+    }
+    Ok(reports)
 }
 
 fn escape(s: &str) -> String {
@@ -153,43 +209,47 @@ impl Engine {
         Ok(jars)
     }
 
-    fn check_lint(&self, m: &Module, tool: &Path, sdk: &Path, vital: bool, offline: bool) -> Res<serde_json::Value> {
+    fn check_lint(&self, m: &Module, parent: &Module, tests: BTreeSet<PathBuf>, tool: &Path, sdk: &Path, vital: bool, offline: bool) -> Res<serde_json::Value> {
+        let test = m.path != parent.path;
         let dir = self.p.root.join(&m.dir);
         let at = self.at(&m.path);
         let out = at.join(if vital { "lint-vital" } else { "lint" });
         let model = out.join("project.xml");
         let path = |p: &Path| escape(&p.to_string_lossy());
         let mut xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n", path(&self.p.root), path(sdk));
-        write!(xml, "<module name=\"{}\" dir=\"{}\" android=\"{}\" library=\"{}\"", escape(&m.path), path(&dir), m.android.is_some(), m.kind != ModuleKind::AndroidApplication).unwrap();
+        write!(xml, "<module name=\"{}\" dir=\"{}\" android=\"{}\" library=\"{}\"", escape(&m.path), path(&dir), m.android.is_some(), test || m.kind != ModuleKind::AndroidApplication).unwrap();
+        if test { xml.push_str(r#" test="true""#); }
         if let Some(a) = &m.android { write!(xml, " compile-sdk-version=\"{}\"", a.compile_sdk).unwrap(); }
         xml.push_str(">\n");
         let mut item = |kind: &str, f: &Path| {
             let attr = if f.is_dir() { "dir" } else { "file" };
             writeln!(xml, "<{kind} {attr}=\"{}\"/>", path(f)).unwrap();
         };
-        for f in self.written(m) { item("src", &f); }
-        for f in self.test_sources(m) { item(r#"src test="true""#, &f); }
-        for folder in ["generated", "ksp"] {
-            for f in files::list(&at.join(folder), &|n| n.ends_with(".java") || n.ends_with(".kt")) {
-                item(r#"src generated="true""#, &f);
+        for f in tests { item(r#"src test="true""#, &f); }
+        if !test {
+            for f in self.written(m) { item("src", &f); }
+            for folder in ["generated", "ksp"] {
+                for f in files::list(&at.join(folder), &|n| n.ends_with(".java") || n.ends_with(".kt")) {
+                    item(r#"src generated="true""#, &f);
+                }
             }
-        }
-        // A directory alone silently omits layout checks on some SDK versions.
-        for d in self.folders(m, "res") {
-            for f in files::list(&d, &|_| true) { item("resource", &f); }
-        }
-        let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
-        if generated.is_file() { item(r#"resource generated="true""#, &generated); }
-        if m.android.is_some() {
-            for set in self.sets(m) {
-                let file = dir.join("src").join(set).join("AndroidManifest.xml");
-                if file.is_file() { item("manifest", &file); }
+            // A directory alone silently omits layout checks on some SDK versions.
+            for d in self.folders(m, "res") {
+                for f in files::list(&d, &|_| true) { item("resource", &f); }
             }
-            item("merged-manifest", &at.join("AndroidManifest.xml"));
+            let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
+            if generated.is_file() { item(r#"resource generated="true""#, &generated); }
+            if m.android.is_some() {
+                for set in self.sets(m) {
+                    let file = dir.join("src").join(set).join("AndroidManifest.xml");
+                    if file.is_file() { item("manifest", &file); }
+                }
+                item("merged-manifest", &at.join("AndroidManifest.xml"));
+            }
+            for d in self.class_folders(m) { item("classes", &d); }
         }
-        for d in self.class_folders(m) { item("classes", &d); }
         for j in self.class_path(m, "compile")?.jars { item("classpath", &j); }
-        for jar in self.lint_checks(m)? { item("lint-checks", &jar); }
+        for jar in self.lint_checks(parent)? { item("lint-checks", &jar); }
         xml.push_str("</module>\n</project>\n");
         files::put(&model, xml.as_bytes())?;
         let mut cmd = Command::new(tool);
@@ -200,7 +260,7 @@ impl Engine {
         if !l.allow_errors { cmd.arg("--exitcode"); }
         if l.warnings_as_errors { cmd.arg("-Werror"); }
         let mut disabled = l.disable.clone();
-        if m.kind == ModuleKind::AndroidApplication {
+        if !test && m.kind == ModuleKind::AndroidApplication {
             let manifest = at.join("AndroidManifest.xml");
             if versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?) && !disabled.iter().any(|s| s == "MissingVersion") {
                 disabled.push("MissingVersion".into());
