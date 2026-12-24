@@ -400,6 +400,13 @@ record Packaging {
   resources: PackagedFiles?
   /// The files `*.so`.
   nativeLibraries: PackagedLibraries?
+  /// The compiled classes.
+  dex: PackagedDex?
+}
+
+record PackagedDex {
+  /// Compresses them in the APK. If not said, this is done only for an app that runs on Android 8.1 or older, because newer versions read them straight from the APK.
+  compressed: Bool?
 }
 
 record PackagedFiles {

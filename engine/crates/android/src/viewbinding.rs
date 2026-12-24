@@ -38,6 +38,7 @@ impl Class {
     }
 }
 
+/// A view with an id.
 struct Target {
     /// As it stands in the layout, `@+id/title`.
     id: String,
@@ -621,4 +622,44 @@ fn body(j: &mut Java, package: &str, layout: &str, bindings: &[Binding], root: &
     j.end();
     j.indent -= 1;
     j.emit("}\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct None_;
+    impl Others for None_ {
+        fn layout(&self, name: &str) -> Result<Option<String>> {
+            Ok((name == "bar").then(|| "a.lib".to_string()))
+        }
+        fn id(&self, _: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn makes_a_class_for_a_layout_in_two_folders() {
+        assert_eq!(class_name("activity_main"), "ActivityMainBinding");
+        let d = std::env::temp_dir().join(format!("kiln-binding-{}", std::process::id()));
+        let file = |folder: &str, name: &str, text: &str| {
+            std::fs::create_dir_all(d.join(folder)).unwrap();
+            let p = d.join(folder).join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        const N: &str = "xmlns:android=\"http://schemas.android.com/apk/res/android\" xmlns:tools=\"http://schemas.android.com/tools\"";
+        let both = file("layout", "row_item.xml", &format!("<LinearLayout {N}><TextView android:id=\"@+id/user_name\"/><include android:id=\"@+id/top\" layout=\"@layout/bar\"/><Button android:id=\"@+id/ok\"/></LinearLayout>"));
+        let land = file("layout-land", "row_item.xml", &format!("<LinearLayout {N}><TextView android:id=\"@+id/user_name\"/><include android:id=\"@+id/top\" layout=\"@layout/bar\"/></LinearLayout>"));
+        let no = file("layout", "none.xml", &format!("<View {N} tools:viewBindingIgnore=\"true\"/>"));
+        let made = generate("a.b", &[("layout", &both), ("layout-land", &land), ("layout", &no)], &None_).unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+        assert_eq!(made.len(), 1);
+        let (path, text) = &made[0];
+        assert!(path.ends_with("a/b/databinding/RowItemBinding.java"), "{path}");
+        assert!(text.contains("public final TextView userName;"), "{text}");
+        assert!(text.contains("import a.lib.databinding.BarBinding;") && text.contains("public final BarBinding top;"), "{text}");
+        // The button is missing in one of the two.
+        assert!(text.contains("@Nullable\n  public final Button ok;"), "{text}");
+    }
 }

@@ -232,7 +232,7 @@ impl Engine {
             e.extend(n.entries); e.extend(android(assets::merge(&layers, &[]))?); let (name, meta) = generated::app_metadata(PLUGIN); e.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
             // Android reads the profile straight from the package.
             for (n, b) in more { e.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
-            e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>()))?); let signer = self.signer(app)?;
+            e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = self.signer(app)?;
             if bundle {
                 let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::base(e))?; e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, a.packaging.compress_native)), stored: false });
                 for (n, b) in facts { e.push(Entry { name: format!("BUNDLE-METADATA/{n}"), source: Source::Bytes(b), stored: false }); } let alias = self.key(app)?.map_or(sign::DEBUG_ALIAS.into(), |k| k.2); android(bundle::write(&out, e, &signer, &alias, self.threads))?; return Ok(vec![]);

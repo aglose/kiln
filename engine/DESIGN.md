@@ -96,6 +96,28 @@ Not yet: `-SNAPSHOT` versions and component metadata rules.
 
 `kiln.lock` lists every file from outside with its checksum and its repository, and the class paths, one thing per line, so a review shows exactly what an update changed. Kiln writes it when the dependencies in the build files change, and only then. A new machine reads it and downloads all files at once without asking any repository what a library consists of. `kiln build --locked`, for CI, refuses to change it.
 
+### What large apps need
+
+The features come from building DuckDuckGo, an app with 214 modules. Each is one block in the module that uses it:
+
+```
+androidLibrary {
+  viewBinding { version "9.5.3" }
+  parcelize {}
+  metro { version "1.6.0", options ["interop-include-javax-annotations": "true"] }
+  nativeCode { ndk "30.0.16248370", abis ["arm64-v8a"] }
+  manifestPlaceholders [deepLinkHost: "example.com", mapsKey: { localProperty "MAPS_KEY" }]
+  sources [main: { assets ["../node_modules/rules/dist"] }]
+  dependencies { ksp [:projects.codegen] }
+}
+```
+
+- `viewBinding` writes the same classes as Android's plugin; the version is that of the small library they need.
+- `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. The libraries are packed as CMake made them; Kiln does not strip them.
+- `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
+- A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
+- Gradle names a Kotlin module without Android `root:name` from Kotlin 2.4 on, Kiln calls it `name`. This is visible only in Kotlin's own metadata and in the internal names of `internal` functions.
+
 ## For agents, and for people in a hurry
 
 Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `test` and `stop` exist; `run` and `why` do not yet. `check` so far only checks the build files.

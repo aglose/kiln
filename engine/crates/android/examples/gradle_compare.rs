@@ -366,7 +366,7 @@ fn run(model: &Path, aapt2_jar: &Path, android_jar: &Path, gradle_apk: &Path, ke
         let p = dex_dir.join(&e.name);
         io(&p, std::fs::write(&p, gradle.read(e)?))?;
     }
-    entries.extend(apk::dex_files(&[dex_dir])?);
+    entries.extend(apk::dex_files(&[dex_dir], false)?);
     std::thread::sleep(std::time::Duration::from_millis(100)); // files written just now are never reused
     let signer = sign::debug_signer(keystore)?;
     let (ours, state) = (out.join("app.apk"), out.join("app.apk.state"));

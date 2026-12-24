@@ -802,6 +802,9 @@ impl Names<'_> {
         if p["legacyJni"] == true {
             f.push(Fact::one("packaging.nativeLibraries.compressed", "true"));
         }
+        if let Some(v) = p["legacyDex"].as_bool() {
+            f.push(Fact::one("packaging.dex.compressed", v.to_string()));
+        }
         for n in ["splitAbi", "splitDensity", "splitLanguage", "archive", "libraries"] {
             if a["bundle"][n] == false {
                 f.push(Fact::one(format!("bundle.{n}"), "false"));

@@ -201,11 +201,11 @@ fn numbers_dex_files_anew() {
     for f in ["a/classes.dex", "a/classes10.dex", "a/classes2.dex", "b/classes.dex"] {
         d.file(f, f);
     }
-    let names: Vec<_> = apk::dex_files(&[d.join("a"), d.join("b")]).unwrap().into_iter().map(|e| (e.name, String::from_utf8(e.source.read().unwrap()).unwrap())).collect();
+    let names: Vec<_> = apk::dex_files(&[d.join("a"), d.join("b")], false).unwrap().into_iter().map(|e| (e.name, String::from_utf8(e.source.read().unwrap()).unwrap())).collect();
     let want = [("classes.dex", "a/classes.dex"), ("classes2.dex", "a/classes2.dex"), ("classes3.dex", "a/classes10.dex"), ("classes4.dex", "b/classes.dex")];
     assert!(names.iter().map(|(a, b)| (a.as_str(), b.as_str())).eq(want), "{names:?}");
     d.file("b/other.txt", "x");
-    assert!(apk::dex_files(&[d.join("b")]).is_err());
+    assert!(apk::dex_files(&[d.join("b")], false).is_err());
 }
 
 #[test]

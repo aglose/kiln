@@ -444,4 +444,19 @@ mod tests {
         assert_eq!(Table::parse(p, "int attr x\n", true).unwrap_err().0, "R.txt:1: this line is not \"int <type> <name> <value>\": int attr x");
         assert!(Table::parse(p, "int styleable A_x 0\n", true).is_err());
     }
+
+    /// The R.txt of some AARs says 0 for every number, so only its names and their order can be used.
+    #[test]
+    fn reads_a_library_without_numbers() {
+        let d = std::env::temp_dir().join(format!("kiln-symbols-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("R.txt");
+        std::fs::write(&p, "int attr b 0x0\nint[] styleable A { 0x0, 0x0 }\nint styleable A_b 0\nint styleable A_android_a 0\n").unwrap();
+        let t = Table::read_library(&p).unwrap();
+        assert_eq!(t.styleables["A"], [("b".to_string(), 0), ("android_a".to_string(), 0)]);
+        assert!(Table::read(&p).is_err());
+        std::fs::write(&p, "int[] styleable A { 0x0 }\nint styleable C_b 0\n").unwrap();
+        assert!(Table::read_library(&p).unwrap_err().0.ends_with("no styleable stands before C_b"));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

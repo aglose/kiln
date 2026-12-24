@@ -254,6 +254,8 @@ pub struct Packaging {
     pub native_excludes: Vec<String>,
     pub native_pick_first: Vec<String>,
     pub compress_native: bool,
+    /// Not said: compressed if the app runs on Android 8.1 or older.
+    pub compress_dex: Option<bool>,
 }
 
 /// `None`: what is usual.
@@ -1337,6 +1339,12 @@ impl<'e, 'a> Build<'e, 'a> {
                 a.packaging.native_excludes = self.texts(x, "exclude");
                 a.packaging.native_pick_first = self.texts(x, "pickFirst");
                 a.packaging.compress_native = self.flag(x, "compressed");
+            }
+            if let Some(x) = self.rec(p, "dex") {
+                a.packaging.compress_dex = match self.one(x, "compressed") {
+                    Some(Kind::Bool(b)) => Some(*b),
+                    _ => None,
+                };
             }
         }
         if let Some(b) = self.rec(r, "bundle") {
