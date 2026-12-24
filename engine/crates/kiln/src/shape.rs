@@ -152,8 +152,8 @@ fn element(h: &mut Hasher, r: &mut R, utf: &[&[u8]], konst: &dyn Fn(&mut Hasher,
 }
 
 /// What a class file says about other classes.
-#[derive(Default)]
-pub struct Refs { pub name: String, /// Classes in its declarations: supertypes, types of members, annotations and their values. Code generators walk along these.
+#[derive(Default, Clone)]
+pub struct Refs { pub name: String, pub access: u16, /// Classes in its declarations: supertypes, types of members, annotations and their values. Code generators walk along these.
     pub declared: Vec<String>, /// Every text in it that could be the name of a class, also those in code and in annotation values.
     pub mentioned: Vec<String>, /// Its superclass and interfaces.
     pub supers: Vec<String> }
@@ -165,7 +165,7 @@ pub fn refs(b: &[u8]) -> Result<Refs, String> {
     }
     let text = |i: u16| utf.get(i as usize).map_or("".into(), |x| String::from_utf8_lossy(x).into_owned());
     let named = |i: u16| class.get(i as usize).map_or(String::new(), |&c| text(c));
-    let mut out = Refs::default(); r.u2()?; out.name = named(r.u2()?); let mut d = vec![named(r.u2()?)];
+    let mut out = Refs { access: r.u2()?, ..Default::default() }; out.name = named(r.u2()?); let mut d = vec![named(r.u2()?)];
     for _ in 0..r.u2()? { d.push(named(r.u2()?)); }
     out.supers = d.clone();
     let mut seen = vec![];

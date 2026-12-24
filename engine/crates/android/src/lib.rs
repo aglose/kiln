@@ -10,6 +10,7 @@ pub mod dupclasses;
 pub mod error;
 pub mod generated;
 pub mod javares;
+pub mod mockable;
 pub mod native;
 pub mod packaging;
 pub mod rclass;

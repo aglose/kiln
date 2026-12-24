@@ -1,6 +1,6 @@
 # Kiln engine: a build system for Android and Kotlin that does not run Gradle
 
-Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. Tests, release builds and lint do not work yet. See [The test that decided](#the-test-that-decided).
+Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds, tests on a device and lint do not work yet. See [The test that decided](#the-test-that-decided).
 
 ## What it is
 
@@ -98,12 +98,12 @@ Not yet: `-SNAPSHOT` versions and component metadata rules.
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import` and `stop` exist; `test`, `run` and `why` do not yet. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `test` and `stop` exist; `run` and `why` do not yet. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
 | `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
-| `kiln test :core:data --only Class.method` | Runs tests |
+| `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
 | `kiln run :app` | Installs and starts the app |
 | `kiln why :core:data` | Why it was rebuilt, or why it was not: the changed name and who uses it |
 | `kiln show :app` | Every value in effect and the line it comes from |
@@ -156,6 +156,18 @@ The project's own settings let Gradle and the Kotlin daemon take 4 GB each; Kiln
 
 **Weak spots**: a change that many modules really use is only a fifth faster, and in a JVM that is not warm yet it can take longer than a clean build. A clean build with nothing running, which is what CI does, is 1.4 times as fast for the larger app.
 
+**Tests**, Now in Android, 173 of them, Robolectric and screenshots included. Two or three rounds, the middle value or both. Everything was compiled before unless an edit is named; Gradle ran with a warm daemon and without its build cache.
+
+| | Gradle | Kiln |
+|---|---|---|
+| Run all tests | 92 s | 39 to 42 s |
+| Change inside a function of a core module, then all tests | 78 and 83 s | 37 and 42 s |
+| The same change, then only the 34 tests of that module | 7.1 s | 5.1 s, after a few more edits 3.2 s |
+| No change, one module | 1.55 s | 0.08 s |
+| Most memory while all tests run | 6.0 GB | 2.9 GB |
+
+Three tests fail with both tools on this machine, so their module runs every time.
+
 ### Is it the same app?
 
 Against Gradle's clean build: the same 629 entries (108 for the small app), no class of a library or of the app missing, nothing referred to that is not there. What differs:
@@ -201,6 +213,20 @@ The first build ever is long because every library is converted to dex once. Tha
 
 A library's dex depends on more than its jar: the class changes, the libraries it is desugared against, `minSdk`, the desugaring settings and D8's version are all part of its key.
 
+## Tests
+
+`kiln test` runs what stands in `src/test` and in the folders of the variant, such as `src/testDebug`, with JUnit 4, Robolectric, Compose, Hilt and Roborazzi if the module uses them. The tests of a module are a module of their own to Kiln, so they take the same steps, and compile only when what they use changed.
+
+- **What a module says**: libraries in `testDependencies { unit { … } }`, and in `testing { unit { … } }` whether tests see resources (`includeAndroidResources`), `returnDefaultValues`, `heap`, `jvmArguments`, `systemProperties`. `--define roborazzi.test.record=true` sets a property for one run.
+- **One process for each module**, side by side as far as cores and a third of the machine's memory allow. Nothing is shared between modules, as in Gradle.
+- **Only Java's fast compiler** runs in these processes. They live for seconds, and the thorough one took a third of the processor time and gave nothing back. `jvmArguments ["-XX:TieredStopAtLevel=4"]` brings it back for a module that computes a lot.
+- **Not run again**: a module whose tests passed, if its classes, libraries, resources, options and the files beside its tests are the same. Tests that failed always run again. A test that reads anything else, such as the clock, the network or a file elsewhere, needs `--again`.
+- Each process gets an empty folder for temporary files, and Kiln removes it. The results are also written as JUnit XML, in `.kiln/<variant>/<module>@test/results`.
+
+Checked with Now in Android: the same 173 tests as Gradle, by name, with the same result for each, including three comparisons of screenshots that fail on this machine with both. Class paths, their order and the manifests of the tests are Gradle's.
+
+Not there yet: JUnit 5 (Kiln says so instead of finding no tests), tests in `src/testFixtures`, a report as a page, projects without an application. Robolectric still downloads its Android files by itself.
+
 ## Moving over
 
 `kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. The files are then evaluated and must give each module exactly what Gradle gave it. What could not be carried over is a list with a reason for each. It also compares every class path that Kiln finds with Gradle's.
@@ -218,7 +244,7 @@ Now in Android's demo debug app without Gradle: at least 70% of the time on the 
 
 It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Since then Kiln also finds the libraries itself.
 
-Next: tests, release builds with R8, a large app (DuckDuckGo), lint.
+Next: release builds with R8, a large app (DuckDuckGo), tests on a device, lint.
 
 ## Known hard parts
 

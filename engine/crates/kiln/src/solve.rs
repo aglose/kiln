@@ -15,7 +15,7 @@ impl Source for With<'_> {
 }
 
 /// The dependencies of some buckets in Gradle's order: by the name of the configuration, in each first what it brings in, then what it only says about versions.
-fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], more: Option<(String, Dep)>) -> Vec<Dep> {
+fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], more: impl IntoIterator<Item = (String, Dep)>) -> Vec<Dep> {
     let mut by: BTreeMap<String, (Vec<Dep>, Vec<Dep>)> = BTreeMap::new();
     for d in m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)) {
         let slot = by.entry(d.configuration()).or_default(); let exclude: Vec<Id> = d.exclude.iter().map(|(g, n)| (g.as_str().into(), n.as_deref().unwrap_or("*").into())).collect();
@@ -25,12 +25,17 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
                 let bom = matches!(d.on, On::Platform(_)); let version = l.version.as_deref().unwrap_or(""); let version = match version.strip_suffix("!!") { Some(s) => Want { strictly: s.into(), requires: s.into(), ..Default::default() }, None => Want::of(version) };
                 // Kotlin's plugin gives its own libraries its version when nobody names one.
                 if l.version.is_none() && l.group == "org.jetbrains.kotlin" && !bom { slot.1.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(&p.kotlin_version), constraint: true, ..Default::default() }); }
+                // In a module without Android its plugin also asks for the part that fits what runs the tests.
+                if m.tests.is_some() && m.android.is_none() && l.group == "org.jetbrains.kotlin" && l.name == "kotlin-test" {
+                    let part = if m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.group == "org.junit.jupiter")) { "junit5" } else { "junit" };
+                    slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: version.clone(), capabilities: vec![(l.group.as_str().into(), format!("kotlin-test-framework-{part}").as_str().into())], ..Default::default() });
+                }
                 slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version, endorse: bom, attributes: if bom { vec![(CATEGORY.into(), "platform".into())] } else { vec![] }, exclude, alone: !d.transitive, ..Default::default() });
             }
             On::File(_) => {}
         }
     }
-    if let Some((c, d)) = more { by.entry(c).or_default().0.push(d); } by.into_values().flat_map(|(a, b)| a.into_iter().chain(b)).collect()
+    for (c, d) in more { by.entry(c).or_default().0.push(d); } by.into_values().flat_map(|(a, b)| a.into_iter().chain(b)).collect()
 }
 fn side(name: &str, usage: &str, deps: Vec<Dep>) -> Side { let own = !usage.is_empty(); Side { name: name.into(), attributes: if own { vec![(USAGE.into(), usage.into())] } else { vec![] }, capabilities: vec![], deps, files: if own { Files::Listed(vec![("module.jar".into(), "module.jar".into(), None)]) } else { Files::None }, elsewhere: false, exclude: vec![] } }
 const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::CompileOnly];
@@ -57,7 +62,7 @@ fn net(p: &Project, offline: bool) -> Res<Net> {
 }
 pub fn open(p: &Project, store: &Store, offline: bool) -> Res<Repos> { Ok(Repos::new(repos(p), net(p, offline)?, &store.dir.join("metadata"), Some(store.gradle.clone()), HashMap::new())) }
 
-/// One class path that is wanted.
+/// One class path that is wanted. Tests are a part of their module: for Gradle both are the same component, and the order depends on that.
 struct Job<'a> { key: String, m: &'a Module, request: Request, root: Side, app: usize, first: Vec<String>, manifests: Option<String>, on: Vec<&'a Dependency> }
 
 /// `apps` are applications with the names of their variants.
@@ -66,27 +71,35 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, repos: &Repos, stor
     for (path, name) in apps {
         let app = p.module(path).ok_or_else(|| format!("there is no module {path}"))?; let v = app.variants().into_iter().find(|v| v.name == *name).ok_or_else(|| format!("{path} has no variant {name}"))?;
         // Everything the application is made of, and what those modules only compile against.
-        let mut todo = vec![app]; let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
+        let mut todo: Vec<&Module> = p.modules.iter().filter(|m| m.tests.is_some()).chain([app]).collect(); let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
         while let Some(m) = todo.pop() {
             if used.contains_key(m.path.as_str()) { continue; } let own = variant_of(p, path, &v, m);
-            for d in m.dependencies_in(Scope::Main, &own) { if let On::Module(n) = &d.on { todo.push(p.module(n).ok_or_else(|| format!("{}:{}: there is no module {n}", d.from.file, d.from.line))?); } } used.insert(&m.path, (m, own));
+            for d in m.dependencies_in(Scope::Main, &own) { if let On::Module(n) = &d.on { todo.push(p.module(n).ok_or_else(|| format!("{}:{}: there is no module {n}", d.from.file, d.from.line))?); } } todo.extend(m.tests.as_ref().and_then(|t| p.module(t))); used.insert(&m.path, (m, own));
         }
-        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api], None)), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, None))] }))).collect());
+        // An application that is measured carries the agent with it.
+        let measured = |m: &Module, v: &Variant| agent(m, &v.build_type).filter(|_| m.kind == ModuleKind::AndroidApplication).map(|x| (format!("{}RuntimeClasspath", v.name), Dep { group: "org.jacoco".into(), name: "org.jacoco.agent".into(), version: Want::of(&x), force: true, files: vec![Named { name: "org.jacoco.agent".into(), extension: "jar".into(), kind: "jar".into(), classifier: Some("runtime".into()) }], ..Default::default() }));
+        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api], None)), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, measured(m, v)))] }))).collect());
         own_files.push(used.iter().map(|(n, (m, v))| (n.to_string(), own(m, v, RUNTIME).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect());
         for (m, v) in used.values() {
             let id = |k: &str| crate::lock::key(k, &m.path, &v.name); let m: &Module = m; let on = |b: &[Bucket]| m.dependencies.iter().filter(|d| d.scope == Scope::Main && b.contains(&d.bucket)).collect::<Vec<_>>();
             let request = |u: Use| match &m.android { None => Request::jvm(u, m.java as u32), Some(a) => { let mut f: Vec<(String, String)> = a.dimensions().iter().zip(&v.flavors).map(|(d, f)| (d.to_string(), f.clone())).collect(); f.sort(); Request::android(u, &v.build_type, &f) } };
-            if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, None)), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
+            // With Android the tests reach what the module needs at run time through the module, and only for compiling they have it for themselves, too.
+            // Tests see their module as a dependency that nobody writes down. With Android it is one of the class path itself, whose name counts for the order; else it comes first.
+            let own_module = |kind: &str| m.tests.as_ref().map(|t| (if m.android.is_some() { format!("{}UnitTest{kind}Classpath", v.name) } else { String::new() }, Dep { group: PROJECT.into(), name: t.as_str().into(), version: Want::of("local"), ..Default::default() }));
+            if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_module("Compile"))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
             if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
+            if m.tests.is_some() && seen.insert(id("runtime")) {
+                let manifests = m.android.as_ref().map(|_| id("manifests")); jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, if m.android.is_some() { Scope::Unit } else { Scope::Main }, RUNTIME, own_module("Runtime"))), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
+            }
             if m.path == *path {
-                let more = agent(m, &v.build_type).map(|x| (format!("{}RuntimeClasspath", v.name), Dep { group: "org.jacoco".into(), name: "org.jacoco.agent".into(), version: Want::of(&x), force: true, files: vec![Named { name: "org.jacoco.agent".into(), extension: "jar".into(), kind: "jar".into(), classifier: Some("runtime".into()) }], ..Default::default() }));
+                let more = measured(m, v);
                 jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, more)), app: w, first: own(m, v, RUNTIME).collect(), manifests: Some(id("manifests")), on: on(RUNTIME) });
                 if let Some(d) = m.android.as_ref().and_then(|a| a.desugaring.as_ref()) { if seen.insert(id("desugaring")) { let d = Dep { group: d.group.as_str().into(), name: d.name.as_str().into(), version: Want::of(d.version.as_deref().unwrap_or("")), ..Default::default() }; jobs.push(Job { key: id("desugaring"), m, request: Request::nothing(), root: side("root", "", vec![d]), app: w, first: vec![], manifests: None, on: vec![] }); } }
             }
         }
     }
     let worlds: Vec<With> = worlds.into_iter().map(|projects| With { repos, projects }).collect(); let rules = rules(p); let done: Mutex<Vec<Option<Result<Vec<Item>, Vec<String>>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
-    repos.run(16, || net::spread((0..jobs.len()).rev().collect(), threads, |i, _| { let j = &jobs[i]; let r = Graph::resolve((PROJECT.into(), j.m.path.as_str().into()), j.root.clone(), &worlds[j.app], &j.request, &rules); done.lock().unwrap()[i] = Some(r); }));
+    repos.run(16, || net::spread((0..jobs.len()).rev().collect(), threads, |i, _| { let j = &jobs[i]; let r = Graph::resolve((PROJECT.into(), j.m.tests.as_deref().unwrap_or(&j.m.path).into()), j.root.clone(), &worlds[j.app], &j.request, &rules); done.lock().unwrap()[i] = Some(r); }));
     let mut got = vec![]; let mut bad: Vec<(String, String, Vec<String>)> = vec![];
     for (j, r) in jobs.iter().zip(done.into_inner().unwrap()) {
         match r.unwrap() { Ok(l) => got.push(l), Err(e) => { got.push(vec![]); for e in e {
@@ -132,7 +145,7 @@ fn rules(p: &Project) -> Rules {
     r
 }
 /// Which applications there are to choose from.
-pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication).map(|m| m.path.as_str()).collect() }
+pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication && m.tests.is_none()).map(|m| m.path.as_str()).collect() }
 
 /// Gets the files that this machine does not have yet; all of them at the same time, without reading what the repositories say about them.
 pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, store: &Store, offline: bool) -> Res<(usize, u64)> {

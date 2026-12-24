@@ -6,7 +6,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Ar
 
 
 impl Engine {
-    fn a<'a>(&self, m: &'a Module) -> Res<&'a Android> { m.android.as_ref().ok_or_else(|| format!("{} is no Android module", m.path)) }
+    pub fn a<'a>(&self, m: &'a Module) -> Res<&'a Android> { m.android.as_ref().ok_or_else(|| format!("{} is no Android module", m.path)) }
     /// Modules and libraries of the application, a consumer before what it uses.
     pub fn parts(&self, app: &Module) -> Res<(Vec<&Module>, Vec<&str>)> {
         let (mut m, mut l) = (vec![], vec![]); for n in self.libs("runtime", app) { if n.starts_with(':') { m.push(self.module(n)?) } else { l.push(n.as_str()) } } Ok((m, l))
@@ -53,6 +53,7 @@ impl Engine {
     }
 
     pub fn manifest(&self, m: &Module) -> Res {
+        if let Some(t) = &m.tests { return self.test_manifest(m, self.module(t)?); }
         let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src"); let app = m.kind == ModuleKind::AndroidApplication; let (id, code, name) = self.app_id(m)?; let mut files = vec![src.join("main/AndroidManifest.xml")];
         let mut q = Msg::step("manifest").with("kind", if app { "application" } else { "library" }).with("namespace", &a.namespace).with("package", if app { &id } else { &a.namespace }).with("main", s(&files[0])).with("out", s(&out)); 
         q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = a.target_sdk { q = q.with("targetSdk", t.to_string()); }
@@ -69,16 +70,25 @@ impl Engine {
     pub fn link(&self, m: &Module) -> Res {
         let step = format!("{} link", m.path); let at = self.at(&m.path); let a = self.a(m)?; let (mods, libs) = self.parts(m)?; let (ap, txt, jar, man) = (at.join("linked.ap_"), at.join("R-all.txt"), at.join("R-all.jar"), at.join("AndroidManifest.xml")); let mut layers: Vec<PathBuf> = vec![]; let mut k = vec![];
         // The strongest last: a consumer after what it uses.
-        for n in self.libs("manifests", m).iter().rev().chain([&m.path]) {
+        for n in self.libs("manifests", m).iter().rev().chain(Some(&m.path).filter(|_| m.tests.is_none())) {
             if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } let r = self.rec(&format!("{n} resources")).ok_or("the resources of a module are missing")?; layers.extend(r.gives.iter().map(PathBuf::from)); k.push(hash(r.files.iter().flat_map(|(a, b)| [a, b]))); } else if let Some(z) = self.library_resources(n)? { k.push(s(&z)); layers.push(z); }
         }
         let sdk = self.sdk(a.compile_sdk)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2")]); k.extend(libs.iter().map(|l| self.sum(l))); k.push(a.namespace.clone()); k.extend(mods.iter().filter_map(|m| m.android.as_ref()).map(|a| a.namespace.clone()));
         self.keyed(&step, hash(k), &[&ap, &txt, &jar], || {
             let l = Link { android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &[], locales: &[], density: None }; let done = android(self.aapt()?.link(&l))?; self.notes.lock().unwrap().extend(done.warnings);
-            let all = android(Table::read(&txt))?; let mut own: Vec<(String, Arc<Table>)> = vec![(a.namespace.clone(), self.table(m)?)]; for x in &mods { if let Some(y) = &x.android { own.push((y.namespace.clone(), self.table(x)?)); } }
-            for l in &libs { if let Some(y) = &self.library(l)?.1 { own.push((y.package.clone(), Arc::new(y.r_txt.as_ref().map_or(Ok(Table::default()), |p| android(Table::read_names(p)))?))); } }
+            let all = android(Table::read(&txt))?; let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
             put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all))?)?; Ok(vec![])
         })?; Ok(())
+    }
+
+    /// The names of the resources of modules and libraries, with the package of each.
+    pub fn tables_of(&self, mods: &[&Module], libs: &[&str]) -> Res<Vec<(String, Arc<Table>)>> {
+        let mut own = vec![]; for x in mods { if let Some(y) = &x.android { own.push((y.namespace.clone(), self.table(x)?)); } }
+        for l in libs { if let Some(y) = &self.library(l)?.1 { own.push((y.package.clone(), Arc::new(y.r_txt.as_ref().map_or(Ok(Table::default()), |p| android(Table::read_names(p)))?))); } } Ok(own)
+    }
+    /// The folders with the assets of an application or of tests, the strongest last.
+    pub fn asset_layers(&self, m: &Module) -> Res<Vec<PathBuf>> {
+        let mut l = vec![]; for n in self.libs("manifests", m).iter().rev() { if !n.starts_with(':') { l.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone())); } else { l.extend(self.folders(self.module(n)?, "assets")); } } l.extend(self.folders(m, "assets")); Ok(l)
     }
 
     fn measured(&self, app: &Module) -> bool { crate::lock::agent(app, &self.v.build_type).is_some() }
@@ -140,7 +150,7 @@ impl Engine {
     fn hierarchy(&self, mods: &[&Module]) -> Res<String> {
         let mut k = vec![]; for m in mods { for p in ["kotlin", "javac"] { if let Some(v) = self.ver(&format!("{} {p}", m.path)) { k.push(self.supers(&v)?); } } } Ok(hash(k))
     }
-    fn supers(&self, v: &crate::engine::Ver) -> Res<String> { Ok(hash(self.classes(v)?.iter().flat_map(|(n, c)| [n.clone(), c.supers.join(",")]))) }
+    pub fn supers(&self, v: &crate::engine::Ver) -> Res<String> { Ok(hash(self.classes(v)?.iter().flat_map(|(n, c)| [n.clone(), c.supers.join(",")]))) }
     pub fn r_dex(&self, app: &Module) -> Res {
         let at = self.at(&app.path); let jar = at.join("R-all.jar"); let out = at.join("dex-R"); let (mut q, k) = self.dex_request(app, false)?; let h = self.hashes.of(&jar)?.to_hex().to_string();
         self.keyed(&format!("{} R dex", app.path), hash([k, h]), &[&out], || { if app.features.firebase_performance { q = q.with("classpath", s(&jar)); } self.call(q.with("in", s(&jar)).with("out", s(&out))).map(|_| vec![]) })?; Ok(())
@@ -148,7 +158,7 @@ impl Engine {
 
     pub fn apk(&self, app: &Module) -> Res<PathBuf> {
         let at = self.at(&app.path); let a = self.a(app)?; let (mods, libs) = self.parts(app)?; let out = at.join(format!("{}-{}.apk", app.path.rsplit(':').next().unwrap(), self.v.name)); let ap = at.join("linked.ap_"); let rj = at.join("R-all.jar");
-        let mut java = vec![]; let mut natives = vec![]; let mut layers = vec![]; let mut k: Vec<String> = vec![]; let mut classes = vec![rj.clone()];
+        let mut java = vec![]; let mut natives = vec![]; let mut k: Vec<String> = vec![]; let mut classes = vec![rj.clone()];
         for m in [app].into_iter().chain(mods.iter().copied()) {
             let sc = if m.path == app.path { Scope::App } else { Scope::Module };
             let mut add = |d: PathBuf, to: &mut Vec<Input>, classes: bool| -> Res { let t = self.hashes.tree(&d)?; k.extend(t.iter().filter(|f| classes || !f.0.ends_with(".class")).flat_map(|f| [f.0.clone(), f.1.to_hex().to_string()])); k.push(s(&d)); to.push(Input { path: d, scope: sc }); Ok(()) };
@@ -157,7 +167,7 @@ impl Engine {
         let measured = self.measured(app); if measured { let d = at.join("jacoco"); put(&d.join(generated::JACOCO_AGENT.0), generated::JACOCO_AGENT.1.as_bytes())?; java.push(Input { path: d, scope: Scope::App }); }
         let mut dex = vec![at.join("dex"), at.join("dex-R")]; dex.extend(mods.iter().map(|m| self.at(&m.path).join("dex")));
         let all = self.libraries_dex(app)?; for l in &libs { let x = self.library(l)?; let inputs = || x.0.iter().map(|j| Input { path: j.clone(), scope: Scope::Library }); java.extend(inputs()); natives.extend(inputs()); classes.extend(x.0.iter().cloned()); if let Some(y) = &x.1 { natives.extend(y.jni.iter().map(|p| Input { path: p.clone(), scope: Scope::Library })); } k.push(self.sum(l)); dex.extend(self.library_dex(app, l, &all)?); }
-        dex.extend(self.fixed_dex(app)?); for n in self.libs("manifests", app).iter().rev() { if !n.starts_with(':') { layers.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone())); } else { layers.extend(self.folders(self.module(n)?, "assets")); } } layers.extend(self.folders(app, "assets"));
+        dex.extend(self.fixed_dex(app)?); let layers = self.asset_layers(app)?;
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
         k.extend([self.hashes.of(&ap)?.to_hex().to_string(), format!("{:?} {} {measured}", a.packaging, self.min_sdk(app)), PLUGIN.into(), self.signature(app)?]); let id = hash(&k); let step = format!("{} apk", app.path);

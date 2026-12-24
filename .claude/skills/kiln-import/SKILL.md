@@ -4,7 +4,7 @@ description: Move an Android project from Gradle to the Kiln engine, which build
 ---
 # Build a project without Gradle
 
-The engine in `engine/` builds debug apps without Gradle. Tests, release builds and lint are not there yet, so the Gradle files stay. Kiln only adds files named `kiln.xdl` and `kiln.lock` and the ignored folder `.kiln/`.
+The engine in `engine/` builds debug apps and runs unit tests without Gradle. Release builds, tests on a device and lint are not there yet, so the Gradle files stay. Kiln only adds files named `kiln.xdl` and `kiln.lock` and the ignored folder `.kiln/`.
 
 You need: a project that its own Gradle builds on this machine, a JDK 17 or newer in `JAVA_HOME`, `ANDROID_HOME`, Rust (`cargo`), and disk for a second copy of the project's libraries.
 
@@ -16,7 +16,8 @@ You need: a project that its own Gradle builds on this machine, a JDK 17 or newe
    - What is left needs the person's decision. `--accept-gaps` goes on, and every build then names the differences. Do not accept them on your own.
 4. **Build.** `kiln build`. The first build on a machine converts every library once and takes minutes; later ones do not.
 5. **Compare the apps.** Start both, or compare the entries of the two APKs. Report differences; do not explain them away.
-6. **Measure**, with the same edit for both tools, nothing else running, at least three rounds, the middle value: no change, a change inside a function, a new function, a clean build. Report where Kiln is slower first.
+6. **Run the tests.** `./gradlew testDebugUnitTest --continue` (with the project's variant), then `kiln test`. Compare names and results, not only the numbers: Gradle's are in `*/build/test-results`, Kiln's in `.kiln/<variant>/**/results`, both as JUnit XML. A test that fails with both is not Kiln's; report every other difference. `kiln test :module --only Class.method --json` gives an agent one test and its failure with file and line.
+7. **Measure**, with the same edit for both tools, nothing else running, at least three rounds, the middle value: no change, a change inside a function, a new function, a clean build. Report where Kiln is slower first.
 
 `kiln show :module` prints every value in effect and the line it comes from. `kiln edit` changes build files and refuses to add an error. All commands have `--json`.
 

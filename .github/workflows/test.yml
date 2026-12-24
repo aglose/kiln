@@ -65,6 +65,14 @@ jobs:
           kiln build --locked --json | tee again.json
           python3 -c 'import json; s = [x["step"] for x in json.load(open("again.json"))["steps"]]; assert ":greeting kotlin" in s and ":app kotlin" not in s, s'
           kiln build --locked | grep '^0 steps'
+          git checkout greeting
+      - name: Run the tests, then only what a change can reach
+        run: |
+          kiln test --locked --steps | tee tests.txt && grep '^2 tests: 2 passed' tests.txt
+          kiln test --locked | grep '^nothing new for 1 module with 2 tests'
+          sed -i 's/"Pressed once"/"Pressed one"/' greeting/src/main/kotlin/kiln/example/greeting/Greeting.kt
+          if kiln test --locked --json > failed.json; then echo "a wrong text went unnoticed"; exit 1; fi
+          python3 -c 'import json; f = json.load(open("failed.json"))["failures"]; assert [(x["name"], x["at"]) for x in f] == [("once", "GreetingTest.kt:7")], f'
 
   warm:
     name: Gradle ${{ matrix.gradle }} warm

@@ -22,7 +22,7 @@ import java.util.zip.ZipFile;
  * navigation  navigation.json files (repeats)
  * namespace; package: the application id, for a library its namespace; minSdk; targetSdk, maxSdk, compileSdk, versionCode, versionName: when set
  * debug, testOnly, profileable    true or false, application only
- * legacyJni   application, required there: packaging.jniLibs.useLegacyPackaging, which AGP takes as minSdk < 23 when the build file does not say
+ * legacyJni   application, required there, `none` for that of tests: packaging.jniLibs.useLegacyPackaging, which AGP takes as minSdk < 23 when the build file does not say
  * localeConfig   the reference of the generated locale config, when there is one
  * placeholder name, tab, value (repeats)
  * feature     more features of the merger by their name there, for the switches in gradle.properties (repeats); -NAME takes away one that is on by default
@@ -63,7 +63,7 @@ public final class Manifest implements Tools.Run {
         set(m, ManifestSystemProperty.UsesSdk.MIN_SDK_VERSION, Tools.opt(in, "minSdk", null)); set(m, ManifestSystemProperty.UsesSdk.TARGET_SDK_VERSION, Tools.opt(in, "targetSdk", null)); set(m, ManifestSystemProperty.UsesSdk.MAX_SDK_VERSION, Tools.opt(in, "maxSdk", null));
         if (Tools.on(in, "profileable")) { set(m, ManifestSystemProperty.Profileable.SHELL, "true"); if (sdk != null && Tools.num(in, "compileSdk", null) >= 30) set(m, ManifestSystemProperty.Profileable.ENABLED, "true"); }
         if (Tools.on(in, "testOnly")) set(m, ManifestSystemProperty.Application.TEST_ONLY, "true");
-        if (app && (sdk == null || Tools.num(in, "compileSdk", null) >= 23)) set(m, ManifestSystemProperty.Application.EXTRACT_NATIVE_LIBS, Tools.on(in, "legacyJni") ? "true" : "false");
+        if (app && !Tools.one(in, "legacyJni").equals("none") && (sdk == null || Tools.num(in, "compileSdk", null) >= 23)) set(m, ManifestSystemProperty.Application.EXTRACT_NATIVE_LIBS, Tools.on(in, "legacyJni") ? "true" : "false");
 
         // Libraries' manifests are read from inside their .aar, so nobody has to unpack them for this.
         m.withFileStreamProvider(new ManifestMerger2.FileStreamProvider() {

@@ -69,7 +69,7 @@ pub enum ModuleKind {
     JvmLibrary,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Module {
     /// `:core:data`.
     pub path: String,
@@ -78,6 +78,8 @@ pub struct Module {
     /// The build file, relative to the project's root.
     pub file: String,
     pub kind: ModuleKind,
+    /// These are the tests of this module and not a module with a file; see `Module::unit_tests`.
+    pub tests: Option<String>,
     /// The preset it starts from.
     pub preset: Option<String>,
     /// The Java version of the sources and the class files.
@@ -93,14 +95,14 @@ pub struct Module {
     pub features: Features,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Kotlin {
     pub opt_in: Vec<String>,
     pub arguments: Vec<String>,
     pub warnings_as_errors: Option<Given<bool>>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Lint {
     pub xml_report: bool,
     pub sarif_report: bool,
@@ -110,9 +112,14 @@ pub struct Lint {
     pub publish: Option<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Testing {
+    pub target_sdk: Option<i64>,
     pub include_android_resources: bool,
+    pub return_default_values: bool,
+    pub heap: Option<String>,
+    pub jvm_arguments: Vec<String>,
+    pub system_properties: Vec<(String, String)>,
     pub runner: Option<String>,
     pub animations_disabled: bool,
     pub managed_devices: Vec<ManagedDevice>,
@@ -126,7 +133,7 @@ pub struct ManagedDevice {
     pub image: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Android {
     pub namespace: String,
     pub compile_sdk: i64,
@@ -171,7 +178,7 @@ pub enum ConstantValue {
     Java(String),
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Flavor {
     pub name: String,
     pub dimension: String,
@@ -204,7 +211,7 @@ pub enum KeepRules {
     Sdk(&'static str),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct SigningKey {
     pub name: String,
     pub store_file: Given<String>,
@@ -213,7 +220,7 @@ pub struct SigningKey {
     pub key_password: Given<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Packaging {
     pub resource_excludes: Vec<String>,
     pub resource_pick_first: Vec<String>,
@@ -223,7 +230,7 @@ pub struct Packaging {
     pub compress_native: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Features {
     pub compose: Option<Compose>,
     pub hilt: Option<Hilt>,
@@ -239,7 +246,7 @@ pub struct Features {
     pub roborazzi: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Compose {
     /// Relative to the project's root.
     pub stability_files: Vec<String>,
@@ -247,31 +254,31 @@ pub struct Compose {
     pub reports: Given<bool>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Hilt {
     pub aggregate: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Room {
     /// Relative to the module's folder.
     pub schema_directory: Option<String>,
     pub generate_kotlin: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Protobuf {
     pub protoc: Library,
     pub lite: bool,
     pub kotlin: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Crashlytics {
     pub upload_mappings: Given<bool>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct BaselineProfile {
     pub from: Option<String>,
     pub automatic_generation: bool,
@@ -280,7 +287,7 @@ pub struct BaselineProfile {
     pub use_connected_devices: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Coverage {
     /// Build types.
     pub measured_in: Vec<String>,
@@ -411,10 +418,30 @@ impl Module {
         out
     }
 
+    /// The tests on this computer as a module of their own, `:core:data@test`: they see what the module sees, the module itself and what is only for them.
+    pub fn unit_tests(&self) -> Module {
+        let mut m = self.clone();
+        m.path = format!("{}@test", self.path);
+        m.tests = Some(self.path.clone());
+        // As in Gradle, tests get everything but `compileOnly`; the code generators, too.
+        m.dependencies.retain(|d| match d.scope {
+            Scope::Main => matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly | Bucket::Ksp),
+            Scope::Unit => true,
+            Scope::Device => false,
+        });
+        // Of the features only those that change how code is compiled.
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(), ..Default::default() };
+        if let Some(a) = &mut m.android {
+            a.namespace.push_str(".test");
+            a.build_config = None;
+        }
+        m
+    }
+
     /// The dependencies that count in a variant: those for all, and those for its flavors and its build type.
     pub fn dependencies_in<'m>(&'m self, scope: Scope, v: &'m Variant) -> impl Iterator<Item = &'m Dependency> {
         self.dependencies.iter().filter(move |d| {
-            d.scope == scope && d.only.as_ref().is_none_or(|o| *o == v.build_type || v.flavors.contains(o))
+            (d.scope == scope || self.tests.is_some() && scope == Scope::Main) && d.only.as_ref().is_none_or(|o| *o == v.build_type || v.flavors.contains(o))
         })
     }
 }
@@ -1094,6 +1121,7 @@ impl<'e, 'a> Build<'e, 'a> {
             dir: m.dir.clone(),
             file: m.doc.file.clone(),
             kind,
+            tests: None,
             preset: preset.map(Into::into),
             java: self.int(r, "java").unwrap_or_default(),
             kotlin,
@@ -1109,8 +1137,13 @@ impl<'e, 'a> Build<'e, 'a> {
     fn testing(&mut self, r: See<'e, 'a>) -> Testing {
         let mut t = Testing::default();
         let Some(r) = self.rec(r, "testing") else { return t };
+        t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
             t.include_android_resources = self.flag(u, "includeAndroidResources");
+            t.return_default_values = self.flag(u, "returnDefaultValues");
+            t.heap = self.text(u, "heap");
+            t.jvm_arguments = self.texts(u, "jvmArguments");
+            t.system_properties = self.map(u, "systemProperties").filter_map(|(k, v)| Some((k, text_of(v)?))).collect();
         }
         if let Some(d) = self.rec(r, "device") {
             t.runner = self.text(d, "runner");

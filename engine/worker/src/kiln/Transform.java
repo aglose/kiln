@@ -15,6 +15,7 @@ import kiln.Worker.*;
  * tool       jars for hilt and perf: the plugins, ASM, AGP's gradle-api  classpath, boot   where hilt and perf look up superclasses (repeat)
  * together   true for the application's own classes: Hilt and Firebase in one pass, as Gradle does there
  * threads    default 1                                                   changed    folder to folder: only these class files (repeats)
+ * overlay    true: a folder gets only the classes that were changed, to stand before the others on a class path
  * state      a file this step keeps for `changed`; without it, or when a superclass changed, everything is done again
  *
  * Answer: classes (number of classes in the output of this run), touched (how many were changed), wrote (folders: every file with new content, or gone).
@@ -52,8 +53,8 @@ final class Transform {
             for (var f : from) for (var c : ClassFiles.list(f)) { if (!there.add(c)) throw new Failed("the class " + c + " is in two folders of " + from); todo.add(new ClassFiles.One(c, () -> Files.readAllBytes(f.resolve(c)))); }
             if (Files.isDirectory(to)) for (var c : ClassFiles.list(to)) if (!there.contains(c)) { Files.delete(to.resolve(c)); out.put("wrote", c); }
         }
-        Files.createDirectories(to);
-        Tools.ordered(threads, todo, work, d -> { n[0]++; shapes.put(d.path, asm == null ? "" : asm.shape(d.before)); if (ClassFiles.write(to.resolve(d.path), d.after)) out.put("wrote", d.path); });
+        Files.createDirectories(to); boolean overlay = in.on("overlay");
+        Tools.ordered(threads, todo, work, d -> { n[0]++; shapes.put(d.path, asm == null ? "" : asm.shape(d.before)); if (overlay && d.after == d.before) { if (Files.deleteIfExists(to.resolve(d.path))) out.put("wrote", d.path); } else if (ClassFiles.write(to.resolve(d.path), d.after)) out.put("wrote", d.path); });
         if (state != null) { var b = new StringBuilder(); shapes.forEach((k, v) -> b.append(k).append('\t').append(v).append('\n')); ClassFiles.write(state, b.toString().getBytes("UTF-8")); }
     }
     /** Another class may depend on what a changed one extends, implements or is marked with. If that is different now, or the class is gone, all are done again. */

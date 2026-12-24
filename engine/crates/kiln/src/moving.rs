@@ -45,9 +45,9 @@ fn list(l: &[String]) -> String { l.iter().map(|g| format!("- {g}")).collect::<V
 
 /// What Kiln would build against what Gradle did.
 fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()> {
-    let p = load(root)?; let v = m["variant"].as_str().unwrap_or("").to_string();
+    let mut p = load(root)?; crate::with_tests(&mut p); let v = m["variant"].as_str().unwrap_or("").to_string();
     let apps: Vec<(String, String)> = solve::apps(&p).into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.clone())).collect(); if apps.is_empty() { return Err(format!("no application has the variant {v}")); }
-    let mut l = write_lock(root, &p, &Lock::default(), apps.into_iter().collect(), how, out)?; let mut gaps = gaps::find(m, &p); let (more, order) = l.against(m); gaps.extend(more);
+    let mut l = write_lock(root, &mut p, &Lock::default(), apps.into_iter().collect(), how, out)?; let mut gaps = gaps::find(m, &p); let (more, order) = l.against(m); gaps.extend(more);
     if !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); return Ok(()); }
     if !accept { return Err(format!("Kiln would build something else than Gradle here:\n{}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --model .kiln/gradle.json --accept-gaps`; then every build names these differences.", list(&gaps))); }
