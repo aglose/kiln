@@ -151,7 +151,10 @@ impl Engine {
     /// Application id, version code and version name of this variant.
     pub fn app_id(&self, m: &Module) -> Res<(String, Option<i64>, Option<String>)> {
         if let Some(app) = crate::instrument::target(m) {
-            return Ok((format!("{}.test", self.app_id(self.module(app)?)?.0), None, None));
+            let target = self.app_id(self.module(app)?)?.0;
+            let id = m.testing.test_id.clone().unwrap_or_else(|| format!("{target}.test"));
+            if id == target { return Err("the test APK must have its own applicationId".into()); }
+            return Ok((id, None, None));
         }
         self.a(m)?.identity(&self.variant(m), &self.p.outside)
     }

@@ -119,16 +119,18 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                 if device {
                     let test = format!("{path}@androidTest");
                     for (kind, usage, buckets) in [("compile", Use::Compile, COMPILE), ("runtime", Use::Runtime, RUNTIME)] {
-                        // Resolve against the app's dependencies so common versions are selected together.
-                        let mut all = deps(p, m, v, Scope::Main, buckets, None);
-                        all.extend(deps(p, m, v, Scope::Device, buckets, None));
+                        // Tests compile against the target, but their runtime only
+                        // requests test dependencies, constrained by the target.
+                        let mut all = deps(p, m, v, Scope::Device, buckets, None);
+                        if kind == "compile" { all.extend(deps(p, m, v, Scope::Main, buckets, None)); }
                         let first = m.dependencies_in(Scope::Device, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| {
                             if let On::File(f) = &d.on { Some(format!("./{}/{f}", m.dir)) } else { None }
                         }).collect();
                         let manifests = (kind == "runtime").then(|| crate::lock::key("manifests", &test, &v.name));
-                        test_jobs.push((runtime, Job { key: crate::lock::key(kind, &test, &v.name), m, request: request(usage),
+                        let job = Job { key: crate::lock::key(kind, &test, &v.name), m, request: request(usage),
                             root: side("root", "", all), app: w, first, manifests,
-                            on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && buckets.contains(&d.bucket)).collect() }));
+                            on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && buckets.contains(&d.bucket)).collect() };
+                        if kind == "runtime" { test_jobs.push((runtime, job)); } else { jobs.push(job); }
                     }
                 }
                 if let Some(d) = m.android.as_ref().and_then(|a| a.desugaring.as_ref()) { if seen.insert(id("desugaring")) { let d = Dep { group: d.group.as_str().into(), name: d.name.as_str().into(), version: Want::of(d.version.as_deref().unwrap_or("")), ..Default::default() }; jobs.push(Job { key: id("desugaring"), m, request: Request::nothing(), root: side("root", "", vec![d]), app: w, first: vec![], manifests: None, on: vec![] }); } }

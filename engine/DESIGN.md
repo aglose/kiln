@@ -347,11 +347,13 @@ testDependencies {
 }
 ```
 
-Run `kiln device-test :app --variant demoDebug --assemble-only` once to add the device class paths to `kiln.lock`. Subsequent builds can use `--locked`. Kiln resolves test dependencies against the app's runtime versions. The test APK compiles against the app and omits libraries the app already packages. Its ID is the selected application ID plus `.test`.
+For variants with Android test configurations, `kiln import` compares and locks the test compile and runtime class paths. With older imports or hand-written files, run `kiln device-test :app --variant demoDebug --assemble-only` once to add them to `kiln.lock`. Subsequent builds can use `--locked`. The test compiler resolves the app and runner dependencies together. The test runtime uses versions pinned by the target and omits libraries the app already packages.
+
+The test APK defaults to the application ID plus `.test`. Override `applicationId`, `namespace` or `runnerArguments` in `testing.device`. Flavors can set `testApplicationId`, `testRunner` and `runnerArguments`. Each argument overrides the corresponding default by name. For example, `runnerArguments [size: "small"]` selects small tests with AndroidJUnitRunner. An explicit `--only` replaces the configured `class` argument.
 
 `kiln device-test :app --variant demoDebug --device SERIAL` installs both APKs and runs instrumentation every time. Omit the serial for adb's default device. Use `--only 'demo.sample.VariantTest#target'` to select one method or repeat `--only` with class names. The raw transcript and JUnit XML go in `.kiln/<variant>/app@androidTest/results/`. A failed test, an empty suite or an incomplete run returns a nonzero exit status. Use `--json` for counts, failures and paths.
 
-Use a debuggable, unminified application with minSdk 24 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, install helper APKs, run test annotation processors or support standalone test modules and custom test IDs.
+Use a debuggable, unminified application with minSdk 24 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, install helper APKs, run test annotation processors or support standalone test modules.
 
 ## Moving over
 

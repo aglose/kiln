@@ -163,6 +163,9 @@ fn settings(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
             ("customNamespace", "testNamespace"), ("flavorRunner", "flavor testInstrumentationRunner"), ("orchestrator", "Android Test Orchestrator")] {
             check(label, device[flag] == true);
         }
+        if let Some(ns) = device.get("testNamespace") {
+            check("testNamespace", ns.as_str() != t.test_namespace.as_deref());
+        }
         check("animationsDisabled", device["noAnimations"].as_bool().is_some_and(|b| b != t.animations_disabled));
         check("testInstrumentationRunner", device["runner"].as_str().is_some_and(|r| r != t.runner.as_deref().unwrap_or("android.test.InstrumentationTestRunner")));
     }
@@ -214,6 +217,19 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
     let layers: Vec<_> = std::iter::once(a).chain(v.flavors.iter().filter_map(|n| find("flavors", n))).chain([b]).collect();
     let expected = |key: &str| layers.iter().flat_map(|l| words(&l[key])).map(|path| crate::files::plain(Path::new(path))).collect::<Vec<_>>();
     if m.kind == ModuleKind::AndroidApplication {
+        if let Some(device) = e.get("device").filter(|d| d.is_object()) {
+            let t = k.device_for(v, &m.testing);
+            if device["testApplicationId"].as_str() != t.test_id.as_deref() { out.push("testApplicationId differs".into()); }
+            let default = "android.test.InstrumentationTestRunner";
+            if device["runner"].as_str().unwrap_or(default) != t.runner.as_deref().unwrap_or(default) {
+                out.push("testInstrumentationRunner differs".into());
+            }
+            let args = device["runnerArguments"].as_object();
+            if args.map_or(0, |a| a.len()) != t.runner_arguments.len() || t.runner_arguments.iter().any(|(key, source)| {
+                let gradle = args.and_then(|a| a.get(key)).and_then(|c| c["value"].as_str()?.strip_prefix('"')?.strip_suffix('"'));
+                gradle.is_none() || gradle != p.outside.text(source).ok().as_deref()
+            }) { out.push("testInstrumentationRunnerArguments differ or cannot be verified".into()); }
+        }
         if let Some(signing) = e.get("signing") {
             if signing.is_null() != k.signing_for(v).is_none() {
                 out.push(if k.signing_for(v).is_none() { "Gradle signs this variant, Kiln leaves it unsigned" }
@@ -277,6 +293,9 @@ mod tests {
             (r#"{"variantSources":{"assets":["ROOT/app/build/generated/extra"]}}"#, "generated/extra"),
             (r#"{"extraWork":["added actions on :app:compileDebugKotlin"]}"#, "compileDebugKotlin"),
             (r#"{"extraWork":["task :app:rewrite wired to :app:dexBuilderDebug"]}"#, ":app:rewrite"),
+            (r#"{"effective":{"device":{"runnerArguments":{"key":{"value":"PRIVATE"}}}}}"#, "testInstrumentationRunnerArguments"),
+            (r#"{"effective":{"device":{"testApplicationId":"PRIVATE"}}}"#, "testApplicationId"),
+            (r#"{"android":{"tests":{"testNamespace":"PRIVATE"}}}"#, "testNamespace"),
             (r#"{"android":{"tests":{"runnerArguments":true}}}"#, "testInstrumentationRunnerArguments"),
             (r#"{"android":{"tests":{"customTestId":true}}}"#, "testApplicationId"),
             (r#"{"android":{"tests":{"customNamespace":true}}}"#, "testNamespace"),

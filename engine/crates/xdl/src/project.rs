@@ -147,6 +147,9 @@ pub struct Testing {
     pub jvm_arguments: Vec<String>,
     pub system_properties: Vec<(String, String)>,
     pub runner: Option<String>,
+    pub test_id: Option<String>,
+    pub test_namespace: Option<String>,
+    pub runner_arguments: Vec<Placeholder>,
     pub animations_disabled: bool,
     pub managed_devices: Vec<ManagedDevice>,
     pub helpers: Vec<On>,
@@ -213,6 +216,9 @@ pub enum ConstantValue {
 
 #[derive(Clone, Debug, Default)]
 pub struct Flavor {
+    pub test_id: Option<String>,
+    pub test_runner: Option<String>,
+    pub runner_arguments: Vec<Placeholder>,
     pub application_id: Option<String>,
     pub version_code: Option<Given<i64>>,
     pub version_name: Option<Given<String>>,
@@ -549,6 +555,19 @@ impl Android {
 
     fn selected<'a>(&'a self, v: &'a Variant) -> impl Iterator<Item = &'a Flavor> + Clone {
         v.flavors.iter().filter_map(|n| self.flavors.iter().find(|f| &f.name == n))
+    }
+
+    pub fn device_for(&self, v: &Variant, defaults: &Testing) -> Testing {
+        let mut t = defaults.clone();
+        for f in self.selected(v).collect::<Vec<_>>().into_iter().rev() {
+            if let Some(id) = &f.test_id { t.test_id = Some(id.clone()); }
+            if let Some(runner) = &f.test_runner { t.runner = Some(runner.clone()); }
+            for arg in &f.runner_arguments {
+                t.runner_arguments.retain(|x| x.0 != arg.0);
+                t.runner_arguments.push(arg.clone());
+            }
+        }
+        t
     }
 
     pub fn target_for(&self, v: &Variant) -> Option<i64> {
@@ -1339,6 +1358,9 @@ impl<'e, 'a> Build<'e, 'a> {
         }
         if let Some(d) = self.rec(r, "device") {
             t.runner = self.text(d, "runner");
+            t.test_id = self.text(d, "applicationId");
+            t.test_namespace = self.text(d, "namespace");
+            t.runner_arguments = self.text_map(d, "runnerArguments");
             t.helpers = self.notations(d, "helpers");
             t.animations_disabled = self.flag(d, "animationsDisabled");
             for (name, i) in self.map(d, "managedDevices") {
@@ -1356,7 +1378,11 @@ impl<'e, 'a> Build<'e, 'a> {
     }
 
     fn placeholders(&mut self, r: See<'e, 'a>) -> Vec<Placeholder> {
-        self.map(r, "manifestPlaceholders").filter_map(|(name, i)| Some((name, match &i.val { Val::One(_) => Given::Here(text_of(i)?), _ => Given::From(self.source(i)?) }))).collect()
+        self.text_map(r, "manifestPlaceholders")
+    }
+
+    fn text_map(&mut self, r: See<'e, 'a>, field: &str) -> Vec<Placeholder> {
+        self.map(r, field).filter_map(|(name, i)| Some((name, match &i.val { Val::One(_) => Given::Here(text_of(i)?), _ => Given::From(self.source(i)?) }))).collect()
     }
 
     fn constants(&mut self, r: See<'e, 'a>) -> Vec<Constant> {
@@ -1412,6 +1438,9 @@ impl<'e, 'a> Build<'e, 'a> {
             };
             self.all_dependencies(f, Some(&name), None, deps);
             a.flavors.push(Flavor {
+                test_id: self.text(f, "testApplicationId"),
+                test_runner: self.text(f, "testRunner"),
+                runner_arguments: self.text_map(f, "runnerArguments"),
                 application_id: self.text(f, "applicationId"),
                 target_sdk: self.int(f, "targetSdk"),
                 version_code: self.given(f, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None }),

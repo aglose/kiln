@@ -40,7 +40,7 @@ A subsequent debug import preserved the app's `forkEvery 100` and lint baseline.
 | Gap | How it shows | What closes it |
 |---|---|---|
 | **Android Studio** knows only Gradle | nothing to run | `kiln studio`, which writes a small Gradle project with modules, folders and libraries for the editor. It is only an idea in the design so far. Compose Preview is the doubtful part |
-| **Tests on a device** (`src/androidTest`) | `kiln device-test` builds, installs and runs application tests on one device and writes JUnit XML | Compare test class paths at import. Support helper APKs, custom test IDs and runner arguments, library and standalone test modules, and managed devices |
+| **Tests on a device** (`src/androidTest`) | `kiln device-test` builds, installs and runs application tests on one device and writes JUnit XML | Support helper APKs, library and standalone test modules, and managed devices |
 | **Lint parity** | `kiln lint` runs SDK lint, including baselines and custom rules. Imported `checkReleaseBuilds` runs fatal checks before packaging. | Kiln marks generated and test sources. Compare test dependencies, rule compatibility, build script checks and cross-module analysis against Gradle |
 | **Format and static checks** (Spotless, detekt, ktlint) | no command. Spotless is mentioned once at the import, the others are named | they have programs of their own; a recipe for CI |
 | **Publishing a library**, uploading to Play, Baseline Profile generation | no command | after device tests and lint |
@@ -105,6 +105,8 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 
 **Release fixtures.** Two flavors imported without gaps. Android tools reported the same ID, version, target SDK and signature status for each Gradle and Kiln pair. One flavor selected a signing key and its own dependency, the other produced an unsigned APK. A second check matched Gradle's locale selection and storage of uncompressed resources, assets and Java files. CI exercises these settings, default ABI filtering, and clean rebuilds after changing signing and compression.
 
+**Device tests on Android 16.** Import now compares the instrumentation compile and runtime class paths. The DuckDuckGo `playDebug` model included 372 compile entries and 131 runtime entries for the app's tests. The comparison found no new blocking differences. A flavored fixture matched both class paths including order. Its Gradle and Kiln tests passed on the same headless emulator, checking a custom test namespace, a flavor-specific test ID and both inherited and overridden runner arguments.
+
 **Device tests on Android 14.** A flavored Gradle fixture imported without gaps. The same test passed with both builds on the headless emulator, checking the debug application ID and flavor-specific label. In the example, AndroidJUnitRunner reported a passing Kotlin test, an ignored test and an intentional Java failure. Method selection ran only the chosen test. Removing the failing class left the app APK unchanged and both APKs matched a clean rebuild byte for byte. CI builds the APKs and checks the rebuild without a device.
 
 **Lint check on macOS.** Kiln compiled DuckDuckGo's JVM rule module in a small fixture. A hardcoded color triggered its custom rule. The baseline filtered six errors and five warnings. The installed SDK lint reported skipping two AndroidX lifecycle checks because of an incompatible API. A separate fixture verified that a fatal issue in release resources blocked packaging and left debug unaffected.
@@ -132,7 +134,7 @@ On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` 
 ## In which order
 
 1. **Check the remaining silent differences** in section 0, especially custom tasks and changes to compiled classes.
-2. **Device test coverage and lint parity.** Compare instrumentation class paths and results on a larger app. Check SDK lint against Gradle on a full project, including the build script differences above.
+2. **Device test coverage and lint parity.** Run instrumentation tests and compare results on a larger app. Check SDK lint against Gradle on a full project, including the build script differences above.
 3. **The app module's Kotlin step in large apps**, the largest part of the time.
 4. **Compare DuckDuckGo release builds** once the remaining import differences are resolved. The debug comparison is in section 4.
 5. **Element X and Thunderbird**, to find what these three projects did not show.

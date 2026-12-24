@@ -85,7 +85,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     let run = plain.first() == Some(&"run");
     if run && opt.contains_key("bundle") { return Err("kiln run installs an APK. Remove --bundle".into()); }
     if !run && !instrument && opt.contains_key("device") { return Err("--device is for kiln run or device-test".into()); }
-    let how = How { run, instrument: None, device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
+    let how = How { run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     match plain[..] {
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
         ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
@@ -119,13 +119,13 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     if let Err(fs::TryLockError::WouldBlock) = guard.try_lock() { out('e', "waiting for another build of this project"); guard.lock().map_err(files::err(&g))?; } Ok(guard)
 }
 /// How a command was asked for.
-#[derive(Default, Clone)] struct How { run: bool, instrument: Option<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
+#[derive(Default, Clone)] struct How { run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
     bundle: bool }
 fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
     // Who once asked for the libraries of tests keeps getting them.
     let plain = p.modules.iter().all(|m| m.tests.is_none()); if old.tests() { with_tests(p); }
     let t = std::time::Instant::now(); let store = files::Store::open(); let r = solve::open(p, &store, how.offline)?; let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let devices = apps.iter().filter(|pair| how.instrument.as_ref() == Some(*pair)
+    let devices = apps.iter().filter(|pair| how.instrument.contains(*pair)
         || instrument::in_lock(old, &pair.0, &pair.1)).cloned().collect();
     let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } if plain { p.modules.retain(|m| m.tests.is_none()); }
     files::put(&root.join(lock::FILE), l.text().as_bytes())?; let (n, b) = r.requests(); if !how.json { out('o', &format!("wrote {} with {} libraries in {:.2} s ({n} requests, {:.1} MB)", lock::FILE, l.libraries.len(), t.elapsed().as_secs_f32(), b as f32 / 1e6)); } Ok(l)
@@ -134,7 +134,7 @@ fn read_lock(root: &Path) -> Result<Option<Lock>, String> { let f = root.join(lo
 /// `kiln.lock` as it must be for these build files and this variant. Kiln finds the libraries itself when it is not so.
 fn locked(root: &Path, p: &mut kiln_xdl::project::Project, app: &str, v: &str, how: &How, out: &Out) -> Result<Lock, String> {
     let old = read_lock(root)?; moving::check(root, old.as_ref().unwrap_or(&Lock::default()))?; let me = (app.to_string(), v.to_string());
-    let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p) { Some(w) => w, None if how.instrument.is_some() && !instrument::in_lock(l, app, v) => {
+    let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p) { Some(w) => w, None if !how.instrument.is_empty() && !instrument::in_lock(l, app, v) => {
         if how.locked { return Err("kiln.lock has no device tests for this variant. Run kiln device-test --assemble-only first".into()); }
         format!("it has no device tests for {app} {v}")
     }, None if l.apps().contains(&me) => return Ok(old.unwrap()), None => format!("it does not know {app} {v}") } };

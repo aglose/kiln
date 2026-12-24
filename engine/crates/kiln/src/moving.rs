@@ -64,7 +64,13 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
     let apps: Vec<(String, String)> = solve::apps(&p).into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.clone())).collect(); if apps.is_empty() { return Err(format!("no application has the variant {v}")); }
     let mut pending = Lock::default();
     pending.lists.insert("import".into(), vec!["pending".into()]);
-    let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), how, out)?; let mut gaps = together(&gaps::find(m, &p)); let (more, order) = l.against(m); gaps.extend(more);
+    let mut how = how.clone();
+    for x in m["modules"].as_array().into_iter().flatten() {
+        if x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() {
+            if let Some(path) = x["path"].as_str() { how.instrument.insert((path.to_string(), v.clone())); }
+        }
+    }
+    let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), &how, out)?; let mut gaps = together(&gaps::find(m, &p)); let (more, order) = l.against(m); gaps.extend(more);
     if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }
     else if !accept && !gaps.is_empty() { return Err(format!("Kiln would build something else than Gradle here:\n{}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --model .kiln/gradle.json --accept-gaps`; then every build names these differences.", list(&gaps))); }

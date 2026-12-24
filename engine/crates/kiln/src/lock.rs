@@ -140,18 +140,29 @@ impl Lock {
         let (mut out, mut order) = (vec![], vec![]);
         for x in m["modules"].as_array().into_iter().flatten() {
             let path = x["path"].as_str().unwrap_or(""); let v = x["variant"].as_str().unwrap_or("");
-            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"), ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors")] {
-                let tests = format!("{path}@test"); let path = if theirs.starts_with("test") { &tests } else { path }; let none = vec![]; let Some(mine) = self.lists.get(&key(ours, path, v)).or(theirs.starts_with("test").then_some(&none)) else { continue }; let Some(a) = x[theirs].as_array() else { continue }; let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
+            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"), ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"),
+                ("deviceCompile", "compile"), ("deviceRuntime", "runtime")] {
+                let Some(a) = x[theirs].as_array() else { continue };
+                let device = theirs.starts_with("device");
+                let test = if device { format!("{path}@androidTest") } else { format!("{path}@test") };
+                let path = if device || theirs.starts_with("test") { &test } else { path };
+                let none = vec![];
+                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || theirs.starts_with("test")).then_some(&none)) else { continue };
+                // Gradle resolves the test runtime with its target. Compare only
+                // what would remain after removing the target's exact components.
+                let supplied: HashSet<&str> = x["runtime"].as_array().filter(|_| theirs == "deviceRuntime")
+                    .into_iter().flatten().filter_map(|e| e["module"].as_str().or(e["lib"].as_str())).collect();
+                let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
                 for (i, e) in a.iter().enumerate() {
-                    let name = e["module"].as_str().or(e["lib"].as_str()).unwrap_or("").to_string(); if !seen.insert(name.clone()) || e["module"].is_null() && e["files"].as_array().is_none_or(|f| f.is_empty()) { continue; } names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name.clone()));
+                    let name = e["module"].as_str().or(e["lib"].as_str()).unwrap_or("").to_string(); if supplied.contains(name.as_str()) || !seen.insert(name.clone()) || e["module"].is_null() && e["files"].as_array().is_none_or(|f| f.is_empty()) { continue; } names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name.clone()));
                     let file = |f: &str| f.rsplit('/').next().unwrap_or("").to_string(); let want: BTreeSet<String> = e["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(file).collect();
                     if let Some(n) = mine.iter().find(|n| n.split('#').next() == Some(&name)).filter(|_| e["module"].is_null()) { let got: BTreeSet<String> = self.libraries.get(n).into_iter().flatten().map(|f| f.file.clone()).collect(); if got != want { out.push(format!("{path}: Gradle takes {} from {name}, and Kiln {}", say(&want), say(&got))); } }
                 }
                 for e in a.iter().filter(|e| e["unresolved"].is_string()) { let s = format!("Gradle itself does not find {} ({})", e["unresolved"].as_str().unwrap(), e["why"].as_str().unwrap_or("no reason given")); if !out.contains(&s) { out.push(s); } }
-                names.sort(); let me = path.strip_suffix("@test").unwrap_or("-"); // Gradle adds a module to the class path of its tests in different ways.
+                names.sort(); let me = path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-"); // Gradle adds a module to the class path of its tests in different ways.
                 let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), kiln.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
-                let to = if less.is_empty() && more.is_empty() && (ours != "runtime" || theirs.starts_with("test")) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| gradle[i] != kiln[i]).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln[i], gradle[i]) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
+                let to = if less.is_empty() && more.is_empty() && (ours != "runtime" || theirs.starts_with("test")) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != kiln.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
             }
         }
         (out, order)
@@ -176,6 +187,27 @@ fn declared(m: &Module) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn compares_device_graphs_after_removing_only_target_runtime_components() {
+        let mut l = Lock::default();
+        let test = ":app@androidTest";
+        l.lists.insert(key("compile", test, "debug"), vec![":app".into(), ":common".into(), ":runner".into()]);
+        l.lists.insert(key("runtime", test, "debug"), vec![":runner".into()]);
+        let mut model = serde_json::json!({"modules":[{
+            "path":":app", "variant":"debug",
+            "runtime":[{"module":":common"}],
+            "deviceCompile":[{"module":":common"},{"module":":runner"}],
+            "deviceRuntime":[{"module":":common"},{"module":":runner"}]
+        }]});
+        assert_eq!(l.against(&model), (vec![], vec![]));
+        model["modules"][0]["deviceCompile"][0]["module"] = ":other".into();
+        model["modules"][0]["deviceRuntime"][0]["module"] = ":extra".into();
+        let (gaps, _) = l.against(&model);
+        assert_eq!(gaps.len(), 2);
+        assert!(gaps[0].contains(":app@androidTest") && gaps[0].contains(":other"));
+        assert!(gaps[1].contains(":extra"));
+    }
+
     #[test] fn reads_what_it_writes() {
         let mut l = Lock::default(); let e = |f: &str, from: &str, at: Option<&str>| Entry { file: f.into(), sum: "00".into(), from: from.into(), at: at.map(Into::into) }; l.libraries.insert("a:b:1".into(), vec![e("b-1.jar", "", None), e("c-1.jar", "google", Some("../c.jar"))]);
         for v in ["demoDebug", "prodDebug"] { l.lists.insert(key("runtime", ":app", v), vec![":core".into(), "a:b:1".into()]); } l.lists.insert(key("runtime", ":app", "other"), vec![]); l.lists.insert(key("compile", ":core", ""), vec!["a:b:1".into()]); l.lists.insert("tool x".into(), vec!["a:b:1".into()]);
