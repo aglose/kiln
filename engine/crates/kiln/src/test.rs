@@ -81,7 +81,7 @@ impl Engine {
 
     /// Tests of an application see its own manifest with those of the test libraries, tests of a library one that Android's build makes up.
     pub fn test_manifest(&self, t: &Module, m: &Module) -> Res {
-        let a = self.a(m)?; let at = self.at(&t.path); let out = at.join("AndroidManifest.xml"); let min = self.min_sdk(m); let app = m.kind == ModuleKind::AndroidApplication; let target = m.testing.target_sdk.filter(|_| !app).or(a.target_sdk).unwrap_or(min); let src = self.p.root.join(&m.dir).join("src");
+        let a = self.a(m)?; let at = self.at(&t.path); let out = at.join("AndroidManifest.xml"); let min = self.min_sdk(m); let app = m.kind == ModuleKind::AndroidApplication; let target = m.testing.target_sdk.filter(|_| !app).or(a.target_for(&self.variant(m))).unwrap_or(min); let src = self.p.root.join(&m.dir).join("src");
         let main = if app { src.join("main/AndroidManifest.xml") } else {
             let (f, p) = (at.join("test-manifest.xml"), &self.a(t)?.namespace); let runner = m.testing.runner.as_deref().unwrap_or("android.test.InstrumentationTestRunner");
             put(&f, format!("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\">\n\n    <uses-sdk android:minSdkVersion=\"{min}\" android:targetSdkVersion=\"{target}\" />\n\n    <application android:debuggable=\"true\" />\n\n    <instrumentation android:name=\"{runner}\"\n                     android:targetPackage=\"{p}\"\n                     android:label=\"Tests for {p}\"/>\n\n</manifest>\n").as_bytes())?; f

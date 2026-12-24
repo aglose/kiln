@@ -213,6 +213,11 @@ pub enum ConstantValue {
 
 #[derive(Clone, Debug, Default)]
 pub struct Flavor {
+    pub application_id: Option<String>,
+    pub version_code: Option<Given<i64>>,
+    pub version_name: Option<Given<String>>,
+    pub target_sdk: Option<i64>,
+    pub signing: Option<String>,
     pub keep_rules: Vec<KeepRules>,
     pub consumer_keep_rules: Vec<String>,
     pub name: String,
@@ -236,6 +241,7 @@ pub struct BuildType {
     pub version_name_suffix: Option<String>,
     /// A name in `Android::signing`, or `debug`.
     pub signing: Option<String>,
+    pub unsigned: bool,
     pub build_config: Vec<Constant>,
     pub placeholders: Vec<Placeholder>,
     pub fallbacks: Vec<String>,
@@ -260,6 +266,9 @@ pub struct SigningKey {
 
 #[derive(Clone, Debug, Default)]
 pub struct Packaging {
+    pub no_compress: Vec<String>,
+    pub locales: Vec<String>,
+    pub abi_filters: Vec<String>,
     pub resource_excludes: Vec<String>,
     pub resource_pick_first: Vec<String>,
     pub resource_merge: Vec<String>,
@@ -394,14 +403,16 @@ pub enum Bucket {
     Api,
     Implementation,
     CompileOnly,
+    CompileOnlyApi,
     RuntimeOnly,
     Ksp,
 }
 
-const BUCKETS: [(&str, Bucket); 5] = [
+const BUCKETS: [(&str, Bucket); 6] = [
     ("api", Bucket::Api),
     ("implementation", Bucket::Implementation),
     ("compileOnly", Bucket::CompileOnly),
+    ("compileOnlyApi", Bucket::CompileOnlyApi),
     ("runtimeOnly", Bucket::RuntimeOnly),
     ("ksp", Bucket::Ksp),
 ];
@@ -410,7 +421,7 @@ const BUCKETS: [(&str, Bucket); 5] = [
 pub struct Dependency {
     pub scope: Scope,
     pub bucket: Bucket,
-    /// The flavor or build type it is only for.
+    /// The flavor, build type or full variant it is only for.
     pub only: Option<String>,
     pub on: On,
     /// Group, and name or all of the group.
@@ -488,19 +499,7 @@ impl Module {
     /// Every combination of flavors and build types; one without a name for a module without Android.
     pub fn variants(&self) -> Vec<Variant> {
         let Some(a) = &self.android else { return vec![Variant { name: String::new(), flavors: vec![], build_type: String::new() }] };
-        let mut all: Vec<Vec<String>> = vec![vec![]];
-        for d in a.dimensions() {
-            let names = || a.flavors.iter().filter(|f| f.dimension == d).map(|f| f.name.clone());
-            all = all.iter().flat_map(|v| names().map(move |n| [v.as_slice(), &[n]].concat())).collect();
-        }
-        let mut out = vec![];
-        for flavors in all {
-            for b in &a.build_types {
-                let name = flavors.iter().chain([&b.name]).fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) });
-                out.push(Variant { name, flavors: flavors.clone(), build_type: b.name.clone() });
-            }
-        }
-        out
+        a.variants()
     }
 
     /// The tests on this computer as a module of their own, `:core:data@test`: they see what the module sees, the module itself and what is only for them.
@@ -526,12 +525,64 @@ impl Module {
     /// The dependencies that count in a variant: those for all, and those for its flavors and its build type.
     pub fn dependencies_in<'m>(&'m self, scope: Scope, v: &'m Variant) -> impl Iterator<Item = &'m Dependency> {
         self.dependencies.iter().filter(move |d| {
-            (d.scope == scope || self.tests.is_some() && scope == Scope::Main) && d.only.as_ref().is_none_or(|o| *o == v.build_type || v.flavors.contains(o))
+            (d.scope == scope || self.tests.is_some() && scope == Scope::Main) && d.only.as_ref().is_none_or(|o| *o == v.build_type || *o == v.name || v.flavors.contains(o))
         })
     }
 }
 
 impl Android {
+    pub fn variants(&self) -> Vec<Variant> {
+        let mut all: Vec<Vec<String>> = vec![vec![]];
+        for d in self.dimensions() {
+            let names = || self.flavors.iter().filter(|f| f.dimension == d).map(|f| f.name.clone());
+            all = all.iter().flat_map(|v| names().map(move |n| [v.as_slice(), &[n]].concat())).collect();
+        }
+        let mut out = vec![];
+        for flavors in all {
+            for b in &self.build_types {
+                let name = flavors.iter().chain([&b.name]).fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) });
+                out.push(Variant { name, flavors: flavors.clone(), build_type: b.name.clone() });
+            }
+        }
+        out
+    }
+
+    fn selected<'a>(&'a self, v: &'a Variant) -> impl Iterator<Item = &'a Flavor> + Clone {
+        v.flavors.iter().filter_map(|n| self.flavors.iter().find(|f| &f.name == n))
+    }
+
+    pub fn target_for(&self, v: &Variant) -> Option<i64> {
+        self.selected(v).find_map(|f| f.target_sdk).or(self.target_sdk)
+    }
+
+    /// A build type key wins over a flavor key. No key on an imported
+    /// unsigned build type leaves the artifact for external signing.
+    pub fn signing_for<'a>(&'a self, v: &'a Variant) -> Option<&'a str> {
+        let bt = self.build_types.iter().find(|b| b.name == v.build_type);
+        bt.and_then(|b| b.signing.as_deref())
+            .or_else(|| self.selected(v).find_map(|f| f.signing.as_deref()))
+            .or_else(|| (!bt.is_some_and(|b| b.unsigned)).then_some("debug"))
+    }
+
+    pub fn identity(&self, v: &Variant, outside: &Outside) -> Result<(String, Option<i64>, Option<String>), String> {
+        let flavors = self.selected(v);
+        let mut id = flavors.clone().find_map(|f| f.application_id.as_ref()).or(self.application_id.as_ref()).unwrap_or(&self.namespace).clone();
+        let code = flavors.clone().find_map(|f| f.version_code.as_ref()).or(self.version_code.as_ref()).map(|n| outside.number(n)).transpose()?;
+        let mut version = flavors.clone().find_map(|f| f.version_name.as_ref()).or(self.version_name.as_ref()).map(|n| outside.text(n)).transpose()?;
+        let bt = self.build_types.iter().find(|b| b.name == v.build_type);
+        let suffixes = flavors.map(|f| (&f.application_id_suffix, &f.version_name_suffix))
+            .chain(bt.map(|b| (&b.application_id_suffix, &b.version_name_suffix)));
+        for (app, name) in suffixes {
+            if let Some(s) = app.as_deref().filter(|s| !s.is_empty()) {
+                if !s.starts_with('.') { id.push('.'); }
+                id.push_str(s);
+            }
+            if let (Some(s), Some(ver)) = (name, version.as_mut()) { ver.push_str(s); }
+        }
+        Ok((id, code, version))
+    }
+
+
     /// Resolve only the winning value. A shadowed default can reference a local
     /// property that this flavor does not require.
     pub fn placeholders_for(&self, v: &Variant) -> std::collections::BTreeMap<&str, &Given<String>> {
@@ -1361,6 +1412,11 @@ impl<'e, 'a> Build<'e, 'a> {
             };
             self.all_dependencies(f, Some(&name), None, deps);
             a.flavors.push(Flavor {
+                application_id: self.text(f, "applicationId"),
+                target_sdk: self.int(f, "targetSdk"),
+                version_code: self.given(f, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None }),
+                version_name: self.given_text(f, "versionName"),
+                signing: self.text(f, "signing"),
                 dimension,
                 application_id_suffix: self.text(f, "applicationIdSuffix"),
                 version_name_suffix: self.text(f, "versionNameSuffix"),
@@ -1373,18 +1429,28 @@ impl<'e, 'a> Build<'e, 'a> {
             });
         }
         a.build_types = self.build_types(r, deps);
+        for (name, item) in self.map(r, "variants") {
+            if !a.variants().iter().any(|v| v.name == name) {
+                self.error(item.at, format!("no such variant '{name}'"), "");
+            } else if let Val::Rec(block) = &item.val {
+                self.all_dependencies(See(block), Some(&name), None, deps);
+            }
+        }
         for (name, i) in self.map(r, "missingDimensions") {
             if let Val::List { items, .. } = &i.val {
                 a.missing_dimensions.push((name, items.iter().filter_map(text_of).collect()));
             }
         }
         if let Some(p) = self.rec(r, "packaging") {
+            a.packaging.no_compress = self.texts(p, "noCompress");
+            a.packaging.locales = self.texts(p, "locales");
             if let Some(x) = self.rec(p, "resources") {
                 a.packaging.resource_excludes = self.texts(x, "exclude");
                 a.packaging.resource_pick_first = self.texts(x, "pickFirst");
                 a.packaging.resource_merge = self.texts(x, "merge");
             }
             if let Some(x) = self.rec(p, "nativeLibraries") {
+                a.packaging.abi_filters = self.texts(x, "abiFilters");
                 a.packaging.native_excludes = self.texts(x, "exclude");
                 a.packaging.native_pick_first = self.texts(x, "pickFirst");
                 a.packaging.compress_native = self.flag(x, "compressed");
@@ -1405,6 +1471,11 @@ impl<'e, 'a> Build<'e, 'a> {
             let k = See(k);
             let get = |n| self.given_text(k, n).unwrap_or(Given::Here(String::new()));
             a.signing.push(SigningKey { store_file: get("storeFile"), store_password: get("storePassword"), key_alias: get("keyAlias"), key_password: get("keyPassword"), name });
+        }
+        for f in &a.flavors {
+            if let Some(k) = f.signing.as_ref().filter(|k| *k != "debug" && !a.signing.iter().any(|s| s.name == **k)) {
+                self.error(r.0.at, format!("flavor '{}' names an unknown signing key ':{k}'", f.name), "");
+            }
         }
         for b in &a.build_types {
             if let Some(k) = b.signing.as_ref().filter(|k| *k != "debug" && !a.signing.iter().any(|s| s.name == **k)) {
@@ -1486,7 +1557,19 @@ impl<'e, 'a> Build<'e, 'a> {
                     }
                     b.application_id_suffix = self.text(x, "applicationIdSuffix").or(b.application_id_suffix);
                     b.version_name_suffix = self.text(x, "versionNameSuffix").or(b.version_name_suffix);
-                    b.signing = self.text(x, "signing").or(b.signing);
+                    if let Some(key) = self.text(x, "signing") {
+                        b.signing = Some(key);
+                        b.unsigned = false;
+                    }
+                    if let Some(field) = self.get(x, "unsigned") {
+                        b.unsigned = self.flag(x, "unsigned");
+                        if b.unsigned {
+                            if self.get(x, "signing").is_some() {
+                                self.error(field.at, "choose either unsigned true or a signing key", "");
+                            }
+                            b.signing = None;
+                        }
+                    }
                     if self.get(x, "fallbacks").is_some() {
                         b.fallbacks = self.texts(x, "fallbacks");
                     }

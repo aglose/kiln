@@ -357,7 +357,7 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
         }
         ("ksp", rest.to_string())
     } else {
-        let bucket = ["api", "implementation", "compileOnly", "runtimeOnly"].into_iter().find(|b| {
+        let bucket = ["compileOnlyApi", "api", "implementation", "compileOnly", "runtimeOnly"].into_iter().find(|b| {
             configuration == *b || configuration.strip_suffix(&upper(b)).is_some_and(|r| !r.is_empty())
         })?;
         let rest = &configuration[..configuration.len() - bucket.len()];
@@ -381,6 +381,11 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
         if let Some(n) = names.iter().find(|n| upper(n) == only) {
             return Some(Ok(format!("{map}[{n}].{scope}.{bucket}")));
         }
+    }
+    if types.iter().any(|t| only.ends_with(&upper(t))) && flavors.iter().any(|f| only.starts_with(&upper(f))) {
+        let mut name = only.to_string();
+        if let Some(first) = name.get_mut(..1) { first.make_ascii_lowercase(); }
+        return Some(Ok(format!("variants[{name}].{scope}.{bucket}")));
     }
     Some(Err(format!("dependencies for '{configuration}' alone: Kiln has them per flavor or per build type")))
 }
@@ -656,6 +661,18 @@ impl Names<'_> {
         for x in list(a, "flavors") {
             let name = text(x, "name").unwrap_or_default();
             let at = |p: &str| format!("flavors[{name}].{p}");
+            if kind == "androidApplication" {
+                for field in ["applicationId", "versionName"] {
+                    f.extend(quoted(x, field).map(|v| Fact::one(at(field), v)));
+                }
+                for field in ["versionCode", "targetSdk"] {
+                    f.extend(number(x, field).map(|v| Fact::one(at(field), v)));
+                }
+                if let Some(s) = text(x, "signing") {
+                    f.push(Fact::one(at("signing"), format!(":{s}")));
+                    if s != "debug" { keys.insert(s); }
+                }
+            }
             f.extend(text(x, "dimension").map(|d| Fact::one(at("dimension"), format!(":{d}"))));
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
@@ -695,19 +712,24 @@ impl Names<'_> {
                 f.push(Fact::one(at("fallbacks"), format!("[{}]", fallbacks.join(", "))));
             }
             if kind == "androidApplication" {
+                if x["unsigned"] == true {
+                    f.push(Fact::one(at("unsigned"), "true"));
+                }
                 if let Some(s) = text(x, "signing").filter(|s| s != "debug" || name != "debug") {
                     f.push(Fact::one(at("signing"), format!(":{s}")));
-                    if s != "debug" && keys.insert(s.clone()) {
-                        let var = |what: &str| format!("{{ env {} }}", quote(&format!("{}_{what}", s.to_uppercase())));
-                        let store = text(&a["keys"], &s).map_or_else(|| var("STORE_FILE"), |p| quote(&in_module(&p)));
-                        f.push(Fact::one(format!("signing[{s}]"), format!("{{ storeFile {store}, storePassword {}, keyAlias {}, keyPassword {} }}", var("STORE_PASSWORD"), var("KEY_ALIAS"), var("KEY_PASSWORD"))));
-                        note(format!("the key {s} needs its passwords from the environment; its entry in `signing` says under which names"));
-                    }
+                    if s != "debug" { keys.insert(s); }
                 }
             }
             if x["resValues"].as_object().is_some_and(|o| !o.is_empty()) {
                 note(format!("build type {name} has resValues; write them by hand"));
             }
+        }
+
+        for s in keys {
+            let var = |what: &str| format!("{{ env {} }}", quote(&format!("{}_{what}", s.to_uppercase())));
+            let store = text(&a["keys"], &s).map_or_else(|| var("STORE_FILE"), |p| quote(&in_module(&p)));
+            f.push(Fact::one(format!("signing[{s}]"), format!("{{ storeFile {store}, storePassword {}, keyAlias {}, keyPassword {} }}", var("STORE_PASSWORD"), var("KEY_ALIAS"), var("KEY_PASSWORD"))));
+            note(format!("the key {s} needs its passwords from the environment; its entry in `signing` says under which names"));
         }
 
         // Dependencies.
@@ -829,6 +851,11 @@ impl Names<'_> {
 
         // What goes into the APK.
         let p = &a["packaging"];
+        if kind == "androidApplication" {
+            for (name, path) in [("noCompress", "noCompress"), ("locales", "locales"), ("abiFilters", "nativeLibraries.abiFilters")] {
+                f.extend(list(p, name).filter_map(Json::as_str).map(|x| Fact::of(format!("packaging.{path}"), quote(x))));
+            }
+        }
         for (key, to, own) in [("excludes", "exclude", &EXCLUDES[..]), ("pickFirsts", "pickFirst", &[]), ("merges", "merge", &MERGES)] {
             let more = list(p, key).filter_map(Json::as_str).filter(|x| !own.contains(x));
             f.extend(more.map(|x| Fact::of(format!("packaging.resources.{to}"), quote(x))));

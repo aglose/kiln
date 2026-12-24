@@ -40,7 +40,7 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
     for (c, d) in more { by.entry(c).or_default().0.push(d); } by.into_values().flat_map(|(a, b)| a.into_iter().chain(b)).collect()
 }
 fn side(name: &str, usage: &str, deps: Vec<Dep>) -> Side { let own = !usage.is_empty(); Side { name: name.into(), attributes: if own { vec![(USAGE.into(), usage.into())] } else { vec![] }, capabilities: vec![], deps, files: if own { Files::Listed(vec![("module.jar".into(), "module.jar".into(), None)]) } else { Files::None }, elsewhere: false, exclude: vec![] } }
-const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::CompileOnly];
+const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::CompileOnly, Bucket::CompileOnlyApi];
 const RUNTIME: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::RuntimeOnly];
 /// Files a module names itself, as they stand in `kiln.lock`.
 fn own<'a>(m: &'a Module, v: &'a Variant, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a { m.dependencies_in(Scope::Main, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| if let On::File(f) = &d.on { Some(format!("./{}/{f}", m.dir)) } else { None }) }
@@ -92,7 +92,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         let measured = |m: &Module, v: &Variant| agent(m, &v.build_type).filter(|_| m.kind == ModuleKind::AndroidApplication).map(|x| (format!("{}RuntimeClasspath", v.name), Dep { group: "org.jacoco".into(), name: "org.jacoco.agent".into(), version: Want::of(&x), force: true, files: vec![Named { name: "org.jacoco.agent".into(), extension: "jar".into(), kind: "jar".into(), classifier: Some("runtime".into()) }], ..Default::default() }));
         // Kotlin's plugin adds this to the class paths themselves. What a module has for others at run time is made of its class path for running, that for compiling is not.
         let parcelize = |m: &Module, v: &Variant, kind: &str| m.features.parcelize.then(|| (format!("{}{}{kind}Classpath", v.name, if m.tests.is_some() { "UnitTest" } else { "" }), Dep { group: "org.jetbrains.kotlin".into(), name: "kotlin-parcelize-runtime".into(), version: Want::of(&p.kotlin_version), ..Default::default() }));
-        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api], None)), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, measured(m, v).into_iter().chain(parcelize(m, v, "Runtime"))))] }))).collect());
+        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api, Bucket::CompileOnlyApi], None)), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, measured(m, v).into_iter().chain(parcelize(m, v, "Runtime"))))] }))).collect());
         own_files.push(used.iter().map(|(n, (m, v))| (n.to_string(), own(m, v, RUNTIME).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect());
         for (m, v) in used.values() {
             let id = |k: &str| crate::lock::key(k, &m.path, &v.name); let m: &Module = m; let on = |b: &[Bucket]| m.dependencies.iter().filter(|d| d.scope == Scope::Main && b.contains(&d.bucket)).collect::<Vec<_>>();
@@ -187,6 +187,19 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("runtime ") && j.m.tests.is_none() { l.lists.insert(j.key.clone(), list); }
     }
     for (app, variant) in devices { crate::instrument::split(&mut l, app, variant)?; }
+    // Bundle dependency metadata uses positions among the external runtime
+    // artifacts. Flatten project modules and platforms, keeping actual edges.
+    for (j, items) in jobs.iter().zip(&got) {
+        let Some(v) = j.key.strip_prefix(&format!("runtime {} ", j.m.path)) else { continue };
+        if j.m.tests.is_some() || j.m.kind != ModuleKind::AndroidApplication { continue; }
+        let indexes: HashMap<_,_> = l.list(&j.key).iter().filter(|n| !n.starts_with([':', '.']))
+            .enumerate().map(|(i, n)| (n, i)).collect();
+        let positions: Vec<_> = items.iter().map(|item| {
+            names.get(&(name(item), item.files.clone())).and_then(|n| indexes.get(n)).copied()
+        }).collect();
+        let edges = bundle_edges(&positions, |i| &items[i].deps, items.iter().position(|i| i.root));
+        l.lists.insert(crate::lock::key("dependencies", &j.m.path, v), edges);
+    }
     // An application that shows the licences of its libraries to its users: what the libraries say about them.
     for (j, items) in jobs.iter().zip(&got) {
         let Some(v) = j.key.strip_prefix(&format!("runtime {} ", j.m.path)) else { continue }; if !j.m.features.oss_licenses || j.m.kind != ModuleKind::AndroidApplication || !crate::lock::for_users(j.m, v) { continue; }
@@ -195,6 +208,34 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     }
     l.tools(p, repos, store)?; l.note(p); Ok(l)
 }
+fn bundle_edges<'a>(positions: &[Option<usize>], deps: impl Fn(usize) -> &'a [usize], root: Option<usize>) -> Vec<String> {
+    let mut by_parent = BTreeMap::<Option<usize>, BTreeSet<usize>>::new();
+    by_parent.entry(None).or_default();
+    for (i, &parent) in positions.iter().enumerate() {
+        if parent.is_none() && Some(i) != root { continue; }
+        let mut more = deps(i).to_vec();
+        let mut seen = HashSet::new();
+        while let Some(child) = more.pop() {
+            if !seen.insert(child) { continue; }
+            if let Some(n) = positions[child] {
+                if Some(n) != parent { by_parent.entry(parent).or_default().insert(n); }
+            } else { more.extend_from_slice(deps(child)); }
+        }
+    }
+    by_parent.into_iter().map(|(parent, children)| {
+        let mut row = parent.map_or_else(|| "base".into(), |n| n.to_string());
+        for child in children { row.push(' '); row.push_str(&child.to_string()); }
+        row
+    }).collect()
+}
+
+#[test]
+fn bundle_preserves_edges_through_project_modules_and_cycles() {
+    let deps = [vec![1,2], vec![2,3], vec![4], vec![1,4], vec![2]];
+    assert_eq!(bundle_edges(&[None,None,Some(0),None,Some(1)], |i| &deps[i], Some(0)),
+        ["base 0 1", "0 1", "1 0"]);
+}
+
 /// Where in the build files the dependency stands that an error is about.
 fn place(e: &str, j: &Job) -> Option<String> {
     j.on.iter().find_map(|d| match &d.on { On::Library(l) | On::Platform(l) if e.strip_prefix(&format!("{}:{}", l.group, l.name)).is_some_and(|r| r.starts_with([':', ' ', ','])) => Some(format!("{}:{}:1", d.from.file, d.from.line)), _ => None })

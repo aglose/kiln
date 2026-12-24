@@ -55,7 +55,7 @@ impl Proto {
 }
 
 /// `BundleConfig.pb`: how the store makes APKs.
-pub fn config(splits: &Splits, compress_native: bool) -> Vec<u8> {
+pub fn config(splits: &Splits, compress_native: bool, no_compress: &[String]) -> Vec<u8> {
     let mut dimensions = Proto::default();
     for (id, on) in [(1, splits.abi), (2, splits.density), (3, splits.language)] {
         if let Some(on) = on {
@@ -66,7 +66,7 @@ pub fn config(splits: &Splits, compress_native: bool) -> Vec<u8> {
     let archive = Proto::default().number(1, splits.archive.unwrap_or(true) as u64);
     let optimizations = Proto::default().bytes(1, &dimensions.0).bytes(2, &native.0).bytes(6, &archive.0);
     let glob = |e: &str| e.chars().fold("**".to_string(), |s, c| if c.is_ascii_alphabetic() { format!("{s}[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()) } else { s + &c.to_string() });
-    let globs: BTreeSet<String> = NO_COMPRESS.iter().map(|e| glob(e)).collect();
+    let globs: BTreeSet<String> = NO_COMPRESS.iter().map(|e| glob(e)).chain(no_compress.iter().map(|e| glob(e))).collect();
     let compression = globs.iter().fold(Proto::default(), |p, g| p.bytes(1, g.as_bytes()));
     Proto::default().bytes(1, &Proto::default().bytes(2, BUNDLETOOL.as_bytes()).0).bytes(2, &optimizations.0).bytes(3, &compression.0).0
 }
@@ -82,7 +82,7 @@ pub struct Library<'a> {
 }
 
 /// `dependencies.pb`: the libraries in the application, by which a store warns of versions with known faults.
-pub fn libraries(all: &[Library], repositories: &[&str]) -> Vec<u8> {
+pub fn libraries(all: &[Library], repositories: &[&str], base: &[usize], dependencies: &[(usize, Vec<usize>)]) -> Vec<u8> {
     let mut out = Proto::default();
     for l in all {
         let mut p = Proto::default().bytes(1, &Proto::default().bytes(1, l.group.as_bytes()).bytes(2, l.name.as_bytes()).bytes(5, l.version.as_bytes()).0);
@@ -95,9 +95,17 @@ pub fn libraries(all: &[Library], repositories: &[&str]) -> Vec<u8> {
         }
         out = out.bytes(1, &p.0);
     }
-    let mut numbers = Proto::default();
-    (0..all.len()).for_each(|i| numbers.varint(i as u64));
-    out = out.bytes(3, &Proto::default().bytes(1, b"base").bytes(2, &numbers.0).0);
+    let packed = |indices: &[usize]| {
+        let mut numbers = Proto::default();
+        for &i in indices { numbers.varint(i as u64); }
+        numbers.0
+    };
+    for (index, children) in dependencies {
+        out = out.bytes(2, &Proto::default().number(1, *index as u64).bytes(2, &packed(children)).0);
+    }
+    let mut module = Proto::default().bytes(1, b"base");
+    if !base.is_empty() { module = module.bytes(2, &packed(base)); }
+    out = out.bytes(3, &module.0);
     repositories.iter().fold(out, |p, r| p.bytes(4, &Proto::default().bytes(1, &Proto::default().bytes(1, r.as_bytes()).0).0)).0
 }
 
@@ -175,8 +183,8 @@ fn pack(name: &str, data: &[u8]) -> Result<Packed> {
     Ok(Packed { name: name.into(), data: out, crc: crc32fast::hash(data), size: data.len() as u32, sum: base64(&Sha256::digest(data)) })
 }
 
-/// Writes the bundle, signed. `alias`: the name of the key, after which the files of the signature are named.
-pub fn write(out: &Path, mut entries: Vec<Entry>, signer: &Signer, alias: &str, threads: usize) -> Result<()> {
+/// Writes a bundle, optionally signing it with a key and its alias.
+pub fn write(out: &Path, mut entries: Vec<Entry>, signing: Option<(&Signer, &str)>, threads: usize) -> Result<()> {
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     if let Some(w) = entries.windows(2).find(|w| w[0].name == w[1].name) {
         return Err(Error::new(format!("{} would be in the bundle twice", w[0].name)));
@@ -185,18 +193,20 @@ pub fn write(out: &Path, mut entries: Vec<Entry>, signer: &Signer, alias: &str, 
         return Err(Error::new(format!("a bundle with {} files needs zip64, which is not supported", entries.len())));
     }
     let mut all = crate::par_map(&entries, threads, |e| pack(&e.name, &e.source.read()?))?;
-    let mut manifest = String::from("Manifest-Version: 1.0\r\nCreated-By: Kiln\r\n\r\n");
-    let mut sections = String::new();
-    for p in &all {
-        let part = section(&p.name, &p.sum);
-        sections += &section(&p.name, &base64(&Sha256::digest(&part)));
-        manifest += &part;
-    }
-    let sf = format!("Signature-Version: 1.0\r\nCreated-By: Kiln\r\nSHA-256-Digest-Manifest: {}\r\n\r\n{sections}", base64(&Sha256::digest(&manifest)));
-    let name: String = alias.to_uppercase().chars().take(8).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    let signature = signer.pkcs7(sf.as_bytes())?;
-    // Java wants the manifest first.
-    let mut first = vec![pack("META-INF/MANIFEST.MF", manifest.as_bytes())?, pack(&format!("META-INF/{name}.SF"), sf.as_bytes())?, pack(&format!("META-INF/{name}.RSA"), &signature)?];
+    let mut first = if let Some((signer, alias)) = signing {
+        let mut manifest = String::from("Manifest-Version: 1.0\r\nCreated-By: Kiln\r\n\r\n");
+        let mut sections = String::new();
+        for p in &all {
+            let part = section(&p.name, &p.sum);
+            sections += &section(&p.name, &base64(&Sha256::digest(&part)));
+            manifest += &part;
+        }
+        let sf = format!("Signature-Version: 1.0\r\nCreated-By: Kiln\r\nSHA-256-Digest-Manifest: {}\r\n\r\n{sections}", base64(&Sha256::digest(&manifest)));
+        let name: String = alias.to_uppercase().chars().take(8).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let signature = signer.pkcs7(sf.as_bytes())?;
+        // Java wants the manifest first.
+        vec![pack("META-INF/MANIFEST.MF", manifest.as_bytes())?, pack(&format!("META-INF/{name}.SF"), sf.as_bytes())?, pack(&format!("META-INF/{name}.RSA"), &signature)?]
+    } else { vec![] };
     first.append(&mut all);
 
     let temp = crate::temp_beside(out);
@@ -269,8 +279,8 @@ mod tests {
 
     #[test]
     fn splits_that_are_turned_off() {
-        let on = config(&Splits::default(), false);
-        let off = config(&Splits { language: Some(false), ..Splits::default() }, false);
+        let on = config(&Splits::default(), false, &[]);
+        let off = config(&Splits { language: Some(false), ..Splits::default() }, false, &[]);
         assert_eq!(off.len(), on.len() + 6);
         assert!(off.windows(6).any(|w| w == [0x0a, 4, 8, 3, 16, 1]));
     }

@@ -370,7 +370,7 @@ fn run(model: &Path, aapt2_jar: &Path, android_jar: &Path, gradle_apk: &Path, ke
     std::thread::sleep(std::time::Duration::from_millis(100)); // files written just now are never reused
     let signer = sign::debug_signer(keystore)?;
     let (ours, state) = (out.join("app.apk"), out.join("app.apk.state"));
-    let options = apk::Options { signer: &signer, min_sdk: 24, level: apk::DEBUG_LEVEL, threads: THREADS, state: Some(&state) };
+    let options = apk::Options { signer: Some(&signer), min_sdk: 24, level: apk::DEBUG_LEVEL, threads: THREADS, state: Some(&state) };
     let t = Instant::now();
     let r = apk::write(&ours, entries.clone(), &options)?;
     println!("wrote the APK in {:?}: {r:?}", t.elapsed());
@@ -404,7 +404,7 @@ fn run(model: &Path, aapt2_jar: &Path, android_jar: &Path, gradle_apk: &Path, ke
     apk::write(&fresh, changed, &apk::Options { state: None, ..options })?;
     let same = io(&ours, std::fs::read(&ours))? == io(&fresh, std::fs::read(&fresh))?;
     println!("the incremental APK is {} the one written from scratch", if same { "byte for byte" } else { "NOT" });
-    let options = apk::Options { signer: &signer, min_sdk: 24, level: apk::DEBUG_LEVEL, threads: THREADS, state: Some(&state) };
+    let options = apk::Options { signer: Some(&signer), min_sdk: 24, level: apk::DEBUG_LEVEL, threads: THREADS, state: Some(&state) };
     let r = apk::write(&ours, entries, &options)?;
     println!("back to the original: {r:?}");
     Ok(())
