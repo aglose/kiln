@@ -21,7 +21,11 @@ def launch(serial, apk):
         raise RuntimeError("Failed to install DuckDuckGo")
     output = adb("shell", "am", "start", "-W", "-a", "android.intent.action.MAIN",
                  "-c", "android.intent.category.LAUNCHER", "-n", LAUNCHER)
-    if "Status: ok" not in output.splitlines():
+    # Android can reach the activity but time out waiting for its first
+    # draw on a cold emulator. Still require it to resume below.
+    lines = output.splitlines()
+    late = "Status: timeout" in lines and f"Activity: {ONBOARDING}" in lines
+    if "Status: ok" not in lines and not late:
         raise RuntimeError(output)
     deadline = time.monotonic() + 90
     while True:
