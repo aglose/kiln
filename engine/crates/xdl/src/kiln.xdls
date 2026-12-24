@@ -203,6 +203,8 @@ record DeviceTests {
   runner: String?
   /// Switches the animations of the system off while they run.
   animationsDisabled: Bool = false
+  /// Apps that are installed next to the tests, such as `androidx.test:orchestrator`.
+  helpers: [Notation]?
   /// Emulators that Kiln starts for the tests, by name.
   managedDevices: [String: ManagedDevice]?
 }
@@ -230,10 +232,26 @@ trait Module {
   dependencies: Dependencies?
   /// What only the tests use.
   testDependencies: TestDependencies?
+  /// More folders with sources, besides `src/<name>/kotlin` and its like, by the name of the source set, such as `main`.
+  sources: [String: Sources]?
   /// How the tests run.
   testing: Testing?
   /// How Android Lint checks the code.
   lint: Lint?
+}
+
+/// Folders, named from the folder of the module.
+record Sources {
+  /// Kotlin and Java.
+  kotlin: [String]?
+  /// Files that the program reads as resources of Java.
+  resources: [String]?
+  /// Files of the app as they are.
+  assets: [String]?
+  /// Folders such as `values` and `layout`.
+  res: [String]?
+  /// Finished native libraries, in a folder for each kind of processor.
+  jniLibs: [String]?
 }
 
 record Kotlin {
@@ -254,6 +272,8 @@ record Lint {
   checkDependencies: Bool = false
   /// Checks that are not run.
   disable: [String]?
+  /// More checks: modules or libraries that hold them.
+  checks: [Notation]?
   /// The module with lint checks that this library brings to those who use it.
   publish: Symbol?
 }
@@ -273,6 +293,8 @@ trait Android {
   /// Constants in the class `BuildConfig`, which exists when this is written.
   /// Text, whole numbers and booleans have their own type; for others say it: `{ type "long", value "3L" }`.
   buildConfig: [String: BuildConfigValue]?
+  /// What stands in the manifest for `${name}`.
+  manifestPlaceholders: [String: Text]?
   /// Versions of the app that differ in content, by name. Modules must agree on the names in a dimension.
   flavors: [String: Flavor]?
   /// `debug` and `release` always exist; more can be added.
@@ -321,6 +343,8 @@ record Flavor {
   minSdk: Int?
   /// More constants for `BuildConfig`, or other values for those of the module.
   buildConfig: [String: BuildConfigValue]?
+  /// More of them, or other values for those of the module.
+  manifestPlaceholders: [String: Text]?
   /// What only its code uses.
   dependencies: Dependencies?
   /// What only its tests use.
@@ -346,6 +370,8 @@ record BuildType {
   signing: Symbol?
   /// More constants for `BuildConfig`, or other values for those of the module.
   buildConfig: [String: BuildConfigValue]?
+  /// More placeholders for the manifest, or other values for those of the module.
+  manifestPlaceholders: [String: Text]?
   /// Which build type to take from modules that do not have this one, best first.
   fallbacks: [Symbol]?
   /// What only its code uses.
@@ -374,6 +400,13 @@ record Packaging {
   resources: PackagedFiles?
   /// The files `*.so`.
   nativeLibraries: PackagedLibraries?
+  /// The compiled classes.
+  dex: PackagedDex?
+}
+
+record PackagedDex {
+  /// Compresses them in the APK. If not said, this is done only for an app that runs on Android 8.1 or older, because newer versions read them straight from the APK.
+  compressed: Bool?
 }
 
 record PackagedFiles {
@@ -491,6 +524,52 @@ extension Room with Feature for Module {
 /// kotlinx.serialization: the compiler plugin for `@Serializable`.
 extension KotlinSerialization with Feature for Module {
   kotlinSerialization {
+  }
+}
+
+/// `@Parcelize`: Kotlin writes the code that Android needs to pass an object on.
+extension Parcelize with Feature for Android {
+  parcelize {
+  }
+}
+
+/// A class for each layout, with a field for each view that has an id.
+extension ViewBinding with Feature for Android {
+  viewBinding {
+    /// The version of the library `androidx.databinding:viewbinding`.
+    version: Version?
+  }
+}
+
+/// C and C++, built by CMake with the Android NDK.
+extension NativeCode with Feature for Android {
+  nativeCode {
+    /// The file that tells CMake what to build.
+    cmake: String = "CMakeLists.txt"
+    /// The version of the NDK, a folder in `ndk` of the Android SDK.
+    ndk: String
+    /// The version of CMake, a folder in `cmake` of the Android SDK.
+    cmakeVersion: String = "3.22.1"
+    /// The kinds of processors, such as "arm64-v8a". Without it, those that the NDK has by default.
+    abis: [String]?
+    /// More arguments for CMake, such as "-DANDROID_STL=c++_shared".
+    arguments: [String]?
+    /// Flags for C.
+    cFlags: [String]?
+    /// Flags for C++.
+    cppFlags: [String]?
+    /// Which targets to build. Without it, all.
+    targets: [String]?
+  }
+}
+
+/// Dependency injection with Metro, a plugin for the Kotlin compiler.
+extension Metro with Feature for Module {
+  metro {
+    /// The version of the plugin and of its library.
+    version: Version
+    /// What the plugin is told in its own words, such as `"interop-include-javax-annotations": "true"`.
+    options: [String: String]?
   }
 }
 

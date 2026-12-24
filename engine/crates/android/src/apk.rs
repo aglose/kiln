@@ -59,7 +59,7 @@ pub fn linked_resources(path: &Path) -> Result<Vec<Entry>> {
 
 /// The dex files of some folders as classes.dex, classes2.dex, … in the order of the folders and, within one,
 /// of their numbers. They are numbered anew, because Android stops loading at the first number that is missing.
-pub fn dex_files(dirs: &[PathBuf]) -> Result<Vec<Entry>> {
+pub fn dex_files(dirs: &[PathBuf], stored: bool) -> Result<Vec<Entry>> {
     let mut out = Vec::new();
     for dir in dirs {
         let mut here: Vec<(u32, PathBuf)> = Vec::new();
@@ -70,7 +70,7 @@ pub fn dex_files(dirs: &[PathBuf]) -> Result<Vec<Entry>> {
         }
         here.sort();
         for (_, path) in here {
-            out.push(Entry { name: dex_name(out.len() as u32 + 1), source: Source::File(path), stored: false });
+            out.push(Entry { name: dex_name(out.len() as u32 + 1), source: Source::File(path), stored });
         }
     }
     Ok(out)

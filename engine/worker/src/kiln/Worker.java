@@ -41,6 +41,11 @@ public final class Worker {
             return new URLClassLoader(u, parent);
         });
     }
+    static final Map<List<String>, String> MARKS = new HashMap<>();
+    /** Files that may change under the same name, such as class folders of the project: `mark` stands for their content. */
+    static URLClassLoader loader(List<String> jars, String mark, ClassLoader parent) {
+        synchronized (MARKS) { var old = MARKS.put(List.copyOf(jars), mark); if (old != null && !old.equals(mark)) LOADERS.remove(jars); return loader(jars, parent); }
+    }
     static String esc(String s) { return s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t"); }
     static String unesc(String s) {
         if (s.indexOf('\\') < 0) return s;

@@ -37,9 +37,15 @@ pub fn import(model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<(
         // Files of somebody else are not overwritten; the project's own comes last, since with it the move counts as made.
         if let Some((f, _)) = done.files.iter().find(|(f, _)| root.join(f).exists()) { return Err(format!("{f} is there already, but no {FILE} at the top; move it away and try again")); }
         for (f, t) in done.files.iter().rev() { files::write(&root.join(f), t.as_bytes())?; }
-        say(format!("wrote {} build files, all named {FILE}", done.files.len())); if !done.notes.is_empty() { say(format!("Worth a look:\n{}", list(&done.notes))); }
+        say(format!("wrote {} build files, all named {FILE}", done.files.len())); if !done.notes.is_empty() { say(format!("Worth a look:\n{}", list(&together(&done.notes)))); }
     }
     compare(&root, &m, accept, how, out)
+}
+/// What is the same in many modules is said once: `:a, :b and 5 more: text`.
+fn together(l: &[String]) -> Vec<String> {
+    let mut by: Vec<(&str, Vec<&str>)> = vec![]; let mut out = vec![];
+    for n in l { match n.split_once(": ").filter(|(m, _)| m.starts_with(':') && !m.contains(' ')) { Some((m, t)) => match by.iter_mut().find(|b| b.0 == t) { Some(b) => b.1.push(m), None => by.push((t, vec![m])) }, None => out.push(n.clone()) } }
+    let mut said: Vec<String> = by.into_iter().map(|(t, m)| { let more = if m.len() > 4 { m.len() - 3 } else { 0 }; format!("{}{}: {t}", m[..m.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }).collect(); said.append(&mut out); said
 }
 fn list(l: &[String]) -> String { l.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n") }
 

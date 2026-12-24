@@ -89,10 +89,27 @@ pub struct Module {
     pub processor_options: Vec<(String, String)>,
     /// Everything in effect: written here, from defaults and presets, and from the features.
     pub dependencies: Vec<Dependency>,
+    /// By the name of the source set.
+    pub sources: Vec<(String, Folders)>,
     pub testing: Testing,
     pub lint: Lint,
     pub android: Option<Android>,
     pub features: Features,
+}
+
+/// Folders with sources outside `src`, relative to the module, as pairs of the kind and the folder.
+pub type Folders = Vec<(&'static str, String)>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NativeCode {
+    pub cmake: String,
+    pub ndk: String,
+    pub cmake_version: String,
+    pub abis: Vec<String>,
+    pub arguments: Vec<String>,
+    pub c_flags: Vec<String>,
+    pub cpp_flags: Vec<String>,
+    pub targets: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -108,6 +125,7 @@ pub struct Lint {
     pub sarif_report: bool,
     pub check_dependencies: bool,
     pub disable: Vec<String>,
+    pub checks: Vec<On>,
     /// The module whose checks go into this library.
     pub publish: Option<String>,
 }
@@ -123,6 +141,7 @@ pub struct Testing {
     pub runner: Option<String>,
     pub animations_disabled: bool,
     pub managed_devices: Vec<ManagedDevice>,
+    pub helpers: Vec<On>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +159,7 @@ pub struct Android {
     pub min_sdk: i64,
     pub target_sdk: Option<i64>,
     pub desugaring: Option<Library>,
+    pub placeholders: Vec<Placeholder>,
     /// None: no class `BuildConfig`.
     pub build_config: Option<Vec<Constant>>,
     /// In the order of the file; the first of a dimension is what a command picks when it does not say.
@@ -162,6 +182,9 @@ pub struct Android {
     pub tested_app: Option<String>,
     pub self_instrumenting: bool,
 }
+
+/// What stands in a manifest for `${name}`.
+pub type Placeholder = (String, Given<String>);
 
 #[derive(Debug, Clone)]
 pub struct Constant {
@@ -187,6 +210,7 @@ pub struct Flavor {
     pub version_name_suffix: Option<String>,
     pub min_sdk: Option<i64>,
     pub build_config: Vec<Constant>,
+    pub placeholders: Vec<Placeholder>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -201,6 +225,7 @@ pub struct BuildType {
     /// A name in `Android::signing`, or `debug`.
     pub signing: Option<String>,
     pub build_config: Vec<Constant>,
+    pub placeholders: Vec<Placeholder>,
     pub fallbacks: Vec<String>,
 }
 
@@ -229,6 +254,8 @@ pub struct Packaging {
     pub native_excludes: Vec<String>,
     pub native_pick_first: Vec<String>,
     pub compress_native: bool,
+    /// Not said: compressed if the app runs on Android 8.1 or older.
+    pub compress_dex: Option<bool>,
 }
 
 /// `None`: what is usual.
@@ -247,6 +274,11 @@ pub struct Features {
     pub hilt: Option<Hilt>,
     pub room: Option<Room>,
     pub kotlin_serialization: bool,
+    pub parcelize: bool,
+    /// The version of its library.
+    pub view_binding: Option<String>,
+    pub metro: Option<Metro>,
+    pub native_code: Option<NativeCode>,
     pub protobuf: Option<Protobuf>,
     pub google_services: bool,
     pub firebase_performance: bool,
@@ -256,6 +288,9 @@ pub struct Features {
     pub coverage: Option<Coverage>,
     pub roborazzi: bool,
 }
+
+/// The version of the Android plugin whose behaviour Kiln follows.
+pub const ANDROID_PLUGIN: &str = "9.3.2";
 
 #[derive(Clone, Debug)]
 pub struct Compose {
@@ -268,6 +303,33 @@ pub struct Compose {
 #[derive(Clone, Debug)]
 pub struct Hilt {
     pub aggregate: bool,
+}
+
+/// Its plugin for Gradle adds the library to every variant by the name of the variant, which decides the order of a class path.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Metro {
+    pub version: String,
+    pub options: Vec<(String, String)>,
+}
+
+impl Metro {
+    pub const PLUGIN: &'static str = "dev.zacsweers.metro.compiler";
+    /// What Metro's own plugin for Gradle tells the compiler when a script says nothing, where it is not what the compiler does anyway.
+    const SAID: [(&'static str, &'static str); 4] = [("enabled", "true"), ("generate-classes-in-ir", "true"), ("enable-private-provider-properties", "true"), ("plugin-order-set", "true")];
+    /// The options for the compiler.
+    pub fn told(&self) -> impl Iterator<Item = (&str, &str)> {
+        let own = self.options.iter().map(|(k, v)| (k.as_str(), v.as_str()));
+        Metro::SAID.into_iter().filter(|s| !self.options.iter().any(|o| o.0 == s.0)).chain(own)
+    }
+    /// It comes before the plugins that use what it makes.
+    pub fn order() -> [String; 2] {
+        ["androidx.compose.compiler.plugins.kotlin", "org.jetbrains.kotlinx.serialization"].map(|p| format!("-Xcompiler-plugin-order={}>{p}", Metro::PLUGIN))
+    }
+    /// Whether an option only says what goes without saying.
+    pub fn usual(name: &str, value: &str) -> bool {
+        const ALSO: &str = "max-ir-errors-count=20 debug=false generate-assisted-factories=false generate-contribution-hints=true statements-per-init-fun=25 enable-graph-sharding=true keys-per-graph-shard=2000 enable-switching-providers=false optional-binding-behavior=DEFAULT diagnostics-render-mode=PLAIN public-scoped-provider-severity=NONE non-public-contribution-severity=NONE warn-on-inject-annotation-placement=true interop-annotations-named-arg-severity=NONE unused-graph-inputs-severity=WARN derived-binding-overlap-severity=NONE enable-top-level-function-injection=false contributes-as-inject=true enable-klib-params-check=false patch-klib-params=true force-enable-fir-in-ide=false compiler-version= compiler-version-aliases= enable-function-providers=true enable-suspend-providers=false enable-derived-bindings=false desugared-provider-severity=WARN generate-contribution-providers=false enable-circuit-codegen=false enable-runtime-tracing=false enable-dagger-runtime-interop=false enable-kclass-to-class-interop=false interop-include-javax-annotations=false interop-include-jakarta-annotations=false interop-include-dagger-annotations=false interop-include-kotlin-inject-annotations=false interop-include-anvil-annotations=false interop-include-kotlin-inject-anvil-annotations=false enable-dagger-anvil-interop=false interop-include-guice-annotations=false enable-guice-runtime-interop=false interop-include-hilt-annotations=false";
+        Metro::SAID.contains(&(name, value)) || ALSO.split(' ').any(|o| o.split_once('=') == Some((name, value)))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -441,7 +503,7 @@ impl Module {
             Scope::Device => false,
         });
         // Of the features only those that change how code is compiled.
-        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(), ..Default::default() };
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(), ..Default::default() };
         if let Some(a) = &mut m.android {
             a.namespace.push_str(".test");
             a.build_config = None;
@@ -989,6 +1051,10 @@ impl<'e, 'a> Build<'e, 'a> {
         }
     }
 
+    fn notations(&mut self, r: See<'e, 'a>, name: &str) -> Vec<On> {
+        self.items(r, name).into_iter().filter_map(|i| if let Val::One(v) = &i.val { Some((v, i.at)) } else { None }).flat_map(|(v, at)| self.notation(v, at)).collect()
+    }
+
     fn library(&mut self, r: See<'e, 'a>, name: &str) -> Option<Library> {
         let i = self.get(r, name)?;
         let found = match &i.val {
@@ -1106,6 +1172,21 @@ impl<'e, 'a> Build<'e, 'a> {
             let from = self.at(Origin { by: By::File, pos: self.doc.blocks[0].span.start });
             deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, exclude: vec![], transitive: true, from, via: Some("kotlin") });
         }
+        let features = self.features(rec, types.as_deref());
+        let mut bring = |via: &'static str, bucket, group: &str, name: &str, version: &str, at: &'e Rec<'a>| {
+            let mut from = self.at(at.at);
+            from.order = order(at.at);
+            let on = On::Library(Library { group: group.into(), name: name.into(), version: Some(version.into()) });
+            if self.flag(See(at), "addLibraries") && !deps.iter().any(|d| (d.scope, d.bucket, &d.on) == (Scope::Main, bucket, &on)) {
+                deps.push(Dependency { scope: Scope::Main, bucket, only: None, on, exclude: vec![], transitive: true, from, via: Some(via) });
+            }
+        };
+        if let (Some(v), Some(x)) = (&features.view_binding, rec.ext(self.e.s, "viewBinding")) {
+            bring("viewBinding", Bucket::Api, "androidx.databinding", "viewbinding", v, x);
+        }
+        if let (Some(m), Some(x)) = (&features.metro, rec.ext(self.e.s, "metro")) {
+            bring("metro", Bucket::Implementation, "dev.zacsweers.metro", "runtime", &m.version, x);
+        }
         if kind == ModuleKind::JvmLibrary {
             let item = ["testing", "testDependencies"].into_iter().find_map(|p| self.rec(r, p).and_then(|t| self.get(t, "device")));
             if let Some(i) = item {
@@ -1123,6 +1204,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 sarif_report: self.flag(l, "sarifReport"),
                 check_dependencies: self.flag(l, "checkDependencies"),
                 disable: self.texts(l, "disable"),
+                checks: self.notations(l, "checks"),
                 publish: self.module_in(l, "publish"),
             },
             None => Lint::default(),
@@ -1138,10 +1220,11 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin,
             processor_options: self.map(r, "processorOptions").filter_map(|(k, v)| Some((k, text_of(v)?))).collect(),
             dependencies: deps,
+            sources: self.map(r, "sources").filter_map(|(k, i)| if let Val::Rec(x) = &i.val { Some((k, See(x))) } else { None }).map(|(k, x)| (k, ["kotlin", "resources", "assets", "res", "jniLibs"].into_iter().flat_map(|w| self.texts(x, w).into_iter().map(move |d| (w, d))).collect())).collect(),
             testing: self.testing(r),
             lint,
             android,
-            features: self.features(rec, types.as_deref()),
+            features,
         }
     }
 
@@ -1158,6 +1241,7 @@ impl<'e, 'a> Build<'e, 'a> {
         }
         if let Some(d) = self.rec(r, "device") {
             t.runner = self.text(d, "runner");
+            t.helpers = self.notations(d, "helpers");
             t.animations_disabled = self.flag(d, "animationsDisabled");
             for (name, i) in self.map(d, "managedDevices") {
                 let Val::Rec(m) = &i.val else { continue };
@@ -1171,6 +1255,10 @@ impl<'e, 'a> Build<'e, 'a> {
             }
         }
         t
+    }
+
+    fn placeholders(&mut self, r: See<'e, 'a>) -> Vec<Placeholder> {
+        self.map(r, "manifestPlaceholders").filter_map(|(name, i)| Some((name, match &i.val { Val::One(_) => Given::Here(text_of(i)?), _ => Given::From(self.source(i)?) }))).collect()
     }
 
     fn constants(&mut self, r: See<'e, 'a>) -> Vec<Constant> {
@@ -1213,6 +1301,7 @@ impl<'e, 'a> Build<'e, 'a> {
             min_sdk: self.int(r, "minSdk").unwrap_or_default(),
             target_sdk: self.int(r, "targetSdk"),
             desugaring: self.desugaring(r),
+            placeholders: self.placeholders(r),
             build_config: self.get(r, "buildConfig").is_some().then(|| self.constants(r)),
             ..Android::default()
         };
@@ -1230,6 +1319,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 version_name_suffix: self.text(f, "versionNameSuffix"),
                 min_sdk: self.int(f, "minSdk"),
                 build_config: self.constants(f),
+                placeholders: self.placeholders(f),
                 name,
             });
         }
@@ -1249,6 +1339,12 @@ impl<'e, 'a> Build<'e, 'a> {
                 a.packaging.native_excludes = self.texts(x, "exclude");
                 a.packaging.native_pick_first = self.texts(x, "pickFirst");
                 a.packaging.compress_native = self.flag(x, "compressed");
+            }
+            if let Some(x) = self.rec(p, "dex") {
+                a.packaging.compress_dex = match self.one(x, "compressed") {
+                    Some(Kind::Bool(b)) => Some(*b),
+                    _ => None,
+                };
             }
         }
         if let Some(b) = self.rec(r, "bundle") {
@@ -1343,6 +1439,10 @@ impl<'e, 'a> Build<'e, 'a> {
                     if self.get(x, "fallbacks").is_some() {
                         b.fallbacks = self.texts(x, "fallbacks");
                     }
+                    for p in self.placeholders(x) {
+                        b.placeholders.retain(|o| o.0 != p.0);
+                        b.placeholders.push(p);
+                    }
                     for c in self.constants(x) {
                         b.build_config.retain(|o| o.name != c.name);
                         b.build_config.push(c);
@@ -1390,6 +1490,19 @@ impl<'e, 'a> Build<'e, 'a> {
             hilt: on("hilt").map(|x| Hilt { aggregate: &*s.scopes[x.0.scope].name == "HiltAndroid" && self.flag(x, "aggregate") }),
             room: on("room").map(|x| Room { schema_directory: self.text(x, "schemaDirectory"), generate_kotlin: self.flag(x, "generateKotlin") }),
             kotlin_serialization: on("kotlinSerialization").is_some(),
+            parcelize: on("parcelize").is_some(),
+            view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| ANDROID_PLUGIN.into())),
+            native_code: on("nativeCode").map(|x| NativeCode {
+                cmake: self.text(x, "cmake").unwrap_or_default(),
+                ndk: self.text(x, "ndk").unwrap_or_default(),
+                cmake_version: self.text(x, "cmakeVersion").unwrap_or_default(),
+                abis: self.texts(x, "abis"),
+                arguments: self.texts(x, "arguments"),
+                c_flags: self.texts(x, "cFlags"),
+                cpp_flags: self.texts(x, "cppFlags"),
+                targets: self.texts(x, "targets"),
+            }),
+            metro: on("metro").map(|x| Metro { version: self.version(x, "version").unwrap_or_default(), options: self.map(x, "options").filter_map(|(k, i)| Some((k, text_of(i)?))).collect() }),
             protobuf: on("protobuf").and_then(|x| Some(Protobuf { protoc: self.library(x, "protoc")?, lite: self.flag(x, "lite"), kotlin: self.flag(x, "kotlin") })),
             google_services: on("googleServices").is_some(),
             firebase_performance: on("firebasePerformance").is_some(),

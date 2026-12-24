@@ -1,0 +1,36 @@
+package kiln;
+
+import java.nio.file.*;
+import java.util.*;
+import org.jetbrains.kotlin.buildtools.api.*;
+import org.jetbrains.kotlin.buildtools.api.jvm.*;
+import org.jetbrains.kotlin.buildtools.api.jvm.operations.*;
+import kiln.Worker.*;
+
+/** What of Kotlin's Build Tools API looks different before Kotlin 2.4. The engine takes the file that fits. */
+final class Calls {
+    static JvmCompilationOperation compile(KotlinToolchains kt, Msg in, Path dest, List<String> args, Names names) throws Exception {
+        var op = JvmPlatformToolchain.from(kt).createJvmCompilationOperation(in.paths("source"), dest);
+        op.getCompilerArguments().applyArgumentStrings(args);
+        if (in.m.containsKey("ic")) {
+            var ic = Path.of(in.one("ic")); var known = in.one("changes").equals("known");
+            var o = op.createSnapshotBasedIcOptions();
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.ROOT_PROJECT_DIR, Path.of(in.one("root")));
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.MODULE_BUILD_DIR, Path.of(in.one("module-out")));
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.KEEP_IC_CACHES_IN_MEMORY, true);
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.PRECISE_JAVA_TRACKING, true);
+            // A failed compile leaves the old classes, so the next one can still be incremental.
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.BACKUP_CLASSES, known);
+            o.set(JvmSnapshotBasedIncrementalCompilationOptions.ASSURED_NO_CLASSPATH_SNAPSHOT_CHANGES, known && in.on("libs-same"));
+            op.set(JvmCompilationOperation.INCREMENTAL_COMPILATION, new JvmSnapshotBasedIncrementalCompilationConfiguration(ic, known ? new SourcesChanges.Known(in.files("modified"), in.files("removed")) : SourcesChanges.Unknown.INSTANCE, in.paths("snapshot"), ic.resolve("libs.bin"), o));
+        }
+        if (names != null) op.set(JvmCompilationOperation.LOOKUP_TRACKER, names);
+        return op;
+    }
+    static JvmClasspathSnapshottingOperation snapshot(KotlinToolchains kt, Msg in) {
+        var op = JvmPlatformToolchain.from(kt).createClasspathSnapshottingOperation(Path.of(in.one("entry")));
+        op.set(JvmClasspathSnapshottingOperation.GRANULARITY, in.on("members") ? ClassSnapshotGranularity.CLASS_MEMBER_LEVEL : ClassSnapshotGranularity.CLASS_LEVEL);
+        op.set(JvmClasspathSnapshottingOperation.PARSE_INLINED_LOCAL_CLASSES, true);
+        return op;
+    }
+}

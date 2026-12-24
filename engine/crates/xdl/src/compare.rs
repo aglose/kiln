@@ -1,9 +1,9 @@
 //! Compares what the build files say with what Gradle knows, module by module and value by value. Nothing is passed
 //! over: a value that is only on one side is a line in the result, with a reason where one is known.
 
-use crate::convert::{internal, EXCLUDES, MERGES, PLUGIN_ARGUMENTS};
+use crate::convert::{internal, metro_runtime, EXCLUDES, MERGES, PLUGIN_ARGUMENTS};
 use crate::outside::Given;
-use crate::project::{Android, Module, ModuleKind, On, Project};
+use crate::project::{Android, Module, Metro, ModuleKind, On, Project};
 use serde_json::Value as Json;
 use std::collections::BTreeSet;
 
@@ -91,6 +91,9 @@ impl Compare<'_> {
         let mut theirs = vec![];
         for (c, all) in t["declared"].as_object().into_iter().flatten().filter(|c| !internal(c.0)) {
             for d in all.as_array().into_iter().flatten() {
+                if self.m.features.metro.is_some() && metro_runtime(c, d["lib"].as_str().unwrap_or("")) {
+                    continue;
+                }
                 let on = d["module"].as_str().or(d["lib"].as_str()).map_or_else(|| d.to_string(), String::from);
                 let bom = if d["bom"] == true { "BOM " } else { "" };
                 let mut exclude = texts(&d["exclude"]);
@@ -99,7 +102,7 @@ impl Compare<'_> {
                 theirs.push(format!("{c}: {bom}{on}{exclude}"));
             }
         }
-        let mut ours: Vec<String> = self.m.dependencies.iter().map(|d| {
+        let mut ours: Vec<String> = self.m.dependencies.iter().filter(|d| d.via != Some("metro")).map(|d| {
             let on = match &d.on {
                 On::Module(m) => m.clone(),
                 On::Library(l) => l.to_string(),
@@ -116,6 +119,9 @@ impl Compare<'_> {
             ours.extend(a.desugaring.iter().map(|l| format!("coreLibraryDesugaring: {l}")));
             ours.extend(a.tested_app.iter().map(|m| format!("testedApks: {m}")));
         }
+        let named = |on: &On| match on { On::Module(m) => m.clone(), On::Library(l) => l.to_string(), _ => String::new() };
+        ours.extend(self.m.lint.checks.iter().map(|x| format!("lintChecks: {}", named(x))));
+        ours.extend(self.m.testing.helpers.iter().map(|x| format!("androidTestUtil: {}", named(x))));
         ours.extend(self.m.lint.publish.iter().map(|m| format!("lintPublish: {m}")));
         ours.extend(self.m.features.baseline_profile.iter().filter_map(|b| b.from.as_ref()).map(|m| format!("baselineProfile: {m}")));
         // The standard library is on the compile classpath even where the model does not list it as declared.
@@ -152,12 +158,16 @@ impl Compare<'_> {
             self.line("java target", shown(&tasks["java"]["target"]), Some(m.java.to_string()), "");
             self.line("kotlin jvmTarget", shown(&k["jvmTarget"]), Some(m.java.to_string()), "");
             let ours = m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}")).chain(m.kotlin.arguments.iter().cloned()).collect();
+            let ours: Vec<String> = m.features.metro.iter().flat_map(|_| Metro::order()).chain::<Vec<String>>(ours).collect();
             let theirs = texts(&k["free"]).into_iter().chain(texts(&k["optIn"]).into_iter().map(|o| format!("-opt-in={o}"))).collect();
             self.sets("kotlin argument", theirs, ours, |v, gradle| if gradle && PLUGIN_ARGUMENTS.contains(&v) { "the Android Gradle plugin adds it by itself, no build script has it; it belongs to the compile step" } else { "" });
             let root = t["dir"].as_str().unwrap_or_default();
             let theirs = texts(&k["pluginOptions"]).iter().filter_map(|o| Some(o.split_once("stabilityConfigurationPath=")?.1.rsplit('/').next()?.to_string())).collect();
             let ours = m.features.compose.iter().flat_map(|c| c.stability_files.iter().map(|f| f.rsplit('/').next().unwrap_or(f).to_string())).collect();
             self.sets("compose stability file", theirs, ours, |_, _| "");
+            let odd = |(n, v): (&str, &str)| (!Metro::usual(n, v)).then(|| format!("{n}={v}"));
+            let theirs = texts(&k["pluginOptions"]).iter().filter_map(|o| odd(o.strip_prefix(Metro::PLUGIN)?.strip_prefix(':')?.split_once('=')?)).collect();
+            self.sets("metro option", theirs, m.features.metro.iter().flat_map(|x| x.told().filter_map(odd)).collect(), |_, _| "");
             // What the processors are told.
             let mut ours: Vec<String> = m.processor_options.iter().map(|(k, v)| format!("{k}={v}")).collect();
             if m.features.hilt.is_some() && kind != "jvmLibrary" {
@@ -190,6 +200,8 @@ impl Compare<'_> {
             ("HiltGradlePlugin", f.hilt.is_some() && self.m.android.is_some()),
             ("RoomGradlePlugin", f.room.is_some()),
             ("SerializationGradleSubplugin", f.kotlin_serialization),
+            ("ParcelizeSubplugin", f.parcelize),
+            ("MetroGradleSubplugin", f.metro.is_some()),
             ("ProtobufPlugin", f.protobuf.is_some()),
             ("GoogleServicesPlugin", f.google_services),
             ("FirebasePerfPlugin", f.firebase_performance),
@@ -245,6 +257,7 @@ impl Compare<'_> {
         self.sets("packaging pickFirst", texts(&p["pickFirsts"]), a.packaging.resource_pick_first.clone(), |_, _| "");
         self.sets("packaging merge", texts(&p["merges"]), more(&MERGES, &a.packaging.resource_merge), |_, _| "");
         self.line("compressed native libraries", shown(&p["legacyJni"]).filter(|v| v == "true"), on(a.packaging.compress_native), "");
+        self.line("compressed dex files", shown(&p["legacyDex"]), a.packaging.compress_dex.map(|v| v.to_string()), "");
         let b = &a.bundle;
         for (n, v) in [("splitAbi", b.split_abi), ("splitDensity", b.split_density), ("splitLanguage", b.split_language), ("archive", b.archive), ("libraries", b.libraries)] {
             self.line(&format!("bundle {n}"), shown(&g["bundle"][n]).filter(|v| v == "false"), v.filter(|v| !v).map(|v| v.to_string()), "");

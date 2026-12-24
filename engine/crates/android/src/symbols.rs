@@ -85,7 +85,7 @@ pub fn parse_file(f: &ResFile) -> Result<FileSymbols> {
     Ok(out)
 }
 
-fn xml<'a>(path: &Path, text: &'a str) -> Result<roxmltree::Document<'a>> {
+pub(crate) fn xml<'a>(path: &Path, text: &'a str) -> Result<roxmltree::Document<'a>> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     // Documents with own entities are common in strings.xml; the parser limits how far they may expand.
     let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
@@ -239,6 +239,27 @@ impl Table {
     /// Reads only the names in the R.txt of an AAR. Its numbers mean nothing: some tools write 0 for all of them.
     pub fn read_names(path: &Path) -> Result<Table> {
         Table::parse(path, &std::fs::read_to_string(path).at(path)?, false)
+    }
+
+    /// Reads the R.txt of an AAR for its class R: the names, with the attributes of each styleable in their order. The numbers are 0, as they come later.
+    pub fn read_library(path: &Path) -> Result<Table> {
+        let text = std::fs::read_to_string(path).at(path)?;
+        let mut t = Table::parse(path, &text, false)?;
+        let mut open: Option<String> = None;
+        for line in text.lines() {
+            let mut w = line.splitn(4, ' ');
+            match (w.next(), w.next(), w.next()) {
+                (Some("int[]"), Some("styleable"), Some(n)) => open = Some(java_name(n)),
+                (Some("int"), Some("styleable"), Some(n)) => {
+                    let n = java_name(n);
+                    let of = open.as_ref().and_then(|o| Some((o, n.strip_prefix(o.as_str())?.strip_prefix('_')?)));
+                    let (of, child) = of.ok_or_else(|| Error::new(format!("{}: no styleable stands before {n}", path.display())))?;
+                    t.styleables.get_mut(of).unwrap().push((child.into(), 0));
+                }
+                _ => {}
+            }
+        }
+        Ok(t)
     }
 
     fn parse(path: &Path, text: &str, with_ids: bool) -> Result<Table> {
@@ -422,5 +443,20 @@ mod tests {
         assert_eq!(lib.with_ids_of(&app), app);
         assert_eq!(Table::parse(p, "int attr x\n", true).unwrap_err().0, "R.txt:1: this line is not \"int <type> <name> <value>\": int attr x");
         assert!(Table::parse(p, "int styleable A_x 0\n", true).is_err());
+    }
+
+    /// The R.txt of some AARs says 0 for every number, so only its names and their order can be used.
+    #[test]
+    fn reads_a_library_without_numbers() {
+        let d = std::env::temp_dir().join(format!("kiln-symbols-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("R.txt");
+        std::fs::write(&p, "int attr b 0x0\nint[] styleable A { 0x0, 0x0 }\nint styleable A_b 0\nint styleable A_android_a 0\n").unwrap();
+        let t = Table::read_library(&p).unwrap();
+        assert_eq!(t.styleables["A"], [("b".to_string(), 0), ("android_a".to_string(), 0)]);
+        assert!(Table::read(&p).is_err());
+        std::fs::write(&p, "int[] styleable A { 0x0 }\nint styleable C_b 0\n").unwrap();
+        assert!(Table::read_library(&p).unwrap_err().0.ends_with("no styleable stands before C_b"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

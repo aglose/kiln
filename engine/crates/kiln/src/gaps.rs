@@ -2,12 +2,13 @@
 //!
 //! Kiln does not have a word for everything Android's plugin can do. That is no harm as long as nobody finds out from a wrong app: `kiln import` lists every such place.
 use crate::compile::java_text;
+use kiln_xdl::convert::NATIVE;
 use kiln_xdl::project::{ConstantValue, Module, ModuleKind, Project};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
 /// The Android plugin whose behaviour the steps follow.
-pub const PLUGIN: &str = "9.3.2";
+pub const PLUGIN: &str = kiln_xdl::project::ANDROID_PLUGIN;
 
 pub fn find(model: &Value, p: &Project) -> Vec<String> {
     let mut out = vec![]; let root = model["root"].as_str().unwrap_or(""); let mut plugins: BTreeMap<String, Vec<&str>> = BTreeMap::new();
@@ -27,7 +28,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     for s in &all { for (kind, dirs) in sets[*s].as_object().into_iter().flatten() {
         if kind == "manifest" { if let Some(f) = dirs.as_str().filter(|f| Path::new(f).is_file() && Path::new(f) != base.join("src").join(s).join("AndroidManifest.xml")) { odd.insert(f.to_string()); } continue; }
         let usual: Vec<_> = match kind.as_str() { "jni" => vec!["jniLibs"], "java" | "kotlin" => vec!["java", "kotlin"], k => vec![k] }.iter().map(|k| base.join("src").join(s).join(k)).collect();
-        for d in words(dirs) { let d = Path::new(d); // Kiln runs protoc itself.
+        for d in words(dirs) { let d = Path::new(d); let k = match kind.as_str() { "jni" => "jniLibs", "java" => "kotlin", k => k }; if m.sources.iter().filter(|x| x.0 == *s).flat_map(|x| &x.1).any(|x| x.0 == k && crate::files::plain(&base.join(&x.1)) == crate::files::plain(d)) { continue; } // Kiln runs protoc itself.
             if m.features.protobuf.is_some() && d.starts_with(base.join("build/generated/sources/proto")) { continue; }
             if !usual.iter().any(|u| u == d) && holds_files(d) { odd.insert(d.to_string_lossy().into_owned()); } }
     } }
@@ -35,13 +36,19 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     let declared = |n: &dyn Fn(&str) -> bool| x["declared"].as_object().into_iter().flatten().any(|(c, l)| n(c) && l.as_array().is_some_and(|l| !l.is_empty()));
     if declared(&|c| c == "kapt" || c.starts_with("kapt")) { out.push("kapt is not supported; many generators have a version for KSP".into()); }
     if declared(&|c| c == "annotationProcessor" || (c.ends_with("AnnotationProcessor") && !c.to_lowercase().contains("test"))) { out.push("annotation processors for Java are not supported".into()); }
-    let Some(k) = &m.android else { return }; for f in ["viewBinding", "dataBinding", "aidl", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
+    let Some(k) = &m.android else { return }; for f in ["dataBinding", "aidl", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
-    for (what, l) in [("resValues", &e["resValues"]), ("manifest placeholders", &e["placeholders"]), ("abiFilters", &e["abiFilters"]), ("native code built by CMake or ndk-build", &e["native"]), ("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"]), ("noCompress", &e["noCompress"]), ("filters for languages", &e["locales"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
+    for (what, l) in [("resValues", &e["resValues"]), ("abiFilters", &e["abiFilters"]), ("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"]), ("noCompress", &e["noCompress"]), ("filters for languages", &e["locales"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
     if e["localeConfig"] == true { out.push("generateLocaleConfig is not supported".into()); }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
     let flavors: Vec<_> = v.flavors.iter().filter_map(|n| k.flavors.iter().find(|f| &f.name == n)).collect(); let bt = k.build_types.iter().find(|b| b.name == v.build_type); let o = &p.outside;
+    match (&m.features.native_code, e["native"].as_array().is_some_and(|l| !l.is_empty())) {
+        (Some(n), true) => { let c = &e["cmake"]; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; if c["ndk"] != n.ndk.as_str() || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push("CMake gets other settings from Gradle than nativeCode says".into()); } }
+        (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
+    let mine: BTreeSet<&str> = k.placeholders.iter().chain(flavors.iter().flat_map(|f| &f.placeholders)).chain(bt.iter().flat_map(|b| &b.placeholders)).map(|x| x.0.as_str()).collect();
+    let l: Vec<&str> = words(&e["placeholders"]).into_iter().filter(|n| !mine.contains(n)).collect(); if !l.is_empty() { out.push(format!("Gradle fills these placeholders in the manifest, and the build files do not: {}", l.join(", "))); }
+    if (a["features"]["viewBinding"] == true) != m.features.view_binding.is_some() { out.push("viewBinding is on in only one of Gradle and the build files".into()); }
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
     same("minSdk", number(&e["minSdk"]), Some(flavors.iter().find_map(|f| f.min_sdk).unwrap_or(k.min_sdk).to_string()));

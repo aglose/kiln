@@ -18,7 +18,9 @@ impl Source for With<'_> {
 fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], more: impl IntoIterator<Item = (String, Dep)>) -> Vec<Dep> {
     let mut by: BTreeMap<String, (Vec<Dep>, Vec<Dep>)> = BTreeMap::new();
     for d in m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)) {
-        let slot = by.entry(d.configuration()).or_default(); let exclude: Vec<Id> = d.exclude.iter().map(|(g, n)| (g.as_str().into(), n.as_deref().unwrap_or("*").into())).collect();
+        // Metro's plugin adds its library to the variant, not to all of them.
+        let to = if d.via == Some("metro") && m.android.is_some() { format!("{}{}Implementation", v.name, if m.tests.is_some() { "UnitTest" } else { "" }) } else { d.configuration() };
+        let slot = by.entry(to).or_default(); let exclude: Vec<Id> = d.exclude.iter().map(|(g, n)| (g.as_str().into(), n.as_deref().unwrap_or("*").into())).collect();
         match &d.on {
             On::Module(n) => slot.0.push(Dep { group: PROJECT.into(), name: n.as_str().into(), version: Want::of("local"), exclude, alone: !d.transitive, ..Default::default() }),
             On::Library(l) | On::Platform(l) => {
@@ -78,7 +80,9 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, repos: &Repos, stor
         }
         // An application that is measured carries the agent with it.
         let measured = |m: &Module, v: &Variant| agent(m, &v.build_type).filter(|_| m.kind == ModuleKind::AndroidApplication).map(|x| (format!("{}RuntimeClasspath", v.name), Dep { group: "org.jacoco".into(), name: "org.jacoco.agent".into(), version: Want::of(&x), force: true, files: vec![Named { name: "org.jacoco.agent".into(), extension: "jar".into(), kind: "jar".into(), classifier: Some("runtime".into()) }], ..Default::default() }));
-        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api], None)), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, measured(m, v)))] }))).collect());
+        // Kotlin's plugin adds this to the class paths themselves. What a module has for others at run time is made of its class path for running, that for compiling is not.
+        let parcelize = |m: &Module, v: &Variant, kind: &str| m.features.parcelize.then(|| (format!("{}{}{kind}Classpath", v.name, if m.tests.is_some() { "UnitTest" } else { "" }), Dep { group: "org.jetbrains.kotlin".into(), name: "kotlin-parcelize-runtime".into(), version: Want::of(&p.kotlin_version), ..Default::default() }));
+        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api], None)), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, measured(m, v).into_iter().chain(parcelize(m, v, "Runtime"))))] }))).collect());
         own_files.push(used.iter().map(|(n, (m, v))| (n.to_string(), own(m, v, RUNTIME).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect());
         for (m, v) in used.values() {
             let id = |k: &str| crate::lock::key(k, &m.path, &v.name); let m: &Module = m; let on = |b: &[Bucket]| m.dependencies.iter().filter(|d| d.scope == Scope::Main && b.contains(&d.bucket)).collect::<Vec<_>>();
@@ -86,14 +90,14 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, repos: &Repos, stor
             // With Android the tests reach what the module needs at run time through the module, and only for compiling they have it for themselves, too.
             // Tests see their module as a dependency that nobody writes down. With Android it is one of the class path itself, whose name counts for the order; else it comes first.
             let own_module = |kind: &str| m.tests.as_ref().map(|t| (if m.android.is_some() { format!("{}UnitTest{kind}Classpath", v.name) } else { String::new() }, Dep { group: PROJECT.into(), name: t.as_str().into(), version: Want::of("local"), ..Default::default() }));
-            if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_module("Compile"))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
+            if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_module("Compile").into_iter().chain(parcelize(m, v, "Compile")))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
             if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
             if m.tests.is_some() && seen.insert(id("runtime")) {
-                let manifests = m.android.as_ref().map(|_| id("manifests")); jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, if m.android.is_some() { Scope::Unit } else { Scope::Main }, RUNTIME, own_module("Runtime"))), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
+                let manifests = m.android.as_ref().map(|_| id("manifests")); jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, if m.android.is_some() { Scope::Unit } else { Scope::Main }, RUNTIME, own_module("Runtime").into_iter().chain(parcelize(m, v, "Runtime")))), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
             }
             if m.path == *path {
                 let more = measured(m, v);
-                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, more)), app: w, first: own(m, v, RUNTIME).collect(), manifests: Some(id("manifests")), on: on(RUNTIME) });
+                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, more.into_iter().chain(parcelize(m, v, "Runtime")))), app: w, first: own(m, v, RUNTIME).collect(), manifests: Some(id("manifests")), on: on(RUNTIME) });
                 if let Some(d) = m.android.as_ref().and_then(|a| a.desugaring.as_ref()) { if seen.insert(id("desugaring")) { let d = Dep { group: d.group.as_str().into(), name: d.name.as_str().into(), version: Want::of(d.version.as_deref().unwrap_or("")), ..Default::default() }; jobs.push(Job { key: id("desugaring"), m, request: Request::nothing(), root: side("root", "", vec![d]), app: w, first: vec![], manifests: None, on: vec![] }); } }
             }
         }

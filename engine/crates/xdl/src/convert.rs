@@ -10,7 +10,7 @@ use crate::diag::Diag;
 use crate::edit::{element_type, rank, record, segments, Seg};
 use crate::eval::{literal, Scoped};
 use crate::format::lay_out;
-use crate::project::{upper, FILE};
+use crate::project::{upper, Metro, FILE};
 use crate::schema::{Schema, Ty};
 use crate::syntax::{quote, Value};
 use serde_json::Value as Json;
@@ -40,11 +40,13 @@ pub(crate) const PLUGIN_ARGUMENTS: [&str; 2] = ["-Xuse-inline-scopes-numbers", "
 const COMPILER: [&str; 4] = ["kotlin.", "java", "compose.", "processorOptions"];
 
 /// The end of a plugin's class name, and Kiln's word for it. An empty word: it has no part in building the app.
-const PLUGINS: [(&str, &str); 24] = [
+const PLUGINS: [(&str, &str); 30] = [
     ("ComposeCompilerGradleSubplugin", "compose"),
     ("HiltGradlePlugin", "hilt"),
     ("RoomGradlePlugin", "room"),
     ("SerializationGradleSubplugin", "kotlinSerialization"),
+    ("ParcelizeSubplugin", "parcelize"),
+    ("MetroGradleSubplugin", "metro"),
     ("ProtobufPlugin", "protobuf"),
     ("GoogleServicesPlugin", "googleServices"),
     ("FirebasePerfPlugin", "firebasePerformance"),
@@ -56,6 +58,7 @@ const PLUGINS: [(&str, &str); 24] = [
     ("BaselineProfileAppTargetPlugin", ""),
     ("BaselineProfileWrapperPlugin", ""),
     ("KspGradleSubplugin", ""),
+    ("BuildMetricsPlugin", ""),
     ("KotlinBaseApiPlugin", ""),
     ("KotlinPluginWrapper", ""),
     ("KotlinAndroidPluginWrapper", ""),
@@ -65,6 +68,9 @@ const PLUGINS: [(&str, &str); 24] = [
     ("LintPlugin", ""),
     ("SpotlessPlugin", "-"),
     ("DependencyGuardPlugin", "-"),
+    ("DependencyAnalysisPlugin", "-"),
+    ("SortDependenciesPlugin", "-"),
+    ("DokkaPlugin", "-"),
 ];
 
 /// The plugins of a module that Kiln does not know, so nobody can say what they add to an app.
@@ -367,7 +373,7 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
 
 /// Configurations that belong to Gradle or a plugin, not to the build file.
 pub(crate) fn internal(configuration: &str) -> bool {
-    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools"];
+    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools", "dokka", "sortDependencies"];
     starts.iter().any(|s| configuration.starts_with(s)) || configuration.ends_with("Classpath") || configuration.ends_with("ClasspathForLint") || configuration.contains("CompilerPlugin")
 }
 
@@ -389,6 +395,61 @@ fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
         };
         f.push(Fact::one(format!("{at}buildConfig[{n}]"), v));
     }
+}
+
+/// Lists that CMake gets, in the model and in the build file.
+pub const NATIVE: [(&str, &str); 5] = [("arguments", "arguments"), ("cFlags", "cFlags"), ("cppFlags", "cppFlags"), ("targets", "targets"), ("abiFilters", "abis")];
+
+/// Folders of a source set outside `src/<name>`, relative to the module. Folders in `build` are made by plugins.
+pub fn other_folders(root: &str, dir: &str, set: &str, kinds: &Json) -> Vec<(&'static str, String)> {
+    let base = std::path::Path::new(root).join(dir);
+    let mut out = vec![];
+    for (theirs, ours) in [("java", "kotlin"), ("kotlin", "kotlin"), ("resources", "resources"), ("assets", "assets"), ("res", "res"), ("jni", "jniLibs")] {
+        for d in list(kinds, theirs).filter_map(Json::as_str).map(std::path::Path::new) {
+            let usual = base.join("src").join(set);
+            let known = if ours == "kotlin" { ["java", "kotlin"].iter().any(|k| d == usual.join(k)) } else { d == usual.join(ours) };
+            if known || d.starts_with(base.join("build")) {
+                continue;
+            }
+            let (mut a, mut b) = (d.components().peekable(), base.components().peekable());
+            while a.peek().is_some() && a.peek() == b.peek() {
+                a.next();
+                b.next();
+            }
+            let up: std::path::PathBuf = b.map(|_| "..").collect();
+            let to = up.join(a.collect::<std::path::PathBuf>()).to_string_lossy().into_owned();
+            if !out.contains(&(ours, to.clone())) {
+                out.push((ours, to));
+            }
+        }
+    }
+    out
+}
+
+/// A key of a map, with quotes only if it needs them.
+fn key(name: &str) -> String {
+    if !name.starts_with(|c: char| c.is_ascii_digit()) && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return name.into();
+    }
+    quote(name)
+}
+
+/// Placeholders for the manifest. One whose value stands in no build file has only its name in the model.
+fn placeholders(at: &str, all: &Json, f: &mut Vec<Fact>) {
+    for (n, c) in all.as_object().into_iter().flatten() {
+        let v = c.as_str().or_else(|| c["value"].as_str().and_then(|v| v.strip_prefix('"')?.strip_suffix('"')));
+        let v = match (c["from"] == "local", v) {
+            (false, Some(v)) => quote(v),
+            (true, Some(v)) => format!("{{ localProperty {}, otherwise {} }}", quote(n), quote(v)),
+            _ => format!("{{ localProperty {} }}", quote(n)),
+        };
+        f.push(Fact::one(format!("{at}manifestPlaceholders[{}]", key(n)), v));
+    }
+}
+
+/// What Metro's plugin for Gradle adds to each variant by its name. Kiln does the same.
+pub(crate) fn metro_runtime(configuration: &str, library: &str) -> bool {
+    library.starts_with("dev.zacsweers.metro:runtime:") && configuration.ends_with("Implementation") && (configuration.contains("Debug") || configuration.contains("Release") || configuration.starts_with("debug") || configuration.starts_with("release"))
 }
 
 impl Names<'_> {
@@ -472,11 +533,16 @@ impl Names<'_> {
             note(format!("Java is compiled for {j} and Kotlin for {t}; Kiln has one version for both"));
         }
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
-        for x in ["resValues", "viewBinding", "dataBinding", "aidl"] {
+        for x in ["resValues", "dataBinding", "aidl"] {
             if a["features"][x] == true {
                 note(format!("Kiln does not have the build feature {x} yet"));
             }
         }
+
+        if a["features"]["viewBinding"] == true {
+            features.insert("viewBinding");
+        }
+        placeholders("", &a["placeholders"], &mut f);
 
         // Constants. What a script adds to the variants alone shows only in the end; it goes to the whole module.
         let own = ["DEBUG", "APPLICATION_ID", "LIBRARY_PACKAGE_NAME", "BUILD_TYPE", "VERSION_CODE", "VERSION_NAME"];
@@ -524,6 +590,31 @@ impl Names<'_> {
         }
         let mut keys = BTreeSet::new();
 
+        // Settings of features, which come after the features themselves.
+        let mut late: Vec<Fact> = vec![];
+        let c = &m["effective"]["cmake"];
+        if let Some(file) = m["effective"]["native"][0].as_str().filter(|_| c.is_object()) {
+            features.insert("nativeCode");
+            let file = in_module(file);
+            late.extend((file != "CMakeLists.txt").then(|| Fact::one("nativeCode.cmake", quote(&file))));
+            late.extend(text(c, "ndk").map(|v| Fact::one("nativeCode.ndk", quote(&v))));
+            late.extend(text(c, "version").filter(|v| v != "3.22.1").map(|v| Fact::one("nativeCode.cmakeVersion", quote(&v))));
+            for (theirs, ours) in NATIVE {
+                late.extend(list(c, theirs).filter_map(Json::as_str).map(|v| Fact::of(format!("nativeCode.{ours}"), quote(v))));
+            }
+        }
+
+        // Sources in other places than Kiln looks at by itself.
+        let sets = if a.is_object() { &a["sourceSets"] } else { &m["sourceSets"] };
+        for (set, kinds) in sets.as_object().into_iter().flatten() {
+            let mut seen = BTreeSet::new();
+            for (kind, dir) in other_folders(self.root, &dir, set, kinds) {
+                if seen.insert((kind, dir.clone())) {
+                    f.push(Fact::of(format!("sources[{}].{kind}", key(set)), quote(&dir)));
+                }
+            }
+        }
+
         // Flavors and build types.
         let (mut flavors, mut types) = (vec![], vec![]);
         for x in list(a, "flavors") {
@@ -534,6 +625,7 @@ impl Names<'_> {
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             f.extend(number(x, "minSdk").map(|v| Fact::one(at("minSdk"), v)));
             constants(&at(""), &x["constants"], &mut f);
+            placeholders(&at(""), &x["placeholders"], &mut f);
             flavors.push(name);
         }
         let mut measured = vec![];
@@ -556,6 +648,7 @@ impl Names<'_> {
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
             f.extend(quoted(x, "nameSuffix").map(|v| Fact::one(at("versionNameSuffix"), v)));
             constants(&at(""), &x["constants"], &mut f);
+            placeholders(&at(""), &x["placeholders"], &mut f);
             if x["shrink"] == true {
                 f.push(Fact::one(at("shrinkResources"), "true"));
             }
@@ -578,10 +671,8 @@ impl Names<'_> {
                     }
                 }
             }
-            for (what, v) in [("resValues", &x["resValues"]), ("placeholders", &x["placeholders"])] {
-                if v.as_object().is_some_and(|o| !o.is_empty()) {
-                    note(format!("build type {name} has {what}; write them by hand"));
-                }
+            if x["resValues"].as_object().is_some_and(|o| !o.is_empty()) {
+                note(format!("build type {name} has resValues; write them by hand"));
             }
         }
 
@@ -604,10 +695,21 @@ impl Names<'_> {
                     f.push(Fact::one("desugaring", v));
                 } else if let Some(v) = to_module("lintPublish") {
                     f.push(Fact::one("lint.publish", v));
+                } else if let Some(v) = to_module("lintChecks") {
+                    f.push(Fact::of("lint.checks", v));
+                } else if let Some(v) = to_module("androidTestUtil") {
+                    f.push(Fact::of("testing.device.helpers", v));
                 } else if let Some(v) = to_module("baselineProfile") {
                     f.push(Fact::one("baselineProfile.from", v));
                 } else if let Some(v) = to_module("testedApks") {
                     f.push(Fact::one("app", v));
+                } else if metro_runtime(c, &lib) && features.contains("metro") {
+                    late.push(Fact::one("metro.version", quote(lib.rsplit(':').next().unwrap_or_default())));
+                } else if c == "api" && lib.starts_with("androidx.databinding:viewbinding:") && features.contains("viewBinding") {
+                    let v = lib.rsplit(':').next().unwrap_or_default();
+                    if v != crate::project::ANDROID_PLUGIN {
+                        late.push(Fact::one("viewBinding.version", quote(v)));
+                    }
                 } else if lib == format!("org.jetbrains.kotlin:kotlin-stdlib:{kotlin}") && c == "api" {
                     // Its Gradle plugin adds it, and so does Kiln.
                 } else {
@@ -637,6 +739,7 @@ impl Names<'_> {
             note("it applies KSP, but has no code generator; Kiln does not run it".into());
         }
         f.extend(features.iter().map(|x| Fact::one(*x, "{}")));
+        f.extend(late);
         if let Some(v) = text(a, "jacoco").filter(|v| !measured.is_empty() && v != "0.8.14") {
             f.push(Fact::one("coverage.jacoco", quote(&v)));
         }
@@ -646,6 +749,9 @@ impl Names<'_> {
         for o in list(k, "pluginOptions").filter_map(Json::as_str) {
             if let Some((_, file)) = o.split_once("stabilityConfigurationPath=") {
                 f.push(Fact::of("compose.stabilityFiles", quote(self.relative(file))));
+            }
+            if let Some((n, v)) = o.strip_prefix(Metro::PLUGIN).and_then(|o| o.strip_prefix(':')?.split_once('=')).filter(|(n, v)| !Metro::usual(n, v)) {
+                f.push(Fact::one(format!("metro.options[{}]", quote(n)), quote(v)));
             }
         }
         for (name, v) in m["tasks"]["ksp"]["options"].as_object().into_iter().flatten() {
@@ -676,6 +782,9 @@ impl Names<'_> {
             }
         }
         for arg in list(k, "free").filter_map(Json::as_str) {
+            if features.contains("metro") && Metro::order().iter().any(|o| o == arg) {
+                continue;
+            }
             if let Some(name) = arg.strip_prefix("-opt-in=") {
                 f.push(Fact::of("kotlin.optIn", quote(name)));
             } else if !PLUGIN_ARGUMENTS.contains(&arg) {
@@ -692,6 +801,9 @@ impl Names<'_> {
         }
         if p["legacyJni"] == true {
             f.push(Fact::one("packaging.nativeLibraries.compressed", "true"));
+        }
+        if let Some(v) = p["legacyDex"].as_bool() {
+            f.push(Fact::one("packaging.dex.compressed", v.to_string()));
         }
         for n in ["splitAbi", "splitDensity", "splitLanguage", "archive", "libraries"] {
             if a["bundle"][n] == false {

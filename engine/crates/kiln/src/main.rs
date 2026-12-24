@@ -1,4 +1,5 @@
 mod build;
+mod cmake;
 mod compile;
 mod edit;
 mod engine;

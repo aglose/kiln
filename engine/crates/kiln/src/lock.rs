@@ -36,10 +36,12 @@ const JACOCO: &str = "0.8.14";
 /// What the steps need besides the project's own libraries. `{kotlin}` and the like are replaced; a tool is only there if everything in its first line has a version.
 const TOOLS: &[(&str, &[&str])] = &[
     ("kotlin", &["org.jetbrains.kotlin:kotlin-build-tools-impl:{kotlin}", "org.jetbrains.kotlin:kotlin-compiler-embeddable:{kotlin}", "org.jetbrains.kotlin:kotlin-compiler-runner:{kotlin}", "org.jetbrains.kotlin:kotlin-daemon-client:{kotlin}", "org.jetbrains.kotlin:kotlin-daemon-embeddable:{kotlin}",
-        "org.jetbrains.kotlin:kotlin-script-runtime:{kotlin}", "org.jetbrains.kotlin:kotlin-stdlib:{kotlin}", "org.jetbrains.kotlin:kotlin-reflect:{kotlin}", "org.jetbrains.kotlin:kotlin-build-tools-api:{kotlin}", "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0", "org.jetbrains:annotations:13.0"]),
+        "org.jetbrains.kotlin:kotlin-script-runtime:{kotlin}", "org.jetbrains.kotlin:kotlin-stdlib:{kotlin}", "org.jetbrains.kotlin:kotlin-reflect:{kotlin}", "org.jetbrains.kotlin:kotlin-build-tools-api:{kotlin}", "org.jetbrains.kotlin:kotlin-tooling-core:{kotlin}", "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0", "org.jetbrains:annotations:13.0"]),
     ("worker", &["org.jetbrains.kotlin:kotlin-build-tools-api:{kotlin}", "com.google.devtools.ksp:symbol-processing-api:{ksp}?", "com.google.devtools.ksp:symbol-processing-common-deps:{ksp}?", "com.google.devtools.ksp:symbol-processing-aa-embeddable:{ksp}?", "org.jetbrains.kotlin:kotlin-stdlib:{kotlin}", "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.8.0"]),
     ("compose", &["org.jetbrains.kotlin:kotlin-compose-compiler-plugin-embeddable:{compose}"]),
     ("serialization", &["org.jetbrains.kotlin:kotlin-serialization-compiler-plugin-embeddable:{serialization}"]),
+    ("parcelize", &["org.jetbrains.kotlin:kotlin-parcelize-compiler:{parcelize}"]),
+    ("metro", &["dev.zacsweers.metro:compiler:{metro}"]),
     ("transform", &["org.ow2.asm:asm:9.9", "org.ow2.asm:asm-commons:9.9", "org.ow2.asm:asm-tree:9.9", "org.ow2.asm:asm-analysis:9.9", "com.android.tools.build:gradle-api:{agp}", "com.google.dagger:hilt-android-gradle-plugin:{hilt}?", "com.google.firebase:perf-plugin:{perf}?", "com.google.guava:guava:33.3.1-jre", "org.slf4j:slf4j-api:2.0.17", "org.jetbrains.kotlin:kotlin-stdlib:{kotlin}"]),
     ("hilt", &["com.google.dagger:hilt-android-gradle-plugin:{hilt}", "org.ow2.asm:asm:9.9", "com.squareup:javapoet:1.13.0", "org.jetbrains.kotlin:kotlin-stdlib:{kotlin}", "org.slf4j:slf4j-api:2.0.17"]),
     ("jacoco", &["org.jacoco:org.jacoco.core:{jacoco}", "org.ow2.asm:asm:9.9", "org.ow2.asm:asm-commons:9.9", "org.ow2.asm:asm-tree:9.9"]),
@@ -92,6 +94,8 @@ impl Lock {
     pub fn tools(&mut self, p: &Project, repos: &Repos, store: &Store) -> Result<(), String> {
         let mut v: Vec<(&str, String)> = VERSIONS.iter().filter(|x| x.0 != "{perf}" || p.modules.iter().any(|m| m.features.firebase_performance)).map(|(k, v)| (*k, v.to_string())).collect(); v.push(("{kotlin}", p.kotlin_version.clone())); v.extend(p.ksp_version.iter().map(|k| ("{ksp}", k.clone())));
         if p.modules.iter().any(|m| m.features.compose.is_some()) { v.push(("{compose}", p.kotlin_version.clone())); } if p.modules.iter().any(|m| m.features.kotlin_serialization) { v.push(("{serialization}", p.kotlin_version.clone())); }
+        if p.modules.iter().any(|m| m.features.parcelize) { v.push(("{parcelize}", p.kotlin_version.clone())); }
+        let metro: BTreeSet<&str> = p.modules.iter().filter_map(|m| Some(m.features.metro.as_ref()?.version.as_str())).collect(); if metro.len() > 1 { return Err(format!("the modules use different versions of Metro ({}), and all modules share one compiler", metro.into_iter().collect::<Vec<_>>().join(", "))); } v.extend(metro.iter().map(|x| ("{metro}", x.to_string())));
         let hilt = ["hilt-android", "hilt-core"].iter().find_map(|n| { let s = format!("com.google.dagger:{n}:"); self.libraries.keys().filter_map(|k| k.strip_prefix(&s)).max_by(|a, b| kiln_resolve::version::compare(a, b)) }); v.extend(hilt.map(|h| ("{hilt}", h.to_string())));
         for (a, t) in self.apps() { if let Some(x) = p.module(&a).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
         let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", VERSIONS.iter().find(|x| x.0 == "{agp}").unwrap().1.into())); }
@@ -141,7 +145,7 @@ impl Lock {
                 names.sort(); let me = path.strip_suffix("@test").unwrap_or("-"); // Gradle adds a module to the class path of its tests in different ways.
                 let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), kiln.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
-                let to = if less.is_empty() && more.is_empty() && ours != "runtime" { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| gradle[i] != kiln[i]).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln[i], gradle[i]) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
+                let to = if less.is_empty() && more.is_empty() && (ours != "runtime" || theirs.starts_with("test")) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| gradle[i] != kiln[i]).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln[i], gradle[i]) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
             }
         }
         (out, order)
@@ -159,7 +163,7 @@ fn whole(p: &Project) -> String { let r: Vec<_> = p.repositories.iter().map(|r| 
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {:?} {}", d.scope, d.configuration(), d.on, d.exclude, d.transitive)).collect();
     if let Some(a) = &m.android { l.push(format!("{:?} {:?} {:?}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>())); for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); } } else { l.push(m.java.to_string()); }
-    let f = &m.features; l.push(format!("{} {} {} {} {:?}", f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
+    let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
 }
 
 #[cfg(test)]

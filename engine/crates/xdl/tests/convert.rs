@@ -147,3 +147,42 @@ fn order_constants_and_rules() {
     let at = |what: &str| order.iter().position(|d| d.contains(what)).unwrap_or_else(|| panic!("{what}: {order:#?}"));
     assert!(at("first") < at("hilt-android") && at("hilt-android") < at(":core:data") && at(":core:data") < at("compose-bom"), "{order:#?}\n{home}");
 }
+
+/// What large apps have besides: classes for layouts, parcels, Metro, placeholders, C++ and folders in odd places.
+#[test]
+fn features_of_large_apps() {
+    let mut m = model();
+    let x = &mut m["modules"][0];
+    x["plugins"] = json!(["org.jetbrains.kotlin.gradle.internal.ParcelizeSubplugin", "dev.zacsweers.metro.gradle.MetroGradleSubplugin"]);
+    let runtime = json!([{"lib": "dev.zacsweers.metro:runtime:1.6.0"}]);
+    for c in ["debugImplementation", "debugUnitTestImplementation", "debugAndroidTestImplementation"] {
+        x["declared"][c] = runtime.clone();
+    }
+    x["declared"]["api"].as_array_mut().unwrap().push(json!({"lib": "androidx.databinding:viewbinding:9.5.3"}));
+    x["declared"]["lintChecks"] = json!([{"module": ":home"}]);
+    x["declared"]["androidTestUtil"] = json!([{"lib": "androidx.test:orchestrator:1.5"}]);
+    x["android"]["features"] = json!({"viewBinding": true});
+    x["android"]["placeholders"] = json!({"icon": {"type": "String", "value": "\"@mipmap/a\"", "from": null}, "key": {"type": "String", "value": null, "from": null}});
+    x["android"]["sourceSets"] = json!({"main": {"java": ["/p/core/data/src/main/java"], "kotlin": ["/p/core/data/src/main/java", "/p/core/data/src/more"], "resources": ["/p/core/data/src/main/resources", "/p/scripts"], "assets": ["/p/core/data/build/made"]}});
+    x["effective"] = json!({"native": ["/p/core/data/cpp/CMakeLists.txt"], "cmake": {"ndk": "30.0.1", "version": "3.22.1", "arguments": ["-DA=1"], "cFlags": [], "cppFlags": ["-O2"], "targets": [], "abiFilters": ["x86"]}});
+    let k = &mut x["tasks"]["kotlin"];
+    k["pluginOptions"] = json!(["dev.zacsweers.metro.compiler:enabled=true", "dev.zacsweers.metro.compiler:debug=false", "dev.zacsweers.metro.compiler:interop-include-javax-annotations=true"]);
+    k["free"].as_array_mut().unwrap().extend(kiln_xdl::project::Metro::order().map(Value::from));
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let text = file("core/data/kiln.xdl");
+    for part in ["parcelize {}", "viewBinding { version \"9.5.3\" }", "metro { version \"1.6.0\", options [\"interop-include-javax-annotations\": \"true\"] }", "key: { localProperty \"key\" }", "\"../../scripts\"", "\"src/more\"", "cmake \"cpp/CMakeLists.txt\"", "abis [\"x86\"]", "checks [:projects.home]", "orchestrator"] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    assert!(!text.contains("build/made") && !text.contains("debug=") && !text.contains("metro:runtime") && !text.contains("compiler-plugin-order"), "{text}");
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let odd: Vec<_> = compare(&m, &p).into_iter().filter(|l| l.module == ":core:data" && !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
+    assert!(odd.is_empty(), "{odd:#?}\n{text}");
+    // Options said by the module win over the usual ones, and each is told once.
+    let d = p.module(":core:data").unwrap();
+    assert_eq!(d.features.metro.as_ref().unwrap().told().count(), 5);
+    let c = d.features.native_code.as_ref().unwrap();
+    assert_eq!((c.ndk.as_str(), c.cmake_version.as_str(), &c.cpp_flags[..]), ("30.0.1", "3.22.1", &["-O2".to_string()][..]));
+}
