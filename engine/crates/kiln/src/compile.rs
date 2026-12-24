@@ -22,6 +22,10 @@ impl Engine {
     pub fn libs(&self, kind: &str, m: &Module) -> &[String] { self.lock.list(&crate::lock::key(kind, &m.path, &self.variant(m).name)) }
     /// The names of the source sets, the weakest first. Of two flavors that of the first dimension wins.
     pub fn sets(&self, m: &Module) -> Vec<String> {
+        let prefix = if m.tests.is_some() { Some("test") } else { crate::instrument::target(m).map(|_| "androidTest") };
+        self.source_sets(m, prefix)
+    }
+    fn source_sets(&self, m: &Module, prefix: Option<&str>) -> Vec<String> {
         let mut sets = vec!["main".to_string()];
         if m.android.is_some() {
             let v = self.variant(m);
@@ -30,13 +34,37 @@ impl Engine {
             if !v.flavors.is_empty() { sets.push(v.build_type); }
             sets.push(v.name);
         }
-        let prefix = if m.tests.is_some() { "test" } else if crate::instrument::target(m).is_some() { "androidTest" } else { return sets };
+        let Some(prefix) = prefix else { return sets };
         sets.into_iter().enumerate().map(|(i, x)| if i == 0 { prefix.into() } else { format!("{prefix}{}", upper(&x)) }).collect()
     }
     pub fn min_sdk(&self, m: &Module) -> i64 { m.android.as_ref().map_or(0, |a| self.variant(m).flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)).find_map(|f| f.min_sdk).unwrap_or(a.min_sdk)) }
     /// Folders of one kind in the source sets of a module, the weakest first.
-    pub fn folders(&self, m: &Module, kind: &str) -> Vec<PathBuf> { let dir = self.p.root.join(&m.dir); let mut l = vec![];
-        for x in self.sets(m) { l.push(dir.join("src").join(&x).join(kind)); for (_, d) in m.sources.iter().filter(|s| s.0 == x).flat_map(|s| &s.1).filter(|d| d.0 == kind) { l.push(crate::files::plain(&dir.join(d))); } } l.into_iter().filter(|d| d.is_dir()).collect() }
+    pub fn folders(&self, m: &Module, kind: &str) -> Vec<PathBuf> {
+        self.folders_in(m, kind, self.sets(m))
+    }
+    fn folders_in(&self, m: &Module, kind: &str, sets: Vec<String>) -> Vec<PathBuf> {
+        let dir = self.p.root.join(&m.dir);
+        let mut dirs = vec![];
+        for x in sets {
+            dirs.push(dir.join("src").join(&x).join(kind));
+            for (_, d) in m.sources.iter().filter(|s| s.0 == x).flat_map(|s| &s.1).filter(|d| d.0 == kind) {
+                dirs.push(crate::files::plain(&dir.join(d)));
+            }
+        }
+        dirs.into_iter().filter(|d| d.is_dir()).collect()
+    }
+    pub fn test_sources(&self, m: &Module) -> BTreeSet<PathBuf> {
+        let mut sources = BTreeSet::new();
+        for prefix in ["test", "androidTest"] {
+            if prefix == "androidTest" && m.android.is_none() { continue; }
+            for kind in ["java", "kotlin"] {
+                for d in self.folders_in(m, kind, self.source_sets(m, Some(prefix))) {
+                    sources.extend(list(&d, &|n| n.ends_with(".java") || n.ends_with(".kt")));
+                }
+            }
+        }
+        sources
+    }
     pub fn module(&self, path: &str) -> Res<&Module> { self.p.module(path).ok_or_else(|| format!("{} names the module {path}, but the project has none", crate::lock::FILE)) }
     pub fn debuggable(&self, m: &Module) -> bool { let t = self.variant(m).build_type; m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.name == t && b.debuggable)) }
 

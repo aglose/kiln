@@ -300,7 +300,7 @@ Not there yet: sending `mapping.txt` to Crashlytics (Kiln says so), the extra li
 
 ## Android lint
 
-`kiln lint` builds the selected application's classes and merged manifest, then runs `cmdline-tools/latest/bin/lint` from the Android SDK. The project descriptor in `.kiln/<variant>/<module>/lint/project.xml` lists the variant's Java, Kotlin, resources, manifests, class folders, compile class path and rule jars. It never needs a signing key. `--offline` applies to both dependency resolution and lint. With `checkDependencies`, Kiln checks project dependencies separately.
+`kiln lint` builds the selected application's classes and merged manifest, then runs `cmdline-tools/latest/bin/lint` from the Android SDK. The project descriptor in `.kiln/<variant>/<module>/lint/project.xml` lists the variant's Java, Kotlin, resources, manifests, class folders, compile class path and rule jars. It marks generated Java and Kotlin files, including KSP output, and test sources for the selected variant. The descriptor uses the production class path. Checks that require libraries available only to tests can differ from Gradle. It never needs a signing key. `--offline` applies to both dependency resolution and lint. With `checkDependencies`, Kiln checks project dependencies separately.
 
 ```
 lint {
@@ -313,6 +313,8 @@ lint {
 ```
 
 `baseline` names an existing file relative to the module. A missing file stops the check. `disable`, `warningsAsErrors` and `allowErrors` control reporting and exit status. Kiln includes checks from AARs, JARs and local JVM rule modules with an IssueRegistry service. Reports go beside the descriptor. `--json` gives their paths and the lint output.
+
+Standalone lint checks the source manifest for version fields. Kiln supplies them during merging. For an application, Kiln reads the merged manifest and disables the SDK's `MissingVersion` check only when both `android:versionCode` and `android:versionName` are present and nonempty. Other manifest checks still read the source files.
 
 `checkReleaseBuilds` follows Gradle on import. For hand-written projects it defaults to false. When enabled, non-debuggable APK and bundle builds run fatal checks before packaging. `kiln lint --vital` runs them separately. These reports use the `lint-vital` folder. The SDK's lint version and model can differ from Gradle's. Compare findings before switching CI.
 

@@ -42,7 +42,7 @@ A subsequent debug import preserved the app's `forkEvery 100` and lint baseline.
 |---|---|---|
 | **Android Studio** knows only Gradle | nothing to run | `kiln studio`, which writes a small Gradle project with modules, folders and libraries for the editor. It is only an idea in the design so far. Compose Preview is the doubtful part |
 | **Tests on a device** (`src/androidTest`) | `kiln device-test` builds, installs and runs application tests on one device and writes JUnit XML | Compare test class paths at import. Support helper APKs, custom test IDs and runner arguments, library and standalone test modules, and managed devices |
-| **Lint parity** | `kiln lint` runs SDK lint, including baselines and custom rules. Imported `checkReleaseBuilds` runs fatal checks before packaging. | Compare against Gradle's lint version and model, including generated sources, tests, rule compatibility and cross-module analysis |
+| **Lint parity** | `kiln lint` runs SDK lint, including baselines and custom rules. Imported `checkReleaseBuilds` runs fatal checks before packaging. | Kiln marks generated and test sources. Compare test dependencies, rule compatibility, build script checks and cross-module analysis against Gradle |
 | **Format and static checks** (Spotless, detekt, ktlint) | no command. Spotless is mentioned once at the import, the others are named | they have programs of their own; a recipe for CI |
 | **Publishing a library**, uploading to Play, Baseline Profile generation | no command | after device tests and lint |
 
@@ -110,7 +110,7 @@ So Kiln needs less than half the memory and is at once ready if nothing changed,
 
 **Lint check on macOS.** Kiln compiled DuckDuckGo's JVM rule module in a small fixture. A hardcoded color triggered its custom rule. The baseline filtered six errors and five warnings. The installed SDK lint reported skipping two AndroidX lifecycle checks because of an incompatible API. A separate fixture verified that a fatal issue in release resources blocked packaging and left debug unaffected.
 
-On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` and `UnusedResources`. SDK lint also reported two `MissingVersion` warnings despite the version in the merged manifest. Gradle alone reported `OldTargetApi`, `AndroidGradlePluginVersion`, three `GradleDependency` warnings and `NotShrinkingResources`.
+On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` and `UnusedResources`. Originally SDK lint also reported two `MissingVersion` warnings. After Kiln verified both fields in the merged manifest and disabled that specific check for the variant, only the two layout findings remained. Removing the version name in the example re-enabled the check. Gradle alone reported `OldTargetApi`, `AndroidGradlePluginVersion`, three `GradleDependency` warnings and `NotShrinkingResources`.
 
 ## 5. What was not tried
 
@@ -133,7 +133,7 @@ On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` 
 ## In which order
 
 1. **Check the remaining silent differences** in section 0, especially custom tasks and changes to compiled classes.
-2. **Device test coverage and lint parity.** Compare instrumentation class paths and results on a larger app. Check SDK lint against Gradle on a full project, including the manifest differences above.
+2. **Device test coverage and lint parity.** Compare instrumentation class paths and results on a larger app. Check SDK lint against Gradle on a full project, including the build script differences above.
 3. **The app module's Kotlin step in large apps**, the largest part of the time.
 4. **Compare DuckDuckGo release builds** once signing and the remaining import differences are resolved. The debug comparison is in section 4.
 5. **Element X and Thunderbird**, to find what these three projects did not show.

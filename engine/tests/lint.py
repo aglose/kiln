@@ -22,6 +22,7 @@ with TemporaryDirectory() as directory:
     app = root / "app"
     build = app / "kiln.xdl"
     build.write_text(build.read_text().replace("androidApplication {", """androidApplication {
+  buildConfig [EXAMPLE: true]
   lint { checkReleaseBuilds true, xmlReport true, sarifReport true }"""))
     (app / "lint.xml").write_text('<lint><issue id="HardcodedText" severity="fatal"/></lint>')
     layout = app / "src/release/res/layout/title.xml"
@@ -29,8 +30,23 @@ with TemporaryDirectory() as directory:
     layout.write_text("""<TextView xmlns:android="http://schemas.android.com/apk/res/android"
         android:layout_width="wrap_content" android:layout_height="wrap_content"
         android:text="Only in release" />""")
+    for source_set, name in [("test", "Unit"), ("androidTestDebug", "Device"), ("androidTestRelease", "Release")]:
+        file = app / f"src/{source_set}/java/kiln/example/{name}.java"
+        file.parent.mkdir(parents=True)
+        file.write_text(f"package kiln.example; class {name} {{}}")
     debug = run("lint")
+    assert "MissingVersion" not in debug["reports"][0]["text"], debug
+    descriptor = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    sources = descriptor.findall("module/src")
+    assert {Path(s.get("file")).name for s in sources if s.get("test") == "true"} == {"Unit.java", "Device.java"}
+    assert any(s.get("generated") == "true" and s.get("file").endswith("BuildConfig.java") for s in sources)
+    assert any(s.get("file").endswith("MainActivity.kt") and s.get("test") is None for s in sources)
     assert "HardcodedText" not in debug["reports"][0]["text"], debug
+    config = build.read_text()
+    build.write_text(config.replace('versionName "1.0"', ''))
+    missing = run("lint")
+    assert "MissingVersion" in missing["reports"][0]["text"], missing
+    build.write_text(config)
     release = run("lint", "--variant", "release", "--vital", success=False)
     report = release["reports"][0]
     xml, sarif = map(Path, report["files"])
