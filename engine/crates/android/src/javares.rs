@@ -2,7 +2,7 @@
 //! `getResourceAsStream`. The rules are those of Android's build, including which duplicates are errors.
 
 use crate::apk::{Entry, Source};
-use crate::error::{At, Error, Result};
+use crate::error::{Error, Result};
 use crate::packaging::{is_stored, Action, Rules};
 use crate::par_map;
 use crate::zip::Archive;
@@ -140,14 +140,18 @@ pub fn merge(inputs: &[Input], rules: &Rules, no_compress: &[String], threads: u
     Ok(Merged { entries, warnings })
 }
 
-/// The ProGuard/R8 rules that jars carry in META-INF/proguard, for a release build, as (jar and entry, rules).
-pub fn proguard_rules(jar: &Path) -> Result<Vec<(String, String)>> {
+/// The rules for R8 that a jar carries, as (name in the jar, rules): those directly in META-INF/proguard, and those below
+/// META-INF/com.android.tools, whose folders say for which versions of R8 they are.
+pub fn keep_rules(jar: &Path) -> Result<Vec<(String, String)>> {
     let zip = Archive::open(jar)?;
     let mut out = Vec::new();
-    for e in zip.entries.iter().filter(|e| !e.is_dir() && e.name.starts_with("META-INF/proguard/")) {
-        let place = format!("{}!/{}", jar.display(), e.name);
-        let text = String::from_utf8(zip.read(e)?).at(Path::new(&place))?;
-        out.push((place, text));
+    let ours = |n: &str| match n.strip_prefix("META-INF/com.android.tools/") {
+        Some(rest) => rest.contains('/'),
+        None => n.strip_prefix("META-INF/proguard/").is_some_and(|rest| !rest.contains('/')),
+    };
+    for e in zip.entries.iter().filter(|e| !e.is_dir() && ours(&e.name)) {
+        out.push((e.name.clone(), String::from_utf8_lossy(&zip.read(e)?).into_owned()));
     }
+    out.sort();
     Ok(out)
 }

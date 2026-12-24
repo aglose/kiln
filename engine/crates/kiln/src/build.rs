@@ -57,19 +57,29 @@ impl Engine {
         let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
         let from: Vec<&str> = from.into_iter().collect(); kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
 
-        let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}");
+        let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}"); let (small, users) = (self.minified(app)?, self.minified(app)? || !self.debuggable(app));
         let common = std::sync::Arc::new(self.libraries_dex(app)?); for l in &libs {
             let x = self.library(l)?; let l: &str = l; if x.1.as_ref().is_some_and(|a| a.res.is_some()) { p.add(self, n(l, "res"), [], 0.1, 50, move || self.library_resources(l).map(|_| ())); }
-            let size = x.0.iter().filter_map(|j| std::fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() as f32 / 1e6; if !x.0.is_empty() { let c = common.clone(); p.add(self, n(l, "dex"), [], size * 2.5, 100 + (size * 60.0).min(1200.0) as u32, move || self.library_dex(app, l, &c).map(|_| ())); }
+            let size = x.0.iter().filter_map(|j| std::fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() as f32 / 1e6; if !x.0.is_empty() && !small { let c = common.clone(); p.add(self, n(l, "dex"), [], size * 2.5, 100 + (size * 60.0).min(1200.0) as u32, move || self.library_dex(app, l, &c).map(|_| ())); }
         }
-        p.add(self, n(&app.path, "fixed dex"), [], 5.0, 400, move || self.fixed_dex(app).map(|_| ()));
+        if !users { p.add(self, n(&app.path, "fixed dex"), [], 5.0, 400, move || self.fixed_dex(app).map(|_| ())); }
         self.compile_steps(&mut p, &all, &used)?;
         let every = |k: &'static str| -> Vec<String> { all.iter().map(|m| n(&m.path, k)).collect() }; let a = app.path.as_str();
         p.add(self, n(a, "manifest"), every("manifest"), 0.5, 50, move || self.manifest(app));
-        p.add(self, n(a, "link"), every("resources").into_iter().chain([n(a, "manifest")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(app)); p.add(self, n(a, "R dex"), [n(a, "link")], 0.5, 200, move || self.r_dex(app));
+        p.add(self, n(a, "link"), every("resources").into_iter().chain([n(a, "manifest")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(app)); if !small { p.add(self, n(a, "R dex"), [n(a, "link")], 0.5, 200, move || self.r_dex(app)); }
         if app.features.hilt.is_some() { p.add(self, n(a, "hilt"), every("kotlin").into_iter().chain(every("javac")), 3.0, 600, move || self.hilt(app)); }
-        for m in all.iter().copied().filter(|m| used.contains(m.path.as_str()) || m.path == app.path) {
+        if !small { for m in all.iter().copied().filter(|m| used.contains(m.path.as_str()) || m.path == app.path) {
             let mut below = self.closure(&[m])?; below.pop(); p.add(self, n(&m.path, "dex"), [n(&m.path, "kotlin"), n(&m.path, "javac")].into_iter().chain((m.path == app.path).then(|| n(a, "hilt"))), 0.4, 250, move || self.dex(app, m, &below));
+        } }
+        if users {
+            let code: Vec<String> = p.steps.iter().map(|s| s.name.clone()).filter(|s| s.ends_with(" dex") || s.ends_with(" kotlin") || s.ends_with(" javac") || s.ends_with(" hilt")).chain([n(a, "link")]).collect();
+            if small {
+                p.add(self, n(a, "java files"), code.clone(), 0.5, 100, move || self.java_files(app)); p.add(self, n(a, "profile rules"), code.clone(), 2.0, 300, move || self.whole_profile(app));
+                // R8 needs most of the memory that there is.
+                p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]), 40.0, 2600, move || self.shrink(app));
+            } else { p.add(self, n(a, "one dex"), code, 3.0, 800, move || self.one_dex(app)); }
+            let done = [n(a, "shrink"), n(a, "one dex")]; p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app));
+            if !self.debuggable(app) { p.add(self, n(a, "profile"), [n(a, "library dex")], 1.0, 300, move || self.profile(app)); }
         }
         let before: Vec<String> = p.steps.iter().map(|s| s.name.clone()).collect(); p.add(self, n(a, "apk"), before, 0.5, 100, move || self.apk(app).map(|_| ()));
 

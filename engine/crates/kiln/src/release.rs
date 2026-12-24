@@ -1,0 +1,181 @@
+//! What an application for users needs beyond a debug build: R8, small resources, the profile for Android's compiler, and few dex files.
+use crate::{engine::{android, hash, s, Engine, Res}, files::{err, list, put, remove}, worker::Msg};
+use kiln_android::{javares, zip::{stored, Archive}};
+use kiln_xdl::project::{KeepRules, Module};
+use std::{cmp::Ordering, fs, path::{Path, PathBuf}};
+
+/// Rules with the name under which people know them.
+type Named = (String, String);
+
+impl Engine {
+    fn switch(&self, app: &Module, of: impl Fn(&kiln_xdl::project::BuildType) -> Option<&kiln_xdl::outside::Given<bool>>) -> Res<bool> {
+        let t = self.variant(app).build_type; let Some(b) = self.a(app)?.build_types.iter().find(|b| b.name == t) else { return Ok(false) }; of(b).map_or(Ok(false), |g| self.p.outside.switch(g))
+    }
+    /// Whether R8 shrinks the code of the application.
+    pub fn minified(&self, app: &Module) -> Res<bool> { self.switch(app, |b| b.minify.as_ref()) }
+    /// Whether R8 also takes out resources.
+    pub fn shrinks(&self, app: &Module) -> Res<bool> {
+        let r = self.switch(app, |b| b.shrink_resources.as_ref())?; if r && !self.minified(app)? { return Err(format!("{}: shrinkResources needs minify, because R8 finds out which resources the code uses", app.path)); } Ok(r)
+    }
+
+    /// All rules about what R8 must keep: of the application, of its modules and libraries, and of the resources.
+    fn keep_rules(&self, app: &Module) -> Res<Vec<Named>> {
+        let a = self.a(app)?; let t = self.variant(app).build_type; let mut out: Vec<Named> = vec![]; let read = |f: &Path| fs::read_to_string(f).map_err(err(f)); let tool = self.tool("android")?;
+        let part = |n: &str| -> Res<String> { let b = android(Archive::open(&tool[0]).and_then(|z| z.read_name(&format!("com/android/build/gradle/{n}.txt"))))?.ok_or_else(|| format!("{} has no {n}.txt", tool[0].display()))?; String::from_utf8(b).map_err(|e| e.to_string()) };
+        for k in a.build_types.iter().filter(|b| b.name == t).flat_map(|b| &b.keep_rules) {
+            out.push(match k {
+                KeepRules::File(f) => (format!("{}/{f}", app.dir), read(&self.p.root.join(&app.dir).join(f))?),
+                KeepRules::Sdk(n) => (n.to_string(), [part("proguard-header")?, if n.contains("optimize") { part("proguard-optimizations")? } else { "-dontoptimize\n".into() }, part("proguard-common")?].join("\n")),
+            });
+        }
+        let r8 = self.r8_version()?; for n in self.libs("runtime", app) {
+            if n.starts_with(':') {
+                let m = self.module(n)?; let d = self.p.root.join(&m.dir); let mut files: Vec<PathBuf> = m.android.iter().flat_map(|a| &a.consumer_keep_rules).map(|f| d.join(f)).collect(); for d in self.folders(m, "keepRules") { files.extend(list(&d, &|_| true)); } files.extend(self.made_rules(m));
+                for f in files { let place = s(f.strip_prefix(&self.p.root).unwrap_or(&f)); let t = read(&f)?; let c = no_globals(&t); if c != t { self.notes.lock().unwrap().insert(format!("{place}: rules that would change the whole application are left out, as in every library")); } out.push((place, c)); } continue;
+            }
+            let l = self.library(n)?; let aar = l.1.as_ref(); let own = aar.and_then(|a| a.proguard.as_ref()).map(|f| fs::read(f).map_err(err(f))).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
+            let mut found = vec![]; for (i, j) in l.0.iter().enumerate() { let mut r = android(javares::keep_rules(j))?; // The jar in an AAR names only rules for versions of R8, and the jars beside it none.
+                if aar.is_some() { if i > 0 { break; } r.retain(|x| x.0.starts_with(TARGETED)); } found.append(&mut r); }
+            let targeted = found.iter().any(|x| x.0.starts_with(TARGETED)); if targeted { found.retain(|x| x.0.strip_prefix(TARGETED).and_then(|p| p.split_once('/')).is_some_and(|(d, _)| fits(d, &r8))); } else if let Some(t) = own { found = vec![("proguard.txt".into(), t)]; }
+            out.extend(found.into_iter().map(|(f, t)| (format!("{n} ({f})"), no_globals(&t))));
+        }
+        if !self.shrinks(app)? { let f = self.at(&app.path).join("aapt-rules.txt"); out.push(("the resources and the manifest".into(), read(&f)?)); }
+        for f in self.made_rules(app) { out.push((s(f.strip_prefix(&self.p.root).unwrap_or(&f)), read(&f)?)); }
+        for d in self.folders(app, "keepRules") { for f in list(&d, &|_| true) { out.push((s(f.strip_prefix(&self.p.root).unwrap_or(&f)), read(&f)?)); } } Ok(out)
+    }
+    /// Rules among the files that a module brings along, such as those that Hilt writes for view models.
+    fn made_rules(&self, m: &Module) -> Vec<PathBuf> { self.class_folders(m).into_iter().chain([self.at(&m.path).join("ksp/resources")]).chain(self.folders(m, "resources")).flat_map(|d| list(&d.join("META-INF/proguard"), &|_| true)).collect() }
+    fn r8_version(&self) -> Res<String> {
+        for j in self.tool("d8")? { if let Some(b) = android(Archive::open(&j).and_then(|z| z.read_name("r8-version.properties")))? { if let Some(v) = String::from_utf8_lossy(&b).lines().find_map(|l| l.strip_prefix("version.version=")) { return Ok(v.trim().into()); } } } Err("the tool d8 does not say which version of R8 it has".into())
+    }
+
+    /// The files with the rules of the baseline profile, the libraries' first, and those of the startup profile.
+    fn profile_rules(&self, app: &Module) -> Res<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let (mut l, mut start) = (vec![], vec![]);
+        for n in self.libs("runtime", app) { let f = if n.starts_with(':') { let m = self.module(n)?; if m.android.is_none() { continue; } self.p.root.join(&m.dir).join("src/main/baseline-prof.txt") } else { match &self.library(n)?.1 { Some(a) => a.dir.join("baseline-prof.txt"), None => continue } }; if f.is_file() { l.push(f); } }
+        // The plugin that records profiles leaves them in `generated`.
+        let made = app.features.baseline_profile.as_ref(); let mut dirs = self.folders(app, "baselineProfiles"); if made.is_some() { dirs.extend(self.folders(app, "generated/baselineProfiles")); }
+        for f in dirs.iter().flat_map(|d| list(d, &|_| true)) { if f.file_name().is_some_and(|n| n == "startup-prof.txt") { if made.is_some_and(|b| b.dex_layout_optimization) { start.push(f.clone()); } } l.push(f); }
+        let f = self.p.root.join(&app.dir).join("src/main/baseline-prof.txt"); if f.is_file() { l.push(f); } Ok((l, start))
+    }
+    fn sums(&self, files: &[PathBuf]) -> Res<String> { files.iter().map(|f| Ok(self.hashes.of(f)?.to_hex().to_string())).collect::<Res<Vec<_>>>().map(hash) }
+    /// Every class of the application, for R8: folders of the application, folders of its modules, jars.
+    fn program(&self, app: &Module) -> Res<(Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>)> {
+        let (mods, libs) = self.parts(app)?; let mut jars = vec![self.at(&app.path).join("R-all.jar")]; for l in libs { jars.extend(self.library(l)?.0.iter().cloned()); } Ok((self.class_folders(app), mods.iter().flat_map(|m| self.class_folders(m)).collect(), jars))
+    }
+    fn program_sum(&self, app: &Module) -> Res<String> {
+        let (own, mods, _) = self.program(app)?; let (_, libs) = self.parts(app)?; let mut k = vec![self.hashes.of(&self.at(&app.path).join("R-all.jar"))?.to_hex().to_string()]; for d in own.iter().chain(&mods) { k.push(s(d)); for (n, h) in self.hashes.tree(d)? { if n.ends_with(".class") { k.push(n); k.push(h.to_hex().to_string()); } } } k.extend(libs.iter().map(|l| self.sum(l))); Ok(hash(k))
+    }
+    /// The rules of the profile with one line for each class and method: R8 gives them other names and can only follow what is named.
+    pub fn whole_profile(&self, app: &Module) -> Res {
+        let out = self.at(&app.path).join("profile-rules.txt"); let (rules, _) = self.profile_rules(app)?; if rules.is_empty() { return remove(&out); }
+        self.keyed(&format!("{} profile rules", app.path), hash([self.sums(&rules)?, self.program_sum(app)?, self.tool_sum("android")]), &[&out], || {
+            let (own, mods, jars) = self.program(app)?; let mut q = Msg::step("profile").with("out", s(&out)); for f in self.tool("android")? { q = q.with("tool", s(&f)); } for f in &rules { q = q.with("rules", s(f)); } for f in own.iter().chain(&mods).chain(&jars) { q = q.with("classes", s(f)); } self.call(q).map(|_| vec![])
+        })?; Ok(())
+    }
+    /// The profile as Android reads it, for the dex files as they are packed.
+    pub fn profile(&self, app: &Module) -> Res {
+        let at = self.at(&app.path); let out = at.join("profile"); let rules = if self.minified(app)? { let mut l = vec![at.join("r8/profile.txt"), at.join("profile-library.txt")]; l.retain(|f| f.is_file()); l } else { self.profile_rules(app)?.0 }; if rules.is_empty() { return remove(&out); }
+        let dex = self.release_dex(app)?; let mut k = vec![self.sums(&rules)?, self.tool_sum("android")]; for d in &dex { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); }
+        self.keyed(&format!("{} profile", app.path), hash(k), &[&out], || {
+            let mut q = Msg::step("profile").with("out", s(&out)); for f in self.tool("android")? { q = q.with("tool", s(&f)); } for f in &rules { q = q.with("rules", s(f)); } for d in &dex { q = q.with("dex", s(d)); } self.call(q).map(|_| vec![])
+        })?; Ok(())
+    }
+    /// The folders with the dex files of an application that is not for debugging, in their order.
+    pub fn release_dex(&self, app: &Module) -> Res<Vec<PathBuf>> { let at = self.at(&app.path); Ok([if self.minified(app)? { "r8/dex" } else { "dex-all" }, "dex-library"].iter().map(|d| at.join(d)).filter(|d| d.is_dir()).collect()) }
+
+    /// Code, files and resources of the whole application through R8.
+    pub fn shrink(&self, app: &Module) -> Res {
+        let at = self.at(&app.path); let a = self.a(app)?; let to = at.join("r8"); let rules = self.keep_rules(app)?; let res = self.shrinks(app)?; let (own, mods, jars) = self.program(app)?; let (_, libs) = self.parts(app)?; let sdk = self.sdk(a.compile_sdk)?; let (java, ap) = (at.join("java.jar"), at.join("linked.ap_"));
+        let (_, start) = self.profile_rules(app)?; let profile = Some(at.join("profile-rules.txt")).filter(|f| f.is_file()); let (mut q, k) = self.dex_request(app, app.features.hilt.is_some() || mods_with_hilt(self, app)?)?; q.0[0].1 = "shrink".into();
+        // Files with tools:keep say what R8 must not take out.
+        let mut keep = vec![]; if res { for n in self.libs("manifests", app).iter().map(String::as_str).chain([app.path.as_str()]) { if n.starts_with(':') { for d in self.folders(self.module(n)?, "res") { keep.extend(list(&d, &|n| n.ends_with(".xml"))); } } else if let Some(d) = self.library(n)?.1.as_ref().and_then(|a| a.res.clone()) { keep.extend(list(&d, &|n| n.ends_with(".xml"))); } } }
+        let mut mine = vec![]; for f in keep { let b = fs::read(&f).map_err(err(&f))?; if b.windows(10).any(|w| w == b"tools:keep") || b.windows(13).any(|w| w == b"tools:discard") || b.windows(16).any(|w| w == b"tools:shrinkMode") { mine.push(f); } }
+        let mut key = vec![k, self.program_sum(app)?, self.hashes.of(&java)?.to_hex().to_string(), self.sums(&start)?, self.sums(&mine)?, res.to_string()]; if res { key.push(self.hashes.of(&ap)?.to_hex().to_string()); } if let Some(p) = &profile { key.push(self.hashes.of(p)?.to_hex().to_string()); } key.extend(rules.iter().flat_map(|r| [r.0.clone(), r.1.clone()]));
+        let (strict, full, optimize) = (self.property("android.r8.strictFullModeForKeepRules", true)?, self.property("android.enableR8.fullMode", true)?, self.property("android.r8.optimizedResourceShrinking", true)?); key.push(format!("{strict} {full} {optimize}"));
+        self.keyed(&format!("{} shrink", app.path), hash(key), &[&to], || {
+            remove(&to)?; let texts = to.join("rules"); fs::create_dir_all(&texts).map_err(err(&texts))?; q = q.with("out", s(&to.join("dex"))).with("reports", s(&to)).with("threads", self.threads.to_string()).with("java", s(&java)).with("javaOut", s(&to.join("java.jar"))).with("lenient", (!strict).to_string()).with("compat", (!full).to_string()).with("optimizeRes", optimize.to_string());
+            for (i, (n, t)) in rules.iter().enumerate() { let f = texts.join(format!("{i:03}.txt")); put(&f, t.as_bytes())?; q = q.with("rules", format!("{n}\t{}", s(&f))); }
+            for f in &own { q = q.with("app", s(f)); } for f in &mods { q = q.with("in", s(f)); } for f in &jars { q = q.with("lib", s(f)); }
+            if app.features.hilt.is_some() || app.features.firebase_performance { for d in own.iter().chain(&mods) { q = q.with("classpath", s(d)); } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
+            if !start.is_empty() { let f = to.join("startup.txt"); let l = start.iter().map(|f| fs::read_to_string(f).map_err(err(f))).collect::<Res<Vec<_>>>()?; put(&f, l.join("\n").as_bytes())?; q = q.with("startup", s(&f)); } if let Some(p) = &profile { q = q.with("profile", s(p)).with("profileOut", s(&to.join("profile.txt"))); } if res { q = q.with("res", s(&ap)).with("resOut", s(&to.join("resources.pb"))); for f in &mine { q = q.with("resKeep", s(f)); } }
+            for f in sdk.full.iter().skip(1).chain(sdk.lambda.iter()) { q = q.with("library", s(f)); } self.call(q).map(|_| vec![])
+        })?; Ok(())
+    }
+    /// A switch in gradle.properties about how R8 works, by the name it has there.
+    fn property(&self, name: &str, usual: bool) -> Res<bool> { use kiln_xdl::outside::{Source, SourceKind}; Ok(self.p.outside.look_up(&Source { kind: SourceKind::Property, name: name.into(), otherwise: None, at: String::new() }).ok().map_or(usual, |v| v.trim() == "true")) }
+
+    /// Without R8: the dex files of everything in as few files as possible.
+    pub fn one_dex(&self, app: &Module) -> Res {
+        let at = self.at(&app.path); let out = at.join("dex-all"); let (mods, libs) = self.parts(app)?; let all = self.libraries_dex(app)?; let mut from = vec![at.join("dex-classes"), at.join("dex-R")]; from.extend(mods.iter().map(|m| self.at(&m.path).join("dex-classes"))); for l in libs { from.extend(self.library_dex(app, l, &all)?); } from.retain(|d| d.is_dir());
+        let (mut q, k) = self.d8("dex-merge", app)?; let mut k = vec![k]; for d in &from { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
+        self.keyed(&format!("{} one dex", app.path), hash(k), &[&out], || { for d in &from { q = q.with("in", s(d)).with("globals", s(d)); } self.call(q.with("out", s(&out)).with("threads", self.threads.to_string())).map(|_| vec![]) })?; Ok(())
+    }
+    /// Java's newer library classes for older Android versions: those that the application uses.
+    pub fn used_desugaring(&self, app: &Module) -> Res {
+        let at = self.at(&app.path); let (out, names, profile) = (at.join("dex-library"), at.join("mapping.txt"), at.join("profile-library.txt")); let a = self.a(app)?; let small = self.minified(app)?; let map = at.join("r8/mapping.txt");
+        let Some(config) = self.desugar_config(a)? else { remove(&out)?; remove(&profile)?; if small { fs::copy(&map, &names).map_err(err(&names))?; } return Ok(()) };
+        let dex = at.join(if small { "r8/dex" } else { "dex-all" }); let sdk = self.sdk(a.compile_sdk)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string()]; k.extend(self.hashes.tree(&dex)?.into_iter().map(|f| f.1.to_hex().to_string())); if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
+        let (rules, _) = self.profile_rules(app)?; k.push(self.sums(&rules)?); let made: Vec<&Path> = if small { vec![&out, &names] } else { vec![&out] };
+        self.keyed(&format!("{} library dex", app.path), hash(k), &made, || {
+            remove(&profile)?; let (mut c, _) = self.d8("l8-classes", app)?;
+            for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); c = c.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); c = c.with("library", s(f)); }
+            let whole = self.shared("desugared", &id, |d| self.call(c.with("desugarLib", s(&config)).with("threads", self.threads.to_string()).with("out", s(&d.join("classes.jar")))).map(|_| ()))?.join("classes.jar"); if small { q = q.with("mapping", s(&map)).with("mappingOut", s(&names)); } else { q = q.with("keepNames", "true"); }
+            if !rules.is_empty() {
+                let lines = at.join("profile-library-rules.txt"); let mut p = Msg::step("profile").with("out", s(&lines)).with("classes", s(&whole)); for f in self.tool("android")? { p = p.with("tool", s(&f)); } for f in &rules { p = p.with("rules", s(f)); } self.call(p)?; q = q.with("profile", s(&lines)).with("profileOut", s(&profile));
+            }
+            fs::create_dir_all(&out).map_err(err(&out))?; self.call(q.with("desugarLib", s(&config)).with("dex", s(&dex)).with("whole", s(&whole)).with("threads", self.threads.to_string()).with("out", s(&out))).map(|_| vec![])
+        })?; Ok(())
+    }
+    /// The resources as they are packed: in Android's own format, and with short names for the files.
+    pub fn small_resources(&self, app: &Module) -> Res {
+        let at = self.at(&app.path); let out = at.join("small.ap_"); let shrunk = self.shrinks(app)?; let from = if shrunk { at.join("r8/resources.pb") } else { at.join("linked.ap_") }; let debug = self.debuggable(app);
+        self.keyed(&format!("{} small resources", app.path), hash([self.hashes.of(&from)?.to_hex().to_string(), self.tool_sum("aapt2"), format!("{shrunk} {debug}")]), &[&out], || {
+            let mut now = from.clone(); let tool = self.aapt_file()?; let run = |a: &[&str]| -> Res { let o = std::process::Command::new(&tool).args(a).output().map_err(|e| format!("cannot start {}: {e}", tool.display()))?; if o.status.success() { Ok(()) } else { Err(format!("aapt2 {} failed: {}", a[0], String::from_utf8_lossy(&o.stderr).trim())) } };
+            let (plain, small) = (at.join("binary.ap_"), at.join("short.ap_")); if shrunk { run(&["convert", "-o", &s(&plain), "--output-format", "binary", &s(&from)])?; now = plain.clone(); }
+            if !debug { run(&["optimize", &s(&now), "--shorten-resource-paths", &format!("--resource-path-shortening-map={}", s(&at.join("resource-names.txt"))), "-o", &s(&small)])?; let size = |f: &Path| fs::metadata(f).map(|m| m.len()).map_err(err(f)); if size(&small)? < size(&now)? { now = small.clone(); } }
+            if now == from { fs::copy(&now, &out).map_err(err(&out))?; } else { fs::rename(&now, &out).map_err(err(&out))?; } remove(&plain)?; remove(&small)?; Ok(vec![])
+        })?; Ok(())
+    }
+    /// Files that are no classes, as one jar for R8.
+    pub fn java_files(&self, app: &Module) -> Res {
+        let out = self.at(&app.path).join("java.jar"); let (inputs, _, k) = self.file_inputs(app)?; self.keyed(&format!("{} java files", app.path), hash(k), &[&out], || { let j = self.merged_java(app, &inputs)?; let l = j.into_iter().map(|e| Ok((e.name, android(e.source.read())?))).collect::<Res<Vec<_>>>()?; put(&out, &android(stored(&l))?)?; Ok(vec![]) })?; Ok(())
+    }
+    /// Which version of the sources the application was made from, as Android's build notes it.
+    pub fn version_control(&self) -> String {
+        let git = self.p.root.join(".git"); let none = |why: &str| format!("generate_error_reason: {why}\n"); if !git.exists() { return none("NO_SUPPORTED_VCS_FOUND"); } let Ok(h) = fs::read_to_string(git.join("HEAD")) else { return none("NO_VALID_GIT_FOUND") }; let h = h.trim();
+        let id = match h.strip_prefix("ref: ") { None => h.to_string(), Some(r) => match fs::read_to_string(git.join(r)) { Ok(t) => t.trim().into(), Err(_) => return none("NO_VALID_GIT_FOUND") } }; format!("repositories {{\n  system: GIT\n  local_root_path: \"$PROJECT_DIR\"\n  revision: \"{id}\"\n}}\n")
+    }
+}
+fn mods_with_hilt(e: &Engine, app: &Module) -> Res<bool> { Ok(e.parts(app)?.0.iter().any(|m| m.features.hilt.is_some())) }
+
+/// Rules for some versions of R8 only, in a jar.
+const TARGETED: &str = "META-INF/com.android.tools/";
+/// Whether the rules in a folder such as `r8-from-8.2.0-upto-9.0.0` are for this version of R8.
+fn fits(folder: &str, r8: &str) -> bool {
+    let f = folder.to_ascii_lowercase(); let Some(rest) = f.strip_prefix("r8") else { return false }; if rest.is_empty() { return true; }
+    let (from, upto) = match rest.strip_prefix("-from-") { Some(r) => r.split_once("-upto-").map_or((Some(r), None), |(a, b)| (Some(a), Some(b))), None => match rest.strip_prefix("-upto-") { Some(b) => (None, Some(b)), None => return false } };
+    let known = |v: Option<&str>| v.filter(|v| v.contains('.')).map(String::from); known(from).is_none_or(|v| compare(r8, &v) != Ordering::Less) && known(upto).is_none_or(|v| compare(&v, r8) == Ordering::Greater)
+}
+/// `9.3.16` comes after `9.3.2` and after `9.3.16-dev`.
+fn compare(a: &str, b: &str) -> Ordering {
+    let split = |v: &str| { let (n, more) = v.split_once('-').map_or((v, None), |(n, m)| (n, Some(m.to_string()))); (n.split('.').map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>(), more) }; let ((mut x, p), (mut y, q)) = (split(a), split(b)); let n = x.len().max(y.len()); x.resize(n, 0); y.resize(n, 0);
+    x.cmp(&y).then_with(|| match (p, q) { (None, None) => Ordering::Equal, (None, _) => Ordering::Greater, (_, None) => Ordering::Less, (Some(p), Some(q)) => p.cmp(&q) })
+}
+/// Options about the whole application, which a library must not set.
+const GLOBAL: &[&str] = &["include", "libraryjars", "packageobfuscationdictionary", "dontoptimize", "dontshrink", "renamesourcefileattribute", "obfuscationdictionary", "printusage", "dontobfuscate", "outjars", "printmapping", "processkotlinnullchecks", "printseeds", "overloadaggressively", "printconfiguration", "injars", "basedirectory", "dontrepackage", "allowaccessmodification", "printblastradius", "applymapping", "ignorewarnings", "addconfigurationdebugging", "classobfuscationdictionary"];
+fn no_globals(rules: &str) -> String {
+    let banned = |l: &str| { let l = l.split('#').next().unwrap().trim(); let Some(l) = l.strip_prefix('-') else { return false }; let (o, arg) = l.split_once(char::is_whitespace).map_or((l, ""), |(o, a)| (o, a.trim())); GLOBAL.contains(&o) || matches!(o, "repackageclasses" | "flattenpackagehierarchy") && arg.is_empty() };
+    if !rules.lines().any(banned) { return rules.into(); } rules.lines().map(|l| if banned(l) { format!("# left out: {l}\n") } else { format!("{l}\n") }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn rules_for_versions() {
+        for (f, yes) in [("r8", true), ("r8-from-8.2.0", true), ("r8-upto-9.0.0", false), ("r8-from-8.0.0-upto-9.4.0", true), ("r8-from-9.4.0", false), ("R8-UPTO-10.0.0", true), ("proguard", false), ("r8-from-9.3.16", true), ("r8-upto-9.3.16", false), ("r8-upto-9.3.16-dev", false)] { assert_eq!(fits(f, "9.3.16"), yes, "{f}"); }
+    }
+    #[test] fn libraries_set_nothing_for_all() {
+        let t = "-keep class a.B { *; }\n -dontobfuscate # no\n-repackageclasses\n-repackageclasses x\n-dontwarn a.**\n"; assert_eq!(no_globals(t), "-keep class a.B { *; }\n# left out:  -dontobfuscate # no\n# left out: -repackageclasses\n-repackageclasses x\n-dontwarn a.**\n"); assert_eq!(no_globals("-keep class c"), "-keep class c");
+    }
+}

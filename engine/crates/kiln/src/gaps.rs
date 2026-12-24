@@ -38,7 +38,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     let Some(k) = &m.android else { return }; for f in ["viewBinding", "dataBinding", "aidl", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     for (what, l) in [("resValues", &e["resValues"]), ("manifest placeholders", &e["placeholders"]), ("abiFilters", &e["abiFilters"]), ("native code built by CMake or ndk-build", &e["native"]), ("splits", &e["splits"]), ("noCompress", &e["noCompress"]), ("filters for languages", &e["locales"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
-    if e["localeConfig"] == true { out.push("generateLocaleConfig is not supported".into()); } if e["minify"] == true { out.push("this variant is minified, and Kiln does not run R8 yet".into()); }
+    if e["localeConfig"] == true { out.push("generateLocaleConfig is not supported".into()); }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
     let flavors: Vec<_> = v.flavors.iter().filter_map(|n| k.flavors.iter().find(|f| &f.name == n)).collect(); let bt = k.build_types.iter().find(|b| b.name == v.build_type); let o = &p.outside;

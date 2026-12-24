@@ -7,6 +7,7 @@ mod files;
 mod lock;
 mod moving;
 mod package;
+mod release;
 #[allow(dead_code)] mod reach;
 mod sched;
 mod server;

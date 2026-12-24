@@ -233,6 +233,12 @@ impl Aapt2 {
         if let Some(d) = l.density {
             a.extend(["--preferred-density".into(), d.into()]);
         }
+        if l.proto {
+            a.push("--proto-format".into());
+        }
+        if let Some(p) = l.keep_rules {
+            a.extend(["--proguard-minimal-keep-rules".into(), "--proguard".into(), text(p)?]);
+        }
         if let Some(p) = l.stable_ids_in {
             a.extend(["--stable-ids".into(), text(p)?]);
         }
@@ -280,6 +286,10 @@ pub struct Link<'a> {
     pub locales: &'a [String],
     /// Keep one density, for a build for one device.
     pub density: Option<&'a str>,
+    /// Write the format that R8 reads to shrink resources, instead of Android's own.
+    pub proto: bool,
+    /// Where to write what R8 must keep because the manifest and the resources name it.
+    pub keep_rules: Option<&'a Path>,
 }
 
 #[derive(Debug)]

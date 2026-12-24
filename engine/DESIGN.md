@@ -1,6 +1,6 @@
 # Kiln engine: a build system for Android and Kotlin that does not run Gradle
 
-Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds, tests on a device and lint do not work yet. See [The test that decided](#the-test-that-decided).
+Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK; app bundles, tests on a device and lint do not work yet. See [The test that decided](#the-test-that-decided).
 
 ## What it is
 
@@ -142,6 +142,7 @@ Whole builds from the command to the signed APK, as a person types it. The same 
 | | Small app, Gradle | Kiln | Now in Android, Gradle | Kiln |
 |---|---|---|---|---|
 | Clean, nothing running (3 and 4 rounds) | 25.6 s | 9.4 s | 105.5 s | 75.3 s |
+| The same with `--once`, or on CI: Kiln's process ends with the build (3 rounds) | 25.6 s | 6.9 s | 105.5 s | 50.1 s |
 | Clean, warm | 7.4 s | 1.4 s | 44.7 s | 28.1 s |
 | No change | 1.09 s | 0.02 s | 1.78 s | 0.08 s |
 | Inside a function of a screen | 2.18 s | 0.95 s | 4.11 s | 1.30 s |
@@ -154,7 +155,20 @@ Whole builds from the command to the signed APK, as a person types it. The same 
 
 The project's own settings let Gradle and the Kotlin daemon take 4 GB each; Kiln's one JVM may take 3 GB.
 
-**Weak spots**: a change that many modules really use is only a fifth faster, and in a JVM that is not warm yet it can take longer than a clean build. A clean build with nothing running, which is what CI does, is 1.4 times as fast for the larger app.
+**Weak spots**: a change that many modules really use is only a fifth faster, and in a JVM that is not warm yet it can take longer than a clean build. A clean build with nothing running is 1.4 times as fast for the larger app, and 2.1 times with `--once`.
+
+**With `--once`**, which is also what it does when `CI` is set, Kiln tells Java to leave its thorough compiler off. For one build that compiler costs more than it gives back: a clean Now in Android took 46 to 52 s without it and 66 s with it. In a process that stays it is on, because every later build profits.
+
+**Release builds** of Now in Android and the small app with R8, all libraries on the machine. Clean: nothing running, three rounds for Kiln with `--once`, two for Gradle. Gradle's check `lintVital`, which Kiln does not have, is left out here; with it Gradle took 228 and 270 s.
+
+| | Small app, Gradle | Kiln | Now in Android, Gradle | Kiln |
+|---|---|---|---|---|
+| Clean, nothing running | 68 and 69 s | 33 s | 220 and 221 s | 157 s |
+| Change inside a function, processes warm: five edits | | | 142, 91, 86, 70, 66 s | 73, 58, 55, 53, 52 s |
+| No change | | | 1.89 s | 0.13 s |
+| Most memory, clean | 2.4 GB | 1.9 GB | 8.1 GB | 4.4 GB |
+
+R8 is the same program in both and takes most of the time, 51 s even in a warm process. So the lead is smaller than in debug builds.
 
 **Tests**, Now in Android, 173 of them, Robolectric and screenshots included. Two or three rounds, the middle value or both. Everything was compiled before unless an edit is named; Gradle ran with a warm daemon and without its build cache.
 
@@ -178,7 +192,9 @@ Against Gradle's clean build: the same 629 entries (108 for the small app), no c
 
 Against Kiln's own clean build: 27 edits, one after the other, each compared with a clean build in another folder. Every output file and the APK were equal byte for byte. In the small app the same holds after builds that were killed at 15 different moments, two builds at once, a changed signing key, a changed environment value and a removed feature.
 
-Both apps were started on an emulator (Android 11, without hardware acceleration) and keep running. Its image is one for tests that draws no pictures, so what was checked are the texts on the first screens.
+**Release builds** against Gradle's, with R8: Now in Android has the same 6,201 classes with the same fields, methods and code sizes, the same 248 keep rules, and a baseline profile with the same 11,272 lines. The small app was also built with desugaring, `shrinkResources`, `tools:keep`, services, reflection and a build type that is debuggable and minified: every entry the same, the packing aside. The packages are 2 % smaller. Without `minify`, some helper classes of D8 have other names and the classes are split over the dex files in another way. Ten edits, each in a release and in one without R8, gave byte for byte what a clean build gives.
+
+Both apps, debug and release, were started on an emulator (Android 11, without hardware acceleration) and keep running. Its image is one for tests that draws no pictures, so what was checked are the texts on the first screens.
 
 ### Finding the libraries
 
@@ -213,6 +229,37 @@ The first build ever is long because every library is converted to dex once. Tha
 
 A library's dex depends on more than its jar: the class changes, the libraries it is desugared against, `minSdk`, the desugaring settings and D8's version are all part of its key.
 
+## Release builds
+
+`kiln build --variant release` makes an app for users. What it needs stands in the build type:
+
+```
+buildTypes [
+  debug: {}
+  release: {
+    minify true
+    shrinkResources true
+    keepRules [:androidOptimize, "keep.pro"]
+    signing :upload
+  }
+]
+```
+
+| Step | Done by |
+|---|---|
+| Keep rules of the app, its modules, its libraries, Hilt and the resources | Rust, with the same rules about versions of R8 and about options a library must not set as in Gradle |
+| Baseline profile: patterns written out before R8 renames classes, then in Android's own format | Google's profgen, in the JVM |
+| Shrink, optimize, rename, and leave out unused resources | R8, in the JVM. It gets the classes themselves; no class is converted to dex before |
+| Desugared Java library, only what the app uses | L8 |
+| Short names for resource files | aapt2 |
+| Package | Rust, with libdeflate at its highest level |
+
+- **Without `minify`** each class and each library is converted as in a debug build and all are merged into few dex files.
+- **What R8 did** is in `.kiln/<variant>/app/`: `mapping.txt` with the old names, and in `r8/` the rules in effect, what was removed and what was kept.
+- **R8 always looks at the whole app**, so any change in the code runs it again. A build without a change does not.
+
+Not there yet: app bundles (`.aab`), sending `mapping.txt` to Crashlytics (Kiln says so), taking debug information out of native libraries, and the check `lintVital` that Gradle runs with every release.
+
 ## Tests
 
 `kiln test` runs what stands in `src/test` and in the folders of the variant, such as `src/testDebug`, with JUnit 4, Robolectric, Compose, Hilt and Roborazzi if the module uses them. The tests of a module are a module of their own to Kiln, so they take the same steps, and compile only when what they use changed.
@@ -244,7 +291,7 @@ Now in Android's demo debug app without Gradle: at least 70% of the time on the 
 
 It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Since then Kiln also finds the libraries itself.
 
-Next: release builds with R8, a large app (DuckDuckGo), tests on a device, lint.
+Next: app bundles, a large app (DuckDuckGo), tests on a device, lint.
 
 ## Known hard parts
 

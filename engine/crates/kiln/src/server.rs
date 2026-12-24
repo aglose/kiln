@@ -23,6 +23,9 @@ fn identity() -> String {
 }
 fn user() -> u32 { fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).or_else(|_| fs::metadata(std::env::var_os("HOME").unwrap_or_default()).map(|m| std::os::unix::fs::MetadataExt::uid(&m))).unwrap_or(0) }
 
+/// Whether this process serves one build after the other.
+pub static STAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Sends a command to the server and shows its answer. `None`: there is no server and none could be started.
 pub fn ask(root: &Path, args: &[String], start: bool) -> Res<Option<u8>> {
     let Some(at) = socket(root) else { return Ok(None) }; let mut s = match UnixStream::connect(&at) {
@@ -44,6 +47,7 @@ pub fn ask(root: &Path, args: &[String], start: bool) -> Res<Option<u8>> {
 pub type Out = Arc<dyn Fn(char, &str) + Send + Sync>;
 /// Answers commands until it is told to stop or nobody has asked for a long time. One command at a time; only `stop` does not wait.
 pub fn serve(root: &Path, run: impl Fn(&[String], &mut Option<Engine>, &Out) -> u8) -> Res {
+    STAYS.store(true, std::sync::atomic::Ordering::Relaxed);
     let at = socket(root).ok_or("there is no private folder for the socket")?; if UnixStream::connect(&at).is_ok() { return Ok(()); } let _ = fs::remove_file(&at); let l = UnixListener::bind(&at).map_err(|e| format!("{}: {e}", at.display()))?;
     // Since when nothing is asked, and how many commands are waiting or at work.
     let last = Arc::new(Mutex::new((Instant::now(), 0usize))); let (tx, rx) = std::sync::mpsc::channel::<(UnixStream, Vec<String>)>();
