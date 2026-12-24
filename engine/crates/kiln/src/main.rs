@@ -63,7 +63,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
         ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
         ["build", ref m @ ..] if m.len() < 2 => build(&root()?, m.first().copied(), &how, held, out),
-        ["lock", ref m @ ..] if m.len() < 2 => { let r = root()?; let _guard = alone(&r, out)?; let p = load(&r)?; let old = read_lock(&r)?.unwrap_or_default(); let mut apps = known(&p, &old); if apps.is_empty() || !m.is_empty() || how.variant.is_some() { let (a, v) = choose(&p, m.first().copied(), &how)?; apps.insert((a, v.name)); } write_lock(&r, &p, &old, apps, &how, out).map(|_| ()) }
+        ["lock", ref m @ ..] if m.len() < 2 => { let r = root()?; let _guard = alone(&r, out)?; let mut p = load(&r)?; let old = read_lock(&r)?.unwrap_or_default(); let mut apps = known(&p, &old); if apps.is_empty() || !m.is_empty() || how.variant.is_some() { let (a, v) = choose(&p, m.first().copied(), &how)?; apps.insert((a, v.name)); } write_lock(&r, &mut p, &old, apps, &how, out).map(|_| ()) }
         ["check"] => edit::check(&root()?, opt.contains_key("json"), out),
         ["show", ref m @ ..] if m.len() < 2 => edit::show(&root()?, m.first().copied(), opt.contains_key("json"), out),
         ["fmt", ref f @ ..] if !f.is_empty() => edit::fmt(f, opt.contains_key("check")),
@@ -77,6 +77,12 @@ fn root() -> Result<PathBuf, String> {
     d.ancestors().filter(|d| fs::read_to_string(d.join(kiln_xdl::project::FILE)).is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("project")))).next().map(Path::to_path_buf).ok_or_else(|| format!("no project here: {} and the folders above have no kiln.xdl with a `project`", d.display()))
 }
 fn load(root: &Path) -> Result<kiln_xdl::project::Project, String> { edit::all(kiln_xdl::load(root, &[])) }
+/// Adds the tests of every module that has some, each as a module of its own.
+fn with_tests(p: &mut kiln_xdl::project::Project) {
+    if p.modules.iter().any(|m| m.tests.is_some()) { return; }
+    let has = |m: &&kiln_xdl::project::Module| fs::read_dir(p.root.join(&m.dir).join("src")).into_iter().flatten().flatten().any(|d| d.file_name().to_str().and_then(|n| n.strip_prefix("test")).is_some_and(|n| n != "Fixtures" && !n.starts_with(|c: char| c.is_ascii_lowercase())) && !files::list(&d.path(), &|n| n.ends_with(".kt") || n.ends_with(".java")).is_empty());
+    let l: Vec<_> = p.modules.iter().filter(|m| m.kind != kiln_xdl::project::ModuleKind::AndroidTest).filter(has).map(|m| m.unit_tests()).collect(); p.modules.extend(l); p.modules.sort_by(|a, b| a.path.cmp(&b.path));
+}
 /// One command at a time may write to a project. Ends with the value or this process.
 fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     let d = engine::out_dir(root); fs::create_dir_all(&d).map_err(files::err(&d))?; let g = d.join(".gitignore"); if !g.exists() { files::write(&g, b"*\n")?; } let g = d.join("lock"); let guard = fs::File::create(&g).map_err(files::err(&g))?;
@@ -84,14 +90,16 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
 }
 /// How a command was asked for.
 #[derive(Default, Clone)] struct How { variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool }
-fn write_lock(root: &Path, p: &kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
+fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
+    // Who once asked for the libraries of tests keeps getting them.
+    let plain = p.modules.iter().all(|m| m.tests.is_none()); if old.tests() { with_tests(p); }
     let t = std::time::Instant::now(); let store = files::Store::open(); let r = solve::open(p, &store, how.offline)?; let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let mut l = solve::solve(p, &apps, &r, &store, threads)?; if let Some(g) = old.lists.get("gaps") { l.lists.insert("gaps".into(), g.clone()); }
+    let mut l = solve::solve(p, &apps, &r, &store, threads)?; if let Some(g) = old.lists.get("gaps") { l.lists.insert("gaps".into(), g.clone()); } if plain { p.modules.retain(|m| m.tests.is_none()); }
     files::put(&root.join(lock::FILE), l.text().as_bytes())?; let (n, b) = r.requests(); if !how.json { out('o', &format!("wrote {} with {} libraries in {:.2} s ({n} requests, {:.1} MB)", lock::FILE, l.libraries.len(), t.elapsed().as_secs_f32(), b as f32 / 1e6)); } Ok(l)
 }
 fn read_lock(root: &Path) -> Result<Option<Lock>, String> { let f = root.join(lock::FILE); match fs::read_to_string(&f) { Ok(t) => Lock::parse(&t).map(Some), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(format!("{}: {e}", f.display())) } }
 /// `kiln.lock` as it must be for these build files and this variant. Kiln finds the libraries itself when it is not so.
-fn locked(root: &Path, p: &kiln_xdl::project::Project, app: &str, v: &str, how: &How, out: &Out) -> Result<Lock, String> {
+fn locked(root: &Path, p: &mut kiln_xdl::project::Project, app: &str, v: &str, how: &How, out: &Out) -> Result<Lock, String> {
     let old = read_lock(root)?; let me = (app.to_string(), v.to_string());
     let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p) { Some(w) => w, None if l.apps().contains(&me) => return Ok(old.unwrap()), None => format!("it does not know {app} {v}") } };
     if how.locked { return Err(format!("{} does not fit the build files: {why}. With --locked Kiln leaves it as it is: run `kiln lock` and add the file to your change", lock::FILE)); }
@@ -107,7 +115,7 @@ fn choose(p: &kiln_xdl::project::Project, module: Option<&str>, how: &How) -> Re
 fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
     // Two builds must not write the same files. The lock ends with this function or this process.
-    let _guard = alone(root, out)?; let p = load(root)?; let (app, v) = choose(&p, module, how)?; let l = locked(root, &p, &app, &v.name, how, out)?;
+    let _guard = alone(root, out)?; let mut p = load(root)?; let (app, v) = choose(&p, module, how)?; let l = locked(root, &mut p, &app, &v.name, how, out)?;
     let e = match held { Some(e) if e.v.name == v.name && e.usable(&l) => { e.again(p, l, &app)?; e } _ => { *held = None; held.insert(Engine::open(p, l, v, &app, Arc::new(files::Store::open()))?) } };
     e.notes.lock().unwrap().extend(e.lock.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")));
     let (n, b) = e.fetch(&app, how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }

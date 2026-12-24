@@ -74,7 +74,10 @@ impl Lock {
     }
     pub fn list(&self, key: &str) -> &[String] { self.lists.get(key).map_or(&[], Vec::as_slice) }
     /// The applications with the names of the variants that it knows.
-    pub fn apps(&self) -> BTreeSet<(String, String)> { self.lists.keys().filter_map(|k| { let p: Vec<&str> = k.split(' ').collect(); (p[0] == "runtime" && p.len() == 3).then(|| (p[1].into(), p[2].into())) }).collect() }
+    pub fn apps(&self) -> BTreeSet<(String, String)> { self.lists.keys().filter_map(|k| { let p: Vec<&str> = k.split(' ').collect(); (p[0] == "runtime" && p.len() == 3 && !p[1].contains('@')).then(|| (p[1].into(), p[2].into())) }).collect() }
+
+    /// Whether it has the libraries of tests, too.
+    pub fn tests(&self) -> bool { self.list("made for").iter().any(|l| l.contains("@test ")) }
 
     /// The names of what a tool consists of on this system, in order. An empty list means that this project does not have it.
     pub fn parts(&self, tool: &str) -> impl Iterator<Item = &String> { let arch = format!("{}-{}", os(), if std::env::consts::ARCH == "aarch64" { "aarch_64" } else { "x86_64" }); self.list(&format!("tool {tool}")).iter().filter(move |n| n.split(':').nth(3).is_none_or(|c| c == os() || c == arch)) }
@@ -111,7 +114,9 @@ impl Lock {
     /// Why the class paths may be wrong: the build files say something else than when it was made. None: they are right.
     pub fn stale(&self, p: &Project) -> Option<String> {
         let l = self.list("made for"); if l.is_empty() { return Some("it does not say what it was made for".into()); } if l[0] != whole(p) { return Some("the versions of the tools, the repositories or the rules for libraries changed".into()); }
-        let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
+        // A build does not mind what there is for tests. For them, all modules with tests must be there.
+        let tests = p.modules.iter().any(|m| m.tests.is_some()); if tests && !self.tests() { return Some("it has no libraries for tests yet".into()); }
+        let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().filter(|l| tests || !l.contains("@test ")).cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
         (!bad.is_empty()).then(|| { let l: Vec<&str> = bad.iter().take(5).copied().collect(); format!("the dependencies of {}{} changed", l.join(", "), if bad.len() > 5 { format!(" and {} more", bad.len() - 5) } else { String::new() }) })
     }
 
@@ -122,15 +127,16 @@ impl Lock {
         let (mut out, mut order) = (vec![], vec![]);
         for x in m["modules"].as_array().into_iter().flatten() {
             let path = x["path"].as_str().unwrap_or(""); let v = x["variant"].as_str().unwrap_or("");
-            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring")] {
-                let Some(mine) = self.lists.get(&key(ours, path, v)) else { continue }; let Some(a) = x[theirs].as_array() else { continue }; let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
+            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"), ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors")] {
+                let tests = format!("{path}@test"); let path = if theirs.starts_with("test") { &tests } else { path }; let none = vec![]; let Some(mine) = self.lists.get(&key(ours, path, v)).or(theirs.starts_with("test").then_some(&none)) else { continue }; let Some(a) = x[theirs].as_array() else { continue }; let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
                 for (i, e) in a.iter().enumerate() {
                     let name = e["module"].as_str().or(e["lib"].as_str()).unwrap_or("").to_string(); if !seen.insert(name.clone()) || e["module"].is_null() && e["files"].as_array().is_none_or(|f| f.is_empty()) { continue; } names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name.clone()));
                     let file = |f: &str| f.rsplit('/').next().unwrap_or("").to_string(); let want: BTreeSet<String> = e["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(file).collect();
                     if let Some(n) = mine.iter().find(|n| n.split('#').next() == Some(&name)).filter(|_| e["module"].is_null()) { let got: BTreeSet<String> = self.libraries.get(n).into_iter().flatten().map(|f| f.file.clone()).collect(); if got != want { out.push(format!("{path}: Gradle takes {} from {name}, and Kiln {}", say(&want), say(&got))); } }
                 }
                 for e in a.iter().filter(|e| e["unresolved"].is_string()) { let s = format!("Gradle itself does not find {} ({})", e["unresolved"].as_str().unwrap(), e["why"].as_str().unwrap_or("no reason given")); if !out.contains(&s) { out.push(s); } }
-                names.sort(); let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
+                names.sort(); let me = path.strip_suffix("@test").unwrap_or("-"); // Gradle adds a module to the class path of its tests in different ways.
+                let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), kiln.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
                 let to = if less.is_empty() && more.is_empty() && ours != "runtime" { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| gradle[i] != kiln[i]).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln[i], gradle[i]) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
             }
