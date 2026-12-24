@@ -1,3 +1,7 @@
 androidLibrary {
   namespace "kiln.example.greeting"
+
+  testDependencies {
+    unit { implementation [:libs.junit] }
+  }
 }

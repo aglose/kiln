@@ -7,7 +7,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process:
 #[derive(Debug, Clone, PartialEq)]
 pub enum How { Passed, Failed, Skipped }
 #[derive(Debug, Clone)]
-pub struct Case { pub class: String, pub name: String, pub how: How, pub ms: u64, pub message: String, pub trace: String }
+pub struct Case { pub class: String, pub name: String, pub how: How, /// Milliseconds.
+    pub ms: u64, pub message: String, pub trace: String }
 /// What the tests of one module did.
 #[derive(Debug, Clone)]
 pub struct Outcome { pub module: String, pub cases: Vec<Case>, pub seconds: f32, /// Nothing that they see has changed since they last passed.
@@ -54,10 +55,10 @@ impl Engine {
                 p.add(self, n(a, "manifest"), below(t, "manifest")?, 0.3, 50, move || self.manifest(t)); wait.push(n(a, "manifest"));
                 if t.kind != ModuleKind::AndroidApplication { p.add(self, n(a, "link"), below(t, "resources")?.into_iter().chain([n(a, "manifest")]).chain(self.parts(t)?.1.iter().map(|l| n(l, "res"))), 0.5, 50, move || self.link(t)); wait.push(n(a, "link")); } else { wait.push(n(t.tests.as_ref().unwrap(), "link")); }
             }
-            p.add(self, n(a, "test"), wait, 5.0, if self.sees_resources(t) { 1200 } else { 500 }, move || { let o = self.run_tests(t, want)?; tell(&o); done.lock().unwrap().push(o); Ok(()) });
+            p.add(self, n(a, "test"), wait, 5.0, { let h = megabytes(t.testing.heap.as_deref()); if self.sees_resources(t) { h + 500 } else { h / 2 + 200 } }, move || { let o = self.run_tests(t, want)?; tell(&o); done.lock().unwrap().push(o); Ok(()) });
         }
         // One module that does not compile says nothing about the others.
-        let limits = Limits { at_once: self.threads, memory: 4800 }; let r = sched::run(&p.steps, &limits, true, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the tests were at work, so the result may be a mix; test again: {}", moved[..moved.len().min(5)].join(", "))); } self.save()?;
+        let limits = Limits { at_once: self.threads, memory: (machine_memory() / 3).max(2600) }; let r = sched::run(&p.steps, &limits, true, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the tests were at work, so the result may be a mix; test again: {}", moved[..moved.len().min(5)].join(", "))); } self.save()?;
         let broken = match r { Ok(_) => vec![], Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect() }; self.tidy();
         let mut outcomes = std::mem::take(&mut *done.lock().unwrap()); outcomes.sort_by(|a, b| a.module.cmp(&b.module)); let worked = self.ran.lock().unwrap().len(); Ok(Tested { outcomes, broken, planned: p.steps.len(), worked })
     }
@@ -161,21 +162,23 @@ impl Engine {
 
     fn run_tests(&self, t: &Module, want: &Want) -> Res<Outcome> {
         let step = format!("{} test", t.path); let at = self.at(&t.path); let m = self.tested(t)?; let (cp, mut k) = self.test_class_path(t)?; let dir = self.p.root.join(&m.dir); let xml = at.join("results"); let said = at.join("results.txt");
-        let mut o: Vec<String> = [&format!("-Xmx{}", t.testing.heap.as_deref().unwrap_or("512m")), "-ea", "-Dfile.encoding=UTF-8"].iter().map(|x| x.to_string()).collect(); if t.android.is_some() { o.extend(["-Djava.awt.headless=true".into(), "--add-opens=java.base/java.io=ALL-UNNAMED".into()]); } o.extend(t.testing.jvm_arguments.iter().cloned());
+        let mut o: Vec<String> = [&format!("-Xmx{}", t.testing.heap.as_deref().unwrap_or("512m")), "-ea", "-Dfile.encoding=UTF-8", "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC"].iter().map(|x| x.to_string()).collect(); if t.android.is_some() { o.extend(["-Djava.awt.headless=true".into(), "--add-opens=java.base/java.io=ALL-UNNAMED".into()]); } o.extend(t.testing.jvm_arguments.iter().cloned());
         if t.features.roborazzi { let b = at.join("roborazzi"); o.extend([("output.dir", b.join("images")), ("compare.output.dir", b.join("images")), ("result.dir", b.join("results")), ("project.path", dir.clone())].iter().map(|(n, d)| format!("-Droborazzi.{n}={}", d.display()))); }
+        // Robolectric unpacks tens of megabytes for each process and does not always clean up.
+        let tmp = at.join("tmp"); o.push(format!("-Djava.io.tmpdir={}", tmp.display()));
         o.extend(t.testing.system_properties.iter().chain(&want.define).map(|(a, b)| format!("-D{a}={b}")));
         // A test may read any file beside the sources, such as a picture to compare with.
         for x in self.sets(t) { let d = dir.join("src").join(x); for (f, h) in self.hashes.tree(&d)? { if !f.ends_with(".kt") && !f.ends_with(".java") { k.push(f); k.push(h.to_hex().to_string()); } } }
         k.extend(o.iter().cloned()); k.extend([s(&self.java), hash([RUNNER])]); let key = hash(k); let secs = |r: &Rec| r.gives.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
         if want.only.is_empty() && !want.again { if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) { return Ok(Outcome { module: m.path.clone(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml }); } }
-        let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = self.test_classes(t)?; remove(&xml)?; remove(&said)?; fs::create_dir_all(&xml).map_err(err(&xml))?; let now = Instant::now();
+        let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = self.test_classes(t)?; remove(&xml)?; remove(&said)?; remove(&tmp)?; for d in [&xml, &tmp] { fs::create_dir_all(d).map_err(err(d))?; } let now = Instant::now();
         if classes.is_empty() { return Ok(Outcome { module: m.path.clone(), cases: vec![], seconds: 0.0, same: false, xml }); }
         let runner = self.runner(t)?; let ask = at.join("ask.txt"); let args = at.join("java-args.txt"); let log = at.join("test.log");
         let mut a = format!("out\t{}\nxml\t{}\n", s(&said), s(&xml)); for p in &want.only { a += &format!("only\t{p}\n"); } for c in &classes { a += &format!("class\t{c}\n"); } put(&ask, a.as_bytes())?;
         let quoted = |x: &str| format!("\"{}\"\n", x.replace('\\', "\\\\").replace('"', "\\\"")); let mut a = String::new(); for x in &o { a += &quoted(x); } a += "-cp\n"; a += &quoted(&cp.iter().chain([&runner]).map(|p| s(p)).collect::<Vec<_>>().join(":")); a += "kiln.run.Tests\n"; a += &quoted(&s(&ask)); put(&args, a.as_bytes())?;
         let f = fs::File::create(&log).map_err(err(&log))?; let mut c = Command::new(self.java.join("bin/java")); if let Ok(r) = self.sdk_root() { c.env("ANDROID_HOME", r); } let mut c = c.arg(format!("@{}", args.display())).current_dir(&dir).stdin(Stdio::piped()).stdout(f.try_clone().map_err(err(&log))?).stderr(f).spawn().map_err(|e| format!("cannot start Java: {e}"))?;
         // The process ends when this end of its input closes, so it never outlives Kiln.
-        let hold = c.stdin.take(); let end = c.wait().map_err(|e| e.to_string())?; drop(hold); let (mut cases, open) = if said.is_file() { read(&said)? } else { (vec![], None) };
+        let hold = c.stdin.take(); let end = c.wait().map_err(|e| e.to_string())?; drop(hold); remove(&tmp)?; let (mut cases, open) = if said.is_file() { read(&said)? } else { (vec![], None) };
         if !end.success() || open.is_some() {
             let t = fs::read_to_string(&log).unwrap_or_default(); let l: Vec<&str> = t.lines().filter(|l| !l.starts_with("Picked up ")).collect(); let tail = l[l.len().saturating_sub(20)..].join("\n");
             if cases.is_empty() && open.is_none() { return Err(format!("the process for the tests did not start ({end}):\n{tail}")); } cases.push(Case { class: open.unwrap_or_else(|| m.path.clone()), name: "the process".into(), how: How::Failed, ms: 0, message: format!("the process that ran the tests ended in the middle ({end})"), trace: tail });
@@ -183,6 +186,18 @@ impl Engine {
         let seconds = now.elapsed().as_secs_f32(); let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() { self.done(&step, Rec { key, gives: vec![seconds.to_string()], ..Default::default() }); }
         self.worked(&step, now, why); Ok(Outcome { module: m.path.clone(), cases, seconds, same: false, xml })
     }
+}
+
+/// Megabytes of a heap written as Java takes it, such as `2g`. Java's own unit is a byte.
+fn megabytes(heap: Option<&str>) -> u32 {
+    let h = heap.unwrap_or("512m").trim().to_lowercase(); let (n, unit) = h.split_at(h.find(|c: char| !c.is_ascii_digit()).unwrap_or(h.len())); let n: u64 = n.parse().unwrap_or(512 << 20);
+    (match unit { "g" => n << 10, "m" => n, "k" => n >> 10, _ => n >> 20 }).min(1 << 20) as u32
+}
+/// Megabytes of memory that this machine has.
+fn machine_memory() -> u32 {
+    let n = |t: &str| t.split_whitespace().find_map(|x| x.parse::<u64>().ok());
+    if let Some(k) = fs::read_to_string("/proc/meminfo").ok().and_then(|t| n(t.lines().next()?)) { return (k >> 10) as u32; }
+    Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok().and_then(|o| n(&String::from_utf8_lossy(&o.stdout))).map_or(8192, |b| (b >> 20) as u32)
 }
 
 /// What the runner wrote, and the class that it was at when it ended too early.
@@ -202,6 +217,7 @@ pub fn place(c: &Case) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn heaps() { assert_eq!([None, Some("2g"), Some("768M"), Some("1048576k"), Some("1073741824")].map(megabytes), [512, 2048, 768, 1024, 1024]); assert!(machine_memory() > 512); }
     #[test] fn finds_the_line_of_a_failure() {
         let c = Case { class: "a.FooTest".into(), name: "x".into(), how: How::Failed, ms: 0, message: String::new(), trace: "java.lang.AssertionError: no\n\tat org.junit.Assert.fail(Assert.java:89)\n\tat a.FooTestOther.x(O.kt:1)\n\tat app//a.FooTest$x$1.invokeSuspend(FooTest.kt:31)\n\tat a.FooTest.x(FooTest.kt:20)".into() };
         assert_eq!(place(&c).as_deref(), Some("FooTest.kt:31"));

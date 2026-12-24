@@ -146,6 +146,12 @@ fn engine<'e>(p: kiln_xdl::project::Project, l: Lock, v: kiln_xdl::project::Vari
     if held.as_ref().is_none_or(|e| e.v.name != v.name || !e.usable(&l)) { *held = None; return Ok(held.insert(Engine::open(p, l, v, app, Arc::new(files::Store::open()))?)); }
     let e = held.as_mut().unwrap(); e.again(p, l, app)?; Ok(e)
 }
+fn many(n: usize, what: &str) -> String { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) }
+/// The three tests of a module that took longest.
+fn slowest(o: &test::Outcome) -> Vec<serde_json::Value> {
+    let mut c: Vec<_> = o.cases.iter().collect(); c.sort_by_key(|c| std::cmp::Reverse(c.ms));
+    c.iter().take(3).map(|c| serde_json::json!({ "class": c.class, "name": c.name, "seconds": c.ms as f64 / 1000.0 })).collect()
+}
 fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     use test::How as H; let t = std::time::Instant::now(); let json = how.json; let _guard = alone(root, out)?; let mut p = load(root)?; with_tests(&mut p); let (app, v) = choose(&p, None, how)?;
     let all: Vec<String> = p.modules.iter().filter(|m| m.tests.is_some()).map(|m| m.path.clone()).collect(); for m in of { p.module(m).ok_or_else(|| format!("there is no module {m}"))?; if !all.contains(&format!("{m}@test")) { return Err(format!("{m} has no tests in src/test")); } }
@@ -160,15 +166,15 @@ fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut 
         let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
         let v = serde_json::json!({ "ok": bad == 0 && r.broken.is_empty() && !none, "seconds": secs, "passed": good, "failed": bad, "skipped": skipped,
             "failures": r.outcomes.iter().flat_map(|o| o.cases.iter().filter(|c| c.how == H::Failed).map(|c| serde_json::json!({ "module": o.module, "class": c.class, "name": c.name, "at": test::place(c), "message": c.message, "trace": c.trace }))).collect::<Vec<_>>(),
-            "modules": r.outcomes.iter().map(|o| serde_json::json!({ "module": o.module, "passed": o.count(H::Passed), "failed": o.count(H::Failed), "skipped": o.count(H::Skipped), "seconds": o.seconds, "same": o.same, "xml": o.xml })).collect::<Vec<_>>(),
+            "modules": r.outcomes.iter().map(|o| serde_json::json!({ "module": o.module, "passed": o.count(H::Passed), "failed": o.count(H::Failed), "skipped": o.count(H::Skipped), "seconds": o.seconds, "same": o.same, "xml": o.xml, "slowest": slowest(o) })).collect::<Vec<_>>(),
             "broken": r.broken.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) });
         out('o', &format!("{v:#}")); return if v["ok"] == true { Ok(()) } else { Err(String::new()) };
     }
     for n in &notes { out('o', &format!("warning: {n}")); }
-    let same: Vec<_> = r.outcomes.iter().filter(|o| o.same).collect(); if !same.is_empty() { out('o', &format!("nothing new for {} modules with {} tests, which passed before", same.len(), same.iter().map(|o| o.cases.len()).sum::<usize>())); }
+    let same: Vec<_> = r.outcomes.iter().filter(|o| o.same).collect(); if !same.is_empty() { out('o', &format!("nothing new for {} with {}, which passed before", many(same.len(), "module"), many(same.iter().map(|o| o.cases.len()).sum(), "test"))); }
     if how.steps { let ran = e.ran.lock().unwrap(); for (s, why) in ran.iter() { out('o', &format!("{:7.2}  {s:44} {why}", e.took(s).unwrap_or(0.0))); } }
     if none { return Err(format!("no test has a name like {}", want.only.join(" or "))); }
-    let text = format!("{} tests: {good} passed{}{}, {secs:.2} s ({} steps ran of {})", good + bad + skipped, if bad > 0 { format!(", {bad} failed") } else { String::new() }, if skipped > 0 { format!(", {skipped} skipped") } else { String::new() }, r.worked, r.planned);
+    let text = format!("{}: {good} passed{}{}, {secs:.2} s ({} steps ran of {})", many(good + bad + skipped, "test"), if bad > 0 { format!(", {bad} failed") } else { String::new() }, if skipped > 0 { format!(", {skipped} skipped") } else { String::new() }, r.worked, r.planned);
     if !r.broken.is_empty() { return Err(format!("{}\n\n{text}, not counting the modules above", r.broken.iter().map(|(s, e)| format!("{s} failed:\n{}", Problem::all(root, e).iter().map(Problem::to_string).collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n"))); }
     if bad > 0 { Err(text) } else { out('o', &text); Ok(()) }
 }

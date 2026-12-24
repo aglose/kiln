@@ -21,7 +21,12 @@ public final class Tests {
     private static Writer to;
     private record Case(String cls, String name, String how, long ms, String message, String trace) { }
 
-    public static void main(String[] a) throws Exception {
+    public static void main(String[] a) {
+        // Threads that a test left behind must not keep the process, however this ends.
+        int code = 0; try { all(a); } catch (Throwable e) { code = 1; try { ERR.println("Kiln could not run the tests: " + trace(e)); } catch (Throwable x) { } }
+        System.exit(code);
+    }
+    private static void all(String[] a) throws Exception {
         var in = new HashMap<String, List<String>>();
         for (var l : Files.readAllLines(Path.of(a[0]))) { int t = l.indexOf('\t'); in.computeIfAbsent(l.substring(0, t), k -> new ArrayList<>()).add(l.substring(t + 1)); }
         // Kiln holds the other end. When it is gone, nobody wants the result any more.
@@ -29,7 +34,7 @@ public final class Tests {
         var watch = new Thread(() -> { try { while (end.read() >= 0) { } } catch (IOException e) { } Runtime.getRuntime().halt(3); }, "kiln"); watch.setDaemon(true); watch.start();
         to = Files.newBufferedWriter(Path.of(in.get("out").get(0))); var xml = Path.of(in.get("xml").get(0)); var only = in.getOrDefault("only", List.of()).stream().map(Tests::pattern).toList();
         for (var c : in.getOrDefault("class", List.of())) run(c, only, xml);
-        to.close(); System.exit(0);   // threads that a test left behind must not keep it
+        to.close();
     }
 
     private static void run(String name, List<Pattern> only, Path xml) throws Exception {
