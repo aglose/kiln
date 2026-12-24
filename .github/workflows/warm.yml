@@ -11,7 +11,7 @@ on:
 permissions: { contents: read }
 env:
   GRADLE_ENCRYPTION_KEY: MDEyMzQ1Njc4OWFiY2RlZg==  # not a secret: it protects the setup of a public project
-  KILN_HIDE_ENV: "GITHUB_* ACTIONS_* RUNNER_* INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_* ImageVersion T0 T1 T2 HOW"
+  KILN_HIDE_ENV: "GITHUB_* ACTIONS_* RUNNER_* INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_* ImageVersion SGX_AESM_ADDR HCA_* T0 T1 T2 HOW"
   CMD: jvm_tests -Dpts.enabled=true --no-scan --dry-run
 jobs:
   save-gradle:
