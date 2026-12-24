@@ -21,7 +21,7 @@ def check(gradle, offline):
         write(root / "settings.gradle", """\
 dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 rootProject.name = "wiring"
-include ":app", ":tools", ":shared"
+include ":app", ":tools", ":shared", ":strings"
 """)
         write(root / "build.gradle", """\
 buildscript {
@@ -43,6 +43,15 @@ plugins { id "com.android.application" }
 androidComponents.beforeVariants(androidComponents.selector().withBuildType("disabled")) { it.enable = false }
 android {
     buildTypes { disabled { initWith debug } }
+    buildFeatures { buildConfig = true }
+    splits {
+        abi {
+            enable true
+            reset()
+            include "x86_64", "arm64-v8a"
+            universalApk true
+        }
+    }
     namespace "org.example.app"
     compileSdk 36
     defaultConfig {
@@ -51,6 +60,12 @@ android {
         targetSdk 36
         versionCode 1
         versionName "1"
+    }
+}
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    variant.outputs.each { output ->
+        def different = project.hasProperty("differentRelease") && variant.name == "release"
+        output.versionCode.set(output.filters.isEmpty() ? (different ? 39 : 37) : 42)
     }
 }
 dependencies {
@@ -69,6 +84,22 @@ tasks.configureEach { task ->
 }
 """)
         write(root / "shared/build.gradle", 'plugins { id "java-library" }\n')
+        write(root / "strings/src/main/AndroidManifest.xml", "<manifest/>")
+        write(root / "strings/build.gradle.kts", """\
+plugins { id("com.android.library") }
+android {
+    namespace = "org.example.strings"
+    compileSdk = 36
+    buildFeatures { resValues = true }
+    defaultConfig {
+        val base = "org.example"
+        val external = providers.environmentVariable("FIXTURE_VALUE").get()
+        manifestPlaceholders["publicRoute"] = "$base.debug"
+        manifestPlaceholders["privateRoute"] = "$external.debug"
+        resValue("string", "label", "$base preview")
+    }
+}
+""")
         write(root / "tools/build.gradle", """\
 def guard = { throw new GradleException("kilnModel executed custom work") }
 tasks.register("prepare") { dependsOn "stage" }
@@ -83,10 +114,19 @@ tasks.register("unrelated") { doLast guard }
                    "--parallel", "--max-workers=2", "-I", str(script)]
         if offline:
             command.append("--offline")
-        subprocess.run(command, cwd=root, check=True, timeout=360,
-                       env=dict(os.environ, KILN_MODEL=str(model), KILN_VARIANT="debug"))
+        env = dict(os.environ, KILN_MODEL=str(model), FIXTURE_VALUE="private-fixture-value")
+        subprocess.run(command, cwd=root, check=True, timeout=360, env=dict(env, KILN_VARIANT="debug"))
         data = json.loads(model.read_text(encoding="utf-8"))
         modules = {mod["path"]: mod for mod in data["modules"]}
+        app = modules[":app"]
+        assert app["effective"]["splits"] == ["abi"]
+        assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 37
+        assert app["android"]["declaredVersionCode"] == 1
+        strings = modules[":strings"]
+        assert strings["android"]["placeholders"]["publicRoute"]["value"] == '"org.example.debug"'
+        assert strings["effective"]["placeholderValues"]["privateRoute"]["value"] is None
+        assert strings["effective"]["resourceValues"]["string/label"]["value"] == '"org.example preview"'
+        assert env["FIXTURE_VALUE"] not in model.read_text()
         helpers = modules[":app"]["declared"]["androidTestUtil"]
         assert [h.get("files") for h in helpers] == [[str(helper.resolve())]], helpers
         jars = modules[":app"]["tasks"]["kotlin"]["pluginJars"]
@@ -97,9 +137,15 @@ tasks.register("unrelated") { doLast guard }
         assert not any("releaseOnly" in s or "unrelated" in s for s in work), work
         assert not any(":shared:" in s for s in work), work
         assert not modules[":shared"]["extraWork"], modules[":shared"]["extraWork"]
+        # A variant-specific override cannot become the app-wide version.
+        subprocess.run([*command, "-PdifferentRelease"], cwd=root, check=True, timeout=360,
+                       env=dict(env, KILN_VARIANT="debug"))
+        mixed = json.loads(model.read_text(encoding="utf-8"))
+        app = next(mod for mod in mixed["modules"] if mod["path"] == ":app")
+        assert app["effective"]["versionCode"] == 37 and app["android"]["versionCode"] == 1
         model.unlink()
         disabled = subprocess.run(command, cwd=root, text=True, capture_output=True, timeout=360,
-                                  env=dict(os.environ, KILN_MODEL=str(model), KILN_VARIANT="disabled"))
+                                  env=dict(env, KILN_VARIANT="disabled"))
         assert disabled.returncode and "no application has the variant disabled" in disabled.stderr, disabled.stderr
         assert not model.exists()
 

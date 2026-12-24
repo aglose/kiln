@@ -67,6 +67,43 @@ def check_results(result, expected):
     return suite
 
 
+def check_release_profile(project, device, adb):
+    """Require Android 16 to actually compile the installed APK with the sidecar."""
+    source = project / "app/src/main"
+    java = source / "java/test/dm/Main.java"
+    java.parent.mkdir(parents=True)
+    example = Path(__file__).resolve().parents[1] / "example"
+    shutil.copyfile(example / "kiln.xdl", project / "kiln.xdl")
+    shutil.copytree(example / "gradle", project / "gradle")
+    (project / "app/kiln.xdl").write_text("""androidApplication {
+  namespace "test.dm"
+  applicationId "test.dm"
+  versionCode 1
+  versionName "1.0"
+  targetSdk 36
+  buildTypes [release: { signing :debug }]
+}
+""")
+    (source / "AndroidManifest.xml").write_text("""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application android:label="Test">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>""")
+    java.write_text("package test.dm; public class Main extends android.app.Activity { public void hello() {} }")
+    (source / "baseline-prof.txt").write_text("Ltest/dm/Main;\nHSPLtest/dm/Main;->hello()V\n")
+    subprocess.run(["kiln", "run", "--once", "--variant", "release", "--device", device],
+                   env=dict(os.environ, KILN_HEAP="1g", KILN_THREADS="2"), cwd=project, check=True)
+    dump = subprocess.check_output([*adb, "shell", "pm", "art", "dump", "test.dm"], text=True, timeout=60)
+    assert "[test.dm]" in dump and any("[status=speed-profile]" in line and "[reason=install-dm]" in line
+                                       for line in dump.splitlines()), dump
+    print("ART used the baseline profile at install time", flush=True)
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--device")
 parser.add_argument("--expect-avd", help="Check the emulator name before installing the APKs")
@@ -198,3 +235,5 @@ public class ExtraTest {
     assert (digest(apk), digest(tests)) == after
     if device:
         check_results(run(*options), {target: "passed", skip: "skipped"})
+        if args.expect_api == 36:
+            check_release_profile(Path(directory) / "profile", device, adb)

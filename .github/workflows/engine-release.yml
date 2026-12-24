@@ -1,0 +1,61 @@
+name: DuckDuckGo release parity
+on:
+  pull_request:
+    paths: ['engine/tests/duckduckgo_release.py', '.github/workflows/engine-release.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '41 5 * * 3'
+permissions: { contents: read }
+concurrency:
+  group: engine-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Compare DuckDuckGo ${{ matrix.variant }} with Gradle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [fdroidRelease, playRelease]
+    env:
+      DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
+      GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.parallel=false
+      KILN_THREADS: '3'
+      KILN_HEAP: 9g
+      # The runner's preinstalled lint can only read Kotlin 1.9 metadata.
+      KILN_CMDLINE_TOOLS: '24.0'
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/checkout@v6
+        with:
+          repository: duckduckgo/Android
+          ref: ${{ env.DDG_REVISION }}
+          path: duckduckgo
+          persist-credentials: false
+      - name: Install the release toolchain
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' \
+            "cmdline-tools;$KILN_CMDLINE_TOOLS" \
+            'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358' 'build-tools;36.0.0'
+          "$ANDROID_HOME/cmdline-tools/$KILN_CMDLINE_TOOLS/bin/lint" --version
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+      # Reuse only the public downloads from a successful main branch comparison.
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ${{ runner.temp }}/ddg-gradle/wrapper/dists
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/files-*
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/metadata-*
+          key: ddg-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}
+      - name: Compare original Gradle and migrated Kiln releases
+        env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
+          KILN_STORE: ${{ runner.temp }}/ddg-store
+          VARIANT: ${{ matrix.variant }}
+        run: python3 -u engine/tests/duckduckgo_release.py duckduckgo --variant "$VARIANT"

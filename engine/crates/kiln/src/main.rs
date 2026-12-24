@@ -33,6 +33,7 @@ kiln build [MODULE] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--o
       KILN_STRICT_IMPORT=1 makes build, test, run, device-test and lint reject stale imports and recorded gaps.
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       check the application's sources with Android SDK lint. --vital checks only fatal issues
+      KILN_CMDLINE_TOOLS selects an installed SDK command-line tools version for lint (default: latest)
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
@@ -167,7 +168,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     let min = e.min_sdk(e.module(&app)?);
     let unsigned = e.unsigned(e.module(&app)?);
     if unsigned && how.run { return Err("kiln run needs a signed APK. Select a signed variant".into()); }
-    if !unsigned && !how.bundle && min < 24 { return Err(format!("minSdk {min} requires APK signature v1. Kiln supports APKs from minSdk 24")); }
+    if !unsigned && !how.bundle && min < 21 { return Err(format!("minSdk {min}: Kiln supports signed APKs from minSdk 21")); }
     let (n, b) = e.fetch(&[e.module(&app)?], how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
     lint::before_release(e, e.module(&app)?, how.offline)?;
     let r = e.build(&app, how.bundle);
@@ -176,7 +177,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
         if let Ok(b) = &r {
             let id = e.app_id(e.module(&app)?)?.0;
             let adb = e.sdk_root()?.join("platform-tools/adb");
-            device::launch(if adb.is_file() { &adb } else { Path::new("adb") }, how.device.as_deref(), &b.file, &id)?;
+            device::launch(if adb.is_file() { &adb } else { Path::new("adb") }, how.device.as_deref(), &b.file, &id, !e.debuggable(e.module(&app)?))?;
             launched = Some(id);
         }
     }

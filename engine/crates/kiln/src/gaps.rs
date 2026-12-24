@@ -448,8 +448,12 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
             KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
             KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
         }) { out.push(format!("keepRules differ for {}", v.name)); }
+        let v1 = (21..24).contains(&k.min_for(v));
         for (i, flag) in e["signing"]["schemes"].as_array().into_iter().flatten().enumerate() {
-            if flag.as_bool().is_some_and(|on| on != (i == 1)) { out.push(format!("v{} signing differs, Kiln signs with v2 only", i + 1)); }
+            if flag.as_bool().is_some_and(|on| on != (i == 1 || (i == 0 && v1))) {
+                let schemes = if v1 { "v1 and v2" } else { "v2 only" };
+                out.push(format!("v{} signing differs, Kiln signs with {schemes}", i + 1));
+            }
         }
         if let Some(alias) = e["signing"]["alias"].as_str() {
             let key = k.signing_for(v).unwrap_or("debug");

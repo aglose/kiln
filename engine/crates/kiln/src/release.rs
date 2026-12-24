@@ -77,8 +77,18 @@ impl Engine {
     pub fn profile(&self, app: &Module) -> Res {
         let at = self.at(&app.path); let out = at.join("profile"); let rules = if self.minified(app)? { let mut l = vec![at.join("r8/profile.txt"), at.join("profile-library.txt")]; l.retain(|f| f.is_file()); l } else { self.profile_rules(app)?.0 }; if rules.is_empty() { return remove(&out); }
         let dex = self.release_dex(app)?; let mut k = vec![self.sums(&rules)?, self.tool_sum("android")]; for d in &dex { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); }
-        self.keyed(&format!("{} profile", app.path), hash(k), &[&out], || {
-            let mut q = Msg::step("profile").with("out", s(&out)); for f in self.tool("android")? { q = q.with("tool", s(&f)); } for f in &rules { q = q.with("rules", s(f)); } for d in &dex { q = q.with("dex", s(d)); } self.call(q).map(|_| vec![])
+        let [p, s_plus] = crate::device::metadata(&self.product(app, false));
+        let (prof, meta) = (out.join("baseline.prof"), out.join("baseline.profm"));
+        self.keyed(&format!("{} profile", app.path), hash(k), &[&prof, &meta, &p, &s_plus], || {
+            remove(&out)?;
+            let mut q = Msg::step("profile").with("out", s(&out)); for f in self.tool("android")? { q = q.with("tool", s(&f)); } for f in &rules { q = q.with("rules", s(f)); } for d in &dex { q = q.with("dex", s(d)); } self.call(q)?;
+            // Match profgen's dex metadata entries with reproducible ZIP timestamps.
+            let metadata = fs::read(&meta).map_err(err(&meta))?;
+            for (dm, f) in [(&p, &prof), (&s_plus, &out.join("baseline-s.prof"))] {
+                let bytes = fs::read(f).map_err(err(f))?;
+                put(dm, &android(stored(&[("primary.prof".into(), bytes), ("primary.profm".into(), metadata.clone())]))?)?;
+            }
+            Ok(vec![])
         })?; Ok(())
     }
     /// The folders with the dex files of an application that is not for debugging, in their order.
@@ -111,11 +121,36 @@ impl Engine {
         let (mut q, k) = self.d8("dex-merge", app)?; let mut k = vec![k]; for d in &from { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         self.keyed(&format!("{} one dex", app.path), hash(k), &[&out, &at.join("d8.json")], || { for d in &from { q = q.with("in", s(d)).with("globals", s(d)); } self.call(q.with("out", s(&out)).with("about", s(&at.join("d8.json"))).with("threads", self.threads.to_string())).map(|_| vec![]) })?; Ok(())
     }
+    pub fn compose_mapping_enabled(&self, app: &Module) -> bool {
+        app.features.compose.is_some() && self.lock.parts("compose-mapping").next().is_some()
+    }
+
+    /// Merge Compose group names into the complete R8/L8 map. Never append
+    /// to a previous output, even when rerunning only this step.
+    pub fn compose_mapping(&self, app: &Module) -> Res {
+        let at = self.at(&app.path);
+        let input = at.join("mapping-base.txt");
+        let out = at.join("mapping.txt");
+        let key = hash([self.program_sum(app)?, self.tool_sum("compose-mapping"),
+                        self.hashes.of(&input)?.to_hex().to_string()]);
+        self.keyed(&format!("{} compose mapping", app.path), key, &[&out], || {
+            let mut q = Msg::step("compose-mapping").with("mapping", s(&input)).with("out", s(&out));
+            for jar in self.tool("compose-mapping")? { q = q.with("tool", s(&jar)); }
+            let (own, mods, jars) = self.program(app)?;
+            for file in mods.iter().chain(&jars).chain(&own).filter(|f| f.exists()) {
+                q = q.with("in", s(file));
+            }
+            self.call(q).map(|_| vec![])
+        })?;
+        Ok(())
+    }
+
     /// Java's newer library classes for older Android versions: those that the application uses.
     pub fn used_desugaring(&self, app: &Module) -> Res {
-        let at = self.at(&app.path); let (out, names, profile) = (at.join("dex-library"), at.join("mapping.txt"), at.join("profile-library.txt")); let a = self.a(app)?; let small = self.minified(app)?; let map = at.join("r8/mapping.txt");
+        let at = self.at(&app.path); let names = at.join(if self.compose_mapping_enabled(app) { "mapping-base.txt" } else { "mapping.txt" });
+        let (out, profile) = (at.join("dex-library"), at.join("profile-library.txt")); let a = self.a(app)?; let small = self.minified(app)?; let map = at.join("r8/mapping.txt");
         let Some(config) = self.desugar_config(a)? else { remove(&out)?; remove(&profile)?; if small { fs::copy(&map, &names).map_err(err(&names))?; } return Ok(()) };
-        let dex = at.join(if small { "r8/dex" } else { "dex-all" }); let sdk = self.sdk(a.compile_sdk)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string()]; k.extend(self.hashes.tree(&dex)?.into_iter().map(|f| f.1.to_hex().to_string())); if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
+        let dex = at.join(if small { "r8/dex" } else { "dex-all" }); let sdk = self.sdk(a.compile_sdk)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string(), self.compose_mapping_enabled(app).to_string()]; k.extend(self.hashes.tree(&dex)?.into_iter().map(|f| f.1.to_hex().to_string())); if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
         let (rules, _) = self.profile_rules(app)?; k.push(self.sums(&rules)?); let made: Vec<&Path> = if small { vec![&out, &names] } else { vec![&out] };
         self.keyed(&format!("{} library dex", app.path), hash(k), &made, || {
             remove(&profile)?; let (mut c, _) = self.d8("l8-classes", app)?;

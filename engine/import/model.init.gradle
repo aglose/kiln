@@ -11,6 +11,7 @@ def rel = { root, f -> def r = root.toPath(), p = f.toPath(); p.startsWith(r) ? 
 // Keep providers until the model is read. A task may have registered a source
 // directory without having run yet, so checking the file system alone misses it.
 def variantSources = [:].asSynchronized()
+def applicationOutputs = [:].asSynchronized()
 def ruled = [:].asSynchronized()
 def substitutions = new java.util.concurrent.ConcurrentHashMap()
 def resolvedAt = new java.util.concurrent.ConcurrentHashMap()
@@ -177,8 +178,7 @@ def tasksOf = { p, v ->
   out
 }
 // What Gradle ends up with for the wanted variant, after the default, the flavors and the build type were put together. `kiln import` compares it with the build files.
-def holders, resourcesOf
-def effective = { p, a, app, v ->
+def effective = { p, a, app, v, holders, resourcesOf ->
   def dims = attempt { a.flavorDimensionList } ?: a.productFlavors*.dimension.unique(); def combos = [[]]
   dims.each { d -> combos = combos.collectMany { c -> a.productFlavors.findAll { it.dimension == d }.collect { c + [it] } } }
   def name = { l -> l.withIndex().collect { n, i -> i ? cap(n) : n }.join("") }; def pick = null
@@ -209,28 +209,88 @@ def effective = { p, a, app, v ->
   }
   result
 }
+// A Kotlin build script can reuse a literal from an included build, or
+// suffix a literal (for example "$packageName.debug"). Only recognize
+// complete strings reproducible from this module's own public source.
+// Never evaluate an expression or read a provider, property or environment.
+def kotlinStrings = { p ->
+  def known = [] as Set
+  if (p.buildFile.name != "build.gradle.kts" || !p.buildFile.isFile()) return known
+  def script = p.buildFile.getText("UTF-8")
+  def literal = ~/(?m)^[ \t]*(?:const +)?val +(\w+)(?: *: *String\??)? *= *"([a-zA-Z0-9_.\/ -]+)" *$/
+  def local = [:]
+  (script =~ literal).each { line, name, value -> local[name] = value }
+  def plugins = new File(p.rootDir, "plugins")
+  if (gradle.includedBuilds.any { it.projectDir == plugins }) {
+    def source = new File(plugins, "src/main/kotlin")
+    (script =~ /(?m)^import ((?:\w+\.)+)(\w+) *$/).each { line, prefix, obj ->
+      def file = new File(source, prefix.replace('.', '/') + obj + ".kt")
+      if (!file.isFile() || file.canonicalFile != file.absoluteFile) return
+      def text = file.getText("UTF-8")
+      if (!text.readLines().contains("package " + prefix.dropRight(1)) || !text.readLines().contains("object " + obj + " {")) return
+      (text =~ literal).each { declaration, name, value ->
+        if (script =~ ("\\b" + obj + "\\." + name + "\\b")) {
+          known << value
+          (script =~ ("(?m)^[ \\t]*val +(\\w+) *= *" + obj + "\\." + name + " *\$")).each { assignment, alias -> local[alias] = value }
+        }
+      }
+    }
+  }
+  // The right side of ?: is also a public literal. Gradle's actual value
+  // must equal the whole resulting string, including the suffix.
+  (script =~ /(?m)^[ \t]*val +(\w+) *= *\w+\.\w+ *\?: *"([a-zA-Z0-9_.\/ -]+)" *$/).each { line, name, value -> local[name] = value }
+  (script =~ /"\$(\w+)([. ][a-zA-Z0-9_ -]+)"/).each { expression, name, suffix ->
+    if (local.containsKey(name)) known << (local[name] + suffix)
+  }
+  known
+}
+
 // Constants for BuildConfig: type, value, and where the value comes from. A value that stands in no build file may be a secret; then only its name goes on.
 def scripts = null; def localNames = null
-def constants = { fields ->
+def filteredConstants = { fields, literals ->
   if (scripts == null) {
     def root = gradle.rootProject.rootDir; def l = gradle.rootProject.allprojects.collectMany { [it.buildFile] }; ["build-logic", "buildSrc", "build-plugin"].collect { new File(root, it) }.findAll { it.isDirectory() }.each { d -> d.eachFileRecurse { f -> if (f.name ==~ /.*\.(kts?|gradle|groovy|java)/ && !f.path.contains("/build/")) l << f } }
     localNames = attempt { def x = new Properties(); new File(root, "local.properties").withReader { r -> x.load(r) }; x.stringPropertyNames() } ?: []; scripts = l.findAll { it?.isFile() }*.text.join("\n")
   }
   attempt { fields.collectEntries { k, f ->
     def type = f instanceof List ? f[0] : f.type, value = String.valueOf(f instanceof List ? f[1] : f.value), plain = value.replaceAll(/^"|"$/, "")
-    def from = k in localNames || scripts =~ ("(?i)propert\\w*[^\\n]*\"" + java.util.regex.Pattern.quote(k) + "\"") ? "local" : null, known = plain.length() < 2 || value in ["true", "false"] || scripts.contains(plain)
+    def from = k in localNames || scripts =~ ("(?i)propert\\w*[^\\n]*\"" + java.util.regex.Pattern.quote(k) + "\"") ? "local" : null, known = plain.length() < 2 || value in ["true", "false"] || scripts.contains(plain) || (from == null && type == "String" && literals.contains(plain))
     [k, [type: type, value: known ? value : null, from: from]]
   } } ?: [:]
 }
-holders = { m -> constants(m?.collectEntries { k, v -> [k, ["String", "\"$v\"" as String]] }) }
-// Gradle's map uses type/name keys. Use the same redaction as placeholders.
-resourcesOf = { fields ->
-  fields == null ? null : holders(fields.collectEntries { key, field -> [(key.toString()): field.value] })
+
+// Kiln makes one APK. When Gradle also emits ABI splits, its universal
+// output may have a different code from defaultConfig. Only use a single
+// module-wide code if every enabled variant has exactly one such APK and
+// they all agree. Keep reporting the unsupported split outputs separately.
+def universalCode = { p, m ->
+  if (m.effective?.splits != ["abi"] || m.android.flavors.any { it.versionCode != null }) return null
+  def code = m.effective.versionCode
+  if (!code || code == m.android.versionCode || code < 1) return null
+  def variants = applicationOutputs[p.path]
+  if (!variants?.containsKey(m.variant)) return null
+  if (!variants.values().every { outputs ->
+    def universal = outputs.findAll { it.enabled.get() && it.filters.empty }
+    universal.size() == 1 && universal[0].outputType.name() == "UNIVERSAL" && universal[0].versionCode.get() == code
+  }) return null
+  if (m.android.features.buildConfig) {
+    def task = p.tasks.getByName("generate${cap(m.variant)}BuildConfig")
+    if (task.versionCode.get() != code) return null
+  }
+  code
 }
+
 def describe = { p ->
   def v = V
   def a = p.extensions.findByName("android"); def m = [path: p.path, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: rel(p.rootDir, p.projectDir), plugins: p.plugins.collect { it.class.name }.unique()]
   if (a == null && !p.extensions.findByName("java")) return m + [kind: "none"]
+  def literals = attempt { kotlinStrings(p) } ?: []
+  def constants = { fields -> filteredConstants(fields, literals) }
+  def holders = { map -> constants(map?.collectEntries { key, value -> [key, ["String", '"' + value + '"']] }) }
+  // Gradle's map uses type/name keys. Use the same redaction as placeholders.
+  def resourcesOf = { fields ->
+    fields == null ? null : holders(fields.collectEntries { key, field -> [(key.toString()): field.value] })
+  }
   m.declared = declared(p)
   // A constraint narrows the variant of an existing dependency without
   // introducing it. Keep these separate from testImplementation dependencies.
@@ -285,7 +345,14 @@ def describe = { p ->
         excludes: a.packagingOptions.resources.excludes, pickFirsts: a.packagingOptions.resources.pickFirsts, merges: a.packagingOptions.resources.merges, jniExcludes: attempt { a.packaging.jniLibs.excludes.toList() }, jniPickFirsts: attempt { a.packaging.jniLibs.pickFirsts.toList() }, keepDebugSymbols: attempt { a.packaging.jniLibs.keepDebugSymbols.toList() }, legacyJni: a.packagingOptions.jniLibs.useLegacyPackaging, legacyDex: a.packagingOptions.dex.useLegacyPackaging] },
       bundle: app ? [splitAbi: attempt { a.bundle.abi.enableSplit }, splitDensity: attempt { a.bundle.density.enableSplit }, splitLanguage: attempt { a.bundle.language.enableSplit }, archive: attempt { a.bundle.storeArchive.enable }, libraries: attempt { a.dependenciesInfo.includeInBundle }] : null,
       sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
-    v = variantOf(a); m.effective = effective(p, a, app, v); m.android.constantsInEffect = constants(m.effective?.buildConfigFields); m.variant = v; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
+    v = variantOf(a); m.effective = effective(p, a, app, v, holders, resourcesOf); m.android.constantsInEffect = constants(m.effective?.buildConfigFields); m.variant = v; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
+    if (app) {
+      def code = attempt { universalCode(p, m) }
+      if (code != null) {
+        m.android.declaredVersionCode = m.android.versionCode
+        m.android.versionCode = code
+      }
+    }
     def sources = variantSources[p.path + ":" + v]
     if (sources != null) {
       m.variantSources = ["java", "kotlin", "res", "resources", "assets", "jniLibs"].collectEntries { kind ->
@@ -350,7 +417,10 @@ if (gradle.parent == null) {
     ["com.android.application", "com.android.library"].each { id ->
       p.pluginManager.withPlugin(id) {
         def components = p.extensions.findByName("androidComponents")
-        if (components != null) components.onVariants(components.selector().all()) { v -> variantSources[p.path + ":" + v.name] = v.sources }
+        if (components != null) components.onVariants(components.selector().all()) { v ->
+          variantSources[p.path + ":" + v.name] = v.sources
+          if (id == "com.android.application") applicationOutputs.computeIfAbsent(p.path, { [:] })[v.name] = v.outputs
+        }
       }
     }
     p.tasks.register("kilnModel") { t ->

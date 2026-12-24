@@ -64,7 +64,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     Ok(s)
 }
 /// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
-const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("AsmChange" "Calls23" "Calls24" "ClassFiles" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
 /// Common reporting and the two runners, compiled only against the chosen framework.
 pub const JUNIT4: &str = include_str!("../../../worker/src/kiln/run/JUnit4.java");
 pub const PLATFORM: &str = include_str!("../../../worker/src/kiln/run/Platform.java");
@@ -186,14 +186,14 @@ impl Engine {
         static START: Mutex<()> = Mutex::new(()); let _g = START.lock().unwrap(); if let Some(w) = self.worker.get() { return Ok(w); } self.start_worker()
     }
     /// Compiles the part of Kiln that runs in Java, once per machine and set of tools: against the very versions it will call.
-    fn java_part(&self) -> Res<PathBuf> {
+    pub(crate) fn java_part(&self) -> Res<PathBuf> {
         let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
         let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
         self.shared("worker", &key, |d| {
             let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
             // Kotlin 2.4 has builders where there were operations to change.
             let mut builders = false; for f in self.tool("kotlin")? { builders |= android(kiln_android::zip::Archive::open(&f))?.find("org/jetbrains/kotlin/buildtools/api/jvm/operations/JvmCompilationOperation$Builder.class").is_some(); }
-            for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "Profile" => has("com.android.tools.build:gradle:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
+            for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
             let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
             let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
             if !o.status.success() { return Err(format!("the part of Kiln that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }

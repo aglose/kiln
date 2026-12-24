@@ -37,7 +37,7 @@ impl Engine {
         let Some(prefix) = prefix else { return sets };
         sets.into_iter().enumerate().map(|(i, x)| if i == 0 { prefix.into() } else { format!("{prefix}{}", upper(&x)) }).collect()
     }
-    pub fn min_sdk(&self, m: &Module) -> i64 { m.android.as_ref().map_or(0, |a| self.variant(m).flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)).find_map(|f| f.min_sdk).unwrap_or(a.min_sdk)) }
+    pub fn min_sdk(&self, m: &Module) -> i64 { m.android.as_ref().map_or(0, |a| a.min_for(&self.variant(m))) }
     /// Folders of one kind in the source sets of a module, the weakest first.
     pub fn folders(&self, m: &Module, kind: &str) -> Vec<PathBuf> {
         self.folders_in(m, kind, self.sets(m))

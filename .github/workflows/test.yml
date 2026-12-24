@@ -35,6 +35,11 @@ jobs:
       - name: Check cross-project Android task detection
         if: matrix.gradle == '9.9.4' && matrix.part == '--main'
         run: python3 engine/tests/import_work.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
+      - name: Compare Gradle and Kiln lint on an app and its Android library
+        if: matrix.gradle == '9.9.4' && matrix.part == '--main'
+        run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
+          PATH="$PWD/engine/target/debug:$PATH" python3 engine/tests/lint_compare.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
 
   engine:
     name: Engine
@@ -98,6 +103,10 @@ jobs:
         run: python3 ../tests/device.py
       - name: Check signing, flavors, packaging filters and release rebuilds
         run: python3 ../tests/release.py
+      - name: Check Compose stack trace mappings in a minified APK and bundle
+        run: python3 ../tests/compose_mapping.py
+      - name: Verify APK signing from Android 5 and JCEKS bundle signatures
+        run: python3 ../tests/legacy_signing.py
       - name: Run the tests, then only what a change can reach
         run: |
           kiln test --locked --steps | tee tests.txt && grep '^2 tests: 2 passed' tests.txt

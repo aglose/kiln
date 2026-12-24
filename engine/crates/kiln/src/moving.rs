@@ -108,7 +108,7 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
             let p = e.path();
             let n = e.file_name(); let n = n.to_string_lossy();
             if e.file_type().map_err(files::err(&p))?.is_dir() {
-                if (tree || matches!(n.as_ref(), "gradle" | "build-logic" | "buildSrc" | "build-plugin")) && !n.starts_with('.') && n != "build" {
+                if (tree || matches!(n.as_ref(), "gradle" | "build-logic" | "buildSrc" | "build-plugin" | "plugins")) && !n.starts_with('.') && n != "build" {
                     collect(&p, true, paths)?;
                 }
             } else if n.ends_with(".gradle") || n.ends_with(".gradle.kts") || matches!(n.as_ref(), "gradle.properties" | "versions.properties" | "refreshVersions-extra-rules.txt" | "gradle.lockfile")
@@ -190,6 +190,11 @@ mod tests {
         write("refreshVersions-extra-rules.txt", "rule");
         assert!(import_notes(&p, &l, "demoDebug", true).unwrap_err().contains("build files have changed"));
         files::remove(&root.join("refreshVersions-extra-rules.txt")).unwrap();
+        assert!(import_notes(&p, &l, "demoDebug", true).unwrap().is_empty());
+        let config = "plugins/src/main/kotlin/config/BuildTimeConfig.kt";
+        write(config, "object BuildTimeConfig { const val NAME = \"new\" }");
+        assert!(import_notes(&p, &l, "demoDebug", true).unwrap_err().contains("build files have changed"));
+        files::remove(&root.join(config)).unwrap();
         assert!(import_notes(&p, &l, "demoDebug", true).unwrap().is_empty());
         write("buildSrc/src/main/kotlin/Settings.kt", "val x = 2");
         assert_eq!(import_notes(&p, &l, "release", false).unwrap().len(), 2);

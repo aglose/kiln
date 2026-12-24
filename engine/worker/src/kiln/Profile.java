@@ -43,7 +43,15 @@ public final class Profile implements Tools.Run {
             }
             var rules = HumanReadableProfileKt.HumanReadableProfile(all.toFile(), no); if (rules == null) throw new Tools.No("the rules of the baseline profile cannot be read");
             var p = ArtProfileKt.ArtProfile(rules, ObfuscationMap.Companion.getEmpty(), dex, ""); Files.createDirectories(to);
-            for (var x : List.of(Map.entry("baseline.prof", ArtProfileSerializer.V0_1_0_P), Map.entry("baseline.profm", ArtProfileSerializer.METADATA_0_0_2))) { var b = new ByteArrayOutputStream(); p.save(b, x.getValue()); Files.write(to.resolve(x.getKey()), b.toByteArray()); }
+            // Android 12+ uses the S format at install time. Keep the embedded
+            // profile in P format for ProfileInstaller, as AGP does.
+            for (var x : List.of(Map.entry("baseline.prof", ArtProfileSerializer.V0_1_0_P),
+                    Map.entry("baseline.profm", ArtProfileSerializer.METADATA_0_0_2),
+                    Map.entry("baseline-s.prof", ArtProfileSerializer.V0_1_5_S))) {
+                var b = new ByteArrayOutputStream();
+                p.save(b, x.getValue());
+                Files.write(to.resolve(x.getKey()), b.toByteArray());
+            }
         } finally { Files.deleteIfExists(all); }
     }
 }
