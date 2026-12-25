@@ -123,7 +123,7 @@ impl Engine {
             let r = if resources { let m = self.tested(t)?; self.at(if m.kind == ModuleKind::AndroidApplication { &m.path } else { &t.path }).join("R-all.jar") } else {
                 // Without resources the numbers mean nothing, but the classes must be there.
                 let (mods, libs) = self.parts(t)?; let own = self.tables_of(&mods, &libs)?; let f = self.at(&t.path).join("R-stub.jar"); let mut all = Table::default(); for x in &own { all.merge(&x.1); }
-                put(&f, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all))?)?; f
+                put(&f, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, false))?)?; f
             };
             k.push(self.hashes.of(&r)?.to_hex().to_string()); cp.push(r); let f = self.mockable(a.compile_sdk, t.testing.return_default_values)?; k.push(s(&f)); cp.push(f);
         }

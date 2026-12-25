@@ -132,8 +132,6 @@ impl Engine {
             for f in sdk.full.iter().skip(1).chain(sdk.lambda.iter()) { q = q.with("library", s(f)); } self.call(q).map(|_| vec![])
         })?; Ok(())
     }
-    /// A switch in gradle.properties about how R8 works, by the name it has there.
-    fn property(&self, name: &str, usual: bool) -> Res<bool> { use kiln_xdl::outside::{Source, SourceKind}; Ok(self.p.outside.look_up(&Source { kind: SourceKind::Property, name: name.into(), otherwise: None, at: String::new() }).ok().map_or(usual, |v| v.trim() == "true")) }
 
     /// Without R8: the dex files of everything in as few files as possible.
     pub fn one_dex(&self, app: &Module) -> Res {

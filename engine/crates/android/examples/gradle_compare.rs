@@ -304,7 +304,7 @@ fn run(model: &Path, aapt2_jar: &Path, android_jar: &Path, gradle_apk: &Path, ke
     let t = Instant::now();
     let r_jar = out.join("R.jar");
     let refs: Vec<(&str, &Table)> = packages.iter().map(|p| (p.0, &p.1)).collect();
-    io(&r_jar, std::fs::write(&r_jar, rclass::app_jar(&refs, &final_table)?))?;
+    io(&r_jar, std::fs::write(&r_jar, rclass::app_jar(&refs, &final_table, false)?))?;
     println!("wrote the R classes of {} packages in {:?}", packages.len(), t.elapsed());
     Count::maps(&classes(&only(&inter.join("compile_and_runtime_r_class_jar"), "R.jar")?)?, &classes(&r_jar)?).print("classes of the app's R.jar, byte for byte");
 

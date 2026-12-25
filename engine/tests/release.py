@@ -87,6 +87,28 @@ with TemporaryDirectory() as directory:
     locales = subprocess.check_output([tools / "aapt2", "dump", "configurations", apk], text=True)
     assert "fr" in locales and "de" not in locales
     flags = ["--locked", "--offline"]
+    # Changing just the Gradle property must relink the app and leave the
+    # zero-valued compile stub alone. Restoring the default restores the APK.
+    linked = apk.parent / "R-all.jar"
+    stub = apk.parent / "R.jar"
+
+    def label_field(jar):
+        return subprocess.check_output(["javap", "-classpath", jar, "test.kiln.R$string"], text=True)
+
+    assert "public static int label;" in label_field(linked)
+    original_ids = linked.read_bytes(), stub.read_bytes(), apk.read_bytes()
+    properties = root / "gradle.properties"
+    properties.write_text("android.nonFinalResIds=false\n")
+    run("build", "fullRelease", *flags)
+    assert "public static final int label;" in label_field(linked)
+    assert stub.read_bytes() == original_ids[1] and "public static int label;" in label_field(stub)
+    properties.write_text("android.nonFinalResIds=invalid\n")
+    assert "android.nonFinalResIds" in str(run("build", "fullRelease", *flags, success=False))
+    properties.write_text("android.nonFinalResIds=TRUE\n")
+    run("build", "fullRelease", *flags)
+    properties.unlink()
+    assert original_ids == (linked.read_bytes(), stub.read_bytes(), apk.read_bytes())
+
     bundle = Path(run("build", "fullRelease", "--bundle", *flags)["bundle"])
     with ZipFile(bundle) as archive:
         assert not any(n.endswith((".RSA", ".SF")) for n in archive.namelist())

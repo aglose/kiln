@@ -88,6 +88,12 @@ impl Engine {
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
+    /// Android plugin switches in gradle.properties accept true and false regardless of case.
+    pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
+        use kiln_xdl::outside::{Source, SourceKind};
+        let value = self.p.outside.look_up(&Source { kind: SourceKind::Property, name: name.into(), otherwise: Some(usual.to_string()), at: String::new() })?;
+        value.trim().to_ascii_lowercase().parse().map_err(|_| format!("gradle.properties: {name} must be true or false"))
+    }
     pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {

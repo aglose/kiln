@@ -1,6 +1,9 @@
 //! R classes. That the bytes are those of Android's build was checked against a real app (see
 //! examples/gradle_compare.rs); here a small reader makes sure that fields, values and arrays stay right.
 
+mod common;
+use common::Dir;
+use kiln_android::zip::Archive;
 use kiln_android::rclass::{app_jar, compile_jar, package_classes};
 use kiln_android::symbols::{Table, Type};
 
@@ -14,7 +17,7 @@ fn table() -> Table {
 }
 
 /// Field name to constant value, from a class file.
-fn fields(class: &[u8]) -> Vec<(String, Option<u32>)> {
+fn fields(class: &[u8], access: usize) -> Vec<(String, Option<u32>)> {
     let u16_at = |i: usize| u16::from_be_bytes([class[i], class[i + 1]]) as usize;
     let mut at = 10;
     let mut constants = vec![0];
@@ -33,8 +36,16 @@ fn fields(class: &[u8]) -> Vec<(String, Option<u32>)> {
     at += 2;
     let mut out = Vec::new();
     for _ in 0..count {
-        let (name, has_value) = (text(u16_at(at + 2)), u16_at(at + 6) == 1);
+        assert_eq!(u16_at(at), access);
+        let name = text(u16_at(at + 2));
+        let has_value = match text(u16_at(at + 4)).as_str() {
+            "I" => true,
+            "[I" => false,
+            other => panic!("unexpected descriptor {other}"),
+        };
+        assert_eq!(u16_at(at + 6), usize::from(has_value));
         let value = has_value.then(|| {
+            assert_eq!(text(u16_at(at + 8)), "ConstantValue");
             let c = constants[u16_at(at + 14)];
             u32::from_be_bytes(class[c + 1..c + 5].try_into().unwrap())
         });
@@ -50,10 +61,10 @@ fn fields_and_order() {
     package_classes("a.b", &table(), false, &mut out).unwrap();
     let names: Vec<&str> = out.iter().map(|c| c.0.as_str()).collect();
     assert_eq!(names, ["a/b/R$attr.class", "a/b/R$string.class", "a/b/R$styleable.class", "a/b/R.class"]);
-    assert_eq!(fields(&out[1].1), [("app_name".into(), Some(0x7f0a0001)), ("b".into(), Some(0x7f0a0002))]);
+    assert_eq!(fields(&out[1].1, 0x0009), [("app_name".into(), Some(0x7f0a0001)), ("b".into(), Some(0x7f0a0002))]);
     let want = [("View".into(), None), ("View_android_text".into(), Some(0)), ("View_size".into(), Some(1)), ("Zero".into(), None)];
-    assert_eq!(fields(&out[2].1), want);
-    assert!(fields(&out[3].1).is_empty());
+    assert_eq!(fields(&out[2].1, 0x0009), want);
+    assert!(fields(&out[3].1, 0x0009).is_empty());
     // The platform attribute without an id is read from the platform.
     assert!(out[2].1.windows(14).any(|w| w == b"android/R$attr"));
 }
@@ -69,20 +80,46 @@ fn an_empty_r_class_byte_for_byte() {
 }
 
 #[test]
+fn linked_field_flags_apply_to_every_package_but_not_compile_stubs() {
+    let mut app = table();
+    app.styleables.get_mut("View").unwrap()[0].1 = 0x0101014f;
+    let mut stub = Table::default();
+    stub.values.entry(Type::Attr).or_default().insert("size".into(), 0);
+    stub.styleables.insert("View".into(), vec![("android:text".into(), 0), ("size".into(), 0)]);
+    let dir = Dir::new();
+    let packages = [("app", &stub), ("lib", &stub), ("aar", &stub)];
+    let indices = [("View".into(), None), ("View_android_text".into(), Some(0)), ("View_size".into(), Some(1))];
+    for (is_final, access) in [(false, 0x0009), (true, 0x0019)] {
+        let bytes = app_jar(&packages, &app, is_final).unwrap();
+        let jar = Archive::open(&dir.file("R-all.jar", bytes)).unwrap();
+        for (package, _) in packages {
+            let read = |kind: &str| jar.read_name(&format!("{package}/R${kind}.class")).unwrap().unwrap();
+            assert_eq!(fields(&read("attr"), access), [("size".into(), Some(0x7f020000))]);
+            let styleable = read("styleable");
+            assert_eq!(fields(&styleable, access), indices);
+            assert!(styleable.windows(8).any(|w| w == b"<clinit>"));
+            assert!(!styleable.windows(14).any(|w| w == b"android/R$attr"));
+        }
+    }
+    let jar = Archive::open(&dir.file("R.jar", compile_jar("lib", &stub, false).unwrap())).unwrap();
+    let read = |name| jar.read_name(name).unwrap().unwrap();
+    assert_eq!(fields(&read("lib/R$attr.class"), 0x0009), [("size".into(), Some(0))]);
+    assert_eq!(fields(&read("lib/R$styleable.class"), 0x0009), indices);
+}
+
+#[test]
 fn the_app_gives_the_ids() {
     let app = table();
     let mut lib = Table::default();
     lib.values.entry(Type::String).or_default().extend([("b".into(), 0), ("gone".into(), 0)]);
     let mut more = Table::default();
     more.values.entry(Type::String).or_default().insert("app_name".into(), 0);
-    let jar = app_jar(&[("lib", &lib), ("empty", &Table::default()), ("lib", &more)], &app).unwrap();
-    let dir = std::env::temp_dir().join(format!("kiln-r-{}.jar", std::process::id()));
-    std::fs::write(&dir, jar).unwrap();
-    let zip = kiln_android::zip::Archive::open(&dir).unwrap();
-    std::fs::remove_file(&dir).unwrap();
+    let jar = app_jar(&[("lib", &lib), ("empty", &Table::default()), ("lib", &more)], &app, false).unwrap();
+    let dir = Dir::new();
+    let zip = Archive::open(&dir.file("R-all.jar", jar)).unwrap();
     let names: Vec<&str> = zip.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, ["lib/R$string.class", "lib/R.class", "empty/R.class"]);
-    assert_eq!(fields(&zip.read(&zip.entries[0]).unwrap()), [("app_name".into(), Some(0x7f0a0001)), ("b".into(), Some(0x7f0a0002))]);
+    assert_eq!(fields(&zip.read(&zip.entries[0]).unwrap(), 0x0009), [("app_name".into(), Some(0x7f0a0001)), ("b".into(), Some(0x7f0a0002))]);
     for bad in ["", "a..b", "a/b", ".a"] {
         assert!(compile_jar(bad, &app, false).unwrap_err().0.contains("not a valid package name"));
     }
