@@ -368,6 +368,16 @@ pub struct AbiSplits {
 }
 
 impl AbiSplits {
+    /// A universal APK may limit its native libraries to the same ABIs as its splits.
+    pub fn accepts_filters(&self, filters: &[String]) -> bool {
+        if filters.is_empty() { return true; }
+        if !self.universal_apk { return false; }
+        let mut filters = filters.to_vec();
+        filters.sort();
+        filters.dedup();
+        filters == self.abis()
+    }
+
     /// Resolved, sorted, deduplicated list of ABIs to build per-ABI APKs for.
     /// Empty when ABI splits are disabled.
     pub fn abis(&self) -> Vec<String> {
@@ -1938,8 +1948,8 @@ impl<'e, 'a> Build<'e, 'a> {
                             if a.splits.abi.abis().is_empty() && !a.splits.abi.universal_apk {
                                 self.error(abi.0.at, "splits.abi is enabled with no ABIs and universalApk false", "include at least one ABI or set `universalApk true`");
                             }
-                            if !a.packaging.abi_filters.is_empty() {
-                                self.error(abi.0.at, "splits.abi cannot be combined with packaging.nativeLibraries.abiFilters", "remove abiFilters or disable splits.abi");
+                            if !a.splits.abi.accepts_filters(&a.packaging.abi_filters) {
+                                self.error(abi.0.at, "splits.abi cannot be combined with these packaging.nativeLibraries.abiFilters", "remove abiFilters or use universalApk true with filters matching the split ABIs");
                             }
                         }
                     }
@@ -2224,6 +2234,7 @@ mod tests {
         assert!(eval(r#"splits { abi { enable true, include ["bogus-abi"] } }"#, "").unwrap_err().contains("unknown ABI"));
         assert!(eval(r#"splits { abi { enable true, exclude ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"] } }"#, "").unwrap_err().contains("no ABIs"));
         assert!(eval(r#"splits { abi { enable true, include ["arm64-v8a"] } } packaging { nativeLibraries { abiFilters ["arm64-v8a"] } }"#, "").unwrap_err().contains("cannot be combined"));
+        assert!(eval(r#"splits { abi { enable true, include ["arm64-v8a", "x86"], universalApk true } } packaging { nativeLibraries { abiFilters ["arm64-v8a"] } }"#, "").unwrap_err().contains("cannot be combined"));
         assert!(eval(r#"packaging { defaultLocale "en-US" }"#, "").unwrap_err().contains("requires generateLocaleConfig"));
         assert!(eval(r#"packaging { generateLocaleConfig true, defaultLocale "en_US" }"#, "").unwrap_err().contains("invalid defaultLocale"));
         assert!(eval("", r#"packaging { generateLocaleConfig true }"#).unwrap_err().contains("only supported on androidApplication"));

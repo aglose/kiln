@@ -24,7 +24,7 @@ def diagnostics(messages):
     expected.update({
         "- :app: Kiln cannot verify Gradle's task :app:copyFdroidDebugLicenseeReportToAssets wired to :app:mergeFdroidDebugAssets",
         "- :app: Kiln cannot verify Gradle's task :app:licenseeAndroidFdroidDebug wired to :app:copyFdroidDebugLicenseeReportToAssets",
-        "- :app: splits are not supported: abi",
+        "- :app: ABI splits use unsupported options: per-ABI versionCode",
     })
     for module, database in [("cachestore", "Cache"), ("push", "Push"), ("session-storage", "Session")]:
         path = f":libraries:{module}:impl"
@@ -62,6 +62,10 @@ def compare(root, messages):
     assert login["android"]["constantsInEffect"]["elementMobileLinkPath"]["value"] == '"/element/"'
     assert matrix["android"]["constantsInEffect"]["OAUTH_CLIENT_URI_PATH"]["value"] == '"apps/android"'
     app_xdl = (root / "app/kiln.xdl").read_text()
+    abi = app["android"]["splits"]["abi"]
+    assert abi["enable"] and abi["universalApk"]
+    assert abi["include"] == ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
+    assert app["effective"]["abiSplitUnsupported"] == ["per-ABI versionCode"]
     assert app["android"]["declaredVersionCode"] == 20261203
     assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 202612030
     assert "versionCode 202612030" in app_xdl

@@ -673,7 +673,7 @@ impl Engine {
         let abis = a.abis_for(&self.variant(app));
         let abi_splits = !bundle && app.kind == ModuleKind::AndroidApplication && a.splits.abi.enable;
         let split_abis = if abi_splits { a.splits.abi.abis() } else { vec![] };
-        if abi_splits && !abis.is_empty() {
+        if abi_splits && !a.splits.abi.accepts_filters(&abis) {
             return Err(format!("{}: cannot combine splits.abi with abiFilters ({})", app.path, abis.join(", ")));
         }
         let apk_targets = if bundle { vec![] } else { self.apk_outputs(app)? };
@@ -722,8 +722,8 @@ impl Engine {
                 let l = android(kiln_android::par_map(&classes, self.threads, |j| dupclasses::class_list(j)))?; let n: Vec<String> = classes.iter().map(|c| s(c)).collect(); android(dupclasses::check(&n.iter().map(String::as_str).zip(l.iter().map(Vec::as_slice)).collect::<Vec<_>>()))?; Ok(vec![])
             })?;
             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
-            let merge_abis: &[String] = if abi_splits {
-                if a.splits.abi.universal_apk { &[] } else { &split_abis }
+            let merge_abis: &[String] = if abi_splits && !a.splits.abi.universal_apk {
+                &split_abis
             } else {
                 &abis
             };

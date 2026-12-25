@@ -405,6 +405,8 @@ android {
     compileSdk 36
     defaultConfig {
         applicationId "ex.app"
+        // Like Element X, restrict the universal APK to the same ABIs as the splits.
+        ndk { abiFilters "x86_64", "arm64-v8a" }
         minSdk 24
         targetSdk 36
         versionCode 1
@@ -446,6 +448,7 @@ dependencies { implementation project(":lib") }
         assert imp.returncode == 0, f"kiln import failed:\nSTDOUT:\n{imp.stdout}\nSTDERR:\n{imp.stderr}"
         imported_app = (root / "app/kiln.xdl").read_text(encoding="utf-8")
         assert "generateLocaleConfig true" in imported_app, imported_app
+        assert "abiFilters" in imported_app, imported_app
         assert "universalApk true" in imported_app and "arm64-v8a" in imported_app and "x86_64" in imported_app, imported_app
 
         # Build with Kiln from the imported project and compare against Gradle's APKs.
@@ -466,6 +469,8 @@ dependencies { implementation project(":lib") }
             with ZipFile(g_apk) as gz, ZipFile(k_apk) as kz:
                 g_libs = sorted(n for n in gz.namelist() if n.startswith("lib/"))
                 k_libs = sorted(n for n in kz.namelist() if n.startswith("lib/"))
+                if name == "app-universal-debug.apk":
+                    assert g_libs == ["lib/arm64-v8a/libfoo.so", "lib/x86_64/libfoo.so"], g_libs
                 assert k_libs == g_libs, (name, k_libs, g_libs)
                 for lib in g_libs:
                     assert kz.read(lib) == gz.read(lib), (name, lib)
