@@ -293,7 +293,7 @@ fn whole(p: &Project) -> String {
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {} {:?} {}", d.scope, d.configuration(), d.on, d.test_fixtures, d.exclude, d.transitive)).collect();
-    if m.dir != m.path.trim_start_matches(':').replace(':', "/") { l.push(format!("directory {}", m.dir)); }
+    if m.dir != m.owner().unwrap_or(&m.path).trim_start_matches(':').replace(':', "/") { l.push(format!("directory {}", m.dir)); }
     if let Some(f) = &m.testing.fixtures { l.push(format!("fixtures {} {}", f.enabled, f.android_resources)); }
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
@@ -494,5 +494,35 @@ mod tests {
         // Empty apt in Gradle matches absent apt in lock.
         model["modules"][0]["apt"] = serde_json::json!([]);
         assert_eq!(l.against(&model), (vec![], vec![]));
+    }
+
+    #[test]
+    fn synthetic_modules_compare_dir_against_owner_path() {
+        use kiln_xdl::project::{Android, ModuleKind};
+        let mut m = Module {
+            replace: vec![], path: ":greeting".into(), dir: "greeting".into(),
+            file: "greeting/kiln.xdl".into(), kind: ModuleKind::AndroidLibrary,
+            tests: None, fixtures_of: None, preset: None, java: 17,
+            kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            sources: vec![], testing: Default::default(), lint: Default::default(),
+            android: Some(Android { namespace: "kiln.example.greeting".into(), ..Default::default() }),
+            features: Default::default(),
+        };
+        let unit = m.unit_tests();
+        let fixtures = m.test_fixtures();
+        // At its default directory, a synthetic module inherits its owner's default
+        // path-derived directory and does not hash a spurious custom directory.
+        assert_eq!(declared(&unit), declared(&m));
+        assert_eq!(declared(&fixtures), declared(&m));
+
+        // When the owner lives in a non-default directory, moving it invalidates
+        // the module and its synthetic test/fixture counterparts.
+        m.dir = "included/greeting".into();
+        let moved_unit = m.unit_tests();
+        let moved_fixtures = m.test_fixtures();
+        assert_ne!(declared(&moved_unit), declared(&unit));
+        assert_ne!(declared(&moved_fixtures), declared(&fixtures));
+        assert_eq!(declared(&moved_unit), declared(&m));
+        assert_eq!(declared(&moved_fixtures), declared(&m));
     }
 }
