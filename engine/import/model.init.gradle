@@ -21,24 +21,34 @@ def V = System.getenv("KILN_VARIANT"); def flavorsOf = [:]; def typeOf = null
 def dimsOf = { a -> attempt { a.flavorDimensionList } ?: a.productFlavors*.dimension.unique() }; def joined = { l -> l.withIndex().collect { n, i -> i ? cap(n) : n }.join("") }
 def choose = {
   def apps = gradle.rootProject.allprojects.findAll { it.plugins.hasPlugin("com.android.application") }.sort { it.path != ":app" }
-  def every = apps.collectMany { p ->
-    def a = p.extensions.getByName("android"); def combos = [[]]
-    dimsOf(a).each { d -> combos = combos.collectMany { c -> a.productFlavors.findAll { it.dimension == d }.sort { !attempt { it.isDefault } }.collect { c + [it] } } }
-    // A flavor/build type combination can be disabled by variantFilter or
-    // beforeVariants. Only offer variants with real, resolvable classpaths.
-    a.buildTypes.sort { !it.debuggable }.sort { it.name != "debug" }.collectMany { b ->
-      combos.collect { c -> [name: joined(c*.name + [b.name]), flavors: c.collectEntries { [it.dimension, it.name] }, type: b] }
-    }.findAll { variant ->
-      ["CompileClasspath", "RuntimeClasspath"].every { suffix ->
-        p.configurations.findByName(variant.name + suffix)?.canBeResolved
+  def androidModules = apps ?: gradle.rootProject.allprojects.findAll {
+    it.plugins.hasPlugin("com.android.library") || it.plugins.hasPlugin("com.android.test")
+  }.sort { it.path != ":" }
+  if (androidModules) {
+    def every = androidModules.collectMany { p ->
+      def a = p.extensions.getByName("android"); def combos = [[]]
+      dimsOf(a).each { d -> combos = combos.collectMany { c -> a.productFlavors.findAll { it.dimension == d }.sort { !attempt { it.isDefault } }.collect { c + [it] } } }
+      def need = apps ? ["CompileClasspath", "RuntimeClasspath"] : ["CompileClasspath"]
+      // A flavor/build type combination can be disabled by variantFilter or
+      // beforeVariants. Only offer variants with real, resolvable classpaths.
+      a.buildTypes.sort { !it.debuggable }.sort { it.name != "debug" }.collectMany { b ->
+        combos.collect { c -> [name: joined(c*.name + [b.name]), flavors: c.collectEntries { [it.dimension, it.name] }, type: b] }
+      }.findAll { variant ->
+        need.every { suffix ->
+          p.configurations.findByName(variant.name + suffix)?.canBeResolved
+        }
       }
     }
+    if (!every) throw new GradleException(apps ? "no enabled application variant has resolvable compile and runtime classpaths" : "no enabled Android variant has a resolvable compile classpath")
+    def one = V ? every.find { it.name == V } : every[0]
+    if (one == null) throw new GradleException("no Android module has the variant $V; there are: ${every*.name.unique().join(', ')}")
+    V = one.name; flavorsOf = one.flavors; typeOf = one.type
+  } else {
+    def jvms = gradle.rootProject.allprojects.findAll { it.extensions.findByName("java") != null }
+    if (!jvms) throw new GradleException("no module of this project applies an Android or Java plugin")
+    if (V && V != "main") throw new GradleException("JVM-only projects have no variant $V")
+    V = ""; flavorsOf = [:]; typeOf = null
   }
-  if (!apps) throw new GradleException("no module of this project applies com.android.application")
-  if (!every) throw new GradleException("no enabled application variant has resolvable compile and runtime classpaths")
-  def one = V ? every.find { it.name == V } : every[0]
-  if (one == null) throw new GradleException("no application has the variant $V; there are: ${every*.name.unique().join(', ')}")
-  V = one.name; flavorsOf = one.flavors; typeOf = one.type
 }
 def variantOf = { a ->
   def fl = dimsOf(a).collect { d -> def l = a.productFlavors.findAll { it.dimension == d }*.name; l.contains(flavorsOf[d]) ? flavorsOf[d] : l ? l[0] : null }.findAll()
@@ -657,7 +667,7 @@ if (gradle.parent == null) {
       // project locks. Return no dependencies so inspection runs no tasks.
       t.dependsOn {
         def a = p.extensions.findByName("android")
-        if (p != p.rootProject && (a != null || p.extensions.findByName("java") != null)) {
+        if (a != null || p.extensions.findByName("java") != null) {
           workByModule.computeIfAbsent(p.path, { extraWork(p, a != null ? variantOf(a) : V) })
         }
         []
@@ -668,7 +678,7 @@ if (gradle.parent == null) {
   gradle.buildFinished { r ->
     standIns.each { f -> f.isDirectory() ? (f.list()?.length == 0 ? f.delete() : null) : f.delete() }
     if (r.failure) return
-    def mods = parts.listFiles().sort().collect { new groovy.json.JsonSlurper().parse(it) }.findAll { it.path != ":" }
+    def mods = parts.listFiles().sort().collect { new groovy.json.JsonSlurper().parse(it) }.findAll { it.path != ":" || it.kind != "none" }
     // If another graph keeps the original library, the substitution
     // cannot be a project-wide rule. Keep its observed owners.
     def moduleId = { id -> id.substring(0, id.lastIndexOf(":")) }

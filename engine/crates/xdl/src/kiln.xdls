@@ -310,6 +310,18 @@ trait Module {
   testing: Testing?
   /// How Android Lint checks the code.
   lint: Lint?
+  /// Coordinates for publishing this library to a local Maven repository (`kiln publish`).
+  publishing: Publishing?
+}
+
+/// Maven coordinates used by `kiln publish`.
+record Publishing {
+  /// Maven groupId, such as `"com.example.libs"`.
+  group: String?
+  /// Maven artifactId, such as `"core"`. Defaults to the module name when omitted.
+  artifact: String?
+  /// Maven version, such as `"1.0.0"`.
+  version: String?
 }
 
 /// Folders, named from the folder of the module.

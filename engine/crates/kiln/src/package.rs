@@ -363,7 +363,179 @@ impl Engine {
         app.android.as_ref().is_some_and(|a| a.signing_for(&variant).is_none())
     }
     /// Where the finished application goes.
-    pub fn product(&self, app: &Module, store: bool) -> PathBuf { self.at(&app.path).join(format!("{}-{}{}.{}", app.path.rsplit(':').next().unwrap(), self.variant(app).name, if self.unsigned(app) { "-unsigned" } else { "" }, if store { "aab" } else { "apk" })) }
+    pub fn product(&self, app: &Module, store: bool) -> PathBuf {
+        let base = app.path.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or(&self.p.name);
+        self.at(&app.path).join(format!("{base}-{}{}.{}", self.variant(app).name, if self.unsigned(app) { "-unsigned" } else { "" }, if store { "aab" } else { "apk" }))
+    }
+
+    /// Where the finished library artifact (`.jar` or `.aar`) goes.
+    pub fn library_product(&self, m: &Module) -> PathBuf {
+        let base = m.path.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or(&self.p.name);
+        match m.kind {
+            ModuleKind::JvmLibrary => self.at(&m.path).join(format!("{base}.jar")),
+            _ => {
+                let v = self.variant(m).name;
+                let suffix = if v.is_empty() { String::new() } else { format!("-{v}") };
+                self.at(&m.path).join(format!("{base}{suffix}.aar"))
+            }
+        }
+    }
+
+    fn collect_jar_entries(&self, m: &Module) -> Res<(BTreeMap<String, Vec<u8>>, Vec<String>)> {
+        let mut entries: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        let mut key_parts = vec![];
+        let mut dirs = self.class_folders(m);
+        let ksp_res = self.at(&m.path).join("ksp/resources");
+        if ksp_res.is_dir() { dirs.push(ksp_res); }
+        dirs.extend(self.folders(m, "resources"));
+        if m.features.protobuf.is_some() { dirs.extend(self.folders(m, "proto")); }
+        for d in dirs {
+            key_parts.push(s(&d));
+            for f in list(&d, &|_| true) {
+                let rel = crate::files::below(&f, &d).replace('\\', "/");
+                let h = self.hashes.of(&f)?;
+                key_parts.push(rel.clone());
+                key_parts.push(h.to_hex().to_string());
+                let data = fs::read(&f).map_err(err(&f))?;
+                if let Some(prev) = entries.get(&rel) {
+                    if prev != &data {
+                        return Err(format!("{}: duplicate jar entry {rel} with differing content", m.path));
+                    }
+                } else {
+                    entries.insert(rel, data);
+                }
+            }
+        }
+        Ok((entries, key_parts))
+    }
+
+    /// Packages a deterministic JVM `.jar` or Android `.aar` for a library module.
+    pub fn pack_library(&self, m: &Module) -> Res {
+        let out = self.library_product(m);
+        let (jar_entries, mut k) = self.collect_jar_entries(m)?;
+        if m.kind == ModuleKind::JvmLibrary {
+            let step = format!("{} jar", m.path);
+            self.keyed(&step, hash(k), &[&out], || {
+                let bytes = android(kiln_android::aar::pack_jar(&jar_entries))?;
+                put(&out, &bytes)?;
+                Ok(vec![])
+            })?;
+            return Ok(());
+        }
+        let a = self.a(m)?;
+        let v = self.variant(m);
+        let at = self.at(&m.path);
+        let manifest_path = at.join("AndroidManifest.xml");
+        let r_txt_path = at.join("R.txt");
+        k.push(self.hashes.of(&manifest_path)?.to_hex().to_string());
+        let r_txt = if r_txt_path.is_file() {
+            k.push(self.hashes.of(&r_txt_path)?.to_hex().to_string());
+            Some(fs::read(&r_txt_path).map_err(err(&r_txt_path))?)
+        } else { None };
+
+        let collect_tree = |dirs: &[PathBuf], k: &mut Vec<String>| -> Res<BTreeMap<String, Vec<u8>>> {
+            let mut map = BTreeMap::new();
+            for d in dirs {
+                if !d.is_dir() { continue; }
+                k.push(s(d));
+                for f in list(d, &|_| true) {
+                    let rel = crate::files::below(&f, d).replace('\\', "/");
+                    k.push(rel.clone());
+                    k.push(self.hashes.of(&f)?.to_hex().to_string());
+                    map.insert(rel, fs::read(&f).map_err(err(&f))?);
+                }
+            }
+            Ok(map)
+        };
+
+        let mut res_dirs = self.folders(m, "res");
+        let gen_res = at.join("generated-res/resValues");
+        if gen_res.is_dir() { res_dirs.push(gen_res); }
+        let res = collect_tree(&res_dirs, &mut k)?;
+
+        let mut asset_dirs = self.folders(m, "assets");
+        if let Some(gen_assets) = self.generated_asset_dir(m)? { asset_dirs.push(gen_assets); }
+        let assets = collect_tree(&asset_dirs, &mut k)?;
+
+        let mut jni_dirs = self.folders(m, "jniLibs");
+        if m.features.native_code.is_some() {
+            let native_dir = self.native_libs(m);
+            if native_dir.is_dir() { jni_dirs.push(native_dir); }
+        }
+        let jni = collect_tree(&jni_dirs, &mut k)?;
+
+        let aidl_dirs = self.folders(m, "aidl");
+        let aidl = collect_tree(&aidl_dirs, &mut k)?;
+
+        let mod_dir = self.p.root.join(&m.dir);
+        let mut proguard_parts = vec![];
+        for rel in a.consumer_rules_for(&v) {
+            let f = mod_dir.join(rel);
+            k.push(s(&f));
+            k.push(self.hashes.of(&f)?.to_hex().to_string());
+            proguard_parts.push(fs::read_to_string(&f).map_err(err(&f))?);
+        }
+        for d in self.folders(m, "keepRules") {
+            for f in list(&d, &|_| true) {
+                k.push(s(&f));
+                k.push(self.hashes.of(&f)?.to_hex().to_string());
+                proguard_parts.push(fs::read_to_string(&f).map_err(err(&f))?);
+            }
+        }
+        let proguard = (!proguard_parts.is_empty()).then(|| {
+            let mut text = proguard_parts.join("\n");
+            if !text.ends_with('\n') { text.push('\n'); }
+            text.into_bytes()
+        });
+
+        let mut bp_parts = vec![];
+        let legacy_bp = mod_dir.join("src/main/baseline-prof.txt");
+        if legacy_bp.is_file() {
+            k.push(s(&legacy_bp));
+            k.push(self.hashes.of(&legacy_bp)?.to_hex().to_string());
+            bp_parts.push(fs::read_to_string(&legacy_bp).map_err(err(&legacy_bp))?);
+        }
+        for d in self.folders(m, "baselineProfiles") {
+            for f in list(&d, &|_| true) {
+                k.push(s(&f));
+                k.push(self.hashes.of(&f)?.to_hex().to_string());
+                bp_parts.push(fs::read_to_string(&f).map_err(err(&f))?);
+            }
+        }
+        let baseline_prof = (!bp_parts.is_empty()).then(|| {
+            let mut text = bp_parts.join("\n");
+            if !text.ends_with('\n') { text.push('\n'); }
+            text.into_bytes()
+        });
+
+        let metadata = format!(
+            "aarFormatVersion=1.0\naarMetadataVersion=1.0\nminCompileSdk={}\nminCompileSdkExtension=0\nminAndroidGradlePluginVersion={}\n",
+            a.compile_sdk, self.p.android_plugin.version()
+        );
+        k.push(metadata.clone());
+
+        let step = format!("{} aar", m.path);
+        self.keyed(&step, hash(k), &[&out], || {
+            let classes_jar = android(kiln_android::aar::pack_jar(&jar_entries))?;
+            let spec = kiln_android::aar::AarSpec {
+                manifest: fs::read(&manifest_path).map_err(err(&manifest_path))?,
+                classes_jar,
+                r_txt,
+                res,
+                assets,
+                jni,
+                proguard,
+                aidl,
+                baseline_prof,
+                metadata: Some(metadata.into_bytes()),
+                libs: BTreeMap::new(),
+            };
+            let bytes = android(kiln_android::aar::pack_aar(&spec))?;
+            put(&out, &bytes)?;
+            Ok(vec![])
+        })?;
+        Ok(())
+    }
     /// Puts everything together: as an APK for devices, or as a bundle for a store.
     pub fn pack(&self, app: &Module, bundle: bool) -> Res {
         let at = self.at(&app.path); let a = self.a(app)?; let (mods, libs) = self.parts(app)?; let out = self.product(app, bundle); let rj = at.join("R-all.jar"); let (debug, small) = (self.debuggable(app), self.minified(app)?); let ap = at.join(if bundle { if self.shrinks(app)? { "r8/resources.pb" } else { "bundle.ap_" } } else if debug && !small { "linked.ap_" } else { "small.ap_" });

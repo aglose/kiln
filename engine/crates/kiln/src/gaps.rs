@@ -87,12 +87,19 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
         advice.push("androidTestUtil declares Android Test Orchestrator. Keep Gradle for Orchestrator-managed device tests.");
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
+    let has_app = p.modules.iter().any(|m| m.kind == ModuleKind::AndroidApplication);
+    let mut checked_agp = false;
     for x in model["modules"].as_array().into_iter().flatten() {
-        let path = x["path"].as_str().unwrap_or(""); for u in unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
+        let path = x["path"].as_str().unwrap_or("");
+        if path != ":" {
+            for u in unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
+        }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
         let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); module(x, m, p, root, &mut l); out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
-        if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && m.kind == ModuleKind::AndroidApplication) {
+        let agp_owner = if has_app { m.kind == ModuleKind::AndroidApplication } else { m.android.is_some() && !checked_agp };
+        if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && agp_owner) {
+            checked_agp = true;
             out.push(format!("Kiln follows version {plugin} of the Android plugin, and the project uses {v}"));
         }
     }

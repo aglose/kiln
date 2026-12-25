@@ -61,7 +61,7 @@ const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::Compil
 const RUNTIME: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::RuntimeOnly];
 /// Files a module names itself, as they stand in `kiln.lock`.
 fn own_in<'a>(m: &'a Module, v: &'a Variant, scope: Scope, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a {
-    m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| if let On::File(f) = &d.on { Some(format!("./{}/{f}", m.dir)) } else { None })
+    m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| if let On::File(f) = &d.on { Some(if m.dir.is_empty() { format!("./{f}") } else { format!("./{}/{f}", m.dir) }) } else { None })
 }
 fn own<'a>(m: &'a Module, v: &'a Variant, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a { own_in(m, v, Scope::Main, buckets) }
 
@@ -146,10 +146,12 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             _ => None,
         }).collect()
     };
+    let no_apps = self::apps(p).is_empty();
     for (path, name) in &roots {
         let app = p.module(path).ok_or_else(|| format!("there is no module {path}"))?; let v = app.variants().into_iter().find(|v| v.name == *name).ok_or_else(|| format!("{path} has no variant {name}"))?;
-        // Everything the application is made of, and what those modules only compile against.
+        // Everything the target is made of, and what those modules only compile against.
         let device = devices.contains(&(path.clone(), name.clone()));
+        let is_root = all_apps.contains(&(path.clone(), name.clone()));
         let mut todo: Vec<&Module> = if app.kind == ModuleKind::AndroidApplication {
             p.modules.iter().filter(|m| m.is_synthetic()).chain([app]).collect()
         } else { vec![app] };
@@ -175,6 +177,10 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
             todo.extend(m.owner().and_then(|t| p.module(t)));
             if let Some(t) = &m.tests { todo.extend(p.module(&format!("{t}@testFixtures"))); }
+            if no_apps && is_root && !m.is_synthetic() {
+                todo.extend(p.module(&format!("{}@test", m.path)));
+                todo.extend(p.module(&format!("{}@testFixtures", m.path)));
+            }
             used.insert(&m.path, (m, own));
         }
         // An application that is measured carries the agent with it.
@@ -255,7 +261,15 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                             }
                         }
                     }
-                } else if device && m.kind == ModuleKind::AndroidLibrary {
+                } else if is_root && matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && seen.insert(id("runtime")) {
+                    let manifests = m.android.is_some().then(|| id("manifests"));
+                    jobs.push(Job {
+                        key: id("runtime"), m, request: request(Use::Runtime),
+                        root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, parcelize(m, v, "Runtime"))),
+                        app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME),
+                    });
+                }
+                if device && m.kind == ModuleKind::AndroidLibrary {
                     let test = format!("{path}@androidTest");
                     let lib_dep = |kind: &str| (format!("{}AndroidTest{kind}Classpath", v.name), Dep { group: PROJECT.into(), name: path.as_str().into(), version: Want::of("local"), ..Default::default() });
                     for (kind, usage, buckets, label) in [("compile", Use::Compile, COMPILE, "Compile"), ("runtime", Use::Runtime, RUNTIME, "Runtime")] {
@@ -450,6 +464,8 @@ fn rules(p: &Project, module: Option<&Module>) -> Rules {
 }
 /// Which applications there are to choose from.
 pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
+/// Which library modules there are to choose from.
+pub fn libraries(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
 
 /// Gets the files that this machine does not have yet; all of them at the same time, without reading what the repositories say about them.
 pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, store: &Store, offline: bool) -> Res<(usize, u64)> {
