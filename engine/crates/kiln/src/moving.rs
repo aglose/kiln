@@ -32,7 +32,8 @@ pub fn import(model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<(
     let file = match model { Some(m) => m.to_path_buf(), None => { let f = crate::engine::out_dir(&root).join("gradle.json"); ask_gradle(&root, &f, how, out)?; f } };
     let mut m: Value = serde_json::from_slice(&fs::read(&file).map_err(files::err(&file))?).map_err(|e| format!("{}: {e}", file.display()))?;
     if model.is_none() {
-        m["gradleInputs"] = inputs(&root, m["modules"].as_array().into_iter().flatten().filter(|x| x["kind"] != "none").filter_map(|x| x["dir"].as_str()))?.into();
+        let dirs = included_dirs(&m);
+        m["gradleInputs"] = inputs(&root, m["modules"].as_array().into_iter().flatten().filter(|x| x["kind"] != "none").filter_map(|x| x["dir"].as_str()).chain(dirs.iter().map(String::as_str)))?.into();
         files::write(&file, &serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
     }
     // A failed first comparison leaves editable files. Never let a build auto-lock them
@@ -58,10 +59,46 @@ fn together(l: &[String]) -> Vec<String> {
 }
 fn list(l: &[String]) -> String { l.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n") }
 
+fn included_dirs(model: &Value) -> Vec<String> {
+    model["includedDirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect()
+}
+
 /// What Kiln would build against what Gradle did.
 fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()> {
     let mut p = load(root)?; crate::with_tests(&mut p); let v = m["variant"].as_str().unwrap_or("").to_string();
-    let apps: Vec<(String, String)> = solve::apps(&p).into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.clone())).collect(); if apps.is_empty() { return Err(format!("no application has the variant {v}")); }
+    let app_paths = solve::apps(&p);
+    let targets: Vec<(String, String)> = if !app_paths.is_empty() {
+        let apps: Vec<(String, String)> = app_paths.into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.clone())).collect();
+        if apps.is_empty() { return Err(format!("no application has the variant {v}")); }
+        apps
+    } else {
+        let libs: Vec<_> = p.modules.iter().filter(|m| !m.is_synthetic()).collect();
+        if libs.is_empty() { return Err("this project has no modules to import".into()); }
+        let mut chosen = vec![];
+        let mut matched_android = false;
+        for m in &libs {
+            if m.android.is_some() {
+                let vs = m.variants();
+                if let Some(found) = vs.iter().find(|x| x.name == v) {
+                    matched_android = true;
+                    chosen.push((m.path.clone(), found.name.clone()));
+                } else if v.is_empty() {
+                    if let Some(first) = vs.first() {
+                        matched_android = true;
+                        chosen.push((m.path.clone(), first.name.clone()));
+                    }
+                } else if let Some(first) = vs.first() {
+                    chosen.push((m.path.clone(), first.name.clone()));
+                }
+            } else {
+                chosen.push((m.path.clone(), String::new()));
+            }
+        }
+        if !v.is_empty() && libs.iter().any(|m| m.android.is_some()) && !matched_android {
+            return Err(format!("no module has the variant {v}"));
+        }
+        chosen
+    };
     let mut pending = Lock::default();
     pending.lists.insert("import".into(), vec!["pending".into()]);
     let mut how = how.clone();
@@ -73,7 +110,7 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
             }
         }
     }
-    let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p, &l); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);
+    let mut l = write_lock(root, &mut p, &pending, targets.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p, &l); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);
     if !how.json { for note in &advice { out('o', note); } }
     if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }
@@ -85,7 +122,10 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
         return Err(String::new());
     }
     if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
-    l.lists.insert("import".into(), vec![v, m["gradleInputs"].as_str().unwrap_or("unknown").into()]);
+    let dirs = included_dirs(m);
+    if !dirs.is_empty() { l.lists.insert("included builds".into(), dirs); }
+    let recorded_variant = if v.is_empty() { "main".to_string() } else { v };
+    l.lists.insert("import".into(), vec![recorded_variant, m["gradleInputs"].as_str().unwrap_or("unknown").into()]);
     files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     if how.json {
         out('o', &serde_json::json!({"ok":true, "variant":l.list("import")[0], "gaps":l.list("gaps"), "order":order, "advice":advice}).to_string());
@@ -140,10 +180,11 @@ pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
 /// Projects written directly in XDL have no import record to check.
 fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>> {
     let mut notes: Vec<_> = l.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")).collect();
+    let effective_v = if v.is_empty() { "main" } else { v };
     if let [variant, stamp] = l.list("import") {
-        if variant != v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {v}` to check this variant")); }
+        if variant != effective_v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {effective_v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
-        else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()))? != *stamp {
+        else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))? != *stamp {
             notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {

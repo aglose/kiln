@@ -2,7 +2,7 @@
 
 ## Release downloads
 
-Choose a version on [Releases](https://github.com/aglose/kiln/releases) that offers engine binaries. Download the `.tar.gz` and its matching `.tar.gz.sha256` file for Linux x64 or macOS arm64 into an empty directory. Substitute the version and platform you chose below.
+Choose a version on [Releases](https://github.com/aglose/kiln/releases) that offers engine binaries. Download the `.tar.gz` archive for Linux x64 or macOS arm64 along with either its matching `.tar.gz.sha256` file or the multi-platform `SHA256SUMS.txt` bundle (plus `SHA256SUMS.txt.asc` or `SHA256SUMS.txt.sig` when signed) into an empty directory. Substitute the version and platform you chose below.
 
 ```sh
 name=kiln-v1.2.3-linux-x64  # or kiln-v1.2.3-macos-arm64
@@ -12,9 +12,33 @@ shasum -a 256 -c "$name.tar.gz.sha256" &&
   export PATH="$PWD/$name:$PATH"
 ```
 
+When verifying all platform archives together with `SHA256SUMS.txt` and an optional detached signature:
+
+```sh
+# With a GPG signature (SHA256SUMS.txt.asc)
+python3 engine/tests/verify_archive.py \
+  --bundle SHA256SUMS.txt \
+  --expect kiln-v1.2.3-linux-x64.tar.gz \
+  --expect kiln-v1.2.3-macos-arm64.tar.gz \
+  --sig SHA256SUMS.txt.asc \
+  --sig-tool gpg \
+  --public-key release-key.asc
+
+# Or with a Cosign signature (SHA256SUMS.txt.sig)
+python3 engine/tests/verify_archive.py \
+  --bundle SHA256SUMS.txt \
+  --expect kiln-v1.2.3-linux-x64.tar.gz \
+  --expect kiln-v1.2.3-macos-arm64.tar.gz \
+  --sig SHA256SUMS.txt.sig \
+  --sig-tool cosign \
+  --public-key cosign.pub
+```
+
+`verify_archive.py` also supports keyless Cosign verification (`--cert-identity` and `--cert-oidc-issuer`, with `--sig *.bundle` or `--cert`) and OpenSSL verification (`--sig-tool openssl --public-key <pem>`).
+
 ## CI downloads
 
-Open [Engine binaries](https://github.com/aglose/kiln/actions/workflows/engine-binaries.yml) and choose a successful run on `main` for a commit you trust. Download **kiln-linux-x64** or **kiln-macos-arm64** under **Artifacts**. Tag builds include the version in the name. The workflow requests 14 days of storage. Use **Run workflow** with the version field empty to rebuild an expired download. Pull request runs build Linux only.
+Open [Engine binaries](https://github.com/aglose/kiln/actions/workflows/engine-binaries.yml) and choose a successful run on `main` for a commit you trust. Download **kiln-linux-x64** or **kiln-macos-arm64** under **Artifacts**. Tag and `main` runs also upload a **kiln-\[vX.Y.Z-\]checksums** artifact containing the sorted `SHA256SUMS.txt` bundle (and any detached signatures produced when signing secrets are configured). The workflow requests 14 days of storage. Use **Run workflow** with the version field empty to rebuild an expired download. Pull request runs build Linux only and never require signing or Apple secrets.
 
 Unzip the download into an empty folder. In that folder, set `name` to the artifact you chose and run these commands together.
 
@@ -28,16 +52,31 @@ shasum -a 256 -c SHA256SUMS &&
 
 ## Using the engine
 
-Checksums detect damaged downloads. The workflow provides no release signature or macOS notarization. Compare the printed version (the Git tag or `snapshot`) and source commit with the release or workflow run. The archive also includes the license. The executable embeds the Java worker and Gradle import script. It shares the name `kiln` with the Gradle companion, so the PATH change selects the engine for this shell.
+Checksums detect damaged downloads. Compare the printed version (the Git tag or `snapshot`) and source commit with the release or workflow run, and verify `SHA256SUMS.txt.asc` / `SHA256SUMS.txt.sig` when published with a release. The archive also includes the license. The executable embeds the Java worker and Gradle import script. It shares the name `kiln` with the Gradle companion, so the PATH change selects the engine for this shell.
 
 In a project with `kiln.xdl`, run `kiln check`. Building the [example](example) also needs a JDK and Android SDK. Set `JAVA_HOME` to JDK 17 or 21 and `ANDROID_HOME` to an SDK with platform 36 and build tools 36.0.0. From the example directory run `kiln build --locked`. The first build downloads tools and libraries.
 
+## Release signing and macOS notarization hooks
+
+The [Engine binaries](../.github/workflows/engine-binaries.yml) workflow supports optional, secret-gated signing and macOS notarization so pull requests and unconfigured forks stay green while tagged releases can publish signed, notarized binaries:
+
+- **Detached signatures over `SHA256SUMS.txt`**: runs automatically on version tags and draft dispatches when secrets are configured (or fails fast if `sign_release` is checked on **Run workflow** without secrets).
+  - GPG (`SHA256SUMS.txt.asc`): set `RELEASE_GPG_PRIVATE_KEY` (ASCII-armored private key) and optionally `RELEASE_GPG_PASSPHRASE`.
+  - Cosign (`SHA256SUMS.txt.sig`): set `COSIGN_PRIVATE_KEY`, `COSIGN_PUBLIC_KEY`, and `COSIGN_PASSWORD` (requires `cosign` on the runner).
+  - Every generated signature is immediately verified with `engine/tests/verify_archive.py --bundle ... --sig ...` before uploading.
+- **macOS arm64 codesigning and notarization**: runs on `macos-15` before archiving on version tags and draft dispatches when all six Apple secrets are configured (or fails fast if `notarize_macos` is checked on **Run workflow** without them):
+  - `APPLE_DEVELOPER_ID_CERT_P12` (base64-encoded Developer ID Application `.p12`)
+  - `APPLE_DEVELOPER_ID_CERT_PASSWORD`
+  - `APPLE_SIGNING_IDENTITY` (e.g. `Developer ID Application: ...`)
+  - `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`, and `APPLE_NOTARY_API_KEY_P8` (base64-encoded App Store Connect API `.p8` key)
+  - The step signs `kiln` with hardened runtime and a secure timestamp, verifies `codesign --verify --strict`, submits a zip via `xcrun notarytool submit --wait`, requires `"status": "Accepted"`, and deletes the ephemeral keychain on exit. Standalone Mach-O CLI binaries cannot be stapled with `stapler`, so macOS checks the notarization ticket online on first run.
+
 ## Preparing a release
 
-Pushing a stable version tag such as `v1.2.3` builds both versioned run artifacts. Only a manual dispatch can attach them to a release.
+Pushing a stable version tag such as `v1.2.3` builds both versioned run artifacts and the `SHA256SUMS.txt` bundle (with optional signatures and macOS notarization when secrets are configured). Only a manual dispatch can attach them to a release.
 
 1. Confirm the existing tag points to the current commit on `main` and a draft release exists for that tag.
-2. Under **Engine binaries → Run workflow**, choose `main` and supply the exact tag in `draft_version`. Keep the tag and draft unchanged until the run finishes.
-3. The workflow rebuilds and smoke-tests both archives, then verifies the tag, checksums, archive contents and draft status. It refuses a matching asset name before uploading either archive or its checksum. Review all four files on the draft before publishing separately.
+2. Under **Engine binaries → Run workflow**, choose `main` and supply the exact tag in `draft_version`. Optionally enable `sign_release` and/or `notarize_macos` to require signing/notarization secrets rather than falling back to unsigned builds. Keep the tag and draft unchanged until the run finishes.
+3. The workflow rebuilds and smoke-tests both archives, generates and verifies `SHA256SUMS.txt` (and any detached signatures), then verifies the tag, checksums, archive contents, and draft status. It refuses any matching asset name before uploading. Review all uploaded files (`.tar.gz`, `.tar.gz.sha256`, `SHA256SUMS.txt`, and any `.asc`/`.sig` signatures) on the draft before publishing separately.
 
 The workflow never creates tags, creates releases, replaces assets or publishes drafts. Uploads are separate operations. If one fails, inspect the draft for partial uploads before retrying.

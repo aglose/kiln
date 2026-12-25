@@ -204,13 +204,36 @@ impl Compare<'_> {
                 ours.push(format!("room.generateKotlin={}", r.generate_kotlin));
                 ours.extend(r.schema_directory.iter().map(|d| format!("room.internal.schemaInput={root}/{d}")));
             }
-            let theirs = tasks["ksp"]["options"].as_object().into_iter().flatten().map(|(k, v)| {
+            let mut theirs: BTreeSet<String> = tasks["ksp"]["options"].as_object().into_iter().flatten().map(|(k, v)| {
                 let v = v.as_str().unwrap_or_default();
                 // Only the end of a path is the same on two machines.
                 let v = if k == "room.internal.schemaInput" { v.rfind(&format!("/{root}/")).map_or(v, |i| &v[i + 1..]) } else { v };
                 format!("{k}={v}")
-            });
-            self.sets("processor option", theirs.collect(), ours, |v, _| if v.starts_with("room.internal.schemaOutput") { "a folder for Gradle's intermediate files" } else { "" });
+            }).collect();
+            for arg in texts(&tasks["java"]["args"]) {
+                let Some(rest) = arg.strip_prefix("-A") else { continue };
+                let (k, v) = rest.split_once('=').unwrap_or((rest, ""));
+                if !k.is_empty() {
+                    theirs.insert(format!("{k}={v}"));
+                }
+            }
+            self.sets("processor option", theirs.into_iter().collect(), ours, |v, _| if v.starts_with("room.internal.schemaOutput") { "a folder for Gradle's intermediate files" } else { "" });
+        } else if tasks["java"].is_object() {
+            if tasks["java"]["source"].is_string() {
+                self.line("java source", shown(&tasks["java"]["source"]), Some(m.java.to_string()), "");
+            }
+            if tasks["java"]["target"].is_string() {
+                self.line("java target", shown(&tasks["java"]["target"]), Some(m.java.to_string()), "");
+            }
+            let theirs: Vec<String> = texts(&tasks["java"]["args"]).into_iter().filter_map(|arg| {
+                let rest = arg.strip_prefix("-A")?;
+                let (k, v) = rest.split_once('=').unwrap_or((rest, ""));
+                (!k.is_empty()).then(|| format!("{k}={v}"))
+            }).collect();
+            if !theirs.is_empty() || !m.processor_options.is_empty() {
+                let ours: Vec<String> = m.processor_options.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                self.sets("processor option", theirs, ours, |_, _| "");
+            }
         }
     }
 
@@ -254,6 +277,7 @@ impl Compare<'_> {
         // Gradle has nothing where nothing was said, and that is off.
         self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Kiln has no such second switch");
         self.line("BuildConfig", shown(&g["features"]["buildConfig"]).filter(|v| v == "true"), on(a.build_config.is_some()), "");
+        self.line("aidl", shown(&g["features"]["aidl"]).filter(|v| v == "true"), on(self.m.features.aidl), "");
         if self.m.kind == ModuleKind::AndroidTest {
             self.line("selfInstrumenting", shown(&g["selfInstrumenting"]).filter(|v| v == "true"), on(a.self_instrumenting), "");
             if let Some(target) = shown(&g["targetProjectPath"]) {
@@ -286,6 +310,18 @@ impl Compare<'_> {
         self.sets("packaging merge", texts(&p["merges"]), more(&MERGES, &a.packaging.resource_merge), |_, _| "");
         self.line("compressed native libraries", shown(&p["legacyJni"]).filter(|v| v == "true"), on(a.packaging.compress_native), "");
         self.line("compressed dex files", shown(&p["legacyDex"]), a.packaging.compress_dex.map(|v| v.to_string()), "");
+        if self.m.kind == ModuleKind::AndroidApplication {
+            self.line("generateLocaleConfig", shown(&p["generateLocaleConfig"]).filter(|v| v == "true"), on(a.packaging.generate_locale_config), "");
+            if g["splits"]["abi"].is_object() || a.splits.abi.enable {
+                let g_abi = &g["splits"]["abi"];
+                let g_on = g_abi["enable"] == true;
+                self.line("splits abi enable", on(g_on), on(a.splits.abi.enable), "");
+                if g_on || a.splits.abi.enable {
+                    self.sets("splits abi include", if g_on { texts(&g_abi["include"]) } else { vec![] }, a.splits.abi.abis(), |_, _| "");
+                    self.line("splits abi universalApk", on(g_on && g_abi["universalApk"] == true), on(a.splits.abi.enable && a.splits.abi.universal_apk), "");
+                }
+            }
+        }
         let b = &a.bundle;
         for (n, v) in [("splitAbi", b.split_abi), ("splitDensity", b.split_density), ("splitLanguage", b.split_language), ("archive", b.archive), ("libraries", b.libraries)] {
             self.line(&format!("bundle {n}"), shown(&g["bundle"][n]).filter(|v| v == "false"), v.filter(|v| !v).map(|v| v.to_string()), "");

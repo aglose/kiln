@@ -5,7 +5,7 @@
 
 use crate::catalog::{self, Catalog, Library};
 use crate::diag::{mean, Diag};
-use crate::eval::{check, By, Item, Merge, Origin, Rec, Rules, Val};
+use crate::eval::{check, check_block, By, Item, Merge, Origin, Rec, Rules, Val};
 use crate::outside::{plain, Given, Outside, Source, SourceKind};
 use crate::schema::Schema;
 use crate::syntax::{parse, Document, Kind, Value};
@@ -33,6 +33,8 @@ pub struct Project {
     pub android_build_tools: Option<String>,
     /// Sorted by path.
     pub modules: Vec<Module>,
+    /// Publishing coordinates per module path (`publishing { group; artifact; version }`).
+    pub publishing: std::collections::BTreeMap<String, Publishing>,
     /// Looks up the values that come from outside.
     pub outside: Outside,
 }
@@ -101,6 +103,13 @@ pub struct Module {
     pub lint: Lint,
     pub android: Option<Android>,
     pub features: Features,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Publishing {
+    pub group: Option<String>,
+    pub artifact: Option<String>,
+    pub version: Option<String>,
 }
 
 /// Folders with sources outside `src`, relative to the module, as pairs of the kind and the folder.
@@ -204,6 +213,7 @@ pub struct Android {
     /// Per dimension this module has not, the flavors to take from others.
     pub missing_dimensions: Vec<(String, Vec<String>)>,
     pub packaging: Packaging,
+    pub splits: Splits,
     pub signing: Vec<SigningKey>,
     pub debug_keystore: Option<String>,
     pub bundle: Bundle,
@@ -324,6 +334,8 @@ pub struct SigningKey {
 pub struct Packaging {
     pub no_compress: Vec<String>,
     pub locales: Vec<String>,
+    pub generate_locale_config: bool,
+    pub default_locale: Option<String>,
     pub abi_filters: Vec<String>,
     pub resource_excludes: Vec<String>,
     pub resource_pick_first: Vec<String>,
@@ -335,6 +347,43 @@ pub struct Packaging {
     pub compress_native: bool,
     /// Not said: compressed if the app runs on Android 8.1 or older.
     pub compress_dex: Option<bool>,
+}
+
+/// Default ABI split targets in AGP when `splits.abi.include` is omitted.
+pub const DEFAULT_SPLIT_ABIS: [&str; 4] = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"];
+/// All Android ABI tags accepted by AGP's `AbiSplitOptions`.
+pub const ALLOWED_SPLIT_ABIS: [&str; 8] = ["arm64-v8a", "armeabi", "armeabi-v7a", "mips", "mips64", "riscv64", "x86", "x86_64"];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Splits {
+    pub abi: AbiSplits,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbiSplits {
+    pub enable: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub universal_apk: bool,
+}
+
+impl AbiSplits {
+    /// Resolved, sorted, deduplicated list of ABIs to build per-ABI APKs for.
+    /// Empty when ABI splits are disabled.
+    pub fn abis(&self) -> Vec<String> {
+        if !self.enable {
+            return vec![];
+        }
+        let base: Vec<String> = if self.include.is_empty() {
+            DEFAULT_SPLIT_ABIS.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            self.include.clone()
+        };
+        let mut out: Vec<String> = base.into_iter().filter(|a| !self.exclude.contains(a)).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 /// `None`: what is usual.
@@ -356,6 +405,7 @@ pub struct Features {
     pub parcelize: bool,
     /// The version of its library.
     pub view_binding: Option<String>,
+    pub aidl: bool,
     pub metro: Option<Metro>,
     pub native_code: Option<NativeCode>,
     pub protobuf: Option<Protobuf>,
@@ -476,15 +526,17 @@ pub enum Bucket {
     CompileOnlyApi,
     RuntimeOnly,
     Ksp,
+    AnnotationProcessor,
 }
 
-const BUCKETS: [(&str, Bucket); 6] = [
+const BUCKETS: [(&str, Bucket); 7] = [
     ("api", Bucket::Api),
     ("implementation", Bucket::Implementation),
     ("compileOnly", Bucket::CompileOnly),
     ("compileOnlyApi", Bucket::CompileOnlyApi),
     ("runtimeOnly", Bucket::RuntimeOnly),
     ("ksp", Bucket::Ksp),
+    ("annotationProcessor", Bucket::AnnotationProcessor),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -772,6 +824,10 @@ impl Project {
     pub fn module(&self, path: &str) -> Option<&Module> {
         self.modules.binary_search_by(|m| m.path.as_str().cmp(path)).ok().map(|i| &self.modules[i])
     }
+
+    pub fn publishing(&self, path: &str) -> Option<&Publishing> {
+        self.publishing.get(path)
+    }
 }
 
 // Reading.
@@ -838,6 +894,11 @@ impl Sources {
         let catalog = catalog.map_or(Ok(Catalog::default()), |t| Catalog::parse(catalog::FILE, t)).map_err(|d| vec![d])?;
         let named = named_folders(&project);
         let mut modules = vec![];
+        if project.blocks.len() >= 2 && project.blocks[0].head_text() == "project" {
+            let mut root_doc = project.clone();
+            root_doc.blocks = project.blocks[1..].to_vec();
+            modules.push(ModuleSource { path: ":".into(), dir: String::new(), doc: root_doc });
+        }
         let docs = spread(&files, |(dir, text)| parse(&format!("{dir}/{FILE}"), text.clone()));
         for ((dir, _), doc) in files.into_iter().zip(docs) {
             let path = named.iter().find(|n| n.1 == dir).map_or_else(|| dir.replace('/', ":"), |n| n.0.replace('.', ":"));
@@ -856,11 +917,19 @@ impl Sources {
 
     /// A module by `:core:data`, `:projects.core.data` or its folder.
     pub fn find(&self, name: &str) -> Option<usize> {
-        let path = match name.strip_prefix(":projects.") {
-            Some(p) => format!(":{}", p.replace('.', ":")),
-            None => name.to_string(),
+        let path = if name == ":projects" {
+            ":".to_string()
+        } else {
+            match name.strip_prefix(":projects.") {
+                Some(p) => format!(":{}", p.replace('.', ":")),
+                None => name.to_string(),
+            }
         };
-        self.modules.iter().position(|m| m.path == path || m.dir == name || m.doc.file == name)
+        self.modules.iter().position(|m| {
+            m.path == path
+                || (!m.dir.is_empty() && (m.dir == name || m.doc.file == name))
+                || (m.dir.is_empty() && name == ".")
+        })
     }
 }
 
@@ -923,7 +992,12 @@ impl<'a> Evaluated<'a> {
         let mut errors = vec![];
         let none = Rules::none(s);
         let mut project = None;
-        if let Some((root, _)) = check(s, &none, &sources.project, true, &mut errors) {
+        let project_head = sources.project.blocks.first().filter(|b| b.head_text() == "project");
+        let checked = match project_head {
+            Some(block) => check_block(s, &none, &sources.project, block, true, &mut errors),
+            None => check(s, &none, &sources.project, true, &mut errors),
+        };
+        if let Some((root, _)) = checked {
             if &*s.scopes[root].block == "project" {
                 let mut m = Merge::new(s, &none, &sources.project);
                 project = Some(m.root(root, None, &sources.project.blocks[0]));
@@ -1001,6 +1075,7 @@ impl<'a> Evaluated<'a> {
             android_builder: tools.and_then(|t| b.version(t, "androidBuilder")),
             android_build_tools: tools.and_then(|t| b.text(t, "androidBuildTools")),
             modules: Vec::with_capacity(self.modules.len()),
+            publishing: std::collections::BTreeMap::new(),
             outside: Outside::default(),
         };
         errors.append(&mut b.errors);
@@ -1008,10 +1083,13 @@ impl<'a> Evaluated<'a> {
         let built = spread(&numbers, |&i| {
             let (m, (rec, preset)) = (&self.sources.modules[i], self.modules[i].as_ref()?);
             let mut b = Build { e: self, doc: &m.doc, file: Arc::from(m.doc.file.as_str()), own: own.clone(), errors: vec![] };
-            let module = b.module(m, rec, preset.map(|p| self.rules.presets[p].name), &project.kotlin_version, project.android_plugin);
-            Some((module, b.errors))
+            let (module, publishing) = b.module(m, rec, preset.map(|p| self.rules.presets[p].name), &project.name, &project.kotlin_version, project.android_plugin);
+            Some((module, publishing, b.errors))
         });
-        for (module, mut found) in built.into_iter().flatten() {
+        for (module, publishing, mut found) in built.into_iter().flatten() {
+            if let Some(pub_meta) = publishing {
+                project.publishing.insert(module.path.clone(), pub_meta);
+            }
             project.modules.push(module);
             errors.append(&mut found);
         }
@@ -1233,7 +1311,8 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             let module_directory = self.text(x, "moduleDirectory");
             if let Some(dir) = &module_directory {
-                let plain = dir.replace("[revision]", "version").replace("[module]", "module");
+                let plain = dir.replace("[revision]", "version").replace("[module]", "module")
+                    .replace("[organisation]", "group").replace("[organisationPath]", "group/path");
                 if !dir.contains("[revision]") || plain.split('/').any(|s| s.is_empty() || s == "." || s.contains("..")
                     || !s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))) {
                     self.error(i.at, "invalid moduleDirectory", "use a relative directory such as sdk-[revision]");
@@ -1254,26 +1333,31 @@ impl<'e, 'a> Build<'e, 'a> {
         all
     }
 
-    /// `:projects.core.data` or, for a value that must be one, an error.
+    /// `:projects.core.data` (or `:projects` for root module `:`) or, for a value that must be one, an error.
     fn module_named(&mut self, name: &str, at: Origin) -> Option<String> {
-        let Some(p) = name.strip_prefix("projects.") else {
-            self.error(at, format!(":{name} is not a module"), "a module is written :projects.folder.folder");
-            return None;
+        let path = if name == "projects" {
+            ":".to_string()
+        } else {
+            let Some(p) = name.strip_prefix("projects.") else {
+                self.error(at, format!(":{name} is not a module"), "a module is written :projects.folder.folder");
+                return None;
+            };
+            format!(":{}", p.replace('.', ":"))
         };
-        let path = format!(":{}", p.replace('.', ":"));
         let modules = &self.e.sources.modules;
         if modules.binary_search_by(|m| m.path.as_str().cmp(&path)).is_ok() {
             return Some(path);
         }
         // Gradle writes `data-test` as `dataTest`; people coming from there will too.
-        let shown = |m: &ModuleSource| format!(":projects{}", m.path.replace(':', "."));
+        let shown = |m: &ModuleSource| if m.path == ":" { ":projects".to_string() } else { format!(":projects{}", m.path.replace(':', ".")) };
         let camel = |s: &str| s.replace(['-', '_'], "").to_lowercase();
         let hint = match modules.iter().find(|m| camel(&shown(m)) == camel(&format!(":{name}"))) {
             Some(m) => format!("; did you mean '{}'?", shown(m)),
             None => mean(&format!(":{name}"), modules.iter().map(shown)),
         };
-        let dir = p.replace('.', "/");
-        self.error(at, format!("there is no module :{name}{hint}"), format!("a module is a folder with a {FILE}, here {dir}/{FILE}"));
+        let dir = name.strip_prefix("projects.").map_or_else(String::new, |p| p.replace('.', "/"));
+        let fix = if dir.is_empty() { format!("define a root module block in {FILE}") } else { format!("a module is a folder with a {FILE}, here {dir}/{FILE}") };
+        self.error(at, format!("there is no module :{name}{hint}"), fix);
         None
     }
 
@@ -1293,7 +1377,7 @@ impl<'e, 'a> Build<'e, 'a> {
                     vec![]
                 }
             },
-            Kind::Sym(s) if s.starts_with("projects.") => self.module_named(s, at).map(On::Module).into_iter().collect(),
+            Kind::Sym(s) if &**s == "projects" || s.starts_with("projects.") => self.module_named(s, at).map(On::Module).into_iter().collect(),
             Kind::Sym(s) => {
                 let found = match s.strip_prefix("libs.") {
                     Some(n) => self.e.sources.catalog.libraries(n).map(|l| l.iter().cloned().map(On::Library).collect()),
@@ -1419,7 +1503,7 @@ impl<'e, 'a> Build<'e, 'a> {
         }
     }
 
-    fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, kotlin: &str, plugin: AndroidPlugin) -> Module {
+    fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, project_name: &str, kotlin: &str, plugin: AndroidPlugin) -> (Module, Option<Publishing>) {
         let r = self.see(rec);
         let kind = match &*self.e.s.scopes[rec.scope].block {
             "androidApplication" => ModuleKind::AndroidApplication,
@@ -1429,7 +1513,7 @@ impl<'e, 'a> Build<'e, 'a> {
         };
         let mut deps = vec![];
         self.all_dependencies(r, None, None, &mut deps);
-        let android = (kind != ModuleKind::JvmLibrary).then(|| self.android(r, kind, &m.path, &mut deps));
+        let android = (kind != ModuleKind::JvmLibrary).then(|| self.android(r, kind, &m.path, project_name, &mut deps));
         let types = android.as_ref().map(|a| a.build_types.iter().map(|b| b.name.clone()).collect::<Vec<_>>());
         for e in &rec.exts {
             let before = deps.len();
@@ -1453,7 +1537,7 @@ impl<'e, 'a> Build<'e, 'a> {
         deps.sort_by_key(|d| d.from.order);
         // Kotlin's own library comes with the compiler, unless the module names it.
         let stdlib = |d: &Dependency| matches!(&d.on, On::Library(l) if l.group == "org.jetbrains.kotlin" && l.name.starts_with("kotlin-stdlib"));
-        if !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {
+        if self.rec(r, "kotlin").is_none_or(|k| self.flag(k, "addStdlib")) && !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {
             let on = On::Library(Library { group: "org.jetbrains.kotlin".into(), name: "kotlin-stdlib".into(), version: Some(kotlin.into()) });
             let from = self.at(Origin { by: By::File, pos: self.doc.blocks[0].span.start });
             deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
@@ -1480,11 +1564,35 @@ impl<'e, 'a> Build<'e, 'a> {
                 self.error(i.at, format!("{} has no Android, so it has no tests on a device", m.path), "move this to `unit`, or put it into a rule for androidLibrary");
             }
         }
-        let kotlin = self.rec(r, "kotlin").map_or_else(Kotlin::default, |k| Kotlin {
+        let mut kotlin = self.rec(r, "kotlin").map_or_else(Kotlin::default, |k| Kotlin {
             module_name: self.text(k, "moduleName"),
             opt_in: self.texts(k, "optIn"),
             arguments: self.texts(k, "compilerArguments"),
             warnings_as_errors: self.switch(k, "warningsAsErrors"),
+        });
+        if m.path == ":" && kotlin.module_name.is_none() {
+            kotlin.module_name = Some(if project_name.is_empty() { "root".into() } else { project_name.into() });
+        }
+        let publishing = self.rec(r, "publishing").map(|p| {
+            let check_coord = |b: &mut Self, name: &str| -> Option<String> {
+                let val = b.text(p, name)?;
+                let bad = val.is_empty()
+                    || val.contains("..")
+                    || val.contains(['/', '\\', ':', '\0'])
+                    || val.chars().any(|c| c.is_whitespace())
+                    || !val.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c))
+                    || (name == "group" && val.split('.').any(str::is_empty));
+                if bad {
+                    if let Some(i) = b.get(p, name) {
+                        b.error(i.at, format!("invalid publishing {name} \"{val}\""), "use a valid Maven coordinate such as \"com.example\"");
+                    }
+                }
+                Some(val)
+            };
+            let group = check_coord(self, "group");
+            let artifact = check_coord(self, "artifact");
+            let version = check_coord(self, "version");
+            Publishing { group, artifact, version }
         });
         let lint = match self.rec(r, "lint") {
             Some(l) => Lint {
@@ -1507,7 +1615,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 self.error(i.at, format!("{} has no Android, so testFixtures cannot have androidResources", m.path), "remove `androidResources` or make it an androidLibrary");
             }
         }
-        Module {
+        (Module {
             replace: self.replace(r),
             path: m.path.clone(),
             dir: m.dir.clone(),
@@ -1520,12 +1628,12 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin,
             processor_options: self.map(r, "processorOptions").filter_map(|(k, v)| Some((k, text_of(v)?))).collect(),
             dependencies: deps,
-            sources: self.map(r, "sources").filter_map(|(k, i)| if let Val::Rec(x) = &i.val { Some((k, See(x))) } else { None }).map(|(k, x)| (k, ["kotlin", "resources", "assets", "res", "jniLibs"].into_iter().flat_map(|w| self.texts(x, w).into_iter().map(move |d| (w, d))).collect())).collect(),
+            sources: self.map(r, "sources").filter_map(|(k, i)| if let Val::Rec(x) = &i.val { Some((k, See(x))) } else { None }).map(|(k, x)| (k, ["kotlin", "resources", "assets", "res", "jniLibs", "aidl"].into_iter().flat_map(|w| self.texts(x, w).into_iter().map(move |d| (w, d))).collect())).collect(),
             testing,
             lint,
             android,
             features,
-        }
+        }, publishing)
     }
 
     fn testing(&mut self, r: See<'e, 'a>) -> Testing {
@@ -1687,7 +1795,7 @@ impl<'e, 'a> Build<'e, 'a> {
         out
     }
 
-    fn android(&mut self, r: See<'e, 'a>, kind: ModuleKind, path: &str, deps: &mut Vec<Dependency>) -> Android {
+    fn android(&mut self, r: See<'e, 'a>, kind: ModuleKind, path: &str, project_name: &str, deps: &mut Vec<Dependency>) -> Android {
         let mut a = Android {
             namespace: self.text(r, "namespace").unwrap_or_default(),
             compile_sdk: self.int(r, "compileSdk").unwrap_or_default(),
@@ -1747,6 +1855,20 @@ impl<'e, 'a> Build<'e, 'a> {
         if let Some(p) = self.rec(r, "packaging") {
             a.packaging.no_compress = self.texts(p, "noCompress");
             a.packaging.locales = self.texts(p, "locales");
+            a.packaging.generate_locale_config = self.flag(p, "generateLocaleConfig");
+            a.packaging.default_locale = self.text(p, "defaultLocale");
+            if kind != ModuleKind::AndroidApplication && (a.packaging.generate_locale_config || a.packaging.default_locale.is_some()) {
+                let at = self.get(p, "generateLocaleConfig").or_else(|| self.get(p, "defaultLocale")).map_or(p.0.at, |i| i.at);
+                self.error(at, "generateLocaleConfig is only supported on androidApplication", "move it to the application module");
+            }
+            if let Some(locale) = &a.packaging.default_locale {
+                let at = self.get(p, "defaultLocale").map_or(p.0.at, |i| i.at);
+                if !a.packaging.generate_locale_config {
+                    self.error(at, "defaultLocale requires generateLocaleConfig true", "set `generateLocaleConfig true` in packaging");
+                } else if !valid_bcp47_locale(locale) {
+                    self.error(at, format!("invalid defaultLocale '{locale}'"), "use a BCP-47 locale tag such as \"en-US\" or \"zh-Hans\"");
+                }
+            }
             if let Some(x) = self.rec(p, "resources") {
                 a.packaging.resource_excludes = self.texts(x, "exclude");
                 a.packaging.resource_pick_first = self.texts(x, "pickFirst");
@@ -1796,6 +1918,32 @@ impl<'e, 'a> Build<'e, 'a> {
                 if a.debug_keystore.is_some() && a.signing.iter().any(|k| k.name == "debug") {
                     self.error(r.0.at, "debugKeystore and signing both define the debug key", "choose one");
                 }
+                if let Some(s) = self.rec(r, "splits") {
+                    if let Some(abi) = self.rec(s, "abi") {
+                        let enable = self.flag(abi, "enable");
+                        let include = self.texts(abi, "include");
+                        let exclude = self.texts(abi, "exclude");
+                        let universal_apk = self.flag(abi, "universalApk");
+                        for (field, items) in [("include", self.items(abi, "include")), ("exclude", self.items(abi, "exclude"))] {
+                            for item in items {
+                                if let Some(val) = text_of(item) {
+                                    if !ALLOWED_SPLIT_ABIS.contains(&val.as_str()) {
+                                        self.error(item.at, format!("unknown ABI '{val}' in splits.abi.{field}"), "use Android ABI tags such as arm64-v8a, armeabi-v7a, x86 or x86_64");
+                                    }
+                                }
+                            }
+                        }
+                        a.splits.abi = AbiSplits { enable, include, exclude, universal_apk };
+                        if a.splits.abi.enable {
+                            if a.splits.abi.abis().is_empty() && !a.splits.abi.universal_apk {
+                                self.error(abi.0.at, "splits.abi is enabled with no ABIs and universalApk false", "include at least one ABI or set `universalApk true`");
+                            }
+                            if !a.packaging.abi_filters.is_empty() {
+                                self.error(abi.0.at, "splits.abi cannot be combined with packaging.nativeLibraries.abiFilters", "remove abiFilters or disable splits.abi");
+                            }
+                        }
+                    }
+                }
                 a.application_id = self.text(r, "applicationId");
                 a.version_code = self.given(r, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None });
                 a.keep_rules = self.items(r, "keepRules").iter().filter_map(keep_rules).collect();
@@ -1803,7 +1951,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             ModuleKind::AndroidLibrary => {
                 a.resource_prefix = match self.one(r, "resourcePrefix") {
-                    Some(Kind::Sym(_)) => Some(prefix_from(path)),
+                    Some(Kind::Sym(_)) => Some(prefix_from(if path == ":" { project_name } else { path })),
                     Some(Kind::Str(s)) => Some(s.to_string()),
                     _ => None,
                 };
@@ -1951,6 +2099,7 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin_serialization: on("kotlinSerialization").is_some(),
             parcelize: on("parcelize").is_some(),
             view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| plugin.version().into())),
+            aidl: on("aidl").is_some(),
             native_code: on("nativeCode").map(|x| NativeCode {
                 cmake: self.text(x, "cmake").unwrap_or_default(),
                 ndk: self.text(x, "ndk").unwrap_or_default(),
@@ -1998,10 +2147,85 @@ fn keep_rules(i: &Item) -> Option<KeepRules> {
 /// `:core:data-test` gives `core_data_test_`: the words of the path, each once.
 pub(crate) fn prefix_from(path: &str) -> String {
     let mut words: Vec<&str> = vec![];
-    for w in path.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).skip(1) {
+    for w in path.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()) {
         if !words.contains(&w) {
             words.push(w);
         }
     }
     words.join("_").to_lowercase() + "_"
+}
+
+/// Validates a BCP-47 locale tag (`language[-Script][-REGION]`) for `packaging.defaultLocale`.
+fn valid_bcp47_locale(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.contains(['_', '+']) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    let Some(lang) = parts.first() else { return false };
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut idx = 1;
+    if let Some(p) = parts.get(idx) {
+        if p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()) {
+            idx += 1;
+        }
+    }
+    if let Some(p) = parts.get(idx) {
+        let is_alpha2 = p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_digit3 = p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit());
+        if is_alpha2 || is_digit3 {
+            idx += 1;
+        }
+    }
+    idx == parts.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval(app_extra: &str, lib_extra: &str) -> Result<Project, String> {
+        let root = "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n".to_string();
+        let app = format!("androidApplication {{\n  applicationId \"a.b\"\n  namespace \"a.b\"\n  {app_extra}\n}}\n");
+        let lib = format!("androidLibrary {{\n  namespace \"a.lib\"\n  {lib_extra}\n}}\n");
+        let s = Sources::parse(Path::new("."), root, None, vec![("app".into(), app), ("lib".into(), lib)])
+            .map_err(|e| e.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?;
+        Evaluated::new(&s).project().map_err(|e| e.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))
+    }
+
+    #[test]
+    fn abi_splits_and_locale_config_parse_and_validate() {
+        let p = eval(
+            r#"splits { abi { enable true, include ["x86_64", "arm64-v8a", "x86"], exclude ["x86"], universalApk true } }
+               packaging { generateLocaleConfig true, defaultLocale "en-US" }"#,
+            "",
+        ).unwrap();
+        let a = p.module(":app").unwrap().android.as_ref().unwrap();
+        assert!(a.splits.abi.enable);
+        assert!(a.splits.abi.universal_apk);
+        assert_eq!(a.splits.abi.abis(), ["arm64-v8a", "x86_64"]);
+        assert!(a.packaging.generate_locale_config);
+        assert_eq!(a.packaging.default_locale.as_deref(), Some("en-US"));
+
+        // Omitting include uses AGP's default 4 ABIs minus exclude.
+        let p = eval(r#"splits { abi { enable true, exclude ["x86"] } }"#, "").unwrap();
+        assert_eq!(p.module(":app").unwrap().android.as_ref().unwrap().splits.abi.abis(), ["arm64-v8a", "armeabi-v7a", "x86_64"]);
+
+        // Disabled splits produce empty ABI list.
+        let p = eval(r#"splits { abi { enable false, include ["arm64-v8a"] } }"#, "").unwrap();
+        assert!(p.module(":app").unwrap().android.as_ref().unwrap().splits.abi.abis().is_empty());
+
+        // Validation errors.
+        assert!(eval(r#"splits { abi { enable true, include ["bogus-abi"] } }"#, "").unwrap_err().contains("unknown ABI"));
+        assert!(eval(r#"splits { abi { enable true, exclude ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"] } }"#, "").unwrap_err().contains("no ABIs"));
+        assert!(eval(r#"splits { abi { enable true, include ["arm64-v8a"] } } packaging { nativeLibraries { abiFilters ["arm64-v8a"] } }"#, "").unwrap_err().contains("cannot be combined"));
+        assert!(eval(r#"packaging { defaultLocale "en-US" }"#, "").unwrap_err().contains("requires generateLocaleConfig"));
+        assert!(eval(r#"packaging { generateLocaleConfig true, defaultLocale "en_US" }"#, "").unwrap_err().contains("invalid defaultLocale"));
+        assert!(eval("", r#"packaging { generateLocaleConfig true }"#).unwrap_err().contains("only supported on androidApplication"));
+    }
 }

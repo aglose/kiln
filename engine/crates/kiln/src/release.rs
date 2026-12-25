@@ -24,7 +24,7 @@ impl Engine {
         let part = |n: &str| -> Res<String> { let b = android(Archive::open(&tool[0]).and_then(|z| z.read_name(&format!("com/android/build/gradle/{n}.txt"))))?.ok_or_else(|| format!("{} has no {n}.txt", tool[0].display()))?; String::from_utf8(b).map_err(|e| e.to_string()) };
         for k in a.rules_for(&variant) {
             out.push(match k {
-                KeepRules::File(f) => (format!("{}/{f}", app.dir), read(&self.p.root.join(&app.dir).join(f))?),
+                KeepRules::File(f) => (if app.dir.is_empty() { f.clone() } else { format!("{}/{f}", app.dir) }, read(&self.p.root.join(&app.dir).join(f))?),
                 KeepRules::Sdk(n) => (n.to_string(), [part("proguard-header")?, if n.contains("optimize") { part("proguard-optimizations")? } else { "-dontoptimize\n".into() }, part("proguard-common")?].join("\n")),
             });
         }

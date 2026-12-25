@@ -87,7 +87,7 @@ const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::Compil
 const RUNTIME: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::RuntimeOnly];
 /// Files a module names itself, as they stand in `kiln.lock`.
 fn own_in<'a>(m: &'a Module, v: &'a Variant, scope: Scope, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a {
-    m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| if let On::File(f) = &d.on { Some(format!("./{}/{f}", m.dir)) } else { None })
+    m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| if let On::File(f) = &d.on { Some(if m.dir.is_empty() { format!("./{f}") } else { format!("./{}/{f}", m.dir) }) } else { None })
 }
 fn own<'a>(m: &'a Module, v: &'a Variant, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a { own_in(m, v, Scope::Main, buckets) }
 
@@ -172,13 +172,20 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             _ => None,
         }).collect()
     };
+    let no_apps = self::apps(p).is_empty();
     for (path, name) in &roots {
         let app = p.module(path).ok_or_else(|| format!("there is no module {path}"))?; let v = app.variants().into_iter().find(|v| v.name == *name).ok_or_else(|| format!("{path} has no variant {name}"))?;
-        // Everything the application is made of, and what those modules only compile against.
+        // Everything the target is made of, and what those modules only compile against.
         let device = devices.contains(&(path.clone(), name.clone()));
+        let is_root = all_apps.contains(&(path.clone(), name.clone()));
         let mut todo: Vec<&Module> = if app.kind == ModuleKind::AndroidApplication {
             p.modules.iter().filter(|m| m.is_synthetic()).chain([app]).collect()
         } else { vec![app] };
+        // A substitution can also be selected through a transitive Maven
+        // dependency. Its project must be available before graph resolution.
+        for (_, target) in &p.replace {
+            if let On::Module(n) = target { todo.push(p.module(n).ok_or_else(|| format!("unknown replacement module {n}"))?); }
+        }
         let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
         if device && matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidLibrary) {
             for d in app.dependencies_in(Scope::Device, &v) {
@@ -199,8 +206,15 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                     todo.push(p.module(&target).ok_or_else(|| format!("{}:{}: there is no module {target}", d.from.file, d.from.line))?);
                 }
             }
+            for (_, target) in &m.replace {
+                if let On::Module(n) = target { todo.push(p.module(n).ok_or_else(|| format!("unknown replacement module {n}"))?); }
+            }
             todo.extend(m.owner().and_then(|t| p.module(t)));
             if let Some(t) = &m.tests { todo.extend(p.module(&format!("{t}@testFixtures"))); }
+            if no_apps && is_root && !m.is_synthetic() {
+                todo.extend(p.module(&format!("{}@test", m.path)));
+                todo.extend(p.module(&format!("{}@testFixtures", m.path)));
+            }
             used.insert(&m.path, (m, own));
         }
         // An application that is measured carries the agent with it.
@@ -240,6 +254,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
             if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_modules("Compile").into_iter().chain(parcelize(m, v, "Compile")))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
             if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
+            if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::AnnotationProcessor) && seen.insert(id("apt")) { jobs.push(Job { key: id("apt"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::AnnotationProcessor], None)), app: w, first: own(m, v, &[Bucket::AnnotationProcessor]).collect(), manifests: None, on: on(&[Bucket::AnnotationProcessor]) }); }
             if m.is_synthetic() && seen.insert(id("runtime")) {
                 let manifests = (m.tests.is_some() && m.android.is_some() || m.fixtures_android_resources()).then(|| id("manifests"));
                 let scope = if m.tests.is_some() && m.android.is_some() { Scope::Unit } else { Scope::Main };
@@ -279,8 +294,22 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                                 on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && buckets.contains(&d.bucket)).collect() };
                             if kind == "runtime" { test_jobs.push((runtime, job)); } else { jobs.push(job); }
                         }
+                        if m.dependencies_in(Scope::Device, v).any(|d| d.bucket == Bucket::AnnotationProcessor) {
+                            let key = crate::lock::key("apt", &test, &v.name);
+                            if seen.insert(key.clone()) {
+                                jobs.push(Job { key, m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Device, &[Bucket::AnnotationProcessor], None)), app: w, first: own_in(m, v, Scope::Device, &[Bucket::AnnotationProcessor]).collect(), manifests: None, on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && d.bucket == Bucket::AnnotationProcessor).collect() });
+                            }
+                        }
                     }
-                } else if device && m.kind == ModuleKind::AndroidLibrary {
+                } else if is_root && matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && seen.insert(id("runtime")) {
+                    let manifests = m.android.is_some().then(|| id("manifests"));
+                    jobs.push(Job {
+                        key: id("runtime"), m, request: request(Use::Runtime),
+                        root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, parcelize(m, v, "Runtime"))),
+                        app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME),
+                    });
+                }
+                if device && m.kind == ModuleKind::AndroidLibrary {
                     let test = format!("{path}@androidTest");
                     for (kind, usage, buckets, label) in [("compile", Use::Compile, COMPILE, "Compile"), ("runtime", Use::Runtime, RUNTIME, "Runtime")] {
                         let key = crate::lock::key(kind, &test, &v.name);
@@ -297,6 +326,12 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                         let manifests = (kind == "runtime").then(|| crate::lock::key("manifests", &test, &v.name));
                         jobs.push(Job { key, m, request: request(usage), root: side("root", "", all), app: w, first, manifests,
                             on: m.dependencies.iter().filter(|d| matches!(d.scope, Scope::Main | Scope::Device) && buckets.contains(&d.bucket)).collect() });
+                    }
+                    if m.dependencies_in(Scope::Device, v).any(|d| d.bucket == Bucket::AnnotationProcessor) {
+                        let key = crate::lock::key("apt", &test, &v.name);
+                        if seen.insert(key.clone()) {
+                            jobs.push(Job { key, m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Device, &[Bucket::AnnotationProcessor], None)), app: w, first: own_in(m, v, Scope::Device, &[Bucket::AnnotationProcessor]).collect(), manifests: None, on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && d.bucket == Bucket::AnnotationProcessor).collect() });
+                        }
                     }
                 }
                 if device {
@@ -460,6 +495,8 @@ fn rules(p: &Project, module: Option<&Module>) -> Rules {
 }
 /// Which applications there are to choose from.
 pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
+/// Which library modules there are to choose from.
+pub fn libraries(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
 
 /// Gets the files that this machine does not have yet; all of them at the same time, without reading what the repositories say about them.
 pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, store: &Store, offline: bool) -> Res<(usize, u64)> {
@@ -777,5 +814,75 @@ fn library_device_runtime_orders_metro_and_project_deps_like_gradle() {
     let p_no_lib = kiln_xdl::load(&root, &[]).unwrap();
     let lib_no_lib = p_no_lib.module(":lib").unwrap();
     assert!(metro_in(lib_no_lib, &lib_no_lib.variants()[0], "AndroidTest").is_none());
+    crate::files::remove(&root).unwrap();
+}
+
+#[test]
+fn java_apt_and_test_apt_resolve_independently_and_invalidate_lock() {
+    let root = std::env::temp_dir().join(format!("kiln-apt-solve-{}", crate::files::unique()));
+    let w = |p: &str, b: &[u8]| crate::files::write(&root.join(p), b).unwrap();
+    w("kiln.xdl", br#"project { name "apt", tools { kotlin "2.3.0" } }"#);
+    w("proc/kiln.xdl", br#"jvmLibrary { java 17 }"#);
+    let write_lib = |main_apt: &str, test_apt: &str| {
+        w("lib/kiln.xdl", format!(r#"jvmLibrary {{
+  java 17
+  dependencies {{ annotationProcessor [{main_apt}] }}
+  testDependencies {{ unit {{ annotationProcessor [{test_apt}] }} }}
+}}
+"#).as_bytes());
+        kiln_xdl::load(&root, &[]).unwrap()
+    };
+
+    let p = write_lib(r#":projects.proc, "sample:main-apt:1", { files ["libs/local.jar"] }"#, r#""sample:test-apt:1""#);
+    let lib = p.module(":lib").unwrap();
+    let v = &lib.variants()[0];
+    let main_reqs = deps(&p, lib, v, Scope::Main, &[Bucket::AnnotationProcessor], None);
+    assert!(main_reqs.iter().any(|d| &*d.group == PROJECT && &*d.name == ":proc"));
+    assert!(main_reqs.iter().any(|d| &*d.group == "sample" && &*d.name == "main-apt"));
+    assert!(!main_reqs.iter().any(|d| &*d.name == "test-apt"));
+    let main_own: Vec<_> = own(lib, v, &[Bucket::AnnotationProcessor]).collect();
+    assert_eq!(main_own, ["./lib/libs/local.jar"]);
+
+    // Unit tests receive testAnnotationProcessor only and do not inherit main annotationProcessor.
+    let unit = lib.unit_tests();
+    let unit_reqs = deps(&p, &unit, &unit.variants()[0], Scope::Main, &[Bucket::AnnotationProcessor], None);
+    assert_eq!(unit_reqs.iter().map(|d| &*d.name).collect::<Vec<_>>(), ["test-apt"]);
+
+    // Lock invalidation triggers when main or test annotationProcessor changes.
+    let mut lock = Lock::default();
+    lock.note(&p);
+    assert_eq!(lock.stale(&p), None);
+    let changed_main = write_lib(r#":projects.proc, "sample:main-apt:2""#, r#""sample:test-apt:1""#);
+    assert!(lock.stale(&changed_main).unwrap().contains(":lib"));
+    let changed_test = write_lib(r#":projects.proc, "sample:main-apt:1", { files ["libs/local.jar"] }"#, r#""sample:test-apt:2""#);
+    assert!(lock.stale(&changed_test).unwrap().contains(":lib"));
+
+    crate::files::remove(&root).unwrap();
+}
+
+#[test]
+fn locked_snapshot_fetch_uses_only_the_pinned_file_and_verifies_its_bytes() {
+    let root = std::env::temp_dir().join(format!("kiln-pin-{}", crate::files::unique()));
+    let mut store = Store::open();
+    store.dir = root.join("store");
+    store.gradle = root.join("gradle");
+    let repos = [Repo::new("here", &format!("file://{}/repo", root.display()))];
+    let net = Net::new(true, vec![]);
+    let id = "g:lib:1-SNAPSHOT";
+    let at = "lib-1-20261201.123456-4.jar";
+    let file = root.join("repo/g/lib/1-SNAPSHOT").join(at);
+    let entry = Entry { file: "lib-1-SNAPSHOT.jar".into(), sum: net::sha256(b"expected"),
+        from: "here".into(), at: Some(at.into()) };
+    // There is no maven-metadata.xml. A non-unique file must never be tried.
+    crate::files::write(&file.with_file_name(&entry.file), b"expected").unwrap();
+    assert!(get(&net, &repos, id, &entry, &store).unwrap_err().contains(at));
+    crate::files::write(&file, b"changed").unwrap();
+    assert!(get(&net, &repos, id, &entry, &store).unwrap_err().contains("checksum"));
+    assert!(store.has(id, &entry).is_none());
+    crate::files::write(&file, b"expected").unwrap();
+    let cached = get(&net, &repos, id, &entry, &store).unwrap();
+    assert_eq!(store.find(id, &entry).unwrap(), cached);
+    crate::files::write(&cached, b"changed").unwrap();
+    assert!(store.has(id, &entry).is_none());
     crate::files::remove(&root).unwrap();
 }

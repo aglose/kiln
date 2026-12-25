@@ -9,9 +9,17 @@ on:
   workflow_dispatch:
     inputs:
       draft_version:
-        description: 'Optional. From main, attach both archives to an existing draft at this tag (vX.Y.Z). Leave empty for artifacts only.'
+        description: 'Optional. From main, attach verified archives, checksums, and signatures to an existing draft at this tag (vX.Y.Z). Leave empty for artifacts only.'
         type: string
         required: false
+      sign_release:
+        description: 'Optional. Require signing SHA256SUMS.txt with configured GPG or Cosign secrets (auto-enabled on tags/drafts when secrets exist).'
+        type: boolean
+        default: false
+      notarize_macos:
+        description: 'Optional. Require macOS codesigning and notarization with configured Apple secrets (auto-enabled on tags/drafts when secrets exist).'
+        type: boolean
+        default: false
 permissions: { contents: read }
 
 jobs:
@@ -45,6 +53,69 @@ jobs:
         env:
           DRAFT_VERSION: ${{ inputs.draft_version }}
       - run: cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+      - name: Codesign and notarize macOS binary (when configured)
+        if: runner.os == 'macOS' && github.event_name != 'pull_request' && (github.ref_type == 'tag' || inputs.draft_version != '' || inputs.notarize_macos == true)
+        shell: bash
+        env:
+          REQUIRE_NOTARIZE: ${{ inputs.notarize_macos == true }}
+          APPLE_DEVELOPER_ID_CERT_P12: ${{ secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_NOTARY_API_KEY_P8: ${{ secrets.APPLE_NOTARY_API_KEY_P8 }}
+        run: |
+          set -euo pipefail
+          missing=()
+          for var in APPLE_DEVELOPER_ID_CERT_P12 APPLE_DEVELOPER_ID_CERT_PASSWORD APPLE_SIGNING_IDENTITY \
+                     APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID APPLE_NOTARY_API_KEY_P8; do
+            if [[ -z "${!var:-}" ]]; then missing+=("$var"); fi
+          done
+          if (( ${#missing[@]} > 0 )); then
+            if [[ "$REQUIRE_NOTARIZE" == true ]]; then
+              echo "::error::macOS notarization was requested, but required secrets are missing: ${missing[*]}"
+              exit 1
+            fi
+            echo "::notice::Apple codesign/notarization secrets not configured (${missing[*]}); packaging unsigned macOS binary"
+            exit 0
+          fi
+
+          tmp=$(mktemp -d "$RUNNER_TEMP/apple-sign.XXXXXXXX")
+          chmod 700 "$tmp"
+          keychain="$tmp/signing.keychain-db"
+          cleanup() {
+            security delete-keychain "$keychain" 2>/dev/null || true
+            rm -rf "$tmp"
+          }
+          trap cleanup EXIT
+
+          kc_pass=$(openssl rand -hex 24)
+          printf '%s' "$APPLE_DEVELOPER_ID_CERT_P12" | base64 --decode > "$tmp/cert.p12"
+          chmod 600 "$tmp/cert.p12"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 1800 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$tmp/cert.p12" -P "$APPLE_DEVELOPER_ID_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -k "$kc_pass" "$keychain"
+          security list-keychains -d user -s "$keychain" login.keychain-db
+
+          codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" engine/target/release/kiln
+          codesign --verify --strict --verbose=2 engine/target/release/kiln
+
+          if [[ "$APPLE_NOTARY_API_KEY_P8" == *"BEGIN PRIVATE KEY"* ]]; then
+            printf '%s\n' "$APPLE_NOTARY_API_KEY_P8" > "$tmp/AuthKey.p8"
+          else
+            printf '%s' "$APPLE_NOTARY_API_KEY_P8" | base64 --decode > "$tmp/AuthKey.p8"
+          fi
+          chmod 600 "$tmp/AuthKey.p8"
+          ditto -c -k --keepParent engine/target/release/kiln "$tmp/kiln.zip"
+          xcrun notarytool submit "$tmp/kiln.zip" \
+            --key "$tmp/AuthKey.p8" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
+            --wait \
+            --output-format json > "$tmp/notary.json"
+          python3 -c 'import json, sys; data = json.load(open(sys.argv[1])); assert data.get("status") == "Accepted", data' "$tmp/notary.json"
       - name: Package the executable and verify the download outside the checkout
         shell: bash
         run: |
@@ -66,6 +137,8 @@ jobs:
           shasum -a 256 "$NAME.tar.gz" > SHA256SUMS
           popd
           python3 engine/tests/verify_archive.py "$RUNNER_TEMP/dist" "$PLATFORM" "$VERSION" "$GITHUB_SHA"
+          python3 engine/tests/verify_archive.py --write-bundle "$work/SHA256SUMS.txt" "$RUNNER_TEMP/dist/$NAME.tar.gz"
+          python3 engine/tests/verify_archive.py --bundle "$work/SHA256SUMS.txt" --dir "$RUNNER_TEMP/dist" --expect "$NAME.tar.gz"
           tar -xzf "$RUNNER_TEMP/dist/$NAME.tar.gz" -C "$work/install"
           cmp engine/target/release/kiln "$work/install/$NAME/kiln"
           cd "$work/example"
@@ -114,9 +187,134 @@ jobs:
           compression-level: 0
           retention-days: 14
 
-  draft:
-    name: Attach verified archives to a draft
+  release-bundle:
+    name: Assemble SHA256SUMS.txt bundle and optional signatures
     needs: package
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.draft_version || '' }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kiln-*
+          path: ${{ runner.temp }}/packages
+      - name: Build and verify reproducible SHA256SUMS.txt bundle
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/archives" "$RUNNER_TEMP/checksums"
+          prefix="kiln-${VERSION:+$VERSION-}"
+          linux="${prefix}linux-x64"
+          macos="${prefix}macos-arm64"
+          for platform in linux-x64 macos-arm64; do
+            name="${prefix}${platform}"
+            dir="$RUNNER_TEMP/packages/$name"
+            python3 engine/tests/verify_archive.py "$dir" "$platform" "$VERSION" "$GITHUB_SHA"
+            cp "$dir/$name.tar.gz" "$RUNNER_TEMP/archives/"
+          done
+          python3 engine/tests/verify_archive.py \
+            --write-bundle "$RUNNER_TEMP/checksums/SHA256SUMS.txt" \
+            "$RUNNER_TEMP/archives/$linux.tar.gz" \
+            "$RUNNER_TEMP/archives/$macos.tar.gz"
+          python3 engine/tests/verify_archive.py \
+            --bundle "$RUNNER_TEMP/checksums/SHA256SUMS.txt" \
+            --dir "$RUNNER_TEMP/archives" \
+            --expect "$linux.tar.gz" \
+            --expect "$macos.tar.gz"
+          {
+            echo "BUNDLE_ARTIFACT=${prefix}checksums"
+            echo "LINUX_ARCHIVE=$linux.tar.gz"
+            echo "MACOS_ARCHIVE=$macos.tar.gz"
+          } >> "$GITHUB_ENV"
+      - name: Sign SHA256SUMS.txt with GPG or Cosign (when configured)
+        if: github.ref_type == 'tag' || inputs.draft_version != '' || inputs.sign_release == true
+        env:
+          REQUIRE_SIGN: ${{ inputs.sign_release == true }}
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          COSIGN_PUBLIC_KEY: ${{ secrets.COSIGN_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/checksums/SHA256SUMS.txt"
+          signed=false
+          tmp=$(mktemp -d "$RUNNER_TEMP/sign.XXXXXXXX")
+          chmod 700 "$tmp"
+          trap 'rm -rf "$tmp"' EXIT
+
+          if [[ -n "${RELEASE_GPG_PRIVATE_KEY:-}" ]]; then
+            export GNUPGHOME="$tmp/gnupg"
+            mkdir -p "$GNUPGHOME"
+            chmod 700 "$GNUPGHOME"
+            if [[ "$RELEASE_GPG_PRIVATE_KEY" == *"BEGIN PGP PRIVATE KEY BLOCK"* ]]; then
+              printf '%s\n' "$RELEASE_GPG_PRIVATE_KEY" | gpg --batch --import
+            else
+              printf '%s' "$RELEASE_GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
+            fi
+            gpg --batch --armor --export > "$tmp/release-key.asc"
+            if [[ -n "${RELEASE_GPG_PASSPHRASE:-}" ]]; then
+              gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 \
+                --armor --detach-sign --output "$bundle.asc" "$bundle" 3<<< "$RELEASE_GPG_PASSPHRASE"
+            else
+              gpg --batch --yes --armor --detach-sign --output "$bundle.asc" "$bundle"
+            fi
+            python3 engine/tests/verify_archive.py \
+              --bundle "$bundle" \
+              --dir "$RUNNER_TEMP/archives" \
+              --expect "$LINUX_ARCHIVE" \
+              --expect "$MACOS_ARCHIVE" \
+              --sig "$bundle.asc" \
+              --sig-tool gpg \
+              --public-key "$tmp/release-key.asc"
+            signed=true
+          fi
+
+          if [[ -n "${COSIGN_PRIVATE_KEY:-}" ]]; then
+            if [[ -z "${COSIGN_PUBLIC_KEY:-}" ]]; then
+              echo "::error::COSIGN_PRIVATE_KEY is configured without COSIGN_PUBLIC_KEY"
+              exit 1
+            fi
+            if ! command -v cosign >/dev/null 2>&1; then
+              echo "::error::COSIGN_PRIVATE_KEY is configured, but cosign is not installed on the runner"
+              exit 1
+            fi
+            printf '%s\n' "$COSIGN_PRIVATE_KEY" > "$tmp/cosign.key"
+            printf '%s\n' "$COSIGN_PUBLIC_KEY" > "$tmp/cosign.pub"
+            chmod 600 "$tmp/cosign.key"
+            cosign sign-blob --yes --key "$tmp/cosign.key" --output-signature "$bundle.sig" "$bundle"
+            python3 engine/tests/verify_archive.py \
+              --bundle "$bundle" \
+              --dir "$RUNNER_TEMP/archives" \
+              --expect "$LINUX_ARCHIVE" \
+              --expect "$MACOS_ARCHIVE" \
+              --sig "$bundle.sig" \
+              --sig-tool cosign \
+              --public-key "$tmp/cosign.pub"
+            signed=true
+          fi
+
+          if [[ "$signed" != true ]]; then
+            if [[ "$REQUIRE_SIGN" == true ]]; then
+              echo "::error::Release signing was requested, but neither RELEASE_GPG_PRIVATE_KEY nor COSIGN_PRIVATE_KEY is configured"
+              exit 1
+            fi
+            echo "::notice::Release signing secrets not configured; publishing unsigned SHA256SUMS.txt bundle"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.BUNDLE_ARTIFACT }}
+          path: ${{ runner.temp }}/checksums/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  draft:
+    name: Attach verified archives, checksums, and signatures to a draft
+    needs: [package, release-bundle]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.draft_version != ''
     permissions: { contents: write }
     concurrency: engine-draft-${{ inputs.draft_version }}
@@ -140,9 +338,10 @@ jobs:
         with:
           pattern: kiln-${{ inputs.draft_version }}-*
           path: ${{ runner.temp }}/packages
-      - name: Recheck both downloads against the tagged source
+      - name: Recheck both downloads and checksum bundle against the tagged source
         run: |
-          mkdir "$RUNNER_TEMP/assets"
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/assets"
           for platform in linux-x64 macos-arm64; do
             name="kiln-$VERSION-$platform"
             dir="$RUNNER_TEMP/packages/$name"
@@ -150,19 +349,35 @@ jobs:
             cp "$dir/$name.tar.gz" "$RUNNER_TEMP/assets/"
             cp "$dir/SHA256SUMS" "$RUNNER_TEMP/assets/$name.tar.gz.sha256"
           done
+          checksums="$RUNNER_TEMP/packages/kiln-$VERSION-checksums"
+          cp "$checksums/SHA256SUMS.txt" "$RUNNER_TEMP/assets/"
+          for sig in SHA256SUMS.txt.asc SHA256SUMS.txt.sig; do
+            if [[ -f "$checksums/$sig" ]]; then
+              cp "$checksums/$sig" "$RUNNER_TEMP/assets/"
+            fi
+          done
+          python3 engine/tests/verify_archive.py \
+            --bundle "$RUNNER_TEMP/assets/SHA256SUMS.txt" \
+            --dir "$RUNNER_TEMP/assets" \
+            --expect "kiln-$VERSION-linux-x64.tar.gz" \
+            --expect "kiln-$VERSION-macos-arm64.tar.gz"
       - name: Upload only missing assets to an existing draft
         working-directory: ${{ runner.temp }}/assets
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           release="$RUNNER_TEMP/release.json"
           gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,assets > "$release"
           jq -e --arg tag "$VERSION" '.isDraft == true and .tagName == $tag' "$release" >/dev/null || {
             echo "Expected a draft release for $VERSION"
             exit 1
           }
-          files=(*.tar.gz *.tar.gz.sha256)
-          test "${#files[@]}" -eq 4
+          files=(*.tar.gz *.tar.gz.sha256 SHA256SUMS.txt)
+          for sig in SHA256SUMS.txt.asc SHA256SUMS.txt.sig; do
+            if [[ -f "$sig" ]]; then files+=("$sig"); fi
+          done
+          test "${#files[@]}" -ge 5
           for file in "${files[@]}"; do
             jq -e --arg file "$file" 'all(.assets[]; .name != $file)' "$release" >/dev/null || {
               echo "Refusing to replace $file"

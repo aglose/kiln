@@ -84,9 +84,9 @@ repositories [
 
 When a library publishes several files, `{ library "sample:bridge:1", artifactType "aar", transitive false }` asks for the AAR alone. Use `artifactType "jar", classifier "tests"` for the tests JAR. Kiln keeps the file choice in the dependency graph, so an ordinary dependency on the same version can still request the default artifact.
 
-Both `only` and `except` accept a group, `group:name` or `group:name:version`. A star matches any text in its part. Import translates simple filters and common Gradle regular expressions for prefixes, subgroups and suffixes. For an expression it cannot translate, it reports the gap and limits the repository to the coordinates observed there.
+Both `only` and `except` accept a group, `group:name` or `group:name:version`. A star matches any text in its part. Import translates simple filters and common Gradle regular expressions for prefixes, subgroups and suffixes. Gradle's `includeGroupAndSubgroups("org.example")` becomes `only ["org.example", "org.example.*"]`. Exclusions use the same pair in `except`. For an expression it cannot translate, Kiln reports the gap and limits the repository to the coordinates observed there.
 
-Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "[module]-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. The folder must contain `[revision]` and may use `[module]` for the module name. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
+Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "[module]-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. The folder must contain `[revision]` and may use `[module]` for the module name. For group `org.example`, `[organisation]` gives `org.example` and `[organisationPath]` gives `org/example` for Maven-compatible layouts. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
 
 Kiln resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Rules that a Gradle script would write by hand are two lists in the root file:
 
@@ -100,7 +100,9 @@ replace [
 
 A module can also declare `replace`. Its entries override the root rules when resolving that module and its tests. They do not follow the module into another module’s graph. Import uses module rules when another graph still resolves the original library or selects a different replacement library. Different resolved versions alone can arise from version conflicts. Import reports conflicting replacement libraries within one module.
 
-Snapshot versions and component metadata rules remain unsupported.
+Gradle composite substitutions become project replacements. For example, an included build named `widgets` can supply `:projects.widgets.core` from its `:core` library. Import uses Gradle’s build tree paths for both automatic and explicit substitutions. Keep the included source trees at the same relative locations. Their module files, root Gradle settings and build logic participate in the import freshness check. Component metadata rules remain unsupported.
+
+An exact Maven version such as `1.2-SNAPSHOT` needs a repository that publishes timestamped files and version-level `maven-metadata.xml`. Kiln records each concrete filename, repository and SHA-256 in `kiln.lock`. An existing lock continues to select those bytes, even when the repository advertises a newer snapshot. Run `kiln lock` to select the latest publication, or repeat `kiln import` to compare it with Gradle. Offline builds need the pinned files in the local cache. Unversioned local snapshots without a timestamp and build number cannot be pinned.
 
 `kiln.lock` lists every file from outside with its checksum and its repository, and the class paths, one thing per line, so a review shows exactly what an update changed. Kiln writes it when the dependencies in the build files change, and only then. A new machine reads it and downloads all files at once without asking any repository what a library consists of. `kiln build --locked`, for CI, refuses to change it.
 
@@ -178,6 +180,17 @@ To measure this on a generated Room and Metro app, put the release `kiln` on `PA
 python3 tests/ksp_edits.py --files 300 --rounds 3
 python3 tests/ksp_edits.py --files 6 --rounds 1 --check-steps
 python3 tests/ksp_edits.py --files 6 --custom
+```
+
+For Kotlin, Kiln builds the ordered list of snapshots only after deciding to compile. It indexes project snapshots by path once per compilation. The warm server also keeps up to 16 MiB of class descriptions from the application's last Kotlin output. A class can reuse its description only when its complete content hash matches. Kotlin still computes its own ABI snapshot.
+
+For a Metro application the server can undo the last Kotlin compilation. It keeps the two most recent results in memory, with a 64 MiB budget per result. Each includes the classes, Kotlin's incremental caches and the names looked up by the compiler. A restore requires the same source paths and bytes, ordered class path and dependency contents, tools and options. Extra Kotlin arguments or Compose reports or metrics disable this optimization. A clean build, a changed lock or a source that moved during the build clears the history.
+
+To time a six-module Metro app, use the same JDK, SDK and release binary setup as above. The first command works on both binaries. The second checks undo, redo, missing cache files and a changed dependency with an unchanged ABI. Both compare classes, class descriptions, ABI snapshots and the unsigned APK with a clean build after every edit.
+
+```sh
+python3 tests/metro_edits.py --files 120 --rounds 3
+python3 tests/metro_edits.py --files 8 --rounds 1 --check-steps
 ```
 
 A snapshot file is named after its content, because Kotlin remembers such files by name.
@@ -412,6 +425,8 @@ Use a debuggable, unminified application with minSdk 21 or newer and a runner th
 ## Moving over
 
 `kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. What could not be carried over is a list with a reason for each. Then Kiln evaluates the files and compares every class path of the imported variant with Gradle's, and a part of the settings; [GAPS.md](GAPS.md) says which it does not compare.
+
+Keep Gradle for [static checks](STATIC_CHECKS.md), coverage, dependency audits, graph reports and Firebase App Distribution. Import gives an advisory for reviewed versions of these tools and Gradle's Kotlin DSL accessors report when their tasks are outside the inspected build graph. It checks the plugin class and JAR checksum in each project. Kover also needs instrumentation explicitly disabled. Missing evidence, a changed JAR or a task wired into the inspected graph keeps the plugin diagnostic blocking.
 
 It is one command, and Gradle has nothing to do afterwards. The small app took 12 s, Now in Android with its 36 build files 31 s, almost all of it Gradle. No file was touched by hand; the app built from these files is byte for byte the one built from the files that were moved with care before. A constant whose value stands in no build file may be a secret, so only its name is written.
 
