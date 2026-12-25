@@ -594,3 +594,54 @@ fn library_and_standalone_android_test_settings_survive_import() {
         .collect();
     assert!(odd.is_empty(), "{odd:#?}");
 }
+
+#[test]
+fn root_module_and_library_only_models_round_trip() {
+    let root_model = json!({
+        "name": "single-lib",
+        "root": "/work",
+        "variant": "debug",
+        "modules": [{
+            "path": ":",
+            "dir": "",
+            "kind": "androidLibrary",
+            "agp": "9.5.3",
+            "plugins": [],
+            "declared": {
+                "api": [{"lib": "org.jetbrains.kotlin:kotlin-stdlib:2.3.0"}]
+            },
+            "android": {
+                "namespace": "com.example.single",
+                "compileSdk": 36,
+                "minSdk": 24,
+                "desugar": false,
+                "consumerKeep": ["/work/consumer-rules.pro"],
+                "features": {},
+                "flavors": [],
+                "buildTypes": [
+                    {"name": "debug", "debuggable": true, "minify": false, "coverage": false},
+                    {"name": "release", "debuggable": false, "minify": false, "coverage": false}
+                ],
+                "packaging": {"excludes": [], "pickFirsts": [], "merges": []}
+            },
+            "tasks": {
+                "java": {"source": "17", "target": "17"},
+                "kotlin": {"free": [], "jvmTarget": "17", "moduleName": "single-lib", "optIn": [], "pluginOptions": []}
+            },
+            "versions": {"kotlin": "2.3.0"}
+        }]
+    });
+    let done = convert(&root_model, &Catalog::default()).unwrap();
+    assert_eq!(done.files.len(), 1);
+    assert_eq!(done.files[0].0, "kiln.xdl");
+    let text = &done.files[0].1;
+    assert!(text.contains("project {") && text.contains("androidLibrary {"), "{text}");
+    assert!(text.contains("androidPlugin \"9.5.3\""), "{text}");
+    assert!(text.contains("consumerKeepRules [\"consumer-rules.pro\"]"), "{text}");
+    assert!(!text.contains("modules ["), "{text}");
+    let s = Sources::parse(Path::new("/work"), text.clone(), None, vec![]).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{e:?}"));
+    let lines = compare(&root_model, &p);
+    let unexplained: Vec<_> = lines.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
+    assert!(unexplained.is_empty(), "{unexplained:#?}");
+}

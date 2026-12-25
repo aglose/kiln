@@ -109,8 +109,18 @@ impl Lock {
         o
     }
     pub fn list(&self, key: &str) -> &[String] { self.lists.get(key).map_or(&[], Vec::as_slice) }
-    /// The applications with the names of the variants that it knows.
-    pub fn apps(&self) -> BTreeSet<(String, String)> { self.lists.keys().filter_map(|k| { let p: Vec<&str> = k.split(' ').collect(); (p[0] == "runtime" && p.len() == 3 && !p[1].contains('@')).then(|| (p[1].into(), p[2].into())) }).collect() }
+    /// The modules with the names of the variants that it knows (empty variant for JVM modules).
+    pub fn apps(&self) -> BTreeSet<(String, String)> {
+        self.lists.keys().filter_map(|k| {
+            let p: Vec<&str> = k.split(' ').collect();
+            if p[0] != "runtime" || p.get(1).is_none_or(|m| m.contains('@')) { return None; }
+            match p.len() {
+                2 => Some((p[1].into(), String::new())),
+                3 => Some((p[1].into(), p[2].into())),
+                _ => None,
+            }
+        }).collect()
+    }
 
     /// Whether it has the libraries of tests, too.
     pub fn tests(&self) -> bool { self.list("made for").iter().any(|l| l.contains("@test ")) }
@@ -129,14 +139,16 @@ impl Lock {
         if p.modules.iter().any(|m| m.features.parcelize) { v.push(("{parcelize}", p.kotlin_version.clone())); }
         let metro: BTreeSet<&str> = p.modules.iter().filter_map(|m| Some(m.features.metro.as_ref()?.version.as_str())).collect(); if metro.len() > 1 { return Err(format!("the modules use different versions of Metro ({}), and all modules share one compiler", metro.into_iter().collect::<Vec<_>>().join(", "))); } v.extend(metro.iter().map(|x| ("{metro}", x.to_string())));
         let hilt = ["hilt-android", "hilt-core"].iter().find_map(|n| { let s = format!("com.google.dagger:{n}:"); self.libraries.keys().filter_map(|k| k.strip_prefix(&s)).max_by(|a, b| kiln_resolve::version::compare(a, b)) }); v.extend(hilt.map(|h| ("{hilt}", h.to_string())));
-        for (a, t) in self.apps() { if let Some(x) = p.module(&a).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
-        let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", p.android_plugin.version().into())); }
+        let has_android = p.modules.iter().any(|m| m.android.is_some());
+        for (a, t) in self.apps() { if let Some(x) = p.module(&a).filter(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
+        let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication && for_users(m, t))); if users { v.push(("{release}", p.android_plugin.version().into())); }
         let mut want: Vec<(String, Vec<String>)> = vec![];
         let cm_artifact = compose_mapping_artifact(&p.kotlin_version);
         if users && compose_mapping(p) {
             want.push(("compose-mapping".into(), compose_mapping_parts(&p.kotlin_version)));
         }
         for (tool, parts) in TOOLS {
+            if !has_android && matches!(*tool, "d8" | "manifest") { continue; }
             if *tool == "d8" {
                 if let Some(version) = &p.android_builder {
                     want.push((tool.to_string(), vec![format!("com.android.tools.build:builder:{version}")]));
@@ -163,8 +175,10 @@ impl Lock {
         let needed: BTreeSet<&str> = want.iter().flat_map(|(_, l)| l.iter().map(|n| n.split('@').next().unwrap())).collect();
         for (n, e) in fetched { if needed.contains(n.as_str()) { self.libraries.insert(n, vec![e]); } }
         for (t, l) in want { let l: Vec<String> = l.into_iter().map(|n| n.split('@').next().unwrap().to_string()).filter(|n| self.libraries.contains_key(n)).collect(); if l.is_empty() { return Err(format!("no repository has {t}")); } self.lists.insert(format!("tool {t}"), l); }
-        let (version, binaries) = aapt2(p.android_plugin);
-        let mut l = vec![]; for (o, sum) in binaries { let n = format!("com.android.tools.build:aapt2:{}:{o}", version); self.libraries.insert(n.clone(), vec![Entry { file: format!("aapt2-{}-{o}.jar", version), sum: sum.into(), from: repos.list.iter().find(|r| r.url == kiln_resolve::repos::GOOGLE).map_or(String::new(), |r| r.name.clone()), at: None }]); l.push(n); } self.lists.insert("tool aapt2".into(), l);
+        if has_android {
+            let (version, binaries) = aapt2(p.android_plugin);
+            let mut l = vec![]; for (o, sum) in binaries { let n = format!("com.android.tools.build:aapt2:{}:{o}", version); self.libraries.insert(n.clone(), vec![Entry { file: format!("aapt2-{}-{o}.jar", version), sum: sum.into(), from: repos.list.iter().find(|r| r.url == kiln_resolve::repos::GOOGLE).map_or(String::new(), |r| r.name.clone()), at: None }]); l.push(n); } self.lists.insert("tool aapt2".into(), l);
+        }
         Ok(())
     }
     /// Remembers for what it was made.
@@ -247,7 +261,8 @@ fn short(l: &[String]) -> String { blake3::hash(l.join("\n").as_bytes()).to_hex(
 fn whole(p: &Project) -> String {
     let versions = versions(p.android_plugin);
     let aapt2 = aapt2(p.android_plugin);
-    let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
+    let has_android = p.modules.iter().any(|m| m.android.is_some());
+    let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{has_android} {:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
     if compose_mapping(p) { inputs.push(format!("compose-mapping {:?}", compose_mapping_parts(&p.kotlin_version))); }
     short(&inputs) }

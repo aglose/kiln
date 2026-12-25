@@ -121,7 +121,10 @@ impl Engine {
     pub fn worked(&self, step: &str, since: Instant, why: impl Into<String>) { self.saved.lock().unwrap().took.insert(step.into(), since.elapsed().as_secs_f32()); self.ran.lock().unwrap().insert(step.into(), why.into()); }
 
     /// The folder for a module's files.
-    pub fn at(&self, module: &str) -> PathBuf { self.dir.join(module.trim_start_matches(':').replace(':', "/")) }
+    pub fn at(&self, module: &str) -> PathBuf {
+        let rel = module.trim_start_matches(':').replace(':', "/");
+        if rel.is_empty() { self.dir.join("@root") } else { self.dir.join(rel) }
+    }
     /// Runs a step only if its key changed or `outs` are gone. True if it ran.
     pub fn keyed(&self, step: &str, key: String, outs: &[&Path], run: impl FnOnce() -> Res<Vec<String>>) -> Res<bool> {
         if self.rec(step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(false); }
@@ -194,7 +197,7 @@ impl Engine {
             let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
             // Kotlin 2.4 has builders where there were operations to change.
             let mut builders = false; for f in self.tool("kotlin")? { builders |= android(kiln_android::zip::Archive::open(&f))?.find("org/jetbrains/kotlin/buildtools/api/jvm/operations/JvmCompilationOperation$Builder.class").is_some(); }
-            for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
+            for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), "D8Tool" | "R8Tool" => has("com.android.tools.build:builder:"), "Manifest" => has("com.android.tools.build:manifest-merger:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
             let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
             let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
             if !o.status.success() { return Err(format!("the part of Kiln that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }

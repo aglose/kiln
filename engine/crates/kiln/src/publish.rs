@@ -1,0 +1,542 @@
+//! Deterministic local Maven publishing (`kiln publish`) for JVM JARs and Android AARs.
+use crate::{
+    alone, engine, files, load, locked_targets, moving, solve, with_referenced_fixtures,
+    engine::Engine,
+    server::Out,
+    How, Problem,
+};
+use kiln_xdl::project::{Bucket, Module, ModuleKind, On, Project, Scope, Variant};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+#[derive(Debug, Default, Clone)]
+pub struct PublishArgs {
+    pub module: Option<String>,
+    pub group: Option<String>,
+    pub artifact: Option<String>,
+    pub version: Option<String>,
+    pub repo: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PomDep {
+    group: String,
+    artifact: String,
+    version: String,
+    scope: &'static str,
+    packaging: Option<String>,
+    classifier: Option<String>,
+    exclusions: Vec<(String, String)>,
+}
+
+pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    let started = Instant::now();
+    let _guard = alone(root, out)?;
+    let mut p = load(root)?;
+    with_referenced_fixtures(&mut p);
+
+    let repo = resolve_repo(args.repo.as_deref())?;
+    let target = choose_library(&p, args.module.as_deref())?;
+    let m = p.module(&target).ok_or_else(|| format!("there is no module {target}"))?;
+    let v = select_variant(&p, m, how.variant.as_deref())?;
+    let (group, artifact, version) = resolve_coordinates(&p, m, args)?;
+    let packaging = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
+
+    let l = locked_targets(root, &mut p, &[(target.clone(), v.name.clone())], how, out)?;
+    let notes = moving::warnings(&p, &l, &v.name)?;
+    let e = engine(p, l, v, &target, held)?;
+    e.notes.lock().unwrap().extend(notes);
+    let m = e.module(&target)?;
+    let (n, b) = e.fetch(&[m], how.offline)?;
+    if n > 0 && !how.json {
+        out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, started.elapsed().as_secs_f32()));
+    }
+
+    let built = match e.build_libraries(&[&target]) {
+        Ok(b) => b,
+        Err(f) => {
+            let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect();
+            let secs = started.elapsed().as_secs_f32();
+            if how.json {
+                let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
+                let v = serde_json::json!({
+                    "ok": false,
+                    "seconds": secs,
+                    "failed": f.iter().map(|(s, err)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, err)) })).collect::<Vec<_>>(),
+                    "warnings": list(&notes),
+                });
+                out('o', &format!("{v:#}"));
+                return Err(String::new());
+            }
+            return Err(f.iter().map(|(s, err)| format!("{s} failed:\n{}", Problem::all(root, err).iter().map(Problem::to_string).collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n"));
+        }
+    };
+
+    let (_, _, artifact_src) = &built.artifacts[0];
+    let artifact_bytes = fs::read(artifact_src).map_err(files::err(artifact_src))?;
+    let m = e.module(&target)?;
+    let deps = collect_pom_deps(e, m)?;
+    let pom_xml = render_pom(&group, &artifact, &version, packaging, &deps);
+    let pom_bytes = pom_xml.as_bytes();
+
+    let artifact_sha256 = sha256_hex(&artifact_bytes);
+    let artifact_md5 = md5_hex(&artifact_bytes);
+    let pom_sha256 = sha256_hex(pom_bytes);
+    let pom_md5 = md5_hex(pom_bytes);
+
+    let dest_dir = repo.join(group.replace('.', "/")).join(&artifact).join(&version);
+    let base = format!("{artifact}-{version}");
+    let artifact_dest = dest_dir.join(format!("{base}.{packaging}"));
+    let pom_dest = dest_dir.join(format!("{base}.pom"));
+
+    files::write(&artifact_dest, &artifact_bytes)?;
+    files::write(&dest_dir.join(format!("{base}.{packaging}.sha256")), artifact_sha256.as_bytes())?;
+    files::write(&dest_dir.join(format!("{base}.{packaging}.md5")), artifact_md5.as_bytes())?;
+    files::write(&pom_dest, pom_bytes)?;
+    files::write(&dest_dir.join(format!("{base}.pom.sha256")), pom_sha256.as_bytes())?;
+    files::write(&dest_dir.join(format!("{base}.pom.md5")), pom_md5.as_bytes())?;
+
+    let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect();
+    let secs = started.elapsed().as_secs_f32();
+    if how.json {
+        let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
+        let v = serde_json::json!({
+            "ok": true,
+            "module": target,
+            "group": group,
+            "artifact": artifact,
+            "version": version,
+            "packaging": packaging,
+            "repo": repo,
+            "file": artifact_dest,
+            "pom": pom_dest,
+            "sha256": artifact_sha256,
+            "md5": artifact_md5,
+            "pomSha256": pom_sha256,
+            "pomMd5": pom_md5,
+            "planned": built.planned,
+            "steps": built.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(),
+            "warnings": list(&notes),
+            "seconds": secs,
+        });
+        out('o', &format!("{v:#}"));
+    } else {
+        for n in &notes { out('o', &format!("warning: {n}")); }
+        if how.steps {
+            for w in &built.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); }
+        }
+        out('o', &format!("published {group}:{artifact}:{version} ({packaging}), {} steps ran of {}, {secs:.2} s\n{}\n{}",
+            built.ran.len(), built.planned, artifact_dest.display(), pom_dest.display()));
+    }
+    Ok(())
+}
+
+fn choose_library(p: &Project, module: Option<&str>) -> Result<String, String> {
+    if let Some(m) = module {
+        let found = p.module(m).ok_or_else(|| format!("there is no module {m}"))?;
+        if !matches!(found.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) {
+            return Err(format!("{} is not a library; only androidLibrary and jvmLibrary modules can be published", found.path));
+        }
+        return Ok(found.path.clone());
+    }
+    let libs = solve::libraries(p);
+    match &libs[..] {
+        [one] => Ok((*one).to_string()),
+        [] => Err("this project has no library module to publish".into()),
+        _ => Err(format!("which library? There are: {}", libs.join(", "))),
+    }
+}
+
+fn select_variant(p: &Project, m: &Module, requested: Option<&str>) -> Result<Variant, String> {
+    let all = m.variants();
+    if let Some(n) = requested {
+        return all.into_iter().find(|v| v.name == n).ok_or_else(|| {
+            if m.android.is_none() {
+                format!("{} is a JVM library and has no variant {n}", m.path)
+            } else {
+                format!("{} has no variant {n}. There are: {}", m.path, m.variants().iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", "))
+            }
+        });
+    }
+    if let Some(def) = p.default_variant.as_deref() {
+        if let Some(found) = all.iter().find(|v| v.name == def) {
+            return Ok(found.clone());
+        }
+    }
+    all.into_iter().next().ok_or_else(|| format!("{} has no variants", m.path))
+}
+
+pub(crate) fn default_artifact(p: &Project, m: &Module) -> String {
+    m.path.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or(&p.name).to_string()
+}
+
+fn validate_coord(kind: &str, val: &str) -> Result<(), String> {
+    let bad = val.is_empty()
+        || val.contains("..")
+        || val.contains(['/', '\\', ':', '\0'])
+        || val.chars().any(|c| c.is_whitespace())
+        || !val.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-+".contains(&c))
+        || (kind == "group" && val.split('.').any(str::is_empty));
+    if bad {
+        return Err(format!("invalid Maven {kind} \"{val}\""));
+    }
+    Ok(())
+}
+
+fn resolve_coordinates(p: &Project, m: &Module, args: &PublishArgs) -> Result<(String, String, String), String> {
+    let meta = p.publishing(&m.path);
+    let group = args.group.as_deref()
+        .or_else(|| meta.and_then(|x| x.group.as_deref()))
+        .ok_or_else(|| format!("{}: missing Maven group (pass --group or set publishing {{ group \"...\" }})", m.path))?
+        .to_string();
+    let artifact = args.artifact.as_deref()
+        .or_else(|| meta.and_then(|x| x.artifact.as_deref()))
+        .map(String::from)
+        .unwrap_or_else(|| default_artifact(p, m));
+    let version = args.version.as_deref()
+        .or_else(|| meta.and_then(|x| x.version.as_deref()))
+        .ok_or_else(|| format!("{}: missing Maven version (pass --version or set publishing {{ version \"...\" }})", m.path))?
+        .to_string();
+    validate_coord("group", &group)?;
+    validate_coord("artifact", &artifact)?;
+    validate_coord("version", &version)?;
+    Ok((group, artifact, version))
+}
+
+fn resolve_repo(raw: Option<&str>) -> Result<PathBuf, String> {
+    match raw {
+        None => {
+            let home = std::env::var_os("HOME").filter(|v| !v.is_empty())
+                .ok_or("cannot locate default local Maven repository (~/.m2/repository): HOME is not set; pass --repo <dir>")?;
+            Ok(PathBuf::from(home).join(".m2/repository"))
+        }
+        Some(r) => {
+            if let Some((scheme, rest)) = r.split_once("://") {
+                if scheme != "file" {
+                    return Err(format!("kiln publish writes only to a local Maven directory; remote repository \"{r}\" is not supported"));
+                }
+                if rest.is_empty() {
+                    return Err("--repo needs a directory path".into());
+                }
+                Ok(PathBuf::from(rest))
+            } else if r.is_empty() {
+                Err("--repo needs a directory path".into())
+            } else {
+                Ok(PathBuf::from(r))
+            }
+        }
+    }
+}
+
+fn collect_pom_deps(e: &Engine, m: &Module) -> Result<Vec<PomDep>, String> {
+    let v = e.variant(m);
+    let mut resolved: Vec<PomDep> = vec![];
+    let locked_version = |group: &str, name: &str| -> Option<String> {
+        let prefix = format!("{group}:{name}:");
+        for kind in ["runtime", "compile"] {
+            for entry in e.libs(kind, m) {
+                if let Some(tail) = entry.strip_prefix(&prefix) {
+                    let ver = tail.split('#').next().unwrap_or(tail);
+                    if !ver.is_empty() { return Some(ver.to_string()); }
+                }
+            }
+        }
+        None
+    };
+
+    for d in m.dependencies_in(Scope::Main, &v) {
+        let scope = match d.bucket {
+            Bucket::Api => "compile",
+            Bucket::Implementation | Bucket::RuntimeOnly => "runtime",
+            Bucket::CompileOnly | Bucket::CompileOnlyApi | Bucket::Ksp => continue,
+        };
+        let mut exclusions: Vec<(String, String)> = if !d.transitive {
+            vec![("*".into(), "*".into())]
+        } else {
+            d.exclude.iter().map(|(g, a)| (g.clone(), a.clone().unwrap_or_else(|| "*".into()))).collect()
+        };
+        exclusions.sort();
+        exclusions.dedup();
+
+        let (group, artifact, version, packaging, classifier) = match &d.on {
+            On::Platform(_) => continue,
+            On::File(f) => {
+                return Err(format!("cannot publish {}: local file dependency \"{f}\" cannot be represented in a Maven POM", m.path));
+            }
+            On::Module(dep_path) => {
+                let dep = e.module(dep_path)?;
+                let meta = e.p.publishing(dep_path);
+                let g = meta.and_then(|x| x.group.as_deref()).ok_or_else(|| {
+                    format!("cannot publish {}: project dependency {dep_path} has no publishing coordinates; add `publishing {{ group \"...\", version \"...\" }}` to {}", m.path, dep.file)
+                })?;
+                let ver = meta.and_then(|x| x.version.as_deref()).ok_or_else(|| {
+                    format!("cannot publish {}: project dependency {dep_path} has no publishing version; set `publishing {{ version \"...\" }}` in {}", m.path, dep.file)
+                })?;
+                let art = meta.and_then(|x| x.artifact.as_deref()).map(String::from)
+                    .unwrap_or_else(|| default_artifact(&e.p, dep));
+                validate_coord("group", g)?;
+                validate_coord("artifact", &art)?;
+                validate_coord("version", ver)?;
+                (g.to_string(), art, ver.to_string(), None, None)
+            }
+            On::Library(l) => {
+                let ver = locked_version(&l.group, &l.name)
+                    .or_else(|| l.version.as_deref().map(|s| s.trim_end_matches("!!").to_string()))
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("{}: cannot determine resolved version for dependency {}:{}", m.path, l.group, l.name))?;
+                let packaging = d.artifact.as_ref().map(|a| a.extension.clone()).filter(|e| e != "jar");
+                let classifier = d.artifact.as_ref().and_then(|a| a.classifier.clone());
+                (l.group.clone(), l.name.clone(), ver, packaging, classifier)
+            }
+        };
+
+        if let Some(existing) = resolved.iter_mut().find(|x| {
+            x.group == group && x.artifact == artifact && x.packaging == packaging && x.classifier == classifier
+        }) {
+            if scope == "compile" {
+                existing.scope = "compile";
+            }
+        } else {
+            resolved.push(PomDep { group, artifact, version, scope, packaging, classifier, exclusions });
+        }
+    }
+    Ok(resolved)
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_pom(group: &str, artifact: &str, version: &str, packaging: &str, deps: &[PomDep]) -> String {
+    use std::fmt::Write;
+    let mut s = String::new();
+    s.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    s.push_str("<project xmlns=\"http://maven.apache.org/POM/4.0.0\"\n");
+    s.push_str("         xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\"\n");
+    s.push_str("         xsi:schemaLocation=\"http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd\">\n");
+    s.push_str("  <modelVersion>4.0.0</modelVersion>\n");
+    let _ = writeln!(s, "  <groupId>{}</groupId>", xml_escape(group));
+    let _ = writeln!(s, "  <artifactId>{}</artifactId>", xml_escape(artifact));
+    let _ = writeln!(s, "  <version>{}</version>", xml_escape(version));
+    let _ = writeln!(s, "  <packaging>{}</packaging>", xml_escape(packaging));
+    if !deps.is_empty() {
+        s.push_str("  <dependencies>\n");
+        for d in deps {
+            s.push_str("    <dependency>\n");
+            let _ = writeln!(s, "      <groupId>{}</groupId>", xml_escape(&d.group));
+            let _ = writeln!(s, "      <artifactId>{}</artifactId>", xml_escape(&d.artifact));
+            let _ = writeln!(s, "      <version>{}</version>", xml_escape(&d.version));
+            if let Some(pkg) = &d.packaging {
+                let _ = writeln!(s, "      <type>{}</type>", xml_escape(pkg));
+            }
+            if let Some(cls) = &d.classifier {
+                let _ = writeln!(s, "      <classifier>{}</classifier>", xml_escape(cls));
+            }
+            let _ = writeln!(s, "      <scope>{}</scope>", d.scope);
+            if !d.exclusions.is_empty() {
+                s.push_str("      <exclusions>\n");
+                for (eg, ea) in &d.exclusions {
+                    s.push_str("        <exclusion>\n");
+                    let _ = writeln!(s, "          <groupId>{}</groupId>", xml_escape(eg));
+                    let _ = writeln!(s, "          <artifactId>{}</artifactId>", xml_escape(ea));
+                    s.push_str("        </exclusion>\n");
+                }
+                s.push_str("      </exclusions>\n");
+            }
+            s.push_str("    </dependency>\n");
+        }
+        s.push_str("  </dependencies>\n");
+    }
+    s.push_str("</project>\n");
+    s
+}
+
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// RFC 1321 MD5 digest in lowercase hex, for Maven `.md5` sidecars.
+pub(crate) fn md5_hex(data: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20, 5,  9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(tmp.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for w in [a0, b0, c0, d0] {
+        for byte in w.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5_matches_rfc1321_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"a"), "0cc175b9c0f1b6a831c399e269772661");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(md5_hex(b"message digest"), "f96b697d7cb7938d525a2f31aaf161d0");
+        assert_eq!(md5_hex(b"abcdefghijklmnopqrstuvwxyz"), "c3fcd3d76192e4007dfb496cca67e13b");
+        assert_eq!(
+            md5_hex(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+            "d174ab98d277d9f5a5611c2c9f419d9f"
+        );
+    }
+
+    #[test]
+    fn repo_rejects_remote_urls_and_accepts_local_paths() {
+        assert_eq!(resolve_repo(Some("/tmp/m2")).unwrap(), PathBuf::from("/tmp/m2"));
+        assert_eq!(resolve_repo(Some("file:///tmp/m2")).unwrap(), PathBuf::from("/tmp/m2"));
+        assert!(resolve_repo(Some("https://repo.example/m2")).unwrap_err().contains("remote repository"));
+        assert!(resolve_repo(Some("http://repo.example/m2")).unwrap_err().contains("remote repository"));
+        assert!(resolve_repo(Some("")).is_err());
+    }
+
+    #[test]
+    fn pom_renders_packaging_scopes_and_exclusions_deterministically() {
+        let deps = vec![
+            PomDep {
+                group: "org.jetbrains.kotlin".into(),
+                artifact: "kotlin-stdlib".into(),
+                version: "2.3.0".into(),
+                scope: "compile",
+                packaging: None,
+                classifier: None,
+                exclusions: vec![],
+            },
+            PomDep {
+                group: "com.example".into(),
+                artifact: "helper".into(),
+                version: "1.2.3".into(),
+                scope: "runtime",
+                packaging: Some("aar".into()),
+                classifier: None,
+                exclusions: vec![("org.bad".into(), "*".into())],
+            },
+        ];
+        let xml = render_pom("com.example.sdk", "ui-lib", "2.0.0", "aar", &deps);
+        assert!(xml.contains("<packaging>aar</packaging>"), "{xml}");
+        assert!(xml.contains("<scope>compile</scope>"), "{xml}");
+        assert!(xml.contains("<scope>runtime</scope>"), "{xml}");
+        assert!(xml.contains("<type>aar</type>"), "{xml}");
+        assert!(xml.contains("<groupId>org.bad</groupId>"), "{xml}");
+        // Verify kiln-resolve's POM parser reads back our generated POM cleanly.
+        let get = |_: &str, _: &str, _: &str| Err::<std::sync::Arc<str>, _>("unused".into());
+        let pom = kiln_resolve::pom::Pom::read(&xml, &get).unwrap();
+        assert_eq!((pom.group.as_str(), pom.name.as_str(), pom.version.as_str()), ("com.example.sdk", "ui-lib", "2.0.0"));
+        let comp = pom.component(&get, 0).unwrap();
+        assert_eq!(comp.variants[0].deps.len(), 1); // compile only has kotlin-stdlib
+        assert_eq!(comp.variants[1].deps.len(), 2); // runtime has both
+    }
+
+    #[test]
+    fn coordinates_prefer_cli_and_default_artifact_from_module_or_root_name() {
+        let root = std::env::temp_dir().join(format!("kiln-pub-coords-{}", files::unique()));
+        files::write(&root.join("kiln.xdl"), br#"project {
+  name "root-sdk"
+  tools { kotlin "2.3.0" }
+}
+
+jvmLibrary {
+  publishing { group "com.example.root", version "1.0.0" }
+}
+"#).unwrap();
+        files::write(&root.join("sub/kiln.xdl"), br#"jvmLibrary {
+  publishing { group "com.example.sub", artifact "custom-sub", version "2.0.0" }
+}
+"#).unwrap();
+        let p = kiln_xdl::load(&root, &[]).unwrap();
+        let root_mod = p.module(":").unwrap();
+        let sub_mod = p.module(":sub").unwrap();
+
+        let empty = PublishArgs::default();
+        assert_eq!(
+            resolve_coordinates(&p, root_mod, &empty).unwrap(),
+            ("com.example.root".into(), "root-sdk".into(), "1.0.0".into())
+        );
+        assert_eq!(
+            resolve_coordinates(&p, sub_mod, &empty).unwrap(),
+            ("com.example.sub".into(), "custom-sub".into(), "2.0.0".into())
+        );
+        let cli = PublishArgs {
+            group: Some("org.override".into()),
+            artifact: Some("cli-art".into()),
+            version: Some("3.4.5".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_coordinates(&p, sub_mod, &cli).unwrap(),
+            ("org.override".into(), "cli-art".into(), "3.4.5".into())
+        );
+        files::remove(&root).unwrap();
+    }
+}

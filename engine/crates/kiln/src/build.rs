@@ -16,6 +16,12 @@ impl<'a> Plan<'a> {
 pub struct Built { /// The APK or the bundle.
     pub file: PathBuf, pub planned: usize, /// In the order they started; only those that worked.
     pub ran: Vec<Worked> }
+/// What a library build did (one or more JVM JARs / Android AARs).
+pub struct LibraryBuilt {
+    pub artifacts: Vec<(String, &'static str, PathBuf)>,
+    pub planned: usize,
+    pub ran: Vec<Worked>,
+}
 pub struct Worked { pub step: String, pub start: f32, pub took: f32, pub why: String }
 
 impl Engine {
@@ -63,6 +69,68 @@ impl Engine {
     }
     /// An error comes with the step that failed; `kiln` stands for what happens before the first one.
     pub fn build(&self, app: &str, bundle: bool) -> Result<Built, Vec<(String, String)>> { self.go(app, bundle).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
+    /// Compiles and packages one or more library modules into deterministic JAR/AAR artifacts.
+    pub fn build_libraries(&self, targets: &[&str]) -> Result<LibraryBuilt, Vec<(String, String)>> {
+        self.go_libraries(targets).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] })
+    }
+    fn go_libraries(&self, targets: &[&str]) -> Res<LibraryBuilt> {
+        if targets.is_empty() { return Err("no library modules to build".into()); }
+        let mut mods = vec![];
+        for path in targets {
+            let m = self.p.module(path).ok_or_else(|| format!("there is no module {path}"))?;
+            if !matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) {
+                return Err(format!("{} is not a library module", m.path));
+            }
+            mods.push(m);
+        }
+        let all = self.needed(&mods)?;
+        let mut from: BTreeSet<&str> = BTreeSet::new();
+        for m in &all {
+            from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str));
+        }
+        let from: Vec<&str> = from.into_iter().collect();
+        kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
+
+        let mut p = Plan::default();
+        let n = |m: &str, k: &str| format!("{m} {k}");
+        let manifests: BTreeSet<&str> = mods.iter().filter(|m| m.android.is_some()).map(|m| m.path.as_str()).collect();
+        self.compile_steps(&mut p, &all, &manifests)?;
+        for m in mods.iter().copied() {
+            let a = m.path.as_str();
+            let wait = ["generate", "resources", "manifest", "assets", "binding", "native", "ksp", "kotlin", "javac"]
+                .into_iter().map(|k| n(a, k));
+            let kind = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
+            p.add(self, n(a, kind), wait, 0.2, 50, move || self.pack_library(m));
+        }
+        let limits = Limits { at_once: self.threads, memory: 2600 };
+        let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
+        let moved = self.drop_moved();
+        if !moved.is_empty() {
+            self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", ")));
+        }
+        let saved = self.save();
+        let ran = match r {
+            Ok(r) => r,
+            Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))),
+            Err(sched::Error::Failed(f)) => {
+                *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect();
+                return Err(String::new());
+            }
+        };
+        saved?;
+        self.tidy();
+        let worked = self.ran.lock().unwrap();
+        let mut ran: Vec<Worked> = ran.iter().filter_map(|r| {
+            let step = &p.steps[r.step].name;
+            Some(Worked { why: worked.get(step)?.clone(), step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() })
+        }).collect();
+        ran.sort_by(|a, b| a.start.total_cmp(&b.start));
+        let artifacts = mods.iter().map(|m| {
+            let kind = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
+            (m.path.clone(), kind, self.library_product(m))
+        }).collect();
+        Ok(LibraryBuilt { artifacts, planned: p.steps.len(), ran })
+    }
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?;
         if !matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
