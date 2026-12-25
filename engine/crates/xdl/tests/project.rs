@@ -451,9 +451,10 @@ fn generated_assets_parse_merge_and_validate() {
     let data = r#"androidLibrary {
   namespace "org.example.data"
   generatedAssets [
-    configPatches: { fromList { property "config_patches", otherwise "" } },
+    configPatches: { sourceDir "inputs/patches", fromList { property "config_patches", otherwise "" } },
     shared: { from ["extra/a.json"], into "cfg", include ["**/*.json"], exclude ["**/draft/**"], flatten true },
   ]
+  buildConfig [PATCHES: { assetNames "configPatches" }]
   flavors {
     put [
       demo: { generatedAssets [shared: { from ["demo/a.json"], into "demo-cfg" }] },
@@ -473,6 +474,8 @@ fn generated_assets_parse_merge_and_validate() {
     let demo_rules = a.generated_assets_for(&demo_debug);
     assert_eq!(demo_rules.keys().copied().collect::<Vec<_>>(), ["configPatches", "shared"]);
     assert!(demo_rules["configPatches"].from_list.is_some());
+    assert_eq!(demo_rules["configPatches"].source_dir.as_deref(), Some("inputs/patches"));
+    assert_eq!(a.build_config.as_ref().unwrap()[0].value, ConstantValue::AssetNames("configPatches".into()));
     assert_eq!(demo_rules["shared"].into, "demo-cfg");
 
     let prod_staging = m.variants().into_iter().find(|v| v.name == "prodStaging").unwrap();
@@ -485,6 +488,11 @@ fn generated_assets_parse_merge_and_validate() {
         (r#"generatedAssets [empty: {}]"#, "must specify 'from' or 'fromList'"),
         (r#"generatedAssets [bad: { from ["a.json"], into "../escape" }]"#, "invalid 'into'"),
         (r#"generatedAssets ["a/b": { from ["a.json"] }]"#, "invalid generatedAssets name"),
+        (r#"generatedAssets [bad: { fromList "", sourceDir "../outside" }]"#, "invalid sourceDir"),
+        (r#"generatedAssets [bad: { fromList "", sourceDir "/outside" }]"#, "invalid sourceDir"),
+        (r#"generatedAssets [bad: { fromList "", sourceDir "build/generated" }]"#, "invalid sourceDir"),
+        (r#"generatedAssets [bad: { from [], sourceDir "cfg" }]"#, "requires fromList alone"),
+        (r#"generatedAssets [bad: { fromList "", sourceDir "cfg", exclude ["*.tmp"] }]"#, "requires fromList alone"),
     ] {
         let mod_text = format!("androidLibrary {{\n  namespace \"org.example.data\"\n  {bad}\n}}\n");
         let e = errors(ROOT, &[("core/data", &mod_text)]);

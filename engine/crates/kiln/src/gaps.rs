@@ -99,16 +99,57 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); (out, advice)
 }
 fn words(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
-fn generated_asset_dir_covered(x: &Value, m: &Module, d: &Path) -> bool {
-    let Some(a) = &m.android else { return false };
-    let Some(name) = x["variant"].as_str() else { return false };
-    let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { return false };
-    let ours = a.generated_assets_for(&v);
-    let target = crate::files::plain(d);
-    x["generatedAssets"].as_array().into_iter().flatten().any(|entry| {
-        entry["dest"].as_str().is_some_and(|dest| crate::files::plain(Path::new(dest)) == target)
-            && entry["name"].as_str().is_some_and(|n| ours.contains_key(n))
-    })
+
+/// Only a complete, matching declarative task can account for a generated
+/// assets folder. Extra Gradle actions and task wiring are checked separately.
+fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mut Vec<String>) -> BTreeSet<std::path::PathBuf> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CopyTask {
+        name: String,
+        dest: String,
+        from: Vec<String>,
+        into: String,
+        include: Vec<String>,
+        exclude: Vec<String>,
+        flatten: bool,
+    }
+    let mut covered = BTreeSet::new();
+    let Some(a) = &m.android else { return covered };
+    let Some(v) = m.variants().into_iter().find(|v| x["variant"] == v.name) else { return covered };
+    let mut rules = a.generated_assets_for(&v);
+    let mut unmatched = BTreeSet::new();
+    let main = words(&x["android"]["sourceSets"]["main"]["assets"]);
+    if let Some(entries) = x.get("generatedAssets") {
+        let Ok(tasks) = serde_json::from_value::<Vec<CopyTask>>(entries.clone()) else {
+            out.push("generatedAssets cannot be verified from Gradle's model".into());
+            return covered;
+        };
+        for mut task in tasks {
+            let name = task.name;
+            let dest = files::plain(Path::new(&task.dest));
+            let matches = rules.remove(name.as_str()).is_some_and(|rule| {
+                let Ok(sources) = crate::package::asset_sources(p, m, rule) else { return false };
+                let mut include = rule.include.clone();
+                let mut exclude = rule.exclude.clone();
+                include.sort();
+                exclude.sort();
+                task.include.sort();
+                task.exclude.sort();
+                sources.into_iter().eq(task.from.iter().map(|s| files::plain(&base.join(s))))
+                    && rule.into == task.into.trim_end_matches('/') && rule.flatten == task.flatten
+                    && include == task.include && exclude == task.exclude
+            });
+            if !matches || !main.iter().any(|d| files::plain(Path::new(d)) == dest) || !covered.insert(dest) {
+                unmatched.insert(name);
+            }
+        }
+    }
+    unmatched.extend(rules.into_keys().map(String::from));
+    if !unmatched.is_empty() {
+        out.push(format!("generatedAssets differ or cannot be verified: {}", unmatched.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    covered
 }
 
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
@@ -118,7 +159,6 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
         || d.starts_with(generated.join("ksp")) && x["processors"].as_array().is_some_and(|l| !l.is_empty())
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
         || d.starts_with(generated.join("res/google-services")) && m.features.google_services
-        || generated_asset_dir_covered(x, m, d)
 }
 
 /// `user_home` is the Java `user.home` that Gradle reported. It may differ from `$HOME`.
@@ -126,6 +166,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     let (a, e) = (&x["android"], &x["effective"]);
     // Folders with sources in places Kiln does not look at.
     let base = Path::new(root).join(&m.dir);
+    let asset_dirs = verified_asset_dirs(x, m, p, &base, out);
     let mut all: Vec<String> = if m.android.is_some() { words(&e["sets"]).into_iter().map(String::from).collect() } else { vec!["main".into()] };
     if x["testFixtures"] == true {
         let tf_sets: Vec<String> = all.iter().enumerate().map(|(i, s)| if i == 0 { "testFixtures".into() } else { format!("testFixtures{}", kiln_xdl::project::upper(s)) }).collect();
@@ -137,7 +178,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         if kind == "manifest" { if let Some(f) = dirs.as_str().filter(|f| Path::new(f).is_file() && Path::new(f) != base.join("src").join(s).join("AndroidManifest.xml")) { odd.insert(f.to_string()); } continue; }
         let usual: Vec<_> = match kind.as_str() { "jni" => vec!["jniLibs"], "java" | "kotlin" => vec!["java", "kotlin"], k => vec![k] }.iter().map(|k| base.join("src").join(s).join(k)).collect();
         for d in words(dirs) { let d = Path::new(d); let k = match kind.as_str() { "jni" => "jniLibs", "java" => "kotlin", k => k }; if m.sources.iter().filter(|x| x.0 == *s).flat_map(|x| &x.1).any(|x| x.0 == k && crate::files::plain(&base.join(&x.1)) == crate::files::plain(d)) { continue; } // Kiln runs protoc itself.
-            if generated(x, m, &base, d) { continue; }
+            if generated(x, m, &base, d) || k == "assets" && asset_dirs.contains(&files::plain(d)) { continue; }
             if !usual.iter().any(|u| u == d) && (d.starts_with(base.join("build")) || holds_files(d)) { odd.insert(d.to_string_lossy().into_owned()); } }
     } }
     // The Variant API adds directories outside sourceSets, often before they exist.
@@ -152,7 +193,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
                     || m.sources.iter().filter(|s| s.0 == *set).flat_map(|s| &s.1)
                         .any(|(name, path)| *name == k && crate::files::plain(&base.join(path)) == crate::files::plain(d))
             }) { continue; }
-            if generated(x, m, &base, d) { continue; }
+            if generated(x, m, &base, d) || k == "assets" && asset_dirs.contains(&files::plain(d)) { continue; }
             odd.insert(dir.to_string());
         }
     }
@@ -220,20 +261,22 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         }
     }
     // Names only: a value may be a secret.
+    let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(bt.into_iter().flat_map(|b| &b.build_config));
+    let mine: BTreeMap<_, _> = k.build_config.iter().flatten().chain(more).map(|c| (c.name.as_str(), c)).collect();
     if a["features"]["buildConfig"] == true {
-        let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(bt.into_iter().flat_map(|b| &b.build_config));
-        let mine: BTreeMap<_, _> = k.build_config.iter().flatten().chain(more).map(|c| (c.name.as_str(), c)).collect();
         let theirs = &e["buildConfigFields"];
         let mut odd: BTreeSet<&str> = theirs.as_object().into_iter().flatten().map(|(n, _)| n.as_str())
             .filter(|n| !mine.contains_key(n)).collect();
         for (name, c) in mine {
             let expected = &theirs[name];
-            if expected[0] != c.java_type || !constant(p, c).is_ok_and(|v| expected[1] == v) {
+            if expected[0] != c.java_type || !constant(p, m, &v, c).is_ok_and(|v| expected[1] == v) {
                 odd.insert(name);
             }
         }
         if !odd.is_empty() { out.push(format!("these fields of BuildConfig are not the same in Gradle and in the build files: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
         if k.build_config.is_none() { out.push("Gradle gives it a class BuildConfig, and the build files do not".into()); }
+    } else if mine.values().any(|c| matches!(c.value, kiln_xdl::project::ConstantValue::AssetNames(_))) {
+        out.push("cannot verify assetNames because Gradle does not report BuildConfig enabled".into());
     }
 }
 // The same classpath is shared by many modules. Check each file once,
@@ -544,52 +587,6 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
         }
     }
     if !odd.is_empty() { out.push(format!("manifest placeholders differ or cannot be verified: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
-    let resolve_asset_path = |raw: &str| {
-        let path = Path::new(raw);
-        if path.is_absolute() { crate::files::plain(path) } else { crate::files::plain(&base.join(path)) }
-    };
-    let mut theirs_assets = BTreeMap::new();
-    for entry in x["generatedAssets"].as_array().into_iter().flatten() {
-        let Some(name) = entry["name"].as_str() else { continue };
-        let sources: Vec<_> = words(&entry["from"]).into_iter().map(resolve_asset_path).collect();
-        let into = entry["into"].as_str().unwrap_or("").trim_end_matches('/').to_string();
-        let mut inc: Vec<String> = words(&entry["include"]).into_iter().map(String::from).collect();
-        inc.sort();
-        let mut exc: Vec<String> = words(&entry["exclude"]).into_iter().map(String::from).collect();
-        exc.sort();
-        let flatten = entry["flatten"] == true;
-        theirs_assets.insert(name, (sources, into, inc, exc, flatten));
-    }
-    let ours_assets = k.generated_assets_for(v);
-    let mut odd_assets = BTreeSet::new();
-    for name in theirs_assets.keys().copied().chain(ours_assets.keys().copied()) {
-        let resolved = ours_assets.get(name).and_then(|rule| {
-            let mut sources = vec![];
-            for entry in &rule.from {
-                let text = p.outside.text(entry).ok()?;
-                let trimmed = text.trim();
-                if trimmed.is_empty() { return None; }
-                sources.push(resolve_asset_path(trimmed));
-            }
-            if let Some(list) = &rule.from_list {
-                let text = p.outside.text(list).ok()?;
-                for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    sources.push(resolve_asset_path(part));
-                }
-            }
-            let mut inc = rule.include.clone();
-            inc.sort();
-            let mut exc = rule.exclude.clone();
-            exc.sort();
-            Some((sources, rule.into.trim_end_matches('/').to_string(), inc, exc, rule.flatten))
-        });
-        if theirs_assets.get(name) != resolved.as_ref() {
-            odd_assets.insert(name);
-        }
-    }
-    if !odd_assets.is_empty() {
-        out.push(format!("generatedAssets differ or cannot be verified: {}", odd_assets.into_iter().collect::<Vec<_>>().join(", ")));
-    }
 }
 
 fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() }
@@ -903,6 +900,51 @@ mod tests {
         let g = find(&model(vec!["added actions on :app:copyConfigPatches"], false), &p, &Lock::default()).0;
         assert!(g.iter().any(|x| x.contains("added actions on :app:copyConfigPatches")), "{g:?}");
         assert!(g.iter().any(|x| x.contains("Gradle adds a source or generated directory")), "{g:?}");
+
+        // Equal filenames alone are insufficient. Both ordered inputs and
+        // the exact Java string must match the selected variant.
+        w("app/patches/b.json", "{}");
+        w("local.properties", "selection=b.json,a.json");
+        w("app/kiln.xdl", &base_xdl(r#"
+          generatedAssets [copyConfigPatches: { sourceDir "patches", fromList { localProperty "selection" } }]
+          buildConfig [FILES: { assetNames "copyConfigPatches" }]
+        "#));
+        let mut ordered = model(vec![], true);
+        let module = &mut ordered["modules"][0];
+        module["android"]["features"]["buildConfig"] = true.into();
+        module["effective"]["buildConfigFields"] = serde_json::json!({"FILES": ["String", "\"b.json,a.json\""]});
+        module["generatedAssets"][0]["from"] = serde_json::json!([d.join("app/patches/b.json"), src]);
+        let check = |model: &Value| {
+            let p = kiln_xdl::load(&d, &[]).unwrap();
+            find(model, &p, &Lock::default()).0.join("\n")
+        };
+        assert_eq!(check(&ordered), "");
+        let mut wrong = ordered.clone();
+        wrong["modules"][0]["generatedAssets"][0]["from"].as_array_mut().unwrap().reverse();
+        let errors = check(&wrong);
+        assert!(errors.contains("generatedAssets differ") && errors.contains("generated directory"), "{errors}");
+        let mut wrong = ordered.clone();
+        wrong["modules"][0]["effective"]["buildConfigFields"]["FILES"][1] = "\"a.json,b.json\"".into();
+        assert!(check(&wrong).contains("BuildConfig"));
+        wrong["modules"][0]["android"]["features"]["buildConfig"] = false.into();
+        assert!(check(&wrong).contains("cannot verify assetNames"));
+        for bad in [serde_json::json!([null]), serde_json::json!("b.json"), Value::Null] {
+            let mut wrong = ordered.clone();
+            wrong["modules"][0]["generatedAssets"][0]["from"] = bad;
+            assert!(check(&wrong).contains("generatedAssets cannot be verified"));
+        }
+        let mut wrong = ordered.clone();
+        wrong["modules"][0]["extraWork"] = serde_json::json!(["added actions on :app:copyConfigPatches",
+            "task :app:copyConfigPatches wired to :app:preBuild"]);
+        let errors = check(&wrong);
+        assert!(errors.contains("added actions") && errors.contains("wired to"), "{errors}");
+        w("local.properties", "selection=");
+        ordered["modules"][0]["generatedAssets"][0]["from"] = serde_json::json!([]);
+        ordered["modules"][0]["effective"]["buildConfigFields"]["FILES"][1] = "\"\"".into();
+        assert_eq!(check(&ordered), "");
+        w("local.properties", "selection=PRIVATE");
+        let errors = check(&model(vec![], false));
+        assert!(errors.contains("generatedAssets differ") && !errors.contains("PRIVATE"), "{errors}");
 
         crate::files::remove(&d).unwrap();
     }

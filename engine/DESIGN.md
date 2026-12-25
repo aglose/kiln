@@ -62,6 +62,23 @@ featureImpl {
 
 - **Order means something**: libraries count from top to bottom, and what a feature brings stands where its block does, unless the module names the same library itself. Of two libraries with the same class or resource the first wins, as in Gradle.
 
+### Ordered generated assets
+
+An Android module can select files from one source directory and publish the same ordered names as a Java string.
+
+```
+generatedAssets [
+  patches: { sourceDir "patches", fromList { localProperty "selected", otherwise "" } }
+]
+buildConfig [PATCHES: { assetNames "patches" }]
+```
+
+With `selected=b.json, a.json` in the project's root `local.properties`, Kiln copies the two files from the module's `patches/` into `assets/` and sets `BuildConfig.PATCHES` to `"b.json,a.json"`. Use `property` for a Gradle property. An empty selection removes previous copies and gives an empty string. An optional `into` changes the destination folder while the field still contains basenames.
+
+`sourceDir` requires a list of regular filenames. Kiln rejects missing files, links, subpaths, duplicates, empty items, Android-ignored names and `.gz` files that Android would rename. Use ordinary `from` or `fromList` without `sourceDir` for directory copies and filters.
+
+Gradle import sees the current inputs of a verified declarative `Copy` or `Sync`. To use a property, edit the generated XDL and repeat the comparison. The ordered paths and any `BuildConfig` field must match Gradle. Changing the selection makes the comparison stale under strict import. Editing only the file bytes requires a rebuild. An XDL rule cannot authorize a Gradle `doLast` action, even if it declares the same inputs and outputs.
+
 ### Libraries
 
 Repositories are asked in the order of the file. One may have a login and rules:

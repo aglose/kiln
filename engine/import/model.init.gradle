@@ -201,10 +201,14 @@ def inspectAssetCopy = { t ->
       resolved << proj.file(entry)
     } else if (entry instanceof org.gradle.api.file.RegularFile || entry instanceof org.gradle.api.file.Directory) {
       resolved << entry.asFile
+    } else if (entry instanceof org.gradle.api.file.FileTree) {
+      // Flattening a tree loses its relative paths and any matching predicates.
+      return null
     } else if (entry instanceof org.gradle.api.file.FileCollection) {
       def bdeps = attempt { entry.buildDependencies.getDependencies(null) }
       if (bdeps == null || !bdeps.empty) return null
-      resolved.addAll(entry.files.toList().sort { it.path })
+      // Keep Gradle's observed order for comparison with fromList and BuildConfig.
+      resolved.addAll(entry.files)
     } else {
       return null
     }

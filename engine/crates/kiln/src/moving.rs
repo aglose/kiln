@@ -85,7 +85,7 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
         return Err(String::new());
     }
     if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
-    l.lists.insert("import".into(), vec![v, m["gradleInputs"].as_str().unwrap_or("unknown").into()]);
+    l.lists.insert("import".into(), vec![v, comparison_stamp(&p, m["gradleInputs"].as_str().unwrap_or("unknown"))]);
     files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     if how.json {
         out('o', &serde_json::json!({"ok":true, "variant":l.list("import")[0], "gaps":l.list("gaps"), "order":order, "advice":advice}).to_string());
@@ -132,6 +132,37 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
     Ok(crate::engine::hash(parts))
 }
 
+/// Gradle reports resolved Copy inputs, not the property expressions behind them.
+/// Bind the comparison to the ordered selections checked against that model. Only
+/// hash values consumed by asset rules, never the whole local.properties file.
+/// File contents are ordinary build inputs and may change without reimporting.
+fn comparison_stamp(p: &Project, gradle: &str) -> String {
+    if gradle == "unknown" { return gradle.into(); }
+    let mut parts = vec![gradle.to_string()];
+    for m in p.modules.iter().filter(|m| !m.is_synthetic() && crate::instrument::target(m).is_none()) {
+        let Some(a) = &m.android else { continue };
+        // Cover overrides as well. A missing property in an inactive flavor
+        // must not prevent importing a variant that doesn't use it.
+        let groups = std::iter::once(("main", "", &a.generated_assets, a.build_config.as_deref().unwrap_or_default()))
+            .chain(a.flavors.iter().map(|f| ("flavor", f.name.as_str(), &f.generated_assets, f.build_config.as_slice())))
+            .chain(a.build_types.iter().map(|b| ("buildType", b.name.as_str(), &b.generated_assets, b.build_config.as_slice())));
+        for (kind, scope, rules, fields) in groups {
+            for field in fields {
+                if let kiln_xdl::project::ConstantValue::AssetNames(rule) = &field.value {
+                    parts.push(serde_json::json!([m.path, kind, scope, field.name, rule]).to_string());
+                }
+            }
+            for (name, rule) in rules {
+                let sources: Vec<_> = rule.from.iter().map(|s| p.outside.text(s).ok()).collect();
+                let list = rule.from_list.as_ref().map(|s| p.outside.text(s).ok());
+                parts.push(serde_json::json!([m.path, kind, scope, name, rule.source_dir, sources,
+                    rule.from_list.is_some(), list, rule.into, rule.include, rule.exclude, rule.flatten]).to_string());
+            }
+        }
+    }
+    if parts.len() == 1 { gradle.into() } else { crate::engine::hash(parts) }
+}
+
 pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
     import_notes(p, l, v, std::env::var("KILN_STRICT_IMPORT").as_deref() == Ok("1"))
 }
@@ -143,8 +174,8 @@ fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>
     if let [variant, stamp] = l.list("import") {
         if variant != v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
-        else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()))? != *stamp {
-            notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
+        else if comparison_stamp(p, &inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()))?) != *stamp {
+            notes.push("Gradle build files have changed or generated asset inputs differ since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {
         notes.push("kiln.lock has an incomplete Gradle comparison. Run `kiln import` again".into());
@@ -202,6 +233,40 @@ mod tests {
         write("buildSrc/src/main/kotlin/Settings.kt", "val x = 2");
         assert_eq!(import_notes(&p, &l, "release", false).unwrap().len(), 2);
         assert!(import_notes(&p, &l, "demoDebug", true).unwrap_err().contains("build files have changed"));
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn comparison_tracks_ordered_asset_selections_without_recording_local_properties() {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("kiln.xdl", r#"project { name "sample", tools { kotlin "2.3.0" } }"#);
+        write("app/kiln.xdl", r#"androidLibrary {
+          namespace "a.b"
+          compileSdk 36
+          minSdk 24
+          generatedAssets [selected: { sourceDir "items", fromList { localProperty "files", otherwise "" } }]
+        }"#);
+        write("app/items/a", "one");
+        write("app/items/b", "two");
+        write("local.properties", "files=b,a");
+        let read = || kiln_xdl::load(&root, &[]).unwrap();
+        let gradle = inputs(&root, ["app"].into_iter()).unwrap();
+        let mut lock = Lock::default();
+        lock.lists.insert("import".into(), vec!["debug".into(), comparison_stamp(&read(), &gradle)]);
+        assert!(!lock.text().contains("b,a"));
+        let lock = Lock::parse(&lock.text()).unwrap();
+        write("local.properties", "files=b,a\nunrelated=ignored");
+        write("app/items/a", "edited");
+        assert!(import_notes(&read(), &lock, "debug", true).unwrap().is_empty());
+        for value in ["files=a,b", "files=", ""] {
+            write("local.properties", value);
+            let p = read();
+            assert_eq!(import_notes(&p, &lock, "debug", false).unwrap().len(), 1);
+            let err = import_notes(&p, &lock, "debug", true).unwrap_err();
+            assert!(err.contains("generated asset") && !err.contains("a,b"));
+            assert_eq!(comparison_stamp(&p, "unknown"), "unknown");
+        }
         files::remove(&root).unwrap();
     }
 

@@ -409,7 +409,12 @@ record Bundle {
   libraries: Bool?
 }
 
-type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant | GitConstant
+type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant | GitConstant | AssetNames
+
+record AssetNames {
+  /// Name of a generatedAssets rule with sourceDir. Its selected basenames, in order, joined with commas.
+  assetNames: String
+}
 
 type GitField = Symbol where it in [:branch, :revision]
 
@@ -433,6 +438,8 @@ record AssetCopy {
   from: [Text]?
   /// A comma-separated list of source paths, such as from a property or local property. Empty copies nothing.
   fromList: Text?
+  /// Restrict fromList to regular filenames in this module-relative directory. No from or filters.
+  sourceDir: String?
   /// Subfolder inside `assets/` where the copied files are placed. Empty places them at the root of `assets/`.
   into: String = ""
   /// Keep only files matching at least one of these relative glob patterns when copying a folder.
