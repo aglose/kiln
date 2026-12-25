@@ -107,7 +107,7 @@ impl Lock {
     pub fn apps(&self) -> BTreeSet<(String, String)> { self.lists.keys().filter_map(|k| { let p: Vec<&str> = k.split(' ').collect(); (p[0] == "runtime" && p.len() == 3 && !p[1].contains('@')).then(|| (p[1].into(), p[2].into())) }).collect() }
 
     /// Whether it has the libraries of tests, too.
-    pub fn tests(&self) -> bool { self.list("made for").iter().any(|l| l.contains("@test ") || l.contains("@testFixtures ")) }
+    pub fn tests(&self) -> bool { self.list("made for").iter().any(|l| l.contains("@test ")) }
 
     /// The names of what a tool consists of on this system, in order. An empty list means that this project does not have it.
     pub fn parts(&self, tool: &str) -> impl Iterator<Item = &String> { let arch = format!("{}-{}", os(), if std::env::consts::ARCH == "aarch64" { "aarch_64" } else { "x86_64" }); self.list(&format!("tool {tool}")).iter().filter(move |n| n.split(':').nth(3).is_none_or(|c| c == os() || c == arch)) }
@@ -158,8 +158,12 @@ impl Lock {
     pub fn stale(&self, p: &Project) -> Option<String> {
         let l = self.list("made for"); if l.is_empty() { return Some("it does not say what it was made for".into()); } if l[0] != whole(p) { return Some("the versions of the tools, the repositories or the rules for libraries changed".into()); }
         // A build does not mind what there is for tests. For them, all modules with tests must be there.
-        let tests = p.modules.iter().any(|m| m.is_synthetic()); if tests && !self.tests() { return Some("it has no libraries for tests yet".into()); }
-        let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().filter(|l| tests || !l.contains("@test ") && !l.contains("@testFixtures ")).cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
+        let tests = p.modules.iter().any(|m| m.tests.is_some()); if tests && !self.tests() { return Some("it has no libraries for tests yet".into()); }
+        let present: HashSet<&str> = p.modules.iter().map(|m| m.path.as_str()).collect();
+        let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().filter(|l| {
+            let path = l.split(' ').next().unwrap_or("");
+            tests || (!path.ends_with("@test") && (!path.ends_with("@testFixtures") || present.contains(path)))
+        }).cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
         (!bad.is_empty()).then(|| { let l: Vec<&str> = bad.iter().take(5).copied().collect(); format!("the dependencies of {}{} changed", l.join(", "), if bad.len() > 5 { format!(" and {} more", bad.len() - 5) } else { String::new() }) })
     }
 

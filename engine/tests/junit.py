@@ -247,9 +247,13 @@ class CoreSelfTest {
 
     (module / "src/testFixtures/kotlin/kiln/example/greeting").mkdir(parents=True)
     (module / "src/testFixtures/resources").mkdir(parents=True)
+    (module / "src/testFixtures/res/values").mkdir(parents=True)
     build.write_text("""androidLibrary {
   namespace "kiln.example.greeting"
-  testing { fixtures {} }
+  testing {
+    unit { includeAndroidResources true }
+    fixtures { androidResources true }
+  }
   testDependencies {
     fixtures {
       api [{ testFixtures :projects.core }]
@@ -260,11 +264,27 @@ class CoreSelfTest {
   }
 }
 """)
+    (module / "src/testFixtures/res/values/strings.xml").write_text("""<resources>
+  <string name="fixture_greeting">res-v1</string>
+</resources>
+""")
     (module / "src/testFixtures/kotlin/kiln/example/greeting/GreetingFixture.kt").write_text("""package kiln.example.greeting
 import core.CoreFixture
+import kiln.example.greeting.testFixtures.R
 object GreetingFixture {
     fun label(who: String): String = "fixture-v1:${CoreFixture.sample(who)}"
     fun resource(): String = GreetingFixture::class.java.getResource("/greeting-fixture.txt")!!.readText().trim()
+    fun androidResId(): Int = R.string.fixture_greeting
+}
+""")
+    (module / "src/test/kotlin/kiln/example/greeting").mkdir(parents=True, exist_ok=True)
+    (module / "src/test/kotlin/kiln/example/greeting/GreetingFixtureResTest.kt").write_text("""package kiln.example.greeting
+import org.junit.Assert.assertTrue
+import org.junit.Test
+class GreetingFixtureResTest {
+    @Test fun linkedFixtureAndroidResourceHasNonZeroId() {
+        assertTrue(GreetingFixture.androidResId() != 0)
+    }
 }
 """)
     (module / "src/testFixtures/resources/greeting-fixture.txt").write_text("greet-v1\n")
@@ -293,6 +313,7 @@ class AppFixtureTest {
         assertEquals("fixture-v1:core-fixture:app", GreetingFixture.label("app"))
         assertEquals("greet-v1", GreetingFixture.resource())
         assertEquals("core-v1", CoreFixture.resourceText())
+        assertEquals(0, GreetingFixture.androidResId())
         assertTrue(CoreFixture.matches("a", "a"))
     }
 }
@@ -301,7 +322,7 @@ class AppFixtureTest {
     tf1 = run()
     by_mod = {m["module"]: m for m in tf1["modules"]}
     assert set(by_mod) == {":app", ":core", ":greeting"}, by_mod
-    assert by_mod[":app"]["passed"] == 1 and by_mod[":core"]["passed"] == 1 and by_mod[":greeting"]["passed"] == 2
+    assert by_mod[":app"]["passed"] == 1 and by_mod[":core"]["passed"] == 1 and by_mod[":greeting"]["passed"] == 3
     assert all(not m["same"] for m in tf1["modules"])
 
     # Repeat run with no changes must hit cache for all modules.
@@ -326,7 +347,7 @@ class AppFixtureTest {
         (app / "src/test/kotlin/kiln/example/AppFixtureTest.kt").read_text().replace("fixture-v1", "fixture-v2")
     )
     tf4 = run()
-    assert tf4["passed"] == 4, tf4
+    assert tf4["passed"] == 5, tf4
 
     # Editing a transitive JVM testFixtures signature (ABI change) must propagate cleanly.
     (core / "src/testFixtures/kotlin/core/CoreFixture.kt").write_text(
@@ -340,14 +361,14 @@ class AppFixtureTest {
             'assertTrue(CoreFixture.matches("a", "a"))\n        assertEquals(42, CoreFixture.extra())'
         )
     )
-    assert run()["passed"] == 4
+    assert run()["passed"] == 5
 
     # Clean vs incremental byte-for-byte parity across testFixtures and dependent test classes.
     clean = Path(directory) / "clean"
     shutil.copytree(root, clean, ignore=shutil.ignore_patterns(".kiln"))
     clean_res = subprocess.run(["kiln", "test", "--json", "--once"], cwd=clean, stdout=subprocess.PIPE, text=True)
     clean_report = json.loads(clean_res.stdout)
-    assert clean_res.returncode == 0 and clean_report["ok"] and clean_report["passed"] == 4, clean_report
+    assert clean_res.returncode == 0 and clean_report["ok"] and clean_report["passed"] == 5, clean_report
 
     def class_bytes(base, sub):
         folder = base / ".kiln/debug" / sub
