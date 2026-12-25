@@ -180,6 +180,17 @@ python3 tests/ksp_edits.py --files 6 --rounds 1 --check-steps
 python3 tests/ksp_edits.py --files 6 --custom
 ```
 
+For Kotlin, Kiln builds the ordered list of snapshots only after deciding to compile. It indexes project snapshots by path once per compilation. The warm server also keeps up to 16 MiB of class descriptions from the application's last Kotlin output. A class can reuse its description only when its complete content hash matches. Kotlin still computes its own ABI snapshot.
+
+For a Metro application the server can undo the last Kotlin compilation. It keeps the two most recent results in memory, with a 64 MiB budget per result. Each includes the classes, Kotlin's incremental caches and the names looked up by the compiler. A restore requires the same source paths and bytes, ordered class path and dependency contents, tools and options. Extra Kotlin arguments or Compose reports or metrics disable this optimization. A clean build, a changed lock or a source that moved during the build clears the history.
+
+To time a six-module Metro app, use the same JDK, SDK and release binary setup as above. The first command works on both binaries. The second checks undo, redo, missing cache files and a changed dependency with an unchanged ABI. Both compare classes, class descriptions, ABI snapshots and the unsigned APK with a clean build after every edit.
+
+```sh
+python3 tests/metro_edits.py --files 120 --rounds 3
+python3 tests/metro_edits.py --files 8 --rounds 1 --check-steps
+```
+
 A snapshot file is named after its content, because Kotlin remembers such files by name.
 
 ## Measured

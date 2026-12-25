@@ -286,8 +286,7 @@ impl Engine {
         // One toolchain for all: the compiler gets its plugins from the same loader, and each module only turns on its own.
         q.0.retain(|x| x.0 != "plugin"); let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
         let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).cloned().chain([c.key.clone(), self.tool_sum("kotlin")]));
-        let snaps: Vec<String> = c.jars.iter().map(|j| match c.saw.iter().position(|x| self.at_of(&x.0) == *j) { Some(i) => Ok(c.saw[i].1.snap.clone()), None => self.library_snapshot(j).map(|p| s(&p)) }).collect::<Res<_>>()?;
-        let mut r = Rec { key, files, saw: c.saw.clone(), compiled: snaps, ..Default::default() }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        let mut r = Rec { key, files, saw: c.saw, ..Default::default() }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
         let (mut modified, mut removed) = (vec![], vec![]);
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
@@ -297,16 +296,51 @@ impl Engine {
                 if !self.names(&m.path).any(ns) { r.compiled = o.compiled.clone(); self.done(&step, r); return Ok(()); }
             }
         } else { self.forget(&step)?; for d in ["kotlin", "ic", "names"] { remove(&at.join(d))?; } }
+        // Only an actual compile needs the ordered snapshots. Avoid rebuilding
+        // paths for every pair of jars and project outputs on a large class path.
+        let mut project = BTreeMap::new();
+        for (id, version) in &r.saw {
+            project.entry(self.at_of(id)).or_insert(&version.snap);
+        }
+        for jar in &c.jars {
+            r.compiled.push(match project.get(jar) {
+                Some(snap) => (*snap).clone(),
+                None => s(&self.library_snapshot(jar)?),
+            });
+        }
         self.begin(&step)?;
-        let why = self.why(old.as_ref(), &r); let t = Instant::now(); let same = old.as_ref().is_some_and(|o| o.compiled == r.compiled);
+        let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); let same = old.as_ref().is_some_and(|o| o.compiled == r.compiled);
         let mut q = Msg([("step".to_string(), "kotlin".to_string())].into_iter().chain(q.0).collect());
         for (k, l) in [("plugin", &own), ("plugin-option", &po), ("arg", &a), ("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
         q = q.with("out", s(&out)).with("ic", s(&at.join("ic"))).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if old.is_some() { "known" } else { "unknown" }).with("libs-same", same.to_string());
+        // Restrict history to the server's Metro application. Extra compiler
+        // arguments and Compose reports can read or write files outside this step.
+        let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
+            && m.path == self.app && m.kind == ModuleKind::AndroidApplication
+            && m.features.metro.is_some() && m.kotlin.arguments.is_empty()
+            && !po.iter().any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
+        let key = remember.then(|| crate::kotlin_history::key(&r, &q));
         // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
-        fs::create_dir_all(&at).map_err(err(&at))?; fs::write(&busy, b"").map_err(err(&busy))?; let e = self.call(q); self.new_names(&m.path);
-        if e.is_ok() || self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; } e?;
-        self.look(&step, &out, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+        fs::create_dir_all(&at).map_err(err(&at))?;
+        fs::write(&busy, b"").map_err(err(&busy))?;
+        let restored = if let Some(key) = key.as_ref().filter(|_| old.is_some()) {
+            self.kotlin_history.lock().unwrap().restore(&at, key)?
+        } else { false };
+        if restored {
+            why = "restored previous Kotlin outputs".into();
+        } else {
+            let e = self.call(q);
+            if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
+            e?;
+        }
+        self.new_names(&m.path);
+        self.look(&step, &out, &self.kotlin_tools()?)?;
+        remove(&busy)?;
+        if let Some(key) = key.filter(|_| !restored) {
+            self.kotlin_history.lock().unwrap().remember(&at, key);
+        }
+        self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     fn at_of(&self, id: &str) -> PathBuf { let (m, p) = id.split_once(' ').unwrap(); self.at(m).join(p) }
 
