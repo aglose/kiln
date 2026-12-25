@@ -252,7 +252,7 @@ fn collect_pom_deps(e: &Engine, m: &Module) -> Result<Vec<PomDep>, String> {
         let scope = match d.bucket {
             Bucket::Api => "compile",
             Bucket::Implementation | Bucket::RuntimeOnly => "runtime",
-            Bucket::CompileOnly | Bucket::CompileOnlyApi | Bucket::Ksp | Bucket::AnnotationProcessor => continue,
+            Bucket::CompileOnly | Bucket::CompileOnlyApi | Bucket::Ksp | Bucket::Kapt | Bucket::AnnotationProcessor => continue,
         };
         let mut exclusions: Vec<(String, String)> = if !d.transitive {
             vec![("*".into(), "*".into())]

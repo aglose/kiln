@@ -83,7 +83,7 @@ impl Engine {
         if let Some(a) = &m.android { let sdk = self.sdk(a.compile_sdk)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
         own(&mut c, m, &["R.jar"]);
         for n in self.libs(kind, m) {
-            k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac"]); continue; }
+            k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac", "kapt/classes"]); continue; }
             k.push(self.sum(n)); let l = self.library(n)?; let r = self.library_r(n, &l)?; for f in l.0.iter().chain(&r) { c.libs.push(f.clone()); c.jars.push(f.clone()); }
         }
         c.key = hash(k); Ok(c)
@@ -118,6 +118,12 @@ impl Engine {
         for f in list(&at.join("java"), &|_| true) { if Some(&f) != own.as_ref() { remove(&f)?; } }
         let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !m.features.aidl { gone.push(("aidl", at.join("aidl"))); } if !self.has_ksp(m) { gone.extend(["ksp", "ksp-previous", "ksp-saving"].map(|d| ("ksp", self.at(&m.path).join(d)))); }
         if m.features.hilt.is_none() && (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
+        if !self.has_kapt(m) && (self.at(&m.path).join("kapt").exists() || self.ver(&format!("{} kapt/classes", m.path)).is_some()) {
+            self.forget(&format!("{} kapt", m.path))?;
+            let d = self.at(&m.path).join("kapt");
+            remove(&d)?;
+            self.look(&format!("{} kapt/classes", m.path), &d.join("classes"), &Msg::default())?;
+        }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
             let roots = self.folders(m, "proto"); let files: Vec<PathBuf> = roots.iter().flat_map(|r| list(r, &|n| n.ends_with(".proto"))).collect(); let h = self.hashed(&files, |f| self.content(f))?; let (j, k) = (at.join("proto-java"), at.join("proto-kotlin"));
@@ -235,7 +241,7 @@ impl Engine {
         for n in self.libs(kind, m) {
             if !n.starts_with(':') {
                 k.push(self.sum(n));
-                if kind == "apt" || n.starts_with("./") {
+                if matches!(kind, "apt" | "kapt") || n.starts_with("./") {
                     f.extend(self.library(n)?.0.iter().cloned());
                 } else {
                     f.extend(self.lock.files(n, &self.store)?);
@@ -331,11 +337,9 @@ impl Engine {
 
     pub fn own(&self, m: &Module, parts: &[&str]) -> Res<Vec<std::sync::Arc<crate::engine::Classes>>> { parts.iter().filter_map(|p| self.ver(&format!("{} {p}", m.path))).map(|v| self.classes(&v)).collect() }
 
-    pub fn kotlin(&self, m: &Module) -> Res {
-        let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin"); let c = self.class_path(m, "compile")?;
-        let mut src = self.written(m); for d in [at.join("generated"), at.join("ksp")] { src.extend(list(&d, &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
-        if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if self.ver(&format!("{} kotlin", m.path)).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
-        let files = self.hashed(&src, |f| self.content(f))?; let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
+    /// Both the stub and ordinary compilation need the same language, friends and plugins.
+    fn kotlin_args(&self, m: &Module, at: &Path, step: &str) -> Res<(Msg, String)> {
+        let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
         if m.android.is_some() { a.push("-no-jdk".into()); } else { a.extend(["-jdk-home".into(), s(&self.java)]); }
         // The Android plugin adds these two by itself.
@@ -357,7 +361,84 @@ impl Engine {
         if let Some(x) = &m.features.metro { own.extend(plugins("metro")?); po.extend(x.told().map(|(k, v)| format!("{}:{k}={v}", Metro::PLUGIN))); a.extend(Metro::order()); }
         // One toolchain for all: the compiler gets its plugins from the same loader, and each module only turns on its own.
         q.0.retain(|x| x.0 != "plugin"); let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
-        let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).cloned().chain([c.key.clone(), self.tool_sum("kotlin")]));
+        let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).cloned().chain([self.tool_sum("kotlin")]));
+        q = q.with("step", step);
+        for (key, values) in [("plugin", own), ("plugin-option", po), ("arg", a)] {
+            q = q.all(key, values.iter().map(String::as_str));
+        }
+        Ok((q, key))
+    }
+
+    pub fn has_kapt(&self, m: &Module) -> bool { !self.libs("kapt", m).is_empty() }
+
+    fn before_kapt(&self, m: &Module) -> Vec<PathBuf> {
+        let mut src = self.written(m);
+        for dir in ["generated", "ksp"] {
+            src.extend(list(&self.at(&m.path).join(dir), &|n| n.ends_with(".kt") || n.ends_with(".java")));
+        }
+        src
+    }
+
+    /// Processors can inspect every source and every class. Only a complete, intact run
+    /// with identical inputs can be reused, even for implementation-only changes.
+    pub fn kapt(&self, m: &Module) -> Res {
+        let step = format!("{} kapt", m.path);
+        let at = self.at(&m.path);
+        let out = at.join("kapt");
+        let options = m.kotlin.kapt.clone().unwrap_or_default();
+        let src = self.before_kapt(m);
+        let c = self.class_path(m, "compile")?;
+        let (processors, sums) = self.processor_classpath(m, "kapt")?;
+        let (tools, compiler) = self.kotlin_args(m, &at, "kapt")?;
+        let mut q = tools.with("kapt-dir", s(&out)).with("correct-errors", options.correct_error_types.to_string());
+        for f in self.tool("kapt")? { q = q.with("plugin", s(&f)); }
+        for arg in self.java_args(m) { q = q.with("javac-arg", arg); }
+        for (key, value) in options.arguments { q = q.with("option", format!("{key}={value}")); }
+        for f in processors { q = q.with("processor", s(&f)); }
+        for f in c.jars { q = q.with("lib", s(&f)); }
+        for f in &src { q = q.with("source", s(f)); }
+        let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).chain(sums)
+            .chain([c.key, compiler, self.tool_sum("kapt")]));
+        let mut r = Rec { key, files: self.hashed(&src, |f| self.content(f))?, saw: c.saw, ..Default::default() };
+        let digest = || -> Res<String> {
+            Ok(hash(self.hashes.tree(&out)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])))
+        };
+        let old = self.rec(&step);
+        let previous = old.as_ref().filter(|o| o.key == r.key);
+        if let Some(o) = previous.filter(|o| options.use_build_cache && o.files == r.files && o.saw == r.saw) {
+            if out.join("classes").is_dir() && o.gives == [digest()?] { return Ok(()); }
+        }
+        let t = Instant::now();
+        self.forget(&step)?;
+        remove(&out)?;
+        self.call(q)?;
+        self.look(&format!("{step}/classes"), &out.join("classes"), &self.kotlin_tools()?)?;
+        r.gives.push(digest()?);
+        let why = if !options.use_build_cache { "kapt cache disabled".into() }
+            else if previous.is_some_and(|o| o.saw == r.saw && o.files == r.files) { "generated files changed".into() }
+            else { self.why(previous, &r) };
+        self.worked(&step, t, why);
+        self.done(&step, r);
+        Ok(())
+    }
+
+    fn kapt_classes(&self, m: &Module, c: &mut Path_) {
+        let id = format!("{} kapt/classes", m.path);
+        if let Some(version) = self.ver(&id) {
+            c.jars.push(self.at(&m.path).join("kapt/classes"));
+            c.saw.push((id, version));
+        }
+    }
+
+    pub fn kotlin(&self, m: &Module) -> Res {
+        let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin"); let mut c = self.class_path(m, "compile")?;
+        self.kapt_classes(m, &mut c);
+        let mut src = self.before_kapt(m);
+        for d in ["kapt/java", "kapt/kotlin"] { src.extend(list(&at.join(d), &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
+        if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if self.ver(&format!("{} kotlin", m.path)).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
+        let files = self.hashed(&src, |f| self.content(f))?;
+        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin")?;
+        let key = hash([compiler, c.key.clone()]);
         let mut r = Rec { key, files, saw: c.saw, ..Default::default() }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
         let (mut modified, mut removed) = (vec![], vec![]);
         if let Some(o) = &old {
@@ -382,8 +463,7 @@ impl Engine {
         }
         self.begin(&step)?;
         let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); let same = old.as_ref().is_some_and(|o| o.compiled == r.compiled);
-        let mut q = Msg([("step".to_string(), "kotlin".to_string())].into_iter().chain(q.0).collect());
-        for (k, l) in [("plugin", &own), ("plugin-option", &po), ("arg", &a), ("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
+        for (k, l) in [("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
         q = q.with("out", s(&out)).with("ic", s(&at.join("ic"))).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if old.is_some() { "known" } else { "unknown" }).with("libs-same", same.to_string());
         // Restrict history to the server's Metro application. Extra compiler
@@ -391,7 +471,7 @@ impl Engine {
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && m.path == self.app && m.kind == ModuleKind::AndroidApplication
             && m.features.metro.is_some() && m.kotlin.arguments.is_empty()
-            && !po.iter().any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
+            && !q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
         let key = remember.then(|| crate::kotlin_history::key(&r, &q));
         // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
         fs::create_dir_all(&at).map_err(err(&at))?;
@@ -418,13 +498,14 @@ impl Engine {
 
     pub fn javac(&self, m: &Module) -> Res {
         let step = format!("{} javac", m.path); let at = self.at(&m.path); let out = at.join("javac"); let apt_gen = at.join("apt-generated"); let is_java = |f: &PathBuf| f.extension().is_some_and(|e| e == "java");
-        let hand: Vec<PathBuf> = self.written(m).into_iter().filter(is_java).collect(); let mut src = hand.clone(); for d in [at.join("generated"), at.join("ksp")] { src.extend(list(&d, &|n| n.ends_with(".java"))); }
+        let hand: Vec<PathBuf> = self.written(m).into_iter().filter(is_java).collect(); let mut src = hand.clone(); for d in [at.join("generated"), at.join("ksp"), at.join("kapt/java"), at.join("kapt/kotlin")] { src.extend(list(&d, &|n| n.ends_with(".java"))); }
         if src.is_empty() {
             if apt_gen.exists() { remove(&apt_gen)?; }
             if self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; }
             return Ok(());
         }
         let mut c = self.class_path(m, "compile")?; let id = format!("{} kotlin", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join("kotlin")); c.saw.push((id, v)); }
+        self.kapt_classes(m, &mut c);
         let (apt, apt_sums) = self.apt_processors(m)?;
         let mut a = self.java_args(m);
         if !apt.is_empty() {
@@ -477,7 +558,7 @@ impl Engine {
     }
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
-    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
+    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac", "kapt/classes"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
 }
 
 /// A class path in order.

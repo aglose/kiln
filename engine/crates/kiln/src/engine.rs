@@ -108,7 +108,7 @@ impl Engine {
     }
 
     /// False if the compilers have ended, or if the project now wants others.
-    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("d8") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
+    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("kapt") && same("d8") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
 
     pub fn rec(&self, step: &str) -> Option<Rec> { self.saved.lock().unwrap().steps.get(step).cloned() }
     pub fn done(&self, step: &str, r: Rec) { self.saved.lock().unwrap().steps.insert(step.into(), r); }
@@ -219,6 +219,11 @@ impl Engine {
             default_heap(modules, machine_memory()).into()
         }); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
+        if !self.lock.list("tool kapt").is_empty() {
+            for part in ["api", "code", "comp", "file", "jvm", "main", "model", "parser", "processing", "tree", "util"] {
+                o.push(format!("--add-opens=jdk.compiler/com.sun.tools.javac.{part}=ALL-UNNAMED"));
+            }
+        }
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         // Java's thorough compiler pays off when the next build finds its work done. In a process for one build it does not: without it a clean

@@ -773,3 +773,47 @@ fn root_module_and_library_only_models_round_trip() {
     let unexplained: Vec<_> = lines.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
     assert!(unexplained.is_empty(), "{unexplained:#?}");
 }
+
+#[test]
+fn kapt_scopes_and_options_round_trip_without_disclosing_argument_values() {
+    use kiln_xdl::project::{Bucket, Scope};
+    let mut lib = library(":sample", &["org.jetbrains.kotlin.gradle.internal.Kapt3GradleSubplugin"], &[
+        ("kapt", json!({"lib": "g:all:1"})),
+        ("kaptDemo", json!({"lib": "g:demo:1"})),
+        ("kaptDebug", json!({"lib": "g:debug:1"})),
+        ("kaptDemoDebug", json!({"lib": "g:variant:1"})),
+        ("kaptTest", json!({"lib": "g:tests:1"})),
+        ("kaptTestDemoDebug", json!({"lib": "g:unitVariant:1"})),
+    ], false);
+    lib["kaptOptions"] = json!({"correctErrorTypes":true, "useBuildCache":false, "arguments":{"sample.key":"PRIVATE=x,y"}});
+    let mut model = json!({"name":"sample", "root":"/p", "variant":"demoDebug", "modules":[lib]});
+    let done = convert(&model, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let sources = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&sources).project().unwrap();
+    let m = p.module(":sample").unwrap();
+    let configs = |m: &kiln_xdl::project::Module, variant: &str| {
+        let v = m.variants().into_iter().find(|v| v.name == variant).unwrap();
+        let mut names: Vec<_> = m.dependencies_in(Scope::Main, &v).filter(|d| d.bucket == Bucket::Kapt)
+            .map(|d| d.configuration()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(configs(m, "prodRelease"), ["kapt"]);
+    assert_eq!(configs(m, "demoDebug"), ["kapt", "kaptDebug", "kaptDemo", "kaptDemoDebug"]);
+    assert_eq!(configs(&m.unit_tests(), "demoDebug"),
+        ["kapt", "kaptDebug", "kaptDemo", "kaptDemoDebug", "kaptTest", "kaptTestDemoDebug"]);
+    let mut agp = m.clone();
+    agp.testing.separate_kapt = true;
+    assert_eq!(configs(&agp.unit_tests(), "demoDebug"), ["kaptTest", "kaptTestDemoDebug"]);
+    let opts = m.kotlin.kapt.as_ref().unwrap();
+    assert!(opts.correct_error_types && !opts.use_build_cache);
+    assert_eq!(opts.arguments["sample.key"], "PRIVATE=x,y");
+    let differences = |model: &Value| compare(model, &p).into_iter()
+        .filter(|l| !l.same() && l.what.starts_with("kapt")).collect::<Vec<_>>();
+    assert!(differences(&model).is_empty());
+    model["modules"][0]["kaptOptions"]["arguments"]["sample.key"] = json!("PRIVATE!");
+    let differences = differences(&model);
+    assert_eq!(differences.len(), 1);
+    assert!(!format!("{differences:?}").contains("PRIVATE"));
+}

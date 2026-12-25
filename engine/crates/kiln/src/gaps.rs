@@ -76,6 +76,7 @@ fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String>
             "SerializationGradleSubplugin" => "org.jetbrains.kotlinx.serialization.gradle",
             "ParcelizeSubplugin" => "org.jetbrains.kotlin.gradle.internal",
             "MetroGradleSubplugin" => "dev.zacsweers.metro.gradle",
+            "Kapt3GradleSubplugin" => "org.jetbrains.kotlin.gradle.internal",
             "KspGradleSubplugin" => "com.google.devtools.ksp.gradle",
             "ScriptingKotlinGradleSubplugin" | "ScriptingGradleSubplugin" => "org.jetbrains.kotlin.gradle.scripting.internal",
             _ => continue,
@@ -202,6 +203,8 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
         || d.starts_with(generated.join("data_binding_base_class_source_out")) && m.features.view_binding.is_some()
         || d.starts_with(generated.join("aidl_source_output_dir")) && m.features.aidl
+        || ["source/kapt", "source/kaptKotlin"].iter().any(|dir| d.starts_with(generated.join(dir)))
+            && x["kaptOptions"].is_object()
         || d.starts_with(generated.join("ksp")) && x["processors"].as_array().is_some_and(|l| !l.is_empty())
         || (d.starts_with(generated.join("ap_generated_sources")) || d.starts_with(generated.join("sources/annotationProcessor")))
             && m.dependencies.iter().any(|d| d.bucket == kiln_xdl::project::Bucket::AnnotationProcessor)
@@ -255,7 +258,22 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         out.push("unsupported dependency artifact selection".into());
     }
     let declared = |n: &dyn Fn(&str) -> bool| x["declared"].as_object().into_iter().flatten().any(|(c, l)| n(c) && l.as_array().is_some_and(|l| !l.is_empty()));
-    if declared(&|c| c == "kapt" || c.starts_with("kapt")) { out.push("kapt is not supported; many generators have a version for KSP".into()); }
+    if declared(&|c| c.starts_with("kapt")) || x["kaptOptions"].is_object() ||
+        words(&x["plugins"]).iter().any(|n| n.ends_with(".Kapt3GradleSubplugin") || n.ends_with(".AndroidKaptPlugin")) {
+        let opts = &x["kaptOptions"];
+        if !opts["arguments"].is_object() || !opts["correctErrorTypes"].is_boolean() || !opts["useBuildCache"].is_boolean()
+            || !x["kapt"].is_array() || (x["testCompile"].is_array() && !x["testKapt"].is_array()) {
+            out.push("Gradle did not supply the kapt processor path and options".into());
+        } else if !x["unsupportedKapt"].as_array().is_some_and(Vec::is_empty)
+            || opts.as_object().is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "arguments" | "correctErrorTypes" | "useBuildCache"))) {
+            let reason = if words(&x["unsupportedKapt"]).contains(&"javacOptions") { "custom javacOptions" }
+                else { "options or task overrides" };
+            out.push(format!("unsupported kapt {reason}"));
+        }
+        if declared(&|c| c.ends_with("AnnotationProcessor") || c == "annotationProcessor") {
+            out.push("kapt changes how Gradle runs annotationProcessor dependencies".into());
+        }
+    }
     let Some(k) = &m.android else { return }; for f in ["dataBinding", "renderScript", "prefabPublishing", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     let abi_split_modeled = a["splits"]["abi"].is_object();
@@ -379,7 +397,7 @@ struct CompilerJars<'a> {
 }
 
 impl CompilerJars<'_> {
-    fn supported(&mut self, paths: &Value, features: &Features, kotlin: &str) -> bool {
+    fn supported(&mut self, paths: &Value, features: &Features, kotlin: &str, kapt: bool) -> bool {
         let Some(paths) = paths.as_array() else { return false };
         let mut enabled = BTreeSet::new();
         for path in paths {
@@ -391,7 +409,8 @@ impl CompilerJars<'_> {
             let Some(tool) = self.known[path] else { return false };
             if tool != "support" && !enabled.insert(tool) { return false; }
         }
-        enabled.contains("compose") == features.compose.is_some() &&
+        enabled.contains("kapt") == kapt &&
+            enabled.contains("compose") == features.compose.is_some() &&
             enabled.contains("serialization") == features.kotlin_serialization &&
             enabled.contains("parcelize") == features.parcelize &&
             enabled.contains("metro") == features.metro.is_some()
@@ -424,7 +443,7 @@ impl CompilerJars<'_> {
                 "kotlin-script-runtime" | "kotlin-daemon-embeddable" | "kotlin-compiler-embeddable" | "kotlin-build-tools-api") |
             ("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm") | ("org.jetbrains", "annotations") |
             ("com.google.devtools.ksp", "symbol-processing-api") => {}
-            ("org.jetbrains.kotlin", "kotlin-scripting-compiler-embeddable" | "kotlin-scripting-compiler-impl-embeddable" |
+            ("org.jetbrains.kotlin", "kotlin-annotation-processing-gradle" | "kotlin-scripting-compiler-embeddable" | "kotlin-scripting-compiler-impl-embeddable" |
                 "kotlin-scripting-jvm" | "kotlin-scripting-common") if *version == kotlin => {}
             _ => return None,
         }
@@ -433,9 +452,18 @@ impl CompilerJars<'_> {
             if !entries.iter().any(|e| e.file == name && e.sum == sum) { return None; }
         }
         let archive = kiln_android::zip::Archive::open(jar).ok()?;
+        let kapt = *artifact == "kotlin-annotation-processing-gradle";
+        let mut providers = BTreeSet::new();
         for e in &archive.entries {
             let Some(service) = e.name.strip_prefix("META-INF/services/org.jetbrains.kotlin.compiler.plugin.") else { continue };
-            if *artifact != "kotlin-scripting-compiler-embeddable" || e.size > 4096 { return None; }
+            if e.size > 4096 { return None; }
+            if kapt {
+                if !matches!(service, "CommandLineProcessor" | "CompilerPluginRegistrar" | "ComponentRegistrar") || !providers.insert(service) { return None; }
+                let contents = String::from_utf8(archive.read(e).ok()?).ok()?;
+                if contents.trim() != format!("org.jetbrains.kotlin.kapt.Kapt{service}") { return None; }
+                continue;
+            }
+            if *artifact != "kotlin-scripting-compiler-embeddable" { return None; }
             let provider = match service {
                 "CommandLineProcessor" => "ScriptingCommandLineProcessor",
                 "CompilerPluginRegistrar" => "ScriptingK2CompilerPluginRegistrar",
@@ -444,6 +472,10 @@ impl CompilerJars<'_> {
             };
             let contents = String::from_utf8(archive.read(e).ok()?).ok()?;
             if contents.trim() != format!("org.jetbrains.kotlin.scripting.compiler.plugin.{provider}") { return None; }
+        }
+        if kapt {
+            // Kotlin 2.3 also registered the old ComponentRegistrar. 2.4 removed it.
+            return (providers.contains("CommandLineProcessor") && providers.contains("CompilerPluginRegistrar")).then_some("kapt");
         }
         Some("support")
     }
@@ -473,7 +505,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
     }
     check("Java release", !java["release"].is_null());
     let java_args = words(&java["args"]);
-    check("Java compiler arguments", java_args.iter().any(|a| !(m.android.is_some() && *a == "-XDstringConcat=inline") && !a.starts_with("-A")));
+    check("Java compiler arguments", java_args.iter().any(|a| !(m.android.is_some() && *a == "-XDstringConcat=inline") && !a.starts_with("-A") && !(*a == "-proc:none" && x["kaptOptions"].is_object())));
     let java_opts: BTreeMap<&str, &str> = java_args.iter()
         .filter_map(|a| a.strip_prefix("-A"))
         .filter(|rest| !rest.is_empty())
@@ -500,7 +532,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         }
     }
     if let Some(paths) = kt.get("pluginJars") {
-        check("Kotlin compiler plugins", !jars.supported(paths, &m.features, &p.kotlin_version));
+        check("Kotlin compiler plugins", !jars.supported(paths, &m.features, &p.kotlin_version, x["kaptOptions"].is_object()));
     }
     check("Kotlin compiler plugins", words(&kt["free"]).iter().any(|arg|
         *arg == "-Xplugin" || arg.starts_with("-Xplugin=") || *arg == "-Xcompiler-plugin" || arg.starts_with("-Xcompiler-plugin=")));
@@ -560,6 +592,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
     check("unit test JVM environment constraints", x["unsupportedTestEnvironment"] == true ||
         x["testEnvironments"].as_object().map_or(0, |e| e.len()) != t.jvm_environments.len() ||
         t.jvm_environments.iter().any(|(k,v)| x["testEnvironments"][k] != *v));
+    check("unit test kapt inheritance", x["separateTestKapt"].as_bool().is_some_and(|b| b != t.separate_kapt));
     check("unit test KSP inheritance", x["separateTestKsp"].as_bool().is_some_and(|b| b != t.separate_ksp));
     if run.is_object() {
         for (field, patterns) in [
@@ -714,12 +747,12 @@ mod tests {
         let mut jars = CompilerJars { lock: &lock, cache: dir.join("cache"), known: BTreeMap::new() };
         let features = Features { parcelize: true, ..Features::default() };
         let paths = serde_json::json!([jar]);
-        assert!(jars.supported(&paths, &features, "2.4.21"));
-        assert!(!jars.supported(&paths, &Features::default(), "2.4.21"));
-        assert!(!jars.supported(&serde_json::json!([]), &features, "2.4.21"));
+        assert!(jars.supported(&paths, &features, "2.4.21", false));
+        assert!(!jars.supported(&paths, &Features::default(), "2.4.21", false));
+        assert!(!jars.supported(&serde_json::json!([]), &features, "2.4.21", false));
         let other = dir.join("custom").join(name);
         files::write(&other, &bytes(2)).unwrap();
-        assert!(!jars.supported(&serde_json::json!([other]), &features, "2.4.21"));
+        assert!(!jars.supported(&serde_json::json!([other]), &features, "2.4.21", false));
 
         let support = jars.cache.join("org.jetbrains/annotations/13.0/hash/annotations-13.0.jar");
         files::write(&support, &kiln_android::zip::stored(&[]).unwrap()).unwrap();
@@ -1137,33 +1170,6 @@ mod tests {
     }
 
     #[test]
-    fn aidl_and_java_apt_are_verified_while_kapt_stays_blocked() {
-        // AIDL mismatch is reported; matching aidl {} and generated aidl_source_output_dir pass cleanly.
-        let aidl_model = r#"{"android":{"features":{"aidl":true}},"variantSources":{"java":["ROOT/app/build/generated/aidl_source_output_dir/debug/out"]}}"#;
-        let g = gaps(aidl_model);
-        assert!(g.iter().any(|x| x.contains("aidl is on in only one")), "{g:?}");
-        assert!(g.iter().any(|x| x.contains("aidl_source_output_dir")), "{g:?}");
-        assert!(gaps_with(aidl_model, "aidl {}").is_empty(), "{:?}", gaps_with(aidl_model, "aidl {}"));
-
-        // Java annotationProcessor and testAnnotationProcessor are not blocked, generated ap dirs are accepted,
-        // and -A options are checked without leaking private values.
-        let apt_model = r#"{"declared":{"annotationProcessor":[{"lib":"com.example:p:1"}],"testAnnotationProcessor":[{"lib":"com.example:tp:1"}]},"variantSources":{"java":["ROOT/app/build/generated/ap_generated_sources/debug/out"]},"tasks":{"java":{"args":["-XDstringConcat=inline","-Amy.opt=PRIVATE"]}}}"#;
-        let apt_xdl = r#"dependencies { annotationProcessor ["com.example:p:1"] } testDependencies { unit { annotationProcessor ["com.example:tp:1"] } }"#;
-        let g = gaps_with(apt_model, apt_xdl);
-        assert_eq!(g.len(), 1, "{g:?}");
-        assert!(g[0].contains("Java annotation processor options") && !g[0].contains("PRIVATE"), "{g:?}");
-        let apt_with_opts = format!(r#"{apt_xdl} processorOptions ["my.opt": "PRIVATE"]"#);
-        assert!(gaps_with(apt_model, &apt_with_opts).is_empty(), "{:?}", gaps_with(apt_model, &apt_with_opts));
-
-        // kapt (main and test) remains strictly blocked and named.
-        for cfg in ["kapt", "kaptDebug", "kaptTest"] {
-            let m = format!(r#"{{"declared":{{"{cfg}":[{{"lib":"com.example:k:1"}}]}}}}"#);
-            let g = gaps(&m);
-            assert!(g.iter().any(|x| x.contains("kapt is not supported")), "{cfg}: {g:?}");
-        }
-    }
-
-    #[test]
     fn standalone_android_test_release_with_standard_debug_key_matches_and_rejects_mismatched_alias() {
         let d = std::env::temp_dir().join(format!("kiln-gaps-bench-{}", crate::files::unique()));
         let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
@@ -1207,5 +1213,52 @@ mod tests {
         let bad = find(&make_model("releaseKey"), &p, &Lock::default()).0;
         assert!(bad.iter().any(|x| x.contains("signing key alias differs or cannot be read")), "{bad:?}");
         crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn kapt_import_requires_verified_options_and_test_path() {
+        let mut model = serde_json::json!({
+            "kaptOptions": {"arguments":{"a.b":"PRIVATE"}, "correctErrorTypes":true, "useBuildCache":true},
+            "unsupportedKapt":[], "kapt":[], "testKapt":[], "testCompile":[],
+            "tasks":{"java":{"args":["-proc:none"]}},
+            "variantSources":{"java":["ROOT/app/build/generated/source/kapt/debug"]}
+        });
+        let xdl = r#"kotlin { kapt { arguments ["a.b": "PRIVATE"], correctErrorTypes true } }"#;
+        assert!(gaps_with(&model.to_string(), xdl).is_empty());
+        model["unsupportedKapt"] = serde_json::json!(["javacOptions"]);
+        model["testKapt"] = Value::Null;
+        let errors = gaps_with(&model.to_string(), xdl);
+        assert!(errors.iter().any(|s| s.contains("kapt processor path")));
+        model["testKapt"] = serde_json::json!([]);
+        let errors = gaps_with(&model.to_string(), xdl);
+        assert!(errors.iter().any(|s| s.contains("javacOptions")));
+        assert!(!format!("{errors:?}").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn aidl_and_java_apt_are_verified_and_incomplete_kapt_models_fail_closed() {
+        // AIDL mismatch is reported; matching aidl {} and generated aidl_source_output_dir pass cleanly.
+        let aidl_model = r#"{"android":{"features":{"aidl":true}},"variantSources":{"java":["ROOT/app/build/generated/aidl_source_output_dir/debug/out"]}}"#;
+        let g = gaps(aidl_model);
+        assert!(g.iter().any(|x| x.contains("aidl is on in only one")), "{g:?}");
+        assert!(g.iter().any(|x| x.contains("aidl_source_output_dir")), "{g:?}");
+        assert!(gaps_with(aidl_model, "aidl {}").is_empty(), "{:?}", gaps_with(aidl_model, "aidl {}"));
+
+        // Java annotationProcessor and testAnnotationProcessor are not blocked, generated ap dirs are accepted,
+        // and -A options are checked without leaking private values.
+        let apt_model = r#"{"declared":{"annotationProcessor":[{"lib":"com.example:p:1"}],"testAnnotationProcessor":[{"lib":"com.example:tp:1"}]},"variantSources":{"java":["ROOT/app/build/generated/ap_generated_sources/debug/out"]},"tasks":{"java":{"args":["-XDstringConcat=inline","-Amy.opt=PRIVATE"]}}}"#;
+        let apt_xdl = r#"dependencies { annotationProcessor ["com.example:p:1"] } testDependencies { unit { annotationProcessor ["com.example:tp:1"] } }"#;
+        let g = gaps_with(apt_model, apt_xdl);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].contains("Java annotation processor options") && !g[0].contains("PRIVATE"), "{g:?}");
+        let apt_with_opts = format!(r#"{apt_xdl} processorOptions ["my.opt": "PRIVATE"]"#);
+        assert!(gaps_with(apt_model, &apt_with_opts).is_empty(), "{:?}", gaps_with(apt_model, &apt_with_opts));
+
+        // Older snapshots lack the effective kapt class paths and options.
+        for cfg in ["kapt", "kaptDebug", "kaptTest"] {
+            let m = format!(r#"{{"declared":{{"{cfg}":[{{"lib":"com.example:k:1"}}]}}}}"#);
+            let g = gaps(&m);
+            assert!(g.iter().any(|x| x.contains("kapt processor path")), "{cfg}: {g:?}");
+        }
     }
 }

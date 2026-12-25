@@ -448,7 +448,7 @@ impl Engine {
     }
     /// Who extends what in the modules around one.
     fn hierarchy(&self, mods: &[&Module]) -> Res<String> {
-        let mut k = vec![]; for m in mods { for p in ["kotlin", "javac"] { if let Some(v) = self.ver(&format!("{} {p}", m.path)) { k.push(self.supers(&v)?); } } } Ok(hash(k))
+        let mut k = vec![]; for m in mods { for p in ["kotlin", "javac", "kapt/classes"] { if let Some(v) = self.ver(&format!("{} {p}", m.path)) { k.push(self.supers(&v)?); } } } Ok(hash(k))
     }
     pub fn supers(&self, v: &crate::engine::Ver) -> Res<String> { Ok(hash(self.classes(v)?.iter().flat_map(|(n, c)| [n.clone(), c.supers.join(",")]))) }
     pub fn r_dex(&self, app: &Module) -> Res {

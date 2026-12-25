@@ -150,6 +150,9 @@ impl Lock {
         for (a, t) in self.apps() { if let Some(x) = p.module(&a).filter(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
         let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication && for_users(m, t))); if users { v.push(("{release}", p.android_plugin.version().into())); }
         let mut want: Vec<(String, Vec<String>)> = vec![];
+        if p.modules.iter().any(|m| m.dependencies.iter().any(|d| d.bucket == kiln_xdl::project::Bucket::Kapt)) {
+            want.push(("kapt".into(), vec![format!("org.jetbrains.kotlin:kotlin-annotation-processing-embeddable:{}", p.kotlin_version)]));
+        }
         let cm_artifact = compose_mapping_artifact(&p.kotlin_version);
         if users && compose_mapping(p) {
             want.push(("compose-mapping".into(), compose_mapping_parts(&p.kotlin_version)));
@@ -215,8 +218,8 @@ impl Lock {
             if x["kind"] == "androidApplication" && (!x["compile"].is_array() || !x["runtime"].is_array()) {
                 out.push(format!("{path}: Gradle did not supply both compile and runtime class paths for {v}. Check that the variant is enabled"));
             }
-            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("apt", "apt"), ("desugarLib", "desugaring"),
-                ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"), ("testApt", "apt"),
+            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("apt", "apt"), ("kapt", "kapt"), ("desugarLib", "desugaring"),
+                ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"), ("testApt", "apt"), ("testKapt", "kapt"),
                 ("testFixturesCompile", "compile"), ("testFixturesRuntime", "runtime"), ("testFixturesProcessors", "processors"), ("testFixturesApt", "apt"),
                 ("deviceCompile", "compile"), ("deviceRuntime", "runtime"), ("deviceApt", "apt")] {
                 let Some(a) = x[theirs].as_array() else { continue };
@@ -226,7 +229,7 @@ impl Lock {
                 let test = if device { format!("{path}@androidTest") } else if fixtures { format!("{path}@testFixtures") } else { format!("{path}@test") };
                 let path = if device || fixtures || unit { &test } else { path };
                 let none = vec![];
-                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit || ours == "apt" || x["includedRoot"].is_string()).then_some(&none)) else { continue };
+                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit || matches!(ours, "apt" | "kapt") || x["includedRoot"].is_string()).then_some(&none)) else { continue };
                 // Gradle resolves the test runtime with its target. Compare only
                 // what would remain after removing the target's exact components.
                 let standalone_target = (theirs == "runtime" && x["kind"] == "androidTest" && x["android"]["selfInstrumenting"] != true).then(|| {
@@ -239,6 +242,15 @@ impl Lock {
                     .into_iter().flatten().filter_map(|e| e["module"].as_str().or(e["lib"].as_str())).collect();
                 let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
                 for (i, e) in a.iter().enumerate() {
+                    if ours == "kapt" && e["local"] == true {
+                        for f in e["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                            let root = std::path::Path::new(m["root"].as_str().unwrap_or(""));
+                            let name = std::path::Path::new(f).strip_prefix(root)
+                                .map_or_else(|_| f.to_string(), |p| format!("./{}", p.display()));
+                            names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name));
+                        }
+                        continue;
+                    }
                     let name = e["module"].as_str().or(e["lib"].as_str()).unwrap_or("").to_string(); let tf = e["testFixtures"] == true;
                     if supplied.contains(name.as_str()) || !seen.insert((name.clone(), tf)) || e["module"].is_null() && e["files"].as_array().is_none_or(|f| f.is_empty()) { continue; } names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name.clone()));
                     let file = |f: &str| f.rsplit('/').next().unwrap_or("").to_string(); let want: BTreeSet<String> = e["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(file).collect();
@@ -265,10 +277,10 @@ impl Lock {
                     }
                 }
                 for e in a.iter().filter(|e| e["unresolved"].is_string()) { let s = format!("Gradle itself does not find {} ({})", e["unresolved"].as_str().unwrap(), e["why"].as_str().unwrap_or("no reason given")); if !out.contains(&s) { out.push(s); } }
-                names.sort(); let me = if fixtures { "-" } else { path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-") }; // Gradle adds a module to the class path of its tests in different ways.
-                let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
+                names.sort(); let me = if fixtures || ours == "kapt" { "-" } else { path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-") }; // Gradle adds a module to the class path of its tests in different ways.
+                let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| ours == "kapt" || !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), kiln.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
-                let to = if less.is_empty() && more.is_empty() && (ours != "runtime" || unit || fixtures) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != kiln.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
+                let to = if less.is_empty() && more.is_empty() && ours != "kapt" && (ours != "runtime" || unit || fixtures) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != kiln.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
             }
         }
         (out, order)
@@ -296,6 +308,7 @@ fn declared(m: &Module) -> String {
     if m.dir != m.path.trim_start_matches(':').replace(':', "/") { l.push(format!("directory {}", m.dir)); }
     if let Some(f) = &m.testing.fixtures { l.push(format!("fixtures {} {}", f.enabled, f.android_resources)); }
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
+    if m.testing.separate_kapt { l.push("separate kapt".into()); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
     l.extend(m.dependencies.iter().enumerate().filter_map(|(i, d)| d.artifact.as_ref().map(|a| format!("artifact {i} {a:?}"))));
     if let Some(a) = &m.android {
@@ -495,4 +508,22 @@ mod tests {
         model["modules"][0]["apt"] = serde_json::json!([]);
         assert_eq!(l.against(&model), (vec![], vec![]));
     }
+}
+
+#[test]
+fn kapt_paths_are_checked_in_order_for_both_compilations() {
+    let mut lock = Lock::default();
+    lock.lists.insert(key("kapt", ":app", "demoDebug"), vec![":main".into()]);
+    lock.lists.insert(key("kapt", ":app@test", "demoDebug"), vec![":main".into(), ":extra".into()]);
+    let mut model = serde_json::json!({"modules":[{
+        "path":":app", "variant":"demoDebug", "kapt":[{"module":":main"}],
+        "testKapt":[{"module":":main"},{"module":":extra"}]
+    }]});
+    assert_eq!(lock.against(&model), (vec![], vec![]));
+    model["modules"][0]["testKapt"].as_array_mut().unwrap().reverse();
+    lock.lists.remove("kapt :app demoDebug");
+    let (errors, warnings) = lock.against(&model);
+    assert_eq!(errors.len(), 2);
+    assert!(errors.iter().any(|e| e.contains(":app@test") && e.contains("order")));
+    assert!(warnings.is_empty());
 }
