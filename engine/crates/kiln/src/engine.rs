@@ -67,7 +67,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     Ok(s)
 }
 /// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
-const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
 /// Common reporting and the two runners, compiled only against the chosen framework.
 pub const JUNIT4: &str = include_str!("../../../worker/src/kiln/run/JUnit4.java");
 pub const PLATFORM: &str = include_str!("../../../worker/src/kiln/run/Platform.java");
@@ -108,7 +108,7 @@ impl Engine {
     }
 
     /// False if the compilers have ended, or if the project now wants others.
-    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("d8") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
+    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("kapt") && same("d8") && same("aapt2") && self.worker.get().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
 
     pub fn rec(&self, step: &str) -> Option<Rec> { self.saved.lock().unwrap().steps.get(step).cloned() }
     pub fn done(&self, step: &str, r: Rec) { self.saved.lock().unwrap().steps.insert(step.into(), r); }
@@ -199,13 +199,13 @@ impl Engine {
     }
     /// Compiles the part of Kiln that runs in Java, once per machine and set of tools: against the very versions it will call.
     pub(crate) fn java_part(&self) -> Res<PathBuf> {
-        let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
+        let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).filter(|t| !crate::lock::for_sources(t)).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
         let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
         self.shared("worker", &key, |d| {
             let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
             // Kotlin 2.4 has builders where there were operations to change.
             let mut builders = false; for f in self.tool("kotlin")? { builders |= android(kiln_android::zip::Archive::open(&f))?.find("org/jetbrains/kotlin/buildtools/api/jvm/operations/JvmCompilationOperation$Builder.class").is_some(); }
-            for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), "D8Tool" | "R8Tool" => has("com.android.tools.build:builder:"), "Manifest" => has("com.android.tools.build:manifest-merger:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
+            for (n, text) in SOURCES { if match *n { "Calls23" => !builders, "Calls24" => builders, "Ksp" => has("com.google.devtools.ksp:"), "Hilt" | "HiltVisitor" => has("com.google.dagger:"), "PerfVisitor" => has("com.google.firebase:"), "AsmChange" | "Hierarchy" => has("com.android.tools.build:gradle-api:"), "ComposeMapping" => has("org.jetbrains.kotlin:compose-group-mapping:"), "Profile" => has("com.android.tools.build:gradle:"), "D8Tool" | "R8Tool" => has("com.android.tools.build:builder:"), "Manifest" => has("com.android.tools.build:manifest-merger:"), "DataBinding" => has("androidx.databinding:databinding-compiler-common:"), _ => true } { let f = from.join(format!("{n}.java")); fs::write(&f, text).map_err(err(&f))?; files.push(f); } }
             let mut cp = vec![]; for t in &tools { cp.extend(self.tool(t)?.iter().map(|p| s(p))); }
             let o = std::process::Command::new(self.java.join("bin/javac")).args(["--release", "17", "-nowarn", "-proc:none", "-J-XX:TieredStopAtLevel=1", "-J-XX:+UseSerialGC", "-d"]).arg(d).args(["-cp", &cp.join(":")]).args(&files).output().map_err(|e| format!("cannot run javac: {e}"))?;
             if !o.status.success() { return Err(format!("the part of Kiln that runs in Java does not fit this project's versions of Kotlin, KSP or Hilt:\n{}", String::from_utf8_lossy(&o.stderr).trim())); }
@@ -219,6 +219,11 @@ impl Engine {
             default_heap(modules, machine_memory()).into()
         }); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
+        if !self.lock.list("tool kapt").is_empty() {
+            for part in ["api", "code", "comp", "file", "jvm", "main", "model", "parser", "processing", "tree", "util"] {
+                o.push(format!("--add-opens=jdk.compiler/com.sun.tools.javac.{part}=ALL-UNNAMED"));
+            }
+        }
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         // Java's thorough compiler pays off when the next build finds its work done. In a process for one build it does not: without it a clean

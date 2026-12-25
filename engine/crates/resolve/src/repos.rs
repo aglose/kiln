@@ -1,20 +1,36 @@
 //! The repositories of a project: which one has a library, what it says about it, and the files themselves.
 //!
 //! As with Gradle, the first repository in order that has the POM of a library is the one that counts, for its metadata and its files.
-use crate::{snapshot::Snapshot, graph::{File, Item, Source}, model::*, module, net::{self, below, sha256, write, Net}, pom, version::{self, Ask}};
+use crate::{snapshot::Snapshot, graph::{File, Item, Source}, metadata::{self, ComponentRule}, model::*, module, net::{self, below, sha256, write, Net}, pom, version::{self, Ask}};
 use std::{borrow::Cow, collections::{HashMap, HashSet, VecDeque}, fs, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex, OnceLock}, time::Duration};
 
 pub const GOOGLE: &str = "https://dl.google.com/dl/android/maven2/";
 pub const CENTRAL: &str = "https://repo.maven.apache.org/maven2/";
 pub const PLUGINS: &str = "https://plugins.gradle.org/m2/";
+/// Normalize single-slash `file:/<abs>` URIs (as emitted by Java/Gradle `URI.toString()`)
+/// to `file:///<abs>`, while preserving `file:///...`, `file://host/...`, and other schemes.
+pub fn normalize_file_uri(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("file:/") {
+        if !rest.starts_with('/') {
+            return format!("file:///{rest}");
+        }
+    }
+    url.to_string()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Repo { pub name: String, /// Ends with `/`.
     pub url: String, /// Group, group:name or group:name:version, with `*` for anything. Empty: everything.
     pub only: Vec<String>, pub not: Vec<String>,
     pub module_directory: Option<String> }
 impl Repo {
-    pub fn new(name: &str, url: &str) -> Repo { Repo { name: name.into(), url: format!("{}/", url.trim_end_matches('/')), ..Default::default() } }
-    fn matches(pattern: &str, id: &Id, version: Option<&str>) -> bool {
+    pub fn new(name: &str, url: &str) -> Repo {
+        let url = normalize_file_uri(url);
+        let url = if url == "file:///" { url } else { format!("{}/", url.trim_end_matches('/')) };
+        Repo { name: name.into(), url, ..Default::default() }
+    }
+    /// Whether a group, group:name or group:name:version, with `*` for anything, means this library.
+    pub(crate) fn matches(pattern: &str, id: &Id, version: Option<&str>) -> bool {
         let mut parts = pattern.split(':');
         like(parts.next().unwrap(), &id.0) && parts.next().is_none_or(|n| like(n, &id.1))
             && parts.next().is_none_or(|v| version.is_none_or(|s| like(v, s))) && parts.next().is_none()
@@ -48,19 +64,22 @@ fn like(p: &str, s: &str) -> bool { match p.split_once('*') { None => p == s, So
 
 type Publication = Arc<OnceLock<Result<Arc<Snapshot>, String>>>;
 type Known = Arc<OnceLock<Result<Arc<Component>, String>>>;
-pub struct Repos { pub list: Vec<Repo>, net: Net, dir: PathBuf, snapshots: Mutex<HashMap<(Id, Text), Publication>>,
+pub struct Repos { pub list: Vec<Repo>, /// Changes to what libraries say about themselves. They must be there before the first question.
+    pub metadata: Vec<ComponentRule>, net: Net, dir: PathBuf, snapshots: Mutex<HashMap<(Id, Text), Publication>>,
     /// Gradle's own cache, for a machine that has one.
     gradle: Option<PathBuf>, known: Mutex<HashMap<(Id, Text), Known>>, texts: Mutex<HashMap<String, Arc<OnceLock<Result<(Arc<str>, usize), String>>>>>, google: OnceLock<Option<HashSet<String>>>, projects: HashMap<Id, Arc<Component>>, todo: Mutex<Todo>, wake: Condvar }
 /// A file in the store. The repository is known unless the file was found in Gradle's cache.
 #[derive(Debug, Clone)] pub struct Kept { pub name: String, pub sum: String, pub repo: Option<usize>, pub at: Option<String> }
 #[derive(Default)] struct Todo { list: VecDeque<(Id, Text, bool)>, highest: HashMap<Id, Text>, over: bool, /// Something that is needed was not on this machine.
     cold: bool }
+/// How the answer begins when every repository was asked and none has the library. Whoever cannot be reached says something else.
+const MISSING: &str = "not found in";
 /// Found in Gradle's cache, which does not say from which repository.
 pub const ANYWHERE: usize = usize::MAX - 1;
 
 impl Repos {
     /// `dir` is where metadata is kept for good. `projects` are the modules of the project, already as components.
-    pub fn new(list: Vec<Repo>, net: Net, dir: &Path, gradle: Option<PathBuf>, projects: HashMap<Id, Arc<Component>>) -> Repos { Repos { list, net, dir: dir.into(), gradle, snapshots: Default::default(), known: Default::default(), texts: Default::default(), google: OnceLock::new(), projects, todo: Default::default(), wake: Condvar::new() } }
+    pub fn new(list: Vec<Repo>, net: Net, dir: &Path, gradle: Option<PathBuf>, projects: HashMap<Id, Arc<Component>>) -> Repos { Repos { list, metadata: vec![], net, dir: dir.into(), gradle, snapshots: Default::default(), known: Default::default(), texts: Default::default(), google: OnceLock::new(), projects, todo: Default::default(), wake: Condvar::new() } }
     pub fn requests(&self) -> (u32, u64) { use std::sync::atomic::Ordering::Relaxed; (self.net.requests.load(Relaxed), self.net.bytes.load(Relaxed)) }
     /// Runs `f` while other threads get what it will ask for next.
     pub fn run<R>(&self, threads: usize, f: impl FnOnce() -> R) -> R {
@@ -156,7 +175,7 @@ impl Repos {
             }
         }
         if problem.is_none() { for &(i, sure) in &asked { if sure { if let Some(b) = self.surely(&format!("{}{}{file}", self.list[i].url, Repos::folder(id, v))).map_err(|e| e.to_string())? { write(&self.kept(i, id, v, "pom"), &b)?; return Ok((b, i)); } } } }
-        Err(problem.unwrap_or_else(|| if asked.is_empty() { "no repository in the build file is meant to have it".into() } else { format!("not found in {}", asked.iter().map(|a| self.list[a.0].url.trim_end_matches('/')).collect::<Vec<_>>().join(", ")) }))
+        Err(problem.unwrap_or_else(|| if asked.is_empty() { "no repository in the build file is meant to have it".into() } else { format!("{MISSING} {}", asked.iter().map(|a| self.list[a.0].url.trim_end_matches('/')).collect::<Vec<_>>().join(", ")) }))
     }
     fn validate(id: &Id, v: &str) -> Result<(), String> {
         if id.0.is_empty() || id.1.is_empty() || v.is_empty() || [&*id.0, &*id.1, v].iter().any(|x| x.contains("${") || x.contains(['/', '\\']) || x.contains("..")) { return Err(format!("{}:{}:{v} is not a library that can be looked for", id.0, id.1)); }
@@ -274,8 +293,9 @@ pub fn join(folder: &str, u: &str) -> String { let mut b = folder.trim_end_match
 impl Source for Repos {
     fn component(&self, id: &Id, v: &str) -> Result<Arc<Component>, String> {
         if &*id.0 == PROJECT { return self.projects.get(id).cloned().ok_or_else(|| "there is no such module".into()); }
-        let slot = self.known.lock().unwrap().entry((id.clone(), v.into())).or_default().clone(); slot.get_or_init(|| self.read(id, v)).clone()
+        let slot = self.known.lock().unwrap().entry((id.clone(), v.into())).or_default().clone(); slot.get_or_init(|| self.read(id, v).map(|c| metadata::apply(&self.metadata, id, v, c))).clone()
     }
+    fn has(&self, id: &Id, v: &str) -> Result<bool, String> { match self.component(id, v) { Ok(_) => Ok(true), Err(e) if e.starts_with(MISSING) => Ok(false), Err(e) => Err(e) } }
     fn ahead(&self, l: &[(Id, Text)]) { self.later(l, true); }
     fn newest(&self, id: &Id, ask: &Ask, refused: &dyn Fn(&str) -> bool) -> Result<String, String> {
         let mut all: Vec<String> = vec![];
@@ -406,5 +426,42 @@ mod tests {
         let f = r.files(&l.iter().collect::<Vec<_>>(), &d.join("files")).unwrap(); assert_eq!(f[1][0].1, "a-1.jar"); assert_eq!(fs::read(d.join("files").join(&f[2][0].2).join("c-2.jar")).unwrap(), b"c");
         let mut only = dep("c", "1"); only.version = Want { strictly: "1".into(), ..Default::default() }; let e = go(vec![only, dep("a", "1")]).unwrap_err(); assert!(e[0].contains("d:1") && e[0].contains("not found"), "{e:?}");
         assert!(go(vec![dep("q", "1")]).unwrap_err()[0].contains("used by this module")); fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn single_slash_file_uri_normalizes_and_resolves_local_repo() {
+        assert_eq!(normalize_file_uri("file:/path/to/repo"), "file:///path/to/repo");
+        assert_eq!(normalize_file_uri("file:/path/to/repo/"), "file:///path/to/repo/");
+        assert_eq!(normalize_file_uri("file:/"), "file:///");
+        assert_eq!(normalize_file_uri("file:///path/to/repo"), "file:///path/to/repo");
+        assert_eq!(normalize_file_uri("file://host/share/repo"), "file://host/share/repo");
+        assert_eq!(normalize_file_uri("file://localhost/path/to/repo"), "file://localhost/path/to/repo");
+        assert_eq!(normalize_file_uri("https://example.org/m2"), "https://example.org/m2");
+        assert_eq!(normalize_file_uri("file:relative/repo"), "file:relative/repo");
+
+        assert_eq!(Repo::new("a", "file:/tmp/repo").url, "file:///tmp/repo/");
+        assert_eq!(Repo::new("a", "file:/tmp/repo/").url, "file:///tmp/repo/");
+        assert_eq!(Repo::new("a", "file:/").url, "file:///");
+        assert_eq!(Repo::new("a", "file:///tmp/repo").url, "file:///tmp/repo/");
+        assert_eq!(Repo::new("a", "file://host/share/repo").url, "file://host/share/repo/");
+
+        let d = std::env::temp_dir().join(format!("kiln-single-slash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let repo_dir = d.join("repo");
+        write(
+            &repo_dir.join("org/example/demo/1.0/demo-1.0.pom"),
+            b"<project><groupId>org.example</groupId><artifactId>demo</artifactId><version>1.0</version></project>",
+        ).unwrap();
+        write(&repo_dir.join("org/example/demo/1.0/demo-1.0.jar"), b"jar-bytes").unwrap();
+        let single_slash = format!("file:{}", repo_dir.display());
+        assert!(single_slash.starts_with("file:/") && !single_slash.starts_with("file://"));
+        let repos = Repos::new(vec![Repo::new("local", &single_slash)], Net::new(true, vec![]), &d.join("meta"), None, HashMap::new());
+        let id = ("org.example".into(), "demo".into());
+        let comp = repos.component(&id, "1.0").unwrap();
+        assert_eq!(comp.from, 0);
+        let f = File { name: "demo-1.0.jar".into(), url: "demo-1.0.jar".into(), kind: "jar".into(), sha256: None, or_jar: false, may_miss: false };
+        let kept = repos.fetch(&id, "1.0", 0, &f, &d.join("files")).unwrap().unwrap();
+        assert_eq!(kept.sum, sha256(b"jar-bytes"));
+        fs::remove_dir_all(&d).unwrap();
     }
 }

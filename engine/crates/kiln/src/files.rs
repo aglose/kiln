@@ -62,16 +62,19 @@ impl Hashes {
 pub fn plain(p: &Path) -> PathBuf { let mut o = PathBuf::new(); for c in p.components() { if c == std::path::Component::ParentDir { o.pop(); } else { o.push(c); } } o }
 pub fn below(p: &Path, d: &Path) -> String { p.strip_prefix(d).unwrap_or(p).to_string_lossy().into_owned() }
 /// The files below a folder that are wanted, sorted. Hidden ones are left out.
-pub fn list(d: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
-    fn go(d: &Path, want: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
+pub fn list(d: &Path, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> { files(d, false, want) }
+/// The same with the hidden ones.
+pub fn list_all(d: &Path) -> Vec<PathBuf> { files(d, true, &|_| true) }
+fn files(d: &Path, hidden: bool, want: &dyn Fn(&str) -> bool) -> Vec<PathBuf> {
+    fn go(d: &Path, hidden: bool, want: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
         for e in fs::read_dir(d).into_iter().flatten().flatten() {
-            let n = e.file_name(); let n = n.to_string_lossy(); if n.starts_with('.') { continue; }
+            let n = e.file_name(); let n = n.to_string_lossy(); if !hidden && n.starts_with('.') { continue; }
             // `file_type` does not follow links; only for those is a second look needed.
             let dir = e.file_type().is_ok_and(|t| if t.is_symlink() { e.path().is_dir() } else { t.is_dir() });
-            if dir { go(&e.path(), want, out) } else if want(&n) { out.push(e.path()) }
+            if dir { go(&e.path(), hidden, want, out) } else if want(&n) { out.push(e.path()) }
         }
     }
-    let mut v = vec![]; go(d, want, &mut v); v.sort(); v
+    let mut v = vec![]; go(d, hidden, want, &mut v); v.sort(); v
 }
 
 /// Files from outside, and what was made from them once for all projects on this machine.

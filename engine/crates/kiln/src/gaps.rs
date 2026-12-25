@@ -2,7 +2,7 @@
 //!
 //! Kiln does not have a word for everything Android's plugin can do. That is no harm as long as nobody finds out from a wrong app: `kiln import` lists every such place.
 use crate::{compile::constant, files, lock::Lock};
-use kiln_xdl::convert::NATIVE;
+use kiln_xdl::convert::{NATIVE, STATIC_TOOLS};
 use kiln_xdl::project::{Features, KeepRules, Module, ModuleKind, On, Project, Variant};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
@@ -37,11 +37,28 @@ fn separate_tool(class: &str) -> Option<(&'static str, &'static str)> {
         "kotlinx.kover.gradle.plugin.KoverGradlePlugin" =>
             ("617753b30fab53058713a9cda39a021ac523abcb0daee9ca0980c74926d069f4",
              "Kover 0.9.11 instrumentation was disabled at import. Keep Gradle for coverage."),
-        "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated" =>
-            ("eed2e98eb7114ed2117dbaeeed353358f9562c5ffefed4ca753c2bfeae1889c9",
-             "Gradle 9.9.4 supplies the Kotlin DSL accessors report separately."),
         _ => return None,
     })
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Gradle applies its built-in Kotlin DSL plugin to every project with a `.gradle.kts` script.
+// Its distribution JAR hash varies by Gradle release, so `model.init.gradle` verifies that the
+// class comes from `<gradleHomeDir>/lib/plugins/gradle-kotlin-dsl-provider-plugins-<ver>.jar`
+// and that `kotlinDslAccessorsReport` is not wired into the selected build before recording its
+// SHA-256 in `inactiveTools`.
+fn gradle_kotlin_dsl_plugin(class: &str) -> Option<&'static str> {
+    match class {
+        "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin"
+        | "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"
+        | "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptRootPlugin"
+        | "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptRootPlugin_Decorated" =>
+            Some("Gradle supplies the Kotlin DSL accessors report separately."),
+        _ => None,
+    }
 }
 
 // Gradle fills '_' during resolution. A missing declaration list or a
@@ -59,7 +76,7 @@ fn versions_resolved(model: &Value) -> bool {
 
 // Conversion infers features from the short class name. Do not let a
 // same-named convention plugin stand in for a compiler integration.
-fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String> {
+fn unknown_plugins(model: &Value, advice: &mut Vec<String>) -> Vec<String> {
     let mut unknown = kiln_xdl::convert::unknown_plugins(model);
     for plugin in words(&model["plugins"]) {
         let Some((package, name)) = plugin.trim_end_matches("_Decorated").rsplit_once('.') else { continue };
@@ -67,7 +84,14 @@ fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String>
             if model["inactiveTools"][plugin] == hash {
                 if let Some(i) = unknown.iter().position(|u| u == name) {
                     unknown.remove(i);
-                    if !advice.contains(&note) { advice.push(note); }
+                    if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
+                }
+            }
+        } else if let Some(note) = gradle_kotlin_dsl_plugin(plugin) {
+            if model["inactiveTools"][plugin].as_str().is_some_and(is_sha256) {
+                if let Some(i) = unknown.iter().position(|u| u == name) {
+                    unknown.remove(i);
+                    if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
                 }
             }
         }
@@ -76,6 +100,7 @@ fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String>
             "SerializationGradleSubplugin" => "org.jetbrains.kotlinx.serialization.gradle",
             "ParcelizeSubplugin" => "org.jetbrains.kotlin.gradle.internal",
             "MetroGradleSubplugin" => "dev.zacsweers.metro.gradle",
+            "Kapt3GradleSubplugin" => "org.jetbrains.kotlin.gradle.internal",
             "KspGradleSubplugin" => "com.google.devtools.ksp.gradle",
             "ScriptingKotlinGradleSubplugin" | "ScriptingGradleSubplugin" => "org.jetbrains.kotlin.gradle.scripting.internal",
             _ => continue,
@@ -85,7 +110,7 @@ fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String>
     unknown
 }
 
-fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
+fn root_plugins(model: &Value) -> (Vec<String>, Vec<String>) {
     let mut advice = vec![];
     let mut unknown = unknown_plugins(model, &mut advice);
     let tools = &model["rootTools"];
@@ -95,7 +120,7 @@ fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
             let name = class.rsplit('.').next().unwrap();
             if let Some(i) = unknown.iter().position(|u| u == name) {
                 unknown.remove(i);
-                advice.push(note);
+                advice.push(String::from(note));
             }
         }
     };
@@ -110,7 +135,28 @@ fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
     (unknown, advice)
 }
 
-pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'static str>) {
+/// Takes the plugins of ktlint and detekt out of the unknown ones where the build files say all that they do. Where they do not, says why.
+fn static_tools(x: &Value, path: &str, p: &Project, unknown: &mut Vec<String>, advice: &mut Vec<String>) {
+    let plugins = words(&x["plugins"]);
+    let module = p.module(path);
+    let mut asked = BTreeMap::new();
+    for (class, tool) in STATIC_TOOLS {
+        if !plugins.iter().any(|c| c.trim_end_matches("_Decorated") == class) { continue; }
+        let name = class.rsplit('.').next().unwrap();
+        let declared = module.is_some_and(|m| match tool {
+            "ktlint" => m.features.ktlint.is_some(),
+            "detekt" => m.features.detekt.is_some(),
+            _ => false,
+        });
+        if !declared && !unknown.iter().any(|u| u == name) { continue; }
+        let why = asked.entry(tool).or_insert_with(|| crate::style::as_gradle(p, module, tool, &x["staticTools"][tool]).err());
+        if why.is_none() { if let Some(i) = unknown.iter().position(|u| u == name) { unknown.remove(i); } }
+    }
+    let path = if path == ":" { "the root project" } else { path };
+    advice.extend(asked.into_iter().filter_map(|(tool, why)| Some(format!("{path}: keep Gradle's {tool}, since Kiln does not check the same: {}", why?))));
+}
+
+pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String>) {
     let mut out = vec![]; let root = model["root"].as_str().unwrap_or(""); let mut plugins: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for name in words(&model["unverifiedFilters"]) {
         out.push(format!("Kiln cannot verify the content filters of repository {name}"));
@@ -119,21 +165,58 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
         out.push(format!("Kiln cannot verify the layout of Ivy repository {name}"));
     }
     let mut jars = CompilerJars { lock, known: BTreeMap::new(), cache: files::Store::open().gradle };
-    let (unknown, mut advice) = root_plugins(model);
+    let (mut unknown, mut advice) = root_plugins(model);
+    let mut tools = vec![]; static_tools(model, ":", p, &mut unknown, &mut tools);
     // Android Test Orchestrator requires per-test orchestration that Kiln does not run yet.
     if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if l.group == "androidx.test" && l.name == "orchestrator"))) {
-        advice.push("androidTestUtil declares Android Test Orchestrator. Keep Gradle for Orchestrator-managed device tests.");
+        advice.push("androidTestUtil declares Android Test Orchestrator. Keep Gradle for Orchestrator-managed device tests.".into());
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
     let has_app = p.modules.iter().any(|m| m.kind == ModuleKind::AndroidApplication);
+    // Traversal records a prerequisite on the first module that reached it.
+    // Only cover the exact compile edge of a verified, matching generator.
+    let generators: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
+        let path = x["path"].as_str()?;
+        let sql = kiln_xdl::sqldelight::model(x)?;
+        if p.module(path)?.features.sql_delight.as_ref()? != &sql { return None; }
+        let v = kiln_xdl::project::upper(x["variant"].as_str()?);
+        Some(format!("task {path}:generate{v}{}Interface wired to {path}:compile{v}Kotlin", sql.database))
+    }).collect();
     let mut checked_agp = false;
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or("");
+        let licensee = p.module(path).and_then(|m| crate::licensee::metadata(x, m, lock))
+            .is_some_and(|(key, rows)| lock.list(&key) == rows);
+        if licensee {
+            let note = "Licensee 1.14.1 validated the locked metadata at import. Reimport to change dependencies, license policy or variant.";
+            if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
+        }
         if path != ":" {
-            for u in unknown_plugins(x, &mut advice) { plugins.entry(u).or_default().push(path); }
+            let mut unknown = unknown_plugins(x, &mut advice);
+            if licensee {
+                if let Some(i) = unknown.iter().position(|s| s == "LicenseePlugin") { unknown.remove(i); }
+            }
+            static_tools(x, path, p, &mut unknown, &mut tools);
+            for u in unknown { plugins.entry(u).or_default().push(path); }
+        } else if licensee {
+            if let Some(mods) = plugins.get_mut("LicenseePlugin") {
+                mods.retain(|p| *p != ":");
+                if mods.is_empty() { plugins.remove("LicenseePlugin"); }
+            }
         }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
-        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l); out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
+        let mut l = vec![];
+        if m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()) && !licensee {
+            l.push("Licensee asset metadata could not be verified".into());
+        }
+        let licensee_edges = licensee.then(|| crate::licensee::edges(path, x["variant"].as_str().unwrap()));
+        for work in words(&x["extraWork"]) {
+            if licensee_edges.as_ref().is_some_and(|edges| edges.iter().any(|e| e == work)) { continue; }
+            if !generators.contains(work) { l.push(format!("Kiln cannot verify Gradle's {work}")); }
+        }
+        settings(x, m, p, root, &mut jars, &mut l);
+        module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l);
+        out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
         let agp_owner = if has_app { m.kind == ModuleKind::AndroidApplication } else { m.android.is_some() && !checked_agp };
         if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && agp_owner) {
@@ -141,33 +224,76 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
             out.push(format!("Kiln follows version {plugin} of the Android plugin, and the project uses {v}"));
         }
     }
-    out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); (out, advice)
+    out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); advice.extend(crate::moving::together(&tools)); (out, advice)
 }
 fn words(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
-fn generated_asset_dir_covered(x: &Value, m: &Module, d: &Path) -> bool {
-    let Some(a) = &m.android else { return false };
-    let Some(name) = x["variant"].as_str() else { return false };
-    let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { return false };
-    let ours = a.generated_assets_for(&v);
-    let target = crate::files::plain(d);
-    x["generatedAssets"].as_array().into_iter().flatten().any(|entry| {
-        entry["dest"].as_str().is_some_and(|dest| crate::files::plain(Path::new(dest)) == target)
-            && entry["name"].as_str().is_some_and(|n| ours.contains_key(n))
-    })
+
+/// Only a complete, matching declarative task can account for a generated
+/// assets folder. Extra Gradle actions and task wiring are checked separately.
+fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mut Vec<String>) -> BTreeSet<std::path::PathBuf> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct CopyTask {
+        name: String,
+        dest: String,
+        from: Vec<String>,
+        into: String,
+        include: Vec<String>,
+        exclude: Vec<String>,
+        flatten: bool,
+    }
+    let mut covered = BTreeSet::new();
+    let Some(a) = &m.android else { return covered };
+    let Some(v) = m.variants().into_iter().find(|v| x["variant"] == v.name) else { return covered };
+    let mut rules = a.generated_assets_for(&v);
+    let mut unmatched = BTreeSet::new();
+    let main = words(&x["android"]["sourceSets"]["main"]["assets"]);
+    if let Some(entries) = x.get("generatedAssets") {
+        let Ok(tasks) = serde_json::from_value::<Vec<CopyTask>>(entries.clone()) else {
+            out.push("generatedAssets cannot be verified from Gradle's model".into());
+            return covered;
+        };
+        for mut task in tasks {
+            let name = task.name;
+            let dest = files::plain(Path::new(&task.dest));
+            let matches = rules.remove(name.as_str()).is_some_and(|rule| {
+                let Ok(sources) = crate::package::asset_sources(p, m, rule) else { return false };
+                let mut include = rule.include.clone();
+                let mut exclude = rule.exclude.clone();
+                include.sort();
+                exclude.sort();
+                task.include.sort();
+                task.exclude.sort();
+                sources.into_iter().eq(task.from.iter().map(|s| files::plain(&base.join(s))))
+                    && rule.into == task.into.trim_end_matches('/') && rule.flatten == task.flatten
+                    && include == task.include && exclude == task.exclude
+            });
+            if !matches || !main.iter().any(|d| files::plain(Path::new(d)) == dest) || !covered.insert(dest) {
+                unmatched.insert(name);
+            }
+        }
+    }
+    unmatched.extend(rules.into_keys().map(String::from));
+    if !unmatched.is_empty() {
+        out.push(format!("generatedAssets differ or cannot be verified: {}", unmatched.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    covered
 }
 
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     let generated = base.join("build/generated");
     d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
-        || d.starts_with(generated.join("data_binding_base_class_source_out")) && m.features.view_binding.is_some()
+        || d.starts_with(generated.join("data_binding_base_class_source_out")) && (m.features.view_binding.is_some() || m.features.data_binding.is_some())
+        || d.starts_with(generated.join("data_binding_trigger")) && m.features.data_binding.is_some()
         || d.starts_with(generated.join("aidl_source_output_dir")) && m.features.aidl
+        || ["source/kapt", "source/kaptKotlin"].iter().any(|dir| d.starts_with(generated.join(dir)))
+            && x["kaptOptions"].is_object()
         || d.starts_with(generated.join("ksp")) && x["processors"].as_array().is_some_and(|l| !l.is_empty())
         || (d.starts_with(generated.join("ap_generated_sources")) || d.starts_with(generated.join("sources/annotationProcessor")))
             && m.dependencies.iter().any(|d| d.bucket == kiln_xdl::project::Bucket::AnnotationProcessor)
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
         || d.starts_with(generated.join("res/google-services")) && m.features.google_services
         || d.starts_with(generated.join("res/localeConfig")) && m.android.as_ref().is_some_and(|a| a.packaging.generate_locale_config)
-        || generated_asset_dir_covered(x, m, d)
 }
 
 /// `user_home` is the Java `user.home` that Gradle reported. It may differ from `$HOME`.
@@ -175,18 +301,20 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     let (a, e) = (&x["android"], &x["effective"]);
     // Folders with sources in places Kiln does not look at.
     let base = files::plain(&Path::new(root).join(&m.dir));
+    let asset_dirs = verified_asset_dirs(x, m, p, &base, out);
     let mut all: Vec<String> = if m.android.is_some() { words(&e["sets"]).into_iter().map(String::from).collect() } else { vec!["main".into()] };
     if x["testFixtures"] == true {
         let tf_sets: Vec<String> = all.iter().enumerate().map(|(i, s)| if i == 0 { "testFixtures".into() } else { format!("testFixtures{}", kiln_xdl::project::upper(s)) }).collect();
         all.extend(tf_sets);
     }
+    if x["pack"]["instant"].is_string() { out.push("instant delivery of an asset pack is not supported".into()); }
     let sets = if m.android.is_some() { &a["sourceSets"] } else { &x["sourceSets"] };
     let mut odd = BTreeSet::new();
     for s in &all { for (kind, dirs) in sets[s.as_str()].as_object().into_iter().flatten() {
         if kind == "manifest" { if let Some(f) = dirs.as_str().filter(|f| Path::new(f).is_file() && Path::new(f) != base.join("src").join(s).join("AndroidManifest.xml")) { odd.insert(f.to_string()); } continue; }
         let usual: Vec<_> = match kind.as_str() { "jni" => vec!["jniLibs"], "java" | "kotlin" => vec!["java", "kotlin"], k => vec![k] }.iter().map(|k| base.join("src").join(s).join(k)).collect();
         for d in words(dirs) { let d = Path::new(d); let k = match kind.as_str() { "jni" => "jniLibs", "java" => "kotlin", k => k }; if m.sources.iter().filter(|x| x.0 == *s).flat_map(|x| &x.1).any(|x| x.0 == k && crate::files::plain(&base.join(&x.1)) == crate::files::plain(d)) { continue; } // Kiln runs protoc itself.
-            if generated(x, m, &base, d) { continue; }
+            if generated(x, m, &base, d) || k == "assets" && asset_dirs.contains(&files::plain(d)) { continue; }
             if !usual.iter().any(|u| u == d) && (d.starts_with(base.join("build")) || holds_files(d)) { odd.insert(d.to_string_lossy().into_owned()); } }
     } }
     // The Variant API adds directories outside sourceSets, often before they exist.
@@ -201,7 +329,11 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
                     || m.sources.iter().filter(|s| s.0 == *set).flat_map(|s| &s.1)
                         .any(|(name, path)| *name == k && crate::files::plain(&base.join(path)) == crate::files::plain(d))
             }) { continue; }
-            if generated(x, m, &base, d) { continue; }
+            if generated(x, m, &base, d) || k == "assets" && asset_dirs.contains(&files::plain(d)) { continue; }
+            if kind == "kotlin" && m.features.sql_delight.as_ref().is_some_and(|sql| {
+                x["variant"].as_str().is_some_and(|v| d == base.join("build/generated/sqldelight/code").join(&sql.database).join(v))
+                    && kiln_xdl::sqldelight::model(x).as_ref() == Some(sql)
+            }) { continue; }
             odd.insert(dir.to_string());
         }
     }
@@ -214,8 +346,24 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         out.push("unsupported dependency artifact selection".into());
     }
     let declared = |n: &dyn Fn(&str) -> bool| x["declared"].as_object().into_iter().flatten().any(|(c, l)| n(c) && l.as_array().is_some_and(|l| !l.is_empty()));
-    if declared(&|c| c == "kapt" || c.starts_with("kapt")) { out.push("kapt is not supported; many generators have a version for KSP".into()); }
-    let Some(k) = &m.android else { return }; for f in ["dataBinding", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
+    let has_kapt = declared(&|c| c.starts_with("kapt")) || x["kaptOptions"].is_object() ||
+        words(&x["plugins"]).iter().any(|n| n.ends_with(".Kapt3GradleSubplugin") || n.ends_with(".AndroidKaptPlugin"));
+    if has_kapt {
+        let opts = &x["kaptOptions"];
+        if !opts["arguments"].is_object() || !opts["correctErrorTypes"].is_boolean() || !opts["useBuildCache"].is_boolean()
+            || !x["kapt"].is_array() || (x["testCompile"].is_array() && !x["testKapt"].is_array()) {
+            out.push("Gradle did not supply the kapt processor path and options".into());
+        } else if !x["unsupportedKapt"].as_array().is_some_and(Vec::is_empty)
+            || opts.as_object().is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "arguments" | "correctErrorTypes" | "useBuildCache"))) {
+            let reason = if words(&x["unsupportedKapt"]).contains(&"javacOptions") { "custom javacOptions" }
+                else { "options or task overrides" };
+            out.push(format!("unsupported kapt {reason}"));
+        }
+        if declared(&|c| c.ends_with("AnnotationProcessor") || c == "annotationProcessor") {
+            out.push("kapt changes how Gradle runs annotationProcessor dependencies".into());
+        }
+    }
+    let Some(k) = &m.android else { return }; for f in ["renderScript", "prefabPublishing", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     let abi_split_modeled = a["splits"]["abi"].is_object();
     let unsupported_splits: Vec<&str> = words(&e["splits"]).into_iter().filter(|s| !(*s == "abi" && abi_split_modeled)).collect();
@@ -247,6 +395,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             out.push(format!("{name} differ for this variant"));
         }
     }
+    if m.is_feature() && x["deviceTests"] == true { out.push("tests on a device for a dynamic feature are not supported".into()); }
     let gradle_locale_config = e["localeConfig"] == true;
     if gradle_locale_config != k.packaging.generate_locale_config {
         out.push("generateLocaleConfig differs for this variant".into());
@@ -267,6 +416,9 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
+    if k.splits.abi.enable && !k.splits.abi.accepts_filters(&k.abis_for(&v)) {
+        out.push("ABI splits cannot reproduce this variant's abiFilters".into());
+    }
     if e["abiFilters"].is_array() && words(&e["abiFilters"]).into_iter().collect::<BTreeSet<_>>()
         != k.abis_for(&v).iter().map(String::as_str).collect() {
         out.push("abiFilters differ for this variant".into());
@@ -274,11 +426,18 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     let flavors: Vec<_> = v.flavors.iter().filter_map(|n| k.flavors.iter().find(|f| &f.name == n)).collect(); let o = &p.outside;
     let bt = k.build_types.iter().find(|b| b.name == v.build_type);
     match (&m.features.native_code, e["native"].as_array().is_some_and(|l| !l.is_empty())) {
-        (Some(n), true) => { let c = &e["cmake"]; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; if c["ndk"] != n.ndk.as_str() || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push("CMake gets other settings from Gradle than nativeCode says".into()); } }
+        (Some(n), true) => { let (c, tool) = if n.ndk_build.is_some() { (&e["ndkBuild"], "ndk-build") } else { (&e["cmake"], "CMake") }; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; // Both take a folder for the file with the usual name in it.
+            let place = |f: &Path| { let f = files::plain(f); if ["CMakeLists.txt", "Android.mk"].iter().any(|u| f.ends_with(u)) { f.parent().unwrap().to_path_buf() } else { f } };
+            if c["ndk"] != n.ndk.as_str() || place(Path::new(words(&e["native"])[0])) != place(&base.join(n.ndk_build.as_ref().unwrap_or(&n.cmake))) || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push(format!("{tool} gets other settings from Gradle than nativeCode says")); } }
         (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
     variant_settings(x, m, p, &v, &base, out);
-    if (a["features"]["viewBinding"] == true) != m.features.view_binding.is_some() { out.push("viewBinding is on in only one of Gradle and the build files".into()); }
-    if (a["features"]["aidl"] == true) != m.features.aidl { out.push("aidl is on in only one of Gradle and the build files".into()); }
+    for (n, ours) in [("viewBinding", m.features.view_binding.is_some()), ("dataBinding", m.features.data_binding.is_some()), ("aidl", m.features.aidl), ("prefab", m.features.prefab)] { if (a["features"][n] == true) != ours { out.push(format!("{n} is on in only one of Gradle and the build files")); } }
+    if a["features"]["dataBinding"] == true {
+        if a["dataBindingForTests"] == true && m.kind == ModuleKind::AndroidApplication { out.push("dataBinding.enableForTests is not supported: tests of an application cannot have layouts with data binding".into()); }
+        if x["testFixturesResources"] == true { out.push("test fixtures with Android resources are not supported together with dataBinding".into()); }
+        if has_kapt { out.push("dataBinding together with kapt is not supported".into()); }
+        if m.is_feature() { out.push("dataBinding in a dynamic feature is not supported".into()); }
+    }
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
     same("minSdk", number(&e["minSdk"]), Some(flavors.iter().find_map(|f| f.min_sdk).unwrap_or(k.min_sdk).to_string()));
@@ -310,20 +469,22 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         }
     }
     // Names only: a value may be a secret.
+    let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(bt.into_iter().flat_map(|b| &b.build_config));
+    let mine: BTreeMap<_, _> = k.build_config.iter().flatten().chain(more).map(|c| (c.name.as_str(), c)).collect();
     if a["features"]["buildConfig"] == true {
-        let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(bt.into_iter().flat_map(|b| &b.build_config));
-        let mine: BTreeMap<_, _> = k.build_config.iter().flatten().chain(more).map(|c| (c.name.as_str(), c)).collect();
         let theirs = &e["buildConfigFields"];
         let mut odd: BTreeSet<&str> = theirs.as_object().into_iter().flatten().map(|(n, _)| n.as_str())
             .filter(|n| !mine.contains_key(n)).collect();
         for (name, c) in mine {
             let expected = &theirs[name];
-            if expected[0] != c.java_type || !constant(p, c).is_ok_and(|v| expected[1] == v) {
+            if expected[0] != c.java_type || !constant(p, m, &v, c).is_ok_and(|v| expected[1] == v) {
                 odd.insert(name);
             }
         }
         if !odd.is_empty() { out.push(format!("these fields of BuildConfig are not the same in Gradle and in the build files: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
         if k.build_config.is_none() { out.push("Gradle gives it a class BuildConfig, and the build files do not".into()); }
+    } else if mine.values().any(|c| matches!(c.value, kiln_xdl::project::ConstantValue::AssetNames(_))) {
+        out.push("cannot verify assetNames because Gradle does not report BuildConfig enabled".into());
     }
 }
 // The same classpath is shared by many modules. Check each file once,
@@ -335,7 +496,7 @@ struct CompilerJars<'a> {
 }
 
 impl CompilerJars<'_> {
-    fn supported(&mut self, paths: &Value, features: &Features, kotlin: &str) -> bool {
+    fn supported(&mut self, paths: &Value, features: &Features, kotlin: &str, kapt: bool) -> bool {
         let Some(paths) = paths.as_array() else { return false };
         let mut enabled = BTreeSet::new();
         for path in paths {
@@ -347,7 +508,8 @@ impl CompilerJars<'_> {
             let Some(tool) = self.known[path] else { return false };
             if tool != "support" && !enabled.insert(tool) { return false; }
         }
-        enabled.contains("compose") == features.compose.is_some() &&
+        enabled.contains("kapt") == kapt &&
+            enabled.contains("compose") == features.compose.is_some() &&
             enabled.contains("serialization") == features.kotlin_serialization &&
             enabled.contains("parcelize") == features.parcelize &&
             enabled.contains("metro") == features.metro.is_some()
@@ -380,7 +542,7 @@ impl CompilerJars<'_> {
                 "kotlin-script-runtime" | "kotlin-daemon-embeddable" | "kotlin-compiler-embeddable" | "kotlin-build-tools-api") |
             ("org.jetbrains.kotlinx", "kotlinx-coroutines-core-jvm") | ("org.jetbrains", "annotations") |
             ("com.google.devtools.ksp", "symbol-processing-api") => {}
-            ("org.jetbrains.kotlin", "kotlin-scripting-compiler-embeddable" | "kotlin-scripting-compiler-impl-embeddable" |
+            ("org.jetbrains.kotlin", "kotlin-annotation-processing-gradle" | "kotlin-scripting-compiler-embeddable" | "kotlin-scripting-compiler-impl-embeddable" |
                 "kotlin-scripting-jvm" | "kotlin-scripting-common") if *version == kotlin => {}
             _ => return None,
         }
@@ -389,9 +551,18 @@ impl CompilerJars<'_> {
             if !entries.iter().any(|e| e.file == name && e.sum == sum) { return None; }
         }
         let archive = kiln_android::zip::Archive::open(jar).ok()?;
+        let kapt = *artifact == "kotlin-annotation-processing-gradle";
+        let mut providers = BTreeSet::new();
         for e in &archive.entries {
             let Some(service) = e.name.strip_prefix("META-INF/services/org.jetbrains.kotlin.compiler.plugin.") else { continue };
-            if *artifact != "kotlin-scripting-compiler-embeddable" || e.size > 4096 { return None; }
+            if e.size > 4096 { return None; }
+            if kapt {
+                if !matches!(service, "CommandLineProcessor" | "CompilerPluginRegistrar" | "ComponentRegistrar") || !providers.insert(service) { return None; }
+                let contents = String::from_utf8(archive.read(e).ok()?).ok()?;
+                if contents.trim() != format!("org.jetbrains.kotlin.kapt.Kapt{service}") { return None; }
+                continue;
+            }
+            if *artifact != "kotlin-scripting-compiler-embeddable" { return None; }
             let provider = match service {
                 "CommandLineProcessor" => "ScriptingCommandLineProcessor",
                 "CompilerPluginRegistrar" => "ScriptingK2CompilerPluginRegistrar",
@@ -401,6 +572,10 @@ impl CompilerJars<'_> {
             let contents = String::from_utf8(archive.read(e).ok()?).ok()?;
             if contents.trim() != format!("org.jetbrains.kotlin.scripting.compiler.plugin.{provider}") { return None; }
         }
+        if kapt {
+            // Kotlin 2.3 also registered the old ComponentRegistrar. 2.4 removed it.
+            return (providers.contains("CommandLineProcessor") && providers.contains("CompilerPluginRegistrar")).then_some("kapt");
+        }
         Some("support")
     }
 }
@@ -408,8 +583,8 @@ impl CompilerJars<'_> {
 /// Only report names. Arguments, properties, aliases and placeholder values can be private.
 fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJars, out: &mut Vec<String>) {
     let (a, tasks, run) = (&x["android"], &x["tasks"], &x["testRun"]);
-    for work in words(&x["extraWork"]) {
-        out.push(format!("Kiln cannot verify Gradle's {work}"));
+    if kiln_xdl::sqldelight::model(x) != m.features.sql_delight {
+        out.push("SQLDelight interface generation differs from Gradle".into());
     }
     let mut different = BTreeSet::new();
     if x["kind"].is_string() {
@@ -429,7 +604,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
     }
     check("Java release", !java["release"].is_null());
     let java_args = words(&java["args"]);
-    check("Java compiler arguments", java_args.iter().any(|a| !(m.android.is_some() && *a == "-XDstringConcat=inline") && !a.starts_with("-A")));
+    check("Java compiler arguments", java_args.iter().any(|a| !(m.android.is_some() && *a == "-XDstringConcat=inline") && !a.starts_with("-A") && !(*a == "-proc:none" && x["kaptOptions"].is_object())));
     let java_opts: BTreeMap<&str, &str> = java_args.iter()
         .filter_map(|a| a.strip_prefix("-A"))
         .filter(|rest| !rest.is_empty())
@@ -456,7 +631,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         }
     }
     if let Some(paths) = kt.get("pluginJars") {
-        check("Kotlin compiler plugins", !jars.supported(paths, &m.features, &p.kotlin_version));
+        check("Kotlin compiler plugins", !jars.supported(paths, &m.features, &p.kotlin_version, x["kaptOptions"].is_object()));
     }
     check("Kotlin compiler plugins", words(&kt["free"]).iter().any(|arg|
         *arg == "-Xplugin" || arg.starts_with("-Xplugin=") || *arg == "-Xcompiler-plugin" || arg.starts_with("-Xcompiler-plugin=")));
@@ -516,6 +691,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
     check("unit test JVM environment constraints", x["unsupportedTestEnvironment"] == true ||
         x["testEnvironments"].as_object().map_or(0, |e| e.len()) != t.jvm_environments.len() ||
         t.jvm_environments.iter().any(|(k,v)| x["testEnvironments"][k] != *v));
+    check("unit test kapt inheritance", x["separateTestKapt"].as_bool().is_some_and(|b| b != t.separate_kapt));
     check("unit test KSP inheritance", x["separateTestKsp"].as_bool().is_some_and(|b| b != t.separate_ksp));
     if run.is_object() {
         for (field, patterns) in [
@@ -589,7 +765,17 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
             }) { out.push("testInstrumentationRunnerArguments differ or cannot be verified".into()); }
         }
     }
-    if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) {
+    let keep_differs = || {
+        let want = expected("keep");
+        let got: Vec<_> = k.rules_for(v).collect();
+        got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
+            KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
+            KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
+        })
+    };
+    if m.is_feature() {
+        if keep_differs() { out.push(format!("keepRules differ for {}", v.name)); }
+    } else if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) {
         if let Some(signing) = e.get("signing") {
             if signing.is_null() != k.signing_for(v).is_none() {
                 out.push(if k.signing_for(v).is_none() { "Gradle signs this variant, Kiln leaves it unsigned" }
@@ -600,12 +786,7 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
             if b.get("debugSymbolLevel").is_some() && b["debugSymbolLevel"].as_str() != bt.debug_symbol_level.as_deref() {
                 out.push(format!("debugSymbolLevel differs for {}", v.name));
             }
-            let want = expected("keep");
-            let got: Vec<_> = k.rules_for(v).collect();
-            if got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
-                KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
-                KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
-            }) { out.push(format!("keepRules differ for {}", v.name)); }
+            if keep_differs() { out.push(format!("keepRules differ for {}", v.name)); }
         }
         let v1 = (21..24).contains(&k.min_for(v));
         for (i, flag) in e["signing"]["schemes"].as_array().into_iter().flatten().enumerate() {
@@ -646,52 +827,6 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
         }
     }
     if !odd.is_empty() { out.push(format!("manifest placeholders differ or cannot be verified: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
-    let resolve_asset_path = |raw: &str| {
-        let path = Path::new(raw);
-        if path.is_absolute() { crate::files::plain(path) } else { crate::files::plain(&base.join(path)) }
-    };
-    let mut theirs_assets = BTreeMap::new();
-    for entry in x["generatedAssets"].as_array().into_iter().flatten() {
-        let Some(name) = entry["name"].as_str() else { continue };
-        let sources: Vec<_> = words(&entry["from"]).into_iter().map(resolve_asset_path).collect();
-        let into = entry["into"].as_str().unwrap_or("").trim_end_matches('/').to_string();
-        let mut inc: Vec<String> = words(&entry["include"]).into_iter().map(String::from).collect();
-        inc.sort();
-        let mut exc: Vec<String> = words(&entry["exclude"]).into_iter().map(String::from).collect();
-        exc.sort();
-        let flatten = entry["flatten"] == true;
-        theirs_assets.insert(name, (sources, into, inc, exc, flatten));
-    }
-    let ours_assets = k.generated_assets_for(v);
-    let mut odd_assets = BTreeSet::new();
-    for name in theirs_assets.keys().copied().chain(ours_assets.keys().copied()) {
-        let resolved = ours_assets.get(name).and_then(|rule| {
-            let mut sources = vec![];
-            for entry in &rule.from {
-                let text = p.outside.text(entry).ok()?;
-                let trimmed = text.trim();
-                if trimmed.is_empty() { return None; }
-                sources.push(resolve_asset_path(trimmed));
-            }
-            if let Some(list) = &rule.from_list {
-                let text = p.outside.text(list).ok()?;
-                for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    sources.push(resolve_asset_path(part));
-                }
-            }
-            let mut inc = rule.include.clone();
-            inc.sort();
-            let mut exc = rule.exclude.clone();
-            exc.sort();
-            Some((sources, rule.into.trim_end_matches('/').to_string(), inc, exc, rule.flatten))
-        });
-        if theirs_assets.get(name) != resolved.as_ref() {
-            odd_assets.insert(name);
-        }
-    }
-    if !odd_assets.is_empty() {
-        out.push(format!("generatedAssets differ or cannot be verified: {}", odd_assets.into_iter().collect::<Vec<_>>().join(", ")));
-    }
 }
 
 fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() }
@@ -716,12 +851,12 @@ mod tests {
         let mut jars = CompilerJars { lock: &lock, cache: dir.join("cache"), known: BTreeMap::new() };
         let features = Features { parcelize: true, ..Features::default() };
         let paths = serde_json::json!([jar]);
-        assert!(jars.supported(&paths, &features, "2.4.21"));
-        assert!(!jars.supported(&paths, &Features::default(), "2.4.21"));
-        assert!(!jars.supported(&serde_json::json!([]), &features, "2.4.21"));
+        assert!(jars.supported(&paths, &features, "2.4.21", false));
+        assert!(!jars.supported(&paths, &Features::default(), "2.4.21", false));
+        assert!(!jars.supported(&serde_json::json!([]), &features, "2.4.21", false));
         let other = dir.join("custom").join(name);
         files::write(&other, &bytes(2)).unwrap();
-        assert!(!jars.supported(&serde_json::json!([other]), &features, "2.4.21"));
+        assert!(!jars.supported(&serde_json::json!([other]), &features, "2.4.21", false));
 
         let support = jars.cache.join("org.jetbrains/annotations/13.0/hash/annotations-13.0.jar");
         files::write(&support, &kiln_android::zip::stored(&[]).unwrap()).unwrap();
@@ -754,6 +889,47 @@ mod tests {
         project["inactiveTools"][class] = separate_tool(class).unwrap().0.into();
         assert!(root_plugins(&project).0.is_empty());
         assert!(root_plugins(&project).1[0].contains("instrumentation was disabled"));
+    }
+
+    #[test]
+    fn gradle_kotlin_dsl_plugin_requires_verified_gradle_class_and_inactive_evidence() {
+        let base = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated";
+        let root_plugin = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptRootPlugin_Decorated";
+        // Accepts valid SHA-256 digests from any Gradle distribution (e.g. 9.9.4, 9.3.1, 8.14.2).
+        for hash in [
+            "eed2e98eb7114ed2117dbaeeed353358f9562c5ffefed4ca753c2bfeae1889c9",
+            "5c27653f9ea5065944f39c9e84be4b73bfd7d9d7253bb403150333f0435de389",
+            "10bda550b09cd69f8cba1b1f82ab340aa2743562d1b59a4642c84807de6f0cb0",
+        ] {
+            let model = serde_json::json!({
+                "plugins": [base, root_plugin],
+                "inactiveTools": {(base): hash, (root_plugin): hash},
+            });
+            let (unknown, advice) = root_plugins(&model);
+            assert!(unknown.is_empty(), "{hash}: {unknown:?}");
+            assert_eq!(advice, ["Gradle supplies the Kotlin DSL accessors report separately."]);
+        }
+        // Rejects missing or malformed evidence (e.g. when kotlinDslAccessorsReport is wired or model is old).
+        let no_evidence = serde_json::json!({"plugins": [base]});
+        assert_eq!(root_plugins(&no_evidence).0, ["KotlinScriptBasePlugin"]);
+        let bad_hash = serde_json::json!({"plugins": [base], "inactiveTools": {(base): "not-a-sha256"}});
+        assert_eq!(root_plugins(&bad_hash).0, ["KotlinScriptBasePlugin"]);
+
+        // Never accepts user or spoofed plugins with the same simple name or another package.
+        let valid_sha = "eed2e98eb7114ed2117dbaeeed353358f9562c5ffefed4ca753c2bfeae1889c9";
+        for spoof in [
+            "com.acme.KotlinScriptBasePlugin",
+            "com.acme.KotlinScriptBasePlugin_Decorated",
+            "org.gradle.kotlin.dsl.plugins.base.KotlinScriptBasePlugin",
+            "org.gradle.custom.KotlinScriptBasePlugin_Decorated",
+            "KotlinScriptBasePlugin",
+        ] {
+            let model = serde_json::json!({
+                "plugins": [spoof],
+                "inactiveTools": {(spoof): valid_sha},
+            });
+            assert_eq!(root_plugins(&model).0, ["KotlinScriptBasePlugin"], "{spoof}");
+        }
     }
 
     #[test]
@@ -795,12 +971,94 @@ mod tests {
     /// `top` is merged into the model itself, such as `{"userHome":"..."}`.
     fn gaps_full(change: &str, extra: &str, top: &str) -> Vec<String> {
         let d = std::env::temp_dir().join(format!("kiln-gaps-{}", crate::files::unique())); let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
-        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", &format!("androidApplication {{\n  {extra}\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}}\n")); w("shared/res/values/a.xml", "<resources/>");
+        w("sources/K.kt", ""); w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", &format!("androidApplication {{\n  {extra}\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}}\n")); w("shared/res/values/a.xml", "<resources/>");
         let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
         m["modules"][0]["effective"]["signing"]["file"] = kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap().into();
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
         merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); merge(&mut m, serde_json::from_str(&top.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
     }
+    #[test]
+    fn ktlint_and_detekt_are_known_only_where_kiln_checks_the_same() {
+        let ours = r#"ktlint { version "1.7.1", ruleSets ["a:rules:1"] }
+  detekt { version "1.23.8", plugins ["a:b:1"], config ["detekt.yml"], buildUponDefaultConfig true }"#;
+        let theirs = r#"{"plugins":["io.gitlab.arturbosch.detekt.DetektPlugin","org.jlleitschuh.gradle.ktlint.KtlintPlugin_Decorated","org.jlleitschuh.gradle.ktlint.KtlintBasePlugin"],
+            "staticTools":{"ktlint":{"odd":[],"version":"1.7.1","ruleSets":["a:rules:1"],"exclude":[],"files":["app/src/main/java/A.kt"]},
+            "detekt":{"odd":[],"version":"1.23.8","plugins":["a:b:1"],"config":["detekt.yml"],"exclude":[],"files":["app/src/main/java/A.kt"],"buildUponDefaultConfig":true}}}"#;
+        let of = |change: &str, extra: &str| gaps_with(change, extra).into_iter().filter(|g| g.starts_with("the plugin")).collect::<Vec<_>>();
+        let unknown = |names: &[&str]| names.iter().map(|n| format!("the plugin {n} (:app): Kiln does not know what it does")).collect::<Vec<_>>();
+        let (detekt, ktlint) = (unknown(&["DetektPlugin"]), unknown(&["KtlintBasePlugin", "KtlintPlugin"]));
+        // The files do not exist here, so Kiln reads none of them: that alone keeps both.
+        assert_eq!(of(theirs, ours), [&detekt[..], &ktlint].concat());
+        let theirs = theirs.replace(r#""app/src/main/java/A.kt""#, r#""sources/K.kt""#);
+        let ours = ours.replace("ktlint {", r#"ktlint { sources ["../sources"], scripts false,"#).replace("detekt {", r#"detekt { sources ["../sources"],"#);
+        assert_eq!(of(&theirs, &ours), Vec::<String>::new());
+        // Any difference keeps the plugin of that tool a gap, and only that one.
+        for (a, b, left) in [
+            ("1.7.1", "1.8.0", &ktlint), ("a:rules:1", "a:rules:2", &ktlint), (r#"{"odd":[],"version":"1.7.1""#, r#"{"odd":["it does not fail"],"version":"1.7.1""#, &ktlint),
+            (r#"{"odd":[],"version":"1.7.1""#, r#"{"version":"1.7.1""#, &ktlint), (r#""version":"1.7.1""#, r#""baseline":"b.xml","version":"1.7.1""#, &ktlint),
+            ("1.23.8", "1.23.7", &detekt), ("a:b:1", "a:b:2", &detekt), (r#""config":["detekt.yml"]"#, r#""config":[]"#, &detekt),
+            (r#""buildUponDefaultConfig":true"#, r#""buildUponDefaultConfig":false"#, &detekt), (r#""buildUponDefaultConfig":true"#, r#""buildUponDefaultConfig":true,"allRules":true"#, &detekt),
+            (r#"{"odd":[],"version":"1.23.8""#, r#"{"odd":["it has a task"],"version":"1.23.8""#, &detekt),
+            (r#""config":["detekt.yml"],"exclude":[]"#, r#""config":["detekt.yml"],"exclude":["x/**"]"#, &detekt),
+        ] {
+            assert!(theirs.contains(a), "{a}");
+            assert_eq!(of(&theirs.replacen(a, b, 1), &ours), *left, "{a} -> {b}");
+        }
+        assert_eq!(of(&theirs, ""), [&detekt[..], &ktlint].concat());
+        // The same name from somebody else is another plugin.
+        assert_eq!(of(&theirs.replace("io.gitlab.arturbosch.detekt.DetektPlugin", "other.DetektPlugin"), &ours), detekt);
+        // In the root project the plugin often only carries the version for the others.
+        let root = |files: &str| format!(r#"{{"plugins":["io.gitlab.arturbosch.detekt.DetektPlugin"],"staticTools":{{"detekt":{{"odd":[],"version":"1.23.8","files":[{files}]}}}}}}"#);
+        assert!(gaps_full("{}", "", &root("")).iter().all(|g| !g.contains("Detekt")));
+        assert!(gaps_full("{}", "", &root(r#""src/main/kotlin/A.kt""#)).contains(&"the plugin DetektPlugin (:): Kiln does not know what it does".to_string()));
+    }
+
+    #[test]
+    fn inactive_separate_ktlint_does_not_emit_duplicate_static_tool_advice() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-ktlint-sep-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.app\"\n  compileSdk 36\n  minSdk 24\n  java 17\n}\n");
+        w("base/kiln.xdl", "jvmLibrary {\n  java 17\n}\n");
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let hash = "a2d27728445a0605c772387d907494397951b3b4bc5bb6ad436361e9aea6ca79";
+        let ktlint_odd = serde_json::json!({"odd": ["android is on"], "version": "1.7.1", "files": []});
+        let model = serde_json::json!({
+            "root": d.to_str().unwrap(),
+            "plugins": ["org.jlleitschuh.gradle.ktlint.KtlintPlugin"],
+            "inactiveTools": {"org.jlleitschuh.gradle.ktlint.KtlintPlugin": hash},
+            "staticTools": {"ktlint": ktlint_odd},
+            "modules": [
+                {
+                    "path": ":app", "dir": "app", "variant": "debug",
+                    "plugins": ["org.jlleitschuh.gradle.ktlint.KtlintPlugin", "org.jlleitschuh.gradle.ktlint.KtlintBasePlugin"],
+                    "inactiveTools": {
+                        "org.jlleitschuh.gradle.ktlint.KtlintPlugin": hash,
+                        "org.jlleitschuh.gradle.ktlint.KtlintBasePlugin": hash
+                    },
+                    "staticTools": {"ktlint": ktlint_odd},
+                    "android": {"features": {}, "sourceSets": {}}
+                },
+                {
+                    "path": ":base", "dir": "base", "variant": "",
+                    "plugins": ["org.jlleitschuh.gradle.ktlint.KtlintBasePlugin"],
+                    "inactiveTools": {"org.jlleitschuh.gradle.ktlint.KtlintBasePlugin": hash},
+                    "sourceSets": {}
+                }
+            ]
+        });
+        let (gaps, advice) = find(&model, &p, &Lock::default());
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert_eq!(advice, ["ktlint-gradle 15.0.1 runs separately. Keep Gradle for style checks and formatting."]);
+
+        // If a module explicitly declares ktlint {} in XDL, static_tools still verifies it.
+        w("base/kiln.xdl", "jvmLibrary {\n  java 17\n  ktlint { version \"1.7.1\" }\n}\n");
+        let p_declared = kiln_xdl::load(&d, &[]).unwrap();
+        let (_, advice_declared) = find(&model, &p_declared, &Lock::default());
+        assert!(advice_declared.iter().any(|a| a.contains(":base: keep Gradle's ktlint")), "{advice_declared:?}");
+        crate::files::remove(&d).unwrap();
+    }
+
     #[test]
     fn debug_credentials_and_file_must_both_agree() {
         let model = r#"{"android":{"standardDebugCredentials":true},"effective":{"signing":{"file":"ROOT/team/.android/debug.keystore","alias":"AndroidDebugKey"}}}"#;
@@ -915,11 +1173,60 @@ mod tests {
         assert!(find(&m, &p, &Lock::default()).0.iter().any(|g| g.contains("targetSdk")));
         crate::files::remove(&d).unwrap();
     }
+    #[test]
+    fn dynamic_features_and_asset_packs_must_be_the_same() {
+        let with = |more: &str| gaps(&format!(r#"{{"kind":"androidApplication","android":{{{more}}}}}"#)).join("\n");
+        let plain = with("");
+        assert!(!plain.contains("dynamicFeatures") && !plain.contains("assetPacks"), "{plain}");
+        assert!(with(r#""dynamicFeatures":[":maps"]"#).contains("dynamicFeatures"));
+        assert!(with(r#""assetPacks":[":levels"]"#).contains("assetPacks"));
+        assert!(gaps(r#"{"pack":{"instant":"on-demand"}}"#).join("").contains("instant delivery"));
+    }
+    #[test]
+    fn data_binding_is_supported_except_for_some_tests() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-binding-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n");
+        w("lib/kiln.xdl", "androidLibrary {\n  namespace \"a.lib\"\n  dataBinding {}\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  namespace \"a.app\"\n  dataBinding {}\n}\n");
+        let p = kiln_xdl::load(&d, &[]).unwrap(); let root = d.to_str().unwrap();
+        let module = |name: &str, kind: &str| serde_json::json!({
+            "path": format!(":{name}"), "kind": kind, "dir": name, "variant": "debug", "plugins": [], "declared": {},
+            "android": {"namespace": format!("a.{name}"), "features": {"dataBinding": true}, "sourceSets": {}},
+            "variantSources": {"java": [format!("{root}/{name}/build/generated/data_binding_base_class_source_out/debug/out"), format!("{root}/{name}/build/generated/data_binding_trigger/debug")]},
+            "effective": {"sets": ["main", "debug"]},
+        });
+        let mut m = serde_json::json!({"root": root, "modules": [module("lib", "androidLibrary"), module("app", "androidApplication")]});
+        let about = |m: &Value| find(m, &p, &Lock::default()).0.into_iter().filter(|g| g.contains("ata_binding") || g.contains("dataBinding")).collect::<Vec<_>>();
+        assert!(about(&m).is_empty(), "{:?}", about(&m));
+        // For a library AGP always has it in tests, for an application only with this setting.
+        for i in 0..2 { m["modules"][i]["android"]["dataBindingForTests"] = serde_json::json!(true); }
+        assert!(about(&m).len() == 1 && about(&m)[0].contains("enableForTests"), "{:?}", about(&m));
+        m["modules"][1]["android"]["dataBindingForTests"] = serde_json::json!(false);
+        m["modules"][0]["testFixturesResources"] = serde_json::json!(true);
+        assert!(about(&m).len() == 1 && about(&m)[0].contains("test fixtures"), "{:?}", about(&m));
+        crate::files::remove(&d).unwrap();
+    }
     #[test] fn nothing_is_dropped_in_silence() {
         assert!(gaps("{}").is_empty(), "{:?}", gaps("{}"));
         for (change, word) in [(r#"{"effective":{"applicationId":"a.pro"}}"#, "applicationId"), (r#"{"effective":{"versionName":"9"}}"#, "versionName"), (r#"{"effective":{"minSdk":28}}"#, "minSdk"), (r#"{"effective":{"signing":{"file":"/x/team.jks"}}}"#, "signs"), (r#"{"effective":{"native":["/x/CMakeLists.txt"]}}"#, "CMake"), (r#"{"effective":{"abiFilters":["arm64-v8a"]}}"#, "abiFilters"),
-            (r#"{"effective":{"noCompress":["onnx"]}}"#, "noCompress"), (r#"{"effective":{"parts":[":maps"]}}"#, "delivers separately are not supported: :maps"), (r#"{"effective":{"placeholders":["key"]}}"#, "placeholders"), (r#"{"effective":{"resValues":["key"]}}"#, "resValues"), (r#"{"android":{"features":{"viewBinding":true}}}"#, "viewBinding"), (r#"{"android":{"features":{"buildConfig":true}}}"#, "BuildConfig"), (r#"{"android":{"sourceSets":{"main":{"res":["ROOT/shared/res"]}}}}"#, "shared/res"),
+            (r#"{"effective":{"noCompress":["onnx"]}}"#, "noCompress"), (r#"{"effective":{"parts":[":maps"]}}"#, "delivers separately are not supported: :maps"), (r#"{"effective":{"placeholders":["key"]}}"#, "placeholders"), (r#"{"effective":{"resValues":["key"]}}"#, "resValues"), (r#"{"android":{"features":{"viewBinding":true}}}"#, "viewBinding"), (r#"{"android":{"features":{"dataBinding":true}}}"#, "dataBinding is on in only one"), (r#"{"android":{"features":{"buildConfig":true}}}"#, "BuildConfig"), (r#"{"android":{"sourceSets":{"main":{"res":["ROOT/shared/res"]}}}}"#, "shared/res"),
             (r#"{"plugins":["com.acme.MagicPlugin_Decorated"]}"#, "MagicPlugin"), (r#"{"declared":{"kapt":[{"lib":"a:b:1"}]}}"#, "kapt"), (r#"{"agp":"8.0.0"}"#, "8.0.0")] { let g = gaps(change); assert!(g.len() == 1 && g[0].contains(word), "{change}: {g:?}"); }
+    }
+    #[test]
+    fn native_builds_are_compared_with_their_own_tool() {
+        let model = |tool: &str, file: &str, more: &str| format!(r#"{{"effective":{{"native":["ROOT/app/{file}"],"{tool}":{{"ndk":"30.0.1","arguments":["A=1"],"cFlags":[],"cppFlags":[],"targets":[],"abiFilters":["x86"]{more}}}}}}}"#);
+        let ndk = r#"nativeCode { ndkBuild "jni/Android.mk", ndk "30.0.1", arguments ["A=1"], abis ["x86"] }"#;
+        let cmake = r#"nativeCode { cmake "cpp", ndk "30.0.1", arguments ["A=1"], abis ["x86"] }"#;
+        let (ours, theirs) = (model("ndkBuild", "jni/Android.mk", ""), model("cmake", "cpp/CMakeLists.txt", r#","version":"3.22.1""#));
+        assert!(gaps_with(&ours, ndk).is_empty(), "{:?}", gaps_with(&ours, ndk)); assert!(gaps_with(&theirs, cmake).is_empty(), "{:?}", gaps_with(&theirs, cmake));
+        // Another tool, file, flag or version of the NDK, and models from before Kiln knew ndk-build.
+        for (m, x, tool) in [(&theirs, ndk, "ndk-build"), (&ours, cmake, "CMake"), (&ours.replace("jni/", "other/"), ndk, "ndk-build"), (&ours.replace("A=1", "A=2"), ndk, "ndk-build"), (&ours.replace("30.0.1", "29.0.1"), ndk, "ndk-build"), (&r#"{"effective":{"native":["ROOT/app/jni/Android.mk"]}}"#.to_string(), ndk, "ndk-build"), (&theirs.replace("3.22.1", "4.0"), cmake, "CMake")] {
+            let g = gaps_with(m, x); assert!(g.len() == 1 && g[0].starts_with(&format!(":app: {tool} gets other settings")), "{m}: {g:?}");
+        }
+        assert!(gaps(&ours)[0].contains("only one of Gradle"));
+        let on = r#"{"android":{"features":{"prefab":true}}}"#; assert!(gaps_with(on, "prefab {}").is_empty()); assert_eq!(gaps(on), [":app: prefab is on in only one of Gradle and the build files"]); assert_eq!(gaps_with("{}", "prefab {}"), gaps(on));
+        assert_eq!(gaps(r#"{"android":{"features":{"prefabPublishing":true}}}"#), [":app: the build feature prefabPublishing is not supported"]);
     }
     #[test]
     fn compare_settings_without_printing_their_values() {
@@ -1075,34 +1382,52 @@ mod tests {
         assert!(g.iter().any(|x| x.contains("added actions on :app:copyConfigPatches")), "{g:?}");
         assert!(g.iter().any(|x| x.contains("Gradle adds a source or generated directory")), "{g:?}");
 
-        crate::files::remove(&d).unwrap();
-    }
-
-    #[test]
-    fn aidl_and_java_apt_are_verified_while_kapt_stays_blocked() {
-        // AIDL mismatch is reported; matching aidl {} and generated aidl_source_output_dir pass cleanly.
-        let aidl_model = r#"{"android":{"features":{"aidl":true}},"variantSources":{"java":["ROOT/app/build/generated/aidl_source_output_dir/debug/out"]}}"#;
-        let g = gaps(aidl_model);
-        assert!(g.iter().any(|x| x.contains("aidl is on in only one")), "{g:?}");
-        assert!(g.iter().any(|x| x.contains("aidl_source_output_dir")), "{g:?}");
-        assert!(gaps_with(aidl_model, "aidl {}").is_empty(), "{:?}", gaps_with(aidl_model, "aidl {}"));
-
-        // Java annotationProcessor and testAnnotationProcessor are not blocked, generated ap dirs are accepted,
-        // and -A options are checked without leaking private values.
-        let apt_model = r#"{"declared":{"annotationProcessor":[{"lib":"com.example:p:1"}],"testAnnotationProcessor":[{"lib":"com.example:tp:1"}]},"variantSources":{"java":["ROOT/app/build/generated/ap_generated_sources/debug/out"]},"tasks":{"java":{"args":["-XDstringConcat=inline","-Amy.opt=PRIVATE"]}}}"#;
-        let apt_xdl = r#"dependencies { annotationProcessor ["com.example:p:1"] } testDependencies { unit { annotationProcessor ["com.example:tp:1"] } }"#;
-        let g = gaps_with(apt_model, apt_xdl);
-        assert_eq!(g.len(), 1, "{g:?}");
-        assert!(g[0].contains("Java annotation processor options") && !g[0].contains("PRIVATE"), "{g:?}");
-        let apt_with_opts = format!(r#"{apt_xdl} processorOptions ["my.opt": "PRIVATE"]"#);
-        assert!(gaps_with(apt_model, &apt_with_opts).is_empty(), "{:?}", gaps_with(apt_model, &apt_with_opts));
-
-        // kapt (main and test) remains strictly blocked and named.
-        for cfg in ["kapt", "kaptDebug", "kaptTest"] {
-            let m = format!(r#"{{"declared":{{"{cfg}":[{{"lib":"com.example:k:1"}}]}}}}"#);
-            let g = gaps(&m);
-            assert!(g.iter().any(|x| x.contains("kapt is not supported")), "{cfg}: {g:?}");
+        // Equal filenames alone are insufficient. Both ordered inputs and
+        // the exact Java string must match the selected variant.
+        w("app/patches/b.json", "{}");
+        w("local.properties", "selection=b.json,a.json");
+        w("app/kiln.xdl", &base_xdl(r#"
+          generatedAssets [copyConfigPatches: { sourceDir "patches", fromList { localProperty "selection" } }]
+          buildConfig [FILES: { assetNames "copyConfigPatches" }]
+        "#));
+        let mut ordered = model(vec![], true);
+        let module = &mut ordered["modules"][0];
+        module["android"]["features"]["buildConfig"] = true.into();
+        module["effective"]["buildConfigFields"] = serde_json::json!({"FILES": ["String", "\"b.json,a.json\""]});
+        module["generatedAssets"][0]["from"] = serde_json::json!([d.join("app/patches/b.json"), src]);
+        let check = |model: &Value| {
+            let p = kiln_xdl::load(&d, &[]).unwrap();
+            find(model, &p, &Lock::default()).0.join("\n")
+        };
+        assert_eq!(check(&ordered), "");
+        let mut wrong = ordered.clone();
+        wrong["modules"][0]["generatedAssets"][0]["from"].as_array_mut().unwrap().reverse();
+        let errors = check(&wrong);
+        assert!(errors.contains("generatedAssets differ") && errors.contains("generated directory"), "{errors}");
+        let mut wrong = ordered.clone();
+        wrong["modules"][0]["effective"]["buildConfigFields"]["FILES"][1] = "\"a.json,b.json\"".into();
+        assert!(check(&wrong).contains("BuildConfig"));
+        wrong["modules"][0]["android"]["features"]["buildConfig"] = false.into();
+        assert!(check(&wrong).contains("cannot verify assetNames"));
+        for bad in [serde_json::json!([null]), serde_json::json!("b.json"), Value::Null] {
+            let mut wrong = ordered.clone();
+            wrong["modules"][0]["generatedAssets"][0]["from"] = bad;
+            assert!(check(&wrong).contains("generatedAssets cannot be verified"));
         }
+        let mut wrong = ordered.clone();
+        wrong["modules"][0]["extraWork"] = serde_json::json!(["added actions on :app:copyConfigPatches",
+            "task :app:copyConfigPatches wired to :app:preBuild"]);
+        let errors = check(&wrong);
+        assert!(errors.contains("added actions") && errors.contains("wired to"), "{errors}");
+        w("local.properties", "selection=");
+        ordered["modules"][0]["generatedAssets"][0]["from"] = serde_json::json!([]);
+        ordered["modules"][0]["effective"]["buildConfigFields"]["FILES"][1] = "\"\"".into();
+        assert_eq!(check(&ordered), "");
+        w("local.properties", "selection=PRIVATE");
+        let errors = check(&model(vec![], false));
+        assert!(errors.contains("generatedAssets differ") && !errors.contains("PRIVATE"), "{errors}");
+
+        crate::files::remove(&d).unwrap();
     }
 
     #[test]
@@ -1149,5 +1474,52 @@ mod tests {
         let bad = find(&make_model("releaseKey"), &p, &Lock::default()).0;
         assert!(bad.iter().any(|x| x.contains("signing key alias differs or cannot be read")), "{bad:?}");
         crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn kapt_import_requires_verified_options_and_test_path() {
+        let mut model = serde_json::json!({
+            "kaptOptions": {"arguments":{"a.b":"PRIVATE"}, "correctErrorTypes":true, "useBuildCache":true},
+            "unsupportedKapt":[], "kapt":[], "testKapt":[], "testCompile":[],
+            "tasks":{"java":{"args":["-proc:none"]}},
+            "variantSources":{"java":["ROOT/app/build/generated/source/kapt/debug"]}
+        });
+        let xdl = r#"kotlin { kapt { arguments ["a.b": "PRIVATE"], correctErrorTypes true } }"#;
+        assert!(gaps_with(&model.to_string(), xdl).is_empty());
+        model["unsupportedKapt"] = serde_json::json!(["javacOptions"]);
+        model["testKapt"] = Value::Null;
+        let errors = gaps_with(&model.to_string(), xdl);
+        assert!(errors.iter().any(|s| s.contains("kapt processor path")));
+        model["testKapt"] = serde_json::json!([]);
+        let errors = gaps_with(&model.to_string(), xdl);
+        assert!(errors.iter().any(|s| s.contains("javacOptions")));
+        assert!(!format!("{errors:?}").contains("PRIVATE"));
+    }
+
+    #[test]
+    fn aidl_and_java_apt_are_verified_and_incomplete_kapt_models_fail_closed() {
+        // AIDL mismatch is reported; matching aidl {} and generated aidl_source_output_dir pass cleanly.
+        let aidl_model = r#"{"android":{"features":{"aidl":true}},"variantSources":{"java":["ROOT/app/build/generated/aidl_source_output_dir/debug/out"]}}"#;
+        let g = gaps(aidl_model);
+        assert!(g.iter().any(|x| x.contains("aidl is on in only one")), "{g:?}");
+        assert!(g.iter().any(|x| x.contains("aidl_source_output_dir")), "{g:?}");
+        assert!(gaps_with(aidl_model, "aidl {}").is_empty(), "{:?}", gaps_with(aidl_model, "aidl {}"));
+
+        // Java annotationProcessor and testAnnotationProcessor are not blocked, generated ap dirs are accepted,
+        // and -A options are checked without leaking private values.
+        let apt_model = r#"{"declared":{"annotationProcessor":[{"lib":"com.example:p:1"}],"testAnnotationProcessor":[{"lib":"com.example:tp:1"}]},"variantSources":{"java":["ROOT/app/build/generated/ap_generated_sources/debug/out"]},"tasks":{"java":{"args":["-XDstringConcat=inline","-Amy.opt=PRIVATE"]}}}"#;
+        let apt_xdl = r#"dependencies { annotationProcessor ["com.example:p:1"] } testDependencies { unit { annotationProcessor ["com.example:tp:1"] } }"#;
+        let g = gaps_with(apt_model, apt_xdl);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].contains("Java annotation processor options") && !g[0].contains("PRIVATE"), "{g:?}");
+        let apt_with_opts = format!(r#"{apt_xdl} processorOptions ["my.opt": "PRIVATE"]"#);
+        assert!(gaps_with(apt_model, &apt_with_opts).is_empty(), "{:?}", gaps_with(apt_model, &apt_with_opts));
+
+        // Older snapshots lack the effective kapt class paths and options.
+        for cfg in ["kapt", "kaptDebug", "kaptTest"] {
+            let m = format!(r#"{{"declared":{{"{cfg}":[{{"lib":"com.example:k:1"}}]}}}}"#);
+            let g = gaps(&m);
+            assert!(g.iter().any(|x| x.contains("kapt processor path")), "{cfg}: {g:?}");
+        }
     }
 }

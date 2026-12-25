@@ -329,6 +329,19 @@ impl Table {
         }
     }
 
+    /// Adds what another table has and this one has not: the resources of an app, for a feature of it.
+    pub fn fill_from(&mut self, weaker: &Table) {
+        for (k, m) in &weaker.values {
+            let mine = self.values.entry(*k).or_default();
+            for (n, v) in m {
+                mine.entry(n.clone()).or_insert(*v);
+            }
+        }
+        for (n, c) in &weaker.styleables {
+            self.styleables.entry(n.clone()).or_insert_with(|| c.clone());
+        }
+    }
+
     /// The final ids for the names in this table: what a library sees of the app's resources.
     /// A name that the app does not have is left out, as Gradle does.
     pub fn with_ids_of(&self, app: &Table) -> Table {

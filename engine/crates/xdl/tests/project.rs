@@ -451,9 +451,10 @@ fn generated_assets_parse_merge_and_validate() {
     let data = r#"androidLibrary {
   namespace "org.example.data"
   generatedAssets [
-    configPatches: { fromList { property "config_patches", otherwise "" } },
+    configPatches: { sourceDir "inputs/patches", fromList { property "config_patches", otherwise "" } },
     shared: { from ["extra/a.json"], into "cfg", include ["**/*.json"], exclude ["**/draft/**"], flatten true },
   ]
+  buildConfig [PATCHES: { assetNames "configPatches" }]
   flavors {
     put [
       demo: { generatedAssets [shared: { from ["demo/a.json"], into "demo-cfg" }] },
@@ -473,6 +474,8 @@ fn generated_assets_parse_merge_and_validate() {
     let demo_rules = a.generated_assets_for(&demo_debug);
     assert_eq!(demo_rules.keys().copied().collect::<Vec<_>>(), ["configPatches", "shared"]);
     assert!(demo_rules["configPatches"].from_list.is_some());
+    assert_eq!(demo_rules["configPatches"].source_dir.as_deref(), Some("inputs/patches"));
+    assert_eq!(a.build_config.as_ref().unwrap()[0].value, ConstantValue::AssetNames("configPatches".into()));
     assert_eq!(demo_rules["shared"].into, "demo-cfg");
 
     let prod_staging = m.variants().into_iter().find(|v| v.name == "prodStaging").unwrap();
@@ -485,6 +488,11 @@ fn generated_assets_parse_merge_and_validate() {
         (r#"generatedAssets [empty: {}]"#, "must specify 'from' or 'fromList'"),
         (r#"generatedAssets [bad: { from ["a.json"], into "../escape" }]"#, "invalid 'into'"),
         (r#"generatedAssets ["a/b": { from ["a.json"] }]"#, "invalid generatedAssets name"),
+        (r#"generatedAssets [bad: { fromList "", sourceDir "../outside" }]"#, "invalid sourceDir"),
+        (r#"generatedAssets [bad: { fromList "", sourceDir "/outside" }]"#, "invalid sourceDir"),
+        (r#"generatedAssets [bad: { fromList "", sourceDir "build/generated" }]"#, "invalid sourceDir"),
+        (r#"generatedAssets [bad: { from [], sourceDir "cfg" }]"#, "requires fromList alone"),
+        (r#"generatedAssets [bad: { fromList "", sourceDir "cfg", exclude ["*.tmp"] }]"#, "requires fromList alone"),
     ] {
         let mod_text = format!("androidLibrary {{\n  namespace \"org.example.data\"\n  {bad}\n}}\n");
         let e = errors(ROOT, &[("core/data", &mod_text)]);
@@ -585,4 +593,129 @@ jvmLibrary {
     let s = Sources::parse(Path::new("."), bad_pub.into(), None, vec![]).unwrap();
     let errs: String = Evaluated::new(&s).project().unwrap_err().iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
     assert!(errs.contains("invalid publishing group") && errs.contains("invalid publishing version"), "{errs}");
+}
+
+#[test]
+fn metadata_rules_for_libraries() {
+    let with = |r: &str| ROOT.replace("  tools {", &format!("  metadataRules [{r}]\n  tools {{"));
+    let all = with(r#"{ module "com.old:lib", variants ["runtime"], addDependency [:libs.okhttp, "a:b:1"], removeDependency ["c:d", "e"], addCapability ["x:y"] }, { module "f.*", alignGroup "f" }"#);
+    let r = Evaluated::new(&sources_with(&all, &[]).unwrap()).project().unwrap().metadata_rules;
+    assert_eq!(r.len(), 2);
+    assert_eq!((r[0].module.as_str(), &r[0].variants[..], &r[0].remove[..]), ("com.old:lib", &["runtime".to_string()][..], &["c:d".to_string(), "e".into()][..]));
+    assert_eq!(r[0].add.iter().map(|l| l.to_string()).collect::<Vec<_>>(), ["com.squareup.okhttp3:okhttp:4.12.0", "a:b:1"]);
+    assert_eq!((&r[0].capabilities[..], &r[0].align), (&[("x".to_string(), "y".to_string())][..], &None));
+    assert_eq!((r[1].module.as_str(), r[1].align.as_deref()), ("f.*", Some("f")));
+    for (bad, says) in [
+        (r#"{ module "a:b" }"#, "changes nothing"),
+        (r#"{ module "a:b:1:x", removeDependency ["c"] }"#, "is not a library"),
+        (r#"{ module "a:b", addDependency ["c:d"] }"#, "needs its version"),
+        (r#"{ module "a:b", addDependency [:projects.core.data] }"#, "needs its version"),
+        (r#"{ module "a:b", removeDependency ["c:d:1"] }"#, "is not a dependency to remove"),
+        (r#"{ module "a:b", addCapability ["c:d:1"] }"#, "is not a capability"),
+        (r#"{ module "a:b:1", alignGroup "x" }"#, "cannot name one"),
+        (r#"{ module "a:b", variants ["runtime"], alignGroup "x" }"#, "for whole libraries"),
+        (r#"{ removeDependency ["c"] }"#, "module"),
+    ] {
+        let e = errors(&with(bad), &[]);
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn tools_for_the_sources() {
+    let model = |tools: &str| format!("jvmLibrary {{\n  java 17\n  {tools}\n}}\n");
+    // Values for all who use a tool stand in one place; a module turns it on.
+    let root = ROOT.replace("    // Every Android module.", r#"    Ktlint { version "1.7.1", ruleSets ["io.nlopez.compose.rules:ktlint:0.4.27"], editorConfig "config/.editorconfig" },
+    Detekt { version "1.23.8", config ["config/detekt.yml"], buildUponDefaultConfig true },
+    // Every Android module."#);
+    let text = model(r#"ktlint { baseline "ktlint.xml", exclude ["**/generated/**"] }
+  detekt { plugins ["io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8"], sources ["src/main/kotlin"], allRules true }"#);
+    let p = Evaluated::new(&sources_with(&root, &[("core/model-types", &text)]).unwrap()).project().unwrap();
+    let m = p.module(":core:model-types").unwrap();
+    let k = m.features.ktlint.as_ref().unwrap();
+    assert_eq!((k.version.as_str(), k.scripts, k.baseline.as_deref(), k.editor_config.as_deref()), ("1.7.1", true, Some("ktlint.xml"), Some("config/.editorconfig")));
+    assert_eq!(k.rule_sets.iter().map(|l| l.to_string()).collect::<Vec<_>>(), ["io.nlopez.compose.rules:ktlint:0.4.27"]);
+    assert_eq!(k.files, Chosen { sources: None, include: vec![], exclude: vec!["**/generated/**".into()] });
+    let d = m.features.detekt.as_ref().unwrap();
+    assert_eq!((d.version.as_str(), d.build_upon_default, d.all_rules, d.disable_defaults, &d.config[..]), ("1.23.8", true, true, false, &["config/detekt.yml".to_string()][..]));
+    assert_eq!((d.plugins.len(), &d.files.sources), (1, &Some(vec!["src/main/kotlin".to_string()])));
+    // Neither those who do not ask for them, nor the tests as a module of their own, have the tools. No library comes with them.
+    assert!(p.modules.iter().filter(|m| m.path != ":core:model-types").all(|m| m.features.ktlint.is_none() && m.features.detekt.is_none()));
+    assert!(m.unit_tests().features.ktlint.is_none() && m.test_fixtures().features.detekt.is_none());
+    assert!(!m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.group.contains("detekt") || l.group.contains("nlopez"))));
+    for (bad, says) in [
+        ("ktlint {}", "version"),
+        (r#"ktlint { version "0.50.0" }"#, "use a version 1.x of ktlint"),
+        (r#"detekt { version "2.0.0-alpha.1" }"#, "use a version 1.x of detekt"),
+        (r#"detekt { version "1.23.8", plugins [:projects.core.data] }"#, "libraries with their versions"),
+        (r#"ktlint { version "1.8.0", ruleSets ["a:b"] }"#, "libraries with their versions"),
+    ] {
+        let e = errors(ROOT, &[("core/model-types", &model(bad))]);
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}
+
+const SPLIT_ROOT: &str = "project {\n  name \"split\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n";
+const SPLIT_APP: &str = "androidApplication {\n  applicationId \"a.b\"\n  dynamicFeatures [:projects.maps, :projects.camera]\n  assetPacks [:projects.levels]\n  namespace \"a.b\"\n}\n";
+const LEVELS: &str = "assetPack {\n  packName \"levels\"\n  deliveryType \"on-demand\"\n}\n";
+
+fn part(name: &str, more: &str) -> String {
+    format!("dynamicFeature {{\n  namespace \"a.b.{name}\"\n  {more}\n  dependencies {{ implementation [:projects.app] }}\n}}\n")
+}
+
+/// An app with two features, a pack and a library, with some files changed.
+fn split(change: &[(&str, &str)]) -> Result<Project, String> {
+    let (maps, camera) = (part("maps", "keepRules [\"maps.pro\"]"), part("camera", ""));
+    let mut files = vec![("app", SPLIT_APP), ("maps", maps.as_str()), ("camera", &camera), ("levels", LEVELS), ("lib", "androidLibrary { namespace \"a.lib\" }")];
+    for (dir, text) in change {
+        files.retain(|f| f.0 != *dir);
+        files.push((dir, text));
+    }
+    let say = |l: Vec<kiln_xdl::diag::Diag>| l.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+    let s = Sources::parse(Path::new("."), SPLIT_ROOT.into(), Some(CATALOG), files.into_iter().filter(|f| !f.1.is_empty()).map(|(d, t)| (d.into(), t.into())).collect()).map_err(say)?;
+    let p = Evaluated::new(&s).project().map_err(say);
+    p
+}
+
+#[test]
+fn an_app_has_dynamic_features_and_asset_packs() {
+    let p = split(&[]).unwrap();
+    let app = p.module(":app").unwrap();
+    let a = app.android.as_ref().unwrap();
+    assert_eq!((a.dynamic_features.as_slice(), a.asset_packs.as_slice()), (&[":maps".to_string(), ":camera".into()][..], &[":levels".to_string()][..]), "in the order of the file");
+    let maps = p.module(":maps").unwrap();
+    assert!(maps.is_feature() && !app.is_feature() && !maps.is_asset_pack() && maps.feature_name() == "maps");
+    let m = maps.android.as_ref().unwrap();
+    assert_eq!((m.min_sdk, m.keep_rules.as_slice()), (24, &[KeepRules::File("maps.pro".into())][..]));
+    let levels = p.module(":levels").unwrap();
+    assert!(levels.is_asset_pack() && levels.android.is_none() && levels.dependencies.is_empty());
+    assert_eq!(levels.features.asset_pack, Some(AssetPack { name: "levels".into(), delivery: "on-demand".into() }));
+    for time in ["install-time", "fast-follow"] {
+        assert_eq!(split(&[("levels", &LEVELS.replace("on-demand", time))]).unwrap().module(":levels").unwrap().features.asset_pack.as_ref().unwrap().delivery, time);
+    }
+    // A pack that no app has yet does no harm.
+    split(&[("app", &SPLIT_APP.replace("  assetPacks [:projects.levels]\n", ""))]).unwrap();
+}
+
+#[test]
+fn features_and_packs_must_fit_their_app() {
+    let bad = |change: &[(&str, &str)], words: &[&str]| {
+        let e = split(change).expect_err(words[0]);
+        for w in words { assert!(e.contains(w), "{w}: {e}"); }
+    };
+    bad(&[("levels", &LEVELS.replace("on-demand", "later"))], &["levels/kiln.xdl:3", "fast-follow"]);
+    bad(&[("levels", &LEVELS.replace("\"levels\"", "\"1-levels\""))], &["levels/kiln.xdl:2", "'1-levels' cannot be the name of an asset pack"]);
+    bad(&[("levels", "assetPack { packName \"levels\" }")], &["deliveryType"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.maps, ", ""))], &["maps/kiln.xdl", "no app has :maps in its `dynamicFeatures`"]);
+    bad(&[("app2", &SPLIT_APP.replace("assetPacks", "// "))], &[":maps is in the `dynamicFeatures` of more than one app"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.maps,", ":projects.maps, :projects.lib,"))], &[":lib is in `dynamicFeatures` of :app and is not a dynamicFeature"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.levels", ":projects.lib"))], &[":lib is in `assetPacks` of :app and is not an assetPack"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.maps,", ":projects.maps, :projects.maps,"))], &["twice"]);
+    bad(&[("maps", "dynamicFeature { namespace \"a.b.maps\" }")], &[":maps does not depend on its app :app", "implementation [:projects.app]"]);
+    bad(&[("maps", &part("maps", "minSdk 21"))], &[":maps has minSdk 21, and its app :app has 24"]);
+    bad(&[("maps", &part("maps", "").replace(":projects.app]", ":projects.app, :projects.camera]"))], &[":camera is a dynamic feature; Kiln does not support one that depends on another"]);
+    bad(&[("lib", "androidLibrary {\n  namespace \"a.lib\"\n  dependencies { api [:projects.camera] }\n}")], &["lib/kiln.xdl:3", ":camera is a dynamic feature; no module can depend on it"]);
+    bad(&[("lib", "androidLibrary {\n  namespace \"a.lib\"\n  dependencies { api [:projects.levels] }\n}")], &["lib/kiln.xdl:3", ":levels is an asset pack"]);
+    bad(&[("levels", &LEVELS.replace("\"levels\"", "\"maps\""))], &[":maps and :levels would both be 'maps' in the bundle of :app"]);
+    bad(&[("levels", &LEVELS.replace("\"levels\"", "\"base\""))], &["'base'"]);
 }

@@ -16,6 +16,8 @@ pub mod locale;
 pub mod mockable;
 pub mod native;
 pub mod packaging;
+mod pipes;
+pub mod prefab;
 pub mod rclass;
 pub mod sign;
 pub mod symbols;
@@ -23,6 +25,7 @@ pub mod viewbinding;
 pub mod zip;
 
 pub use error::{Error, Result};
+pub use pipes::own_pipes_only;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};

@@ -9,6 +9,7 @@ use crate::eval::{check, check_block, By, Item, Merge, Origin, Rec, Rules, Val};
 use crate::outside::{plain, Given, Outside, Source, SourceKind};
 use crate::schema::Schema;
 use crate::syntax::{parse, Document, Kind, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,6 +26,8 @@ pub struct Project {
     pub force: Vec<Library>,
     /// Group and name, and what is taken in its place wherever it is asked for: a library with a version, or a module.
     pub replace: Vec<((String, String), On)>,
+    /// What libraries should have said about themselves, in order.
+    pub metadata_rules: Vec<MetadataRule>,
     pub default_variant: Option<String>,
     pub kotlin_version: String,
     pub ksp_version: Option<String>,
@@ -57,6 +60,20 @@ pub enum Address {
     MavenCentral,
     GradlePluginPortal,
     Url(String),
+}
+
+/// Group, group:name or group:name:version, with `*` for anything, and what changes for the libraries it fits.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MetadataRule {
+    pub module: String,
+    /// Empty: all.
+    pub variants: Vec<String>,
+    pub add: Vec<Library>,
+    /// `group` or `group:name`.
+    pub remove: Vec<String>,
+    pub capabilities: Vec<(String, String)>,
+    /// All libraries of the rules with this name have one version.
+    pub align: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +135,8 @@ pub type Folders = Vec<(&'static str, String)>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeCode {
     pub cmake: String,
+    /// The makefile, if `ndk-build` is used and not CMake.
+    pub ndk_build: Option<String>,
     pub ndk: String,
     pub cmake_version: String,
     pub abis: Vec<String>,
@@ -129,10 +148,22 @@ pub struct NativeCode {
 
 #[derive(Clone, Debug, Default)]
 pub struct Kotlin {
+    pub kapt: Option<Kapt>,
     pub module_name: Option<String>,
     pub opt_in: Vec<String>,
     pub arguments: Vec<String>,
     pub warnings_as_errors: Option<Given<bool>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kapt {
+    pub arguments: BTreeMap<String, String>,
+    pub correct_error_types: bool,
+    pub use_build_cache: bool,
+}
+
+impl Default for Kapt {
+    fn default() -> Self { Self { arguments: BTreeMap::new(), correct_error_types: false, use_build_cache: true } }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -159,6 +190,7 @@ pub struct Fixtures {
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
     pub separate_ksp: bool,
+    pub separate_kapt: bool,
     pub jvm_environments: Vec<(String, String)>,
     pub include_classes: Vec<String>,
     pub exclude_classes: Vec<String>,
@@ -216,6 +248,7 @@ pub struct Android {
     pub splits: Splits,
     pub signing: Vec<SigningKey>,
     pub debug_keystore: Option<String>,
+    pub licensee_asset: Option<String>,
     pub bundle: Bundle,
     // Of an app.
     pub keep_rules: Vec<KeepRules>,
@@ -224,6 +257,12 @@ pub struct Android {
     pub version_name: Option<Given<String>>,
     // Of a library.
     pub resource_prefix: Option<String>,
+    /// Of an application: its `dynamicFeature` modules in the order of the file, which gives their resources their numbers.
+    pub dynamic_features: Vec<String>,
+    /// Of an application: its `assetPack` modules.
+    pub asset_packs: Vec<String>,
+    /// This is a `dynamicFeature`: put together like a library, and delivered in the bundle of the app that lists it.
+    pub is_feature: bool,
     pub consumer_keep_rules: Vec<String>,
     // Of a test module.
     pub tested_app: Option<String>,
@@ -238,6 +277,7 @@ pub type Placeholder = (String, Given<String>);
 pub struct AssetCopy {
     pub from: Vec<Given<String>>,
     pub from_list: Option<Given<String>>,
+    pub source_dir: Option<String>,
     pub into: String,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -259,6 +299,8 @@ pub enum ConstantValue {
     /// An expression in Java.
     Java(String),
     Git(GitField),
+    /// Ordered basenames from a generatedAssets rule with sourceDir.
+    AssetNames(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -365,6 +407,7 @@ pub struct AbiSplits {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub universal_apk: bool,
+    pub version_code_offsets: std::collections::BTreeMap<String, i32>,
 }
 
 impl AbiSplits {
@@ -415,10 +458,14 @@ pub struct Features {
     pub parcelize: bool,
     /// The version of its library.
     pub view_binding: Option<String>,
+    pub data_binding: Option<DataBinding>,
     pub aidl: bool,
     pub metro: Option<Metro>,
     pub native_code: Option<NativeCode>,
+    /// Native code may use the C and C++ libraries in AARs.
+    pub prefab: bool,
     pub protobuf: Option<Protobuf>,
+    pub sql_delight: Option<SqlDelight>,
     pub google_services: bool,
     pub firebase_performance: bool,
     pub crashlytics: Option<Crashlytics>,
@@ -426,6 +473,60 @@ pub struct Features {
     pub baseline_profile: Option<BaselineProfile>,
     pub coverage: Option<Coverage>,
     pub roborazzi: bool,
+    pub ktlint: Option<Ktlint>,
+    pub detekt: Option<Detekt>,
+    /// The module is an `assetPack`: it has assets and nothing to compile.
+    pub asset_pack: Option<AssetPack>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetPack {
+    pub name: String,
+    /// `install-time`, `fast-follow` or `on-demand`.
+    pub delivery: String,
+}
+
+/// Which files of a module a tool for its sources reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chosen {
+    /// Folders relative to the module's. None: those that are usual for the tool.
+    pub sources: Option<Vec<String>>,
+    /// Relative to each source folder. Empty: all.
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ktlint {
+    pub version: String,
+    pub rule_sets: Vec<Library>,
+    /// Relative to the project's root.
+    pub editor_config: Option<String>,
+    /// Relative to the module's folder.
+    pub baseline: Option<String>,
+    pub scripts: bool,
+    pub files: Chosen,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Detekt {
+    pub version: String,
+    pub plugins: Vec<Library>,
+    /// Relative to the project's root.
+    pub config: Vec<String>,
+    /// Relative to the module's folder.
+    pub baseline: Option<String>,
+    pub build_upon_default: bool,
+    pub all_rules: bool,
+    pub disable_defaults: bool,
+    pub files: Chosen,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlDelight {
+    pub database: String,
+    pub package_name: String,
+    pub verify_migrations: bool,
 }
 
 /// Only versions with a matching set of tools and pinned AAPT2 binaries.
@@ -447,6 +548,14 @@ pub struct Compose {
     pub stability_files: Vec<String>,
     pub metrics: Given<bool>,
     pub reports: Given<bool>,
+}
+
+/// Android's plugin adds its libraries and its annotation processor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataBinding {
+    pub version: String,
+    pub default_adapters: bool,
+    pub ktx: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -536,16 +645,18 @@ pub enum Bucket {
     CompileOnlyApi,
     RuntimeOnly,
     Ksp,
+    Kapt,
     AnnotationProcessor,
 }
 
-const BUCKETS: [(&str, Bucket); 7] = [
+const BUCKETS: [(&str, Bucket); 8] = [
     ("api", Bucket::Api),
     ("implementation", Bucket::Implementation),
     ("compileOnly", Bucket::CompileOnly),
     ("compileOnlyApi", Bucket::CompileOnlyApi),
     ("runtimeOnly", Bucket::RuntimeOnly),
     ("ksp", Bucket::Ksp),
+    ("kapt", Bucket::Kapt),
     ("annotationProcessor", Bucket::AnnotationProcessor),
 ];
 
@@ -609,7 +720,7 @@ impl Dependency {
             Scope::Fixtures => "testFixtures",
         };
         let only = self.only.as_deref().unwrap_or("");
-        let parts = if self.bucket == Bucket::Ksp { ["ksp", scope, only] } else { [scope, only, bucket] };
+        let parts = if matches!(self.bucket, Bucket::Ksp | Bucket::Kapt) { [bucket, scope, only] } else { [scope, only, bucket] };
         let mut out = String::new();
         for p in parts.into_iter().filter(|p| !p.is_empty()) {
             if out.is_empty() { out.push_str(p) } else { out.push_str(&upper(p)) }
@@ -644,6 +755,20 @@ impl Module {
         a.variants()
     }
 
+    /// A `dynamicFeature` itself, not its tests.
+    pub fn is_feature(&self) -> bool {
+        !self.is_synthetic() && self.android.as_ref().is_some_and(|a| a.is_feature)
+    }
+
+    pub fn is_asset_pack(&self) -> bool {
+        self.features.asset_pack.is_some()
+    }
+
+    /// The name of a feature in the bundle: the last part of its path, as Android's plugin has it.
+    pub fn feature_name(&self) -> &str {
+        self.path.rsplit(':').next().unwrap_or(&self.path)
+    }
+
     pub fn is_synthetic(&self) -> bool {
         self.tests.is_some() || self.fixtures_of.is_some()
     }
@@ -665,12 +790,14 @@ impl Module {
         // KSP can give tests their own processor path.
         m.dependencies.retain(|d| match d.scope {
             Scope::Main => matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly)
+                || d.bucket == Bucket::Kapt && !self.testing.separate_kapt
                 || d.bucket == Bucket::Ksp && !self.testing.separate_ksp,
             Scope::Unit => true,
             Scope::Device | Scope::Fixtures => false,
         });
         // Of the features only those that change how code is compiled.
-        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(), ..Default::default() };
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(),
+            data_binding: self.features.data_binding.clone().filter(|_| self.kind == ModuleKind::AndroidLibrary && self.testing.include_android_resources), ..Default::default() };
         if let Some(a) = &mut m.android {
             a.namespace.push_str(".test");
             a.build_config = None;
@@ -1071,6 +1198,7 @@ impl<'a> Evaluated<'a> {
             repositories: b.repositories(p),
             force: b.force(p),
             replace: b.replace(p),
+            metadata_rules: b.metadata_rules(p),
             default_variant: b.text(p, "defaultVariant"),
             kotlin_version: tools.and_then(|t| b.version(t, "kotlin")).unwrap_or_default(),
             ksp_version: tools.and_then(|t| b.version(t, "ksp")),
@@ -1284,6 +1412,54 @@ impl<'e, 'a> Build<'e, 'a> {
         all
     }
 
+    fn metadata_rules(&mut self, r: See<'e, 'a>) -> Vec<MetadataRule> {
+        let mut all = vec![];
+        for i in self.items(r, "metadataRules") {
+            let Val::Rec(x) = &i.val else { continue };
+            let x = See(x);
+            let module = self.text(x, "module").unwrap_or_default();
+            if parts_of(&module) > 3 || module.split(':').any(|p| p.is_empty() || p.contains(char::is_whitespace)) {
+                self.error(self.get(x, "module").map_or(i.at, |m| m.at), format!("\"{module}\" is not a library"), "write \"group\", \"group:name\" or \"group:name:version\", with * for anything");
+            }
+            let mut rule = MetadataRule { module, variants: self.texts(x, "variants"), align: self.text(x, "alignGroup"), ..Default::default() };
+            for (at, on) in self.notations_at(x, "addDependency") {
+                match on {
+                    On::Library(l) if l.version.is_some() => rule.add.push(l),
+                    _ => self.error(at, "a dependency that a library should have named needs its version", "write \"group:name:version\""),
+                }
+            }
+            for i in self.items(x, "removeDependency") {
+                let Some(t) = text_of(i) else { continue };
+                if parts_of(&t) > 2 || t.split(':').any(|p| p.is_empty() || p.contains(char::is_whitespace)) {
+                    self.error(i.at, format!("\"{t}\" is not a dependency to remove"), "write \"group:name\" or \"group\", without a version");
+                }
+                rule.remove.push(t);
+            }
+            for i in self.items(x, "addCapability") {
+                let Some(t) = text_of(i) else { continue };
+                match t.split(':').collect::<Vec<_>>()[..] {
+                    [g, n] if !g.is_empty() && !n.is_empty() && !t.contains([' ', '*']) => rule.capabilities.push((g.into(), n.into())),
+                    _ => self.error(i.at, format!("\"{t}\" is not a capability"), "write \"group:name\", without a version"),
+                }
+            }
+            if rule.align.as_deref() == Some("") {
+                self.error(i.at, "`alignGroup` needs a name", "rules with the same name get one version");
+            }
+            if rule.align.is_some() && parts_of(&rule.module) == 3 {
+                self.error(i.at, "`alignGroup` decides the version, so `module` cannot name one", "write \"group\" or \"group:name\"");
+            }
+            // A variant has no version of its own, only the whole library has.
+            if rule.align.is_some() && !rule.variants.is_empty() {
+                self.error(i.at, "`alignGroup` is for whole libraries, and `variants` names a part of them", "write two rules");
+            }
+            if rule.align.is_none() && rule.add.is_empty() && rule.remove.is_empty() && rule.capabilities.is_empty() {
+                self.error(i.at, "this rule changes nothing", "add `addDependency`, `removeDependency`, `addCapability` or `alignGroup`");
+            }
+            all.push(rule);
+        }
+        all
+    }
+
     fn repositories(&mut self, r: See<'e, 'a>) -> Vec<Repository> {
         let address = |i: &Item| match &i.val {
             Val::One(Value { kind: Kind::Sym(s), .. }) => Some(match &**s {
@@ -1377,6 +1553,10 @@ impl<'e, 'a> Build<'e, 'a> {
         self.module_named(&text, at)
     }
 
+    fn modules_in(&mut self, r: See<'e, 'a>, name: &str) -> Vec<String> {
+        self.items(r, name).iter().filter_map(|i| self.module_named(&text_of(i)?, i.at)).collect()
+    }
+
     /// What a notation stands for; several things for a bundle.
     fn notation(&mut self, v: &Value, at: Origin) -> Vec<On> {
         match &v.kind {
@@ -1406,6 +1586,37 @@ impl<'e, 'a> Build<'e, 'a> {
         self.items(r, name).into_iter().filter_map(|i| if let Val::One(v) = &i.val { Some((v, i.at)) } else { None }).flat_map(|(v, at)| self.notation(v, at)).collect()
     }
 
+    /// Like `notations`, each with the place that names it.
+    fn notations_at(&mut self, r: See<'e, 'a>, name: &str) -> Vec<(Origin, On)> {
+        self.items(r, name).iter().filter_map(|i| if let Val::One(v) = &i.val { Some((v, i.at)) } else { None })
+            .flat_map(|(v, at)| self.notation(v, at).into_iter().map(move |on| (at, on)).collect::<Vec<_>>()).collect()
+    }
+
+    /// Libraries with a version, for a tool that has nothing to do with the versions of the project.
+    fn tool_libraries(&mut self, r: See<'e, 'a>, name: &str) -> Vec<Library> {
+        let mut all = vec![];
+        for (at, on) in self.notations_at(r, name) {
+            match on {
+                On::Library(l) if l.version.is_some() => all.push(l),
+                _ => self.error(at, format!("'{name}' takes libraries with their versions"), "write \"group:name:version\" or :libs.name"),
+            }
+        }
+        all
+    }
+
+    /// The version of a tool whose major versions Kiln knows how to run.
+    fn tool_version(&mut self, r: See<'e, 'a>, tool: &str) -> String {
+        let version = self.version(r, "version").unwrap_or_default();
+        if let Some(at) = self.get(r, "version").map(|i| i.at).filter(|_| !version.is_empty() && !(version.starts_with("1.") && version.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)))) {
+            self.error(at, format!("Kiln cannot run {tool} {version}"), format!("use a version 1.x of {tool}"));
+        }
+        version
+    }
+
+    fn chosen(&self, r: See<'e, 'a>) -> Chosen {
+        Chosen { sources: self.get(r, "sources").map(|_| self.texts(r, "sources")), include: self.texts(r, "include"), exclude: self.texts(r, "exclude") }
+    }
+
     fn library(&mut self, r: See<'e, 'a>, name: &str) -> Option<Library> {
         let i = self.get(r, name)?;
         let found = match &i.val {
@@ -1426,6 +1637,10 @@ impl<'e, 'a> Build<'e, 'a> {
         let Some(d) = self.rec(r, prop) else { return };
         for (name, bucket) in BUCKETS {
             for i in self.items(d, name) {
+                if bucket == Bucket::Kapt && matches!(scope, Scope::Device | Scope::Fixtures) {
+                    self.error(i.at, "kapt is supported for main and unit test sources only", "use dependencies or testDependencies.unit");
+                    continue;
+                }
                 let mut add = |b: &mut Self, on: On, test_fixtures: bool, exclude: Vec<(String, Option<String>)>, transitive, artifact: Option<Artifact>| {
                     let new = Dependency { scope, bucket, only: only.map(Into::into), on, test_fixtures, exclude, transitive, artifact, from: b.at(i.at), via };
                     // A feature and the module may name the same thing; it counts once.
@@ -1513,11 +1728,39 @@ impl<'e, 'a> Build<'e, 'a> {
         }
     }
 
+    fn asset_pack(&mut self, m: &ModuleSource, r: See<'e, 'a>, preset: Option<&str>) -> Module {
+        let pack = AssetPack { name: self.text(r, "packName").unwrap_or_default(), delivery: self.text(r, "deliveryType").unwrap_or_default() };
+        let good = |n: &str| n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if let Some(i) = self.get(r, "packName").filter(|_| !good(&pack.name)) {
+            self.error(i.at, format!("'{}' cannot be the name of an asset pack", pack.name), "start with a letter, and use only letters, digits and '_'");
+        }
+        Module {
+            replace: vec![],
+            path: m.path.clone(),
+            dir: m.dir.clone(),
+            file: m.doc.file.clone(),
+            kind: ModuleKind::JvmLibrary,
+            tests: None,
+            fixtures_of: None,
+            preset: preset.map(Into::into),
+            java: 17,
+            kotlin: Kotlin::default(),
+            processor_options: vec![],
+            dependencies: vec![],
+            sources: vec![],
+            testing: Testing::default(),
+            lint: Lint::default(),
+            android: None,
+            features: Features { asset_pack: Some(pack), ..Features::default() },
+        }
+    }
+
     fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, project_name: &str, kotlin: &str, plugin: AndroidPlugin) -> (Module, Option<Publishing>) {
         let r = self.see(rec);
+        if &*self.e.s.scopes[rec.scope].block == "assetPack" { return (self.asset_pack(m, r, preset), None); }
         let kind = match &*self.e.s.scopes[rec.scope].block {
             "androidApplication" => ModuleKind::AndroidApplication,
-            "androidLibrary" => ModuleKind::AndroidLibrary,
+            "androidLibrary" | "dynamicFeature" => ModuleKind::AndroidLibrary,
             "androidTest" => ModuleKind::AndroidTest,
             _ => ModuleKind::JvmLibrary,
         };
@@ -1528,7 +1771,8 @@ impl<'e, 'a> Build<'e, 'a> {
         for e in &rec.exts {
             let before = deps.len();
             let (x, via): (_, &'static str) = (See(e), &self.e.s.scopes[e.scope].block);
-            if self.flag(x, "addLibraries") {
+            // Tools for the sources bring no libraries.
+            if self.e.s.scopes[e.scope].props.iter().any(|p| &*p.name == "addLibraries") && self.flag(x, "addLibraries") {
                 self.all_dependencies(x, None, Some(via), &mut deps);
                 for (name, i) in self.map(x, "buildTypes") {
                     let Val::Rec(b) = &i.val else { continue };
@@ -1553,6 +1797,9 @@ impl<'e, 'a> Build<'e, 'a> {
             deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
         }
         let features = self.features(rec, types.as_deref(), plugin);
+        if let Some(x) = rec.ext(self.e.s, "dataBinding").filter(|_| kind == ModuleKind::AndroidTest) {
+            self.error(x.at, "a module that only has tests cannot have data binding: it is for applications and libraries", "remove `dataBinding`");
+        }
         let mut bring = |via: &'static str, bucket, group: &str, name: &str, version: &str, at: &'e Rec<'a>| {
             let mut from = self.at(at.at);
             from.order = order(at.at);
@@ -1565,8 +1812,33 @@ impl<'e, 'a> Build<'e, 'a> {
         if let (Some(v), Some(x)) = (&features.view_binding, rec.ext(self.e.s, "viewBinding")) {
             bring("viewBinding", Bucket::Api, "androidx.databinding", "viewbinding", v, x);
         }
+        if let (Some(b), Some(x)) = (&features.data_binding, rec.ext(self.e.s, "dataBinding")) {
+            let group = "androidx.databinding";
+            bring("dataBinding", Bucket::Api, group, "databinding-common", &b.version, x);
+            bring("dataBinding", Bucket::AnnotationProcessor, group, "databinding-compiler", &b.version, x);
+            if b.default_adapters {
+                for name in ["databinding-runtime", "databinding-adapters"] {
+                    bring("dataBinding", Bucket::Api, group, name, &b.version, x);
+                }
+            }
+            if b.ktx {
+                bring("dataBinding", Bucket::Api, group, "databinding-ktx", &b.version, x);
+            }
+        }
         if let (Some(m), Some(x)) = (&features.metro, rec.ext(self.e.s, "metro")) {
             bring("metro", Bucket::Implementation, "dev.zacsweers.metro", "runtime", &m.version, x);
+        }
+        // The APK with a library's tests runs its bindings, and so do tests on this computer that have resources: there, too, the annotation processor makes what is missing.
+        if let (Some(b), Some(x), ModuleKind::AndroidLibrary) = (&features.data_binding, rec.ext(self.e.s, "dataBinding"), kind) {
+            let resources = self.rec(r, "testing").and_then(|t| self.rec(t, "unit")).is_some_and(|u| self.flag(u, "includeAndroidResources"));
+            let mut from = self.at(x.at);
+            from.order = order(x.at);
+            for scope in [Scope::Device, Scope::Unit].into_iter().filter(|s| self.flag(See(x), "addLibraries") && (*s == Scope::Device || resources)) {
+                let on = On::Library(Library { group: "androidx.databinding".into(), name: "databinding-compiler".into(), version: Some(b.version.clone()) });
+                if !deps.iter().any(|d| d.only.is_none() && !d.test_fixtures && (d.scope, d.bucket, &d.on) == (scope, Bucket::AnnotationProcessor, &on)) {
+                    deps.push(Dependency { scope, bucket: Bucket::AnnotationProcessor, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from: from.clone(), via: Some("dataBinding") });
+                }
+            }
         }
         if kind == ModuleKind::JvmLibrary {
             let item = ["testing", "testDependencies"].into_iter().find_map(|p| self.rec(r, p).and_then(|t| self.get(t, "device")));
@@ -1575,11 +1847,23 @@ impl<'e, 'a> Build<'e, 'a> {
             }
         }
         let mut kotlin = self.rec(r, "kotlin").map_or_else(Kotlin::default, |k| Kotlin {
+            kapt: self.rec(k, "kapt").map(|a| Kapt {
+                arguments: self.map(a, "arguments").filter_map(|(key, item)| Some((key, text_of(item)?))).collect(),
+                correct_error_types: self.flag(a, "correctErrorTypes"),
+                use_build_cache: self.flag(a, "useBuildCache"),
+            }),
             module_name: self.text(k, "moduleName"),
             opt_in: self.texts(k, "optIn"),
             arguments: self.texts(k, "compilerArguments"),
             warnings_as_errors: self.switch(k, "warningsAsErrors"),
         });
+        if let Some(a) = self.rec(r, "kotlin").and_then(|k| self.rec(k, "kapt")) {
+            for (key, item) in self.map(a, "arguments").collect::<Vec<_>>() {
+                if key.is_empty() || key.contains('=') || key == "kapt.kotlin.generated" {
+                    self.error(item.at, "invalid or reserved kapt argument", "use an annotation processor option name without -A or =");
+                }
+            }
+        }
         if m.path == ":" && kotlin.module_name.is_none() {
             kotlin.module_name = Some(if project_name.is_empty() { "root".into() } else { project_name.into() });
         }
@@ -1625,6 +1909,11 @@ impl<'e, 'a> Build<'e, 'a> {
                 self.error(i.at, format!("{} has no Android, so testFixtures cannot have androidResources", m.path), "remove `androidResources` or make it an androidLibrary");
             }
         }
+        if features.data_binding.is_some() && testing.fixtures.as_ref().is_some_and(|f| f.android_resources) {
+            if let Some(i) = self.rec(r, "testing").and_then(|t| self.rec(t, "fixtures")).and_then(|f| self.get(f, "androidResources")) {
+                self.error(i.at, format!("{} has data binding, and Kiln does not have it for test fixtures with Android resources", m.path), "remove `androidResources`, or move the layouts of the fixtures to a library");
+            }
+        }
         (Module {
             replace: self.replace(r),
             path: m.path.clone(),
@@ -1651,6 +1940,7 @@ impl<'e, 'a> Build<'e, 'a> {
         let Some(r) = self.rec(r, "testing") else { return t };
         t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
+            t.separate_kapt = self.flag(u, "separateKapt");
             t.separate_ksp = self.flag(u, "separateKsp");
             for (key, item) in self.map(u, "jvmEnvironments") {
                 let Some(value) = text_of(item) else { continue };
@@ -1754,7 +2044,16 @@ impl<'e, 'a> Build<'e, 'a> {
                 continue;
             }
             let flatten = self.flag(x, "flatten");
-            out.push((name, AssetCopy { from, from_list, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
+            let source_dir = self.text(x, "sourceDir");
+            if let Some(dir) = &source_dir {
+                if dir.contains(['\\', '\0', ':']) || dir.split('/').any(|p| matches!(p, "" | "." | ".." | ".kiln" | "build")) {
+                    self.error(i.at, format!("generatedAssets '{name}' has invalid sourceDir"), "use a module-relative source folder without '..' or build outputs");
+                }
+                if from_list.is_none() || has_from || !include.is_empty() || !exclude.is_empty() || flatten {
+                    self.error(i.at, format!("generatedAssets '{name}' requires fromList alone with sourceDir"), "remove from, filters and flatten");
+                }
+            }
+            out.push((name, AssetCopy { from, from_list, source_dir, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
         }
         out
     }
@@ -1774,6 +2073,9 @@ impl<'e, 'a> Build<'e, 'a> {
                 }
                 Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "JavaConstant" => {
                     (self.text(See(rec), "type").unwrap_or_default(), ConstantValue::Java(self.text(See(rec), "value").unwrap_or_default()))
+                }
+                Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "AssetNames" => {
+                    ("String".into(), ConstantValue::AssetNames(self.text(See(rec), "assetNames").unwrap_or_default()))
                 }
                 Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "GitConstant" => {
                     let short = self.int(See(rec), "short");
@@ -1925,6 +2227,13 @@ impl<'e, 'a> Build<'e, 'a> {
         match kind {
             ModuleKind::AndroidApplication => {
                 a.debug_keystore = self.text(r, "debugKeystore");
+                if let Some(file) = self.text(r, "licenseeAsset") {
+                    let valid = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                    if !file.strip_suffix(".json").is_some_and(|stem| stem.split('/').all(valid)) {
+                        self.error(r.0.at, "invalid licenseeAsset", "use a relative JSON asset path");
+                    }
+                    a.licensee_asset = Some(file);
+                }
                 if a.debug_keystore.is_some() && a.signing.iter().any(|k| k.name == "debug") {
                     self.error(r.0.at, "debugKeystore and signing both define the debug key", "choose one");
                 }
@@ -1943,9 +2252,21 @@ impl<'e, 'a> Build<'e, 'a> {
                                 }
                             }
                         }
-                        a.splits.abi = AbiSplits { enable, include, exclude, universal_apk };
+                        a.splits.abi = AbiSplits { enable, include, exclude, universal_apk, ..Default::default() };
+                        let targets = a.splits.abi.abis();
+                        for (name, item) in self.map(abi, "versionCodeOffsets") {
+                            if !targets.contains(&name) {
+                                self.error(item.at, format!("no enabled ABI split for '{name}'"), "name an ABI included by splits.abi");
+                            }
+                            if let Val::One(Value { kind: Kind::Int(offset), .. }) = &item.val {
+                                match i32::try_from(*offset) {
+                                    Ok(n) if n > 0 => { a.splits.abi.version_code_offsets.insert(name, n); }
+                                    _ => self.error(item.at, "invalid versionCode offset", "use a positive 32-bit integer"),
+                                }
+                            }
+                        }
                         if a.splits.abi.enable {
-                            if a.splits.abi.abis().is_empty() && !a.splits.abi.universal_apk {
+                            if targets.is_empty() && !a.splits.abi.universal_apk {
                                 self.error(abi.0.at, "splits.abi is enabled with no ABIs and universalApk false", "include at least one ABI or set `universalApk true`");
                             }
                             if !a.splits.abi.accepts_filters(&a.packaging.abi_filters) {
@@ -1958,6 +2279,12 @@ impl<'e, 'a> Build<'e, 'a> {
                 a.version_code = self.given(r, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None });
                 a.keep_rules = self.items(r, "keepRules").iter().filter_map(keep_rules).collect();
                 a.version_name = self.given_text(r, "versionName");
+                a.dynamic_features = self.modules_in(r, "dynamicFeatures");
+                a.asset_packs = self.modules_in(r, "assetPacks");
+            }
+            ModuleKind::AndroidLibrary if &*self.e.s.scopes[r.0.scope].block == "dynamicFeature" => {
+                a.is_feature = true;
+                a.keep_rules = self.items(r, "keepRules").iter().filter_map(keep_rules).collect();
             }
             ModuleKind::AndroidLibrary => {
                 a.resource_prefix = match self.one(r, "resourcePrefix") {
@@ -2097,6 +2424,11 @@ impl<'e, 'a> Build<'e, 'a> {
                 }
             }
         }
+        if let Some(x) = on("nativeCode").filter(|x| self.get(*x, "ndkBuild").is_some()) {
+            if let Some(i) = self.get(x, "cmake").filter(|i| i.at.by == By::File) {
+                self.error(i.at, "a module builds its native code with CMake or with ndk-build, not with both", "remove `cmake` or `ndkBuild`");
+            }
+        }
         Features {
             compose: on("compose").map(|x| Compose {
                 stability_files: self.texts(x, "stabilityFiles"),
@@ -2109,9 +2441,15 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin_serialization: on("kotlinSerialization").is_some(),
             parcelize: on("parcelize").is_some(),
             view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| plugin.version().into())),
+            data_binding: on("dataBinding").map(|x| DataBinding {
+                version: self.version(x, "version").unwrap_or_else(|| plugin.version().into()),
+                default_adapters: self.flag(x, "addDefaultAdapters"),
+                ktx: self.flag(x, "addKtx"),
+            }),
             aidl: on("aidl").is_some(),
             native_code: on("nativeCode").map(|x| NativeCode {
                 cmake: self.text(x, "cmake").unwrap_or_default(),
+                ndk_build: self.text(x, "ndkBuild"),
                 ndk: self.text(x, "ndk").unwrap_or_default(),
                 cmake_version: self.text(x, "cmakeVersion").unwrap_or_default(),
                 abis: self.texts(x, "abis"),
@@ -2120,7 +2458,18 @@ impl<'e, 'a> Build<'e, 'a> {
                 cpp_flags: self.texts(x, "cppFlags"),
                 targets: self.texts(x, "targets"),
             }),
+            prefab: on("prefab").is_some(),
             metro: on("metro").map(|x| Metro { version: self.version(x, "version").unwrap_or_default(), options: self.map(x, "options").filter_map(|(k, i)| Some((k, text_of(i)?))).collect() }),
+            sql_delight: on("sqlDelight").map(|x| {
+                let database = self.text(x, "database").unwrap_or_default();
+                let package_name = self.text(x, "packageName").unwrap_or_default();
+                let ident = |name: &str| !name.is_empty() && name.bytes().enumerate().all(|(i, c)|
+                    c == b'_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit());
+                if !ident(&database) || !package_name.split('.').all(ident) {
+                    self.error(x.0.at, "invalid SQLDelight database or packageName", "use a class name and a dot-separated package");
+                }
+                SqlDelight { database, package_name, verify_migrations: self.flag(x, "verifyMigrations") }
+            }),
             protobuf: on("protobuf").and_then(|x| Some(Protobuf { protoc: self.library(x, "protoc")?, lite: self.flag(x, "lite"), kotlin: self.flag(x, "kotlin") })),
             google_services: on("googleServices").is_some(),
             firebase_performance: on("firebasePerformance").is_some(),
@@ -2135,6 +2484,25 @@ impl<'e, 'a> Build<'e, 'a> {
             }),
             coverage: on("coverage").map(|x| Coverage { measured_in: self.texts(x, "measuredIn"), jacoco: self.version(x, "jacoco"), exclude: self.texts(x, "exclude") }),
             roborazzi: on("roborazzi").is_some(),
+            ktlint: on("ktlint").map(|x| Ktlint {
+                version: self.tool_version(x, "ktlint"),
+                rule_sets: self.tool_libraries(x, "ruleSets"),
+                editor_config: self.text(x, "editorConfig"),
+                baseline: self.text(x, "baseline"),
+                scripts: self.flag(x, "scripts"),
+                files: self.chosen(x),
+            }),
+            detekt: on("detekt").map(|x| Detekt {
+                version: self.tool_version(x, "detekt"),
+                plugins: self.tool_libraries(x, "plugins"),
+                config: self.texts(x, "config"),
+                baseline: self.text(x, "baseline"),
+                build_upon_default: self.flag(x, "buildUponDefaultConfig"),
+                all_rules: self.flag(x, "allRules"),
+                disable_defaults: self.flag(x, "disableDefaultRuleSets"),
+                files: self.chosen(x),
+            }),
+            asset_pack: None,
         }
     }
 }
@@ -2144,6 +2512,10 @@ fn text_of(i: &Item) -> Option<String> {
         Val::One(Value { kind: Kind::Str(s) | Kind::Sym(s) | Kind::Ident(s), .. }) => Some(s.to_string()),
         _ => None,
     }
+}
+
+fn parts_of(notation: &str) -> usize {
+    notation.split(':').count()
 }
 
 fn keep_rules(i: &Item) -> Option<KeepRules> {
@@ -2225,6 +2597,18 @@ mod tests {
         // Omitting include uses AGP's default 4 ABIs minus exclude.
         let p = eval(r#"splits { abi { enable true, exclude ["x86"] } }"#, "").unwrap();
         assert_eq!(p.module(":app").unwrap().android.as_ref().unwrap().splits.abi.abis(), ["arm64-v8a", "armeabi-v7a", "x86_64"]);
+
+        for extra in [
+            r#"enable false, versionCodeOffsets ["arm64-v8a": 1]"#,
+            r#"enable true, exclude ["x86"], versionCodeOffsets ["x86": 1]"#,
+            r#"enable true, versionCodeOffsets ["universal": 1]"#,
+            r#"enable true, versionCodeOffsets ["x86": 2147483648]"#,
+            r#"enable true, versionCodeOffsets ["x86": 0]"#,
+        ] {
+            assert!(eval(&format!("splits {{ abi {{ {extra} }} }}"), "").is_err(), "{extra}");
+        }
+        assert!(eval(r#"splits { abi { enable true, universalApk true } }
+            packaging { nativeLibraries { abiFilters ["arm64-v8a"] } }"#, "").unwrap_err().contains("cannot be combined"));
 
         // Disabled splits produce empty ABI list.
         let p = eval(r#"splits { abi { enable false, include ["arm64-v8a"] } }"#, "").unwrap();

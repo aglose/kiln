@@ -62,6 +62,23 @@ featureImpl {
 
 - **Order means something**: libraries count from top to bottom, and what a feature brings stands where its block does, unless the module names the same library itself. Of two libraries with the same class or resource the first wins, as in Gradle.
 
+### Ordered generated assets
+
+An Android module can select files from one source directory and publish the same ordered names as a Java string.
+
+```
+generatedAssets [
+  patches: { sourceDir "patches", fromList { localProperty "selected", otherwise "" } }
+]
+buildConfig [PATCHES: { assetNames "patches" }]
+```
+
+With `selected=b.json, a.json` in the project's root `local.properties`, Kiln copies the two files from the module's `patches/` into `assets/` and sets `BuildConfig.PATCHES` to `"b.json,a.json"`. Use `property` for a Gradle property. An empty selection removes previous copies and gives an empty string. An optional `into` changes the destination folder while the field still contains basenames.
+
+`sourceDir` requires a list of regular filenames. Kiln rejects missing files, links, subpaths, duplicates, empty items, Android-ignored names and `.gz` files that Android would rename. Use ordinary `from` or `fromList` without `sourceDir` for directory copies and filters.
+
+Gradle import sees the current inputs of a verified declarative `Copy` or `Sync`. To use a property, edit the generated XDL and repeat the comparison. The ordered paths and any `BuildConfig` field must match Gradle. Changing the selection makes the comparison stale under strict import. Editing only the file bytes requires a rebuild. An XDL rule cannot authorize a Gradle `doLast` action, even if it declares the same inputs and outputs.
+
 ### Libraries
 
 Repositories are asked in the order of the file. One may have a login and rules:
@@ -100,7 +117,20 @@ replace [
 
 A module can also declare `replace`. Its entries override the root rules when resolving that module and its tests. They do not follow the module into another module’s graph. Import uses module rules when another graph still resolves the original library or selects a different replacement library. Different resolved versions alone can arise from version conflicts. Import reports conflicting replacement libraries within one module.
 
-Gradle composite substitutions become project replacements. For example, an included build named `widgets` can supply `:projects.widgets.core` from its `:core` library. Import uses Gradle’s build tree paths for both automatic and explicit substitutions. Keep the included source trees at the same relative locations. Their module files, root Gradle settings and build logic participate in the import freshness check. Component metadata rules remain unsupported.
+Gradle composite substitutions become project replacements. For example, an included build named `widgets` can supply `:projects.widgets.core` from its `:core` library. Import uses Gradle’s build tree paths for both automatic and explicit substitutions. Keep the included source trees at the same relative locations. Their module files, root Gradle settings and build logic participate in the import freshness check.
+
+A library whose own metadata is wrong is corrected with `metadataRules` in the root file. They do what Gradle's `dependencies.components.withModule(...)` and `all(...)` do in the common cases:
+
+```
+metadataRules [
+  { module "com.company:bridge", addDependency ["com.company:core:2.1"], removeDependency ["com.company:junk"] },
+  { module "com.company:legacy", variants ["runtime"], removeDependency ["com.google.guava"] },
+  { module "org.old:logging", addCapability ["org.new:logging"] },
+  { module "com.fasterxml.jackson.*", alignGroup "jackson" },
+]
+```
+
+`module` is a group, a group with everything below it, one library, one version of it, or `*`. `variants` names the variants a rule is for: `compile` and `runtime` for a library with only a POM, otherwise those of its Gradle metadata. Libraries of rules with the same `alignGroup` get one version, the highest that one of them has, where they have it. `addCapability` says that a library contains another one, so having both is an error that `replace` can solve. The rules count wherever the library is used, also in tests and in the tools below, and a change to them makes a new `kiln.lock`. Import does not read these rules from Gradle's scripts: it names the class path that differs, and you write the rule. Rules that change attributes, files or the status of a version have no word.
 
 An exact Maven version such as `1.2-SNAPSHOT` needs a repository that publishes timestamped files and version-level `maven-metadata.xml`. Kiln records each concrete filename, repository and SHA-256 in `kiln.lock`. An existing lock continues to select those bytes, even when the repository advertises a newer snapshot. Run `kiln lock` to select the latest publication, or repeat `kiln import` to compare it with Gradle. Offline builds need the pinned files in the local cache. Unversioned local snapshots without a timestamp and build number cannot be pinned.
 
@@ -124,7 +154,9 @@ androidLibrary {
 ```
 
 - `viewBinding` writes the same classes as Android's plugin; the version is that of the small library they need.
-- `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. The libraries are packed as CMake made them; Kiln does not strip them.
+- `dataBinding` uses the library and the annotation processor of Android's plugin, and brings the dependencies that the plugin adds. `addKtx false` and `addDefaultAdapters false` leave out the optional ones. As in Gradle without kapt, only Java can hold `@BindingAdapter` and `@Bindable`, and Kotlin does not see the class `BR`.
+- `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. With `ndkBuild "src/main/jni/Android.mk"` it runs the NDK's `ndk-build` instead. A module uses one of the two. The module keeps the libraries as they were made; the app strips them when it knows the NDK.
+- `prefab {}` offers the C++ libraries in the module's AARs to `nativeCode`: to CMake for `find_package`, to `ndk-build` for `$(call import-module,prefab/<name>)`. Kiln picks the library that fits the processor, the lowest Android version, the NDK and the C++ library, and says why when none does. It does not make AARs with C++ libraries for others (`prefabPublishing`).
 - `resValues` declares generated Android resources by type and name. A build type wins over a flavor, and the highest-priority flavor wins over the module default. Only the winning values are read. The importer checks them against Gradle's generation task. It reports unverified keys without printing their values.
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
@@ -133,12 +165,13 @@ androidLibrary {
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `test`, `device-test`, `run` and `stop` exist. `why` is still planned. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run` and `stop` exist. `why` is still planned. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
 | `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
 | `kiln lint :app --variant demoRelease --vital` | Checks fatal lint issues. Leave out `--vital` for the full lint report. |
+| `kiln check-style --locked --offline` | Checks the Kotlin sources of every module that has a `ktlint` or `detekt` block. With `--fix`, or as `kiln format`, ktlint first corrects what it can |
 | `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
 | `kiln device-test :app --device SERIAL` | Builds and installs both APKs, runs instrumentation and writes JUnit XML. Use `--assemble-only` instead of `--device SERIAL` to build without adb |
 | `kiln run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
@@ -276,6 +309,7 @@ The first build ever is long because every library is converted to dex once. Tha
 | R classes, BuildConfig, small generated resources | Rust |
 | Manifest | Google's manifest merger, in the JVM |
 | Protobuf | protoc |
+| SQLDelight interfaces | SQLDelight 2.4.1 in an isolated JVM before KSP and Kotlin |
 | KSP | KSP 2, in the JVM |
 | Kotlin | Kotlin's Build Tools API, in the JVM, incremental |
 | Java | javac, in the JVM |
@@ -288,6 +322,35 @@ The first build ever is long because every library is converted to dex once. Tha
 | Package and sign | Rust; unchanged entries keep their compressed bytes |
 
 A library's dex depends on more than its jar: the class changes, the libraries it is desugared against, `minSdk`, the desugaring settings and D8's version are all part of its key.
+
+### SQLDelight interfaces
+
+An Android module can declare `sqlDelight { database "Catalog", packageName "ex.db", verifyMigrations true }`. Kiln pins the compiler and SQLite 3.18 dialect in the lock. It reads `.sq` and `.sqm` files from `src/<set>/sqldelight` and regenerates the Kotlin sources when the inputs change or an output goes missing. Keep the runtime dependency in the module. The separate Gradle tasks for schema snapshots and migration tests remain outside the build.
+
+Import checks one database with the standard Android source folders, output directory, generator action, options and compiler JARs. It reports custom generators, database dependencies, flavored modules and other dialects as gaps.
+
+### Licensee assets
+
+For Licensee 1.14.1, `kiln import` can write `licenseeAsset "app/cash/licensee/artifacts.json"` on an Android application. It checks the plugin JAR, the report and copy actions, the destination and the connection to the selected variant's asset merger. It recognizes Licensee's own copy task and the reviewed single-file copy implementation in Element X.
+
+Licensee resolves and validates the POM metadata during import. This includes modules without a runtime file and respects the project's exclusions. Kiln keeps the normalized records in `kiln.lock` with the runtime graph fingerprint and report checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. Import runs neither Gradle task. A new variant, changed Gradle inputs or a lock refresh requires another import. Kiln does not run license policy checks independently.
+
+### ABI split versions
+
+With `versionCode 100`, the following configuration gives the universal APK code 100, the arm64 APK code 102 and the x86_64 APK code 104.
+
+```
+splits {
+  abi {
+    enable true
+    include ["arm64-v8a", "x86_64"]
+    universalApk true
+    versionCodeOffsets ["arm64-v8a": 2, "x86_64": 4]
+  }
+}
+```
+
+The base code stays in BuildConfig and the app bundle. Kiln applies positive offsets to the linked APK manifest before signing. Unlisted splits use the base code. Import checks that all enabled variants use the same offsets. With a universal APK, `abiFilters` may select exactly the split ABIs. Other combinations remain blocked.
 
 ## Release builds
 
@@ -338,9 +401,37 @@ For non-debuggable APKs with a baseline profile, Kiln writes dex metadata beside
 
 - **Compared with Gradle's**: bundletool made the APKs for all devices from both bundles. For the shrunk test app all 237 APKs had the same contents, byte for byte. For Now in Android the classes were the same; what differed were line numbers inside XML files, the mark of the mapping in the dex files, and the note about git.
 - **Time**, for a clean Now in Android with nothing running, without `lintVital` (2 rounds): Gradle 193 and 189 s with 8 GB, Kiln with `--once` 144 and 141 s with 4.1 to 4.6 GB. Most of it is R8, which both use.
-- **How the store splits it** stands in the block `bundle`, for example `bundle { splitLanguage false }`; `kiln import` takes it over. Feature modules, asset packs and folders for some devices only are not supported, and Kiln says so.
+- **How the store splits it** stands in the block `bundle`, for example `bundle { splitLanguage false }`; `kiln import` takes it over. Folders for some devices only are not supported, and Kiln says so.
 - **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums and dependency edges from the lock. Older locks need `kiln lock` to record these edges. `bundle { libraries false }` leaves the list out.
 - Names of source files are not in it, not even where Gradle leaves them.
+
+### Dynamic features and asset packs
+
+A module can be a part of an app that the store delivers by itself. The app names both kinds, and only `kiln build --bundle` can build an app with dynamic features:
+
+```
+androidApplication {
+  dynamicFeatures [:projects.maps]
+  assetPacks [:projects.levels]
+}
+dynamicFeature {                  // maps/kiln.xdl; src/main/AndroidManifest.xml says when it is delivered
+  namespace "org.example.maps"
+  dependencies { implementation [:projects.app] }
+}
+assetPack {                       // levels/kiln.xdl; the files are in src/main/assets
+  packName "levels"
+  deliveryType "on-demand"        // or "install-time", "fast-follow"
+}
+```
+
+- **A feature** is compiled against its app and linked against the app's resources. It brings the classes, resources and files that its app does not have, by the name of a library and not by its version, as in Gradle. ID, version, target and signature are the app's. The app's manifest lists the components of all features.
+- **Numbers for resources** follow the order of `dynamicFeatures`: down from `0x7e`, or up from `0x80` when the app has `minSdk` 26 or more. Changing the order changes them.
+- **`minify`** stands in the app and shrinks the features with it, with their `keepRules`; R8 gives each feature its own dex files.
+- **An APK** cannot have dynamic features, so `kiln build` without `--bundle` stops and says so. Packs with `install-time` are put into an APK, which Gradle does not do; for the others there is a note.
+- **Compared with Gradle's** by `tests/features_assetpacks.py`: the same files, manifests and classes, and with R8 the same dex files, byte for byte.
+- **Not supported**, and refused with a message: a feature that depends on another feature, Hilt in a feature, and `shrinkResources` or `firebasePerformance` in an app with features. `kiln import` reports instant delivery of a pack and device tests of a feature.
+- **The baseline profile** covers only the dex files of the app itself.
+- **`kiln lint` does not look into features.** It can call a resource of the app unused that only a feature uses.
 
 ### Native symbols
 
@@ -369,6 +460,21 @@ lint {
 Standalone lint checks the source manifest for version fields. Kiln supplies them during merging. For an application, Kiln reads the merged manifest and disables the SDK's `MissingVersion` check only when both `android:versionCode` and `android:versionName` are present and nonempty. Other manifest checks still read the source files.
 
 `checkReleaseBuilds` follows Gradle on import. For hand-written projects it defaults to false. When enabled, non-debuggable APK and bundle builds run fatal checks before packaging. `kiln lint --vital` runs them separately. These reports use the `lint-vital` folder. The SDK's lint version and model can differ from Gradle's. Compare findings before switching CI.
+
+## ktlint and detekt
+
+```
+ktlint { version "1.7.1", ruleSets ["io.nlopez.compose.rules:ktlint:0.4.27"], baseline "ktlint-baseline.xml" }
+detekt { version "1.23.8", config ["config/detekt.yml"], baseline "detekt-baseline.xml", buildUponDefaultConfig true }
+```
+
+`kiln check-style` runs the command line programs that the two projects publish. `kiln.lock` holds each with its rule sets and the checksum of every file, resolved the way Gradle does it, so a run needs neither Gradle nor a network. A build does not download them and does not depend on them. Values that all modules share go into `Ktlint { ... }` and `Detekt { ... }` in the `defaults`; a module turns a tool on with `ktlint {}` or `detekt {}`.
+
+Each module has one step per tool. Its inputs are the sources, the settings, the baseline, every `.editorconfig` beside or above the sources and the tool itself. A step without findings is not run again until one of them changes. One with findings runs each time and fails the command. A tool that breaks, a missing settings file and a module without the tool that was asked for are failures as well. ktlint checks modules with equal settings in one process, since its start costs more than most modules.
+
+ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. detekt runs without the types of the code, like Gradle's plain `detekt` task. Rules that need types belong to `detektMain` and stay with Gradle.
+
+Import takes over both plugins only if their tasks are as the plugins made them: it compares versions, rule sets, settings and the list of files. Tasks of the project's own, added actions, conditions, `ignoreFailures`, `autoCorrect`, filters in code and other differences are named, and the plugin stays an open difference. [STATIC_CHECKS.md](STATIC_CHECKS.md) tells how to run what Kiln has no word for beside it.
 
 ## Tests
 

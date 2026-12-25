@@ -12,6 +12,7 @@ pub mod project;
 mod relations;
 pub mod schema;
 pub mod show;
+pub mod sqldelight;
 pub mod syntax;
 
 pub use project::{load, Project};
@@ -29,6 +30,6 @@ mod tests {
                 assert!(x.props.iter().all(|p| p.name != s.scopes[*e].block));
             }
         }
-        assert_eq!(s.roots().map(|r| &*r.block).collect::<Vec<_>>(), ["project", "androidApplication", "androidLibrary", "androidTest", "jvmLibrary"]);
+        assert_eq!(s.roots().map(|r| &*r.block).collect::<Vec<_>>(), ["project", "androidApplication", "dynamicFeature", "assetPack", "androidLibrary", "androidTest", "jvmLibrary"]);
     }
 }

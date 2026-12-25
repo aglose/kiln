@@ -52,7 +52,7 @@ pub fn import(model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<(
     files::remove(&root.join(PENDING))
 }
 /// What is the same in many modules is said once: `:a, :b and 5 more: text`.
-fn together(l: &[String]) -> Vec<String> {
+pub(crate) fn together(l: &[String]) -> Vec<String> {
     let mut by: Vec<(&str, Vec<&str>)> = vec![]; let mut out = vec![];
     for n in l { match n.split_once(": ").filter(|(m, _)| m.starts_with(':') && !m.contains(' ')) { Some((m, t)) => match by.iter_mut().find(|b| b.0 == t) { Some(b) => b.1.push(m), None => by.push((t, vec![m])) }, None => out.push(n.clone()) } }
     let mut said: Vec<String> = by.into_iter().map(|(t, m)| { let more = if m.len() > 4 { m.len() - 3 } else { 0 }; format!("{}{}: {t}", m[..m.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }).collect(); said.append(&mut out); said
@@ -110,7 +110,23 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
             }
         }
     }
-    let mut l = write_lock(root, &mut p, &pending, targets.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p, &l); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);
+    let mut l = write_lock(root, &mut p, &pending, targets.into_iter().collect(), &how, out)?;
+    let (more, order) = l.against(m);
+    let dirs = included_dirs(m);
+    if more.is_empty() && m["modules"].as_array().into_iter().flatten().any(|x| x["licensee"].is_object()) &&
+        m["gradleInputs"] == inputs(root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(dirs.iter().map(String::as_str)))? {
+        for x in m["modules"].as_array().into_iter().flatten().filter(|x| x["licensee"].is_object()) {
+            let Some(module) = x["path"].as_str().and_then(|name| p.module(name)) else { continue };
+            if let Some((key, rows)) = crate::licensee::metadata(x, module, &l) {
+                l.lists.insert(key, rows);
+            }
+        }
+        // Keep the inspected metadata available even if another gap blocks import.
+        files::write(&root.join(lock::FILE), l.text().as_bytes())?;
+    }
+    let (differences, advice) = gaps::find(m, &p, &l);
+    let mut gaps = together(&differences);
+    gaps.extend(more);
     if !how.json { for note in &advice { out('o', note); } }
     if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }
@@ -122,10 +138,9 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
         return Err(String::new());
     }
     if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
-    let dirs = included_dirs(m);
     if !dirs.is_empty() { l.lists.insert("included builds".into(), dirs); }
     let recorded_variant = if v.is_empty() { "main".to_string() } else { v };
-    l.lists.insert("import".into(), vec![recorded_variant, m["gradleInputs"].as_str().unwrap_or("unknown").into()]);
+    l.lists.insert("import".into(), vec![recorded_variant, comparison_stamp(&p, m["gradleInputs"].as_str().unwrap_or("unknown"))]);
     files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     if how.json {
         out('o', &serde_json::json!({"ok":true, "variant":l.list("import")[0], "gaps":l.list("gaps"), "order":order, "advice":advice}).to_string());
@@ -172,6 +187,37 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
     Ok(crate::engine::hash(parts))
 }
 
+/// Gradle reports resolved Copy inputs, not the property expressions behind them.
+/// Bind the comparison to the ordered selections checked against that model. Only
+/// hash values consumed by asset rules, never the whole local.properties file.
+/// File contents are ordinary build inputs and may change without reimporting.
+fn comparison_stamp(p: &Project, gradle: &str) -> String {
+    if gradle == "unknown" { return gradle.into(); }
+    let mut parts = vec![gradle.to_string()];
+    for m in p.modules.iter().filter(|m| !m.is_synthetic() && crate::instrument::target(m).is_none()) {
+        let Some(a) = &m.android else { continue };
+        // Cover overrides as well. A missing property in an inactive flavor
+        // must not prevent importing a variant that doesn't use it.
+        let groups = std::iter::once(("main", "", &a.generated_assets, a.build_config.as_deref().unwrap_or_default()))
+            .chain(a.flavors.iter().map(|f| ("flavor", f.name.as_str(), &f.generated_assets, f.build_config.as_slice())))
+            .chain(a.build_types.iter().map(|b| ("buildType", b.name.as_str(), &b.generated_assets, b.build_config.as_slice())));
+        for (kind, scope, rules, fields) in groups {
+            for field in fields {
+                if let kiln_xdl::project::ConstantValue::AssetNames(rule) = &field.value {
+                    parts.push(serde_json::json!([m.path, kind, scope, field.name, rule]).to_string());
+                }
+            }
+            for (name, rule) in rules {
+                let sources: Vec<_> = rule.from.iter().map(|s| p.outside.text(s).ok()).collect();
+                let list = rule.from_list.as_ref().map(|s| p.outside.text(s).ok());
+                parts.push(serde_json::json!([m.path, kind, scope, name, rule.source_dir, sources,
+                    rule.from_list.is_some(), list, rule.into, rule.include, rule.exclude, rule.flatten]).to_string());
+            }
+        }
+    }
+    if parts.len() == 1 { gradle.into() } else { crate::engine::hash(parts) }
+}
+
 pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
     import_notes(p, l, v, std::env::var("KILN_STRICT_IMPORT").as_deref() == Ok("1"))
 }
@@ -180,12 +226,17 @@ pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
 /// Projects written directly in XDL have no import record to check.
 fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>> {
     let mut notes: Vec<_> = l.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")).collect();
+    let licensee = p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()));
+    if licensee && !matches!(l.list("import"), [_, stamp] if stamp != "unknown") {
+        return Err("Licensee requires a current Gradle comparison. Run `kiln import` again".into());
+    }
     let effective_v = if v.is_empty() { "main" } else { v };
     if let [variant, stamp] = l.list("import") {
         if variant != effective_v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {effective_v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
-        else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))? != *stamp {
-            notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
+        else if comparison_stamp(p, &inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))?) != *stamp {
+            if licensee { return Err("Gradle inputs for Licensee changed. Run `kiln import` again".into()); }
+            notes.push("Gradle build files have changed or generated asset inputs differ since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {
         notes.push("kiln.lock has an incomplete Gradle comparison. Run `kiln import` again".into());
@@ -243,6 +294,40 @@ mod tests {
         write("buildSrc/src/main/kotlin/Settings.kt", "val x = 2");
         assert_eq!(import_notes(&p, &l, "release", false).unwrap().len(), 2);
         assert!(import_notes(&p, &l, "demoDebug", true).unwrap_err().contains("build files have changed"));
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn comparison_tracks_ordered_asset_selections_without_recording_local_properties() {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("kiln.xdl", r#"project { name "sample", tools { kotlin "2.3.0" } }"#);
+        write("app/kiln.xdl", r#"androidLibrary {
+          namespace "a.b"
+          compileSdk 36
+          minSdk 24
+          generatedAssets [selected: { sourceDir "items", fromList { localProperty "files", otherwise "" } }]
+        }"#);
+        write("app/items/a", "one");
+        write("app/items/b", "two");
+        write("local.properties", "files=b,a");
+        let read = || kiln_xdl::load(&root, &[]).unwrap();
+        let gradle = inputs(&root, ["app"].into_iter()).unwrap();
+        let mut lock = Lock::default();
+        lock.lists.insert("import".into(), vec!["debug".into(), comparison_stamp(&read(), &gradle)]);
+        assert!(!lock.text().contains("b,a"));
+        let lock = Lock::parse(&lock.text()).unwrap();
+        write("local.properties", "files=b,a\nunrelated=ignored");
+        write("app/items/a", "edited");
+        assert!(import_notes(&read(), &lock, "debug", true).unwrap().is_empty());
+        for value in ["files=a,b", "files=", ""] {
+            write("local.properties", value);
+            let p = read();
+            assert_eq!(import_notes(&p, &lock, "debug", false).unwrap().len(), 1);
+            let err = import_notes(&p, &lock, "debug", true).unwrap_err();
+            assert!(err.contains("generated asset") && !err.contains("a,b"));
+            assert_eq!(comparison_stamp(&p, "unknown"), "unknown");
+        }
         files::remove(&root).unwrap();
     }
 

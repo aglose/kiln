@@ -22,13 +22,15 @@ impl Engine {
     fn keep_rules(&self, app: &Module) -> Res<Vec<Named>> {
         let a = self.a(app)?; let variant = self.variant(app); let mut out: Vec<Named> = vec![]; let read = |f: &Path| fs::read_to_string(f).map_err(err(f)); let tool = self.tool("android")?;
         let part = |n: &str| -> Res<String> { let b = android(Archive::open(&tool[0]).and_then(|z| z.read_name(&format!("com/android/build/gradle/{n}.txt"))))?.ok_or_else(|| format!("{} has no {n}.txt", tool[0].display()))?; String::from_utf8(b).map_err(|e| e.to_string()) };
-        for k in a.rules_for(&variant) {
+        let features = self.features(app)?; let mut own: Vec<(&Module, &KeepRules)> = a.rules_for(&variant).map(|k| (app, k)).collect();
+        let theirs = features.iter().map(|f| self.variant(f)).collect::<Vec<_>>(); for (f, v) in features.iter().zip(&theirs) { own.extend(self.a(f)?.rules_for(v).map(|k| (*f, k))); }
+        for (of, k) in own {
             out.push(match k {
-                KeepRules::File(f) => (if app.dir.is_empty() { f.clone() } else { format!("{}/{f}", app.dir) }, read(&self.p.root.join(&app.dir).join(f))?),
+                KeepRules::File(f) => (if of.dir.is_empty() { f.clone() } else { format!("{}/{f}", of.dir) }, read(&self.p.root.join(&of.dir).join(f))?),
                 KeepRules::Sdk(n) => (n.to_string(), [part("proguard-header")?, if n.contains("optimize") { part("proguard-optimizations")? } else { "-dontoptimize\n".into() }, part("proguard-common")?].join("\n")),
             });
         }
-        let r8 = self.r8_version()?; for n in self.libs("runtime", app) {
+        let r8 = self.r8_version()?; for n in std::iter::once(app).chain(features.iter().copied()).flat_map(|m| self.own_libs("runtime", m)) {
             if n.starts_with(':') {
                 let m = self.module(n)?; let d = self.p.root.join(&m.dir); let variant = self.variant(m); let mut files: Vec<PathBuf> = m.android.iter().flat_map(|a| a.consumer_rules_for(&variant)).map(|f| d.join(f)).collect(); for d in self.folders(m, "keepRules") { files.extend(list(&d, &|_| true)); } files.extend(self.made_rules(m));
                 for f in files { let place = s(f.strip_prefix(&self.p.root).unwrap_or(&f)); let t = read(&f)?; let c = no_globals(&t); if c != t { self.notes.lock().unwrap().insert(format!("{place}: rules that would change the whole application are left out, as in every library")); } out.push((place, c)); } continue;
@@ -39,7 +41,8 @@ impl Engine {
             let targeted = found.iter().any(|x| x.0.starts_with(TARGETED)); if targeted { found.retain(|x| x.0.strip_prefix(TARGETED).and_then(|p| p.split_once('/')).is_some_and(|(d, _)| fits(d, &r8))); } else if let Some(t) = own { found = vec![("proguard.txt".into(), t)]; }
             out.extend(found.into_iter().map(|(f, t)| (format!("{n} ({f})"), no_globals(&t))));
         }
-        if !self.shrinks(app)? { let f = self.at(&app.path).join("aapt-rules.txt"); out.push(("the resources and the manifest".into(), read(&f)?)); }
+        if !self.shrinks(app)? { for m in std::iter::once(app).chain(features.iter().copied()) { let f = self.at(&m.path).join("aapt-rules.txt"); out.push((if m.path == app.path { "the resources and the manifest".into() } else { format!("the resources and the manifest of {}", m.path) }, read(&f)?)); } }
+        for m in &features { for f in self.made_rules(m).into_iter().chain(self.folders(m, "keepRules").iter().flat_map(|d| list(d, &|_| true))) { out.push((s(f.strip_prefix(&self.p.root).unwrap_or(&f)), read(&f)?)); } }
         for f in self.made_rules(app) { out.push((s(f.strip_prefix(&self.p.root).unwrap_or(&f)), read(&f)?)); }
         for d in self.folders(app, "keepRules") { for f in list(&d, &|_| true) { out.push((s(f.strip_prefix(&self.p.root).unwrap_or(&f)), read(&f)?)); } } Ok(out)
     }
@@ -84,6 +87,9 @@ impl Engine {
         let (mods, libs) = self.parts(app)?; let mut jars = vec![self.at(&app.path).join("R-all.jar")]; for l in libs { jars.extend(self.library(l)?.0.iter().cloned()); } Ok((self.class_folders(app), mods.iter().flat_map(|m| self.class_folders(m)).collect(), jars))
     }
     fn program_sum(&self, app: &Module) -> Res<String> {
+        let mut k = vec![]; for m in std::iter::once(app).chain(self.features(app)?) { k.push(self.program_part(m)?); } if k.len() == 1 { Ok(k.remove(0)) } else { Ok(hash(k)) }
+    }
+    fn program_part(&self, app: &Module) -> Res<String> {
         let (own, mods, _) = self.program(app)?; let (_, libs) = self.parts(app)?; let mut k = vec![self.hashes.of(&self.at(&app.path).join("R-all.jar"))?.to_hex().to_string()]; for d in own.iter().chain(&mods) { k.push(s(d)); for (n, h) in self.hashes.tree(d)? { if n.ends_with(".class") { k.push(n); k.push(h.to_hex().to_string()); } } } k.extend(libs.iter().map(|l| self.sum(l))); Ok(hash(k))
     }
     /// The rules of the profile with one line for each class and method: R8 gives them other names and can only follow what is named.
@@ -117,31 +123,48 @@ impl Engine {
     /// Code, files and resources of the whole application through R8.
     pub fn shrink(&self, app: &Module) -> Res {
         let at = self.at(&app.path); let a = self.a(app)?; let to = at.join("r8"); let rules = self.keep_rules(app)?; let res = self.shrinks(app)?; let (own, mods, jars) = self.program(app)?; let (_, libs) = self.parts(app)?; let sdk = self.sdk(a.compile_sdk)?; let (java, ap) = (at.join("java.jar"), at.join("linked.ap_"));
+        let features = self.features(app)?; if !features.is_empty() && self.measured(app) { return Err(format!("{}: coverage of a build type with minify does not work together with dynamic features", app.path)); }
         let (_, start) = self.profile_rules(app)?; let profile = Some(at.join("profile-rules.txt")).filter(|f| f.is_file()); let (mut q, k) = self.dex_request(app, app.features.hilt.is_some() || mods_with_hilt(self, app)?)?; q.0[0].1 = "shrink".into();
         // Files with tools:keep say what R8 must not take out.
         let mut keep = vec![]; if res { for n in self.libs("manifests", app).iter().map(String::as_str).chain([app.path.as_str()]) { if n.starts_with(':') { for d in self.folders(self.module(n)?, "res") { keep.extend(list(&d, &|n| n.ends_with(".xml"))); } } else if let Some(d) = self.library(n)?.1.as_ref().and_then(|a| a.res.clone()) { keep.extend(list(&d, &|n| n.ends_with(".xml"))); } } }
         let mut mine = vec![]; for f in keep { let b = fs::read(&f).map_err(err(&f))?; if b.windows(10).any(|w| w == b"tools:keep") || b.windows(13).any(|w| w == b"tools:discard") || b.windows(16).any(|w| w == b"tools:shrinkMode") { mine.push(f); } }
         let mut key = vec![k, self.program_sum(app)?, self.hashes.of(&java)?.to_hex().to_string(), self.sums(&start)?, self.sums(&mine)?, res.to_string()]; if res { key.push(self.hashes.of(&ap)?.to_hex().to_string()); } if let Some(p) = &profile { key.push(self.hashes.of(p)?.to_hex().to_string()); } key.extend(rules.iter().flat_map(|r| [r.0.clone(), r.1.clone()]));
         let (strict, full, optimize) = (self.property("android.r8.strictFullModeForKeepRules", true)?, self.property("android.enableR8.fullMode", true)?, self.property("android.r8.optimizedResourceShrinking", true)?); key.push(format!("{strict} {full} {optimize}"));
+        for f in &features { key.extend([f.path.clone(), self.hashes.of(&self.at(&f.path).join("java.jar"))?.to_hex().to_string()]); }
         self.keyed(&format!("{} shrink", app.path), hash(key), &[&to], || {
             remove(&to)?; let texts = to.join("rules"); fs::create_dir_all(&texts).map_err(err(&texts))?; q = q.with("out", s(&to.join("dex"))).with("reports", s(&to)).with("threads", self.threads.to_string()).with("java", s(&java)).with("javaOut", s(&to.join("java.jar"))).with("lenient", (!strict).to_string()).with("compat", (!full).to_string()).with("optimizeRes", optimize.to_string());
             for (i, (n, t)) in rules.iter().enumerate() { let f = texts.join(format!("{i:03}.txt")); put(&f, t.as_bytes())?; q = q.with("rules", format!("{n}\t{}", s(&f))); }
             for f in &own { q = q.with("app", s(f)); } for f in &mods { q = q.with("in", s(f)); } for f in &jars { q = q.with("lib", s(f)); }
+            for f in &features {
+                let n = f.feature_name(); let (own, mods, jars) = self.program(f)?; q = q.with("split", n).with("splitJava", format!("{n}\t{}", s(&self.at(&f.path).join("java.jar"))));
+                for x in own.iter().chain(&mods).chain(&jars) { q = q.with("splitIn", format!("{n}\t{}", s(x))); }
+            }
             if app.features.hilt.is_some() || app.features.firebase_performance { for d in own.iter().chain(&mods) { q = q.with("classpath", s(d)); } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
             if !start.is_empty() { let f = to.join("startup.txt"); let l = start.iter().map(|f| fs::read_to_string(f).map_err(err(f))).collect::<Res<Vec<_>>>()?; put(&f, l.join("\n").as_bytes())?; q = q.with("startup", s(&f)); } if let Some(p) = &profile { q = q.with("profile", s(p)).with("profileOut", s(&to.join("profile.txt"))); } if res { q = q.with("res", s(&ap)).with("resOut", s(&to.join("resources.pb"))); for f in &mine { q = q.with("resKeep", s(f)); } }
             for f in sdk.full.iter().skip(1).chain(sdk.lambda.iter()) { q = q.with("library", s(f)); } self.call(q).map(|_| vec![])
         })?; Ok(())
     }
 
+    /// The dex files of an application or of a feature of it, before they are joined.
+    fn dex_parts(&self, app: &Module, of: &Module) -> Res<Vec<PathBuf>> {
+        let at = self.at(&of.path); let (mods, libs) = self.parts(of)?; let all = self.libraries_dex(app)?; let mut from = vec![at.join("dex-classes"), at.join("dex-R")]; from.extend(mods.iter().map(|m| self.at(&m.path).join("dex-classes"))); for l in libs { from.extend(self.library_dex(app, l, &all)?); } from.retain(|d| d.is_dir()); Ok(from)
+    }
+    /// The same for a feature. What an application holds once is in the application, also when only a feature needs it.
+    pub fn one_feature_dex(&self, app: &Module, f: &Module) -> Res {
+        let out = self.at(&f.path).join("dex-all"); let from = self.dex_parts(app, f)?; let (mut q, k) = self.d8("dex-merge", app)?;
+        let mut k = vec![k]; for d in &from { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
+        self.keyed(&format!("{} one dex", f.path), hash(k), &[&out], || { for d in &from { q = q.with("in", s(d)); } self.call(q.with("out", s(&out)).with("threads", self.threads.to_string())).map(|_| vec![]) })?; Ok(())
+    }
     /// Without R8: the dex files of everything in as few files as possible.
     pub fn one_dex(&self, app: &Module) -> Res {
-        let at = self.at(&app.path); let out = at.join("dex-all"); let (mods, libs) = self.parts(app)?; let all = self.libraries_dex(app)?; let mut from = vec![at.join("dex-classes"), at.join("dex-R")]; from.extend(mods.iter().map(|m| self.at(&m.path).join("dex-classes"))); for l in libs { from.extend(self.library_dex(app, l, &all)?); } from.retain(|d| d.is_dir());
-        let (mut q, k) = self.d8("dex-merge", app)?; let mut k = vec![k]; for d in &from { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
-        self.keyed(&format!("{} one dex", app.path), hash(k), &[&out, &at.join("d8.json")], || { for d in &from { q = q.with("in", s(d)).with("globals", s(d)); } self.call(q.with("out", s(&out)).with("about", s(&at.join("d8.json"))).with("threads", self.threads.to_string())).map(|_| vec![]) })?; Ok(())
+        let at = self.at(&app.path); let out = at.join("dex-all"); let from = self.dex_parts(app, app)?; let mut theirs = vec![]; for f in self.features(app)? { theirs.extend(self.dex_parts(app, f)?); }
+        let (mut q, k) = self.d8("dex-merge", app)?; let mut k = vec![k]; for d in &theirs { let l = if d.starts_with(&self.dir) { self.hashes.tree(d)? } else { vec![] }; k.push(s(d)); k.extend(l.into_iter().filter(|f| f.0.ends_with(".globals")).flat_map(|f| [f.0, f.1.to_hex().to_string()])); } for d in &from { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
+        self.keyed(&format!("{} one dex", app.path), hash(k), &[&out, &at.join("d8.json")], || { for d in &from { q = q.with("in", s(d)).with("globals", s(d)); } for d in &theirs { q = q.with("globals", s(d)); } self.call(q.with("out", s(&out)).with("about", s(&at.join("d8.json"))).with("threads", self.threads.to_string())).map(|_| vec![]) })?; Ok(())
     }
     /// Whether the application or any reachable runtime library module enables Compose.
     pub fn has_compose(&self, app: &Module) -> bool {
-        app.features.compose.is_some()
+        self.features(app).is_ok_and(|l| l.iter().any(|f| self.has_compose(f)))
+            || app.features.compose.is_some()
             || self.parts(app).is_ok_and(|(mods, _)| mods.iter().any(|m| m.features.compose.is_some()))
     }
     pub fn compose_mapping_enabled(&self, app: &Module) -> bool {
@@ -168,9 +191,11 @@ impl Engine {
         self.keyed(&format!("{} compose mapping", app.path), key, &[&out], || {
             let mut q = Msg::step("compose-mapping").with("mapping", s(&input)).with("out", s(&out));
             for jar in self.tool("compose-mapping")? { q = q.with("tool", s(&jar)); }
-            let (own, mods, jars) = self.program(app)?;
-            for file in mods.iter().chain(&jars).chain(&own).filter(|f| f.exists()) {
-                q = q.with("in", s(file));
+            for of in std::iter::once(app).chain(self.features(app)?) {
+                let (own, mods, jars) = self.program(of)?;
+                for file in mods.iter().chain(&jars).chain(&own).filter(|f| f.exists()) {
+                    q = q.with("in", s(file));
+                }
             }
             self.call(q).map(|_| vec![])
         })?;
@@ -183,7 +208,7 @@ impl Engine {
         if !enabled { remove(&at.join("mapping-base.txt"))?; }
         let (out, profile) = (at.join("dex-library"), at.join("profile-library.txt")); let a = self.a(app)?; let small = self.minified(app)?; let map = at.join("r8/mapping.txt");
         let Some(config) = self.desugar_config(a)? else { remove(&out)?; remove(&profile)?; if small { fs::copy(&map, &names).map_err(err(&names))?; } return Ok(()) };
-        let dex = at.join(if small { "r8/dex" } else { "dex-all" }); let sdk = self.sdk(a.compile_sdk)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string(), enabled.to_string()]; k.extend(self.hashes.tree(&dex)?.into_iter().map(|f| f.1.to_hex().to_string())); if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
+        let mut dex = vec![at.join(if small { "r8/dex" } else { "dex-all" })]; for f in self.features(app)? { dex.extend(self.feature_dex(app, f)?); } let sdk = self.sdk(a.compile_sdk)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string(), enabled.to_string()]; for d in &dex { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
         let (rules, _) = self.profile_rules(app)?; k.push(self.sums(&rules)?); let made: Vec<&Path> = if small { vec![&out, &names] } else { vec![&out] };
         self.keyed(&format!("{} library dex", app.path), hash(k), &made, || {
             remove(&profile)?; let (mut c, _) = self.d8("l8-classes", app)?;
@@ -192,7 +217,8 @@ impl Engine {
             if !rules.is_empty() {
                 let lines = at.join("profile-library-rules.txt"); let mut p = Msg::step("profile").with("out", s(&lines)).with("classes", s(&whole)); for f in self.tool("android")? { p = p.with("tool", s(&f)); } for f in &rules { p = p.with("rules", s(f)); } self.call(p)?; q = q.with("profile", s(&lines)).with("profileOut", s(&profile));
             }
-            fs::create_dir_all(&out).map_err(err(&out))?; self.call(q.with("desugarLib", s(&config)).with("dex", s(&dex)).with("whole", s(&whole)).with("threads", self.threads.to_string()).with("out", s(&out))).map(|_| vec![])
+            for d in &dex { q = q.with("dex", s(d)); }
+            fs::create_dir_all(&out).map_err(err(&out))?; self.call(q.with("desugarLib", s(&config)).with("whole", s(&whole)).with("threads", self.threads.to_string()).with("out", s(&out))).map(|_| vec![])
         })?; Ok(())
     }
     /// The resources as they are packed: in Android's own format, and with short names for the files.
@@ -205,26 +231,37 @@ impl Engine {
             if now == from { fs::copy(&now, &out).map_err(err(&out))?; } else { fs::rename(&now, &out).map_err(err(&out))?; } remove(&plain)?; remove(&small)?; Ok(vec![])
         })?; Ok(())
     }
-    /// External runtime dependencies with their checksums and the libraries that brought them in.
+    /// External runtime dependencies with their checksums and the libraries that brought them in. A feature adds those that only it has.
     pub fn library_list(&self, app: &Module) -> Res<Vec<u8>> {
-        let repos = crate::solve::repos(&self.p); let address = |n: &str| repos.iter().position(|r| r.name == n); let mut l = vec![]; for n in self.parts(app)?.1 {
-            let p: Vec<&str> = n.split(':').collect(); let [g, a, v, ..] = p[..] else { continue }; let e = self.lock.libraries.get(n).and_then(|e| e.first()); l.push(kiln_android::bundle::Library { group: g, name: a, version: v, sha256: e.map_or("", |e| &e.sum), repository: e.and_then(|e| address(&e.from)) });
+        let repos = crate::solve::repos(&self.p); let address = |n: &str| repos.iter().position(|r| r.name == n);
+        let mut l = vec![]; let mut place = std::collections::HashMap::new(); let mut modules = vec![]; let mut edges = vec![]; let bad = "invalid bundle dependency in kiln.lock. Run kiln lock";
+        for m in std::iter::once(app).chain(self.features(app)?) {
+            // The rows of the lock count the whole class path of a module.
+            let mut mine = vec![]; let known = l.len();
+            for n in self.libs("runtime", m).iter().filter(|n| !n.starts_with(':')) {
+                let p: Vec<&str> = n.split(':').collect(); let [g, a, v, ..] = p[..] else { continue };
+                let at = if m.is_feature() { place.get(&(g, a)).copied() } else { None };
+                mine.push(at.unwrap_or_else(|| {
+                    let e = self.lock.libraries.get(n).and_then(|e| e.first()); l.push(kiln_android::bundle::Library { group: g, name: a, version: v, sha256: e.map_or("", |e| &e.sum), repository: e.and_then(|e| address(&e.from)) });
+                    place.insert((g, a), l.len() - 1); l.len() - 1
+                }));
+            }
+            let index = |s: &str| s.parse::<usize>().ok().and_then(|i| mine.get(i).copied()).ok_or(bad);
+            let rows = self.libs("dependencies", m); let mut direct = vec![];
+            for row in rows {
+                let mut parts = row.split_whitespace();
+                let parent = parts.next().ok_or("empty bundle dependency in kiln.lock")?;
+                let children = parts.map(index).collect::<Result<Vec<_>, _>>()?;
+                // What the application says about its libraries counts.
+                if parent == "base" { direct = children; } else { let parent = index(parent)?; if parent >= known { edges.push((parent, children)); } }
+            }
+            if rows.is_empty() && !mine.is_empty() {
+                self.notes.lock().unwrap().insert("kiln.lock lacks bundle dependency edges. Run kiln lock to record them".into());
+                direct = mine;
+            }
+            modules.push((if m.is_feature() { m.feature_name() } else { "base" }, direct));
         }
-        let rows = self.libs("dependencies", app);
-        let mut base = Vec::new();
-        let mut edges = Vec::new();
-        let index = |s: &str| s.parse::<usize>().ok().filter(|i| *i < l.len()).ok_or("invalid bundle dependency in kiln.lock. Run kiln lock");
-        for row in rows {
-            let mut parts = row.split_whitespace();
-            let parent = parts.next().ok_or("empty bundle dependency in kiln.lock")?;
-            let children = parts.map(index).collect::<Result<Vec<_>, _>>()?;
-            if parent == "base" { base = children; } else { edges.push((index(parent)?, children)); }
-        }
-        if rows.is_empty() && !l.is_empty() {
-            self.notes.lock().unwrap().insert("kiln.lock lacks bundle dependency edges. Run kiln lock to record them".into());
-            base.extend(0..l.len());
-        }
-        Ok(kiln_android::bundle::libraries(&l, &repos.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), &base, &edges))
+        Ok(kiln_android::bundle::libraries(&l, &repos.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), &modules, &edges))
     }
     /// What a bundle says about how it was made; none of it reaches a device but the profile.
     pub fn bundle_facts(&self, app: &Module) -> Res<Vec<(&'static str, Vec<u8>)>> {

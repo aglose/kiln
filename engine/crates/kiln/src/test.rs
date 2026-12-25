@@ -41,7 +41,7 @@ impl Engine {
         self.compile_steps(&mut p, &all, &wants_manifest)?;
         let below = |m: &'_ Module, k: &str| -> Res<Vec<String>> { Ok(self.parts(m)?.0.iter().map(|x| n(&x.path, k)).chain([n(&m.path, k)]).collect()) };
         for m in apps.iter().copied() {
-            let a = m.path.as_str(); p.add(self, n(a, "manifest"), below(m, "manifest")?, 0.5, 50, move || self.manifest(m));
+            let a = m.path.as_str(); p.add(self, n(a, "manifest"), below(m, "manifest")?.into_iter().chain(self.feature_modules(m)?.iter().map(|x| n(&x.path, "manifest"))), 0.5, 50, move || self.manifest(m));
             p.add(self, n(a, "link"), below(m, "resources")?.into_iter().chain([n(a, "manifest")]).chain(self.parts(m)?.1.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(m));
             if m.features.hilt.is_some() { p.add(self, n(a, "hilt"), below(m, "kotlin")?.into_iter().chain(below(m, "javac")?), 3.0, 600, move || self.hilt(m)); }
         }
@@ -114,7 +114,7 @@ impl Engine {
     fn test_class_path(&self, t: &Module) -> Res<(Vec<PathBuf>, Vec<String>)> {
         let (mut cp, mut k) = (vec![], vec![]); let resources = self.sees_resources(t); if resources { let (d, h) = self.test_config(t)?; cp.push(d); k.push(h); }
         let own = |m: &Module, k: &mut Vec<String>| -> Res<Vec<PathBuf>> {
-            let mut l = vec![]; if self.changes(m) { l.push(self.at(&m.path).join("asm")); } l.extend(self.class_folders(m)); l.extend([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())); l.extend(self.folders(m, "resources")); if m.features.protobuf.is_some() { l.extend(self.folders(m, "proto")); }
+            let mut l = vec![]; if self.changes(m) { l.push(self.at(&m.path).join("asm")); } l.extend(self.class_folders(m)); if t.tests.as_ref() == Some(&m.path) { l.extend(Some(self.at(&m.path).join("binding-classes")).filter(|d| d.is_dir())); } l.extend([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())); l.extend(self.folders(m, "resources")); if m.features.protobuf.is_some() { l.extend(self.folders(m, "proto")); }
             for d in &l { k.push(s(d)); k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } Ok(l)
         };
         cp.extend(own(t, &mut k)?);
@@ -269,7 +269,7 @@ impl Engine {
 
 /// Gradle Test includes and excludes match compiled files, relative to a
 /// classes root. A whole ** segment can consume zero or more directories.
-fn class_pattern(pattern: &str, path: &str) -> bool {
+pub(crate) fn class_pattern(pattern: &str, path: &str) -> bool {
     fn matches<T>(parts: &[T], values: &[T], star: impl Fn(&T) -> bool, same: impl Fn(&T, &T) -> bool) -> bool {
         let mut ok = vec![false; values.len() + 1];
         ok[0] = true;

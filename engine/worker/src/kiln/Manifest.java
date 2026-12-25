@@ -3,6 +3,7 @@ package kiln;
 import com.android.manifmerger.*;
 import com.android.manifmerger.ManifestMerger2.Invoker.Feature;
 import com.android.utils.ILogger;
+import com.android.utils.PositionXmlParser;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
@@ -26,6 +27,8 @@ import java.util.zip.ZipFile;
  * localeConfig   the reference of the generated locale config, when there is one
  * placeholder name, tab, value (repeats)
  * feature     more features of the merger by their name there, for the switches in gradle.properties (repeats); -NAME takes away one that is on by default
+ * featureName application only: it is the dynamic feature with this name, whose components must say so
+ * forBase     with featureName: the same manifest as the application of the feature takes it in, where `namespace` is the package
  * out         the merged manifest        aaptOut   library: the same with ${placeholders} that aapt2 accepts        blame, report   when wanted
  *
  * Answer: wrote, for each file with new content.
@@ -50,6 +53,7 @@ public final class Manifest implements Tools.Run {
 
         var features = EnumSet.of(Feature.CHECK_IF_PACKAGE_IN_MAIN_MANIFEST, Feature.USES_SDK_IN_MANIFEST_LENIENT_HANDLING);
         if (app) { features.add(Feature.REMOVE_TOOLS_DECLARATIONS); features.add(Feature.VALIDATE_EXTRACT_NATIVE_LIBS_FROM_DEPENDENCIES); }
+        var name = Tools.opt(in, "featureName", null); if (name != null) { m.setFeatureName(name); features.add(Feature.ADD_DYNAMIC_FEATURE_ATTRIBUTES); }
         if (Tools.on(in, "debug")) features.add(Feature.DEBUGGABLE);
         if (Tools.on(in, "testOnly")) features.add(Feature.TEST_ONLY);
         if (in.containsKey("aaptOut")) features.add(Feature.MAKE_AAPT_SAFE);
@@ -80,7 +84,18 @@ public final class Manifest implements Tools.Run {
         if (r.getResult().isError()) throw new Tools.No("the manifests cannot be merged into " + main);
         var merged = r.getMergedDocument(MergingReport.MergedManifestKind.MERGED);
         save(in, "out", merged, out); save(in, "aaptOut", r.isAaptSafeManifestUnchanged() ? merged : r.getMergedDocument(MergingReport.MergedManifestKind.AAPT_SAFE), out);
+        if (in.containsKey("forBase")) save(in, "forBase", forBase(merged, Tools.one(in, "namespace")), out);
         if (in.containsKey("blame")) save(in, "blame", r.getMergedDocument(MergingReport.MergedManifestKind.BLAME), out);
+    }
+
+    /** As AGP's ProcessApplicationManifest writes the metadata of a feature: its minSdk and the features it needs do not hold for the application. */
+    private static String forBase(String merged, String namespace) throws Exception {
+        var doc = PositionXmlParser.parse(merged); var root = doc.getDocumentElement(); root.setAttribute("package", namespace);
+        for (var tag : List.of("uses-sdk", "uses-split")) {
+            var l = root.getElementsByTagName(tag); var all = new ArrayList<org.w3c.dom.Element>(); for (int i = 0; i < l.getLength(); i++) all.add((org.w3c.dom.Element) l.item(i));
+            for (var e : all) if (tag.equals("uses-sdk")) e.removeAttributeNS("http://schemas.android.com/apk/res/android", "minSdkVersion"); else e.getParentNode().removeChild(e);
+        }
+        return XmlDocument.prettyPrint(doc);
     }
 
     private static void set(ManifestMerger2.Invoker m, ManifestSystemProperty p, String v) { if (v != null && !v.isEmpty()) m.setOverride(p, v); }

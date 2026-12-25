@@ -161,6 +161,8 @@ impl Compare<'_> {
     fn settings(&mut self, t: &Json) {
         let m = self.m;
         let kind = match m.kind {
+            _ if m.is_asset_pack() => "assetPack",
+            _ if m.is_feature() => "dynamicFeature",
             ModuleKind::AndroidApplication => "androidApplication",
             ModuleKind::AndroidLibrary => "androidLibrary",
             ModuleKind::AndroidTest => "androidTest",
@@ -168,10 +170,24 @@ impl Compare<'_> {
         };
         self.line("kind", shown(&t["kind"]), Some(kind.into()), "");
         self.line("dir", shown(&t["dir"]), Some(m.dir.clone()), "");
+        if let Some(p) = &m.features.asset_pack {
+            self.line("packName", shown(&t["pack"]["name"]), Some(p.name.clone()), "");
+            self.line("deliveryType", shown(&t["pack"]["delivery"]), Some(p.delivery.clone()), "");
+            return;
+        }
         self.features(t);
         let (g, k) = (&t["android"], &m.android);
         if let (true, Some(a)) = (g.is_object(), k) {
             self.android(g, a);
+        }
+        if t["kaptOptions"].is_object() || m.kotlin.kapt.is_some() {
+            let opts = &t["kaptOptions"];
+            let ours = m.kotlin.kapt.clone().unwrap_or_default();
+            self.line("kapt correctErrorTypes", shown(&opts["correctErrorTypes"]), Some(ours.correct_error_types.to_string()), "");
+            self.line("kapt useBuildCache", shown(&opts["useBuildCache"]), Some(ours.use_build_cache.to_string()), "");
+            // Values may contain secrets. Compare the entire map but only report whether it matches.
+            let same = opts["arguments"] == serde_json::json!(ours.arguments);
+            self.line("kapt arguments", Some("configured".into()), Some(if same { "configured" } else { "different" }.into()), "");
         }
         let tasks = &t["tasks"];
         let k = &tasks["kotlin"];
@@ -273,11 +289,16 @@ impl Compare<'_> {
         self.line("build tools", shown(&g["buildTools"]), self.p.android_build_tools.clone(), "");
         self.line("resourcePrefix", shown(&g["resourcePrefix"]), a.resource_prefix.clone(), "");
         self.line("desugaring", shown(&g["desugar"]), Some(a.desugaring.is_some().to_string()), "");
+        // Their order counts: it gives the resources of a feature their numbers.
+        for (name, ours) in [("dynamicFeatures", &a.dynamic_features), ("assetPacks", &a.asset_packs)] {
+            self.line(name, Some(texts(&g[name]).join(" ")), Some(ours.join(" ")), "");
+        }
         let on = |b: bool| b.then(|| "true".to_string());
         // Gradle has nothing where nothing was said, and that is off.
         self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Kiln has no such second switch");
         self.line("BuildConfig", shown(&g["features"]["buildConfig"]).filter(|v| v == "true"), on(a.build_config.is_some()), "");
         self.line("aidl", shown(&g["features"]["aidl"]).filter(|v| v == "true"), on(self.m.features.aidl), "");
+        self.line("dataBinding", shown(&g["features"]["dataBinding"]).filter(|v| v == "true"), on(self.m.features.data_binding.is_some()), "");
         if self.m.kind == ModuleKind::AndroidTest {
             self.line("selfInstrumenting", shown(&g["selfInstrumenting"]).filter(|v| v == "true"), on(a.self_instrumenting), "");
             if let Some(target) = shown(&g["targetProjectPath"]) {
@@ -318,6 +339,9 @@ impl Compare<'_> {
                 self.line("splits abi enable", on(g_on), on(a.splits.abi.enable), "");
                 if g_on || a.splits.abi.enable {
                     self.sets("splits abi include", if g_on { texts(&g_abi["include"]) } else { vec![] }, a.splits.abi.abis(), |_, _| "");
+                    self.sets("splits abi versionCodeOffsets",
+                        g_abi["versionCodeOffsets"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={v}")).collect(),
+                        a.splits.abi.version_code_offsets.iter().map(|(k, v)| format!("{k}={v}")).collect(), |_, _| "");
                     self.line("splits abi universalApk", on(g_on && g_abi["universalApk"] == true), on(a.splits.abi.enable && a.splits.abi.universal_apk), "");
                 }
             }

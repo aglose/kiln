@@ -1,19 +1,24 @@
 mod build;
 mod cmake;
 mod compile;
+mod databinding;
 mod device;
 mod instrument;
 mod edit;
 mod engine;
+mod features;
 mod gaps;
 mod files;
 mod lock;
 mod ksp;
 mod kotlin_history;
 mod lint;
+mod licensee;
 mod moving;
 mod symbols;
+mod ndkbuild;
 mod package;
+mod prefab;
 mod publish;
 mod release;
 #[allow(dead_code)] mod reach;
@@ -21,6 +26,8 @@ mod sched;
 mod server;
 mod shape;
 mod solve;
+mod sqldelight;
+mod style;
 mod test;
 mod worker;
 use engine::Engine;
@@ -41,6 +48,11 @@ kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--arti
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       check the application's sources with Android SDK lint. --vital checks only fatal issues
       KILN_CMDLINE_TOOLS selects an installed SDK command-line tools version for lint (default: latest)
+kiln check-style [MODULE...] [--fix] [--steps] [--json] [--offline] [--locked]
+      check the Kotlin sources with ktlint and detekt, in every module that has a `ktlint` or `detekt` block. Modules without
+      problems and without changes are not checked again. --fix first lets ktlint correct what it can
+kiln format [MODULE...] [--steps] [--json] [--offline] [--locked]
+      let ktlint correct the Kotlin sources, and fail if it cannot correct everything
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
@@ -91,8 +103,9 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "vital" | "accept-gaps")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("vital") && plain.first() != Some(&"lint") { return Err("--vital is for kiln lint".into()); }
+    if opt.contains_key("fix") && plain.first() != Some(&"check-style") { return Err("--fix is for kiln check-style".into()); }
     let publishing = plain.first() == Some(&"publish");
     for o in ["group", "artifact", "version", "repo"] {
         if opt.contains_key(o) && !publishing { return Err(format!("--{o} is for kiln publish")); }
@@ -133,6 +146,8 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         }
         ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, opt.contains_key("assemble-only"), out),
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, pick_module(m)?.as_deref(), &how, opt.contains_key("vital"), out),
+        ["check-style", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: opt.contains_key("fix"), only_ktlint: false }, &how, out),
+        ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_ktlint: true }, &how, out),
         ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, pick_module(m)?.as_deref(), &how, held, out),
         ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),
         ["lock", ref m @ ..] if m.len() < 2 => lock_cmd(&root()?, pick_module(m)?.as_deref(), &how, out),
@@ -204,6 +219,13 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
 #[derive(Default, Clone)] struct How { run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
     bundle: bool }
 fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
+    // Licensee also resolves POM-only components and applies project policy.
+    // Only a fresh import can refresh that part of the lock.
+    if old.list("import").first().is_none_or(|s| s != "pending") &&
+        (old.lists.keys().any(|k| k.starts_with("licensee ")) ||
+         p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()))) {
+        return Err("Licensee assets require a fresh `kiln import` to update the lock".into());
+    }
     // Who once asked for the libraries of tests keeps getting them.
     let before: BTreeSet<String> = p.modules.iter().map(|m| m.path.clone()).collect();
     if old.tests() { with_tests(p); }
@@ -282,7 +304,7 @@ fn pick_variant(p: &kiln_xdl::project::Project, m: &kiln_xdl::project::Module, h
 }
 /// For a library-only project, selects an anchor `(module, variant)` and every non-synthetic library's `(path, variant)`.
 fn library_targets(p: &kiln_xdl::project::Project, how: &How) -> Result<(String, kiln_xdl::project::Variant, Vec<(String, String)>), String> {
-    let libs: Vec<&kiln_xdl::project::Module> = p.modules.iter().filter(|m| !m.is_synthetic() && matches!(m.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary)).collect();
+    let libs: Vec<&kiln_xdl::project::Module> = p.modules.iter().filter(|m| !m.is_synthetic() && !m.is_feature() && !m.is_asset_pack() && matches!(m.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary)).collect();
     if libs.is_empty() { return Err("this project has no application".into()); }
     let android_libs: Vec<_> = libs.iter().copied().filter(|m| m.android.is_some()).collect();
     let (anchor, v) = if !android_libs.is_empty() {
@@ -317,8 +339,11 @@ fn lock_cmd(r: &Path, module: Option<&str>, how: &How, out: &Out) -> Result<(), 
             targets.insert((a, v.name));
         }
     } else if targets.is_empty() || how.variant.is_some() {
-        let (_, _, libs) = library_targets(&p, how)?;
-        targets.extend(libs);
+        match library_targets(&p, how) {
+            Ok((_, _, libs)) => targets.extend(libs),
+            Err(_) if how.variant.is_none() && style::used(&p) => {}
+            Err(e) => return Err(e),
+        }
     }
     write_lock(r, &mut p, &old, targets, how, out).map(|_| ())
 }
@@ -335,7 +360,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     if !how.run {
         if let Some(m) = module {
             let found = p.module(m).ok_or_else(|| format!("there is no module {m}"))?;
-            if matches!(found.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary) {
+            if !found.is_feature() && !found.is_asset_pack() && matches!(found.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary) {
                 if how.bundle { return Err(format!("{} is not an application and cannot build an app bundle", found.path)); }
                 let path = found.path.clone();
                 let v = pick_variant(&p, found, how)?;

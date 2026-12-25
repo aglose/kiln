@@ -194,6 +194,33 @@ fn features_of_large_apps() {
     assert_eq!((c.ndk.as_str(), c.cmake_version.as_str(), &c.cpp_flags[..]), ("30.0.1", "3.22.1", &["-O2".to_string()][..]));
 }
 
+/// The other way to build C and C++, and the libraries for it that come in AARs.
+#[test]
+fn ndk_build_and_prefab() {
+    let mut m = model();
+    let x = &mut m["modules"][0];
+    x["android"]["features"] = json!({"prefab": true, "prefabPublishing": true});
+    x["effective"] = json!({"native": ["/p/core/data/src/main/jni/Android.mk"], "cmake": null, "ndkBuild": {"ndk": "30.0.1", "arguments": ["APP_STL=c++_shared", "-j2"], "cFlags": ["-DC=1"], "cppFlags": ["-O2"], "targets": ["one"], "abiFilters": ["x86"]}});
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    assert!(done.notes.iter().any(|n| format!("{n:?}").contains("prefabPublishing")), "{:?}", done.notes);
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let text = file("core/data/kiln.xdl");
+    assert!(text.contains("prefab {}") && text.contains("ndkBuild \"src/main/jni/Android.mk\"") && !text.contains("cmake"), "{text}");
+    let load = |text: &str| {
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), if f == "core/data/kiln.xdl" { text.to_string() } else { t.clone() })).collect();
+        let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+        Evaluated::new(&s).project().map_err(|e| e[0].to_string())
+    };
+    let p = load(text).unwrap();
+    let f = &p.module(":core:data").unwrap().features;
+    let c = f.native_code.as_ref().unwrap();
+    assert!(f.prefab && c.ndk_build.as_deref() == Some("src/main/jni/Android.mk") && c.ndk == "30.0.1");
+    assert_eq!([&c.arguments, &c.c_flags, &c.cpp_flags, &c.targets, &c.abis].map(|l| l.join(" ")), ["APP_STL=c++_shared -j2", "-DC=1", "-O2", "one", "x86"]);
+    // Gradle refuses two as well.
+    let e = load(&text.replace("ndkBuild", "cmake \"CMakeLists.txt\", ndkBuild")).unwrap_err();
+    assert!(e.contains("CMake or with ndk-build"), "{e}");
+}
+
 #[test]
 fn declarative_generated_assets_round_trip() {
     let mut m = model();
@@ -697,6 +724,60 @@ fn aidl_and_java_annotation_processors_round_trip() {
 }
 
 #[test]
+fn data_binding_round_trips_without_the_libraries_that_androids_plugin_adds() {
+    use kiln_xdl::project::{Bucket, DataBinding, On, Scope, ANDROID_PLUGIN};
+    let mut data = model();
+    let binding = |name: &str, v: &str| json!({"lib": format!("androidx.databinding:{name}:{v}")});
+    let lib = &mut data["modules"][0];
+    lib["android"]["features"] = json!({"dataBinding": true, "viewBinding": true});
+    lib["android"]["tests"]["resources"] = json!(true);
+    let api = lib["declared"]["api"].as_array_mut().unwrap();
+    api.push(binding("viewbinding", ANDROID_PLUGIN));
+    // Without databinding-ktx, as `dataBinding { addKtx = false }` leaves it.
+    api.extend(["databinding-common", "databinding-runtime", "databinding-adapters"].map(|n| binding(n, "9.1.0")));
+    lib["declared"]["annotationProcessor"] = json!([binding("databinding-compiler", "9.1.0"), {"lib": "com.example:main-apt:1.0"}]);
+    for c in ["testAnnotationProcessor", "androidTestAnnotationProcessor"] {
+        lib["declared"][c] = json!([binding("databinding-compiler", "9.1.0")]);
+    }
+
+    let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let text = file("core/data/kiln.xdl");
+    for part in ["viewBinding {}", "dataBinding { version \"9.1.0\", addKtx false }", "annotationProcessor [\"com.example:main-apt:1.0\"]"] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    assert!(!text.contains("androidx.databinding"), "{text}");
+    assert!(!done.notes.iter().any(|n| n.contains("databinding") || n.contains("dataBinding")), "{:?}", done.notes);
+
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let odd: Vec<_> = compare(&data, &p).into_iter().filter(|l| l.module == ":core:data" && !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
+    assert!(odd.is_empty(), "{odd:#?}\n{text}");
+
+    let m = p.module(":core:data").unwrap();
+    assert_eq!(m.features.data_binding, Some(DataBinding { version: "9.1.0".into(), default_adapters: true, ktx: false }));
+    let of = |m: &kiln_xdl::project::Module, scope, bucket| m.dependencies.iter().filter(|d| (d.scope, d.bucket) == (scope, bucket)).filter_map(|d| match &d.on {
+        On::Library(l) if l.group == "androidx.databinding" => Some(format!("{}:{}", l.name, l.version.as_deref().unwrap())), _ => None,
+    }).collect::<Vec<_>>();
+    // Gradle's order, which decides which of two libraries with the same class counts.
+    assert_eq!(of(m, Scope::Main, Bucket::Api), [format!("viewbinding:{ANDROID_PLUGIN}").as_str(), "databinding-common:9.1.0", "databinding-runtime:9.1.0", "databinding-adapters:9.1.0"]);
+    for scope in [Scope::Main, Scope::Device, Scope::Unit] {
+        assert_eq!(of(m, scope, Bucket::AnnotationProcessor), ["databinding-compiler:9.1.0"], "{scope:?}");
+    }
+    // Tests on this computer have it because they have resources.
+    let unit = m.unit_tests();
+    assert!(unit.features.data_binding.is_some() && of(&unit, Scope::Unit, Bucket::AnnotationProcessor).len() == 1);
+    let mut plain = m.clone();
+    plain.testing.include_android_resources = false;
+    assert!(plain.unit_tests().features.data_binding.is_none());
+
+    // One side alone is told.
+    data["modules"][0]["android"]["features"]["dataBinding"] = json!(false);
+    assert!(compare(&data, &p).iter().any(|l| l.module == ":core:data" && l.what == "dataBinding" && !l.same()));
+}
+
+#[test]
 fn root_module_and_library_only_models_round_trip() {
     let root_model = json!({
         "name": "single-lib",
@@ -745,4 +826,140 @@ fn root_module_and_library_only_models_round_trip() {
     let lines = compare(&root_model, &p);
     let unexplained: Vec<_> = lines.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
     assert!(unexplained.is_empty(), "{unexplained:#?}");
+}
+
+#[test]
+fn kapt_scopes_and_options_round_trip_without_disclosing_argument_values() {
+    use kiln_xdl::project::{Bucket, Scope};
+    let mut lib = library(":sample", &["org.jetbrains.kotlin.gradle.internal.Kapt3GradleSubplugin"], &[
+        ("kapt", json!({"lib": "g:all:1"})),
+        ("kaptDemo", json!({"lib": "g:demo:1"})),
+        ("kaptDebug", json!({"lib": "g:debug:1"})),
+        ("kaptDemoDebug", json!({"lib": "g:variant:1"})),
+        ("kaptTest", json!({"lib": "g:tests:1"})),
+        ("kaptTestDemoDebug", json!({"lib": "g:unitVariant:1"})),
+    ], false);
+    lib["kaptOptions"] = json!({"correctErrorTypes":true, "useBuildCache":false, "arguments":{"sample.key":"PRIVATE=x,y"}});
+    let mut model = json!({"name":"sample", "root":"/p", "variant":"demoDebug", "modules":[lib]});
+    let done = convert(&model, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let sources = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&sources).project().unwrap();
+    let m = p.module(":sample").unwrap();
+    let configs = |m: &kiln_xdl::project::Module, variant: &str| {
+        let v = m.variants().into_iter().find(|v| v.name == variant).unwrap();
+        let mut names: Vec<_> = m.dependencies_in(Scope::Main, &v).filter(|d| d.bucket == Bucket::Kapt)
+            .map(|d| d.configuration()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(configs(m, "prodRelease"), ["kapt"]);
+    assert_eq!(configs(m, "demoDebug"), ["kapt", "kaptDebug", "kaptDemo", "kaptDemoDebug"]);
+    assert_eq!(configs(&m.unit_tests(), "demoDebug"),
+        ["kapt", "kaptDebug", "kaptDemo", "kaptDemoDebug", "kaptTest", "kaptTestDemoDebug"]);
+    let mut agp = m.clone();
+    agp.testing.separate_kapt = true;
+    assert_eq!(configs(&agp.unit_tests(), "demoDebug"), ["kaptTest", "kaptTestDemoDebug"]);
+    let opts = m.kotlin.kapt.as_ref().unwrap();
+    assert!(opts.correct_error_types && !opts.use_build_cache);
+    assert_eq!(opts.arguments["sample.key"], "PRIVATE=x,y");
+    let differences = |model: &Value| compare(model, &p).into_iter()
+        .filter(|l| !l.same() && l.what.starts_with("kapt")).collect::<Vec<_>>();
+    assert!(differences(&model).is_empty());
+    model["modules"][0]["kaptOptions"]["arguments"]["sample.key"] = json!("PRIVATE!");
+    let differences = differences(&model);
+    assert_eq!(differences.len(), 1);
+    assert!(!format!("{differences:?}").contains("PRIVATE"));
+}
+
+#[test]
+fn ktlint_and_detekt_survive_import_unless_gradle_does_more() {
+    const DETEKT: &str = "io.gitlab.arturbosch.detekt.DetektPlugin";
+    const KTLINT: &str = "org.jlleitschuh.gradle.ktlint.KtlintPlugin";
+    let tools = json!({
+        "ktlint": {"odd": [], "version": "1.7.1", "ruleSets": ["io.nlopez.compose.rules:ktlint:0.4.27"], "exclude": ["**/generated/**"], "files": []},
+        "detekt": {"odd": [], "version": "1.23.8", "plugins": ["a:rules:1", "a:more:1"], "config": ["config/detekt.yml"], "exclude": [], "files": [],
+            "buildUponDefaultConfig": true, "allRules": false, "disableDefaultRuleSets": false},
+    });
+    let mut m = model();
+    for i in 1..4 {
+        let x = &mut m["modules"][i];
+        x["plugins"].as_array_mut().unwrap().extend([json!(DETEKT), json!(format!("{KTLINT}_Decorated"))]);
+        x["staticTools"] = tools.clone();
+        x["declared"]["detektPlugins"] = json!([{"lib": "a:rules:1"}, {"lib": "a:more:1"}]);
+        x["declared"]["ktlintRuleset"] = json!([{"lib": "io.nlopez.compose.rules:ktlint:0.4.27"}]);
+    }
+    m["modules"][1]["staticTools"]["ktlint"]["baseline"] = json!("ktlint-baseline.xml");
+    m["modules"][2]["staticTools"]["detekt"]["config"] = json!(["config/detekt.yml", "config/home.yml"]);
+    // Something of the project's own keeps the whole tool with Gradle, and says so.
+    m["modules"][3]["staticTools"]["ktlint"]["odd"] = json!(["it does not fail"]);
+    // Without its word on what the plugin does, the plugin is unknown.
+    m["modules"][4]["plugins"].as_array_mut().unwrap().push(json!(DETEKT));
+
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let about: Vec<_> = done.notes.iter().filter(|n| ["ktlint", "detekt"].iter().any(|t| n.to_lowercase().contains(t))).collect();
+    assert_eq!(about, [":search: ktlint stays with Gradle: it does not fail", ":settings: Kiln has no word for the plugin DetektPlugin"]);
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let root = &done.files.iter().find(|f| f.0 == "kiln.xdl").unwrap().1;
+    // What all agree on stands once.
+    assert_eq!((root.matches("Ktlint {").count(), root.matches("Detekt {").count(), root.matches("1.23.8").count()), (1, 1, 1), "{root}");
+    let s = Sources::parse(Path::new("."), root.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let libraries = |l: &[kiln_xdl::catalog::Library]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    for (path, baseline, config) in [
+        (":core:keys", Some("ktlint-baseline.xml"), &["config/detekt.yml"][..]),
+        (":home", None, &["config/detekt.yml", "config/home.yml"][..]),
+        (":search", None, &["config/detekt.yml"][..]),
+    ] {
+        let f = &p.module(path).unwrap().features;
+        let d = f.detekt.as_ref().unwrap();
+        assert_eq!((d.version.as_str(), libraries(&d.plugins), &d.config[..]), ("1.23.8", vec!["a:rules:1".to_string(), "a:more:1".into()], &config.iter().map(|c| c.to_string()).collect::<Vec<_>>()[..]), "{path}");
+        assert!(d.build_upon_default && !d.all_rules && !d.disable_defaults);
+        assert_eq!(f.ktlint.is_none(), path == ":search");
+        let Some(k) = &f.ktlint else { continue };
+        assert_eq!((k.version.as_str(), libraries(&k.rule_sets), k.baseline.as_deref()), ("1.7.1", vec!["io.nlopez.compose.rules:ktlint:0.4.27".to_string()], baseline));
+        assert_eq!(k.files.exclude, ["**/generated/**"]);
+    }
+    for path in [":core:data", ":settings"] {
+        let f = &p.module(path).unwrap().features;
+        assert!(f.detekt.is_none() && f.ktlint.is_none(), "{path}");
+    }
+}
+
+#[test]
+fn dynamic_features_and_asset_packs_survive_import() {
+    let mut app = library(":app", &[], &[("assetPackFiles", json!({"module": ":levels"})), ("releaseReverseMetadataValues", json!({"module": ":maps"}))], false);
+    let mut maps = library(":maps", &[], &[("implementation", json!({"module": ":app"}))], false);
+    app["kind"] = json!("androidApplication");
+    maps["kind"] = json!("dynamicFeature");
+    for m in [&mut app, &mut maps] {
+        m["android"].as_object_mut().unwrap().remove("resourcePrefix");
+    }
+    app["android"]["versionCode"] = json!(1);
+    app["android"]["applicationId"] = json!("org.example.app");
+    app["android"]["dynamicFeatures"] = json!([":maps"]);
+    app["android"]["assetPacks"] = json!([":levels", ":start"]);
+    maps["android"]["buildTypes"][1]["keep"] = json!(["/p/maps/maps.pro"]);
+    let pack = |name: &str, delivery: &str| json!({"path": format!(":{name}"), "dir": name, "kind": "assetPack", "plugins": ["com.android.build.gradle.internal.plugins.AssetPackPlugin", "com.android.build.gradle.AssetPackPlugin"], "pack": {"name": name, "delivery": delivery, "instant": null}});
+    let mut root = model();
+    root["modules"] = json!([app, maps, pack("levels", "on-demand"), pack("start", "install-time")]);
+    let catalog = Catalog::parse("libs", CATALOG).unwrap();
+    let made = convert(&root, &catalog).unwrap();
+    assert!(!made.notes.iter().any(|n| n.contains("is not known")), "{:?}", made.notes);
+    let file = |dir: &str| made.files.iter().find(|f| f.0 == format!("{dir}/kiln.xdl")).unwrap_or_else(|| panic!("{dir}")).1.as_str();
+    assert!(file("app").contains("dynamicFeatures [:projects.maps]") && file("app").contains("assetPacks [:projects.levels, :projects.start]"), "{}", file("app"));
+    assert!(file("maps").starts_with("dynamicFeature {") && file("maps").contains("maps.pro"), "{}", file("maps"));
+    assert_eq!(file("levels"), "assetPack {\n  packName \"levels\"\n  deliveryType \"on-demand\"\n}\n");
+
+    let files = made.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), made.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let lines = compare(&root, &p);
+    let differ = |l: &[kiln_xdl::compare::Line]| l.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).map(|l| (l.module.clone(), l.what.clone())).collect::<Vec<_>>();
+    assert_eq!(differ(&lines), []);
+    // The order of the features counts, and so does when a pack comes.
+    root["modules"][0]["android"]["dynamicFeatures"] = json!([":other", ":maps"]);
+    root["modules"][2]["pack"]["delivery"] = json!("fast-follow");
+    let wrong = differ(&compare(&root, &p));
+    assert!(wrong.contains(&(":app".into(), "dynamicFeatures".into())) && wrong.contains(&(":levels".into(), "deliveryType".into())), "{wrong:?}");
 }

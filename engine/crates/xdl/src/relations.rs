@@ -1,7 +1,7 @@
 //! What one build file cannot see: whether the modules fit each other.
 
 use crate::diag::{mean, Diag};
-use crate::project::{Dependency, Module, ModuleKind, On, Place, Project, Scope};
+use crate::project::{Bucket, Dependency, Module, ModuleKind, On, Place, Project, Scope};
 
 pub(crate) fn check(p: &Project) -> Vec<Diag> {
     let mut out = vec![];
@@ -39,8 +39,83 @@ pub(crate) fn check(p: &Project) -> Vec<Diag> {
             }
         }
     }
+    parts(p, &mut out);
     cycles(p, &mut out);
     out
+}
+
+/// Dynamic features and asset packs, which an app lists and nobody else can use.
+fn parts(p: &Project, out: &mut Vec<Diag>) {
+    let plain = |m: &Module, message: String, hint: &str| Diag { file: m.file.clone(), line: 1, column: 1, message, hint: hint.into() };
+    for m in &p.modules {
+        for d in &m.dependencies {
+            let On::Module(to) = &d.on else { continue };
+            let Some(other) = p.module(to).filter(|o| o.path != m.path) else { continue };
+            if other.is_asset_pack() {
+                out.push(at(&d.from, format!("{to} is an asset pack; no module can use its files while it is built"), "take it out here, and name it in `assetPacks` of the app"));
+            } else if other.is_feature() {
+                let message = if m.is_feature() { format!("{to} is a dynamic feature; Kiln does not support one that depends on another") } else { format!("{to} is a dynamic feature; no module can depend on it") };
+                out.push(at(&d.from, message, "move what both need into the app or a library"));
+            }
+        }
+        if m.is_feature() {
+            let apps: Vec<&Module> = p.modules.iter().filter(|a| a.android.as_ref().is_some_and(|a| a.dynamic_features.contains(&m.path))).collect();
+            if apps.is_empty() {
+                out.push(plain(m, format!("no app has {} in its `dynamicFeatures`", m.path), "a dynamic feature is delivered with the app that lists it"));
+            }
+            if apps.len() > 1 {
+                out.push(plain(m, format!("{} is in the `dynamicFeatures` of more than one app", m.path), "a dynamic feature belongs to one app"));
+            }
+        }
+        let Some(a) = &m.android else { continue };
+        let mut names: Vec<(String, &str)> = vec![("base".into(), m.path.as_str())];
+        let mut name = |n: &str, of: &Module, out: &mut Vec<Diag>| {
+            if let Some(other) = names.iter().find(|x| x.0 == n) {
+                out.push(plain(m, format!("{} and {} would both be '{n}' in the bundle of {}", other.1, of.path, m.path), "each part of a bundle needs a name of its own, and 'base' is the app itself"));
+            }
+            names.push((n.into(), p.module(&of.path).map_or("", |m| &m.path)));
+        };
+        for path in &a.dynamic_features {
+            let Some(f) = p.module(path) else { continue };
+            let Some(theirs) = f.android.as_ref().filter(|_| f.is_feature()) else {
+                out.push(plain(m, format!("{path} is in `dynamicFeatures` of {} and is not a dynamicFeature", m.path), ""));
+                continue;
+            };
+            name(f.feature_name(), f, out);
+            if f.feature_name().is_empty() || !f.feature_name().chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                out.push(plain(f, format!("'{}' cannot be the name of a dynamic feature", f.feature_name()), "use only letters, digits and '_' in the name of its folder"));
+            }
+            if !f.dependencies.iter().any(|d| d.scope == Scope::Main && d.only.is_none() && d.on == On::Module(m.path.clone())) {
+                out.push(plain(f, format!("{path} does not depend on its app {}", m.path), &format!("write `dependencies {{ implementation [:projects{}] }}`", m.path.replace(':', "."))));
+            }
+            if theirs.min_sdk < a.min_sdk {
+                out.push(plain(f, format!("{path} has minSdk {}, and its app {} has {}", theirs.min_sdk, m.path, a.min_sdk), "a dynamic feature cannot run where its app does not"));
+            }
+            if theirs.desugaring.is_some() && a.desugaring.is_none() {
+                out.push(plain(f, format!("{path} has `desugaring`, and its app {} has not", m.path), "the app brings the newer Java functions for all its features; write it there too"));
+            }
+            // The app's variant decides which one of the feature is taken, as for a library.
+            let from = Place { file: m.file.as_str().into(), line: 1, order: (2, Default::default()) };
+            pair(m, f, &Dependency { scope: Scope::Main, bucket: Bucket::Implementation, only: None, on: On::Module(path.clone()), test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: None }, out);
+        }
+        for path in &a.asset_packs {
+            let Some(pack) = p.module(path) else { continue };
+            match &pack.features.asset_pack {
+                Some(x) => name(&x.name, pack, out),
+                None => out.push(plain(m, format!("{path} is in `assetPacks` of {} and is not an assetPack", m.path), "")),
+            }
+        }
+        for (what, l) in [("dynamicFeatures", &a.dynamic_features), ("assetPacks", &a.asset_packs)] {
+            if let Some(twice) = l.iter().enumerate().find(|(i, x)| l[..*i].contains(x)) {
+                out.push(plain(m, format!("{} is twice in `{what}` of {}", twice.1, m.path), ""));
+            }
+        }
+        // Numbers for resources: down from 0x7e before Android 8, and up from 0x80 since.
+        let most = if a.min_sdk < 26 { 50 } else { 127 };
+        if a.dynamic_features.len() > most {
+            out.push(plain(m, format!("{} has {} dynamic features, and at most {most} are possible with minSdk {}", m.path, a.dynamic_features.len(), a.min_sdk), ""));
+        }
+    }
 }
 
 fn at(p: &Place, message: String, hint: impl Into<String>) -> Diag {

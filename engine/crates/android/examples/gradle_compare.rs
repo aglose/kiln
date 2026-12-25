@@ -263,6 +263,7 @@ fn run(model: &Path, aapt2_jar: &Path, android_jar: &Path, gradle_apk: &Path, ke
         no_compress: &[],
         locales: &[],
         density: None, proto: false, keep_rules: None,
+        split: None,
     };
     let t = Instant::now();
     let linked = aapt.link(&link)?;

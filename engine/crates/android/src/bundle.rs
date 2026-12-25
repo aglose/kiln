@@ -81,7 +81,8 @@ pub struct Library<'a> {
 }
 
 /// `dependencies.pb`: the libraries in the application, by which a store warns of versions with known faults.
-pub fn libraries(all: &[Library], repositories: &[&str], base: &[usize], dependencies: &[(usize, Vec<usize>)]) -> Vec<u8> {
+/// `modules`: each part of the bundle with the places in `all` of what it names itself, `base` first.
+pub fn libraries(all: &[Library], repositories: &[&str], modules: &[(&str, Vec<usize>)], dependencies: &[(usize, Vec<usize>)]) -> Vec<u8> {
     let mut out = Proto::default();
     for l in all {
         let mut p = Proto::default().bytes(1, &Proto::default().bytes(1, l.group.as_bytes()).bytes(2, l.name.as_bytes()).bytes(5, l.version.as_bytes()).0);
@@ -102,14 +103,17 @@ pub fn libraries(all: &[Library], repositories: &[&str], base: &[usize], depende
     for (index, children) in dependencies {
         out = out.bytes(2, &Proto::default().number(1, *index as u64).bytes(2, &packed(children)).0);
     }
-    let mut module = Proto::default().bytes(1, b"base");
-    if !base.is_empty() { module = module.bytes(2, &packed(base)); }
-    out = out.bytes(3, &module.0);
+    for (name, direct) in modules {
+        let mut module = Proto::default().bytes(1, name.as_bytes());
+        if !direct.is_empty() { module = module.bytes(2, &packed(direct)); }
+        out = out.bytes(3, &module.0);
+    }
     repositories.iter().fold(out, |p, r| p.bytes(4, &Proto::default().bytes(1, &Proto::default().bytes(1, r.as_bytes()).0).0)).0
 }
 
 /// Brings the entries of an APK whose resources are in proto format into the layout of a bundle's module, and describes its folders.
-pub fn base(entries: Vec<Entry>) -> Result<Vec<Entry>> {
+/// The application itself is the module `base`.
+pub fn module(name: &str, entries: Vec<Entry>) -> Result<Vec<Entry>> {
     let (mut out, mut native, mut assets) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for mut e in entries {
         let n = e.name.as_str();
@@ -133,10 +137,10 @@ pub fn base(entries: Vec<Entry>) -> Result<Vec<Entry>> {
         } else {
             format!("root/{n}")
         };
-        e.name = format!("base/{to}");
+        e.name = format!("{name}/{to}");
         out.push(e);
     }
-    let mut made = |name: &str, p: Proto| out.push(Entry { name: format!("base/{name}"), source: crate::apk::Source::Bytes(p.0), stored: false });
+    let mut made = |file: &str, p: Proto| out.push(Entry { name: format!("{name}/{file}"), source: crate::apk::Source::Bytes(p.0), stored: false });
     if !native.is_empty() {
         let mut p = Proto::default();
         for d in &native {
@@ -277,6 +281,24 @@ mod tests {
         for (a, b) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg==")] {
             assert_eq!(base64(a.as_bytes()), b);
         }
+    }
+
+    #[test]
+    fn modules_have_folders_of_their_own() {
+        let e = |n: &str| Entry { name: n.into(), source: crate::apk::Source::Bytes(vec![]), stored: false };
+        let all = ["AndroidManifest.xml", "resources.pb", "res/a.xml", "classes2.dex", "lib/x86/a.so", "assets/a/b.txt", "META-INF/a"];
+        let mut names: Vec<_> = module("maps", all.map(e).into()).unwrap().into_iter().map(|e| e.name).collect();
+        names.sort();
+        assert_eq!(names, ["maps/assets.pb", "maps/assets/a/b.txt", "maps/dex/classes2.dex", "maps/lib/x86/a.so", "maps/manifest/AndroidManifest.xml", "maps/native.pb", "maps/res/a.xml", "maps/resources.pb", "maps/root/META-INF/a"]);
+    }
+
+    #[test]
+    fn every_module_names_its_libraries() {
+        let l = |name| Library { group: "g", name, version: "1", sha256: "", repository: None };
+        let one = libraries(&[l("a")], &[], &[("base", vec![0])], &[]);
+        let two = libraries(&[l("a")], &[], &[("base", vec![0]), ("maps", vec![0])], &[]);
+        assert_eq!(two[..one.len()], one);
+        assert_eq!(two[one.len()..], [0x1a, 9, 0x0a, 4, b'm', b'a', b'p', b's', 0x12, 1, 0]);
     }
 
     #[test]

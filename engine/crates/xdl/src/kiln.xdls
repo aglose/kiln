@@ -17,6 +17,10 @@ root Project {
     /// `["com.google.guava:listenablefuture": "com.google.guava:guava:33.4.0-android"]`.
     replace: [String: Notation]?
 
+    /// Corrects what libraries say about themselves, as Gradle's `dependencies.components` does:
+    /// `[{ module "com.old:lib", addDependency ["com.google.guava:guava:33.4.0-android"] }]`.
+    metadataRules: [MetadataRule]?
+
     /// What a command builds when it names no variant, such as "demoDebug".
     defaultVariant: String?
 
@@ -84,6 +88,22 @@ record OtherRepository {
 }
 
 type KnownRepository = Symbol where it in [:google, :mavenCentral, :gradlePluginPortal]
+
+/// What a library should have said about itself. Of several rules for one library all count, in their order.
+record MetadataRule {
+  /// The libraries it is for: "com.company" for a group, "com.company.*" for all groups that start so, "group:name" for one library, "group:name:version" for one version, "*" for all.
+  module: String
+  /// Only these variants of the library, such as "runtime" (from a POM) or "releaseRuntimeElements" (from Gradle). Usually all.
+  variants: [String]?
+  /// Dependencies that it needs and does not name: "group:name:version".
+  addDependency: [Notation]?
+  /// Dependencies that it names and does not need: "group:name", or "group" for all of a group.
+  removeDependency: [String]?
+  /// It has the same in it as this one, "group:name", so that both together are an error.
+  addCapability: [String]?
+  /// All libraries of the rules with the same name here get the same version, the highest that one of them has.
+  alignGroup: String?
+}
 
 // Values from outside the build files.
 
@@ -180,6 +200,8 @@ record Dependencies {
   runtimeOnly: [Dependency]?
   /// Code generators that KSP runs.
   ksp: [Dependency]?
+  /// Java annotation processors run on Kotlin stubs and Java sources. Unit tests inherit main processors.
+  kapt: [Dependency]?
   /// Code generators that `javac` runs (Java annotation processors).
   annotationProcessor: [Dependency]?
 }
@@ -227,6 +249,8 @@ record Fixtures {
 record UnitTests {
   /// Run only processors from testDependencies.unit.ksp for unit tests.
   separateKsp: Bool = false
+  /// Use only testDependencies.unit.kapt, as Android's built-in kapt does.
+  separateKapt: Bool = false
   /// Select android or standard-jvm for a group:name already on the unit test path.
   jvmEnvironments: [String: String]?
   /// Ant patterns relative to the compiled test classes directory.
@@ -340,7 +364,18 @@ record Sources {
   aidl: [String]?
 }
 
+record Kapt {
+  /// Processor arguments without the -A prefix. Kiln supplies kapt.kotlin.generated.
+  arguments: [String: String]?
+  /// Preserve references to types that processors will generate in Kotlin's Java stubs.
+  correctErrorTypes: Bool = false
+  /// Permit reuse of an intact run when all processor inputs are unchanged.
+  useBuildCache: Bool = true
+}
+
 record Kotlin {
+  /// Settings for processors declared in the kapt dependency bucket.
+  kapt: Kapt?
   /// Add the Kotlin standard library when the module does not declare it.
   addStdlib: Bool = true
   /// Name used in Kotlin metadata and internal JVM member names.
@@ -427,7 +462,12 @@ record Bundle {
   libraries: Bool?
 }
 
-type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant | GitConstant
+type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant | GitConstant | AssetNames
+
+record AssetNames {
+  /// Name of a generatedAssets rule with sourceDir. Its selected basenames, in order, joined with commas.
+  assetNames: String
+}
 
 type GitField = Symbol where it in [:branch, :revision]
 
@@ -451,6 +491,8 @@ record AssetCopy {
   from: [Text]?
   /// A comma-separated list of source paths, such as from a property or local property. Empty copies nothing.
   fromList: Text?
+  /// Restrict fromList to regular filenames in this module-relative directory. No from or filters.
+  sourceDir: String?
   /// Subfolder inside `assets/` where the copied files are placed. Empty places them at the root of `assets/`.
   into: String = ""
   /// Keep only files matching at least one of these relative glob patterns when copying a folder.
@@ -620,6 +662,8 @@ record PackagedLibraries {
 /// An app.
 root AndroidApplication with Android & Module {
   androidApplication {
+    /// Generate this asset from the variant's validated Licensee metadata in kiln.lock.
+    licenseeAsset: String?
     /// An existing store for :debug with Android's standard debug credentials.
     debugKeystore: String?
     /// Rules common to all variants, before flavor and build type rules.
@@ -632,6 +676,11 @@ root AndroidApplication with Android & Module {
     versionCode: Number = 1
     /// The version that people see.
     versionName: Text?
+    /// Modules that the store can deliver apart from the app, each a `dynamicFeature`.
+    /// Their place in this list gives their resources their numbers. They need `kiln build --bundle`.
+    dynamicFeatures: [Symbol]?
+    /// Assets that the store delivers beside the app, each an `assetPack`.
+    assetPacks: [Symbol]?
   }
 }
 
@@ -649,10 +698,32 @@ record AbiSplits {
   include: [String]?
   /// Processor architectures to exclude from the split set.
   exclude: [String]?
-  /// Also produce a universal APK containing all native libraries.
+  /// Add to the variant versionCode for the named APKs only. Unlisted ABIs use the base code.
+  versionCodeOffsets: [String: Int]?
+  /// Also produce a universal APK containing all native libraries allowed by abiFilters.
   universalApk: Bool = false
 }
 
+/// A part of an app that the store can deliver by itself. The app names it in `dynamicFeatures`, and it depends on the app.
+/// Its manifest says when it is delivered. The ID, version, target and signature are those of the app.
+root DynamicFeature with Android & Module {
+  dynamicFeature {
+    /// Rules for R8 when it shrinks the app with its features.
+    keepRules: [KeepRules]?
+  }
+}
+
+/// Assets that the store delivers beside an app, from `src/main/assets`. The app names it in `assetPacks`.
+root AssetPack {
+  assetPack {
+    /// What the app calls it to find its assets: a letter, then letters, digits and `_`.
+    packName: String
+    /// When it gets to a device: with the app, right after it, or when the app asks.
+    deliveryType: Delivery
+  }
+}
+
+type Delivery = String where it in ["install-time", "fast-follow", "on-demand"]
 /// Code and resources that apps and other libraries use.
 root AndroidLibrary with Android & Module {
   androidLibrary {
@@ -755,24 +826,57 @@ extension ViewBinding with Feature for Android {
   }
 }
 
+/// Layouts with `<layout>`: variables, and expressions such as `@{user.name}`.
+extension DataBinding with Feature for Android {
+  dataBinding {
+    /// The version of the libraries and the annotation processor in `androidx.databinding`.
+    version: Version?
+    /// Add `databinding-runtime` and `databinding-adapters`, the binding adapters for Android's own views.
+    addDefaultAdapters: Bool = true
+    /// Add `databinding-ktx`, the parts for Kotlin.
+    addKtx: Bool = true
+  }
+}
+
 /// Android Interface Definition Language (`*.aidl` in `src/<set>/aidl`).
 extension Aidl with Feature for Android {
   aidl {
   }
 }
 
-/// C and C++, built by CMake with the Android NDK.
+/// C and C++ libraries that come in AARs, for the `nativeCode` of this module: `find_package(name REQUIRED CONFIG)` in CMake,
+/// `$(call import-module,prefab/name)` in an Android.mk.
+extension Prefab with Feature for Android {
+  prefab {
+  }
+}
+
+/// Generate Kotlin interfaces from src/<set>/sqldelight with SQLDelight 2.4.1 and SQLite 3.18.
+extension SqlDelight with Feature for Android {
+  sqlDelight {
+    /// Generated database class name.
+    database: String
+    /// Package of the generated database class.
+    packageName: String
+    /// Check migration files during interface generation.
+    verifyMigrations: Bool = false
+  }
+}
+
+/// C and C++, built with the Android NDK by CMake or by `ndk-build`.
 extension NativeCode with Feature for Android {
   nativeCode {
     /// The file that tells CMake what to build.
     cmake: String = "CMakeLists.txt"
+    /// The file that tells `ndk-build` what to build, such as "src/main/jni/Android.mk". CMake is not used then.
+    ndkBuild: String?
     /// The version of the NDK, a folder in `ndk` of the Android SDK.
     ndk: String
     /// The version of CMake, a folder in `cmake` of the Android SDK.
     cmakeVersion: String = "3.22.1"
     /// The kinds of processors, such as "arm64-v8a". Without it, those that the NDK has by default.
     abis: [String]?
-    /// More arguments for CMake, such as "-DANDROID_STL=c++_shared".
+    /// More arguments for CMake, such as "-DANDROID_STL=c++_shared", or for `ndk-build`, such as "APP_STL=c++_shared".
     arguments: [String]?
     /// Flags for C.
     cFlags: [String]?
@@ -862,5 +966,54 @@ extension Coverage with Feature for Module {
 /// Screenshot tests with Roborazzi.
 extension Roborazzi with Feature for Android {
   roborazzi {
+  }
+}
+
+/// Checks how Kotlin is written with ktlint (`kiln check-style`), and corrects it (`kiln format`).
+/// Its rules are in the `.editorconfig` files that lie beside or above the sources.
+extension Ktlint for Module {
+  ktlint {
+    /// The version of ktlint, 1.0 or newer.
+    version: Version
+    /// Libraries with more rules, such as "io.nlopez.compose.rules:ktlint:0.4.27".
+    ruleSets: [Notation]?
+    /// An `.editorconfig` in the project's folder for what the ones beside the sources do not say.
+    editorConfig: String?
+    /// A list of what is known and does not count, in this module's folder.
+    baseline: String?
+    /// Folders in this module's folder. Usually `kotlin` and `java` of everything in `src`, and what `sources` names.
+    sources: [String]?
+    /// Also the `*.kts` files that lie directly in this module's folder.
+    scripts: Bool = true
+    /// Only these files, as paths in their source folder: "**/ui/**".
+    include: [String]?
+    /// Not these files, as paths in their source folder: "**/generated/**".
+    exclude: [String]?
+  }
+}
+
+/// Looks for likely mistakes in Kotlin with detekt (`kiln check-style`), without the types of the code.
+extension Detekt for Module {
+  detekt {
+    /// The version of detekt, 1.x.
+    version: Version
+    /// Libraries with more rules, such as "io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8".
+    plugins: [Notation]?
+    /// Its settings: YAML files in the project's folder. Of several the later ones win.
+    config: [String]?
+    /// A list of what is known and does not count, in this module's folder.
+    baseline: String?
+    /// What the settings do not say is as detekt itself has it.
+    buildUponDefaultConfig: Bool = false
+    /// Runs all rules, also those that are not stable.
+    allRules: Bool = false
+    /// Runs only the rules of `plugins`.
+    disableDefaultRuleSets: Bool = false
+    /// Folders in this module's folder. Usually `src/main/java`, `src/test/java`, `src/main/kotlin` and `src/test/kotlin`.
+    sources: [String]?
+    /// Only these files, as paths in their source folder: "**/ui/**".
+    include: [String]?
+    /// Not these files, as paths in their source folder: "**/generated/**".
+    exclude: [String]?
   }
 }

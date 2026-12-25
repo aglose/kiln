@@ -1,15 +1,68 @@
 //! From class files and resources to an installable application.
 use crate::{engine::{android, hash, s, Engine, Rec, Res}, files::{err, list, put, remove}, worker::Msg};
 use kiln_android::{aapt2::{list_res, Link, ResFile}, apk::{self, Entry, Source}, assets, bundle::{self, Splits}, dupclasses, generated, javares::{self, Input, Scope}, locale, native, packaging::{Rules, APK_EXCLUDES, DEFAULT_MERGES}, rclass, sign, symbols::{check_duplicates, parse_file, Table}};
-use kiln_xdl::project::{Android, Module, ModuleKind};
+use kiln_xdl::project::{Android, AssetCopy, Module, ModuleKind, Project};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
 
+/// Files that are no classes, native libraries, and what changes with the first kind.
+pub type Files = (Vec<Input>, Vec<Input>, Vec<String>);
+
+/// Resolve each rule in declaration order, before plan_copy sorts by destination.
+/// Import comparison, BuildConfig and staging must all see the same selection.
+pub fn asset_sources(p: &Project, m: &Module, rule: &AssetCopy) -> Res<Vec<PathBuf>> {
+    let base = p.root.join(&m.dir);
+    let mut out = vec![];
+    for entry in &rule.from {
+        let text = p.outside.text(entry)?;
+        if text.trim().is_empty() {
+            return Err(format!("{}: generatedAssets `from` contains an empty path", m.path));
+        }
+        out.push(crate::files::plain(&base.join(text.trim())));
+    }
+    let Some(list) = &rule.from_list else { return Ok(out) };
+    let text = p.outside.text(list)?;
+    let names = text.split(',').map(str::trim);
+    let Some(dir) = &rule.source_dir else {
+        out.extend(names.filter(|s| !s.is_empty()).map(|part| crate::files::plain(&base.join(part))));
+        return Ok(out);
+    };
+    if text.trim().is_empty() { return Ok(out); }
+
+    // A property can select files, never another directory or a symlink.
+    let mut folder = base;
+    for part in dir.split('/') {
+        folder.push(part);
+        if !folder.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Err(format!("{}: missing generated asset sourceDir or non-directory component", m.path));
+        }
+    }
+    let ignored = kiln_android::packaging::is_ignored;
+    if rule.into.split('/').any(|part| ignored(part, true)) {
+        return Err(format!("{}: Android ignores the generated asset destination", m.path));
+    }
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if name.is_empty() || name.contains(['/', '\\', ':']) || name.chars().any(char::is_control)
+            || ignored(name, false) || name.ends_with(".gz") {
+            return Err(format!("{}: invalid generated asset filename in fromList", m.path));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("{}: duplicate generated asset filename in fromList", m.path));
+        }
+        let path = folder.join(name);
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(format!("{}: missing generated asset input or not a regular file in sourceDir", m.path));
+        }
+        out.push(path);
+    }
+    Ok(out)
+}
 
 impl Engine {
     pub fn a<'a>(&self, m: &'a Module) -> Res<&'a Android> { m.android.as_ref().ok_or_else(|| format!("{} is no Android module", m.path)) }
-    /// Modules and libraries of the application, a consumer before what it uses.
+    /// Modules and libraries of the application, a consumer before what it uses. Of a feature: those that its application has not.
     pub fn parts(&self, app: &Module) -> Res<(Vec<&Module>, Vec<&str>)> {
-        let (mut m, mut l) = (vec![], vec![]); for n in self.libs("runtime", app) { if n.starts_with(':') { m.push(self.module(n)?) } else { l.push(n.as_str()) } } Ok((m, l))
+        let (mut m, mut l) = (vec![], vec![]); for n in self.own_libs("runtime", app) { if n.starts_with(':') { m.push(self.module(n)?) } else { l.push(n) } } Ok((m, l))
     }
 
     /// Resources that plugins of an application generate, as folders. Weaker than none: they come after the app's own.
@@ -54,7 +107,7 @@ impl Engine {
     pub fn resources(&self, m: &Module) -> Res {
         let step = format!("{} resources", m.path); let at = self.at(&m.path); let a = self.a(m)?; let mut dirs = self.folders(m, "res"); dirs.extend(self.generated_res(m)?); let (jar, txt) = (at.join("R.jar"), at.join("R.txt"));
         let crunch = self.v.build_type != "debug"; // As in Gradle: it goes by the name.
-        let sets: Vec<Vec<ResFile>> = dirs.iter().map(|d| android(list_res(d))).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
+        let sets: Vec<Vec<ResFile>> = dirs.iter().enumerate().map(|(i, d)| { let mut l = android(list_res(d))?; self.use_stripped(m, i, &mut l); Ok(l) }).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
         let mut r = Rec { key: hash([a.namespace.clone(), self.tool_sum("aapt2"), crunch.to_string()].into_iter().chain(dirs.iter().map(|d| s(d)))), files, ..Default::default() }; let old = self.rec(&step).filter(|o| o.key == r.key && jar.is_file());
         if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
         let why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; let flat = at.join("res"); let mut parsed = vec![]; let mut jobs = vec![]; let mut want = BTreeSet::new();
@@ -63,7 +116,7 @@ impl Engine {
             for f in set { let out = to.join(f.flat_name()); let p = s(&f.path); if old.as_ref().is_none_or(|o| o.files.get(&p) != r.files.get(&p)) || !out.is_file() { jobs.push((f.clone(), to.clone())); } r.gives.push(s(&out)); want.insert(out); }
         }
         for f in list(&flat, &|_| true) { if !want.contains(&f) { remove(&f)?; } }
-        if !jobs.is_empty() { android(self.aapt()?.compile_all(&jobs, crunch))?; }
+        if !jobs.is_empty() { android(self.aapt()?.compile_all(&jobs, crunch)).map_err(|e| self.name_layouts(m, e))?; }
         let table = Table::of_files(&parsed); put(&txt, table.to_text().as_bytes())?; put(&jar, &android(rclass::compile_jar(&a.namespace, &table, false))?)?; self.tables.lock().unwrap().insert(m.path.clone(), Arc::new(table));
         self.look(&format!("{} R.jar", m.path), &jar, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
@@ -80,8 +133,10 @@ impl Engine {
     pub fn manifest(&self, m: &Module) -> Res {
         if let Some(t) = &m.tests { return self.test_manifest(m, self.module(t)?); }
         let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src");
-        let app = matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) && m.fixtures_of.is_none();
-        let (id, code, name) = if m.fixtures_of.is_some() { (a.namespace.clone(), None, None) } else { self.app_id(m)? };
+        // A feature has the identity of its application.
+        let base = self.base_of(m); let owner = base.unwrap_or(m); let for_base = self.at(&m.path).join("AndroidManifest-for-app.xml");
+        let app = (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || base.is_some()) && m.fixtures_of.is_none();
+        let (id, code, name) = if base.is_some() { self.app_id(owner)? } else if m.fixtures_of.is_some() { (a.namespace.clone(), None, None) } else { self.app_id(m)? };
         let mut files = vec![src.join("main/AndroidManifest.xml")];
         if m.fixtures_of.is_some() {
             let own = src.join("testFixtures/AndroidManifest.xml");
@@ -100,18 +155,25 @@ impl Engine {
             files[0] = main;
         }
         let mut q = Msg::step("manifest").with("kind", if app { "application" } else { "library" }).with("namespace", &a.namespace).with("package", if app { &id } else { &a.namespace }).with("main", s(&files[0])).with("out", s(&out)); 
-        q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = a.target_for(&self.variant(m)) { q = q.with("targetSdk", t.to_string()); }
+        q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = self.a(owner)?.target_for(&self.variant(owner)) { q = q.with("targetSdk", t.to_string()); }
         for (n, x) in a.placeholders_for(&self.variant(m)) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
         for x in self.sets(m).iter().skip(usize::from(!instrumented)).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
-            q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(m).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
+            q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(owner).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
             if m.kind == ModuleKind::AndroidApplication && !instrumented && a.packaging.generate_locale_config {
                 q = q.with("localeConfig", locale::MANIFEST_ATTR);
             }
-            for n in self.libs("manifests", m) { let f = if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
+            if base.is_some() { q = q.with("featureName", m.feature_name()).with("forBase", s(&for_base)); }
+            for n in self.own_libs("manifests", m) { let f = if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
+            // Android learns of the components of a feature from the application, before the feature is there. A build has made these already.
+            for f in self.features(m)? {
+                for x in self.parts(f)?.0.into_iter().filter(|x| x.android.is_some()).chain([f]) { self.manifest(x)?; }
+                let file = self.at(&f.path).join("AndroidManifest-for-app.xml"); q = q.with("dep", format!("{}\t{}", f.path, s(&file))); files.push(file);
+            }
         }
         let mut k: Vec<String> = q.0.iter().map(|x| x.1.clone()).collect(); for f in &files { k.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() }); } k.push(self.tool_sum("manifest"));
-        self.keyed(&format!("{} manifest", m.path), hash(k), &[&out], || { for f in self.tool("manifest")? { q = q.with("tool", s(&f)); } self.call(q).map(|_| vec![]) })?; Ok(())
+        let mut outs = vec![out.as_path()]; if base.is_some() { outs.push(&for_base); }
+        self.keyed(&format!("{} manifest", m.path), hash(k), &outs, || { for f in self.tool("manifest")? { q = q.with("tool", s(&f)); } self.call(q).map(|_| vec![]) })?; Ok(())
     }
     /// Whether this application enables `generateLocaleConfig` or still has stale generated outputs to clean.
     pub fn has_locale_config(&self, app: &Module) -> bool {
@@ -189,7 +251,7 @@ impl Engine {
     fn layers(&self, m: &Module) -> Res<(Vec<PathBuf>, Vec<String>)> {
         let (mut layers, mut k): (Vec<PathBuf>, Vec<String>) = (vec![], vec![]);
         // The strongest last: a consumer after what it uses.
-        for n in self.libs("manifests", m).iter().rev().chain(Some(&m.path).filter(|_| m.tests.is_none())) {
+        for n in self.own_libs("manifests", m).into_iter().rev().chain(Some(m.path.as_str()).filter(|_| m.tests.is_none())) {
             if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } let r = self.rec(&format!("{n} resources")).ok_or("the resources of a module are missing")?; layers.extend(r.gives.iter().map(PathBuf::from)); k.push(hash(r.files.iter().flat_map(|(a, b)| [a, b]))); } else if let Some(z) = self.library_resources(n)? { k.push(s(&z)); layers.push(z); }
         }
         if m.kind == ModuleKind::AndroidApplication && m.tests.is_none() && m.fixtures_of.is_none()
@@ -205,27 +267,28 @@ impl Engine {
     /// The same resources once more in the format that bundles have, unless R8 already needed them in it.
     pub fn bundle_resources(&self, app: &Module) -> Res {
         let at = self.at(&app.path); let (man, out, txt) = (at.join("AndroidManifest.xml"), at.join("bundle.ap_"), at.join("bundle-R.txt")); let sdk = self.sdk(self.a(app)?.compile_sdk)?; let (layers, mut k) = self.layers(app)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2")]);
-        let pk = &self.a(app)?.packaging;
-        k.push(format!("{:?} {:?}", pk.no_compress, pk.locales));
+        let pk = &self.a(self.base_of(app).unwrap_or(app))?.packaging; let split = self.split(app)?;
+        k.push(format!("{:?} {:?}", pk.no_compress, pk.locales)); if let Some((base, id)) = &split { k.extend([self.hashes.of(base)?.to_hex().to_string(), id.to_string()]); }
         self.keyed(&format!("{} bundle resources", app.path), hash(k), &[&out], || {
-            android(self.aapt()?.link(&Link { proto: true, keep_rules: None, android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &out, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None }))?; remove(&txt)?; Ok(vec![])
+            android(self.aapt()?.link(&Link { proto: true, keep_rules: None, android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &out, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) }))?; remove(&txt)?; Ok(vec![])
         })?; Ok(())
     }
 
     /// Resources of everything in one table, and the classes R of every package.
     pub fn link(&self, m: &Module) -> Res {
-        let step = format!("{} link", m.path); let at = self.at(&m.path); let a = self.a(m)?; let (mods, libs) = self.parts(m)?; let (ap, txt, jar, man) = (at.join("linked.ap_"), at.join("R-all.txt"), at.join("R-all.jar"), at.join("AndroidManifest.xml")); let whole = m.tests.is_none(); let (proto, rules) = (whole && self.shrinks(m)?, (whole && self.minified(m)?).then(|| at.join("aapt-rules.txt"))); 
+        let step = format!("{} link", m.path); let at = self.at(&m.path); let a = self.a(m)?; let (mods, libs) = self.parts(m)?; let (ap, txt, jar, man) = (at.join("linked.ap_"), at.join("R-all.txt"), at.join("R-all.jar"), at.join("AndroidManifest.xml")); let whole = m.tests.is_none(); let owner = self.base_of(m).unwrap_or(m); let split = self.split(m)?; let (proto, rules) = (whole && self.shrinks(owner)?, (whole && self.minified(owner)?).then(|| at.join("aapt-rules.txt")));
         let (layers, mut k) = self.layers(m)?;
-        let pk = &a.packaging;
-        k.push(format!("{:?} {:?}", pk.no_compress, pk.locales));
+        let pk = &self.a(owner)?.packaging;
+        k.push(format!("{:?} {:?}", pk.no_compress, pk.locales)); if let Some((base, id)) = &split { k.extend([self.hashes.of(base)?.to_hex().to_string(), id.to_string()]); }
         let sdk = self.sdk(a.compile_sdk)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2"), format!("{proto} {}", rules.is_some())]); k.extend(libs.iter().map(|l| self.sum(l))); k.push(a.namespace.clone()); k.extend(mods.iter().filter_map(|m| m.android.as_ref()).map(|a| a.namespace.clone()));
+        if split.is_some() { k.push(self.hashes.of(&self.at(&owner.path).join("R-all.txt"))?.to_hex().to_string()); }
         // Only the linked R classes have real ids that may be inlined.
         let final_fields = !self.property("android.nonFinalResIds", true)?;
         k.push(final_fields.to_string());
         let mut made: Vec<&Path> = vec![&ap, &txt, &jar]; made.extend(rules.as_deref());
         self.keyed(&step, hash(k), &made, || {
-            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None }; let done = android(self.aapt()?.link(&l))?; self.notes.lock().unwrap().extend(done.warnings);
-            let all = android(Table::read(&txt))?; let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
+            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) }; let done = android(self.aapt()?.link(&l)).map_err(|e| mods.iter().fold(self.name_layouts(m, e), |e, x| self.name_layouts(x, e)))?; self.notes.lock().unwrap().extend(done.warnings);
+            let mut all = android(Table::read(&txt))?; if split.is_some() { all.fill_from(&android(Table::read(&self.at(&owner.path).join("R-all.txt")))?); } let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
             put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, final_fields))?)?; Ok(vec![])
         })?; Ok(())
     }
@@ -238,32 +301,8 @@ impl Engine {
     /// Whether this module declares generated assets for the selected variant or still has stale outputs to clean.
     pub fn has_generated_assets(&self, m: &Module) -> bool {
         if m.is_synthetic() || crate::instrument::target(m).is_some() { return false; }
-        m.android.as_ref().is_some_and(|a| !a.generated_assets_for(&self.variant(m)).is_empty())
+        m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some() || !a.generated_assets_for(&self.variant(m)).is_empty())
             || self.at(&m.path).join("generated-assets").exists()
-    }
-
-    fn resolve_asset_sources(&self, m: &Module, rule: &kiln_xdl::project::AssetCopy) -> Res<Vec<PathBuf>> {
-        let base = self.p.root.join(&m.dir);
-        let resolve = |raw: &str| {
-            let p = Path::new(raw);
-            if p.is_absolute() { crate::files::plain(p) } else { crate::files::plain(&base.join(p)) }
-        };
-        let mut out = vec![];
-        for entry in &rule.from {
-            let text = self.p.outside.text(entry)?;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return Err(format!("{}: generatedAssets `from` contains an empty path", m.path));
-            }
-            out.push(resolve(trimmed));
-        }
-        if let Some(list) = &rule.from_list {
-            let text = self.p.outside.text(list)?;
-            for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                out.push(resolve(part));
-            }
-        }
-        Ok(out)
     }
 
     /// Deterministically copies declared generated asset inputs into `.kiln/<variant>/<module>/generated-assets`.
@@ -275,8 +314,10 @@ impl Engine {
         // (e.g. parallel unit test runs reading asset_layers) cannot race.
         let lock = asset_lock(&at);
         let _guard = lock.lock().unwrap();
-        let rules = self.a(m)?.generated_assets_for(&self.variant(m));
-        if rules.is_empty() {
+        let variant = self.variant(m);
+        let rules = self.a(m)?.generated_assets_for(&variant);
+        let licensee = self.a(m)?.licensee_asset.as_deref();
+        if rules.is_empty() && licensee.is_none() {
             if at.exists() {
                 let t = Instant::now();
                 self.forget(&step)?;
@@ -289,7 +330,9 @@ impl Engine {
         let mut normalized: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut key_parts: Vec<String> = vec![];
         for (name, rule) in &rules {
-            let sources = self.resolve_asset_sources(m, rule)?;
+            let sources = asset_sources(&self.p, m, rule)?;
+            key_parts.push(format!("sources:{}", sources.len()));
+            key_parts.extend(sources.iter().map(|path| s(path)));
             key_parts.push(format!("rule:{name}:into={}:flatten={}:inc={:?}:exc={:?}", rule.into, rule.flatten, rule.include, rule.exclude));
             let spec = assets::CopySpec {
                 sources,
@@ -307,6 +350,17 @@ impl Engine {
                 key_parts.push(format!("{dest}={}", s(&src)));
                 all_planned.insert(dest, src);
             }
+        }
+        if let Some(name) = licensee {
+            if normalized.contains_key(name) || self.folders(m, "assets").iter().any(|d|
+                d.join(name).exists() || d.join(format!("{name}.gz")).exists()) {
+                return Err(format!("{}: duplicate Licensee asset '{name}'", m.path));
+            }
+            let bytes = crate::licensee::asset(&self.lock, &m.path, &variant.name, name)?;
+            let source = self.at(&m.path).join("licensee/artifacts.json");
+            put(&source, &bytes)?;
+            key_parts.push(format!("licensee:{name}"));
+            all_planned.insert(name.into(), source);
         }
         let mut files = BTreeMap::new();
         for src in all_planned.values() {
@@ -343,7 +397,7 @@ impl Engine {
     /// The folders with the assets of an application or of tests, the strongest last.
     pub fn asset_layers(&self, m: &Module) -> Res<Vec<PathBuf>> {
         let mut l = vec![];
-        for n in self.libs("manifests", m).iter().rev() {
+        for n in self.own_libs("manifests", m).into_iter().rev() {
             if !n.starts_with(':') {
                 l.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone()));
             } else {
@@ -357,7 +411,7 @@ impl Engine {
         Ok(l)
     }
 
-    pub fn measured(&self, app: &Module) -> bool { crate::lock::agent(app, &self.variant(app).build_type).is_some() }
+    pub fn measured(&self, app: &Module) -> bool { !app.is_feature() && crate::lock::agent(app, &self.variant(app).build_type).is_some() }
     /// The common part of every request to D8.
     pub fn d8(&self, step: &str, app: &Module) -> Res<(Msg, String)> {
         let a = self.a(app)?; let min = self.min_sdk(app).to_string(); let debug = self.debuggable(app).to_string(); let sdk = self.sdk(a.compile_sdk)?; let k = hash([&min, &debug, &self.tool_sum("d8"), &self.hashes.of(&sdk.boot)?.to_hex().to_string(), &self.desugar_sum(a), &self.tool_sum("worker")]);
@@ -402,7 +456,7 @@ impl Engine {
         let mut files = BTreeMap::new(); for d in &folders { for (n, h) in self.hashes.tree(d)? { if n.ends_with(".class") { files.insert(n, h.to_hex()[..32].to_string()); } } }
         if m.path == app.path && hilt && app.features.firebase_performance { q = q.with("together", "true"); }
         // Hilt and Firebase ask for superclasses, also those in other modules.
-        let (_, libs) = self.parts(app)?; let looks = hilt || app.features.firebase_performance; let mut k = vec![k]; k.extend(folders.iter().map(|d| s(d)));
+        let mut libs = self.parts(app)?.1; for f in self.features(app)? { libs.extend(self.parts(f)?.1); } let looks = hilt || app.features.firebase_performance; let mut k = vec![k]; k.extend(folders.iter().map(|d| s(d)));
         if looks { k.push(self.hierarchy(below)?); k.extend(libs.iter().map(|l| self.sum(l))); } let r = Rec { key: hash(k), files, ..Default::default() }; let joined = self.debuggable(app);
         // D8 writes no dependency graph for a module without classes. Only reuse
         // that state while it stays empty. Adding the first class needs a full run.
@@ -419,16 +473,17 @@ impl Engine {
     }
     /// Who extends what in the modules around one.
     fn hierarchy(&self, mods: &[&Module]) -> Res<String> {
-        let mut k = vec![]; for m in mods { for p in ["kotlin", "javac"] { if let Some(v) = self.ver(&format!("{} {p}", m.path)) { k.push(self.supers(&v)?); } } } Ok(hash(k))
+        let mut k = vec![]; for m in mods { for p in ["kotlin", "javac", "kapt/classes"] { if let Some(v) = self.ver(&format!("{} {p}", m.path)) { k.push(self.supers(&v)?); } } } Ok(hash(k))
     }
     pub fn supers(&self, v: &crate::engine::Ver) -> Res<String> { Ok(hash(self.classes(v)?.iter().flat_map(|(n, c)| [n.clone(), c.supers.join(",")]))) }
-    pub fn r_dex(&self, app: &Module) -> Res {
-        let at = self.at(&app.path); let jar = at.join("R-all.jar"); let out = at.join("dex-R"); let (mut q, k) = self.dex_request(app, false)?; let h = self.hashes.of(&jar)?.to_hex().to_string();
-        self.keyed(&format!("{} R dex", app.path), hash([k, h]), &[&out], || { if app.features.firebase_performance { q = q.with("classpath", s(&jar)); } self.call(q.with("in", s(&jar)).with("globals", self.globals(app, &out)).with("out", s(&out))).map(|_| vec![]) })?; Ok(())
+    /// The classes R of an application, or those that a feature of it brings along.
+    pub fn r_dex(&self, app: &Module, of: &Module) -> Res {
+        let at = self.at(&of.path); let jar = at.join("R-all.jar"); let out = at.join("dex-R"); let (mut q, k) = self.dex_request(app, false)?; let h = self.hashes.of(&jar)?.to_hex().to_string();
+        self.keyed(&format!("{} R dex", of.path), hash([k, h]), &[&out], || { if app.features.firebase_performance { q = q.with("classpath", s(&jar)); } self.call(q.with("in", s(&jar)).with("globals", self.globals(app, &out)).with("out", s(&out))).map(|_| vec![]) })?; Ok(())
     }
 
     /// Where files that are no classes and native libraries come from, and a hash of all of the first kind.
-    pub fn file_inputs(&self, app: &Module) -> Res<(Vec<Input>, Vec<Input>, Vec<String>)> {
+    pub fn file_inputs(&self, app: &Module) -> Res<Files> {
         let (mods, libs) = self.parts(app)?; let (mut java, mut natives, mut k) = (vec![], vec![], vec![]);
         for m in [app].into_iter().chain(mods.iter().copied()) {
             let sc = if m.path == app.path { Scope::App } else { Scope::Module };
@@ -582,7 +637,17 @@ impl Engine {
         let mut res_dirs = self.folders(m, "res");
         let gen_res = at.join("generated-res/resValues");
         if gen_res.is_dir() { res_dirs.push(gen_res); }
-        let res = collect_tree(&res_dirs, &mut k)?;
+        let mut res = BTreeMap::new();
+        for (i, d) in res_dirs.iter().enumerate() {
+            res.extend(collect_tree(&[d.clone()], &mut k)?);
+            // Android's plugin publishes layouts without data binding, and says beside them what was in there.
+            if self.data_binding(m).is_some() { res.extend(collect_tree(&[at.join("layouts/res").join(i.to_string())], &mut k)?); }
+        }
+        let (mut data_binding, mut data_binding_log) = (BTreeMap::new(), BTreeMap::new());
+        if self.data_binding(m).is_some() {
+            data_binding = collect_tree(&[at.join("binding-out")], &mut k)?;
+            data_binding_log = collect_tree(&[at.join("binding-log")], &mut k)?;
+        }
 
         let mut asset_dirs = self.folders(m, "assets");
         if let Some(gen_assets) = self.generated_asset_dir(m)? { asset_dirs.push(gen_assets); }
@@ -660,6 +725,8 @@ impl Engine {
                 baseline_prof,
                 metadata: Some(metadata.into_bytes()),
                 libs: BTreeMap::new(),
+                data_binding,
+                data_binding_log,
             };
             let bytes = android(kiln_android::aar::pack_aar(&spec))?;
             put(&out, &bytes)?;
@@ -676,17 +743,30 @@ impl Engine {
         if abi_splits && !a.splits.abi.accepts_filters(&abis) {
             return Err(format!("{}: cannot combine splits.abi with abiFilters ({})", app.path, abis.join(", ")));
         }
+        let mut split_codes = BTreeMap::new();
+        if abi_splits && !a.splits.abi.version_code_offsets.is_empty() {
+            let base = self.app_id(app)?.1.and_then(|n| i32::try_from(n).ok()).filter(|&n| n > 0)
+                .ok_or_else(|| format!("{}: ABI versionCodeOffsets require a positive 32-bit versionCode", app.path))?;
+            for (abi, offset) in &a.splits.abi.version_code_offsets {
+                let code = base.checked_add(*offset).ok_or_else(|| format!("{}: versionCode overflow for {abi}", app.path))?;
+                split_codes.insert(abi.as_str(), (base, code));
+            }
+        }
         let apk_targets = if bundle { vec![] } else { self.apk_outputs(app)? };
         let (mods, libs) = self.parts(app)?; let out = self.product(app, bundle); let rj = at.join("R-all.jar"); let (debug, small) = (self.debuggable(app), self.minified(app)?); let ap = at.join(if bundle { if self.shrinks(app)? { "r8/resources.pb" } else { "bundle.ap_" } } else if debug && !small { "linked.ap_" } else { "small.ap_" });
         let (java, natives, mut k) = self.file_inputs(app)?; let mut classes = vec![rj.clone()]; for l in &libs { classes.extend(self.library(l)?.0.iter().cloned()); }
         let dex = if debug && !small {
             let mut dex = vec![at.join("dex"), at.join("dex-R")]; dex.extend(mods.iter().map(|m| self.at(&m.path).join("dex"))); let all = self.libraries_dex(app)?; for l in &libs { dex.extend(self.library_dex(app, l, &all)?); } dex.extend(self.fixed_dex(app)?); dex
         } else { self.release_dex(app)? };
+        self.check_features(app, bundle)?; let features = if bundle { self.features(app)? } else { vec![] }; let parts = features.iter().map(|f| self.feature_part(app, f)).collect::<Res<Vec<_>>>()?; k.extend(parts.iter().map(|p| p.key.clone())); k.extend(self.packs_key(app)?);
+        if bundle { for (m, _) in self.packs(app)? { k.push(self.hashes.of(&self.at(&m.path).join("bundle.ap_"))?.to_hex().to_string()); } } else { self.note_packs(app)?; }
+        for f in &features { classes.push(self.at(&f.path).join("R-all.jar")); for l in self.parts(f)?.1 { classes.extend(self.library(l)?.0.iter().cloned()); } }
         let layers = self.asset_layers(app)?; let rest = small.then(|| at.join("r8/java.jar")).filter(|f| f.is_file()); if let Some(f) = &rest { k.push(self.hashes.of(f)?.to_hex().to_string()); }
         let mut more: Vec<(&str, Vec<u8>)> = vec![]; if !debug { more.push(("META-INF/version-control-info.textproto", self.version_control().into_bytes())); if !bundle { for (n, f) in [("assets/dexopt/baseline.prof", "baseline.prof"), ("assets/dexopt/baseline.profm", "baseline.profm")] { let f = at.join("profile").join(f); if f.is_file() { more.push((n, fs::read(&f).map_err(err(&f))?)); } } } } let facts = if bundle { self.bundle_facts(app)? } else { vec![] }; k.extend(more.iter().chain(&facts).map(|m| hash([m.0.to_string(), blake3::hash(&m.1).to_hex().to_string()]))); if bundle { k.push(format!("{:?}", a.bundle)); }
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) || d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
         k.push(format!("abis {abis:?} splits {split_abis:?} {}", abi_splits && a.splits.abi.universal_apk));
+        if !split_codes.is_empty() { k.push(format!("split codes {split_codes:?}")); }
         let symbols = self.native_symbols(app)?;
         k.push(symbols.key.clone());
         if !debug && small {
@@ -718,7 +798,7 @@ impl Engine {
             outputs.push(archive.as_path());
         }
         self.keyed(&step, id, &outputs, || {
-            self.keyed(&format!("{} duplicates", app.path), hash(libs.iter().map(|l| self.sum(l)).chain([self.hashes.of(&rj)?.to_hex().to_string()])), &[], || {
+            self.keyed(&format!("{} duplicates", app.path), { let mut k: Vec<String> = libs.iter().map(|l| self.sum(l)).chain([self.hashes.of(&rj)?.to_hex().to_string()]).collect(); for f in &features { k.push(self.hashes.of(&self.at(&f.path).join("R-all.jar"))?.to_hex().to_string()); k.extend(self.parts(f)?.1.iter().map(|l| self.sum(l))); } hash(k) }, &[], || {
                 let l = android(kiln_android::par_map(&classes, self.threads, |j| dupclasses::class_list(j)))?; let n: Vec<String> = classes.iter().map(|c| s(c)).collect(); android(dupclasses::check(&n.iter().map(String::as_str).zip(l.iter().map(Vec::as_slice)).collect::<Vec<_>>()))?; Ok(vec![])
             })?;
             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
@@ -728,7 +808,7 @@ impl Engine {
                 &abis
             };
             let mut n = android(native::merge(&natives, &nr, &native::Options { abis: merge_abis, compressed: pk.compress_native, threads: self.threads }))?;
-            let native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
+            let mut native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
             if !debug && app.features.crashlytics.is_some() && !n.entries.is_empty() {
                 n.warnings.push(format!("{}: Kiln does not upload native symbols to Crashlytics", app.path));
             }
@@ -738,9 +818,13 @@ impl Engine {
             // Android reads the profile straight from the package.
             for (n, b) in more { base.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
             base.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!jceks && apksigner.is_none() && !self.unsigned(app)).then(|| self.signer(app)).transpose()?;
+            if !bundle { let more = self.packs_in_apk(app, &base)?; base.extend(more); }
             if bundle {
                 base.extend(n.entries);
-                let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::base(base))?; e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, pk.compress_native, &pk.no_compress)), stored: false });
+                let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::module("base", base))?;
+                for (f, part) in features.iter().zip(&parts) { let (more, symbols) = self.feature_entries(app, f, part, &mut n.warnings)?; e.extend(more); native_debug.extend(symbols); }
+                for (m, p) in self.packs(app)? { e.extend(self.pack_entries(m, p)?); }
+                e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, pk.compress_native, &pk.no_compress)), stored: false });
                 for (name, data) in native_debug {
                     e.push(Entry { name: format!("BUNDLE-METADATA/com.android.tools.build.debugsymbols/{name}"), source: Source::Bytes(data), stored: false });
                 }
@@ -784,7 +868,16 @@ impl Engine {
                 let mut entries = base.clone();
                 match tag.as_deref() {
                     None | Some("universal") => entries.extend(n.entries.clone()),
-                    Some(abi) => entries.extend(native::filter_abi(&n.entries, abi)),
+                    Some(abi) => {
+                        if let Some(&(base_code, code)) = split_codes.get(abi) {
+                            let manifest = entries.iter_mut().find(|e| e.name == "AndroidManifest.xml")
+                                .ok_or("linked APK has no AndroidManifest.xml")?;
+                            let mut xml = android(manifest.source.read())?;
+                            android(apk::split_version_code(&mut xml, base_code, code))?;
+                            manifest.source = Source::Bytes(xml);
+                        }
+                        entries.extend(native::filter_abi(&n.entries, abi));
+                    }
                 }
                 let state = match tag {
                     Some(t) => at.join(format!("apk-state-{t}")),
@@ -917,6 +1010,52 @@ mod tests {
         let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
         let store = Arc::new(Store::open());
         Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn ordered_asset_names_are_confined_to_regular_files_in_the_selected_folder() {
+        let root = std::env::temp_dir().join(format!("kiln-asset-list-{}", unique()));
+        let w = |path: &str, text: &str| write(&root.join(path), text.as_bytes()).unwrap();
+        w("kiln.xdl", r#"project { name "assets", tools { kotlin "2.3.0" } }"#);
+        w("app/kiln.xdl", r#"androidApplication {
+          namespace "a.b"
+          applicationId "a.b"
+          compileSdk 36
+          minSdk 24
+          generatedAssets [selected: { sourceDir "data", into "cfg", fromList { property "selection", otherwise "" } }]
+          buildConfig [FILES: { assetNames "selected" }]
+        }"#);
+        w("app/data/a", "A");
+        w("app/data/b", "B");
+        w("app/data/nested/file", "C");
+        w("app/other", "outside");
+        let select = |value: &str| {
+            let p = kiln_xdl::load(&root, &[("selection".into(), value.into())]).unwrap();
+            let m = p.module(":app").unwrap();
+            let a = m.android.as_ref().unwrap();
+            let v = &m.variants()[0];
+            let rule = a.generated_assets_for(v)["selected"];
+            let field = &a.build_config.as_ref().unwrap()[0];
+            let result = crate::compile::constant(&p, m, v, field);
+            assert_eq!(asset_sources(&p, m, rule).is_ok(), result.is_ok());
+            result
+        };
+        assert_eq!(select(" b, a ").unwrap(), r#""b,a""#);
+        assert_eq!(select("a,b").unwrap(), r#""a,b""#);
+        assert_eq!(select("").unwrap(), r#""""#);
+        for value in ["a,a", "a,A", "a,,b", ",b", "a,", "nested", "nested/file", "../other",
+                      "/other", ".", "..", "a\\b", "missing", ".hidden", "file.gz"] {
+            assert!(select(value).is_err(), "{value}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../other", root.join("app/data/link")).unwrap();
+            assert!(select("link").is_err());
+            fs::rename(root.join("app/data"), root.join("app/elsewhere")).unwrap();
+            std::os::unix::fs::symlink("elsewhere", root.join("app/data")).unwrap();
+            assert!(select("a").is_err());
+        }
+        remove(&root).unwrap();
     }
 
     #[test]

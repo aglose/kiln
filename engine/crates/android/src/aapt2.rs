@@ -4,7 +4,7 @@
 
 use crate::error::{At, Error, Result};
 use crate::zip::Archive;
-use crate::{packaging, par_map, temp_beside};
+use crate::{own_pipes_only, packaging, par_map, temp_beside};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -35,7 +35,7 @@ struct Daemon {
 
 impl Daemon {
     fn start(exe: &Path) -> Result<Daemon> {
-        let mut child = Command::new(exe)
+        let mut child = own_pipes_only(&mut Command::new(exe))
             .arg("m")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -215,6 +215,13 @@ impl Aapt2 {
             a.extend([flag.into(), text(path)?]);
         }
         // One -R per file instead of a list file: no file to write, and paths may contain spaces.
+        if let Some(s) = &l.split {
+            a.extend(["-I".into(), text(s.base)?, "--package-id".into(), format!("{:#04x}", s.id)]);
+            // Below 0x7f are the numbers that Android versions before 8 can read.
+            if s.id < 0x7f {
+                a.push("--allow-reserved-package-id".into());
+            }
+        }
         for file in l.layers {
             a.extend(["-R".into(), text(file)?]);
         }
@@ -291,6 +298,16 @@ pub struct Link<'a> {
     pub proto: bool,
     /// Where to write what R8 must keep because the manifest and the resources name it.
     pub keep_rules: Option<&'a Path>,
+    /// The resources belong to a feature of an app and get a number of their own.
+    pub split: Option<Split<'a>>,
+}
+
+/// A feature may use the resources of its app, so they are linked against.
+pub struct Split<'a> {
+    /// What `link` wrote for the app, in Android's own format.
+    pub base: &'a Path,
+    /// The first byte of the ids of the feature's resources.
+    pub id: u8,
 }
 
 #[derive(Debug)]

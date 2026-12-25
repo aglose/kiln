@@ -2,7 +2,7 @@
 //!
 //! The dependencies come from the build files; what the plugins of Android and Kotlin add to them for themselves is added here in the same places, because the order of a class path depends on it.
 use crate::{compile::variant_of, engine::Res, files::Store, lock::{agent, Entry, Lock}};
-use kiln_resolve::{choose::{Request, Use}, graph::{Graph, Item, Rules, Source}, model::{Component, Dep, Files, Id, Named, Text, Variant as Side, Want, CATEGORY, PROJECT, USAGE}, net::{self, Net}, repos::{Repo, Repos, CENTRAL, GOOGLE, PLUGINS}, version::Ask};
+use kiln_resolve::{choose::{Request, Use}, graph::{Graph, Item, Rules, Source}, metadata::ComponentRule, model::{Component, Dep, Files, Id, Named, Text, Variant as Side, Want, CATEGORY, PROJECT, USAGE}, net::{self, Net}, repos::{Repo, Repos, CENTRAL, GOOGLE, PLUGINS}, version::Ask};
 use kiln_xdl::project::{Access, Address, Bucket, Dependency, Module, ModuleKind, On, Project, Scope, Variant};
 use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, path::PathBuf, sync::{Arc, Mutex}};
 
@@ -10,6 +10,7 @@ use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, path::PathBuf, sy
 struct With<'a> { repos: &'a Repos, projects: HashMap<Text, Arc<Component>> }
 impl Source for With<'_> {
     fn component(&self, id: &Id, v: &str) -> Result<Arc<Component>, String> { if &*id.0 == PROJECT { self.projects.get(&id.1).cloned().ok_or_else(|| "there is no such module".into()) } else { self.repos.component(id, v) } }
+    fn has(&self, id: &Id, v: &str) -> Result<bool, String> { if &*id.0 == PROJECT { Ok(self.projects.contains_key(&id.1)) } else { self.repos.has(id, v) } }
     fn newest(&self, id: &Id, ask: &Ask, refused: &dyn Fn(&str) -> bool) -> Result<String, String> { self.repos.newest(id, ask, refused) }
     fn ahead(&self, l: &[(Id, Text)]) { self.repos.ahead(l) }
 }
@@ -108,7 +109,52 @@ fn net(p: &Project, offline: bool) -> Res<Net> {
     }
     Ok(Net::new(false, l))
 }
-pub fn open(p: &Project, store: &Store, offline: bool) -> Res<Repos> { Ok(Repos::new(repos(p), net(p, offline)?, &store.dir.join("metadata"), Some(store.gradle.clone()), HashMap::new())) }
+pub fn open(p: &Project, store: &Store, offline: bool) -> Res<Repos> {
+    let mut r = Repos::new(repos(p), net(p, offline)?, &store.dir.join("metadata"), Some(store.gradle.clone()), HashMap::new());
+    r.metadata = component_rules(p); Ok(r)
+}
+fn library(l: &kiln_xdl::catalog::Library) -> Dep {
+    let version = l.version.as_deref().unwrap_or("");
+    let version = match version.strip_suffix("!!") { Some(s) => Want { strictly: s.into(), requires: s.into(), ..Default::default() }, None => Want::of(version) };
+    Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version, ..Default::default() }
+}
+/// What the project says about libraries whose metadata is wrong. Like Gradle's own rules they count wherever a library is used, also for the tools.
+fn component_rules(p: &Project) -> Vec<ComponentRule> {
+    p.metadata_rules.iter().map(|r| ComponentRule {
+        module: r.module.clone(), variants: r.variants.clone(), add: r.add.iter().map(library).collect(), remove: r.remove.clone(),
+        capabilities: r.capabilities.iter().map(|(g, n)| (g.as_str().into(), n.as_str().into())).collect(),
+    }).collect()
+}
+/// For each name in `alignGroup` the libraries that have one version.
+fn aligned(p: &Project) -> Vec<Vec<String>> {
+    let mut by: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for r in &p.metadata_rules { if let Some(n) = &r.align { by.entry(n).or_default().push(r.module.clone()); } }
+    by.into_values().collect()
+}
+/// The class paths of the tools that read only the sources, by the names of their lists, with the module that asks first.
+fn source_tools(p: &Project) -> BTreeMap<String, (&Module, Vec<Dep>)> {
+    let mut all = BTreeMap::new();
+    let own = |group: &str, name: &str, version: &str| Dep { group: group.into(), name: name.into(), version: Want::of(version), ..Default::default() };
+    for m in &p.modules {
+        if let Some(k) = &m.features.ktlint {
+            all.entry(crate::lock::ktlint(k)).or_insert_with(|| (m, std::iter::once(own(KTLINT, "ktlint-cli", &k.version)).chain(k.rule_sets.iter().map(library)).collect()));
+        }
+        if let Some(d) = &m.features.detekt {
+            all.entry(crate::lock::detekt(d)).or_insert_with(|| (m, vec![own("io.gitlab.arturbosch.detekt", "detekt-cli", &d.version)]));
+            if let Some(key) = crate::lock::detekt_plugins(d) { all.entry(key).or_insert_with(|| (m, d.plugins.iter().map(library).collect())); }
+        }
+    }
+    all
+}
+const KTLINT: &str = "com.pinterest.ktlint";
+/// Rules that need a newer ktlint would silently bring it along. Then something else would run than the build files say.
+fn check_ktlint(m: &Module, items: &[Item]) -> Res {
+    let Some(k) = &m.features.ktlint else { return Ok(()) };
+    match items.iter().find(|i| &*i.id.0 == KTLINT && *i.version != *k.version) {
+        Some(i) => Err(format!("{}: the rule sets need ktlint {}, and `ktlint` asks for {}. Use that version, or rule sets made for {}", m.path, i.version, k.version, k.version)),
+        None => Ok(()),
+    }
+}
 
 /// One class path that is wanted. Tests are a part of their module: for Gradle both are the same component, and the order depends on that.
 struct Job<'a> { key: String, m: &'a Module, request: Request, root: Side, app: usize, first: Vec<String>, manifests: Option<String>, on: Vec<&'a Dependency> }
@@ -195,6 +241,8 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                 }
             }
         }
+        // Dynamic features belong to the application, although it does not depend on them.
+        for n in app.android.iter().flat_map(|a| &a.dynamic_features) { todo.push(p.module(n).ok_or_else(|| format!("{path}: there is no dynamic feature {n}"))?); }
         while let Some(m) = todo.pop() {
             if used.contains_key(m.path.as_str()) { continue; } let own = variant_of(p, path, &v, m);
             for n in m.lint.checks.iter().filter_map(|c| if let On::Module(n) = c { Some(n) } else { None }).chain(&m.lint.publish) {
@@ -254,7 +302,17 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
             if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_modules("Compile").into_iter().chain(parcelize(m, v, "Compile")))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
             if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
-            if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::AnnotationProcessor) && seen.insert(id("apt")) { jobs.push(Job { key: id("apt"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::AnnotationProcessor], None)), app: w, first: own(m, v, &[Bucket::AnnotationProcessor]).collect(), manifests: None, on: on(&[Bucket::AnnotationProcessor]) }); }
+            for (kind, bucket) in [("apt", Bucket::AnnotationProcessor), ("kapt", Bucket::Kapt)] {
+                if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == bucket) && seen.insert(id(kind)) {
+                    jobs.push(Job {
+                        key: id(kind), m, request: Request::nothing(),
+                        root: side("root", "", deps(p, m, v, Scope::Main, &[bucket], None)),
+                        app: w, first: own(m, v, &[bucket]).collect(), manifests: None, on: on(&[bucket]),
+                    });
+                }
+            }
+            // Data binding reads what a library has at run time, too: the numbers of properties, and which class R has a resource.
+            if m.features.data_binding.is_some() && m.kind == ModuleKind::AndroidLibrary && !m.is_synthetic() && !m.is_feature() && seen.insert(id("binding")) { jobs.push(Job { key: id("binding"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, parcelize(m, v, "Runtime"))), app: w, first: own(m, v, RUNTIME).collect(), manifests: None, on: on(RUNTIME) }); }
             if m.is_synthetic() && seen.insert(id("runtime")) {
                 let manifests = (m.tests.is_some() && m.android.is_some() || m.fixtures_android_resources()).then(|| id("manifests"));
                 let scope = if m.tests.is_some() && m.android.is_some() { Scope::Unit } else { Scope::Main };
@@ -262,6 +320,10 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                     .chain(m.tests.is_some().then(|| metro_in(m, v, "UnitTest")).flatten())
                     .chain(parcelize(m, v, "Runtime"));
                 jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, scope, RUNTIME, extra)), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
+            }
+            // All that a feature needs, with what its application has already. The build leaves that out, as Android's plugin does.
+            if m.is_feature() && m.path != *path && seen.insert(id("runtime")) {
+                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, parcelize(m, v, "Runtime"))), app: w, first: own(m, v, RUNTIME).collect(), manifests: Some(id("manifests")), on: on(RUNTIME) });
             }
             if m.path == *path {
                 if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) && seen.insert(id("runtime")) {
@@ -349,6 +411,13 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
         }
     }
+    let tools = source_tools(p);
+    if !tools.is_empty() {
+        // They have nothing to do with the modules, and what the project forces for its own code is not for them.
+        let w = worlds.len(); worlds.push(HashMap::new()); own_files.push(HashMap::new());
+        for (key, (m, all)) in tools { jobs.push(Job { key: format!("tool {key}"), m, request: Request::jvm(Use::Runtime, 21), root: side("root", "", all), app: w, first: vec![], manifests: None, on: vec![] }); }
+    }
+    let for_tools = Rules { align: aligned(p), ..Default::default() };
     let worlds: Vec<With> = worlds.into_iter().map(|projects| With { repos, projects }).collect(); let global = rules(p, None);
     let scoped: HashMap<_, _> = p.modules.iter().filter(|m| !m.replace.is_empty())
         .map(|m| (m.path.as_str(), rules(p, Some(m)))).collect();
@@ -356,7 +425,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     repos.run(16, || {
         let resolve = |j: &Job| {
             Graph::resolve((PROJECT.into(), j.m.tests.as_deref().unwrap_or(&j.m.path).into()),
-                j.root.clone(), &worlds[j.app], &j.request, scoped.get(j.m.path.as_str()).unwrap_or(&global))
+                j.root.clone(), &worlds[j.app], &j.request, if j.key.starts_with("tool ") { &for_tools } else { scoped.get(j.m.path.as_str()).unwrap_or(&global) })
         };
         net::spread((0..jobs.len()).rev().collect(), threads, |i, _| {
             let r = resolve(&jobs[i]);
@@ -386,6 +455,8 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     }
     if !bad.is_empty() { let n = bad.len(); let mut l: Vec<String> = bad.into_iter().take(20).map(|(what, at, by)| { let at = if at.is_empty() { String::new() } else { format!("{at}: ") }; let more = by.len().saturating_sub(4); format!("{at}{what}{}", if by.is_empty() { String::new() } else { format!("\n  used by {}{}", by[..by.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }) }).collect(); if n > 20 { l.push(format!("and {} more", n - 20)); } return Err(l.join("\n")); }
 
+    for (j, items) in jobs.iter().zip(&got) { if j.key.starts_with("tool ktlint-") { check_ktlint(j.m, items)?; } }
+
     // The files, each library once. One name may stand for different files, as Guava's for Android and for servers.
     let name = |i: &Item| format!("{}:{}:{}", i.id.0, i.id.1, i.version); let mut each: BTreeMap<String, Vec<&Item>> = BTreeMap::new();
     for i in got.iter().flatten() { if &*i.id.0 == PROJECT || i.files.is_empty() { continue; } let l = each.entry(name(i)).or_default(); if !l.iter().any(|o| o.files == i.files) { l.push(i); } }
@@ -400,7 +471,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     for (j, items) in jobs.iter().zip(&got) {
         let (mut list, mut man, mut seen) = (j.first.clone(), vec![], HashSet::new()); let mut add = |n: String, aar: bool| if seen.insert(n.clone()) { if aar { man.push(n.clone()); } list.push(n); };
         for i in items { if i.root || i.files.is_empty() { continue; }
-            if &*i.id.0 == PROJECT { let n = i.id.1.to_string(); let a = p.module(&n).is_some_and(|m| m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources())); add(n.clone(), a); if j.manifests.is_some() { for f in own_files[j.app].get(&n).into_iter().flatten() { add(f.clone(), f.ends_with(".aar")); } } continue; }
+            if &*i.id.0 == PROJECT { let n = i.id.1.to_string(); let a = p.module(&n).is_some_and(|m| m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources())); add(n.clone(), a); if j.manifests.is_some() || j.key.starts_with("binding ") { for f in own_files[j.app].get(&n).into_iter().flatten() { add(f.clone(), f.ends_with(".aar")); } } continue; }
             if let Some(k) = names.get(&(name(i), i.files.clone())) { add(k.clone(), l.libraries[k].iter().any(|e| e.file.ends_with(".aar"))); }
         }
         if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("runtime ") && !j.m.is_synthetic() { l.lists.insert(j.key.clone(), list); }
@@ -435,7 +506,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     // artifacts. Flatten project modules and platforms, keeping actual edges.
     for (j, items) in jobs.iter().zip(&got) {
         let Some(v) = j.key.strip_prefix(&format!("runtime {} ", j.m.path)) else { continue };
-        if j.m.is_synthetic() || j.m.kind != ModuleKind::AndroidApplication { continue; }
+        if j.m.is_synthetic() || j.m.kind != ModuleKind::AndroidApplication && !j.m.is_feature() { continue; }
         let indexes: HashMap<_,_> = l.list(&j.key).iter().filter(|n| !n.starts_with([':', '.']))
             .enumerate().map(|(i, n)| (n, i)).collect();
         let positions: Vec<_> = items.iter().map(|item| {
@@ -486,7 +557,7 @@ fn place(e: &str, j: &Job) -> Option<String> {
 }
 
 fn rules(p: &Project, module: Option<&Module>) -> Rules {
-    let mut r = Rules::default(); for l in &p.force { if let Some(v) = &l.version { r.force.insert((l.group.as_str().into(), l.name.as_str().into()), v.as_str().into()); } }
+    let mut r = Rules { align: aligned(p), ..Default::default() }; for l in &p.force { if let Some(v) = &l.version { r.force.insert((l.group.as_str().into(), l.name.as_str().into()), v.as_str().into()); } }
     for (old, new) in p.replace.iter().chain(module.into_iter().flat_map(|m| &m.replace)) {
         let to = match new { On::Module(m) => ((PROJECT.into(), m.as_str().into()), "local".into()), On::Library(l) => ((l.group.as_str().into(), l.name.as_str().into()), l.version.as_deref().unwrap_or("").into()), _ => continue };
         r.replace.insert((old.0.as_str().into(), old.1.as_str().into()), to);
@@ -496,7 +567,7 @@ fn rules(p: &Project, module: Option<&Module>) -> Rules {
 /// Which applications there are to choose from.
 pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
 /// Which library modules there are to choose from.
-pub fn libraries(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
+pub fn libraries(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && !m.is_synthetic() && !m.is_feature() && !m.is_asset_pack()).map(|m| m.path.as_str()).collect() }
 
 /// Gets the files that this machine does not have yet; all of them at the same time, without reading what the repositories say about them.
 pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, store: &Store, offline: bool) -> Res<(usize, u64)> {
@@ -885,4 +956,104 @@ fn library_device_runtime_orders_metro_and_project_deps_like_gradle() {
     let lib_no_lib = p_no_lib.module(":lib").unwrap();
     assert!(metro_in(lib_no_lib, &lib_no_lib.variants()[0], "AndroidTest").is_none());
     crate::files::remove(&root).unwrap();
+}
+
+#[cfg(test)]
+mod source_tool_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn project(root: &Path, top: &str, module: &str) -> Project {
+        crate::files::write(&root.join("kiln.xdl"), format!("project {{\n  name \"x\"\n  tools {{ kotlin \"2.3.0\" }}\n  repositories [{{ url \"file://{}/repo\" }}]\n  {top}\n}}\n", root.display()).as_bytes()).unwrap();
+        crate::files::write(&root.join("m/kiln.xdl"), format!("jvmLibrary {{\n  java 17\n  {module}\n}}\n").as_bytes()).unwrap();
+        kiln_xdl::load(root, &[]).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+    fn publish(root: &Path, id: &str, on: &[&str]) {
+        let [g, n, v] = id.split(':').collect::<Vec<_>>()[..] else { panic!() };
+        let on: String = on.iter().map(|d| { let [g, n, v] = d.split(':').collect::<Vec<_>>()[..] else { panic!() }; format!("<dependency><groupId>{g}</groupId><artifactId>{n}</artifactId><version>{v}</version></dependency>") }).collect();
+        let at = root.join("repo").join(g.replace('.', "/")).join(n).join(v).join(format!("{n}-{v}"));
+        crate::files::write(&at.with_file_name(format!("{n}-{v}.pom")), format!("<project><groupId>{g}</groupId><artifactId>{n}</artifactId><version>{v}</version><dependencies>{on}</dependencies></project>").as_bytes()).unwrap();
+        crate::files::write(&at.with_file_name(format!("{n}-{v}.jar")), id.as_bytes()).unwrap();
+    }
+    fn folder() -> PathBuf { std::env::temp_dir().join(format!("kiln-tools-{}", crate::files::unique())) }
+    /// The list that a graph for this module gives, with the rules of the project.
+    fn graph(p: &Project, root: &Path) -> Vec<String> {
+        let mut source = Repos::new(vec![Repo::new("test", &format!("file://{}/repo", root.display()))], Net::new(false, vec![]), &root.join("metadata"), None, HashMap::new());
+        source.metadata = component_rules(p);
+        let m = p.module(":m").unwrap();
+        let on = deps(p, m, &m.variants()[0], Scope::Main, RUNTIME, None).into_iter().filter(|d| &*d.group != "org.jetbrains.kotlin").collect();
+        let l = Graph::resolve((PROJECT.into(), ":m".into()), side("root", "", on), &source, &Request::jvm(Use::Runtime, 17), &rules(p, None)).unwrap();
+        l.iter().filter(|i| &*i.id.0 != PROJECT).map(|i| format!("{}:{}:{}", i.id.0, i.id.1, i.version)).collect()
+    }
+
+    #[test]
+    fn metadata_rules_change_the_graph_like_right_metadata_would() {
+        let d = folder();
+        publish(&d, "t:lib:1", &["t:junk:1", "t:core:1"]);
+        for id in ["t:junk:1", "t:needed:1", "t:core:1", "t:core:2", "t:extra:1", "t:extra:2"] { publish(&d, id, &[]); }
+        let uses = r#"dependencies { implementation ["t:lib:1", "t:core:2", "t:extra:1"] }"#;
+        assert_eq!(graph(&project(&d, "", uses), &d), ["t:lib:1", "t:core:2", "t:extra:1", "t:junk:1"]);
+        let edge = project(&d, r#"metadataRules [{ module "t:lib", addDependency ["t:needed:1"], removeDependency ["t:junk"] }]"#, uses);
+        assert_eq!(graph(&edge, &d), ["t:lib:1", "t:core:2", "t:extra:1", "t:needed:1"]);
+        let align = project(&d, r#"metadataRules [{ module "t:core", alignGroup "t" }, { module "t:extra", alignGroup "t" }]"#, uses);
+        assert_eq!(aligned(&align), [["t:core", "t:extra"]]);
+        assert_eq!(graph(&align, &d), ["t:lib:1", "t:core:2", "t:extra:2", "t:junk:1"]);
+        // A lock from before the rule, or for another one, no longer fits.
+        let mut lock = Lock::default();
+        lock.note(&project(&d, "", uses));
+        assert!(lock.stale(&edge).is_some());
+        lock.note(&edge);
+        assert_eq!(lock.stale(&edge), None);
+        assert!(lock.stale(&align).is_some());
+        crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn tools_for_sources_have_lists_of_their_own() {
+        use crate::lock::{for_sources, detekt, detekt_plugins, ktlint};
+        let d = folder();
+        let of = |tools: &str| project(&d, "", tools);
+        let plain = of("");
+        assert!(source_tools(&plain).is_empty());
+        let mut before = Lock::default();
+        before.note(&plain);
+        let both = "ktlint { version \"1.8.0\", ruleSets [\"a:r:1\"] }\n  detekt { version \"1.23.8\", plugins [\"a:p:1\"] }";
+        let p = of(both);
+        let f = &p.module(":m").unwrap().features;
+        let (k, t) = (f.ktlint.as_ref().unwrap(), f.detekt.as_ref().unwrap());
+        let all = source_tools(&p);
+        let said: BTreeMap<&str, Vec<String>> = all.iter().map(|(n, (_, l))| (n.as_str(), l.iter().map(|d| format!("{}:{}", d.group, d.name)).collect())).collect();
+        assert_eq!(said, BTreeMap::from([
+            (ktlint(k).as_str(), vec!["com.pinterest.ktlint:ktlint-cli".to_string(), "a:r".into()]),
+            (detekt(t).as_str(), vec!["io.gitlab.arturbosch.detekt:detekt-cli".to_string()]),
+            (detekt_plugins(t).unwrap().as_str(), vec!["a:p".to_string()]),
+        ]));
+        // A build has nothing to do with them.
+        assert!(all.keys().all(|n| for_sources(n)) && !for_sources("kotlin") && !for_sources("aapt2"));
+        assert!(before.stale(&p).unwrap().contains(":m"));
+        let mut lock = Lock::default();
+        lock.note(&p);
+        assert_eq!(lock.stale(&p), None);
+        for (a, b) in [("1.8.0", "1.7.1"), ("a:r:1", "a:r:2"), ("1.23.8", "1.23.7"), ("a:p:1", "a:p:2")] { assert!(lock.stale(&of(&both.replace(a, b))).is_some(), "{a} -> {b}"); }
+        // Which files they read and how strict they are changes no library.
+        assert_eq!(lock.stale(&of(&both.replace("ruleSets", "exclude [\"x/**\"], ruleSets").replace("plugins", "allRules true, plugins"))), None);
+        crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn rule_sets_must_not_bring_another_ktlint() {
+        let d = folder();
+        for v in ["1.7.1", "1.8.0"] { publish(&d, &format!("{KTLINT}:ktlint-cli:{v}"), &[&format!("{KTLINT}:ktlint-core:{v}")]); publish(&d, &format!("{KTLINT}:ktlint-core:{v}"), &[]); }
+        publish(&d, "a:rules:1", &[&format!("{KTLINT}:ktlint-core:1.8.0")]);
+        let check = |version: &str| {
+            let p = project(&d, "", &format!("ktlint {{ version \"{version}\", ruleSets [\"a:rules:1\"] }}"));
+            let (_, (m, on)) = source_tools(&p).into_iter().next().unwrap();
+            let source = Repos::new(vec![Repo::new("test", &format!("file://{}/repo", d.display()))], Net::new(false, vec![]), &d.join("metadata"), None, HashMap::new());
+            let l = Graph::resolve((PROJECT.into(), ":m".into()), side("root", "", on), &source, &Request::jvm(Use::Runtime, 21), &Rules::default()).unwrap();
+            check_ktlint(m, &l)
+        };
+        assert_eq!(check("1.8.0"), Ok(()));
+        assert!(check("1.7.1").unwrap_err().contains("the rule sets need ktlint 1.8.0, and `ktlint` asks for 1.7.1"));
+        crate::files::remove(&d).unwrap();
+    }
 }

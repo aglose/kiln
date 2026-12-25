@@ -28,7 +28,7 @@ impl Engine {
     /// The modules a module compiles against, directly or through others, each after those it uses.
     pub fn closure<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> { self.walk(of, &["compile"]) }
     /// Those, and the modules that generate code for them.
-    pub fn needed<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> { self.walk(of, &["compile", "processors", "apt"]) }
+    pub fn needed<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> { self.walk(of, &["compile", "processors", "apt", "kapt", "binding"]) }
     fn walk<'a>(&'a self, of: &[&'a Module], by: &[&str]) -> Res<Vec<&'a Module>> {
         fn go<'a>(e: &'a Engine, by: &[&str], m: &'a Module, way: &mut Vec<&'a str>, out: &mut Vec<&'a Module>, seen: &mut BTreeSet<&'a str>) -> Res {
             if way.contains(&m.path.as_str()) { return Err(format!("these modules use each other: {} -> {}", way.join(" -> "), m.path)); } if !seen.insert(&m.path) { return Ok(()); }
@@ -39,9 +39,10 @@ impl Engine {
     /// Gets what this machine does not have yet of the files that these applications or tests need. Gives how many and how large.
     pub fn fetch(&self, of: &[&Module], offline: bool) -> Res<(usize, u64)> {
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
-        for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
-        for m in self.needed(&roots)? { for k in ["compile", "processors", "apt"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
-        for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")) { want.extend(self.lock.parts(t).map(String::as_str)); }
+        let mut whole = vec![]; for app in of { whole.push(*app); whole.extend(self.features(app)?); }
+        for app in whole { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
+        for m in self.needed(&roots)? { for k in ["compile", "processors", "apt", "kapt", "binding"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
+        for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).filter(|t| !crate::lock::for_sources(t)) { want.extend(self.lock.parts(t).map(String::as_str)); }
         let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.lock().unwrap().insert(id); Ok(r)
     }
     /// Everything up to the class files of these modules, which come after those they use. `manifests`: the modules whose manifest somebody needs.
@@ -52,20 +53,35 @@ impl Engine {
             let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
             p.add(self, n(a, "generate"), [], 0.0, 0, move || self.generate(m));
             if m.android.is_some() && m.tests.is_none() && (m.fixtures_of.is_none() || m.fixtures_android_resources()) {
-                p.add(self, n(a, "resources"), [], 0.2, 20, move || self.resources(m));
+                let mut need = vec![];
+                if self.data_binding(m).is_some() { p.add(self, n(a, "layouts"), [n(a, "generate")], 0.05, 10, move || self.strip_layouts(m)); need.push(n(a, "layouts")); }
+                p.add(self, n(a, "resources"), need, 0.2, 20, move || self.resources(m));
                 if manifests.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); }
             }
             if m.android.is_some() && !m.is_synthetic() && self.has_generated_assets(m) {
                 p.add(self, n(a, "assets"), [], 0.05, 5, move || self.generated_assets(m));
             }
-            if m.features.view_binding.is_some() && !m.is_synthetic() { let need: Vec<String> = [n(a, "generate"), n(a, "resources")].into_iter().chain(uses.iter().flat_map(|x| [n(x, "resources"), n(x, "binding")])).collect(); p.add(self, n(a, "binding"), need, 0.05, 5, move || self.binding(m)); wait.push(n(a, "binding")); }
+            if self.data_binding(m).is_some() && m.tests.is_some() { p.add(self, n(a, "layouts"), [n(a, "generate")], 0.05, 10, move || self.strip_layouts(m)); }
+            let near: Vec<&String> = if self.data_binding(m).is_some() { self.binding_runtime(m).iter().filter(|x| x.starts_with(':')).collect() } else { vec![] };
+            if m.features.view_binding.is_some() && !m.is_synthetic() || self.data_binding(m).is_some() { let need: Vec<String> = [n(a, "generate"), n(a, "layouts"), n(a, "resources")].into_iter().chain(near.iter().map(|x| n(x, "resources"))).chain(uses.iter().flat_map(|x| [n(x, "resources"), n(x, "binding")])).collect(); p.add(self, n(a, "binding"), need, 0.05, 5, move || self.binding(m)); wait.push(n(a, "binding")); }
+            if m.features.sql_delight.is_some() && !m.is_synthetic() {
+                p.add(self, n(a, "sqldelight"), [], 1.0, 450, move || self.sql_delight(m));
+                wait.push(n(a, "sqldelight"));
+            }
             if m.features.aidl && !m.is_synthetic() { p.add(self, n(a, "aidl"), [], 0.1, 20, move || self.aidl(m)); wait.push(n(a, "aidl")); }
             if m.features.native_code.is_some() && !m.is_synthetic() { p.add(self, n(a, "native"), [], 5.0, 400, move || self.native(m)); }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.
             if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
+            if self.has_kapt(m) {
+                let make = self.libs("kapt", m).iter().filter(|x| x.starts_with(':')).map(|x| n(x, "javac"));
+                p.add(self, n(a, "kapt"), wait.iter().cloned().chain(make), 1.0, 450, move || self.kapt(m));
+                wait.push(n(a, "kapt"));
+            }
             wait.extend(self.class_path(m, "compile")?.libs.iter().map(|j| snaps[j].clone()));
             p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m));
             let mut javac_wait = vec![n(a, "generate"), n(a, "aidl"), n(a, "ksp"), n(a, "kotlin")];
+            // The annotation processor of data binding reads what every module below left for it.
+            if self.data_binding(m).is_some() { javac_wait.push(n(a, "binding")); javac_wait.extend(uses.iter().chain(&near).flat_map(|x| ["resources", "javac"].map(|k| n(x, k)))); }
             if self.has_apt(m) {
                 javac_wait.extend(self.libs("apt", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))));
             }
@@ -141,7 +157,9 @@ impl Engine {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?;
         if !matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
         if bundle && app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is an androidTest module and cannot build an app bundle", app.path)); }
-        let (used, libs) = self.parts(app)?; let mut roots = used.clone(); roots.push(app); let all = self.needed(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
+        self.check_features(app, bundle)?; let features = self.features(app)?;
+        let (mut used, mut libs) = self.parts(app)?; for f in &features { let (m, l) = self.parts(f)?; used.extend(m); libs.extend(l); }
+        let mut roots = used.clone(); roots.push(app); roots.extend(&features); let all = self.needed(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
         let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
         let from: Vec<&str> = from.into_iter().collect(); kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
 
@@ -153,23 +171,33 @@ impl Engine {
         if !users { p.add(self, n(&app.path, "fixed dex"), [], 5.0, 400, move || self.fixed_dex(app).map(|_| ())); }
         self.compile_steps(&mut p, &all, &used)?;
         let every = |k: &'static str| -> Vec<String> { all.iter().map(|m| n(&m.path, k)).collect() }; let a = app.path.as_str();
+        for f in features.iter().copied() { let own: Vec<String> = self.parts(f)?.0.iter().map(|m| n(&m.path, "manifest")).collect(); p.add(self, n(&f.path, "manifest"), own, 0.3, 50, move || self.manifest(f)); }
         p.add(self, n(a, "manifest"), every("manifest"), 0.5, 50, move || self.manifest(app));
         if self.has_locale_config(app) {
             p.add(self, n(a, "locale config"), every("resources").into_iter().chain(libs.iter().map(|l| n(l, "res"))), 0.1, 20, move || self.locale_config(app));
         }
-        p.add(self, n(a, "link"), every("resources").into_iter().chain([n(a, "manifest"), n(a, "locale config")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(app)); if !small { p.add(self, n(a, "R dex"), [n(a, "link")], 0.5, 200, move || self.r_dex(app)); }
+        p.add(self, n(a, "link"), every("resources").into_iter().chain([n(a, "manifest"), n(a, "locale config")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(app)); if !small { p.add(self, n(a, "R dex"), [n(a, "link")], 0.5, 200, move || self.r_dex(app, app)); }
+        for f in features.iter().copied() {
+            let need: Vec<String> = every("resources").into_iter().chain([n(a, "link"), n(&f.path, "manifest")]).chain(self.parts(f)?.1.iter().map(|l| n(l, "res"))).collect();
+            p.add(self, n(&f.path, "link"), need.iter().cloned(), 0.5, 50, move || self.link(f)); p.add(self, n(&f.path, "bundle resources"), need, 0.5, 50, move || self.bundle_resources(f));
+            if !small { p.add(self, n(&f.path, "R dex"), [n(&f.path, "link")], 0.3, 200, move || self.r_dex(app, f)); }
+        }
+        if bundle { for (m, _) in self.packs(app)? { p.add(self, n(&m.path, "manifest"), [], 0.1, 20, move || self.pack_resources(app, m)); } }
         if app.features.hilt.is_some() { p.add(self, n(a, "hilt"), every("kotlin").into_iter().chain(every("javac")), 3.0, 600, move || self.hilt(app)); }
-        if !small { for m in all.iter().copied().filter(|m| used.contains(m.path.as_str()) || m.path == app.path) {
+        if !small { for m in all.iter().copied().filter(|m| used.contains(m.path.as_str()) || m.path == app.path || m.is_feature()) {
             let mut below = self.closure(&[m])?; below.pop(); p.add(self, n(&m.path, "dex"), [n(&m.path, "kotlin"), n(&m.path, "javac")].into_iter().chain((m.path == app.path).then(|| n(a, "hilt"))), 0.4, 250, move || self.dex(app, m, &below));
         } }
         if users {
-            let code: Vec<String> = p.steps.iter().map(|s| s.name.clone()).filter(|s| s.ends_with(" dex") || s.ends_with(" kotlin") || s.ends_with(" javac") || s.ends_with(" hilt")).chain([n(a, "link")]).collect();
+            let code: Vec<String> = p.steps.iter().map(|s| s.name.clone()).filter(|s| s.ends_with(" dex") || s.ends_with(" kotlin") || s.ends_with(" javac") || s.ends_with(" hilt")).chain([n(a, "link")]).chain(features.iter().map(|f| n(&f.path, "link"))).collect(); let mut done = vec![n(a, "shrink"), n(a, "one dex")];
+            for f in features.iter().copied() {
+                if small { p.add(self, n(&f.path, "java files"), code.clone(), 0.3, 100, move || self.java_files(f)); } else { p.add(self, n(&f.path, "one dex"), code.clone(), 1.0, 500, move || self.one_feature_dex(app, f)); done.push(n(&f.path, "one dex")); }
+            }
             if small {
                 p.add(self, n(a, "java files"), code.clone(), 0.5, 100, move || self.java_files(app)); p.add(self, n(a, "profile rules"), code.clone(), 2.0, 300, move || self.whole_profile(app));
                 // R8 needs most of the memory that there is.
-                p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]), 40.0, 2600, move || self.shrink(app));
+                p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]).chain(features.iter().map(|f| n(&f.path, "java files"))), 40.0, 2600, move || self.shrink(app));
             } else { p.add(self, n(a, "one dex"), code, 3.0, 800, move || self.one_dex(app)); }
-            let done = [n(a, "shrink"), n(a, "one dex")]; p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); if !bundle { p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app)); }
+            p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); if !bundle { p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app)); }
             if small && self.compose_mapping_enabled(app) {
                 p.add(self, n(a, "compose mapping"), [n(a, "library dex")], 1.0, 300, move || self.compose_mapping(app));
             }
