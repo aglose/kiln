@@ -1,7 +1,7 @@
 //! From sources to class files: generated sources, KSP, Kotlin, Java, and Hilt's component.
-use crate::{engine::{android, hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove, stamp_of}, reach, shape, worker::Msg};
+use crate::{engine::{android, hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove}, ksp, reach, worker::Msg};
 use kiln_android::{generated, symbols::Table, viewbinding};
-use kiln_xdl::project::{upper, Metro, Bucket, ConstantValue, Module, ModuleKind, On, Project, Scope, Variant};
+use kiln_xdl::project::{upper, Metro, Constant, ConstantValue, GitField, Module, ModuleKind, Project, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, time::Instant};
 
 /// Marker classes of Hilt. A change of one of them can add to the component or take away from it.
@@ -22,7 +22,7 @@ impl Engine {
     pub fn libs(&self, kind: &str, m: &Module) -> &[String] { self.lock.list(&crate::lock::key(kind, &m.path, &self.variant(m).name)) }
     /// The names of the source sets, the weakest first. Of two flavors that of the first dimension wins.
     pub fn sets(&self, m: &Module) -> Vec<String> {
-        let prefix = if m.tests.is_some() { Some("test") } else { crate::instrument::target(m).map(|_| "androidTest") };
+        let prefix = if m.tests.is_some() { Some("test") } else if m.fixtures_of.is_some() { Some("testFixtures") } else { crate::instrument::target(m).map(|_| "androidTest") };
         self.source_sets(m, prefix)
     }
     fn source_sets(&self, m: &Module, prefix: Option<&str>) -> Vec<String> {
@@ -106,7 +106,9 @@ impl Engine {
         if let Some((a, c)) = m.android.as_ref().and_then(|a| Some((a, a.build_config.as_ref()?))) {
             let mut fields: BTreeMap<&str, (&str, String)> = BTreeMap::new();
             let flavors: Vec<_> = v.flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)).collect(); let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(a.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.build_config));
-            for x in c.iter().chain(more) { let v = match &x.value { ConstantValue::Java(j) => j.clone(), ConstantValue::Plain(g) => { let t = self.p.outside.text(g)?; if x.java_type == "String" { java_text(&t) } else { t } } }; fields.insert(&x.name, (&x.java_type, v)); }
+            for x in c.iter().chain(more) {
+                fields.insert(&x.name, (&x.java_type, constant(&self.p, x)?));
+            }
             let list: Vec<_> = fields.iter().map(|(n, (t, v))| generated::Field { java_type: t, name: n, value: v, comment: None }).collect(); let (id, code, name) = self.app_id(m)?;
             let of = if m.kind == ModuleKind::AndroidApplication { generated::BuildConfigOf::App { application_id: &id, version_code: code.map(|c| c as i32), version_name: name.as_deref() } } else { generated::BuildConfigOf::Library };
             let fl: Vec<(&str, &str)> = flavors.iter().map(|f| (f.dimension.as_str(), f.name.as_str())).collect(); let t = generated::build_config(&a.namespace, &of, self.debuggable(m), &v.build_type, &fl, &list).map_err(|e| e.to_string())?;
@@ -114,8 +116,8 @@ impl Engine {
         }
         // What a feature made that the module no longer has must not be compiled any more.
         for f in list(&at.join("java"), &|_| true) { if Some(&f) != own.as_ref() { remove(&f)?; } }
-        let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !self.has_ksp(m) { gone.push(("ksp", self.at(&m.path).join("ksp"))); }
-        if m.features.hilt.is_none() && (m.kind == ModuleKind::AndroidApplication || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
+        let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !self.has_ksp(m) { gone.extend(["ksp", "ksp-previous", "ksp-saving"].map(|d| ("ksp", self.at(&m.path).join(d)))); }
+        if m.features.hilt.is_none() && (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
             let roots = self.folders(m, "proto"); let files: Vec<PathBuf> = roots.iter().flat_map(|r| list(r, &|n| n.ends_with(".proto"))).collect(); let h = self.hashed(&files, |f| self.content(f))?; let (j, k) = (at.join("proto-java"), at.join("proto-kotlin"));
@@ -156,6 +158,11 @@ impl Engine {
             if id == target { return Err("the test APK must have its own applicationId".into()); }
             return Ok((id, None, None));
         }
+        if m.kind == ModuleKind::AndroidTest {
+            let (mut id, code, name) = self.a(m)?.identity(&self.variant(m), &self.p.outside)?;
+            if let Some(explicit) = &m.testing.test_id { id = explicit.clone(); }
+            return Ok((id, code, name));
+        }
         self.a(m)?.identity(&self.variant(m), &self.p.outside)
     }
 
@@ -177,8 +184,7 @@ impl Engine {
     pub fn ksp(&self, m: &Module) -> Res {
         let step = format!("{} ksp", m.path); let at = self.at(&m.path); let out = at.join("ksp"); let g = at.join("generated");
         let c = self.class_path(m, "compile")?; let mut src = self.written(m); src.extend(list(&g, &|n| n.ends_with(".kt") || n.ends_with(".java")));
-        // Of a Kotlin file only what a generator can see; of Java everything.
-        let mut files = self.hashed(&src, |f| if f.extension().is_some_and(|e| e == "kt") { if let Some(t) = stamp_of(f) { self.hashes.touch(f, t); } Ok(shape::kotlin(&fs::read(f).map_err(err(f))?).to_hex()[..32].to_string()) } else { self.content(f) })?;
+        let mut files = self.hashed(&src, |f| self.content(f))?;
         let version = self.p.kotlin_version.rsplit_once('.').map_or(self.p.kotlin_version.as_str(), |v| v.0); let dir = self.p.root.join(&m.dir); let mut q = Msg::step("ksp"); let mut schemas = None;
         for f in src.iter().filter(|f| f.extension().is_some_and(|e| e == "kt")) { q = q.with("source", s(f)); }
         let roots: Vec<PathBuf> = ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).chain([g.join("java"), g.join("binding"), g.join("proto-java")].into_iter().filter(|d| d.is_dir())).collect();
@@ -191,29 +197,66 @@ impl Engine {
         for (a, b) in &o { q = q.with("option", format!("{a}={b}")); }
         if m.android.is_none() { q = q.with("jdk", s(&self.java)); }
         q = q.with("out", s(&out)).with("cache", s(&at.join("ksp-cache"))).with("project", s(&dir)).with("module", &name(m)).with("language", version).with("api", version).with("jvm-target", jvm(m)).with("incremental", "false");
-        let (processors, sums) = self.processors(m)?; let mark = hash(&sums); let key = hash(q.0.iter().filter(|x| x.0 != "source").map(|x| format!("{}={}", x.0, x.1)).chain(sums).chain([c.key.clone(), self.tool_sum("worker")]));
+        let (processors, sums) = self.processors(m)?;
+        for f in &c.jars { q = q.with("lib", s(f)); }
+        for f in &processors { q = q.with("processor", s(f)); }
+        q = q.with("processor-mark", hash(&sums));
+        let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).chain([c.key.clone(), self.tool_sum("worker")]));
         let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
-        let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir()) {
-            if old.saw == r.saw { return Ok(()); }
-            let v = self.variant(m); // Kiln knows how Room and Hilt walk; for any other generator every change below may matter.
-            let known = m.dependencies_in(Scope::Main, &v).filter(|d| d.bucket == Bucket::Ksp).all(|d| matches!(&d.on, On::Library(l) if ["com.google.dagger", "androidx.hilt", "androidx.room", "org.jetbrains.kotlin"].contains(&l.group.as_str())));
-            let names = self.names(&m.path); let diff = self.changed_names(&old.saw, &r.saw, &self.kotlin_tools()?)?; let ns = diff.get().unwrap().as_ref().map_err(String::clone)?; // These generators do not care which numbers and names a class R has, unless the module names one of them; then `names` says so.
-            let but = |l: &[(String, Ver)]| l.iter().filter(|x| !known || !x.0.ends_with(" R.jar")).cloned().collect::<Vec<_>>(); let cs = self.changed_classes(&but(&old.saw), &but(&r.saw))?;
-            let mut go = if known { names.any(ns) } else { !ns.is_empty() || !cs.is_empty() };
-            if !go && !cs.is_empty() {
-                let seen: Vec<_> = r.saw.iter().map(|x| self.classes(&x.1)).collect::<Res<_>>()?; let own = self.own(m, &["kotlin", "javac"])?;
-                let walk = reach::Classes::new(seen.iter().chain(&own).flat_map(|c| c.iter().map(|(n, c)| (n.as_str(), c.declared.as_slice()))));
-                go = walk.reach(seen.iter().flat_map(|c| c.keys()).filter(|c| names.has(reach::class(c))).chain(own.iter().flat_map(|c| c.keys())).map(String::as_str), &cs);
+        let dirs: &[&str] = if schemas.is_some() { &["ksp", "schemas"] } else { &["ksp"] };
+        let last = self.rec(&step);
+        let mut valid = None;
+        if let Some(old) = last.as_ref().filter(|o| o.key == r.key) {
+            if self.ksp_intact(&at, dirs, old)? {
+                let state = old.ksp.as_ref().unwrap();
+                if old.saw == r.saw { valid = Some(old); }
+                if state.same_sources(old, &r)? && (valid.is_some() || (state.known() && !self.ksp_reached(m, old, &r)?)) {
+                    if valid.is_none() || old.files != r.files {
+                        let mut state = state.clone();
+                        if valid.is_none() { state.forget_previous(); }
+                        r.ksp = Some(state);
+                        self.done(&step, r);
+                    }
+                    return Ok(());
+                }
             }
-            if !go { r.gives = old.gives; self.done(&step, r); return Ok(()); }
         }
-        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?; remove(&out)?; for f in &c.jars { q = q.with("lib", s(f)); } for f in &processors { q = q.with("processor", s(f)); } q = q.with("processor-mark", &mark);
-        if let Some((_, to)) = &schemas { remove(to)?; fs::create_dir_all(to).map_err(err(to))?; }
-        self.call(q)?; fs::create_dir_all(&out).map_err(err(&out))?;
+        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r);
+        let t = Instant::now();
+        self.forget(&step)?;
+        let restored = self.rotate_ksp(&at, dirs, valid, &mut r)?;
+        let known = if restored {
+            valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::known)
+        } else {
+            if let Some((_, to)) = &schemas { fs::create_dir_all(to).map_err(err(to))?; }
+            let answer = self.call(q)?;
+            fs::create_dir_all(&out).map_err(err(&out))?;
+            !self.libs("processors", m).iter().any(|n| n.starts_with(':'))
+                && ksp::known(&answer.msg.list("provider").collect::<Vec<_>>())
+        };
         // Room's schemas are part of the project: people commit them.
         if let Some((from, to)) = &schemas { for f in json(to) { let t = from.join(below(&f, to)); if put(&t, &fs::read(&f).map_err(err(&f))?)? { self.hashes.mine(&t); r.files.insert(s(&t), self.content(&t)?); } } }
-        self.done(&step, r); self.worked(&step, t, why); Ok(())
+        self.finish_ksp(&at, dirs, &mut r, known)?;
+        self.done(&step, r);
+        if restored { self.worked(&step, t, "restored previous KSP outputs"); }
+        else { self.worked(&step, t, why); }
+        Ok(())
     }
+
+    // Room and Hilt walk declaration types. They only care about R when the module names it.
+    fn ksp_reached(&self, m: &Module, old: &Rec, r: &Rec) -> Res<bool> {
+        let names = self.names(&m.path);
+        let diff = self.changed_names(&old.saw, &r.saw, &self.kotlin_tools()?)?;
+        if names.any(diff.get().unwrap().as_ref().map_err(String::clone)?) { return Ok(true); }
+        let but = |l: &[(String, Ver)]| l.iter().filter(|x| !x.0.ends_with(" R.jar")).cloned().collect::<Vec<_>>();
+        let cs = self.changed_classes(&but(&old.saw), &but(&r.saw))?;
+        if cs.is_empty() { return Ok(false); }
+        let seen: Vec<_> = r.saw.iter().map(|x| self.classes(&x.1)).collect::<Res<_>>()?;
+        let own = self.own(m, &["kotlin", "javac"])?;
+        let walk = reach::Classes::new(seen.iter().chain(&own).flat_map(|c| c.iter().map(|(n, c)| (n.as_str(), c.declared.as_slice()))));
+        Ok(walk.reach(seen.iter().flat_map(|c| c.keys()).filter(|c| names.has(reach::class(c))).chain(own.iter().flat_map(|c| c.keys())).map(String::as_str), &cs))
+    }
+
     pub fn own(&self, m: &Module, parts: &[&str]) -> Res<Vec<std::sync::Arc<crate::engine::Classes>>> { parts.iter().filter_map(|p| self.ver(&format!("{} {p}", m.path))).map(|v| self.classes(&v)).collect() }
 
     pub fn kotlin(&self, m: &Module) -> Res {
@@ -224,9 +267,16 @@ impl Engine {
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
         if m.android.is_some() { a.push("-no-jdk".into()); } else { a.extend(["-jdk-home".into(), s(&self.java)]); }
         // The Android plugin adds these two by itself.
-        if m.kind == ModuleKind::AndroidApplication && m.tests.is_none() { a.push("-Xuse-inline-scopes-numbers".into()); }
-        // Tests may use what is internal in their module.
-        if let Some(t) = m.tests.as_deref().or_else(|| crate::instrument::target(m)) { a.push(format!("-Xfriend-paths={}", ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).join(","))); }
+        if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) && !m.is_synthetic() { a.push("-Xuse-inline-scopes-numbers".into()); }
+        // Tests and testFixtures may use what is internal in their module.
+        if let Some(t) = m.owner().or_else(|| crate::instrument::target(m)) {
+            let mut friends: Vec<String> = ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).into();
+            if m.tests.is_some() {
+                let tf = format!("{t}@testFixtures");
+                if self.p.module(&tf).is_some() { friends.extend(["kotlin", "javac"].map(|p| s(&self.at(&tf).join(p)))); }
+            }
+            a.push(format!("-Xfriend-paths={}", friends.join(",")));
+        }
         if m.features.compose.is_some() { a.push("-Xallow-unstable-dependencies".into()); }
         let mut q = self.kotlin_tools()?; let plugins = |t: &str| -> Res<Vec<String>> { Ok(self.tool(t)?.iter().map(|p| s(p)).collect()) }; let mut own = vec![]; let mut po = vec![];
         if let Some(x) = &m.features.compose { own.extend(plugins("compose")?); let p = "androidx.compose.compiler.plugins.kotlin:"; po.push(format!("{p}sourceInformation=true")); po.push(format!("{p}traceMarkersEnabled=true")); for f in &x.stability_files { let f = self.p.root.join(f); po.push(format!("{p}stabilityConfigurationPath={}", f.display()));}
@@ -237,7 +287,7 @@ impl Engine {
         q.0.retain(|x| x.0 != "plugin"); let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
         let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).cloned().chain([c.key.clone(), self.tool_sum("kotlin")]));
         let snaps: Vec<String> = c.jars.iter().map(|j| match c.saw.iter().position(|x| self.at_of(&x.0) == *j) { Some(i) => Ok(c.saw[i].1.snap.clone()), None => self.library_snapshot(j).map(|p| s(&p)) }).collect::<Res<_>>()?;
-        let mut r = Rec { key, files, saw: c.saw.clone(), compiled: snaps, gives: vec![] }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        let mut r = Rec { key, files, saw: c.saw.clone(), compiled: snaps, ..Default::default() }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
         let (mut modified, mut removed) = (vec![], vec![]);
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
@@ -302,7 +352,7 @@ impl Engine {
     }
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
-    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac"]; if (m.kind == ModuleKind::AndroidApplication || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
+    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
 }
 
 /// A class path in order.
@@ -313,18 +363,51 @@ pub struct Path_ { pub jars: Vec<PathBuf>, /// Those from outside.
 
 /// Dagger's settings that the Hilt plugin makes.
 fn hilt_options(m: &Module) -> impl Iterator<Item = (&'static str, &'static str)> {
-    let app = m.kind == ModuleKind::AndroidApplication;
+    let app = matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest);
     [("dagger.fastInit", "enabled"), ("dagger.hilt.android.internal.disableAndroidSuperclassValidation", "true"), ("dagger.hilt.android.internal.projectType", if app { "APP" } else { "LIBRARY" }), ("dagger.hilt.internal.useAggregatingRootProcessor", "false")].into_iter()
 }
 /// `demo` and `debug` to `demoDebug`.
 fn joined<'a>(parts: impl IntoIterator<Item = &'a String>) -> String { parts.into_iter().fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) }) }
 /// The name Kotlin puts into its class files: that of the folder, as in Gradle.
-pub fn name(m: &Module) -> String { let n = |p: &str| m.kotlin.module_name.clone().unwrap_or_else(|| p.rsplit(':').next().unwrap_or(p).to_string()); match &m.tests { None => n(&m.path), Some(t) if m.android.is_some() => n(t), Some(t) => format!("{}_test", n(t)) } }
+pub fn name(m: &Module) -> String {
+    let n = |p: &str| m.kotlin.module_name.clone().unwrap_or_else(|| p.rsplit(':').next().unwrap_or(p).to_string());
+    if let Some(t) = &m.tests { if m.android.is_some() { n(t) } else { format!("{}_test", n(t)) } }
+    else if let Some(t) = &m.fixtures_of { if m.android.is_some() { n(t) } else { format!("{}_testFixtures", n(t)) } }
+    else { n(&m.path) }
+}
 fn jvm(m: &Module) -> String { if m.java <= 8 { format!("1.{}", m.java) } else { m.java.to_string() } }
 fn java_args(m: &Module) -> Vec<String> {
     let v = m.java.to_string(); let mut a: Vec<String> = ["-source", &v, "-target", &v, "-encoding", "UTF-8", "-g", "-nowarn"].iter().map(|x| x.to_string()).collect();
     if m.android.is_some() { a.push("-XDstringConcat=inline".into()); } a
 }
+/// Compare exactly the Java expression that generation will use. Git values
+/// are read again on each build, even if no source file changed.
+pub fn constant(p: &Project, field: &Constant) -> Res<String> {
+    match &field.value {
+        ConstantValue::Java(j) => Ok(j.clone()),
+        ConstantValue::Plain(g) => {
+            let t = p.outside.text(g)?;
+            Ok(if field.java_type == "String" { java_text(&t) } else { t })
+        }
+        ConstantValue::Git(git) => {
+            let mut command = std::process::Command::new("git");
+            command.current_dir(&p.root).arg("rev-parse");
+            match git {
+                GitField::Branch => { command.arg("--abbrev-ref"); }
+                GitField::Revision(Some(n)) => { command.arg(format!("--short={n}")); }
+                GitField::Revision(None) => {}
+            }
+            let failed = || format!("cannot read Git HEAD for BuildConfig field {}", field.name);
+            let output = command.arg("HEAD").output().map_err(|_| failed())?;
+            let value = std::str::from_utf8(&output.stdout).map_err(|_| failed())?.trim();
+            if !output.status.success() || !output.stderr.is_empty() || value.is_empty() || value.contains(['\r', '\n']) {
+                return Err(failed());
+            }
+            Ok(java_text(value))
+        }
+    }
+}
+
 /// A text as Java writes it.
 pub fn java_text(t: &str) -> String { let mut o = String::from('"'); for c in t.chars() { match c { '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"), '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"), c => o.push(c) } } o.push('"'); o }
 

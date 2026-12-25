@@ -195,6 +195,29 @@ fn features_of_large_apps() {
 }
 
 #[test]
+fn declarative_generated_assets_round_trip() {
+    let mut m = model();
+    m["modules"][0]["generatedAssets"] = json!([
+        {"name": "copyConfigPatches", "dest": "/p/core/data/build/generated/assets/configPatches", "from": ["/p/core/data/patches/second.json", "/p/core/data/patches/first.json"], "into": "", "include": ["**/*.json"], "exclude": ["**/draft/**"], "flatten": false},
+        {"name": "emptyCopy", "dest": "/p/core/data/build/generated/assets/empty", "from": [], "into": "", "include": [], "exclude": [], "flatten": false}
+    ]);
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let text = file("core/data/kiln.xdl");
+    assert!(text.contains("copyConfigPatches:") && text.contains("\"patches/second.json\"") && text.contains("emptyCopy: { from [] }"), "{text}");
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let a = p.module(":core:data").unwrap().android.as_ref().unwrap();
+    let v = p.module(":core:data").unwrap().variants().into_iter().next().unwrap();
+    let rules = a.generated_assets_for(&v);
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules["copyConfigPatches"].include, ["**/*.json"]);
+    assert_eq!(rules["copyConfigPatches"].exclude, ["**/draft/**"]);
+    assert!(rules["emptyCopy"].from.is_empty());
+}
+
+#[test]
 fn variant_inputs_survive_import() {
     use kiln_xdl::project::KeepRules;
     let mut data = model();
@@ -331,7 +354,8 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
     let mut m = model();
     m["repositories"] = json!([
         {"url":"https://repo.maven.apache.org/maven2/", "except":["a:b:*-nightly"]},
-        {"url":"https://repo.example", "only":["a:b:1-nightly"], "moduleDirectory":"sdk-[revision]"}
+        {"url":"https://repo.example", "only":["a:b:1-nightly"], "moduleDirectory":"sdk-[revision]"},
+        {"url":"https://repo.other", "only":["a:c:2"], "moduleDirectory":"[module]/v[revision]"}
     ]);
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
@@ -341,4 +365,272 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
     assert_eq!(r[1].only, ["a:b:1-nightly"]);
     assert_eq!(r[1].module_directory.as_deref(), Some("sdk-[revision]"));
     assert!(r[1].exclusive);
+    assert_eq!(r[2].module_directory.as_deref(), Some("[module]/v[revision]"));
+    assert!(r[2].exclusive);
+}
+
+#[test]
+fn project_debug_key_and_git_providers_survive_conversion() {
+    use kiln_xdl::project::{ConstantValue, GitField};
+    let mut data = model();
+    let app = &mut data["modules"][0];
+    app["kind"] = json!("androidApplication");
+    let a = &mut app["android"];
+    a["resourcePrefix"] = Value::Null;
+    a["applicationId"] = json!("org.example.app");
+    a["keys"] = json!({"debug":"/p/keys/team store.jks", "upload":"/p/keys/release.jks"});
+    a["standardDebugCredentials"] = json!(true);
+    a["buildTypes"][0]["signing"] = json!("debug");
+    a["buildTypes"][1]["unsigned"] = json!(true);
+    a["flavors"][0]["signing"] = json!("upload");
+    a["features"]["buildConfig"] = json!(true);
+    a["constantsInEffect"] = json!({
+        "REF":{"type":"String", "git":"branch"},
+        "SHA":{"type":"String", "git":"revision", "short":8},
+        "FULL":{"type":"String", "git":"revision"},
+        "GIT_REVISION":{"type":"String", "value":null},
+        "OTHER":{"type":"String", "git":"revision", "short":-1},
+        "LOCAL":{"type":"String", "git":"branch", "from":"local"},
+    });
+    let convert_app = |data: &Value| convert(data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let done = convert_app(&data);
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap();
+    let app = p.module(":core:data").unwrap();
+    let a = app.android.as_ref().unwrap();
+    assert_eq!(a.debug_keystore.as_deref(), Some("../../keys/team store.jks"));
+    for v in app.variants() {
+        assert_eq!(a.signing_for(&v), match v.name.as_str() {
+            "demoRelease" => Some("upload"), "prodRelease" => None, _ => Some("debug"),
+        });
+    }
+    let field = |n| &a.build_config.as_ref().unwrap().iter().find(|c| c.name == n).unwrap().value;
+    assert_eq!(field("REF"), &ConstantValue::Git(GitField::Branch));
+    assert_eq!(field("SHA"), &ConstantValue::Git(GitField::Revision(Some(8))));
+    assert_eq!(field("FULL"), &ConstantValue::Git(GitField::Revision(None)));
+    for n in ["GIT_REVISION", "OTHER", "LOCAL"] {
+        assert!(matches!(field(n), ConstantValue::Plain(kiln_xdl::outside::Given::From(_))));
+    }
+    for (credentials, path) in [(json!(false), "/p/key"), (Value::Null, "/p/key"),
+        (json!(true), "/private/key"), (json!(true), "/p/../outside")] {
+        data["modules"][0]["android"]["standardDebugCredentials"] = credentials;
+        data["modules"][0]["android"]["keys"]["debug"] = json!(path);
+        assert!(convert_app(&data).files.iter().all(|(_, t)| !t.contains("debugKeystore")));
+    }
+
+    // A standalone androidTest module with a named alias for the standard Android debug keystore
+    // (such as DuckDuckGo's :macrobenchmark `debugKey`) collapses to `:debug` without inventing
+    // env-var signing credentials, while non-standard aliases stay explicit.
+    let mut bench = model();
+    bench["modules"][0]["kind"] = json!("androidApplication");
+    bench["modules"][0]["android"]["applicationId"] = json!("org.example.app");
+    bench["modules"][0]["android"]["resourcePrefix"] = Value::Null;
+    let m = &mut bench["modules"][2];
+    m["kind"] = json!("androidTest");
+    let ba = &mut m["android"];
+    ba["resourcePrefix"] = Value::Null;
+    ba["targetProjectPath"] = json!(":core:data");
+    ba["selfInstrumenting"] = json!(true);
+    ba["flavors"] = json!([]);
+    ba["missing"] = json!({"content": ["demo"]});
+    ba["keys"] = json!({"debug": "/home/user/.android/debug.keystore", "debugKey": "/home/user/.android/debug.keystore", "custom": "/home/user/custom.jks"});
+    ba["standardDebugCredentials"] = json!(true);
+    ba["standardDebugAliases"] = json!(["debugKey"]);
+    ba["buildTypes"] = json!([
+        {"name": "debug", "debuggable": true, "signing": "debug"},
+        {"name": "release", "debuggable": false, "signing": "debugKey"}
+    ]);
+    let done = convert_app(&bench);
+    let xdl = &done.files.iter().find(|(f, _)| f == "home/kiln.xdl").unwrap().1;
+    assert!(xdl.contains("signing :debug"), "{xdl}");
+    assert!(!xdl.contains("debugKey") && !xdl.contains("DEBUGKEY_"), "{xdl}");
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap();
+    let bm = p.module(":home").unwrap();
+    let rel = bm.variants().into_iter().find(|v| v.name == "release").unwrap();
+    assert_eq!(bm.android.as_ref().unwrap().signing_for(&rel), Some("debug"));
+    assert!(bm.android.as_ref().unwrap().signing.is_empty());
+
+    // Without standardDebugCredentials=true, debugKey must NOT collapse to :debug.
+    bench["modules"][2]["android"]["standardDebugCredentials"] = json!(false);
+    let strict = convert_app(&bench);
+    let strict_xdl = &strict.files.iter().find(|(f, _)| f == "home/kiln.xdl").unwrap().1;
+    assert!(strict_xdl.contains("DEBUGKEY_KEY_ALIAS"), "{strict_xdl}");
+}
+
+#[test]
+fn test_fixtures_and_junit_filters_survive_import() {
+    use kiln_xdl::project::{Bucket, On, Scope};
+    let mut m = model();
+    // :core:data enables Android testFixtures with androidResources and its own fixture deps
+    let data = &mut m["modules"][0];
+    data["testFixtures"] = json!(true);
+    data["testFixturesResources"] = json!(true);
+    data["declared"]["testFixturesApi"] = json!([
+        {"module": ":core:data"}, // Gradle's implicit self-dep
+        {"lib": "com.example:fixture-api:1.0"}
+    ]);
+    data["declared"]["testFixturesImplementation"] = json!([{"lib": "com.example:fixture-impl:1.0"}]);
+    data["declared"]["testImplementation"].as_array_mut().unwrap().push(json!({"module": ":core:data", "testFixtures": true}));
+    data["testRun"] = json!({
+        "platform": true,
+        "includeTests": ["*Fast*", "com.example.Unit*"],
+        "excludeTests": ["*Flaky*"],
+        "includeTags": ["fast", "smoke"],
+        "excludeTags": ["slow"],
+    });
+    // :home consumes testFixtures(:core:data) and an external library's testFixtures, with JUnit 4 categories
+    let home = &mut m["modules"][2];
+    home["declared"]["testImplementation"].as_array_mut().unwrap().extend([
+        json!({"module": ":core:data", "testFixtures": true}),
+        json!({"lib": "com.example:ext:2.0", "testFixtures": true, "exclude": ["org.hamcrest"]}),
+    ]);
+    home["testRun"] = json!({
+        "platform": false,
+        "includeTests": ["HomeTest.*"],
+        "excludeTests": ["HomeTest.ignored"],
+        "includeCategories": ["com.example.Fast"],
+        "excludeCategories": ["com.example.Slow"],
+    });
+    // Add a JVM module with java-test-fixtures plugin
+    m["modules"].as_array_mut().unwrap().push(json!({
+        "path": ":jvm-fixtures", "dir": "jvm-fixtures", "kind": "jvmLibrary",
+        "plugins": ["org.gradle.api.plugins.JavaLibraryPlugin", "org.gradle.api.plugins.JavaTestFixturesPlugin"],
+        "testFixtures": true,
+        "declared": {
+            "api": [{"lib": "org.jetbrains.kotlin:kotlin-stdlib:2.3.0"}],
+            "testFixturesApi": [{"module": ":jvm-fixtures"}, {"lib": "com.example:jvm-api:1.0"}],
+            "testFixturesImplementation": [{"lib": "com.example:jvm-impl:1.0"}],
+            "testImplementation": [{"module": ":jvm-fixtures", "testFixtures": true}],
+        },
+        "sourceSets": {"main": {}, "testFixtures": {}},
+        "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}},
+    }));
+
+    assert!(kiln_xdl::convert::unknown_plugins(&m["modules"][m["modules"].as_array().unwrap().len() - 1]).is_empty());
+
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+
+    let lines = compare(&m, &p);
+    let unexplained: Vec<_> = lines.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
+    assert!(unexplained.is_empty(), "{unexplained:#?}");
+
+    let data = p.module(":core:data").unwrap();
+    let tf_cfg = data.testing.fixtures.as_ref().unwrap();
+    assert!(tf_cfg.enabled && tf_cfg.android_resources);
+    assert_eq!(data.testing.include_tests, ["*Fast*", "com.example.Unit*"]);
+    assert_eq!(data.testing.exclude_tests, ["*Flaky*"]);
+    assert_eq!(data.testing.include_tags, ["fast", "smoke"]);
+    assert_eq!(data.testing.exclude_tags, ["slow"]);
+    let tf_mod = data.test_fixtures();
+    assert_eq!(tf_mod.path, ":core:data@testFixtures");
+    assert_eq!(tf_mod.fixtures_of.as_deref(), Some(":core:data"));
+    assert_eq!(tf_mod.android.as_ref().unwrap().namespace, "org.example.core.data.testFixtures");
+    assert_eq!(tf_mod.dependencies.len(), 2);
+    assert!(tf_mod.dependencies.iter().any(|d| d.scope == Scope::Fixtures && d.bucket == Bucket::Api));
+    assert!(tf_mod.dependencies.iter().any(|d| d.scope == Scope::Fixtures && d.bucket == Bucket::Implementation));
+    // Scope::Fixtures deps must not leak directly onto unit_tests()
+    assert!(data.unit_tests().dependencies.iter().all(|d| d.scope != Scope::Fixtures));
+
+    let home = p.module(":home").unwrap();
+    assert_eq!(home.testing.include_tests, ["HomeTest.*"]);
+    assert_eq!(home.testing.exclude_tests, ["HomeTest.ignored"]);
+    assert_eq!(home.testing.include_categories, ["com.example.Fast"]);
+    assert_eq!(home.testing.exclude_categories, ["com.example.Slow"]);
+    assert!(home.dependencies.iter().any(|d| d.scope == Scope::Unit && d.test_fixtures && matches!(&d.on, On::Module(m) if m == ":core:data")));
+    assert!(home.dependencies.iter().any(|d| d.scope == Scope::Unit && d.test_fixtures && matches!(&d.on, On::Library(l) if l.name == "ext") && d.exclude == [("org.hamcrest".to_string(), None)]));
+
+    let jvm = p.module(":jvm-fixtures").unwrap();
+    assert!(jvm.testing.fixtures.as_ref().is_some_and(|f| f.enabled && !f.android_resources));
+}
+
+#[test]
+fn library_and_standalone_android_test_settings_survive_import() {
+    use kiln_xdl::project::{ModuleKind, On};
+    let mut data = model();
+    // Make :core:data the target application and :core:keys a helper application.
+    data["modules"][0]["kind"] = json!("androidApplication");
+    data["modules"][0]["android"]["applicationId"] = json!("org.example.app");
+    data["modules"][0]["android"]["versionCode"] = json!(1);
+    data["modules"][0]["android"]["resourcePrefix"] = Value::Null;
+    data["modules"][1]["kind"] = json!("androidApplication");
+    data["modules"][1]["android"]["applicationId"] = json!("org.example.helper");
+    data["modules"][1]["android"]["versionCode"] = json!(1);
+    data["modules"][1]["android"]["resourcePrefix"] = Value::Null;
+    // Configure :home (androidLibrary) with library device test settings and mixed helpers.
+    data["modules"][2]["android"]["tests"] = json!({
+        "targetSdk": 36, "testNamespace": "org.example.home.checks",
+        "testApplicationId": "org.example.home.custom.test", "runner": "androidx.test.runner.AndroidJUnitRunner",
+        "runnerArguments": {"mode": "library"}, "noAnimations": true
+    });
+    data["modules"][2]["android"]["flavors"][0]["testApplicationId"] = json!("org.example.home.demo.test");
+    data["modules"][2]["android"]["flavors"][0]["testRunner"] = json!("org.example.DemoRunner");
+    data["modules"][2]["declared"]["androidTestUtil"] = json!([
+        {"files": ["/p/home/fixtures/local.apk"]},
+        {"lib": "com.example:helper:1.0"},
+        {"module": ":core:keys"}
+    ]);
+    // Add a standalone com.android.test module using targetProjectPath (without testedApks) and selfInstrumenting.
+    data["modules"].as_array_mut().unwrap().push(json!({
+        "path": ":bench", "dir": "bench", "kind": "androidTest", "plugins": [],
+        "declared": {
+            "implementation": [{"lib": "androidx.test:runner:1.6.2"}],
+            "androidTestUtil": [{"lib": "com.example:helper:1.0"}, {"module": ":core:keys"}]
+        },
+        "android": {
+            "namespace": "org.example.bench", "applicationId": "org.example.bench.app",
+            "compileSdk": 37, "minSdk": 24, "targetSdk": 36, "buildTools": "36.0.0", "desugar": false,
+            "targetProjectPath": ":core:data", "selfInstrumenting": true,
+            "features": {}, "flavors": [
+                {"name": "demo", "dimension": "content"}, {"name": "prod", "dimension": "content"}
+            ],
+            "buildTypes": [
+                {"name": "debug", "debuggable": true, "minify": false, "coverage": false},
+                {"name": "release", "debuggable": false, "minify": false, "coverage": false}
+            ],
+            "tests": {"runner": "androidx.test.runner.AndroidJUnitRunner", "runnerArguments": {"suite": "bench"}, "noAnimations": true},
+            "packaging": {"excludes": [], "pickFirsts": [], "merges": []}
+        },
+        "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}}
+    }));
+
+    let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+
+    let home = p.module(":home").unwrap();
+    assert_eq!(home.kind, ModuleKind::AndroidLibrary);
+    assert_eq!(home.testing.target_sdk, Some(36));
+    assert_eq!(home.testing.test_namespace.as_deref(), Some("org.example.home.checks"));
+    assert!(home.testing.animations_disabled);
+    assert_eq!(home.testing.helpers.len(), 3);
+    assert!(matches!(&home.testing.helpers[0], On::File(f) if f == "fixtures/local.apk"));
+    assert!(matches!(&home.testing.helpers[1], On::Library(l) if l.to_string() == "com.example:helper:1.0"));
+    assert!(matches!(&home.testing.helpers[2], On::Module(m) if m == ":core:keys"));
+    let demo = home.variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
+    let dev = home.android.as_ref().unwrap().device_for(&demo, &home.testing);
+    assert_eq!(dev.test_id.as_deref(), Some("org.example.home.demo.test"));
+    assert_eq!(dev.runner.as_deref(), Some("org.example.DemoRunner"));
+    assert_eq!(p.outside.text(&dev.runner_arguments[0].1).unwrap(), "library");
+
+    let bench = p.module(":bench").unwrap();
+    assert_eq!(bench.kind, ModuleKind::AndroidTest);
+    let ba = bench.android.as_ref().unwrap();
+    assert_eq!(ba.tested_app.as_deref(), Some(":core:data"));
+    assert!(ba.self_instrumenting);
+    assert_eq!(ba.application_id.as_deref(), Some("org.example.bench.app"));
+    assert_eq!(bench.testing.runner.as_deref(), Some("androidx.test.runner.AndroidJUnitRunner"));
+    assert_eq!(p.outside.text(&bench.testing.runner_arguments[0].1).unwrap(), "bench");
+    assert_eq!(bench.testing.helpers.len(), 2);
+
+    let odd: Vec<_> = compare(&data, &p).into_iter()
+        .filter(|l| l.module == ":bench" && !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging") && l.what != "dependency")
+        .collect();
+    assert!(odd.is_empty(), "{odd:#?}");
 }

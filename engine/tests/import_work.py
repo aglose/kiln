@@ -19,7 +19,17 @@ def check(gradle, offline):
         root = Path(folder)
         model = root / "model.json"
         write(root / "settings.gradle", """\
-dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+dependencyResolutionManagement { repositories {
+    ivy {
+        name = "localNightlies"
+        url = uri("releases")
+        patternLayout { artifact("[module]/v[revision]/[artifact]-[revision](-[classifier])(.[ext])") }
+        metadataSources { gradleMetadata() }
+        content { includeGroup("fixture") }
+    }
+    google()
+    mavenCentral()
+} }
 rootProject.name = "wiring"
 include ":app", ":tools", ":shared", ":strings"
 """)
@@ -30,6 +40,14 @@ buildscript {
 }
 """)
         write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+        release = root / "releases/sdk/v1"
+        write(release / "sdk-1.module", json.dumps({
+            "formatVersion": "1.1", "component": {"group": "fixture", "module": "sdk", "version": "1"},
+            "variants": [{"name": "runtime", "attributes": {"org.gradle.usage": "java-runtime"},
+                          "files": [{"name": "sdk-1.jar", "url": "sdk-1.jar"}]}],
+        }))
+        with ZipFile(release / "sdk-1.jar", "w") as jar:
+            jar.writestr("example.txt", "fixture")
         # A project-local compiler plugin masquerading as a routine support JAR.
         # The model must expose the actual file without loading its provider.
         plugin = root / "app/annotations-13.0.jar"
@@ -42,6 +60,12 @@ buildscript {
 plugins { id "com.android.application" }
 androidComponents.beforeVariants(androidComponents.selector().withBuildType("disabled")) { it.enable = false }
 android {
+    signingConfigs.debug {
+        storeFile file("signature/project.jks")
+        keyAlias "androiddebugkey"
+        keyPassword "android"
+        storePassword project.hasProperty("differentRelease") ? "private-password-fixture" : "android"
+    }
     buildTypes { disabled { initWith debug } }
     buildFeatures { buildConfig = true }
     splits {
@@ -69,6 +93,7 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     }
 }
 dependencies {
+    runtimeOnly "fixture:sdk:1"
     implementation project(":shared")
     androidTestUtil files("fixtures/local helper.apk")
 }
@@ -119,6 +144,11 @@ tasks.register("unrelated") { doLast guard }
         data = json.loads(model.read_text(encoding="utf-8"))
         modules = {mod["path"]: mod for mod in data["modules"]}
         app = modules[":app"]
+        repo, = [r for r in data["repositories"] if "moduleDirectory" in r]
+        assert repo["moduleDirectory"] == "[module]/v[revision]" and repo["only"] == ["fixture:sdk:1"]
+        assert not data["unverifiedIvy"]
+        assert app["android"]["standardDebugCredentials"] is True
+        assert app["effective"]["signing"]["file"] == str((root / "app/signature/project.jks").resolve())
         assert app["effective"]["splits"] == ["abi"]
         assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 37
         assert app["android"]["declaredVersionCode"] == 1
@@ -142,6 +172,8 @@ tasks.register("unrelated") { doLast guard }
                        env=dict(env, KILN_VARIANT="debug"))
         mixed = json.loads(model.read_text(encoding="utf-8"))
         app = next(mod for mod in mixed["modules"] if mod["path"] == ":app")
+        assert app["android"]["standardDebugCredentials"] is False
+        assert "private-password-fixture" not in model.read_text()
         assert app["effective"]["versionCode"] == 37 and app["android"]["versionCode"] == 1
         model.unlink()
         disabled = subprocess.run(command, cwd=root, text=True, capture_output=True, timeout=360,

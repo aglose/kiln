@@ -66,8 +66,11 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
     pending.lists.insert("import".into(), vec!["pending".into()]);
     let mut how = how.clone();
     for x in m["modules"].as_array().into_iter().flatten() {
-        if x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() {
-            if let Some(path) = x["path"].as_str() { how.instrument.insert((path.to_string(), v.clone())); }
+        if x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() || x["kind"] == "androidTest" {
+            if let Some(path) = x["path"].as_str() {
+                let mv = x["variant"].as_str().unwrap_or(&v).to_string();
+                how.instrument.insert((path.to_string(), mv));
+            }
         }
     }
     let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p, &l); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);
@@ -140,7 +143,7 @@ fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>
     if let [variant, stamp] = l.list("import") {
         if variant != v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
-        else if inputs(&p.root, p.modules.iter().filter(|m| m.tests.is_none()).map(|m| m.dir.as_str()))? != *stamp {
+        else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()))? != *stamp {
             notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {

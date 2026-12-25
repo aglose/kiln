@@ -99,3 +99,157 @@ public class Api {{
         assert not r["ok"], r
         issues = ET.parse(r["files"][0]).findall("issue[@id='CheckResult']")
         assert any(issue.find("location").get("file").endswith(f"/{name}.java") for issue in issues), r
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+# Mixed-module lint: compatible libraries share the app's combined report (preserving
+# cross-module resource usage checks), while modules with separate baselines, stricter
+# settings, or module-specific custom lint rules run in isolated reports so findings
+# are neither dropped nor misattributed.
+with TemporaryDirectory() as directory:
+    root = Path(directory) / "mixed"
+    write(root / "kiln.xdl", """project {
+  name "mixed-lint"
+  defaultVariant "debug"
+  tools { kotlin "2.3.0", androidBuildTools "36.0.0" }
+  defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
+}
+""")
+    write(root / "app/kiln.xdl", """androidApplication {
+  namespace "kiln.mixed.app"
+  applicationId "kiln.mixed.app"
+  targetSdk 36
+  versionCode 1
+  versionName "1"
+  lint { checkDependencies true, xmlReport true }
+  dependencies { implementation [:projects.compat, :projects.baselined, :projects.strict, :projects.custom, :projects.rulemod] }
+}
+""")
+    # :compat leaves xmlReport at default (false); it must still share :app's combined XML report.
+    write(root / "compat/kiln.xdl", """androidLibrary {
+  namespace "kiln.mixed.compat"
+}
+""")
+    write(root / "baselined/kiln.xdl", """androidLibrary {
+  namespace "kiln.mixed.baselined"
+  lint { baseline "baseline.xml", xmlReport true }
+}
+""")
+    write(root / "strict/kiln.xdl", """androidLibrary {
+  namespace "kiln.mixed.strict"
+  lint { warningsAsErrors true, xmlReport true }
+}
+""")
+    write(root / "custom/kiln.xdl", """androidLibrary {
+  namespace "kiln.mixed.custom"
+  lint { disable ["UnusedResources"], xmlReport true }
+}
+""")
+    write(root / "rules/kiln.xdl", """jvmLibrary {}
+""")
+    write(root / "rules/src/main/resources/META-INF/services/com.android.tools.lint.client.api.IssueRegistry", "\n")
+    write(root / "rulemod/kiln.xdl", """androidLibrary {
+  namespace "kiln.mixed.rulemod"
+  lint { checks [:projects.rules], xmlReport true }
+}
+""")
+    write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    for mod in ("compat", "baselined", "strict", "custom", "rulemod"):
+        write(root / f"{mod}/src/main/AndroidManifest.xml", "<manifest/>")
+    write(root / "rulemod/src/main/res/layout/rulemod_title.xml", """<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="RuleMod" />
+""")
+    # :compat has a layout consumed ONLY by :app and an unused layout with HardcodedText.
+    write(root / "compat/src/main/res/layout/consumed.xml", """<View xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" />
+""")
+    write(root / "compat/src/main/res/layout/compat_title.xml", """<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Compat" />
+""")
+    write(root / "app/src/main/java/kiln/mixed/app/UseCompat.java", """package kiln.mixed.app;
+public class UseCompat { int layout() { return kiln.mixed.compat.R.layout.consumed; } }
+""")
+    # :baselined baselines its own HardcodedText (same relative path as :strict and :custom),
+    # while leaving a CheckResult unbaselined.
+    write(root / "baselined/src/main/res/layout/title.xml", """<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Baselined" />
+""")
+    write(root / "baselined/baseline.xml", """<issues format="6" by="lint 9.0">
+  <issue id="HardcodedText" message="Hardcoded string &quot;Baselined&quot;, should use `@string` resource">
+    <location file="src/main/res/layout/title.xml" line="2"/>
+  </issue>
+</issues>
+""")
+    write(root / "baselined/src/main/java/androidx/annotation/CheckResult.java",
+          "package androidx.annotation; public @interface CheckResult {}")
+    write(root / "baselined/src/main/java/kiln/mixed/baselined/Api.java", """package kiln.mixed.baselined;
+public class Api {
+    @androidx.annotation.CheckResult public static int compute() { return 1; }
+    public static void ignored() { compute(); }
+}
+""")
+    # :strict has warningsAsErrors true and a HardcodedText warning, so it alone must fail.
+    write(root / "strict/src/main/res/layout/title.xml", """<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Strict" />
+""")
+    # :custom disables UnusedResources and has a layout with HardcodedText.
+    write(root / "custom/src/main/res/layout/title.xml", """<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Custom" />
+""")
+    # Leave a stale per-module report in :compat to verify combined mode cleans it up.
+    stale = root / ".kiln/debug/compat/lint/results.xml"
+    write(stale, "<issues/>")
+
+    mixed = run("lint", success=False, offline=False)
+    reports = {r["module"]: r for r in mixed["reports"]}
+    assert set(reports) == {":app", ":baselined", ":strict", ":custom", ":rulemod"}, reports
+
+    # :app combined with :compat: passes, cleans stale :compat report, keeps consumed.xml clean,
+    # and reports compat_title.xml HardcodedText + UnusedResources.
+    assert reports[":app"]["ok"], reports[":app"]
+    assert not stale.exists(), "stale isolated :compat report was not removed"
+    app_model = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    assert {m.get("name") for m in app_model.findall("module")} == {":app", ":compat"}
+    assert app_model.find("module[@name=':app']/dep[@module=':compat']") is not None
+    app_issues = [(i.get("id"), Path(i.find("location").get("file")).name)
+                  for i in ET.parse(reports[":app"]["files"][0]).findall("issue")]
+    assert ("HardcodedText", "compat_title.xml") in app_issues, app_issues
+    assert ("UnusedResources", "consumed.xml") not in app_issues, app_issues
+
+    # :baselined ran separately: its baseline filtered its own HardcodedText,
+    # kept its unbaselined CheckResult, and did NOT silence :compat or :strict.
+    assert reports[":baselined"]["ok"], reports[":baselined"]
+    base_issues = [i.get("id") for i in ET.parse(reports[":baselined"]["files"][0]).findall("issue")]
+    assert "HardcodedText" not in base_issues, base_issues
+    assert "CheckResult" in base_issues, base_issues
+
+    # :strict ran separately with -Werror and failed on its own HardcodedText.
+    assert not reports[":strict"]["ok"], reports[":strict"]
+    strict_issues = [(i.get("id"), i.get("severity"))
+                     for i in ET.parse(reports[":strict"]["files"][0]).findall("issue")]
+    assert ("HardcodedText", "Error") in strict_issues, strict_issues
+
+    # :custom ran separately with UnusedResources disabled; HardcodedText stays reported,
+    # and UnusedResources is suppressed ONLY in :custom (still present for compat_title.xml in :app).
+    assert reports[":custom"]["ok"], reports[":custom"]
+    custom_issues = [i.get("id") for i in ET.parse(reports[":custom"]["files"][0]).findall("issue")]
+    assert "UnusedResources" not in custom_issues, custom_issues
+    assert "HardcodedText" in custom_issues, custom_issues
+    assert ("UnusedResources", "compat_title.xml") in app_issues, app_issues
+
+    # :rulemod ran separately so its lint-checks.jar does not leak into :app's combined descriptor.
+    assert reports[":rulemod"]["ok"], reports[":rulemod"]
+    rulemod_model = ET.parse(root / ".kiln/debug/rulemod/lint/project.xml")
+    assert any(c.get("file", "").endswith("rules/lint-checks.jar") for c in rulemod_model.findall("module/lint-checks"))
+    assert not app_model.findall("module/lint-checks")
+    rulemod_issues = [i.get("id") for i in ET.parse(reports[":rulemod"]["files"][0]).findall("issue")]
+    assert "HardcodedText" in rulemod_issues, rulemod_issues
+
+    # Warnings explain why the incompatible modules ran separately.
+    warnings = "\n".join(mixed.get("warnings", []))
+    for mod in (":baselined", ":strict", ":custom", ":rulemod"):
+        assert mod in warnings, warnings

@@ -6,11 +6,35 @@ use crate::project::{Dependency, Module, ModuleKind, On, Place, Project, Scope};
 pub(crate) fn check(p: &Project) -> Vec<Diag> {
     let mut out = vec![];
     for m in &p.modules {
+        if m.kind == ModuleKind::AndroidTest {
+            if let Some(app) = m.android.as_ref().and_then(|a| a.tested_app.as_deref()) {
+                if app == m.path {
+                    out.push(Diag { file: m.file.clone(), line: 1, column: 1, message: format!("{app} cannot test itself"), hint: String::new() });
+                } else if let Some(other) = p.module(app) {
+                    if other.kind != ModuleKind::AndroidApplication {
+                        out.push(Diag { file: m.file.clone(), line: 1, column: 1, message: format!("{} can only test an androidApplication, not {}", m.path, other.path), hint: String::new() });
+                    }
+                }
+            }
+        }
+        for helper in &m.testing.helpers {
+            let On::Module(to) = helper else { continue };
+            if *to == m.path {
+                out.push(Diag { file: m.file.clone(), line: 1, column: 1, message: format!("{to} cannot be its own device test helper"), hint: String::new() });
+            } else if let Some(other) = p.module(to) {
+                if other.kind != ModuleKind::AndroidApplication {
+                    out.push(Diag { file: m.file.clone(), line: 1, column: 1, message: format!("device test helper {} must be an androidApplication", other.path), hint: String::new() });
+                }
+            }
+        }
         for d in &m.dependencies {
             let On::Module(to) = &d.on else { continue };
             if *to == m.path && d.scope == Scope::Main {
                 out.push(at(&d.from, format!("{to} depends on itself"), ""));
             } else if let Some(other) = p.module(to) {
+                if d.test_fixtures && other.testing.fixtures.as_ref().is_some_and(|f| !f.enabled) {
+                    out.push(at(&d.from, format!("{} has testFixtures disabled", other.path), format!("remove `enabled false` in {}", other.file)));
+                }
                 pair(m, other, d, &mut out);
             }
         }

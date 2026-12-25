@@ -8,6 +8,7 @@ mod engine;
 mod gaps;
 mod files;
 mod lock;
+mod ksp;
 mod lint;
 mod moving;
 mod symbols;
@@ -37,8 +38,8 @@ kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
-      build the app and its src/androidTest APK. Install and run them on one device, or only build with --assemble-only
-      repeat --helper-apk to install signed helper APKs in order before the tests. They stay installed
+      build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
+      declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
 kiln test [MODULE...] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
       nothing new are not run again, unless --again says so. --only takes names such as FooTest, FooTest.saves or
@@ -105,7 +106,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, m.first().copied(), &how, opt.contains_key("vital"), out),
         ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, m.first().copied(), &how, held, out),
         ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),
-        ["lock", ref m @ ..] if m.len() < 2 => { let r = root()?; let _guard = alone(&r, out)?; let mut p = load(&r)?; let old = read_lock(&r)?.unwrap_or_default(); moving::check(&r, &old)?; let mut apps = known(&p, &old); if apps.is_empty() || !m.is_empty() || how.variant.is_some() { let (a, v) = choose(&p, m.first().copied(), &how)?; apps.insert((a, v.name)); } write_lock(&r, &mut p, &old, apps, &how, out).map(|_| ()) }
+        ["lock", ref m @ ..] if m.len() < 2 => { let r = root()?; let _guard = alone(&r, out)?; let mut p = load(&r)?; with_referenced_fixtures(&mut p); let old = read_lock(&r)?.unwrap_or_default(); moving::check(&r, &old)?; let mut apps = known(&p, &old); if apps.is_empty() || !m.is_empty() || how.variant.is_some() { let (a, v) = choose(&p, m.first().copied(), &how)?; apps.insert((a, v.name)); } write_lock(&r, &mut p, &old, apps, &how, out).map(|_| ()) }
         ["check"] => edit::check(&root()?, opt.contains_key("json"), out),
         ["show", ref m @ ..] if m.len() < 2 => edit::show(&root()?, m.first().copied(), opt.contains_key("json"), out),
         ["fmt", ref f @ ..] if !f.is_empty() => edit::fmt(f, opt.contains_key("check")),
@@ -119,11 +120,51 @@ fn root() -> Result<PathBuf, String> {
     d.ancestors().filter(|d| fs::read_to_string(d.join(kiln_xdl::project::FILE)).is_ok_and(|t| t.lines().any(|l| l.trim_start().starts_with("project")))).next().map(Path::to_path_buf).ok_or_else(|| format!("no project here: {} and the folders above have no kiln.xdl with a `project`", d.display()))
 }
 fn load(root: &Path) -> Result<kiln_xdl::project::Project, String> { edit::all(kiln_xdl::load(root, &[])) }
-/// Adds the tests of every module that has some, each as a module of its own.
+fn with_referenced_fixtures(p: &mut kiln_xdl::project::Project) {
+    let mut todo: Vec<String> = p.modules.iter().flat_map(|m| &m.dependencies)
+        .filter(|d| d.test_fixtures && matches!(d.scope, kiln_xdl::project::Scope::Main | kiln_xdl::project::Scope::Device))
+        .filter_map(|d| if let kiln_xdl::project::On::Module(n) = &d.on { Some(n.clone()) } else { None })
+        .collect();
+    let mut needed = BTreeSet::new();
+    while let Some(path) = todo.pop() {
+        if !needed.insert(path.clone()) { continue; }
+        if let Some(m) = p.module(&path) {
+            for d in &m.dependencies {
+                if d.scope == kiln_xdl::project::Scope::Fixtures && d.test_fixtures {
+                    if let kiln_xdl::project::On::Module(n) = &d.on { todo.push(n.clone()); }
+                }
+            }
+        }
+    }
+    let add: Vec<_> = p.modules.iter()
+        .filter(|m| !m.is_synthetic() && needed.contains(&m.path) && p.module(&format!("{}@testFixtures", m.path)).is_none())
+        .map(|m| m.test_fixtures())
+        .collect();
+    if !add.is_empty() { p.modules.extend(add); p.modules.sort_by(|a, b| a.path.cmp(&b.path)); }
+}
+/// Adds the tests and test fixtures of every module that has some, each as a module of its own.
 fn with_tests(p: &mut kiln_xdl::project::Project) {
-    if p.modules.iter().any(|m| m.tests.is_some()) { return; }
-    let has = |m: &&kiln_xdl::project::Module| fs::read_dir(p.root.join(&m.dir).join("src")).into_iter().flatten().flatten().any(|d| d.file_name().to_str().and_then(|n| n.strip_prefix("test")).is_some_and(|n| n != "Fixtures" && !n.starts_with(|c: char| c.is_ascii_lowercase())) && !files::list(&d.path(), &|n| n.ends_with(".kt") || n.ends_with(".java")).is_empty());
-    let l: Vec<_> = p.modules.iter().filter(|m| m.kind != kiln_xdl::project::ModuleKind::AndroidTest).filter(has).map(|m| m.unit_tests()).collect(); p.modules.extend(l); p.modules.sort_by(|a, b| a.path.cmp(&b.path));
+    let referenced: BTreeSet<String> = p.modules.iter().flat_map(|m| &m.dependencies)
+        .filter(|d| d.test_fixtures)
+        .filter_map(|d| if let kiln_xdl::project::On::Module(n) = &d.on { Some(n.clone()) } else { None })
+        .collect();
+    let has_fixtures_dir = |m: &kiln_xdl::project::Module| fs::read_dir(p.root.join(&m.dir).join("src")).into_iter().flatten().flatten().any(|d| {
+        d.file_name().to_str().and_then(|n| n.strip_prefix("testFixtures"))
+            .is_some_and(|n| n.is_empty() || !n.starts_with(|c: char| c.is_ascii_lowercase()))
+            && !files::list(&d.path(), &|_| true).is_empty()
+    });
+    let has_fixtures = |m: &&kiln_xdl::project::Module| {
+        if m.is_synthetic() || m.kind == kiln_xdl::project::ModuleKind::AndroidTest { return false; }
+        if p.module(&format!("{}@testFixtures", m.path)).is_some() { return false; }
+        if let Some(f) = &m.testing.fixtures { return f.enabled; }
+        referenced.contains(&m.path) || m.dependencies.iter().any(|d| d.scope == kiln_xdl::project::Scope::Fixtures) || has_fixtures_dir(m)
+    };
+    let fixtures: Vec<_> = p.modules.iter().filter(has_fixtures).map(|m| m.test_fixtures()).collect();
+    let has = |m: &&kiln_xdl::project::Module| !m.is_synthetic() && m.kind != kiln_xdl::project::ModuleKind::AndroidTest
+        && p.module(&format!("{}@test", m.path)).is_none()
+        && fs::read_dir(p.root.join(&m.dir).join("src")).into_iter().flatten().flatten().any(|d| d.file_name().to_str().and_then(|n| n.strip_prefix("test")).is_some_and(|n| n != "Fixtures" && !n.starts_with(|c: char| c.is_ascii_lowercase())) && !files::list(&d.path(), &|n| n.ends_with(".kt") || n.ends_with(".java")).is_empty());
+    let l: Vec<_> = p.modules.iter().filter(has).map(|m| m.unit_tests()).collect();
+    if !fixtures.is_empty() || !l.is_empty() { p.modules.extend(fixtures); p.modules.extend(l); p.modules.sort_by(|a, b| a.path.cmp(&b.path)); }
 }
 /// One command at a time may write to a project. Ends with the value or this process.
 fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
@@ -135,26 +176,31 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     bundle: bool }
 fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
     // Who once asked for the libraries of tests keeps getting them.
-    let plain = p.modules.iter().all(|m| m.tests.is_none()); if old.tests() { with_tests(p); }
+    let before: BTreeSet<String> = p.modules.iter().map(|m| m.path.clone()).collect();
+    if old.tests() { with_tests(p); }
     let t = std::time::Instant::now(); let store = files::Store::open(); let r = solve::open(p, &store, how.offline)?; let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let devices = apps.iter().filter(|pair| how.instrument.contains(*pair)
-        || instrument::in_lock(old, &pair.0, &pair.1)).cloned().collect();
-    let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } if plain { p.modules.retain(|m| m.tests.is_none()); }
+    let mut devices = instrument::locked_targets(old, p);
+    devices.extend(how.instrument.iter().cloned());
+    let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } p.modules.retain(|m| before.contains(&m.path));
     files::put(&root.join(lock::FILE), l.text().as_bytes())?; let (n, b) = r.requests(); if !how.json { out('o', &format!("wrote {} with {} libraries in {:.2} s ({n} requests, {:.1} MB)", lock::FILE, l.libraries.len(), t.elapsed().as_secs_f32(), b as f32 / 1e6)); } Ok(l)
 }
 fn read_lock(root: &Path) -> Result<Option<Lock>, String> { let f = root.join(lock::FILE); match fs::read_to_string(&f) { Ok(t) => Lock::parse(&t).map(Some), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(format!("{}: {e}", f.display())) } }
 /// `kiln.lock` as it must be for these build files and this variant. Kiln finds the libraries itself when it is not so.
 fn locked(root: &Path, p: &mut kiln_xdl::project::Project, app: &str, v: &str, how: &How, out: &Out) -> Result<Lock, String> {
     let old = read_lock(root)?; moving::check(root, old.as_ref().unwrap_or(&Lock::default()))?; let me = (app.to_string(), v.to_string());
-    let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p) { Some(w) => w, None if !how.instrument.is_empty() && !instrument::in_lock(l, app, v) => {
+    let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p) { Some(w) => w, None if !how.instrument.is_empty() => {
+        if instrument::in_lock(p, l, app, v) { return Ok(old.unwrap()); }
         if how.locked { return Err("kiln.lock has no device tests for this variant. Run kiln device-test --assemble-only first".into()); }
         format!("it has no device tests for {app} {v}")
     }, None if l.apps().contains(&me) => return Ok(old.unwrap()), None => format!("it does not know {app} {v}") } };
     if how.locked { return Err(format!("{} does not fit the build files: {why}. With --locked Kiln leaves it as it is: run `kiln lock` and add the file to your change", lock::FILE)); }
-    if !how.json { out('o', &format!("{}: {why}; looking for the libraries", lock::FILE)); } let old = old.unwrap_or_default(); write_lock(root, p, &old, known(p, &old).into_iter().chain([me]).collect(), how, out)
+    if !how.json { out('o', &format!("{}: {why}; looking for the libraries", lock::FILE)); } let old = old.unwrap_or_default();
+    let mut all_apps = known(p, &old);
+    if p.module(app).is_some_and(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication) { all_apps.insert(me); }
+    write_lock(root, p, &old, all_apps, how, out)
 }
 /// The variants a lock was made for, without those that the build files do not have any more.
-fn known(p: &kiln_xdl::project::Project, l: &Lock) -> BTreeSet<(String, String)> { l.apps().into_iter().filter(|(a, v)| p.module(a).is_some_and(|m| m.variants().iter().any(|x| x.name == *v))).collect() }
+fn known(p: &kiln_xdl::project::Project, l: &Lock) -> BTreeSet<(String, String)> { l.apps().into_iter().filter(|(a, v)| p.module(a).is_some_and(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication && m.variants().iter().any(|x| x.name == *v))).collect() }
 /// The application and the variant that a command is about.
 fn choose(p: &kiln_xdl::project::Project, module: Option<&str>, how: &How) -> Result<(String, kiln_xdl::project::Variant), String> {
     let all = solve::apps(p); let app = match (module, &all[..]) { (Some(m), _) => m.to_string(), (None, [x]) => x.to_string(), (None, l) if l.contains(&":app") => ":app".into(), (None, []) => return Err("this project has no application".into()), _ => return Err(format!("which application? There are: {}", all.join(", "))) }; let m = p.module(&app).ok_or_else(|| format!("there is no module {app}"))?;
@@ -163,7 +209,7 @@ fn choose(p: &kiln_xdl::project::Project, module: Option<&str>, how: &How) -> Re
 fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
     // Two builds must not write the same files. The lock ends with this function or this process.
-    let _guard = alone(root, out)?; let mut p = load(root)?; let (app, v) = choose(&p, module, how)?; let l = locked(root, &mut p, &app, &v.name, how, out)?;
+    let _guard = alone(root, out)?; let mut p = load(root)?; with_referenced_fixtures(&mut p); let (app, v) = choose(&p, module, how)?; let l = locked(root, &mut p, &app, &v.name, how, out)?;
     let notes = moving::warnings(&p, &l, &v.name)?; let e = engine(p, l, v, &app, held)?; e.notes.lock().unwrap().extend(notes);
     let min = e.min_sdk(e.module(&app)?);
     let unsigned = e.unsigned(e.module(&app)?);
@@ -266,5 +312,48 @@ mod tests {
         let t = |m: &str| Problem::of(Path::new("/p"), m).to_string();
         assert_eq!(t("file:///p/a/B.kt:59:38 Type: wrong"), "a/B.kt:59:38: Type: wrong"); assert_eq!(t("file:///p/a/B.java:7 no"), "a/B.java:7: no"); assert_eq!(t("file:///q/B.kt no"), "/q/B.kt: no"); assert_eq!(t("something else"), "something else");
         let p = Problem::all(Path::new("/p"), "a/kiln.xdl:5:3: no such word\n  fix: write it\nmore"); assert_eq!((p.len(), p[0].line, p[0].fix.as_deref(), p[1].text.as_str()), (2, Some(5), Some("write it"), "more"));
+    }
+    #[test]
+    fn referenced_fixtures_walk_transitively_and_preserve_tests() {
+        let root = std::env::temp_dir().join(format!("kiln-main-tf-{}", files::unique()));
+        let write = |f: &str, text: &str| files::write(&root.join(f), text.as_bytes()).unwrap();
+        write("kiln.xdl", "project {\n  name \"tf\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        write("core/kiln.xdl", "jvmLibrary { java 17, testing { fixtures {} } }\n");
+        write("mid/kiln.xdl", "jvmLibrary {\n  java 17\n  testing { fixtures {} }\n  testDependencies { fixtures { api [{ testFixtures :projects.core }] } }\n}\n");
+        write("app/kiln.xdl", "jvmLibrary {\n  java 17\n  dependencies { implementation [{ testFixtures :projects.mid }] }\n}\n");
+        write("app/src/test/java/AppTest.java", "public class AppTest {}\n");
+        write("other/kiln.xdl", "jvmLibrary { java 17, testing { fixtures {} } }\n");
+
+        let mut p = kiln_xdl::load(&root, &[]).unwrap();
+        with_referenced_fixtures(&mut p);
+        fn paths(p: &kiln_xdl::project::Project) -> Vec<&str> { p.modules.iter().map(|m| m.path.as_str()).collect() }
+        // Transitive closure adds both :mid@testFixtures and :core@testFixtures, but not unrelated :other@testFixtures or @test.
+        assert_eq!(paths(&p), [":app", ":core", ":core@testFixtures", ":mid", ":mid@testFixtures", ":other"]);
+
+        // Calling with_tests afterwards still adds :app@test and :other@testFixtures without duplicating existing fixtures.
+        let before: BTreeSet<String> = p.modules.iter().map(|m| m.path.clone()).collect();
+        with_tests(&mut p);
+        assert_eq!(paths(&p), [":app", ":app@test", ":core", ":core@testFixtures", ":mid", ":mid@testFixtures", ":other", ":other@testFixtures"]);
+
+        // Lock recorded with tests + fixtures stays fresh for both build (with referenced fixtures) and test runs.
+        let mut l = Lock::default();
+        l.note(&p);
+        assert!(l.tests());
+        assert_eq!(l.stale(&p), None);
+
+        // Restoring `before` (as write_lock does during build/lock) keeps referenced fixtures and drops test-only modules.
+        p.modules.retain(|m| before.contains(&m.path));
+        assert_eq!(paths(&p), [":app", ":core", ":core@testFixtures", ":mid", ":mid@testFixtures", ":other"]);
+        assert_eq!(l.stale(&p), None);
+
+        // A lock recorded WITHOUT tests does not claim `tests()` just because it has referenced `@testFixtures`.
+        let mut build_only = Lock::default();
+        build_only.note(&p);
+        assert!(!build_only.tests());
+        assert_eq!(build_only.stale(&p), None);
+        with_tests(&mut p);
+        assert!(build_only.stale(&p).unwrap().contains("no libraries for tests"));
+
+        files::remove(&root).unwrap();
     }
 }

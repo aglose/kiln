@@ -16,6 +16,8 @@ public final class Tests {
     static final PrintStream OUT = System.out, ERR = System.err;
     static Writer to;
     static Set<String> skippedClasses;
+    static List<Pattern> includeTests, excludeTests;
+    static List<String> includeTags, excludeTags, includeCategories, excludeCategories;
     record Case(String cls, String name, String how, long ms, String message, String trace) { }
 
     interface Framework { void execute(List<String> classes, List<Pattern> only, Path xml) throws Exception; }
@@ -33,6 +35,12 @@ public final class Tests {
         var watch = new Thread(() -> { try { while (end.read() >= 0) { } } catch (IOException e) { } Runtime.getRuntime().halt(3); }, "kiln"); watch.setDaemon(true); watch.start();
         to = Files.newBufferedWriter(Path.of(in.get("out").get(0)), StandardOpenOption.CREATE, StandardOpenOption.APPEND); var xml = Path.of(in.get("xml").get(0)); var only = in.getOrDefault("only", List.of()).stream().map(Tests::pattern).toList();
         skippedClasses = new HashSet<>(in.getOrDefault("skip", List.of()));
+        includeTests = in.getOrDefault("includeTest", List.of()).stream().map(Tests::pattern).toList();
+        excludeTests = in.getOrDefault("excludeTest", List.of()).stream().map(Tests::pattern).toList();
+        includeTags = in.getOrDefault("includeTag", List.of());
+        excludeTags = in.getOrDefault("excludeTag", List.of());
+        includeCategories = in.getOrDefault("includeCategory", List.of());
+        excludeCategories = in.getOrDefault("excludeCategory", List.of());
         framework.execute(in.getOrDefault("class", List.of()), only, xml);
         to.close();
     }
@@ -42,6 +50,29 @@ public final class Tests {
         var b = new StringBuilder(!p.isEmpty() && Character.isUpperCase(p.charAt(0)) ? "(?:.*\\.)?" : ""); var parts = p.split("\\*", -1);
         for (int i = 0; i < parts.length; i++) b.append(i > 0 ? ".*" : "").append(Pattern.quote(parts[i]));
         return Pattern.compile(b.toString());
+    }
+
+    static boolean matches(List<Pattern> patterns, String cls, String method) {
+        String base = method;
+        int b = method.indexOf('[');
+        if (b > 0) base = method.substring(0, b);
+        String dotted = cls.indexOf('$') >= 0 ? cls.replace('$', '.') : null;
+        for (var p : patterns) {
+            if (p.matcher(cls).matches()) return true;
+            if (!method.isEmpty() && (p.matcher(cls + "." + method).matches() || !base.equals(method) && p.matcher(cls + "." + base).matches())) return true;
+            if (dotted != null) {
+                if (p.matcher(dotted).matches()) return true;
+                if (!method.isEmpty() && (p.matcher(dotted + "." + method).matches() || !base.equals(method) && p.matcher(dotted + "." + base).matches())) return true;
+            }
+        }
+        return false;
+    }
+
+    static boolean nameAllowed(List<Pattern> only, String cls, String method) {
+        if (!includeTests.isEmpty() && !matches(includeTests, cls, method)) return false;
+        if (!excludeTests.isEmpty() && matches(excludeTests, cls, method)) return false;
+        if (!only.isEmpty() && !matches(only, cls, method)) return false;
+        return true;
     }
 
     static synchronized void add(List<Case> cases, Case c) { cases.add(c); say("test", c.cls, c.name, c.how, "" + c.ms, c.message, c.trace); }

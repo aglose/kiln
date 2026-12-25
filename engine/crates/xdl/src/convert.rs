@@ -83,7 +83,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         if p.starts_with("org.gradle.") {
             return matches!(name.as_str(), "HelpTasksPlugin" | "SoftwareReportingTasksPlugin" | "BuildInitPlugin" | "WrapperPlugin"
                 | "LifecycleBasePlugin" | "BasePlugin" | "JvmEcosystemPlugin" | "ReportingBasePlugin" | "JvmToolchainsPlugin"
-                | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin");
+                | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin" | "JavaTestFixturesPlugin");
         }
         if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin") { return true; }
         PLUGINS.iter().any(|x| x.0 == name)
@@ -381,6 +381,10 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
     };
     let (scope, only) = if let Some(r) = rest.strip_prefix("AndroidTest") {
         ("testDependencies.device", r)
+    } else if let Some(r) = rest.strip_prefix("TestFixtures") {
+        ("testDependencies.fixtures", r)
+    } else if let Some(r) = rest.strip_suffix("TestFixtures") {
+        ("testDependencies.fixtures", r)
     } else if let Some(r) = rest.strip_prefix("Test") {
         ("testDependencies.unit", r)
     } else {
@@ -412,6 +416,19 @@ pub(crate) fn internal(configuration: &str) -> bool {
 fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
     for (n, c) in all.as_object().into_iter().flatten() {
         let (ty, value) = (text(c, "type").unwrap_or_default(), c["value"].as_str());
+        if ty == "String" && c["from"].is_null() && value.is_none() {
+            let git = match (c["git"].as_str(), &c["short"]) {
+                (Some("branch"), Json::Null) => Some("{ git :branch }".to_string()),
+                (Some("revision"), Json::Null) => Some("{ git :revision }".to_string()),
+                (Some("revision"), n) => n.as_u64().filter(|n| (4..=40).contains(n))
+                    .map(|n| format!("{{ git :revision, short {n} }}")),
+                _ => None,
+            };
+            if let Some(expr) = git {
+                f.push(Fact::one(format!("{at}buildConfig[{n}]"), expr));
+                continue;
+            }
+        }
         let plain = value.and_then(|v| match ty.as_str() {
             "String" | "java.lang.String" => v.strip_prefix('"')?.strip_suffix('"').filter(|s| !s.contains(['"', '\\'])).map(quote),
             "boolean" => matches!(v, "true" | "false").then(|| v.to_string()),
@@ -512,9 +529,19 @@ impl Names<'_> {
     }
 
     fn dependency(&self, d: &Json) -> Result<String, String> {
+        let fixtures = d["testFixtures"] == true;
         if let Some(m) = text(d, "module") {
             if !self.dirs.contains_key(m.as_str()) { return Err(format!("no module {m}")); }
             let name = format!(":projects{}", m.replace(':', "."));
+            if fixtures {
+                let mut options = vec![];
+                if d["transitive"] == false { options.push("transitive false".to_string()); }
+                else {
+                    let exclude: Vec<_> = list(d, "exclude").filter_map(Json::as_str).map(quote).collect();
+                    if !exclude.is_empty() { options.push(format!("exclude [{}]", exclude.join(", "))); }
+                }
+                return Ok(if options.is_empty() { format!("{{ testFixtures {name} }}") } else { format!("{{ testFixtures {name}, {} }}", options.join(", ")) });
+            }
             return Ok(if d["transitive"] == false { format!("{{ library {name}, transitive false }}") } else { name });
         }
         if d.get("files").is_some() {
@@ -530,6 +557,9 @@ impl Names<'_> {
         let mut options = vec![];
         if !transitive { options.push("transitive false".to_string()); }
         else if !exclude.is_empty() { options.push(format!("exclude [{}]", exclude.join(", "))); }
+        if fixtures {
+            return Ok(if options.is_empty() { format!("{{ testFixtures {lib} }}") } else { format!("{{ testFixtures {lib}, {} }}", options.join(", ")) });
+        }
         for key in ["artifactType", "classifier"] {
             if let Some(value) = text(d, key) { options.push(format!("{key} {}", quote(&value))); }
         }
@@ -622,7 +652,7 @@ impl Names<'_> {
 
         // Tests and lint.
         let t = &a["tests"];
-        if kind == "androidApplication" {
+        if matches!(kind.as_str(), "androidApplication" | "androidLibrary" | "androidTest") {
             f.extend(quoted(t, "testApplicationId").map(|v| Fact::one("testing.device.applicationId", v)));
             f.extend(quoted(t, "testNamespace").map(|v| Fact::one("testing.device.namespace", v)));
             text_map("testing.device.runnerArguments", &t["runnerArguments"], &mut f);
@@ -641,8 +671,14 @@ impl Names<'_> {
             }
         }
         if m["separateTestKsp"] == true { f.push(Fact::one("testing.unit.separateKsp", "true")); }
-        for field in ["includeClasses", "excludeClasses"] {
+        for field in ["includeClasses", "excludeClasses", "includeTests", "excludeTests", "includeTags", "excludeTags", "includeCategories", "excludeCategories"] {
             f.extend(list(run, field).filter_map(Json::as_str).map(|x| Fact::of(format!("testing.unit.{field}"), quote(x))));
+        }
+        if m["testFixtures"] == true {
+            f.push(Fact::one("testing.fixtures", "{}"));
+            if m["testFixturesResources"] == true {
+                f.push(Fact::one("testing.fixtures.androidResources", "true"));
+            }
         }
         if let Some(n) = run["forkEvery"].as_u64().filter(|n| *n > 0) { f.push(Fact::one("testing.unit.forkEvery", n.to_string())); }
         if run["platform"] == true { f.push(Fact::one("testing.unit.junitPlatform", "true")); }
@@ -710,24 +746,53 @@ impl Names<'_> {
                 }
             }
         }
+        if a.is_object() {
+            for copy in list(m, "generatedAssets") {
+                let Some(name) = text(copy, "name") else { continue };
+                let sources: Vec<String> = list(copy, "from").filter_map(Json::as_str).map(|p| quote(&in_module(p))).collect();
+                let mut parts = vec![format!("from [{}]", sources.join(", "))];
+                if let Some(into) = text(copy, "into").filter(|s| !s.is_empty()) {
+                    parts.push(format!("into {}", quote(&into)));
+                }
+                let include: Vec<String> = list(copy, "include").filter_map(Json::as_str).map(quote).collect();
+                if !include.is_empty() {
+                    parts.push(format!("include [{}]", include.join(", ")));
+                }
+                let exclude: Vec<String> = list(copy, "exclude").filter_map(Json::as_str).map(quote).collect();
+                if !exclude.is_empty() {
+                    parts.push(format!("exclude [{}]", exclude.join(", ")));
+                }
+                if copy["flatten"] == true {
+                    parts.push("flatten true".into());
+                }
+                f.push(Fact::one(format!("generatedAssets[{}]", key(&name)), format!("{{ {} }}", parts.join(", "))));
+            }
+        }
 
         // Flavors and build types.
+        let debug_aliases: BTreeSet<&str> = list(a, "standardDebugAliases").filter_map(Json::as_str).collect();
+        let signing_name = |s: String| if a["standardDebugCredentials"] == true && debug_aliases.contains(s.as_str()) { "debug".into() } else { s };
         let (mut flavors, mut types) = (vec![], vec![]);
         for x in list(a, "flavors") {
             let name = text(x, "name").unwrap_or_default();
             let at = |p: &str| format!("flavors[{name}].{p}");
-            if kind == "androidApplication" {
+            if matches!(kind.as_str(), "androidApplication" | "androidLibrary" | "androidTest") {
                 text_map(&at("runnerArguments"), &x["runnerArguments"], &mut f);
-                for field in ["applicationId", "versionName", "testApplicationId", "testRunner"] {
+                for field in ["testApplicationId", "testRunner"] {
                     f.extend(quoted(x, field).map(|v| Fact::one(at(field), v)));
                 }
-                for field in ["versionCode", "targetSdk"] {
-                    f.extend(number(x, field).map(|v| Fact::one(at(field), v)));
-                }
-                if let Some(s) = text(x, "signing") {
+            }
+            if matches!(kind.as_str(), "androidApplication" | "androidTest") {
+                f.extend(quoted(x, "applicationId").map(|v| Fact::one(at("applicationId"), v)));
+                f.extend(number(x, "targetSdk").map(|v| Fact::one(at("targetSdk"), v)));
+                if let Some(s) = text(x, "signing").map(&signing_name) {
                     f.push(Fact::one(at("signing"), format!(":{s}")));
                     if s != "debug" { keys.insert(s); }
                 }
+            }
+            if kind == "androidApplication" {
+                f.extend(quoted(x, "versionName").map(|v| Fact::one(at("versionName"), v)));
+                f.extend(number(x, "versionCode").map(|v| Fact::one(at("versionCode"), v)));
             }
             f.extend(text(x, "dimension").map(|d| Fact::one(at("dimension"), format!(":{d}"))));
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
@@ -754,8 +819,10 @@ impl Names<'_> {
             if kind == "androidApplication" {
                 f.extend(quoted(x, "debugSymbolLevel").map(|v| Fact::one(at("debugSymbolLevel"), v)));
             }
-            if x["debuggable"] != (name == "debug") {
-                f.push(Fact::one(at("debuggable"), x["debuggable"].to_string()));
+            if let Some(debuggable) = x["debuggable"].as_bool() {
+                if debuggable != (name == "debug") {
+                    f.push(Fact::one(at("debuggable"), debuggable.to_string()));
+                }
             }
             if x["minify"] == true {
                 f.push(Fact::one(at("minify"), "true"));
@@ -774,11 +841,13 @@ impl Names<'_> {
             if !fallbacks.is_empty() {
                 f.push(Fact::one(at("fallbacks"), format!("[{}]", fallbacks.join(", "))));
             }
-            if kind == "androidApplication" {
+            if matches!(kind.as_str(), "androidApplication" | "androidTest") {
                 if x["unsigned"] == true {
                     f.push(Fact::one(at("unsigned"), "true"));
                 }
-                if let Some(s) = text(x, "signing").filter(|s| s != "debug" || name != "debug") {
+                // An explicit debug key also takes precedence over any flavor key.
+                if let Some(s) = text(x, "signing").map(&signing_name).filter(|s| s != "debug" || name != "debug"
+                    || list(a, "flavors").any(|fl| fl["signing"].is_string())) {
                     f.push(Fact::one(at("signing"), format!(":{s}")));
                     if s != "debug" { keys.insert(s); }
                 }
@@ -788,6 +857,15 @@ impl Names<'_> {
             }
         }
 
+        if matches!(kind.as_str(), "androidApplication" | "androidTest") && a["standardDebugCredentials"] == true {
+            use std::path::{Component, Path};
+            let local = |file: &&str| Path::new(self.root).is_absolute() &&
+                Path::new(file).strip_prefix(self.root).is_ok_and(|path| path.file_name().is_some()
+                    && path.components().all(|c| matches!(c, Component::Normal(_))));
+            if let Some(file) = a["keys"]["debug"].as_str().filter(local) {
+                f.push(Fact::one("debugKeystore", quote(&in_module(file))));
+            }
+        }
         for s in keys {
             let var = |what: &str| format!("{{ env {} }}", quote(&format!("{}_{what}", s.to_uppercase())));
             let store = text(&a["keys"], &s).map_or_else(|| var("STORE_FILE"), |p| quote(&in_module(&p)));
@@ -813,8 +891,6 @@ impl Names<'_> {
                         let paths = files.iter().map(|p| quote(p)).collect::<Vec<_>>().join(", ");
                         f.push(Fact::of("testing.device.helpers", format!("{{ files [{paths}] }}")));
                     } else if !lib.is_empty() {
-                        // Keep unsupported dependencies visible. The import check reports
-                        // them and device-test refuses to run without those helpers.
                         f.push(Fact::of("testing.device.helpers", self.library(&lib)));
                     } else if let Some(module) = text(d, "module") {
                         if !self.dirs.contains_key(module.as_str()) { return Err(format!("{path}, androidTestUtil: no module {module}")); }
@@ -845,6 +921,10 @@ impl Names<'_> {
                     }
                 } else if lib == format!("org.jetbrains.kotlin:kotlin-stdlib:{kotlin}") && c == "api" {
                     // Its Gradle plugin adds it, and so does Kiln.
+                } else if m["testFixtures"] == true && d["module"].as_str() == Some(path.as_str())
+                    && (c == "testFixturesApi" && d["testFixtures"] != true
+                        || matches!(c.as_str(), "testImplementation" | "androidTestImplementation") && d["testFixtures"] == true) {
+                    // Gradle's test-fixtures plugin wires main -> testFixtures and testFixtures -> tests implicitly.
                 } else {
                     if lib.starts_with("com.google.protobuf:") {
                         lite |= lib.contains("lite");
@@ -857,6 +937,14 @@ impl Names<'_> {
                         None => note(format!("the configuration {c} is not known: {value}")),
                     }
                 }
+            }
+        }
+
+        // Standalone androidTest modules may declare targetProjectPath without a testedApks configuration.
+        if kind == "androidTest" && !f.iter().any(|x| x.path == "app") {
+            if let Some(target) = text(a, "targetProjectPath") {
+                if !self.dirs.contains_key(target.as_str()) { return Err(format!("{path}, targetProjectPath: no module {target}")); }
+                f.push(Fact::one("app", format!(":projects{}", target.replace(':', "."))));
             }
         }
 

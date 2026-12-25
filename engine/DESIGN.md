@@ -86,7 +86,7 @@ When a library publishes several files, `{ library "sample:bridge:1", artifactTy
 
 Both `only` and `except` accept a group, `group:name` or `group:name:version`. A star matches any text in its part. Import translates simple filters and common Gradle regular expressions for prefixes, subgroups and suffixes. For an expression it cannot translate, it reports the gap and limits the repository to the coordinates observed there.
 
-Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "sdk-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
+Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "[module]-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. The folder must contain `[revision]` and may use `[module]` for the module name. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
 
 Kiln resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Rules that a Gradle script would write by hand are two lists in the root file:
 
@@ -127,6 +127,7 @@ androidLibrary {
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
 - The importer preserves non-default Kotlin module names with `kotlin { moduleName "root:name" }`. Kotlin and KSP both receive that name.
+- `buildConfig [BRANCH: { git :branch }, COMMIT: { git :revision, short 8 }]` reads Git at the project root on each build. Detached checkouts report `HEAD` for the branch. The revision uses Git's unique abbreviation with a minimum length of 4 to 40 characters. Omit `short` for the full commit ID. Missing Git or an unreadable HEAD stops generation. The importer recognizes direct Kotlin string mappings from simple Git value sources in the included `plugins` build and compares each value with Gradle.
 
 ## For agents, and for people in a hurry
 
@@ -166,6 +167,18 @@ What Kiln cannot remove is the Kotlin compiler's own work.
 **Kotlin and Java modules.** While it compiles, the Kotlin compiler reports every name it looks up, found or not. Kiln keeps them, as hashes. When a module's classes change, Kotlin's own comparison says which names changed, including members of subclasses. A module above runs only if it looked up one of them. This is the test Kotlin's incremental compiler makes after it has been started for a module; Kiln makes it before.
 
 **Code generators** (KSP, Dagger, Hilt's component). They also see things nobody looks up by name: annotations, constructors, the types of members, one class after another. So Kiln hashes what is visible of each class, annotations included, and walks from the classes a module uses along their declarations. The generator runs if the walk meets a changed class, or a name made from one (`Repo_Factory`). For generators that Kiln does not know, any change below is reason enough.
+
+For KSP, Kiln records the providers the worker actually loaded. When every provider is recognized as declaration-based, a change inside a Kotlin block body or a simple single-line expression with a written return type can leave the generated files in place. Inferred expression types, annotations and Java files count in full. A project processor or an unknown provider can read the source text, so even a block edit runs it again. Kotlin still receives the complete source changes, including inline bodies, and runs Metro when configured.
+
+Kiln keeps one previous set of KSP outputs per module for undo. It checks the files against their saved hashes and only restores them when the full source and schema inputs, ordered class path, processors, tools and options match. A miss runs all processors in a fresh output directory. Partial results from a failed or interrupted run are discarded.
+
+To measure this on a generated Room and Metro app, put the release `kiln` on `PATH` and run these commands from `engine/` with JDK 21 and Android SDK 36. Use the first command on both binaries. The other two check the new step decisions, damaged outputs and a custom processor that reads source text. Each run compares generated sources, classes and the unsigned APK with clean builds.
+
+```sh
+python3 tests/ksp_edits.py --files 300 --rounds 3
+python3 tests/ksp_edits.py --files 6 --rounds 1 --check-steps
+python3 tests/ksp_edits.py --files 6 --custom
+```
 
 A snapshot file is named after its content, because Kotlin remembers such files by name.
 
@@ -286,6 +299,8 @@ buildTypes [
 ```
 
 An explicit build type key takes precedence over a flavor key. If neither supplies one, `unsigned true` on the build type leaves the APK or bundle unsigned for external signing. Imports preserve this setting when Gradle has no key. Older files without a signing choice still use the debug key. Installation and device tests require signed APKs.
+
+Use `debugKeystore "signature/debug.keystore"` in the application to choose an existing store relative to the module for every variant that uses `:debug`. It must use Android's standard debug alias and passwords. Kiln stops if the file is missing. The importer preserves project-local debug stores after checking the credentials in Gradle. For other credentials, supply the full `debug` entry in `signing` with environment or property references.
 
 For an APK with `minSdk` 21 through 23, Kiln signs with v1 and v2 using the SDK's [apksigner](https://developer.android.com/tools/apksigner). APKs with JCEKS keys also use this tool. Choose `androidBuildTools "36.0.0"` in `tools` to match the tested version. Kiln passes the two single-line passwords on standard input. Signing takes place in a temporary folder beside the APK. A failed signing step leaves the previous APK in place. For app bundles signed with an RSA key in JCEKS, a separate JDK process signs the JAR signature file. It receives passwords through a private pipe and returns the signature and certificate chain. Kiln packages these with the same reproducible ZIP metadata it uses for JKS and PKCS12.
 

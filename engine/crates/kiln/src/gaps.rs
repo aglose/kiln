@@ -1,9 +1,9 @@
 //! Where Kiln would build something else than Gradle, as far as Gradle's own model shows it.
 //!
 //! Kiln does not have a word for everything Android's plugin can do. That is no harm as long as nobody finds out from a wrong app: `kiln import` lists every such place.
-use crate::{compile::java_text, files, lock::Lock};
+use crate::{compile::constant, files, lock::Lock};
 use kiln_xdl::convert::NATIVE;
-use kiln_xdl::project::{ConstantValue, Features, KeepRules, Module, ModuleKind, On, Project, Variant};
+use kiln_xdl::project::{Features, KeepRules, Module, ModuleKind, On, Project, Variant};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
@@ -82,16 +82,15 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     }
     let mut jars = CompilerJars { lock, known: BTreeMap::new(), cache: files::Store::open().gradle };
     let (unknown, mut advice) = root_plugins(model);
-    // These dependencies are only installed by device-test. Keep their exact
-    // declarations and block that command until we can install them.
-    if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| !matches!(h, On::File(_)))) {
-        advice.push("androidTestUtil declares Maven or project helpers. Keep Gradle for device tests in those modules.");
+    // Android Test Orchestrator requires per-test orchestration that Kiln does not run yet.
+    if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if l.group == "androidx.test" && l.name == "orchestrator"))) {
+        advice.push("androidTestUtil declares Android Test Orchestrator. Keep Gradle for Orchestrator-managed device tests.");
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or(""); for u in unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
-        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); if m.kind != ModuleKind::AndroidTest { module(x, m, p, root, &mut l); } out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
+        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l); out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
         if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && m.kind == ModuleKind::AndroidApplication) {
             out.push(format!("Kiln follows version {plugin} of the Android plugin, and the project uses {v}"));
@@ -100,6 +99,18 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); (out, advice)
 }
 fn words(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
+fn generated_asset_dir_covered(x: &Value, m: &Module, d: &Path) -> bool {
+    let Some(a) = &m.android else { return false };
+    let Some(name) = x["variant"].as_str() else { return false };
+    let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { return false };
+    let ours = a.generated_assets_for(&v);
+    let target = crate::files::plain(d);
+    x["generatedAssets"].as_array().into_iter().flatten().any(|entry| {
+        entry["dest"].as_str().is_some_and(|dest| crate::files::plain(Path::new(dest)) == target)
+            && entry["name"].as_str().is_some_and(|n| ours.contains_key(n))
+    })
+}
+
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     let generated = base.join("build/generated");
     d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
@@ -107,14 +118,22 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
         || d.starts_with(generated.join("ksp")) && x["processors"].as_array().is_some_and(|l| !l.is_empty())
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
         || d.starts_with(generated.join("res/google-services")) && m.features.google_services
+        || generated_asset_dir_covered(x, m, d)
 }
 
-fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
+/// `user_home` is the Java `user.home` that Gradle reported. It may differ from `$HOME`.
+fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Path>, out: &mut Vec<String>) {
     let (a, e) = (&x["android"], &x["effective"]);
     // Folders with sources in places Kiln does not look at.
-    let base = Path::new(root).join(&m.dir); let all: Vec<&str> = if m.android.is_some() { words(&e["sets"]) } else { vec!["main"] }; let sets = if m.android.is_some() { &a["sourceSets"] } else { &x["sourceSets"] };
+    let base = Path::new(root).join(&m.dir);
+    let mut all: Vec<String> = if m.android.is_some() { words(&e["sets"]).into_iter().map(String::from).collect() } else { vec!["main".into()] };
+    if x["testFixtures"] == true {
+        let tf_sets: Vec<String> = all.iter().enumerate().map(|(i, s)| if i == 0 { "testFixtures".into() } else { format!("testFixtures{}", kiln_xdl::project::upper(s)) }).collect();
+        all.extend(tf_sets);
+    }
+    let sets = if m.android.is_some() { &a["sourceSets"] } else { &x["sourceSets"] };
     let mut odd = BTreeSet::new();
-    for s in &all { for (kind, dirs) in sets[*s].as_object().into_iter().flatten() {
+    for s in &all { for (kind, dirs) in sets[s.as_str()].as_object().into_iter().flatten() {
         if kind == "manifest" { if let Some(f) = dirs.as_str().filter(|f| Path::new(f).is_file() && Path::new(f) != base.join("src").join(s).join("AndroidManifest.xml")) { odd.insert(f.to_string()); } continue; }
         let usual: Vec<_> = match kind.as_str() { "jni" => vec!["jniLibs"], "java" | "kotlin" => vec!["java", "kotlin"], k => vec![k] }.iter().map(|k| base.join("src").join(s).join(k)).collect();
         for d in words(dirs) { let d = Path::new(d); let k = match kind.as_str() { "jni" => "jniLibs", "java" => "kotlin", k => k }; if m.sources.iter().filter(|x| x.0 == *s).flat_map(|x| &x.1).any(|x| x.0 == k && crate::files::plain(&base.join(&x.1)) == crate::files::plain(d)) { continue; } // Kiln runs protoc itself.
@@ -173,24 +192,47 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
     same("minSdk", number(&e["minSdk"]), Some(flavors.iter().find_map(|f| f.min_sdk).unwrap_or(k.min_sdk).to_string()));
-    if m.kind == ModuleKind::AndroidApplication {
+    if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) {
         same("targetSdk", number(&e["targetSdk"]), k.target_for(&v).map(|n| n.to_string()));
         if let Ok((id, code, ver)) = k.identity(&v, o) {
             same("applicationId", text(&e["applicationId"]), Some(id));
-            same("versionName", text(&e["versionName"]), ver);
-            same("versionCode", number(&e["versionCode"]), code.map(|n| n.to_string()));
+            if m.kind == ModuleKind::AndroidApplication {
+                same("versionName", text(&e["versionName"]), ver);
+                same("versionCode", number(&e["versionCode"]), code.map(|n| n.to_string()));
+            }
         } else { out.push("cannot read the application version".into()); }
         if let Some(f) = e["signing"]["file"].as_str() {
-            let key = k.signing_for(&v).unwrap_or("debug"); let own = k.signing.iter().find(|s| s.name == key).and_then(|s| o.text(&s.store_file).ok()).map(|s| base.join(s));
-            if own.as_deref().map_or(!f.ends_with(".android/debug.keystore"), |s| s != Path::new(f)) { out.push(format!("Gradle signs with {}, and the build files do not", f.strip_prefix(root).unwrap_or(f))); }
+            let key = k.signing_for(&v);
+            let explicit = k.signing.iter().find(|s| Some(s.name.as_str()) == key);
+            let actual = files::plain(Path::new(f));
+            let matches = match explicit {
+                Some(s) => o.text(&s.store_file).ok().map(|s| files::plain(&base.join(s))).as_deref() == Some(actual.as_path()),
+                None if key == Some("debug") => match &k.debug_keystore {
+                    Some(file) if a["standardDebugCredentials"] == true => files::plain(&base.join(file)) == actual,
+                    None if a["standardDebugCredentials"] != false => kiln_android::sign::is_default_debug_keystore(&actual, user_home),
+                    _ => false,
+                },
+                None => false,
+            };
+            if !matches {
+                out.push(format!("Gradle signs with {}, and the build files do not", f.strip_prefix(root).unwrap_or(f)));
+            }
         }
     }
     // Names only: a value may be a secret.
     if a["features"]["buildConfig"] == true {
-        let mut mine: BTreeMap<&str, (String, String)> = BTreeMap::new(); let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(bt.into_iter().flat_map(|b| &b.build_config));
-        for c in k.build_config.iter().flatten().chain(more) { let v = match &c.value { ConstantValue::Java(j) => j.clone(), ConstantValue::Plain(g) => { let t = o.text(g).unwrap_or_default(); if c.java_type == "String" { java_text(&t) } else { t } } }; mine.insert(&c.name, (c.java_type.clone(), v)); }
-        let theirs: BTreeMap<&str, (String, String)> = e["buildConfigFields"].as_object().into_iter().flatten().map(|(n, f)| (n.as_str(), (f[0].as_str().unwrap_or("").into(), f[1].as_str().unwrap_or("").into()))).collect();
-        let odd: BTreeSet<&str> = mine.keys().chain(theirs.keys()).copied().filter(|n| mine.get(n) != theirs.get(n)).collect(); if !odd.is_empty() { out.push(format!("these fields of BuildConfig are not the same in Gradle and in the build files: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
+        let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(bt.into_iter().flat_map(|b| &b.build_config));
+        let mine: BTreeMap<_, _> = k.build_config.iter().flatten().chain(more).map(|c| (c.name.as_str(), c)).collect();
+        let theirs = &e["buildConfigFields"];
+        let mut odd: BTreeSet<&str> = theirs.as_object().into_iter().flatten().map(|(n, _)| n.as_str())
+            .filter(|n| !mine.contains_key(n)).collect();
+        for (name, c) in mine {
+            let expected = &theirs[name];
+            if expected[0] != c.java_type || !constant(p, c).is_ok_and(|v| expected[1] == v) {
+                odd.insert(name);
+            }
+        }
+        if !odd.is_empty() { out.push(format!("these fields of BuildConfig are not the same in Gradle and in the build files: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
         if k.build_config.is_none() { out.push("Gradle gives it a class BuildConfig, and the build files do not".into()); }
     }
 }
@@ -328,7 +370,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
                     helpers.push(On::Module(module.into()));
                 } else {
                     let files = kiln_xdl::convert::device_helper_files(root, &m.dir, &d["files"])?;
-                    if m.kind != ModuleKind::AndroidApplication { return None; }
+                    if m.android.is_none() { return None; }
                     let project = p.root.canonicalize().ok()?;
                     for file in &files {
                         let resolved = project.join(&m.dir).join(file).canonicalize().ok()?;
@@ -351,7 +393,8 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         ("returnDefaultValues", &a["tests"]["defaults"], t.return_default_values), ("JUnit Platform", &run["platform"], t.junit_platform)] {
         check(name, g.as_bool().is_some_and(|v| v != ours));
     }
-    if m.kind == ModuleKind::AndroidApplication {
+    if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest)
+        || (m.kind == ModuleKind::AndroidLibrary && (x["deviceCompile"].is_array() || x["deviceRuntime"].is_array())) {
         let device = &a["tests"];
         for (flag, label) in [("runnerArguments", "testInstrumentationRunnerArguments"), ("customTestId", "testApplicationId"),
             ("customNamespace", "testNamespace"), ("flavorRunner", "flavor testInstrumentationRunner"), ("orchestrator", "Android Test Orchestrator")] {
@@ -362,21 +405,31 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         }
         check("animationsDisabled", device["noAnimations"].as_bool().is_some_and(|b| b != t.animations_disabled));
         check("testInstrumentationRunner", device["runner"].as_str().is_some_and(|r| r != t.runner.as_deref().unwrap_or("android.test.InstrumentationTestRunner")));
+        if m.kind == ModuleKind::AndroidLibrary {
+            check("testOptions.targetSdk", device["targetSdk"].as_i64().is_some_and(|v| Some(v) != t.target_sdk));
+        }
     }
+    check("testFixtures", (x["testFixtures"] == true) != t.fixtures.as_ref().is_some_and(|f| f.enabled));
+    check("testFixtures androidResources", (x["testFixturesResources"] == true) != t.fixtures.as_ref().is_some_and(|f| f.android_resources));
     check("unit test JVM environment constraints", x["unsupportedTestEnvironment"] == true ||
         x["testEnvironments"].as_object().map_or(0, |e| e.len()) != t.jvm_environments.len() ||
         t.jvm_environments.iter().any(|(k,v)| x["testEnvironments"][k] != *v));
     check("unit test KSP inheritance", x["separateTestKsp"].as_bool().is_some_and(|b| b != t.separate_ksp));
     if run.is_object() {
-        for (field, patterns) in [("includeClasses", &t.include_classes), ("excludeClasses", &t.exclude_classes)] {
-            check(&format!("test {field}"), run[field].is_array() && words(&run[field]).into_iter().collect::<BTreeSet<_>>()
+        for (field, patterns) in [
+            ("includeClasses", &t.include_classes), ("excludeClasses", &t.exclude_classes),
+            ("includeTests", &t.include_tests), ("excludeTests", &t.exclude_tests),
+            ("includeTags", &t.include_tags), ("excludeTags", &t.exclude_tags),
+            ("includeCategories", &t.include_categories), ("excludeCategories", &t.exclude_categories),
+        ] {
+            check(&format!("test {field}"), words(&run[field]).into_iter().collect::<BTreeSet<_>>()
                 != patterns.iter().map(String::as_str).collect());
         }
         check("test heap", run["heap"].as_str().unwrap_or("512m") != t.heap.as_deref().unwrap_or("512m"));
         check("test JVM arguments", words(&run["arguments"]).into_iter().filter(|a| !a.starts_with("--add-opens=java.base/java.io=")).ne(t.jvm_arguments.iter().map(String::as_str)));
         let props = run["properties"].as_object();
         check("test system properties", props.map_or(0, |p| p.len()) != t.system_properties.len() || t.system_properties.iter().any(|(k,v)| run["properties"][k] != *v));
-        for name in ["filters", "categories", "environmentChanged"] { check(&format!("test {name}"), run[name] == true); }
+        for name in ["filters", "categories", "engines", "environmentChanged"] { check(&format!("test {name}"), run[name] == true); }
         check("test forkEvery", run["forkEvery"].as_u64().unwrap_or(0) != t.fork_every as u64);
         if run["platform"] == true && !x["testRuntime"].as_array().into_iter().flatten().any(|l| l["lib"].as_str().is_some_and(|v| v.starts_with("org.junit.platform:junit-platform-launcher:"))) {
             out.push("JUnit Platform needs junit-platform-launcher on the test runtime class path".into());
@@ -419,10 +472,10 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
     }
     let layers: Vec<_> = std::iter::once(a).chain(v.flavors.iter().filter_map(|n| find("flavors", n))).chain([b]).collect();
     let expected = |key: &str| layers.iter().flat_map(|l| words(&l[key])).map(|path| crate::files::plain(Path::new(path))).collect::<Vec<_>>();
-    if m.kind == ModuleKind::AndroidApplication {
-        if let Some(device) = e.get("device").filter(|d| d.is_object()) {
+    if let Some(device) = e.get("device").filter(|d| d.is_object()) {
+        if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest | ModuleKind::AndroidLibrary) {
             let t = k.device_for(v, &m.testing);
-            if device["testApplicationId"].as_str() != t.test_id.as_deref() { out.push("testApplicationId differs".into()); }
+            if m.kind != ModuleKind::AndroidTest && device["testApplicationId"].as_str() != t.test_id.as_deref() { out.push("testApplicationId differs".into()); }
             let default = "android.test.InstrumentationTestRunner";
             if device["runner"].as_str().unwrap_or(default) != t.runner.as_deref().unwrap_or(default) {
                 out.push("testInstrumentationRunner differs".into());
@@ -433,21 +486,25 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
                 gradle.is_none() || gradle != p.outside.text(source).ok().as_deref()
             }) { out.push("testInstrumentationRunnerArguments differ or cannot be verified".into()); }
         }
+    }
+    if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) {
         if let Some(signing) = e.get("signing") {
             if signing.is_null() != k.signing_for(v).is_none() {
                 out.push(if k.signing_for(v).is_none() { "Gradle signs this variant, Kiln leaves it unsigned" }
                     else { "Gradle leaves this variant unsigned, Kiln signs it" }.into());
             }
         }
-        if b.get("debugSymbolLevel").is_some() && b["debugSymbolLevel"].as_str() != bt.debug_symbol_level.as_deref() {
-            out.push(format!("debugSymbolLevel differs for {}", v.name));
+        if m.kind == ModuleKind::AndroidApplication {
+            if b.get("debugSymbolLevel").is_some() && b["debugSymbolLevel"].as_str() != bt.debug_symbol_level.as_deref() {
+                out.push(format!("debugSymbolLevel differs for {}", v.name));
+            }
+            let want = expected("keep");
+            let got: Vec<_> = k.rules_for(v).collect();
+            if got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
+                KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
+                KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
+            }) { out.push(format!("keepRules differ for {}", v.name)); }
         }
-        let want = expected("keep");
-        let got: Vec<_> = k.rules_for(v).collect();
-        if got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
-            KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
-            KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
-        }) { out.push(format!("keepRules differ for {}", v.name)); }
         let v1 = (21..24).contains(&k.min_for(v));
         for (i, flag) in e["signing"]["schemes"].as_array().into_iter().flatten().enumerate() {
             if flag.as_bool().is_some_and(|on| on != (i == 1 || (i == 0 && v1))) {
@@ -463,7 +520,7 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
             };
             if !mine.is_some_and(|n| n.eq_ignore_ascii_case(alias)) { out.push("signing key alias differs or cannot be read".into()); }
         }
-    } else if expected("consumerKeep").into_iter().ne(k.consumer_rules_for(v).map(|f| crate::files::plain(&base.join(f)))) {
+    } else if m.kind == ModuleKind::AndroidLibrary && expected("consumerKeep").into_iter().ne(k.consumer_rules_for(v).map(|f| crate::files::plain(&base.join(f)))) {
         out.push(format!("consumerKeepRules differ for {}", v.name));
     }
     let ours = k.res_values_for(v);
@@ -487,6 +544,52 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
         }
     }
     if !odd.is_empty() { out.push(format!("manifest placeholders differ or cannot be verified: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
+    let resolve_asset_path = |raw: &str| {
+        let path = Path::new(raw);
+        if path.is_absolute() { crate::files::plain(path) } else { crate::files::plain(&base.join(path)) }
+    };
+    let mut theirs_assets = BTreeMap::new();
+    for entry in x["generatedAssets"].as_array().into_iter().flatten() {
+        let Some(name) = entry["name"].as_str() else { continue };
+        let sources: Vec<_> = words(&entry["from"]).into_iter().map(resolve_asset_path).collect();
+        let into = entry["into"].as_str().unwrap_or("").trim_end_matches('/').to_string();
+        let mut inc: Vec<String> = words(&entry["include"]).into_iter().map(String::from).collect();
+        inc.sort();
+        let mut exc: Vec<String> = words(&entry["exclude"]).into_iter().map(String::from).collect();
+        exc.sort();
+        let flatten = entry["flatten"] == true;
+        theirs_assets.insert(name, (sources, into, inc, exc, flatten));
+    }
+    let ours_assets = k.generated_assets_for(v);
+    let mut odd_assets = BTreeSet::new();
+    for name in theirs_assets.keys().copied().chain(ours_assets.keys().copied()) {
+        let resolved = ours_assets.get(name).and_then(|rule| {
+            let mut sources = vec![];
+            for entry in &rule.from {
+                let text = p.outside.text(entry).ok()?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() { return None; }
+                sources.push(resolve_asset_path(trimmed));
+            }
+            if let Some(list) = &rule.from_list {
+                let text = p.outside.text(list).ok()?;
+                for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    sources.push(resolve_asset_path(part));
+                }
+            }
+            let mut inc = rule.include.clone();
+            inc.sort();
+            let mut exc = rule.exclude.clone();
+            exc.sort();
+            Some((sources, rule.into.trim_end_matches('/').to_string(), inc, exc, rule.flatten))
+        });
+        if theirs_assets.get(name) != resolved.as_ref() {
+            odd_assets.insert(name);
+        }
+    }
+    if !odd_assets.is_empty() {
+        out.push(format!("generatedAssets differ or cannot be verified: {}", odd_assets.into_iter().collect::<Vec<_>>().join(", ")));
+    }
 }
 
 fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() }
@@ -558,12 +661,72 @@ mod tests {
     }
 
     /// A small application as Gradle and the build file have it, with one thing changed in Gradle at a time.
-    fn gaps(change: &str) -> Vec<String> {
+    fn gaps(change: &str) -> Vec<String> { gaps_with(change, "") }
+
+    fn gaps_with(change: &str, extra: &str) -> Vec<String> { gaps_full(change, extra, "{}") }
+
+    /// `top` is merged into the model itself, such as `{"userHome":"..."}`.
+    fn gaps_full(change: &str, extra: &str, top: &str) -> Vec<String> {
         let d = std::env::temp_dir().join(format!("kiln-gaps-{}", crate::files::unique())); let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
-        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}\n"); w("shared/res/values/a.xml", "<resources/>");
-        let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{"file":"/home/u/.android/debug.keystore"}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", &format!("androidApplication {{\n  {extra}\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}}\n")); w("shared/res/values/a.xml", "<resources/>");
+        let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
+        m["modules"][0]["effective"]["signing"]["file"] = kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap().into();
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
-        merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
+        merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); merge(&mut m, serde_json::from_str(&top.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
+    }
+    #[test]
+    fn debug_credentials_and_file_must_both_agree() {
+        let model = r#"{"android":{"standardDebugCredentials":true},"effective":{"signing":{"file":"ROOT/team/.android/debug.keystore","alias":"AndroidDebugKey"}}}"#;
+        let key = r#"debugKeystore "../team/.android/debug.keystore""#;
+        assert!(gaps_with(model, key).is_empty());
+        assert!(gaps(model)[0].contains("signs with"));
+        assert!(gaps_with(&model.replace("true", "false"), key)[0].contains("signs with"));
+        assert!(gaps_with(&model.replace("true", "null"), key)[0].contains("signs with"));
+        assert!(gaps_with(&model.replace("AndroidDebugKey", "other"), key)[0].contains("alias"));
+
+        // AGP's XDG default debug keystore ($HOME/.config/.android/debug.keystore) matches without
+        // requiring `debugKeystore` in XDL, while standardDebugCredentials=false is still rejected.
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let has_override = ["ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR"]
+                .iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+            if !has_override {
+                let xdg = Path::new(&home).join(".config/.android/debug.keystore");
+                let xdg_model = format!(r#"{{"android":{{"standardDebugCredentials":true}},"effective":{{"signing":{{"file":"{}","alias":"AndroidDebugKey"}}}}}}"#, xdg.display());
+                assert!(gaps(&xdg_model).is_empty(), "{:?}", gaps(&xdg_model));
+                assert!(gaps(&xdg_model.replace("true", "false"))[0].contains("signs with"));
+            }
+        }
+    }
+
+    #[test]
+    fn java_user_home_debug_keystore_matches_when_home_differs() {
+        // duckduckgo_release.py points HOME at an empty folder, while Java's user.home (and so
+        // `${user.home}/.android/debug.keystore` in a build script) stays the real home.
+        let has_override = ["ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR"]
+            .iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+        if has_override { return; }
+        let user_home = std::env::temp_dir().join(format!("kiln-user-home-{}", crate::files::unique()));
+        let file = user_home.join(".android/debug.keystore");
+        let model = format!(r#"{{"android":{{"standardDebugCredentials":true}},"effective":{{"signing":{{"file":"{}","alias":"AndroidDebugKey"}}}}}}"#, file.display());
+        let top = format!(r#"{{"userHome":"{}"}}"#, user_home.display());
+        assert!(gaps_full(&model, "", &top).is_empty(), "{:?}", gaps_full(&model, "", &top));
+        // Without the reported user.home, or with nonstandard credentials, it is still a gap.
+        assert!(gaps(&model)[0].contains("signs with"));
+        assert!(gaps_full(&model.replace("true", "false"), "", &top)[0].contains("signs with"));
+        // A keystore inside the project never counts as the default, even when user.home is the project.
+        let local = r#"{"android":{"standardDebugCredentials":true},"effective":{"signing":{"file":"ROOT/app/debug.keystore","alias":"AndroidDebugKey"}}}"#;
+        assert!(gaps_full(local, "", &top)[0].contains("signs with"));
+        assert!(gaps_full(local, "", r#"{"userHome":"ROOT"}"#)[0].contains("signs with"));
+    }
+    #[test]
+    fn unreadable_build_config_inputs_never_match_an_empty_string() {
+        let model = r#"{"android":{"features":{"buildConfig":true}},"effective":{"buildConfigFields":{"FIELD":["String","\"\""]}}}"#;
+        for value in [r#"{ localProperty "missing" }"#, "{ git :branch }", "{ git :revision, short 8 }"] {
+            let result = gaps_with(model, &format!("buildConfig [FIELD: {value}]"));
+            assert_eq!(result.len(), 1, "{result:?}");
+            assert!(result[0].ends_with("BuildConfig are not the same in Gradle and in the build files: FIELD"));
+        }
+        assert!(gaps_with(model, r#"buildConfig [FIELD: ""]"#).is_empty());
     }
     #[test]
     fn import_rejects_unresolved_device_helpers() {
@@ -573,6 +736,57 @@ mod tests {
             let change = format!(r#"{{"declared":{{"androidTestUtil":[{dep}]}}}}"#);
             assert!(gaps(&change).iter().any(|g| g.contains("androidTestUtil")), "{dep}");
         }
+    }
+
+    #[test]
+    fn orchestrator_keeps_advisory_while_regular_maven_and_project_helpers_do_not() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-helpers-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n");
+        w("helper/kiln.xdl", "androidApplication {\n  applicationId \"a.helper\"\n  namespace \"a.helper\"\n}\n");
+        let check_advice = |helpers: &str| {
+            w("app/kiln.xdl", &format!("androidApplication {{\n  applicationId \"a.app\"\n  namespace \"a.app\"\n  testing {{ device {{ helpers [{helpers}] }} }}\n}}\n"));
+            let p = kiln_xdl::load(&d, &[]).unwrap();
+            let model = serde_json::json!({"root": d.to_str().unwrap(), "modules": []});
+            find(&model, &p, &Lock::default()).1
+        };
+        assert!(check_advice(r#""com.example:helper:1.0", :projects.helper"#).is_empty());
+        let adv = check_advice(r#""androidx.test:orchestrator:1.5.0""#);
+        assert_eq!(adv.len(), 1);
+        assert!(adv[0].starts_with("androidTestUtil"), "{adv:?}");
+        crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn standalone_android_test_module_gaps_are_checked() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-standalone-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  namespace \"a.app\"\n}\n");
+        w("bench/kiln.xdl", "androidTest {\n  app :projects.app\n  namespace \"a.bench\"\n  targetSdk 36\n  testing { device { runner \"androidx.test.runner.AndroidJUnitRunner\" } }\n}\n");
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let mut m = serde_json::json!({"root": d.to_str().unwrap(), "modules": [{
+            "path": ":bench", "kind": "androidTest", "dir": "bench", "variant": "debug", "plugins": [], "declared": {},
+            "android": {"namespace": "a.bench", "compileSdk": 36, "minSdk": 24, "targetSdk": 36, "desugar": false,
+                "targetProjectPath": ":app", "features": {}, "sourceSets": {},
+                "tests": {"runner": "androidx.test.runner.AndroidJUnitRunner"}},
+            "effective": {"applicationId": "a.bench", "minSdk": 24, "targetSdk": 36, "sets": ["main", "debug"],
+                "signing": {"file": kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap()},
+                "device": {"runner": "androidx.test.runner.AndroidJUnitRunner", "runnerArguments": {}}}
+        }]});
+        let baseline = find(&m, &p, &Lock::default()).0.join("\n");
+        for field in ["selfInstrumenting", "applicationId", "targetSdk", "targetProjectPath", "runner"] {
+            assert!(!baseline.contains(field), "unexpected {field} in {baseline}");
+        }
+        m["modules"][0]["android"]["selfInstrumenting"] = serde_json::json!(true);
+        assert!(find(&m, &p, &Lock::default()).0.iter().any(|g| g.contains("selfInstrumenting")));
+        m["modules"][0]["android"]["selfInstrumenting"] = serde_json::json!(false);
+        m["modules"][0]["effective"]["applicationId"] = serde_json::json!("a.other");
+        assert!(find(&m, &p, &Lock::default()).0.iter().any(|g| g.contains("applicationId")));
+        m["modules"][0]["effective"]["applicationId"] = serde_json::json!("a.bench");
+        m["modules"][0]["effective"]["targetSdk"] = serde_json::json!(35);
+        assert!(find(&m, &p, &Lock::default()).0.iter().any(|g| g.contains("targetSdk")));
+        crate::files::remove(&d).unwrap();
     }
     #[test] fn nothing_is_dropped_in_silence() {
         assert!(gaps("{}").is_empty(), "{:?}", gaps("{}"));
@@ -616,10 +830,126 @@ mod tests {
             (r#"{"testRun":{"environmentChanged":true}}"#, "environmentChanged"),
             (r#"{"testRun":{"filters":true}}"#, "filters"),
             (r#"{"testRun":{"categories":true}}"#, "categories"),
+            (r#"{"testRun":{"engines":true}}"#, "engines"),
+            (r#"{"testRun":{"includeTests":["PRIVATE"]}}"#, "test includeTests"),
+            (r#"{"testRun":{"excludeTests":["PRIVATE"]}}"#, "test excludeTests"),
+            (r#"{"testRun":{"includeTags":["PRIVATE"]}}"#, "test includeTags"),
+            (r#"{"testRun":{"excludeTags":["PRIVATE"]}}"#, "test excludeTags"),
+            (r#"{"testRun":{"includeCategories":["PRIVATE"]}}"#, "test includeCategories"),
+            (r#"{"testRun":{"excludeCategories":["PRIVATE"]}}"#, "test excludeCategories"),
+            (r#"{"testFixtures":true}"#, "testFixtures"),
+            (r#"{"testFixtures":true,"testFixturesResources":true}"#, "testFixtures androidResources"),
             (r#"{"testRun":{"forkEvery":10}}"#, "forkEvery"),
         ] {
             let r = gaps(change).join("\n");
             assert!(r.contains(name) && !r.contains("PRIVATE"), "{change}: {r}");
         }
+    }
+
+    #[test]
+    fn declarative_generated_assets_are_verified_strictly() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-assets-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        w("app/patches/a.json", "{}");
+        let base_xdl = |extra: &str| format!(
+            "androidApplication {{\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n{extra}}}\n"
+        );
+        let dest = d.join("app/build/generated/assets/configPatches");
+        let src = d.join("app/patches/a.json");
+        let model = |extra_work: Vec<&str>, include_verified: bool| {
+            let mut m = serde_json::json!({
+                "root": d.to_str().unwrap(),
+                "modules": [{
+                    "path": ":app",
+                    "variant": "debug",
+                    "agp": "9.3.2",
+                    "plugins": [],
+                    "declared": {},
+                    "extraWork": extra_work,
+                    "android": {"features": {}, "sourceSets": {"main": {"assets": [dest.to_str().unwrap()]}}},
+                    "variantSources": {"assets": [dest.to_str().unwrap()]},
+                    "effective": {"applicationId": "a.b", "versionCode": 1, "versionName": "1", "minSdk": 24, "sets": ["main", "debug"], "signing": {"file": kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap()}}
+                }]
+            });
+            if include_verified {
+                m["modules"][0]["generatedAssets"] = serde_json::json!([{
+                    "name": "copyConfigPatches",
+                    "dest": dest.to_str().unwrap(),
+                    "from": [src.to_str().unwrap()],
+                    "into": "",
+                    "include": [],
+                    "exclude": [],
+                    "flatten": false
+                }]);
+            }
+            m
+        };
+
+        // Verified declarative Copy matching kiln.xdl passes with zero gaps.
+        w("app/kiln.xdl", &base_xdl("  generatedAssets [copyConfigPatches: { from [\"patches/a.json\"] }]\n"));
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        assert!(find(&model(vec![], true), &p, &Lock::default()).0.is_empty());
+
+        // Mismatched source path in kiln.xdl is rejected.
+        w("app/kiln.xdl", &base_xdl("  generatedAssets [copyConfigPatches: { from [\"patches/other.json\"] }]\n"));
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let g = find(&model(vec![], true), &p, &Lock::default()).0;
+        assert!(g.iter().any(|x| x.contains("generatedAssets differ or cannot be verified: copyConfigPatches")), "{g:?}");
+
+        // Unverified imperative task stays blocked even if kiln.xdl declares generatedAssets.
+        w("app/kiln.xdl", &base_xdl("  generatedAssets [copyConfigPatches: { from [\"patches/a.json\"] }]\n"));
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let g = find(&model(vec!["added actions on :app:copyConfigPatches"], false), &p, &Lock::default()).0;
+        assert!(g.iter().any(|x| x.contains("added actions on :app:copyConfigPatches")), "{g:?}");
+        assert!(g.iter().any(|x| x.contains("Gradle adds a source or generated directory")), "{g:?}");
+
+        crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn standalone_android_test_release_with_standard_debug_key_matches_and_rejects_mismatched_alias() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-bench-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.app\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}\n");
+        w("bench/kiln.xdl", "androidTest {\n  app :projects.app\n  selfInstrumenting true\n  namespace \"a.bench\"\n  compileSdk 36\n  minSdk 26\n  targetSdk 36\n  java 11\n  buildTypes [release: { signing :debug }]\n}\n");
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let debug_ks = kiln_android::sign::default_debug_keystore().unwrap();
+        let make_model = |alias: &str| serde_json::json!({
+            "root": d.to_str().unwrap(),
+            "modules": [{
+                "path": ":bench",
+                "dir": "bench",
+                "variant": "release",
+                "plugins": [],
+                "declared": {},
+                "android": {
+                    "namespace": "a.bench",
+                    "compileSdk": 36,
+                    "minSdk": 26,
+                    "targetSdk": 36,
+                    "desugar": false,
+                    "targetProjectPath": ":app",
+                    "selfInstrumenting": true,
+                    "standardDebugCredentials": true,
+                    "features": {},
+                    "sourceSets": {},
+                    "buildTypes": [{"name": "release", "debuggable": false, "minify": false, "signing": "debugKey"}]
+                },
+                "effective": {
+                    "applicationId": "a.bench",
+                    "minSdk": 26,
+                    "targetSdk": 36,
+                    "sets": ["main", "release"],
+                    "signing": {"file": debug_ks.to_str().unwrap(), "alias": alias}
+                }
+            }]
+        });
+        let ok = find(&make_model("androiddebugkey"), &p, &Lock::default()).0;
+        assert!(ok.is_empty(), "{ok:?}");
+        let bad = find(&make_model("releaseKey"), &p, &Lock::default()).0;
+        assert!(bad.iter().any(|x| x.contains("signing key alias differs or cannot be read")), "{bad:?}");
+        crate::files::remove(&d).unwrap();
     }
 }

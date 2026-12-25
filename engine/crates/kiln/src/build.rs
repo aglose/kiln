@@ -33,7 +33,7 @@ impl Engine {
     /// Gets what this machine does not have yet of the files that these applications or tests need. Gives how many and how large.
     pub fn fetch(&self, of: &[&Module], offline: bool) -> Res<(usize, u64)> {
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
-        for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
+        for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
         for m in self.needed(&roots)? { for k in ["compile", "processors"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
         for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")) { want.extend(self.lock.parts(t).map(String::as_str)); }
         let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.lock().unwrap().insert(id); Ok(r)
@@ -45,9 +45,15 @@ impl Engine {
         for m in all.iter().copied() {
             let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
             p.add(self, n(a, "generate"), [], 0.0, 0, move || self.generate(m));
-            if m.android.is_some() && m.tests.is_none() { p.add(self, n(a, "resources"), [], 0.2, 20, move || self.resources(m)); if manifests.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); } }
-            if m.features.view_binding.is_some() && m.tests.is_none() { let need: Vec<String> = [n(a, "generate"), n(a, "resources")].into_iter().chain(uses.iter().flat_map(|x| [n(x, "resources"), n(x, "binding")])).collect(); p.add(self, n(a, "binding"), need, 0.05, 5, move || self.binding(m)); wait.push(n(a, "binding")); }
-            if m.features.native_code.is_some() && m.tests.is_none() { p.add(self, n(a, "native"), [], 5.0, 400, move || self.native(m)); }
+            if m.android.is_some() && m.tests.is_none() && (m.fixtures_of.is_none() || m.fixtures_android_resources()) {
+                p.add(self, n(a, "resources"), [], 0.2, 20, move || self.resources(m));
+                if manifests.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); }
+            }
+            if m.android.is_some() && !m.is_synthetic() && self.has_generated_assets(m) {
+                p.add(self, n(a, "assets"), [], 0.05, 5, move || self.generated_assets(m));
+            }
+            if m.features.view_binding.is_some() && !m.is_synthetic() { let need: Vec<String> = [n(a, "generate"), n(a, "resources")].into_iter().chain(uses.iter().flat_map(|x| [n(x, "resources"), n(x, "binding")])).collect(); p.add(self, n(a, "binding"), need, 0.05, 5, move || self.binding(m)); wait.push(n(a, "binding")); }
+            if m.features.native_code.is_some() && !m.is_synthetic() { p.add(self, n(a, "native"), [], 5.0, 400, move || self.native(m)); }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.
             if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
             wait.extend(self.class_path(m, "compile")?.libs.iter().map(|j| snaps[j].clone()));
@@ -58,7 +64,9 @@ impl Engine {
     /// An error comes with the step that failed; `kiln` stands for what happens before the first one.
     pub fn build(&self, app: &str, bundle: bool) -> Result<Built, Vec<(String, String)>> { self.go(app, bundle).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
-        let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?; if app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
+        let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?;
+        if !matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
+        if bundle && app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is an androidTest module and cannot build an app bundle", app.path)); }
         let (used, libs) = self.parts(app)?; let mut roots = used.clone(); roots.push(app); let all = self.needed(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
         let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
         let from: Vec<&str> = from.into_iter().collect(); kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;

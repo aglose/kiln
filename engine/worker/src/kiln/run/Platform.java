@@ -33,11 +33,15 @@ final class Platform implements TestExecutionListener {
             for (var f : inputs) roots.add(Path.of(f));
             request.selectors(DiscoverySelectors.selectClasspathRoots(roots));
         }
-        if (!only.isEmpty()) request.filters((PostDiscoveryFilter) d -> {
+        if (!includeTags.isEmpty()) request.filters(TagFilter.includeTags(includeTags));
+        if (!excludeTags.isEmpty()) request.filters(TagFilter.excludeTags(excludeTags));
+        if (!only.isEmpty() || !includeTests.isEmpty() || !excludeTests.isEmpty()) request.filters((PostDiscoveryFilter) d -> {
             var source = d.getSource().orElse(null);
             if (source instanceof MethodSource m) {
-                return FilterResult.includedIf(only.stream().anyMatch(p -> p.matcher(m.getClassName()).matches()
-                    || p.matcher(m.getClassName() + "." + m.getMethodName()).matches()));
+                return FilterResult.includedIf(nameAllowed(only, m.getClassName(), m.getMethodName()));
+            }
+            if (d.isTest() && source instanceof ClassSource c) {
+                return FilterResult.includedIf(nameAllowed(only, c.getClassName(), ""));
             }
             return FilterResult.included("container");
         });

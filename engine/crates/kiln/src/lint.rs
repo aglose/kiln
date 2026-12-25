@@ -7,6 +7,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBu
 pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out) -> Res {
     let _guard = crate::alone(root, out)?;
     let mut p = crate::load(root)?;
+    crate::with_referenced_fixtures(&mut p);
     let (name, variant) = crate::choose(&p, module, how)?;
     let mut how = how.clone();
     if !vital {
@@ -48,6 +49,80 @@ pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
 }
 
 enum Report { Module, Combined, Test }
+
+#[derive(Debug, PartialEq, Eq)]
+struct LintPlan {
+    /// Modules analyzed together with the app in one combined invocation (app first).
+    /// When len <= 1, the app runs as a standalone module report.
+    shared: Vec<String>,
+    /// Modules analyzed separately, with the reasons they could not share the app's report.
+    separate: Vec<(String, Vec<&'static str>)>,
+}
+
+/// Why a library module cannot share the app's combined SDK lint invocation.
+/// SDK lint applies one `--baseline`, one CLI severity/disable policy, one global
+/// custom-rule registry, and lets the main module's `lint.xml` override libraries.
+fn incompatibility(
+    app: &Module,
+    m: &Module,
+    app_lint_xml: bool,
+    m_lint_xml: bool,
+    app_checks: &BTreeSet<PathBuf>,
+    m_checks: &BTreeSet<PathBuf>,
+) -> Vec<&'static str> {
+    let mut reasons = vec![];
+    let (a, l) = (&app.lint, &m.lint);
+    if a.baseline.is_some() || l.baseline.is_some() {
+        reasons.push("separate baseline");
+    }
+    if app_lint_xml || m_lint_xml {
+        reasons.push("module lint.xml");
+    }
+    if m_checks != app_checks {
+        reasons.push("different custom lint checks");
+    }
+    let a_disable: BTreeSet<&str> = a.disable.iter().map(String::as_str).collect();
+    let l_disable: BTreeSet<&str> = l.disable.iter().map(String::as_str).collect();
+    if l_disable != a_disable {
+        reasons.push("different disabled checks");
+    }
+    if l.warnings_as_errors != a.warnings_as_errors {
+        reasons.push("different warningsAsErrors");
+    }
+    if l.allow_errors != a.allow_errors {
+        reasons.push("different allowErrors");
+    }
+    if (l.xml_report && !a.xml_report) || (l.sarif_report && !a.sarif_report) {
+        reasons.push("module-only report format");
+    }
+    reasons
+}
+
+fn plan_lint(
+    root: &Path,
+    app: &Module,
+    targets: &[&Module],
+    checks: &BTreeMap<String, BTreeSet<PathBuf>>,
+) -> LintPlan {
+    if targets.len() <= 1 || app.kind != ModuleKind::AndroidApplication {
+        return LintPlan {
+            shared: vec![app.path.clone()],
+            separate: targets.iter().filter(|m| m.path != app.path).map(|m| (m.path.clone(), vec![])).collect(),
+        };
+    }
+    let has_xml = |m: &Module| root.join(&m.dir).join("lint.xml").is_file();
+    let app_xml = has_xml(app);
+    let empty = BTreeSet::new();
+    let app_checks = checks.get(&app.path).unwrap_or(&empty);
+    let mut shared = vec![app.path.clone()];
+    let mut separate = vec![];
+    for &m in targets {
+        if m.path == app.path { continue; }
+        let reasons = incompatibility(app, m, app_xml, has_xml(m), app_checks, checks.get(&m.path).unwrap_or(&empty));
+        if reasons.is_empty() { shared.push(m.path.clone()); } else { separate.push((m.path.clone(), reasons)); }
+    }
+    LintPlan { shared, separate }
+}
 
 fn lint_tool(sdk: &Path, version: Option<&str>) -> Res<PathBuf> {
     let version = version.unwrap_or("latest");
@@ -119,18 +194,30 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     crate::solve::fetch(&e.p, &e.lock, targets.iter().flat_map(|m| e.libs("lint", m).iter().map(String::as_str)), &e.store, offline)?;
     roots.extend(used);
     e.prepare_lint(app, &roots)?;
-    // Lint can only decide whether a library resource is unused in the
-    // context of the consuming app. A combined invocation has one CLI policy
-    // and baseline, so retain isolated reports when modules need their own.
-    let joint = targets.len() > 1 && app.kind == ModuleKind::AndroidApplication && targets.iter().all(|m| {
-        let l = &m.lint;
-        l.baseline.is_none() && l.checks.is_empty() && l.publish.is_none()
-            && !e.p.root.join(&m.dir).join("lint.xml").is_file()
-            && l.disable == app.lint.disable && l.warnings_as_errors == app.lint.warnings_as_errors
-            && l.allow_errors == app.lint.allow_errors && l.xml_report == app.lint.xml_report
-            && l.sarif_report == app.lint.sarif_report
-    });
-    let linked = if joint { targets.iter().map(|m| m.path.as_str()).collect() } else { BTreeSet::new() };
+    let mut checks = BTreeMap::new();
+    for &m in &targets { checks.insert(m.path.clone(), e.lint_checks(m)?); }
+    // Lint can only decide whether a library resource is unused in the context
+    // of the consuming app. Partition targets so compatible libraries share the
+    // app's combined invocation while modules with incompatible baselines,
+    // lint.xml, custom rules or CLI policies run in isolated reports.
+    let plan = plan_lint(&e.p.root, app, &targets, &checks);
+    let combined = plan.shared.len() > 1;
+    let shared_set: BTreeSet<&str> = plan.shared.iter().map(String::as_str).collect();
+    let linked: BTreeSet<&str> = if combined { shared_set.clone() } else { BTreeSet::new() };
+    if !plan.separate.is_empty() && app.kind == ModuleKind::AndroidApplication {
+        let mut by_reason: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+        for (path, reasons) in &plan.separate {
+            if !reasons.is_empty() { by_reason.entry(reasons.join(", ")).or_default().push(path.as_str()); }
+        }
+        for (why, mods) in by_reason {
+            let note = if mods.len() <= 4 {
+                format!("{}: lint ran separately from {} ({why})", mods.join(", "), app.path)
+            } else {
+                format!("{}: lint ran separately for {} dependent modules ({why})", app.path, mods.len())
+            };
+            e.notes.lock().unwrap().insert(note);
+        }
+    }
     let mut production = String::new();
     let mut reports = vec![];
     for m in targets {
@@ -139,8 +226,11 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
         for (_, files) in &separate {
             for f in files { sources.remove(f); }
         }
-        let xml = e.lint_module(m, m, sources, &linked)?;
-        if joint {
+        let in_combined = combined && shared_set.contains(m.path.as_str());
+        let mod_checks = &checks[&m.path];
+        let empty = BTreeSet::new();
+        let xml = e.lint_module(m, m, sources, mod_checks, if in_combined { &linked } else { &empty })?;
+        if in_combined {
             production.push_str(&xml);
             if m.path != app.path {
                 // A previous isolated run may have left separate reports.
@@ -151,16 +241,32 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
             reports.push(e.check_lint(m, &xml, Report::Module, &tool, &sdk, vital, offline)?);
         }
         for (t, files) in separate {
-            let xml = e.lint_module(&t, m, files.into_iter().collect(), &BTreeSet::new())?;
+            let xml = e.lint_module(&t, m, files.into_iter().collect(), mod_checks, &BTreeSet::new())?;
             reports.push(e.check_lint(&t, &xml, Report::Test, &tool, &sdk, false, offline)?);
         }
     }
-    if joint { reports.insert(0, e.check_lint(app, &production, Report::Combined, &tool, &sdk, vital, offline)?); }
+    if combined { reports.insert(0, e.check_lint(app, &production, Report::Combined, &tool, &sdk, vital, offline)?); }
     Ok(reports)
 }
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
+}
+
+fn disabled_checks(m: &Module, report: &Report, manifest_versioned: bool) -> Vec<String> {
+    let mut disabled = m.lint.disable.clone();
+    if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication && manifest_versioned
+        && !disabled.iter().any(|s| s == "MissingVersion") {
+        disabled.push("MissingVersion".into());
+    }
+    // AGP's UnusedResourceDetector skips libraries by default (skip-libraries = true)
+    // because an isolated library run cannot see consuming apps. Older SDK cmdline-tools
+    // lint binaries do not skip libraries in global analysis mode.
+    if matches!(report, Report::Module) && m.kind == ModuleKind::AndroidLibrary
+        && !disabled.iter().any(|s| s == "UnusedResources") {
+        disabled.push("UnusedResources".into());
+    }
+    disabled
 }
 
 // Standalone lint checks the source manifest for both fields. Kiln injects
@@ -177,7 +283,7 @@ impl Engine {
     // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
     fn prepare_lint(&self, app: &Module, roots: &[&Module]) -> Res {
         let all = self.needed(roots)?;
-        let manifests: BTreeSet<_> = self.parts(app)?.0.iter().map(|m| m.path.as_str()).collect();
+        let manifests: BTreeSet<_> = self.parts(app)?.0.iter().filter(|m| m.fixtures_of.is_none() || m.fixtures_android_resources()).map(|m| m.path.as_str()).collect();
         let mut plan = Plan::default();
         self.compile_steps(&mut plan, &all, &manifests)?;
         plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
@@ -240,15 +346,40 @@ impl Engine {
                 }
             }
         }
-        for jar in &jars {
+        let mut normalized = BTreeSet::new();
+        for jar in jars {
             if !jar.is_file() || !jar.extension().is_some_and(|x| x == "jar") {
                 return Err(format!("lint needs a JAR file: {}", jar.display()));
             }
+            normalized.insert(fs::canonicalize(&jar).unwrap_or(jar));
         }
-        Ok(jars)
+        Ok(normalized)
     }
 
-    fn lint_module(&self, m: &Module, parent: &Module, tests: BTreeSet<PathBuf>, linked: &BTreeSet<&str>) -> Res<String> {
+    /// Nearest linked module dependencies, walking through any intermediate
+    /// modules that were split into separate lint reports.
+    fn linked_deps(&self, m: &Module, linked: &BTreeSet<&str>) -> BTreeSet<String> {
+        let mut deps = BTreeSet::new();
+        let mut seen = BTreeSet::from([m.path.clone()]);
+        let mut stack = vec![m.path.clone()];
+        while let Some(path) = stack.pop() {
+            let Ok(cur) = self.module(&path) else { continue };
+            let v = self.variant(cur);
+            for d in cur.dependencies_in(Scope::Main, &v) {
+                let On::Module(n) = &d.on else { continue };
+                if !matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly) { continue; }
+                if !seen.insert(n.clone()) { continue; }
+                if linked.contains(n.as_str()) {
+                    deps.insert(n.clone());
+                } else {
+                    stack.push(n.clone());
+                }
+            }
+        }
+        deps
+    }
+
+    fn lint_module(&self, m: &Module, parent: &Module, tests: BTreeSet<PathBuf>, checks: &BTreeSet<PathBuf>, linked: &BTreeSet<&str>) -> Res<String> {
         let test = m.path != parent.path;
         let dir = self.p.root.join(&m.dir);
         let at = self.at(&m.path);
@@ -276,7 +407,7 @@ impl Engine {
             }
             let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
             if generated.is_file() { item(r#"resource generated="true""#, &generated); }
-            if m.android.is_some() {
+            if m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources()) {
                 for set in self.sets(m) {
                     let file = dir.join("src").join(set).join("AndroidManifest.xml");
                     if file.is_file() { item("manifest", &file); }
@@ -286,15 +417,9 @@ impl Engine {
             for d in self.class_folders(m) { item("classes", &d); }
         }
         for j in self.class_path(m, "compile")?.jars { item("classpath", &j); }
-        for jar in self.lint_checks(parent)? { item("lint-checks", &jar); }
+        for jar in checks { item("lint-checks", jar); }
         if !linked.is_empty() {
-            let v = self.variant(m);
-            let deps: BTreeSet<_> = m.dependencies_in(Scope::Main, &v).filter_map(|d| match &d.on {
-                On::Module(n) if matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly)
-                    && linked.contains(n.as_str()) => Some(n),
-                _ => None,
-            }).collect();
-            for dep in deps { writeln!(xml, "<dep module=\"{}\"/>", escape(dep)).unwrap(); }
+            for dep in self.linked_deps(m, linked) { writeln!(xml, "<dep module=\"{}\"/>", escape(&dep)).unwrap(); }
         }
         xml.push_str("</module>\n");
         Ok(xml)
@@ -318,13 +443,13 @@ impl Engine {
         if vital { cmd.arg("--fatalOnly"); }
         if !l.allow_errors { cmd.arg("--exitcode"); }
         if l.warnings_as_errors { cmd.arg("-Werror"); }
-        let mut disabled = l.disable.clone();
-        if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication {
+        let manifest_versioned = if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication {
             let manifest = at.join("AndroidManifest.xml");
-            if versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?) && !disabled.iter().any(|s| s == "MissingVersion") {
-                disabled.push("MissingVersion".into());
-            }
-        }
+            versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?)
+        } else {
+            false
+        };
+        let disabled = disabled_checks(m, &report, manifest_versioned);
         if !disabled.is_empty() { cmd.arg("--disable").arg(disabled.join(",")); }
         if let Some(f) = &l.baseline {
             let file = dir.join(f);
@@ -377,5 +502,155 @@ mod tests {
             assert!(!versioned(&xml(attrs)));
         }
         assert!(!versioned("<manifest"));
+    }
+
+    #[test]
+    fn isolated_library_lint_disables_unused_resources_without_affecting_combined_reports() {
+        use super::{disabled_checks, Report};
+        use kiln_xdl::project::{Lint, Module, ModuleKind};
+
+        let make = |kind: ModuleKind, disable: Vec<String>| Module {
+            replace: vec![], path: ":m".into(), dir: "m".into(), file: "m/kiln.xdl".into(),
+            kind, tests: None, fixtures_of: None, preset: None, java: 17, kotlin: Default::default(),
+            processor_options: vec![], dependencies: vec![], sources: vec![], testing: Default::default(),
+            lint: Lint { disable, ..Default::default() }, android: None, features: Default::default(),
+        };
+        let lib = make(ModuleKind::AndroidLibrary, vec!["HardcodedText".into()]);
+        assert_eq!(disabled_checks(&lib, &Report::Module, false), ["HardcodedText", "UnusedResources"]);
+        // Does not duplicate when already disabled.
+        let lib_dup = make(ModuleKind::AndroidLibrary, vec!["UnusedResources".into()]);
+        assert_eq!(disabled_checks(&lib_dup, &Report::Module, false), ["UnusedResources"]);
+        // Combined app reports keep UnusedResources enabled so cross-module resource use is checked.
+        let app = make(ModuleKind::AndroidApplication, vec![]);
+        assert_eq!(disabled_checks(&app, &Report::Combined, true), ["MissingVersion"]);
+        assert_eq!(disabled_checks(&app, &Report::Module, false), Vec::<String>::new());
+        // Test-only reports do not add MissingVersion or UnusedResources.
+        assert_eq!(disabled_checks(&lib, &Report::Test, false), ["HardcodedText"]);
+        assert_eq!(disabled_checks(&app, &Report::Test, true), Vec::<String>::new());
+    }
+
+    #[test]
+    fn mixed_module_lint_plan_partitions_compatible_and_incompatible_libraries() {
+        use super::{plan_lint, LintPlan};
+        use kiln_xdl::project::{Lint, Module, ModuleKind};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::path::PathBuf;
+
+        let root = std::env::temp_dir().join(crate::files::unique());
+        std::fs::create_dir_all(&root).unwrap();
+        let make = |path: &str, kind: ModuleKind, lint: Lint| Module {
+            replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
+            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
+            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            sources: vec![], testing: Default::default(), lint, android: None, features: Default::default(),
+        };
+
+        // App enables xmlReport and disables [A, B]; :compat leaves xmlReport false and disables [B, A].
+        // :baselined has its own baseline; :custom has its own rule jar; :strict enables warningsAsErrors;
+        // :sarif requests sarifReport that :app did not enable; :xmlcfg has its own lint.xml.
+        let app = make(":app", ModuleKind::AndroidApplication, Lint {
+            check_dependencies: true, xml_report: true, disable: vec!["A".into(), "B".into()], ..Default::default()
+        });
+        let compat = make(":compat", ModuleKind::AndroidLibrary, Lint {
+            disable: vec!["B".into(), "A".into(), "A".into()], ..Default::default()
+        });
+        let baselined = make(":baselined", ModuleKind::AndroidLibrary, Lint {
+            baseline: Some("baseline.xml".into()), disable: vec!["A".into(), "B".into()], ..Default::default()
+        });
+        let custom = make(":custom", ModuleKind::AndroidLibrary, Lint {
+            disable: vec!["A".into(), "B".into()], ..Default::default()
+        });
+        let strict = make(":strict", ModuleKind::AndroidLibrary, Lint {
+            warnings_as_errors: true, disable: vec!["A".into(), "B".into()], ..Default::default()
+        });
+        let sarif = make(":sarif", ModuleKind::AndroidLibrary, Lint {
+            sarif_report: true, disable: vec!["A".into(), "B".into()], ..Default::default()
+        });
+        let xmlcfg = make(":xmlcfg", ModuleKind::AndroidLibrary, Lint {
+            disable: vec!["A".into(), "B".into()], ..Default::default()
+        });
+        crate::files::write(&root.join("xmlcfg/lint.xml"), b"<lint/>").unwrap();
+
+        let shared_rule = PathBuf::from("/tmp/shared-rules.jar");
+        let extra_rule = PathBuf::from("/tmp/extra-rules.jar");
+        let mut checks: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+        for m in [&app, &compat, &baselined, &strict, &sarif, &xmlcfg] {
+            checks.insert(m.path.clone(), BTreeSet::from([shared_rule.clone()]));
+        }
+        checks.insert(":custom".into(), BTreeSet::from([shared_rule.clone(), extra_rule]));
+
+        let targets = vec![&app, &compat, &baselined, &custom, &strict, &sarif, &xmlcfg];
+        let plan = plan_lint(&root, &app, &targets, &checks);
+        assert_eq!(plan, LintPlan {
+            shared: vec![":app".into(), ":compat".into()],
+            separate: vec![
+                (":baselined".into(), vec!["separate baseline"]),
+                (":custom".into(), vec!["different custom lint checks"]),
+                (":strict".into(), vec!["different warningsAsErrors"]),
+                (":sarif".into(), vec!["module-only report format"]),
+                (":xmlcfg".into(), vec!["module lint.xml"]),
+            ],
+        });
+
+        // If :app itself has a baseline or lint.xml, no library may share its invocation.
+        let mut app_with_baseline = app.clone();
+        app_with_baseline.lint.baseline = Some("app-baseline.xml".into());
+        let plan = plan_lint(&root, &app_with_baseline, &[&app_with_baseline, &compat], &checks);
+        assert_eq!(plan, LintPlan {
+            shared: vec![":app".into()],
+            separate: vec![(":compat".into(), vec!["separate baseline"])],
+        });
+
+        crate::files::write(&root.join("app/lint.xml"), b"<lint/>").unwrap();
+        let plan = plan_lint(&root, &app, &[&app, &compat], &checks);
+        assert_eq!(plan, LintPlan {
+            shared: vec![":app".into()],
+            separate: vec![(":compat".into(), vec!["module lint.xml"])],
+        });
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn linked_deps_bridges_over_isolated_intermediate_modules() {
+        use crate::{engine::Engine, files::Store, lock::Lock};
+        use kiln_xdl::project::{Bucket, Dependency, Module, ModuleKind, On, Place, Project, Scope, Variant};
+        use std::{collections::BTreeSet, sync::Arc};
+
+        let root = std::env::temp_dir().join(crate::files::unique());
+        std::fs::create_dir_all(&root).unwrap();
+        let dep = |target: &str| Dependency {
+            scope: Scope::Main, bucket: Bucket::Implementation, only: None,
+            on: On::Module(target.into()), test_fixtures: false, exclude: vec![], transitive: true, artifact: None,
+            from: Place { file: Arc::from("kiln.xdl"), line: 1, order: (0, 0) }, via: None,
+        };
+        let make = |path: &str, kind: ModuleKind, deps: Vec<Dependency>| Module {
+            replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
+            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
+            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: deps,
+            sources: vec![], testing: Default::default(), lint: Default::default(), android: None, features: Default::default(),
+        };
+        let mut modules = vec![
+            make(":app", ModuleKind::AndroidApplication, vec![dep(":mid")]),
+            make(":mid", ModuleKind::AndroidLibrary, vec![dep(":leaf")]),
+            make(":leaf", ModuleKind::AndroidLibrary, vec![]),
+        ];
+        modules.sort_by(|a, b| a.path.cmp(&b.path));
+        let p = Project { root: root.clone(), kotlin_version: "2.3.0".into(), modules, ..Default::default() };
+        let v = Variant { name: "debug".into(), flavors: vec![], build_type: "debug".into() };
+        let e = Engine::open(p, Lock::default(), v, ":app", Arc::new(Store::open())).unwrap();
+        let app = e.module(":app").unwrap();
+        let mid = e.module(":mid").unwrap();
+
+        // When all three are linked, direct edges are preserved.
+        let all = BTreeSet::from([":app", ":mid", ":leaf"]);
+        assert_eq!(e.linked_deps(app, &all), BTreeSet::from([":mid".to_string()]));
+        assert_eq!(e.linked_deps(mid, &all), BTreeSet::from([":leaf".to_string()]));
+
+        // When :mid is split out into a separate report, :app bridges directly to :leaf.
+        let bridged = BTreeSet::from([":app", ":leaf"]);
+        assert_eq!(e.linked_deps(app, &bridged), BTreeSet::from([":leaf".to_string()]));
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

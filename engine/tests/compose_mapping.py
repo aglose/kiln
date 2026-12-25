@@ -1,23 +1,25 @@
-"""Check Compose stack trace mappings in an R8 release and its app bundle."""
+"""Check Compose stack trace mappings in R8 releases and bundles across app/library modules and Kotlin versions."""
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 
-def build(*args):
+def build(root, *args):
     run = subprocess.run(["kiln", "build", "--variant", "release", "--once", "--json", *args],
                          cwd=root, text=True, stdout=subprocess.PIPE)
     assert run.returncode == 0, run.stdout[:1000]
     return json.loads(run.stdout)
 
 
-def check():
+def check_mapping(mapping, expected_symbol):
     data = mapping.read_bytes()
-    assert data.count(b"ComposeStackTrace -> $$compose:") == 1
-    assert b"test.app.ScreenKt.Screen(" in data.split(b"ComposeStackTrace -> $$compose:")[1]
+    assert data.count(b"ComposeStackTrace -> $$compose:") == 1, data[-400:]
+    compose_section = data.split(b"ComposeStackTrace -> $$compose:")[1]
+    assert expected_symbol in compose_section, compose_section[:500]
     assert b"ComposeStackTrace -> $$compose:" not in (mapping.parent / "mapping-base.txt").read_bytes()
     headers = data.split(b"# pg_map_hash: SHA-256 ", 1)
     expected, body = headers[1].split(b"\n", 1)
@@ -25,41 +27,136 @@ def check():
     return data
 
 
-with TemporaryDirectory() as directory:
-    root = Path(directory)
-    source = root / "app/src/main"
-    (source / "kotlin").mkdir(parents=True)
-    (source / "AndroidManifest.xml").write_text("<manifest><application/></manifest>")
-    (source / "kotlin/Screen.kt").write_text("""package test.app
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def check_app_compose(kotlin="2.4.21", runtime="1.11.4"):
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+        write(root / "app/src/main/kotlin/Screen.kt", """package test.app
 import androidx.compose.runtime.Composable
 
 @Composable fun Screen() { Title() }
 @Composable fun Title() { println("Kiln") }
 """)
-    (root / "kiln.xdl").write_text("""project {
+        write(root / "kiln.xdl", f"""project {{
   name "mapping"
-  tools { kotlin "2.4.21" }
-  defaults [Module { java 11 }, Android { compileSdk 36, minSdk 28 }]
+  tools {{ kotlin "{kotlin}" }}
+  defaults [Module {{ java 11 }}, Android {{ compileSdk 36, minSdk 28 }}]
+}}
+""")
+        write(root / "app/kiln.xdl", f"""androidApplication {{
+  namespace "test.app"
+  applicationId "test.app"
+  versionCode 1
+  versionName "1"
+  targetSdk 36
+  buildTypes [release: {{ minify true, unsigned true, keepRules [:androidOptimize] }}]
+  compose {{ addLibraries false }}
+  dependencies {{ implementation ["androidx.compose.runtime:runtime:{runtime}"] }}
+}}
+""")
+        mapping = root / ".kiln/release/app/mapping.txt"
+        build(root)
+        first = check_mapping(mapping, b"test.app.ScreenKt.Screen(")
+        flags = ["--offline", "--locked"]
+        assert not build(root, *flags)["steps"]
+        mapping.unlink()
+        assert [s["step"] for s in build(root, *flags)["steps"]] == [":app compose mapping"]
+        assert check_mapping(mapping, b"test.app.ScreenKt.Screen(") == first
+        with ZipFile(build(root, *flags, "--bundle")["bundle"]) as archive:
+            assert archive.read("BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map") == first
+
+
+def check_library_only_compose(kotlin, runtime):
+    """App does NOT enable Compose; only a reachable library module does."""
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+        write(root / "ui/src/main/AndroidManifest.xml", "<manifest/>")
+        write(root / "ui/src/main/kotlin/Screen.kt", """package test.ui
+import androidx.compose.runtime.Composable
+
+@Composable fun Screen() { Title() }
+@Composable fun Title() { println("KilnLib") }
+fun uiTag(): String = "ui"
+""")
+        write(root / "app/src/main/kotlin/Entry.kt", """package test.app
+class Entry {
+    fun keep() = test.ui.uiTag()
 }
 """)
-    (root / "app/kiln.xdl").write_text("""androidApplication {
+        write(root / "kiln.xdl", f"""project {{
+  name "mapping-lib"
+  tools {{ kotlin "{kotlin}" }}
+  defaults [Module {{ java 11 }}, Android {{ compileSdk 36, minSdk 28 }}]
+}}
+""")
+        write(root / "ui/kiln.xdl", f"""androidLibrary {{
+  namespace "test.ui"
+  compose {{ addLibraries false }}
+  dependencies {{ implementation ["androidx.compose.runtime:runtime:{runtime}"] }}
+}}
+""")
+        write(root / "app/kiln.xdl", """androidApplication {
   namespace "test.app"
   applicationId "test.app"
   versionCode 1
   versionName "1"
   targetSdk 36
   buildTypes [release: { minify true, unsigned true, keepRules [:androidOptimize] }]
-  compose { addLibraries false }
-  dependencies { implementation ["androidx.compose.runtime:runtime:1.11.4"] }
+  dependencies { implementation [:projects.ui] }
 }
 """)
-    mapping = root / ".kiln/release/app/mapping.txt"
-    build()
-    first = check()
-    flags = ["--offline", "--locked"]
-    assert not build(*flags)["steps"]
-    mapping.unlink()
-    assert [s["step"] for s in build(*flags)["steps"]] == [":app compose mapping"]
-    assert check() == first
-    with ZipFile(build(*flags, "--bundle")["bundle"]) as archive:
-        assert archive.read("BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map") == first
+        mapping = root / ".kiln/release/app/mapping.txt"
+        first_apk_result = build(root)
+        first = check_mapping(mapping, b"test.ui.ScreenKt.Screen(")
+        first_apk_bytes = Path(first_apk_result["apk"]).read_bytes()
+        flags = ["--offline", "--locked"]
+        assert not build(root, *flags)["steps"]
+        mapping.unlink()
+        assert [s["step"] for s in build(root, *flags)["steps"]] == [":app compose mapping"]
+        assert check_mapping(mapping, b"test.ui.ScreenKt.Screen(") == first
+        first_bundle_result = build(root, *flags, "--bundle")
+        first_bundle_bytes = Path(first_bundle_result["bundle"]).read_bytes()
+        with ZipFile(first_bundle_result["bundle"]) as archive:
+            assert archive.read("BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map") == first
+
+        # Clean rebuild must match incremental mapping, APK, and bundle byte for byte.
+        shutil.rmtree(root / ".kiln")
+        clean_apk_result = build(root, *flags)
+        assert check_mapping(mapping, b"test.ui.ScreenKt.Screen(") == first
+        assert Path(clean_apk_result["apk"]).read_bytes() == first_apk_bytes
+        clean_bundle_result = build(root, *flags, "--bundle")
+        assert Path(clean_bundle_result["bundle"]).read_bytes() == first_bundle_bytes
+
+        # If a Kotlin compiler version/lock does not provide compose-group-mapping,
+        # the build still succeeds and emits a clear diagnostic naming the artifact.
+        lock_file = root / "kiln.lock"
+        lock_lines = lock_file.read_text().splitlines()
+        pruned = []
+        skip = False
+        for line in lock_lines:
+            if line == "[tool compose-mapping]":
+                skip = True
+                continue
+            if skip and line.startswith("["):
+                skip = False
+            if not skip:
+                pruned.append(line)
+        lock_file.write_text("\n".join(pruned) + "\n")
+        shutil.rmtree(root / ".kiln")
+        fallback = build(root, *flags)
+        warnings = [w["message"] if isinstance(w, dict) else str(w) for w in fallback.get("warnings", [])]
+        expected_artifact = f"org.jetbrains.kotlin:compose-group-mapping:{kotlin}"
+        assert any(expected_artifact in w and f"Kotlin {kotlin}" in w for w in warnings), warnings
+        assert b"ComposeStackTrace -> $$compose:" not in mapping.read_bytes()
+        assert not (mapping.parent / "mapping-base.txt").exists()
+
+
+check_app_compose("2.4.21", "1.11.4")
+check_library_only_compose("2.4.21", "1.11.4")
+check_library_only_compose("2.3.0", "1.10.0")

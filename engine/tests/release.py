@@ -87,6 +87,28 @@ with TemporaryDirectory() as directory:
     locales = subprocess.check_output([tools / "aapt2", "dump", "configurations", apk], text=True)
     assert "fr" in locales and "de" not in locales
     flags = ["--locked", "--offline"]
+    # Changing just the Gradle property must relink the app and leave the
+    # zero-valued compile stub alone. Restoring the default restores the APK.
+    linked = apk.parent / "R-all.jar"
+    stub = apk.parent / "R.jar"
+
+    def label_field(jar):
+        return subprocess.check_output(["javap", "-classpath", jar, "test.kiln.R$string"], text=True)
+
+    assert "public static int label;" in label_field(linked)
+    original_ids = linked.read_bytes(), stub.read_bytes(), apk.read_bytes()
+    properties = root / "gradle.properties"
+    properties.write_text("android.nonFinalResIds=false\n")
+    run("build", "fullRelease", *flags)
+    assert "public static final int label;" in label_field(linked)
+    assert stub.read_bytes() == original_ids[1] and "public static int label;" in label_field(stub)
+    properties.write_text("android.nonFinalResIds=invalid\n")
+    assert "android.nonFinalResIds" in str(run("build", "fullRelease", *flags, success=False))
+    properties.write_text("android.nonFinalResIds=TRUE\n")
+    run("build", "fullRelease", *flags)
+    properties.unlink()
+    assert original_ids == (linked.read_bytes(), stub.read_bytes(), apk.read_bytes())
+
     bundle = Path(run("build", "fullRelease", "--bundle", *flags)["bundle"])
     with ZipFile(bundle) as archive:
         assert not any(n.endswith((".RSA", ".SF")) for n in archive.namelist())
@@ -202,5 +224,36 @@ with TemporaryDirectory() as directory:
     assert not any(p.exists() for p in sidecars)
     with ZipFile(apk) as a:
         assert "assets/dexopt/baseline.prof" not in a.namelist()
+
+    # Only the selected library profiles contribute install rules. An app
+    # startup profile by itself affects dex layout only.
+    add("baselineProfiles/startup-prof.txt", "Ltest/kiln/App;\n")
+    library = root / "shared"
+    library.mkdir()
+    (library / "kiln.xdl").write_text('androidLibrary { namespace "test.shared" }\n')
+    config.write_text(original.replace("  variants [", "  dependencies { implementation [:projects.shared] }\n  variants ["))
+
+    def rule(source, text):
+        path = library / "src" / source / "baselineProfiles/rules.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    rule("debug", "Ltest/kiln/App;\n")
+    run("build", "fullRelease")
+    assert not any(p.exists() for p in sidecars)
+    selected = rule("release", "Ltest/kiln/App;\n")
+    run("build", "fullRelease", *flags)
+    first = [p.read_bytes() for p in (apk, *sidecars)]
+    selected.write_text("HSPLtest/kiln/App;-><init>()V\n")
+    run("build", "fullRelease", *flags)
+    changed = [p.read_bytes() for p in (apk, *sidecars)]
+    assert all(a != b for a, b in zip(first, changed))
+    shutil.rmtree(root / ".kiln")
+    run("build", "fullRelease", *flags)
+    assert changed == [p.read_bytes() for p in (apk, *sidecars)]
+    selected.unlink()
+    run("build", "fullRelease", *flags)
+    assert not any(p.exists() for p in sidecars)
     project.write_text(before.replace("tools {", 'tools { androidPlugin "99.0.0",'))
     assert "unsupported Android plugin" in str(run("build", "fullRelease", *flags, success=False))

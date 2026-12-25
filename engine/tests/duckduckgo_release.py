@@ -1,11 +1,15 @@
 """Compare an unsigned DuckDuckGo release with the pinned Gradle build."""
 import argparse
 from collections import Counter
+from difflib import unified_diff
 import hashlib
+from itertools import islice
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
@@ -28,10 +32,114 @@ def identity(apk):
     return package.groups(), minimum[1], target[1]
 
 
-def manifest(apk):
+def dump(apk, kind, *args):
     aapt = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0/aapt2"
-    tree = subprocess.check_output([aapt, "dump", "xmltree", apk, "--file", "AndroidManifest.xml"], text=True)
-    return re.sub(r"\(line=\d+\)", "", tree)
+    return subprocess.check_output([aapt, "dump", kind, apk, *args]).decode("utf-8")
+
+
+def xml_tree(apk, name):
+    tree = dump(apk, "xmltree", "--file", name)
+    assert re.search(r"^ *E: ", tree, re.M), f"No decoded elements in {name}"
+    # Only the source positions on namespace/element records. The same
+    # sequence in a text node or attribute is part of the value.
+    return re.sub(r"^( *[NE]: .*) \(line=\d+\)$", r"\1", tree, flags=re.M)
+
+
+def xml_without_lines(data):
+    # Avoid thousands of SDK process launches when only ResXMLTree_node
+    # lineNumber changed. Leave the string pool, IDs, comments, attributes
+    # and values intact. Fall back to aapt2 on any unfamiliar layout.
+    if len(data) < 8 or struct.unpack_from("<HHI", data) != (3, 8, len(data)):
+        return None
+    result = bytearray(data)
+    offset = 8
+    while offset < len(data):
+        if offset + 8 > len(data):
+            return None
+        kind, header, size = struct.unpack_from("<HHI", data, offset)
+        if not 8 <= header <= size <= len(data) - offset:
+            return None
+        if 0x100 <= kind <= 0x104:
+            if header != 16:
+                return None
+            struct.pack_into("<I", result, offset + 8, 0)
+        offset += size
+    return result
+
+
+def resource_table(apk):
+    lines = dump(apk, "resources").split("\n")
+    # Enum/flag symbols are a map. Keep IDs, values and duplicates, and
+    # never reorder arrays, styles, configurations or other resource data.
+    for i, line in enumerate(lines):
+        if re.match(r"^      \([^)]*\) \(attr\) ", line):
+            end = i + 1
+            while end < len(lines) and lines[end].startswith("        "):
+                end += 1
+            lines[i + 1:end] = sorted(lines[i + 1:end])
+    assert any(line.startswith("    resource 0x") for line in lines), "Empty resource dump"
+    return "\n".join(lines)
+
+
+def compare_resources(reference, apk):
+    errors = []
+
+    def check(name, left, right):
+        if left != right:
+            diff = unified_diff(left.split("\n"), right.split("\n"), "Gradle", "Kiln", lineterm="")
+            errors.append(name + "\n" + "\n".join(islice(diff, 18)))
+
+    check("resources.arsc", resource_table(reference), resource_table(apk))
+    with ZipFile(reference) as gradle, ZipFile(apk) as kiln:
+        count = 0
+        for name in sorted(gradle.namelist()):
+            if name != "AndroidManifest.xml" and not name.startswith("res/"):
+                continue
+            left, right = gradle.read(name), kiln.read(name)
+            # AAPT2 shortens paths. Identify compiled XML by its chunk
+            # header, including files with no extension. Raw XML stays raw.
+            if name == "AndroidManifest.xml" or left.startswith(b"\x03\x00\x08\x00") or right.startswith(b"\x03\x00\x08\x00"):
+                count += 1
+                if name != "AndroidManifest.xml":
+                    if left == right:
+                        continue
+                    normalized = xml_without_lines(left)
+                    if normalized is not None and normalized == xml_without_lines(right):
+                        continue
+                check(name, xml_tree(reference, name), xml_tree(apk, name))
+            elif name.endswith(".xml") and left != right:
+                errors.append(f"Raw XML differs: {name}")
+    print(f"Checked resource table and {count} binary XML files; {len(errors)} differences")
+    assert not errors, "\n".join(errors[:10])
+
+
+def sidecars(reference, apk):
+    # AGP's numbered directories aren't API levels. Resolve them from
+    # output-metadata.json, which travels with the saved reference APK.
+    directory = reference.parent
+    metadata = json.loads((directory / "output-metadata.json").read_text())
+    gradle = {}
+    for item in metadata.get("baselineProfiles", []):
+        api = item["minApi"]
+        assert api in (28, 31) and api not in gradle, item
+        name, = item["baselineProfiles"]
+        gradle[api] = directory / name
+    assert set(gradle.values()) == set(directory.rglob("*.dm")), "Gradle .dm inventory differs from output metadata"
+    kiln = {api: apk.parent / "profile" / str(api) / apk.with_suffix(".dm").name for api in (28, 31)}
+    kiln = {api: path for api, path in kiln.items() if path.is_file()}
+    assert set(kiln.values()) == set((apk.parent / "profile").rglob("*.dm")), "Unexpected Kiln .dm"
+    assert gradle.keys() == kiln.keys(), f"Different .dm API levels: Gradle {sorted(gradle)}, Kiln {sorted(kiln)}"
+    return [reference, gradle.get(28, ""), gradle.get(31, ""), apk, kiln.get(28, ""), kiln.get(31, "")]
+
+
+def sdk_classpath():
+    lib = Path(os.environ["ANDROID_HOME"]) / "cmdline-tools" / os.getenv("KILN_CMDLINE_TOOLS", "latest") / "lib"
+    return os.pathsep.join(str(lib / f"{tool}-classpath.jar") for tool in ("apkanalyzer", "profgen"))
+
+
+def compare_code_profiles(reference, apk):
+    helper = Path(__file__).with_name("ReleaseParity.java")
+    subprocess.run(["java", "-Xmx2g", "-cp", sdk_classpath(), helper, *sidecars(reference, apk)], check=True)
 
 
 def mapping_entries(mapping):
@@ -91,7 +199,6 @@ def compare(gradle, apk, variant):
     outputs = gradle / "app/build/outputs"
     reference, = (outputs / "apk" / store / "release").glob("*.apk")
     assert identity(reference) == identity(apk), "Package, version or supported SDKs differ"
-    assert manifest(reference) == manifest(apk), "Decoded manifests differ"
     expected, libraries, methods = inventory(reference)
     actual, native, packed = inventory(apk)
     print(f"Non-dex entries: Gradle {len(expected)}, Kiln {len(actual)}")
@@ -101,6 +208,11 @@ def compare(gradle, apk, variant):
     different = sorted(s for s in expected if methods[s] != packed[s])
     assert not different, f"Different compression for {len(different)} entries: {different[:10]}"
     compare_shrinker(outputs / "mapping" / variant, apk.parent)
+    try:
+        compare_resources(reference, apk)
+    finally:
+        # Keep dex/profile diagnostics visible even with a resource mismatch.
+        compare_code_profiles(reference, apk)
 
 
 def run(source, workspace, variant):

@@ -17,7 +17,7 @@ def fixture(root):
     write(root / "settings.gradle", """\
 dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 rootProject.name = "comparison"
-include ":app", ":shared"
+include ":app", ":shared", ":legacy"
 """)
     write(root / "build.gradle", """\
 buildscript {
@@ -50,7 +50,10 @@ android {
         htmlReport = false
     }
 }
-dependencies { implementation project(":shared") }
+dependencies {
+    implementation project(":shared")
+    implementation project(":legacy")
+}
 """)
     write(root / "app/kiln.xdl", """\
 androidApplication {
@@ -60,7 +63,7 @@ androidApplication {
   versionCode 1
   versionName "1"
   lint { checkDependencies true, xmlReport true }
-  dependencies { implementation [:projects.shared] }
+  dependencies { implementation [:projects.shared, :projects.legacy] }
 }
 """)
     write(root / "shared/build.gradle", """\
@@ -71,15 +74,39 @@ android {
     defaultConfig { minSdk 24 }
 }
 """)
+    # :shared does not set xmlReport; it must still share :app's combined report.
     write(root / "shared/kiln.xdl", """\
 androidLibrary {
   namespace "kiln.parity.shared"
-  lint { xmlReport true }
+}
+""")
+    # :legacy has incompatible module-specific lint settings and must be reported separately
+    # without suppressing :app/:shared findings or dropping :legacy findings.
+    write(root / "legacy/build.gradle", """\
+plugins { id "com.android.library" }
+android {
+    namespace "kiln.parity.legacy"
+    compileSdk 36
+    defaultConfig { minSdk 24 }
+    lint {
+        disable += "HardcodedText"
+        xmlReport = true
+        htmlReport = false
+    }
+}
+dependencies { implementation project(":shared") }
+""")
+    write(root / "legacy/kiln.xdl", """\
+androidLibrary {
+  namespace "kiln.parity.legacy"
+  lint { disable ["HardcodedText"], xmlReport true }
+  dependencies { implementation [:projects.shared] }
 }
 """)
     write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
     write(root / "shared/src/main/AndroidManifest.xml", "<manifest/>")
-    for module in ("app", "shared"):
+    write(root / "legacy/src/main/AndroidManifest.xml", "<manifest/>")
+    for module in ("app", "shared", "legacy"):
         write(root / f"{module}/src/main/res/layout/{module}_title.xml", """\
 <TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="wrap_content"
@@ -112,6 +139,17 @@ public class Caller {
     int layout() { return kiln.parity.shared.R.layout.consumed; }
 }
 """)
+    write(root / "legacy/src/main/java/kiln/parity/legacy/LegacyCaller.java", """\
+package kiln.parity.legacy;
+public class LegacyCaller {
+    void inspect() { kiln.parity.shared.Api.answer(); }
+}
+""")
+    write(root / "legacy/src/main/res/layout/legacy_icon.xml", """\
+<ImageView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content" />
+""")
 
 
 def findings(root, module, report, *, gradle=False):
@@ -132,22 +170,14 @@ def findings(root, module, report, *, gradle=False):
     return result
 
 
-def compare(gradle, kiln):
-    # Independent controls catch a skipped module or a detector disabled in both tools.
-    required = Counter([
-        "app/src/main/java/kiln/parity/app/Caller.java:3 Warning [CheckResult]",
-        "shared/src/main/java/kiln/parity/shared/Api.java:4 Warning [CheckResult]",
-        "app/src/main/res/layout/app_title.xml:4 Warning [HardcodedText]",
-        "shared/src/main/res/layout/shared_title.xml:4 Warning [HardcodedText]",
-        "app/src/main/res/layout/app_title.xml:1 Warning [UnusedResources]",
-        "shared/src/main/res/layout/shared_title.xml:1 Warning [UnusedResources]",
-    ])
+def compare(gradle, kiln, required, *, label="combined"):
     for finding in sorted((gradle & kiln).elements()):
-        print(f"Both: {finding}")
-    differences = [f"Used resource marked unused: {key}" for key in gradle | kiln
+        print(f"Both ({label}): {finding}")
+    differences = [f"Used resource marked unused ({label}): {key}" for key in gradle | kiln
                    if "res/layout/consumed.xml:" in key and "[UnusedResources]" in key]
-    for category, delta in [("Missing Gradle control", required - gradle),
-                            ("Only Gradle", gradle - kiln), ("Only Kiln", kiln - gradle)]:
+    for category, delta in [(f"Missing Gradle control ({label})", required - gradle),
+                            (f"Only Gradle ({label})", gradle - kiln),
+                            (f"Only Kiln ({label})", kiln - gradle)]:
         differences.extend(f"{category}: {item}" for item in sorted(delta.elements()))
     if differences:
         raise AssertionError("\n".join(differences))
@@ -158,22 +188,45 @@ def check(gradle, offline):
     with TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         fixture(root)
-        subprocess.run([gradle, ":app:lintDebug", "--no-daemon", "--max-workers=1",
+        subprocess.run([gradle, ":app:lintDebug", ":legacy:lintDebug", "--no-daemon", "--max-workers=1",
                         "-Dorg.gradle.jvmargs=-Xmx768m -XX:ActiveProcessorCount=2", *flags],
                        cwd=root, check=True, timeout=420)
-        reference = findings(root, "app", root / "app/build/reports/lint-results-debug.xml", gradle=True)
+        app_ref = findings(root, "app", root / "app/build/reports/lint-results-debug.xml", gradle=True)
+        # Gradle's :app:lintDebug also includes :legacy's findings; filter to :app + :shared for the combined comparison.
+        combined_ref = Counter({k: v for k, v in app_ref.items() if not k.startswith("legacy/")})
+        legacy_ref = findings(root, "legacy", root / "legacy/build/reports/lint-results-debug.xml", gradle=True)
         process = subprocess.run(["kiln", "lint", "--once", "--json", *flags], cwd=root,
                                  stdout=subprocess.PIPE, text=True, timeout=300)
         if process.returncode:
             raise AssertionError(f"Kiln lint failed ({process.returncode}): {process.stdout}")
         data = json.loads(process.stdout)
-        if not data["ok"] or [r["module"] for r in data["reports"]] != [":app"]:
-            raise AssertionError(f"Expected one combined app report: {data}")
+        reports = {r["module"]: r for r in data["reports"]}
+        if not data["ok"] or set(reports) != {":app", ":legacy"}:
+            raise AssertionError(f"Expected combined :app and separate :legacy reports: {data}")
         model = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+        if {m.get("name") for m in model.findall("module")} != {":app", ":shared"}:
+            raise AssertionError("Combined SDK lint model should contain :app and :shared only")
         if model.find("module[@name=':app']/dep[@module=':shared']") is None:
             raise AssertionError("SDK lint model lost :app's dependency on :shared")
-        [xml] = data["reports"][0]["files"]
-        compare(reference, findings(root, "app", Path(xml)))
+        [app_xml] = reports[":app"]["files"]
+        [legacy_xml] = reports[":legacy"]["files"]
+        # Independent controls catch a skipped module or a detector disabled in both tools.
+        combined_required = Counter([
+            "app/src/main/java/kiln/parity/app/Caller.java:3 Warning [CheckResult]",
+            "shared/src/main/java/kiln/parity/shared/Api.java:4 Warning [CheckResult]",
+            "app/src/main/res/layout/app_title.xml:4 Warning [HardcodedText]",
+            "shared/src/main/res/layout/shared_title.xml:4 Warning [HardcodedText]",
+            "app/src/main/res/layout/app_title.xml:1 Warning [UnusedResources]",
+            "shared/src/main/res/layout/shared_title.xml:1 Warning [UnusedResources]",
+        ])
+        legacy_required = Counter([
+            "legacy/src/main/java/kiln/parity/legacy/LegacyCaller.java:3 Warning [CheckResult]",
+            "legacy/src/main/res/layout/legacy_icon.xml:1 Warning [ContentDescription]",
+        ])
+        compare(combined_ref, findings(root, "app", Path(app_xml)), combined_required, label="combined :app+:shared")
+        legacy_kiln = findings(root, "legacy", Path(legacy_xml))
+        assert not any("[HardcodedText]" in k for k in legacy_kiln), legacy_kiln
+        compare(legacy_ref, legacy_kiln, legacy_required, label="separate :legacy")
 
 
 if __name__ == "__main__":

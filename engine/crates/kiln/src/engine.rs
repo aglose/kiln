@@ -15,7 +15,8 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub files: BTreeMap<String, String>, /// The versions of the class folders it saw, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub saw: Vec<(String, Ver)>, /// Kotlin: the snapshots at the last compile, which `saw` may be ahead of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled: Vec<String>, /// Whatever the step wants to tell those after it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String> }
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
 /// One state of a class folder or class jar: hash of everything, Kotlin's snapshot, and the list of its classes.
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Debug)]
 pub struct Ver { pub all: String, pub snap: String, pub classes: String }
@@ -86,6 +87,12 @@ impl Engine {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
         Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+    }
+    /// Android plugin switches in gradle.properties accept true and false regardless of case.
+    pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
+        use kiln_xdl::outside::{Source, SourceKind};
+        let value = self.p.outside.look_up(&Source { kind: SourceKind::Property, name: name.into(), otherwise: Some(usual.to_string()), at: String::new() })?;
+        value.trim().to_ascii_lowercase().parse().map_err(|_| format!("gradle.properties: {name} must be true or false"))
     }
     pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
     /// Between two builds of the same process: new files, new project, same compilers.
@@ -203,7 +210,7 @@ impl Engine {
     fn start_worker(&self) -> Res<&Worker> {
         let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
         let heap = std::env::var("KILN_HEAP").unwrap_or_else(|_| {
-            let modules = self.p.modules.iter().filter(|m| m.tests.is_none()).count();
+            let modules = self.p.modules.iter().filter(|m| !m.is_synthetic()).count();
             default_heap(modules, machine_memory()).into()
         }); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));

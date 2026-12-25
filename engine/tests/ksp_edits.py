@@ -1,0 +1,196 @@
+"""Build a Room + Metro app, time edits and compare every output with a clean build."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+import tempfile
+import time
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def project(root, count):
+    write(root / "kiln.xdl", """project {
+  name "edits"
+  defaultVariant "debug"
+  tools { kotlin "2.4.21", ksp "2.3.12", androidBuildTools "36.0.0" }
+  defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
+}
+""")
+    write(root / "app/kiln.xdl", """androidApplication {
+  namespace "edits.app"
+  applicationId "edits.app"
+  versionCode 1
+  versionName "1"
+  targetSdk 36
+  buildTypes [debug: { unsigned true }]
+  metro { version "1.6.0" }
+  dependencies {
+    implementation ["androidx.room:room-runtime:2.8.5"]
+    ksp ["androidx.room:room-compiler:2.8.5"]
+  }
+}
+""")
+    main = root / "app/src/main"
+    write(main / "AndroidManifest.xml",
+          '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application/></manifest>')
+    src = main / "kotlin"
+    write(src / "Graph.kt", """package edits.app
+import dev.zacsweers.metro.DependencyGraph
+import dev.zacsweers.metro.Inject
+@Inject class Greeting
+@DependencyGraph interface AppGraph { val greeting: Greeting }
+""")
+    for n in range(count):
+        write(src / f"Item{n}.kt", f"package edits.app\nclass Item{n} {{ fun number(): Int = {n} }}\n")
+    return src / "Data.kt"
+
+
+def data(value, table="items", result="Int", block=0):
+    return f"""package edits.app
+import androidx.room.*
+@Entity(tableName = "{table}")
+data class Item(@PrimaryKey val id: Int)
+@Database(entities = [Item::class], version = 1, exportSchema = false)
+abstract class Store : RoomDatabase()
+fun value(): {result} = {value}
+fun other(): Int {{ return {block} }}
+"""
+
+
+def build(root, label, *flags):
+    start = time.monotonic()
+    result = subprocess.run(["kiln", "build", "--json", *flags], cwd=root,
+                            stdout=subprocess.PIPE, text=True)
+    elapsed = time.monotonic() - start
+    if result.returncode:
+        raise RuntimeError(result.stdout[:4000])
+    report = json.loads(result.stdout)
+    steps = {s["step"]: s["seconds"] for s in report["steps"]}
+    restored = any(s["why"] == "restored previous KSP outputs" for s in report["steps"])
+    if restored:
+        steps["restore"] = steps.pop(":app ksp")
+    print(f"{label:16} {elapsed:.3f}s  KSP {steps.get(':app ksp', 0):.3f}s  "
+          f"Kotlin {steps.get(':app kotlin', 0):.3f}s" + ("  restored" if restored else ""), flush=True)
+    out = root / ".kiln/debug/app"
+    files = [p for part in ("ksp", "kotlin", "javac") for p in (out / part).rglob("*") if p.is_file()]
+    assert any("Store_Impl" in p.name for p in files)
+    files.append(Path(report["apk"]))
+    return elapsed, steps, {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in files}
+
+
+def custom_processor(root, source):
+    # A project processor can inspect text that isn't part of a Kotlin signature.
+    provider = root / "codegen"
+    write(provider / "kiln.xdl", """jvmLibrary {
+  dependencies { implementation ["com.google.devtools.ksp:symbol-processing-api:2.3.12"] }
+}
+""")
+    write(provider / "src/main/resources/META-INF/services/com.google.devtools.ksp.processing.SymbolProcessorProvider",
+          "custom.Provider\n")
+    write(provider / "src/main/kotlin/Provider.kt", """package custom
+import com.google.devtools.ksp.processing.*
+import com.google.devtools.ksp.symbol.KSAnnotated
+import java.io.File
+
+class Provider : SymbolProcessorProvider {
+    override fun create(environment: SymbolProcessorEnvironment) = object : SymbolProcessor {
+        var done = false
+        override fun process(resolver: Resolver): List<KSAnnotated> {
+            if (!done) {
+                val file = resolver.getAllFiles().first { it.fileName == "Data.kt" }
+                val value = File(file.filePath).readText().substringAfter("return ").substringBefore(" }")
+                environment.codeGenerator.createNewFile(Dependencies(false, file), "edits.app", "Generated")
+                    .bufferedWriter().use { it.write("package edits.app; const val generated = $value") }
+                done = true
+            }
+            return emptyList()
+        }
+    }
+}
+""")
+    config = root / "app/kiln.xdl"
+    write(config, config.read_text().replace("ksp [", "ksp [:projects.codegen, "))
+    write(source, data(1))
+    _, _, first = build(root, "custom processor")
+    flags = ["--locked", "--offline"]
+    write(source, data(1, block=2))
+    _, steps, edited = build(root, "custom block", *flags)
+    assert ":app ksp" in steps
+    assert any(p.endswith("/Generated.kt") and first[p] != edited[p] for p in first)
+    write(source, data(1))
+    _, steps, restored = build(root, "custom undo", *flags)
+    assert "restore" in steps and restored == first
+    write(source, data(1, block=2))
+    shutil.rmtree(root / ".kiln/debug")
+    assert build(root, "custom clean", *flags)[2] == edited
+
+
+def run(root, args):
+    source = project(root, args.files)
+    if args.custom:
+        return custom_processor(root, source)
+    write(source, data(0))
+    build(root, "initial")
+    flags = ["--locked", "--offline"]
+    assert not build(root, "unchanged", *flags)[1]
+    edits = [("warmup", data(1), False)]
+    edits.extend(("expression", data(i + 2), False) for i in range(args.rounds))
+    edits += [("block", data(args.rounds + 1, block=1), False),
+              ("signature", data(4, result="Long"), True),
+              ("annotation", data(4, result="Long", table="renamed"), True)]
+    expected = []
+    times = []
+    for label, text, ksp in edits:
+        write(source, text)
+        elapsed, steps, outputs = build(root, label, *flags)
+        assert ":app kotlin" in steps
+        if args.check_steps:
+            assert (":app ksp" in steps) == ksp, (label, steps)
+        if label == "expression":
+            times.append(elapsed)
+        expected.append((label, text, outputs))
+    print(f"expression median {statistics.median(times):.3f}s", flush=True)
+    if args.check_steps:
+        app = root / ".kiln/debug/app"
+        _, signature, original = expected[-2]
+        _, annotation, renamed = expected[-1]
+        assert any("/ksp/" in p and original[p] != renamed.get(p) for p in original)
+        write(source, signature)
+        _, steps, outputs = build(root, "undo", *flags)
+        assert "restore" in steps and outputs == original
+        # A damaged previous result must not be restored on redo.
+        next((app / "ksp-previous/ksp").rglob("Store_Impl.kt")).unlink()
+        write(source, annotation)
+        _, steps, outputs = build(root, "damaged history", *flags)
+        assert ":app ksp" in steps and outputs == renamed
+        next((app / "ksp").rglob("Store_Impl.kt")).unlink()
+        _, steps, outputs = build(root, "missing output", *flags)
+        assert ":app ksp" in steps and outputs == renamed
+    for label, text, outputs in expected:
+        write(source, text)
+        shutil.rmtree(root / ".kiln/debug")
+        _, _, clean = build(root, "clean " + label, *flags)
+        assert outputs == clean, (label, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)])
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--files", type=int, default=300)
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--custom", action="store_true", help="exercise a source-reading project processor")
+    parser.add_argument("--check-steps", action="store_true")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        os.environ["KILN_OUT"] = str(root / ".kiln")
+        try:
+            run(root, parser.parse_args())
+        finally:
+            subprocess.run(["kiln", "stop"], cwd=root, check=True)

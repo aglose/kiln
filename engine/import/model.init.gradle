@@ -45,12 +45,15 @@ def variantOf = { a ->
   def types = a.buildTypes*.name; joined(fl + [([typeOf.name] + (attempt { typeOf.matchingFallbacks } ?: []) + ["debug"]).find { it in types } ?: typeOf.name])
 }
 
+def isFixturesDep = { d -> d instanceof org.gradle.api.artifacts.ModuleDependency && attempt { d.requestedCapabilities.any { it.name.endsWith("-test-fixtures") } } == true }
+def isFixturesVariant = { rv -> attempt { rv?.capabilities?.any { it.name.endsWith("-test-fixtures") } } == true }
+
 // A classpath in Gradle's own order: modules of the build by path and variant, libraries by their name and file.
 def classpath = { p, name, kind = "android-classes-jar" ->
   def c = p.configurations.findByName(name); if (c == null || !c.canBeResolved) return null
   def files = [:]; def order = []
   def view = c.incoming.artifactView { it.lenient = true; it.componentFilter { !(it instanceof ProjectComponentIdentifier) } }.artifacts
-  view.artifacts.each { files.computeIfAbsent(it.id.componentIdentifier, { [] }) << it.file.path }
+  view.artifacts.each { files.computeIfAbsent([it.id.componentIdentifier, isFixturesVariant(it.variant)], { [] }) << it.file.path }
   // Rules that a script gives (force, substitute, useVersion) cannot be read, but what they did can.
   c.incoming.resolutionResult.allDependencies { d ->
     if (!(d.requested instanceof ModuleComponentSelector) || !(d instanceof ResolvedDependencyResult)) return
@@ -65,29 +68,38 @@ def classpath = { p, name, kind = "android-classes-jar" ->
         { a, b -> a.raised != b.raised ? (a.raised ? b : a) : (a.to <= b.to ? a : b) })
     }
   }
-  def seen = [] as Set; def queue = new ArrayDeque([c.incoming.resolutionResult.root])
-  seen << c.incoming.resolutionResult.root.id
+  def seen = [] as Set; def queue = new ArrayDeque([[c.incoming.resolutionResult.root, null]])
+  seen << [c.incoming.resolutionResult.root.id, name.toLowerCase().contains("testfixtures")]
   while (queue) {
-    def n = queue.poll()
-    n.dependencies.each { d ->
+    def (n, rv) = queue.poll()
+    def deps = (rv != null ? attempt { n.getDependenciesForVariant(rv) } : null) ?: n.dependencies
+    deps.each { d ->
       if (d instanceof UnresolvedDependencyResult) { order << [unresolved: d.attempted.displayName, why: String.valueOf(d.failure.message)]; return }
-      def s = d.selected; if (d.constraint || !seen.add(s.id)) return
-      queue << s
+      def s = d.selected; def tf = isFixturesVariant(d.resolvedVariant)
+      if (d.constraint || !seen.add([s.id, tf])) return
+      queue << [s, d.resolvedVariant]
       if (s.id instanceof ModuleComponentIdentifier) {
         def repo = attempt { s.repositoryName }
         if (repo) resolvedAt.computeIfAbsent(repo, { new java.util.concurrent.ConcurrentSkipListSet() }).add(s.id.displayName)
       }
-      if (s.id instanceof ProjectComponentIdentifier) order << [module: s.id.projectPath, variant: d.resolvedVariant.displayName]
-      else if (files[s.id]) order << [lib: s.id.displayName, files: files[s.id], deps: s.dependencies.findAll { it instanceof ResolvedDependencyResult && !it.constraint }.collect { it.selected.id.displayName }.unique()]
+      if (s.id instanceof ProjectComponentIdentifier) order << [module: tf ? "${s.id.projectPath}@testFixtures".toString() : s.id.projectPath, variant: d.resolvedVariant.displayName]
+      else if (files[[s.id, tf]]) order << [lib: s.id.displayName, testFixtures: tf ?: null, files: files[[s.id, tf]], deps: s.dependencies.findAll { it instanceof ResolvedDependencyResult && !it.constraint }.collect { it.selected.id.displayName }.unique()].findAll { it.value != null }
     }
   }
-  files.findAll { !(it.key instanceof ModuleComponentIdentifier) }.each { order << [lib: it.key.displayName, files: it.value, local: true] }
+  files.findAll { !(it.key[0] instanceof ModuleComponentIdentifier) }.each { order << [lib: it.key[0].displayName, files: it.value, local: true] }
   // The graph above is in the order it was walked. The compilers and the manifest merger get Gradle's order: whoever uses something before what it uses.
   def rank = [:]; def type = org.gradle.api.attributes.Attribute.of("artifactType", String)
   (p.extensions.findByName("android") != null && kind != "jar" ? [kind, "jar"] : ["jar"]).each { t ->
-    attempt { c.incoming.artifactView { it.lenient = true; it.attributes.attribute(type, t) }.artifacts.artifacts.each { a -> def i = a.id.componentIdentifier; rank.putIfAbsent(i instanceof ProjectComponentIdentifier ? i.projectPath : i.displayName, rank.size()) } }
+    attempt { c.incoming.artifactView { it.lenient = true; it.attributes.attribute(type, t) }.artifacts.artifacts.each { a ->
+      def i = a.id.componentIdentifier; def tf = isFixturesVariant(a.variant)
+      def key = i instanceof ProjectComponentIdentifier ? (tf ? "${i.projectPath}@testFixtures".toString() : i.projectPath) : (tf ? "${i.displayName}@testFixtures".toString() : i.displayName)
+      rank.putIfAbsent(key, rank.size())
+    } }
   }
-  order.collect { it + [rank: rank[it.module ?: it.lib]] }
+  order.collect {
+    def k = it.module ?: (it.testFixtures ? "${it.lib}@testFixtures".toString() : it.lib)
+    it + [rank: rank[k]]
+  }
 }
 def declared = { p ->
   def out = [:]
@@ -101,7 +113,7 @@ def declared = { p ->
   }
   p.configurations.findAll { it.canBeDeclared && !it.name.startsWith("_") && it.name != "kilnVersions" }.each { c ->
     def l = c.dependencies.collect { d ->
-      if (d instanceof org.gradle.api.artifacts.ProjectDependency) return [module: d.path, transitive: d.transitive]
+      if (d instanceof org.gradle.api.artifacts.ProjectDependency) return [module: d.path, testFixtures: isFixturesDep(d) ?: null, transitive: d.transitive, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
       if (d instanceof org.gradle.api.artifacts.FileCollectionDependency) return [files: attempt { d.files.files*.path }]
       def bom = attempt { d.attributes.getAttribute(org.gradle.api.attributes.Attribute.of("org.gradle.category", org.gradle.api.attributes.Category))?.name?.contains("platform") }
       def artifacts = attempt { d.artifacts.toList() }
@@ -109,6 +121,7 @@ def declared = { p ->
       def supported = artifact != null && artifact.name == d.name && artifact.extension in ["aar", "jar"] &&
           artifact.type == artifact.extension && !artifact.url && !bom
       [lib: "${d.group}:${d.name}" + (d.version ? ":${d.version == "_" ? given["$d.group:$d.name" as String] ?: "_" : d.version}" : ""), bom: bom ?: null,
+       testFixtures: isFixturesDep(d) ?: null,
        artifactType: supported ? artifact.extension : null, classifier: supported ? artifact.classifier : null,
        unsupportedArtifacts: artifacts && !supported ? true : null, transitive: attempt { d.transitive }, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
     }
@@ -121,6 +134,96 @@ def declared = { p ->
 // variants and their toolchains, including ones this machine cannot build.
 def checkedTasks = java.util.concurrent.ConcurrentHashMap.newKeySet()
 def workByModule = new java.util.concurrent.ConcurrentHashMap()
+def verifiedAssetCopies = new java.util.concurrent.ConcurrentHashMap()
+def flattenSources
+flattenSources = { item, out ->
+  if (item == null) return true
+  if (item instanceof Collection) {
+    for (def x : item) { if (!flattenSources(x, out)) return false }
+    return true
+  }
+  if (item.getClass().isArray()) {
+    for (def x : item) { if (!flattenSources(x, out)) return false }
+    return true
+  }
+  out << item
+  true
+}
+def mainAssetDirsOf = { proj ->
+  def a = proj.extensions.findByName("android")
+  if (a == null) return [] as Set
+  def main = a.sourceSets.findByName("main")
+  if (main == null) return [] as Set
+  def dirs = [] as Set
+  (attempt { main.assets.srcDirs } ?: []).each { d -> dirs << d.toPath().toAbsolutePath().normalize() }
+  dirs
+}
+// Recognize only pure declarative Gradle Copy/Sync tasks writing into a
+// module-wide `main` generated assets directory, with zero custom actions,
+// `onlyIf` predicates, filters, renames, closure specs, task dependencies or generated inputs.
+def inspectAssetCopy = { t ->
+  def cls = t.class.name.replace("_Decorated", "")
+  if (!(cls in ["org.gradle.api.tasks.Copy", "org.gradle.api.tasks.Sync"])) return null
+  if (!t.enabled) return null
+  def onlyIfSpecs = attempt { t.onlyIf.specs }
+  if (onlyIfSpecs == null || onlyIfSpecs.size() != 1 || (attempt { onlyIfSpecs[0].description } ?: "") != "Task is enabled") return null
+  if (t.actions.size() != 1) return null
+  def act = t.actions[0]
+  if (act.class.name != "org.gradle.api.internal.project.taskfactory.StandardTaskAction" ||
+      (attempt { act.displayName } ?: "") != "Execute copy") return null
+  def deps = attempt { t.taskDependencies.getDependencies(t) }
+  def fins = attempt { t.finalizedBy.getDependencies(t) }
+  if (deps == null || !deps.empty || fins == null || !fins.empty) return null
+  def proj = t.project
+  if (proj.extensions.findByName("android") == null) return null
+  def dest = attempt { t.destinationDir }
+  if (dest == null) return null
+  def destPath = dest.toPath().toAbsolutePath().normalize()
+  def buildDir = proj.layout.buildDirectory.asFile.get().toPath().toAbsolutePath().normalize()
+  if (!destPath.startsWith(buildDir)) return null
+  if (!mainAssetDirsOf(proj).contains(destPath)) return null
+  def spec = attempt { t.mainSpec }
+  if (spec == null || !spec.children.empty || !spec.caseSensitive) return null
+  if (!(spec.duplicatesStrategy.toString() in ["INCLUDE", "FAIL"])) return null
+  def resolver = attempt { spec.buildRootResolver() }
+  if (resolver == null) return null
+  if (!resolver.allCopyActions.empty) return null
+  if (!resolver.patternSet.includeSpecs.empty || !resolver.patternSet.excludeSpecs.empty) return null
+  def destRel = attempt { resolver.destPath.pathString }
+  if (destRel != "") return null
+  def raw = []
+  if (!flattenSources(spec.sourcePaths, raw)) return null
+  def rootPath = proj.rootDir.toPath().toAbsolutePath().normalize()
+  def files = []
+  for (def entry : raw) {
+    def resolved = []
+    if (entry instanceof CharSequence || entry instanceof File || entry instanceof java.nio.file.Path) {
+      resolved << proj.file(entry)
+    } else if (entry instanceof org.gradle.api.file.RegularFile || entry instanceof org.gradle.api.file.Directory) {
+      resolved << entry.asFile
+    } else if (entry instanceof org.gradle.api.file.FileCollection) {
+      def bdeps = attempt { entry.buildDependencies.getDependencies(null) }
+      if (bdeps == null || !bdeps.empty) return null
+      resolved.addAll(entry.files.toList().sort { it.path })
+    } else {
+      return null
+    }
+    for (def f : resolved) {
+      if (f == null || !f.exists()) return null
+      def fp = f.toPath().toAbsolutePath().normalize()
+      if (fp.startsWith(buildDir)) return null
+      if (fp.startsWith(rootPath)) {
+        def parts = rootPath.relativize(fp).collect { it.toString() }
+        if (parts.any { it == "build" || it == ".kiln" }) return null
+      }
+      files << fp.toString()
+    }
+  }
+  def includes = (attempt { spec.includes.toList().sort() } ?: [])
+  def excludes = (attempt { spec.excludes.toList().sort() } ?: [])
+  if ((includes + excludes).any { !(it instanceof String) || it.empty || it.contains("\0") || it.contains("\\") || it.contains("[") || it.contains("{") }) return null
+  [name: t.name, dest: destPath.toString(), from: files, into: "", include: includes, exclude: excludes, flatten: false]
+}
 def extraWork = { p, v ->
   def variant = cap(v)
   def android = p.extensions.findByName("android") != null
@@ -143,6 +246,7 @@ def extraWork = { p, v ->
     def before = attempt { t.taskDependencies.getDependencies(t) }
     def after = attempt { t.finalizedBy.getDependencies(t) }
     if (before == null || after == null) result << "unverified task wiring for ${t.path}".toString()
+    def assetHook = (t.name ==~ /(pre.*Build|merge.*Assets|generate.*Assets|package.*)/)
     ((before ?: []) + (after ?: [])).each { dep ->
       if (dep.project.gradle == gradle && !checkedTasks.contains(dep.path)) todo.addLast(dep)
       def type = dep.class.name.replace("_Decorated", "")
@@ -151,6 +255,13 @@ def extraWork = { p, v ->
           type in ["androidx.room.gradle.RoomSchemaCopyTask", "org.gradle.api.tasks.compile.JavaCompile", "org.gradle.api.tasks.bundling.Jar",
                    "org.gradle.language.jvm.tasks.ProcessResources", "org.gradle.api.tasks.compile.GroovyCompile"]) return
       if (type == "org.gradle.api.DefaultTask" && dep.actions.empty) return
+      if (assetHook && dep.project.gradle == gradle && before?.contains(dep)) {
+        def copy = attempt { inspectAssetCopy(dep) }
+        if (copy != null) {
+          verifiedAssetCopies.computeIfAbsent(dep.project.path, { new java.util.concurrent.ConcurrentHashMap() })[dep.name] = copy
+          return
+        }
+      }
       result << "task ${dep.path} wired to ${t.path}".toString()
     }
   }
@@ -178,7 +289,8 @@ def tasksOf = { p, v ->
   out
 }
 // What Gradle ends up with for the wanted variant, after the default, the flavors and the build type were put together. `kiln import` compares it with the build files.
-def effective = { p, a, app, v, holders, resourcesOf ->
+def effective = { p, a, app, testMod, hasAndroidTest, v, holders, resourcesOf ->
+  def apk = app || testMod
   def dims = attempt { a.flavorDimensionList } ?: a.productFlavors*.dimension.unique(); def combos = [[]]
   dims.each { d -> combos = combos.collectMany { c -> a.productFlavors.findAll { it.dimension == d }.collect { c + [it] } } }
   def name = { l -> l.withIndex().collect { n, i -> i ? cap(n) : n }.join("") }; def pick = null
@@ -190,18 +302,18 @@ def effective = { p, a, app, v, holders, resourcesOf ->
   def sign = ([type] + fl + [a.defaultConfig]).findResult { x -> attempt { x.signingConfig } }; def fields = [:]; all { it.buildConfigFields }.each { m -> m.each { k, f -> fields[k] = [f.type, f.value] } }
   def sets = (["main"] + fl*.name.reverse() + [name(fl*.name), type.name, v]).findAll { it }.unique()
   // A script may have changed a value after all that, for this variant alone. The tasks of Android's plugin have the last word.
-  def task = { n, prop -> attempt { def x = p.tasks.findByName(n)?."$prop"; x instanceof org.gradle.api.provider.Provider ? x.orNull : x } }; def man = app ? "process${cap(v)}MainManifest" : "process${cap(v)}Manifest"
+  def task = { n, prop -> attempt { def x = p.tasks.findByName(n)?."$prop"; x instanceof org.gradle.api.provider.Provider ? x.orNull : x } }; def man = apk ? "process${cap(v)}MainManifest" : "process${cap(v)}Manifest"
   def items = task("generate${cap(v)}BuildConfig", "items"); if (items != null) fields = items.collectEntries { k, f -> [k, [String.valueOf(f.type), String.valueOf(f.value)]] }
   id = task(man, "applicationId") ?: id; vers = task(man, "versionName") ?: vers; def values = task(man, "manifestPlaceholders"); def none = { l -> l == null ? [] : l.toList() }
   if (values == null) { values = [:]; all { it.manifestPlaceholders }.each { values.putAll(it) } }
-  def result = [applicationId: app ? id : null, versionCode: app ? (task(man, "versionCode") ?: last { it.versionCode }) : null, versionName: app ? vers : null, minSdk: attempt { task(man, "minSdkVersion") as Integer } ?: last { it.minSdk }, targetSdk: app ? (attempt { task(man, "targetSdkVersion") as Integer } ?: last { it.targetSdk }) : null, sets: sets, buildConfigFields: fields, minify: attempt { type.minifyEnabled },
+  def result = [applicationId: apk ? id : null, versionCode: app ? (task(man, "versionCode") ?: last { it.versionCode }) : null, versionName: app ? vers : null, minSdk: attempt { task(man, "minSdkVersion") as Integer } ?: last { it.minSdk }, targetSdk: apk ? (attempt { task(man, "targetSdkVersion") as Integer } ?: last { it.targetSdk }) : null, sets: sets, buildConfigFields: fields, minify: attempt { type.minifyEnabled },
     resValues: all { it.resValues }.collectMany { it.keySet() }.unique(),
-    resourceValues: resourcesOf(task("generate${cap(v)}ResValues", "items")), placeholders: values.keySet().toList(), placeholderValues: holders(values), signing: app && sign ? [file: attempt { sign.storeFile?.path }, alias: attempt { sign.keyAlias }, schemes: (1..4).collect { i -> attempt { sign."enableV${i}Signing" } }] : null,
+    resourceValues: resourcesOf(task("generate${cap(v)}ResValues", "items")), placeholders: values.keySet().toList(), placeholderValues: holders(values), signing: apk && sign ? [file: attempt { sign.storeFile?.path }, alias: attempt { sign.keyAlias }, schemes: (1..4).collect { i -> attempt { sign."enableV${i}Signing" } }] : null,
     abiFilters: (all { it.ndk.abiFilters }.flatten() + none(task("package${cap(v)}", "abiFilters"))).unique(), native: [attempt { a.externalNativeBuild.cmake.path?.path }, attempt { a.externalNativeBuild.ndkBuild.path?.path }].findAll(),
     cmake: attempt { a.externalNativeBuild.cmake.path } ? [ndk: a.ndkVersion, version: attempt { a.externalNativeBuild.cmake.version }] + ["arguments", "cFlags", "cppFlags", "targets", "abiFilters"].collectEntries { n -> [n, all { x -> x.externalNativeBuild.cmake."$n" }.flatten().unique()] } : null, splits: [attempt { a.splits.abi.enable } ? "abi" : null, attempt { a.splits.density.enable } ? "density" : null].findAll(),
     parts: app ? (attempt { a.dynamicFeatures.toList() } ?: []) + [attempt { a.assetPacks } ? "asset packs" : null, attempt { a.bundle.texture.enableSplit } ? "textures" : null, attempt { a.bundle.deviceTier.enableSplit } ? "device tiers" : null, attempt { a.bundle.countrySet.enableSplit } ? "countries" : null].findAll() : [],
     noCompress: ((attempt { a.androidResources.noCompress } ?: []) + none(task("process${cap(v)}Resources", "noCompress"))).unique(), locales: ((attempt { a.androidResources.localeFilters } ?: []) + all { it.resourceConfigurations }.flatten() + none(task("process${cap(v)}Resources", "localeFilters"))).unique(), localeConfig: attempt { a.androidResources.generateLocaleConfig } ?: false]
-  if (app) {
+  if (apk || hasAndroidTest) {
     def args = [:]
     all { it.testInstrumentationRunnerArguments }.each { args.putAll(it) }
     result.device = [testApplicationId: last { it.testApplicationId }, runner: last { it.testInstrumentationRunner },
@@ -243,6 +355,82 @@ def kotlinStrings = { p ->
     if (local.containsKey(name)) known << (local[name] + suffix)
   }
   known
+}
+
+// Follow only a direct, quoted String mapping of a no-argument Kotlin
+// ValueSource. A field name or a value that happens to match HEAD is not
+// evidence of its origin. Kiln compares the result with the task separately.
+def gitFields = { p, constants ->
+  if (p.buildFile.name != "build.gradle.kts" || !constants) return
+  def plugins = new File(p.rootDir, "plugins")
+  if (!gradle.includedBuilds.any { it.projectDir == plugins }) return
+  def source = { file ->
+    if (!file.isFile() || file.canonicalFile != file.absoluteFile) return ""
+    def code = file.getText("UTF-8").replaceFirst(/(?s)^\s*\/\*.*?\*\//, "")
+    // Do not match examples in comments or multiline strings.
+    code.contains("/*") || code.contains('"""') ? "" : code
+  }
+  def script = source(p.buildFile)
+  def provider = ~/(?m)^[ \t]*val +(\w+) *= *providers\.of\((\w+)::class\.java\) *\{\s*\} *$/
+  def mapping = ~/(?m)^[ \t]*(\w+)\.buildConfigFields\??\.put\("(\w+)", *(\w+)\.map *\{ (.+) \}\) *$/
+  def sources = [:]
+  (script =~ provider).each { line, name, type ->
+    def imports = (script =~ /(?m)^import ((?:\w+\.)+)(\w+) *$/).findAll().findAll { it[2] == type }
+    if (imports.size() != 1 || (script =~ ("\\b" + name + "\\b")).count != 2) return
+    def prefix = imports[0][1].dropRight(1)
+    def folder = new File(plugins, "src/main/kotlin/" + prefix.replace('.', '/'))
+    def matches = []
+    folder.listFiles()?.findAll { it.name.endsWith(".kt") }?.each { file ->
+      def code = source(file)
+      if (!code.readLines().contains("package " + prefix)) return
+      // Only accept a helper that passes the literal arguments directly to
+      // ExecOperations and returns trimmed stdout without transforming it.
+      def helper = ~/(?xm)
+        ^private\ fun\ ExecOperations\.runCommand\(cmd:\ String\):\ String\ \{\s*
+          val\ (\w+)\ =\ ByteArrayOutputStream\(\)\s*
+          val\ (\w+)\ =\ ByteArrayOutputStream\(\)\s*
+          exec\ \{\s*
+            commandLine\ =\ cmd\.split\("\ "\)\s*
+            standardOutput\ =\ \1\s*
+            errorOutput\ =\ \2\s*
+          \}\s*
+          (?:if\ \(\2\.size\(\)\ >\ 0\)\ \{\s*
+            (?:println\("[^"\n]*"\)\s*)?
+            throw\ IOException\(String\(\2\.toByteArray\(\)\)\)\s*
+          \}\s*)?
+          return\ String\(\1\.toByteArray\(\)\)\.trim\(\)\s*
+        \}[ \t]*$/
+      if (!(code =~ helper)) return
+      def value = ~/(?xm)
+        ^abstract\ class\ (\w+)\ :\ ValueSource<String,\ ValueSourceParameters\.None>\ \{\s*
+          @get:Inject\s*abstract\ val\ (\w+):\ ExecOperations\s*
+          override\ fun\ obtain\(\):\ String\??\ \{\s*
+            return\ \2\.runCommand\("git\ rev-parse\ (?:--(abbrev-ref|short=[0-9]{1,2})\ )?HEAD"\)\s*
+          \}\s*
+        \}[ \t]*$/
+      (code =~ value).each { declaration, cls, receiver, flag ->
+        if (type == cls) matches << (flag ?: "revision")
+      }
+    }
+    if (matches.size() == 1) sources[name] = matches[0]
+  }
+  // Convert only the unconditional mappings at the start of onVariants.
+  def receiver = null
+  script.readLines().each { line ->
+    if (!line.trim() || line.trim().startsWith("//")) return
+    def start = line =~ /^\s*onVariants\s*\{\s*(\w+)\s*->\s*$/
+    if (start.matches()) { receiver = start.group(1); return }
+    def put = line =~ mapping
+    if (!receiver || !put.matches() || put.group(1) != receiver) { receiver = null; return }
+    def field = put.group(2), name = put.group(3), expression = put.group(4)
+    def c = constants[field], flag = sources[name]
+    if (!flag || c?.type != "String" || c.from || script.count('"' + field + '"') != 1 ||
+        expression != 'BuildConfigField("String", "\\"$it\\"", null)') return
+    if (flag.startsWith("short=") && !(flag.substring(6).toInteger() in 4..40)) return
+    c.value = null
+    c.git = flag == "abbrev-ref" ? "branch" : "revision"
+    if (flag.startsWith("short=")) c.short = flag.substring(6).toInteger()
+  }
 }
 
 // Constants for BuildConfig: type, value, and where the value comes from. A value that stands in no build file may be a secret; then only its name goes on.
@@ -307,11 +495,17 @@ def describe = { p ->
   }
   if (environments) m.testEnvironments = environments
   if (a != null) {
-    def app = p.plugins.hasPlugin("com.android.application"), lib = p.plugins.hasPlugin("com.android.library")
+    def app = p.plugins.hasPlugin("com.android.application"), lib = p.plugins.hasPlugin("com.android.library"), testMod = !app && !lib
     if (p.plugins.hasPlugin("com.android.dynamic-feature")) throw new GradleException("$p.path: Kiln does not support dynamic feature modules")
     m.kind = app ? "androidApplication" : lib ? "androidLibrary" : "androidTest"
+    def hasAndroidTest = lib && new File(p.projectDir, "src").listFiles()?.any { d ->
+      def any = false
+      if (d.name ==~ /androidTest([A-Z].*)?/) d.eachFileRecurse { any |= it.name ==~ /.*\.(kt|java)/ }
+      any
+    }
     def vs = attempt { app ? a.applicationVariants : a.libraryVariants }
-    m.android = [namespace: a.namespace, compileSdk: attempt { a.compileSdk } , minSdk: a.defaultConfig.minSdk, targetSdk: attempt { a.defaultConfig.targetSdk }, applicationId: attempt { a.defaultConfig.applicationId }, versionCode: attempt { a.defaultConfig.versionCode }, versionName: attempt { a.defaultConfig.versionName },
+    m.android = [namespace: a.namespace, compileSdk: attempt { a.compileSdk } , minSdk: a.defaultConfig.minSdk, targetSdk: attempt { a.defaultConfig.targetSdk } ?: attempt { a.targetSdk }, applicationId: attempt { a.defaultConfig.applicationId }, versionCode: attempt { a.defaultConfig.versionCode }, versionName: attempt { a.defaultConfig.versionName },
+      targetProjectPath: testMod ? attempt { a.targetProjectPath } : null,
       buildTools: attempt { a.buildToolsVersion }, resourcePrefix: attempt { a.resourcePrefix }, desugar: a.compileOptions.coreLibraryDesugaringEnabled,
       features: [compose: attempt { a.buildFeatures.compose }, buildConfig: attempt { a.buildFeatures.buildConfig }, resValues: attempt { a.buildFeatures.resValues }, viewBinding: attempt { a.buildFeatures.viewBinding }, dataBinding: attempt { a.buildFeatures.dataBinding }, aidl: attempt { a.buildFeatures.aidl }, renderScript: attempt { a.buildFeatures.renderScript }, prefab: attempt { a.buildFeatures.prefab }, mlModelBinding: attempt { a.buildFeatures.mlModelBinding }],
       flavors: a.productFlavors.toList().sort { f -> (attempt { a.flavorDimensionList } ?: []).indexOf(f.dimension) }.collect { f -> [name: f.name, dimension: f.dimension,
@@ -323,7 +517,7 @@ def describe = { p ->
       buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resourceValues: resourcesOf(attempt { b.resValues }), placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
         abiFilters: attempt { b.ndk.abiFilters.toList() },
         debugSymbolLevel: attempt { b.ndk.debugSymbolLevel?.toString()?.toUpperCase(Locale.ROOT) },
-        unsigned: attempt { app && b.signingConfig == null && a.defaultConfig.signingConfig == null },
+        unsigned: attempt { (app || testMod) && b.signingConfig == null && a.defaultConfig.signingConfig == null },
         fallbacks: attempt { b.matchingFallbacks.toList() }, keep: attempt { b.proguardFiles*.path }, consumerKeep: attempt { b.consumerProguardFiles*.path }] },
       resourceValues: resourcesOf(attempt { a.defaultConfig.resValues }),
       constants: constants(attempt { a.defaultConfig.buildConfigFields }), keep: attempt { a.defaultConfig.proguardFiles*.path }, consumerKeep: attempt { a.defaultConfig.consumerProguardFiles*.path }, jacoco: attempt { a.testCoverage.jacocoVersion }, selfInstrumenting: attempt { a.experimentalProperties["android.experimental.self-instrumenting"] as boolean },
@@ -345,7 +539,30 @@ def describe = { p ->
         excludes: a.packagingOptions.resources.excludes, pickFirsts: a.packagingOptions.resources.pickFirsts, merges: a.packagingOptions.resources.merges, jniExcludes: attempt { a.packaging.jniLibs.excludes.toList() }, jniPickFirsts: attempt { a.packaging.jniLibs.pickFirsts.toList() }, keepDebugSymbols: attempt { a.packaging.jniLibs.keepDebugSymbols.toList() }, legacyJni: a.packagingOptions.jniLibs.useLegacyPackaging, legacyDex: a.packagingOptions.dex.useLegacyPackaging] },
       bundle: app ? [splitAbi: attempt { a.bundle.abi.enableSplit }, splitDensity: attempt { a.bundle.density.enableSplit }, splitLanguage: attempt { a.bundle.language.enableSplit }, archive: attempt { a.bundle.storeArchive.enable }, libraries: attempt { a.dependenciesInfo.includeInBundle }] : null,
       sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
-    v = variantOf(a); m.effective = effective(p, a, app, v, holders, resourcesOf); m.android.constantsInEffect = constants(m.effective?.buildConfigFields); m.variant = v; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
+    if (app || testMod) {
+      // Store only whether the public Android debug credentials apply.
+      def standard = { sc ->
+        attempt {
+          sc.keyAlias.equalsIgnoreCase("androiddebugkey") && sc.keyPassword == "android" && sc.storePassword == "android"
+        } == true
+      }
+      def key = a.signingConfigs.findByName("debug")
+      m.android.standardDebugCredentials = standard(key)
+      def debugFiles = [] as Set
+      def debugFile = attempt { key?.storeFile?.toPath()?.toAbsolutePath()?.normalize() }
+      if (debugFile != null) debugFiles << debugFile
+      if (!["ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR"].any { System.getenv(it) }) {
+        def homeDebug = attempt { new File(System.getProperty("user.home"), ".android/debug.keystore").toPath().toAbsolutePath().normalize() }
+        if (homeDebug != null) debugFiles << homeDebug
+      }
+      def aliases = a.signingConfigs.findAll { sc ->
+        sc.name != "debug" && standard(sc) &&
+          debugFiles.contains(attempt { sc.storeFile?.toPath()?.toAbsolutePath()?.normalize() })
+      }.collect { it.name }.sort()
+      if (aliases) m.android.standardDebugAliases = aliases
+    }
+    v = variantOf(a); m.effective = effective(p, a, app, testMod, hasAndroidTest, v, holders, resourcesOf); m.android.constantsInEffect = constants(m.effective?.buildConfigFields); m.variant = v; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
+    if (app) attempt { gitFields(p, m.android.constantsInEffect) }
     if (app) {
       def code = attempt { universalCode(p, m) }
       if (code != null) {
@@ -360,19 +577,33 @@ def describe = { p ->
         [kind, dirs]
       }
     }
-    m.compile = classpath(p, "${v}CompileClasspath"); m.runtime = app ? classpath(p, "${v}RuntimeClasspath") : null
+    m.compile = classpath(p, "${v}CompileClasspath"); m.runtime = (app || testMod) ? classpath(p, "${v}RuntimeClasspath") : null
     // The order for the manifests, which is also that of resources, from strong to weak.
     // The tested app supplies some dependencies. Keep Gradle's complete
     // graphs here so import can also detect conflicts with the target.
-    if (app && p.configurations.findByName("${v}AndroidTestCompileClasspath")) {
+    if ((app || hasAndroidTest) && p.configurations.findByName("${v}AndroidTestCompileClasspath")) {
       m.deviceCompile = classpath(p, "${v}AndroidTestCompileClasspath")
       m.deviceRuntime = classpath(p, "${v}AndroidTestRuntimeClasspath")
     }
-    if (app) m.manifests = classpath(p, "${v}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
+    if (app || testMod) m.manifests = classpath(p, "${v}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
     m.desugarLib = classpath(p, "coreLibraryDesugaring", "jar")
   } else {
     m.kind = "jvmLibrary"; m.compile = classpath(p, "compileClasspath")
     m.sourceSets = [main: [java: p.sourceSets.main.java.srcDirs*.path, kotlin: attempt { p.sourceSets.main.kotlin.srcDirs*.path }, resources: p.sourceSets.main.resources.srcDirs*.path]]
+    def tfSet = attempt { p.sourceSets.findByName("testFixtures") }
+    if (tfSet != null) {
+      m.sourceSets.testFixtures = [java: tfSet.java.srcDirs*.path, kotlin: attempt { tfSet.kotlin.srcDirs*.path }, resources: tfSet.resources.srcDirs*.path]
+    }
+  }
+  def hasFixtures = a != null ? (attempt { a.testFixtures.enable } == true) : p.plugins.hasPlugin("java-test-fixtures")
+  if (hasFixtures) {
+    m.testFixtures = true
+    if (a != null && attempt { a.testFixtures.androidResources } == true) m.testFixturesResources = true
+    def tfPrefix = a ? "${v}TestFixtures" : "testFixtures"
+    m.testFixturesCompile = classpath(p, "${tfPrefix}CompileClasspath")
+    m.testFixturesRuntime = classpath(p, "${tfPrefix}RuntimeClasspath")
+    def tfKsp = a ? "ksp${cap(v)}TestFixturesKotlinProcessorClasspath".toString() : "kspTestFixturesKotlinProcessorClasspath"
+    m.testFixturesProcessors = classpath(p, tfKsp, "jar")
   }
   m.processors = classpath(p, "ksp${cap(v)}KotlinProcessorClasspath", "jar") ?: classpath(p, "kspKotlinProcessorClasspath", "jar")
   // Modules whose tests on this computer have sources.
@@ -381,8 +612,10 @@ def describe = { p ->
     // What a plugin sets by itself is not here, and what names a folder of this machine cannot be.
     if (run != null) m.testRun = [
       includeClasses: attempt { run.includes.toList().sort() }, excludeClasses: attempt { run.excludes.toList().sort() },
-      filters: attempt { [run.filter.includePatterns, run.filter.excludePatterns].any { !it.empty } },
-      categories: attempt { ["includeCategories", "excludeCategories", "includeTags", "excludeTags", "includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
+      includeTests: attempt { run.filter.includePatterns.toList().sort() }, excludeTests: attempt { run.filter.excludePatterns.toList().sort() },
+      includeCategories: attempt { run.options.includeCategories.toList().sort() }, excludeCategories: attempt { run.options.excludeCategories.toList().sort() },
+      includeTags: attempt { run.options.includeTags.toList().sort() }, excludeTags: attempt { run.options.excludeTags.toList().sort() },
+      engines: attempt { ["includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
       forkEvery: attempt { run.forkEvery }, environmentChanged: attempt { run.environment != System.getenv() },
       heap: attempt { run.maxHeapSize }, arguments: attempt { run.jvmArgs.findAll { !it.contains(p.rootDir.path) } }, properties: attempt { (run.systemProperties.findAll { k, x -> k != "java.awt.headless" && x != null } + (p.plugins.any { it.class.name.contains("Roborazzi") } ? p.providers.gradlePropertiesPrefixedBy("roborazzi.").get() : [:])).collectEntries { k, x -> [k as String, x as String] }.findAll { k, x -> !x.contains(p.rootDir.path) } }, forks: attempt { run.maxParallelForks }, platform: attempt { run.testFramework.class.name.contains("JUnitPlatform") }]
     m.testCompile = classpath(p, "${u}CompileClasspath"); m.testRuntime = classpath(p, "${u}RuntimeClasspath")
@@ -396,6 +629,8 @@ def describe = { p ->
   }
   m.tasks = tasksOf(p, v)
   m.extraWork = workByModule.getOrDefault(p.path, ["unverified task wiring for ${p.path}".toString()])
+  def assetCopies = verifiedAssetCopies[p.path]?.values()?.toList()?.sort { it.name }
+  if (assetCopies) m.generatedAssets = assetCopies
   m.versions = [kotlin: attempt { p.extensions.findByName("kotlin")?.coreLibrariesVersion }, ksp: m.tasks.ksp?.kspJars?.findResult { def x = it =~ /symbol-processing-aa(?:-embeddable)?-(\d[^\/]*)\.jar$/; x ? x[0][1] : null }]
   m
 }
@@ -407,14 +642,16 @@ if (gradle.parent == null) {
   def standIns = []
   gradle.projectsEvaluated {
     choose()
-    gradle.rootProject.allprojects.findAll { it.plugins.hasPlugin("java") }.each { p -> attempt {
-      def f = p.tasks.named("jar").get().archiveFile.get().asFile; if (f.exists()) return
-      def d = f.parentFile; while (d != p.projectDir && !d.exists()) { standIns << d; d = d.parentFile }
-      f.parentFile.mkdirs(); new java.util.zip.ZipOutputStream(new FileOutputStream(f)).close(); standIns.add(0, f)
-    } }
+    gradle.rootProject.allprojects.findAll { it.plugins.hasPlugin("java") }.each { p ->
+      ["jar", "testFixturesJar"].each { taskName -> attempt {
+        def f = p.tasks.named(taskName).get().archiveFile.get().asFile; if (f.exists()) return
+        def d = f.parentFile; while (d != p.projectDir && !d.exists()) { standIns << d; d = d.parentFile }
+        f.parentFile.mkdirs(); new java.util.zip.ZipOutputStream(new FileOutputStream(f)).close(); standIns.add(0, f)
+      } }
+    }
   }
   gradle.beforeProject { p ->
-    ["com.android.application", "com.android.library"].each { id ->
+    ["com.android.application", "com.android.library", "com.android.test"].each { id ->
       p.pluginManager.withPlugin(id) {
         def components = p.extensions.findByName("androidComponents")
         if (components != null) components.onVariants(components.selector().all()) { v ->
@@ -519,7 +756,8 @@ if (gradle.parent == null) {
         def folder = pattern.endsWith(suffix) ? pattern.dropRight(suffix.size()) : ""
         def uri = attempt { repo.url }
         if (uri && !uri.userInfo && !uri.query && !uri.fragment && folder.contains("[revision]") &&
-            folder.replace("[revision]", "version") ==~ /[a-zA-Z0-9._\/-]+/ &&
+            folder.replace("[revision]", "version").replace("[module]", "module") ==~ /[a-zA-Z0-9._\/-]+/ &&
+            !folder.split("/", -1).any { !it || it == "." || it.contains("..") } &&
             attempt { repo.metadataSources.gradleMetadataEnabled && !repo.metadataSources.ivyDescriptorEnabled } &&
             !(attempt { repo.configuredCredentials.isPresent() })) {
           def item = [url: uri.toString(), moduleDirectory: folder, only: coordinates.toList()]
@@ -558,6 +796,6 @@ if (gradle.parent == null) {
         }
       }
     }
-    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
+    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, userHome: System.getProperty("user.home"), name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
   }
 }

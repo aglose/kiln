@@ -445,3 +445,74 @@ fn one_flavor_cannot_supply_metro_to_every_variant() {
     let demo = m.variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
     assert!(m.dependencies_in(Scope::Main, &demo).any(|d| d.via == Some("metro")));
 }
+
+#[test]
+fn generated_assets_parse_merge_and_validate() {
+    let data = r#"androidLibrary {
+  namespace "org.example.data"
+  generatedAssets [
+    configPatches: { fromList { property "config_patches", otherwise "" } },
+    shared: { from ["extra/a.json"], into "cfg", include ["**/*.json"], exclude ["**/draft/**"], flatten true },
+  ]
+  flavors {
+    put [
+      demo: { generatedAssets [shared: { from ["demo/a.json"], into "demo-cfg" }] },
+    ]
+  }
+  buildTypes [
+    release: { generatedAssets [releaseOnly: { from ["rel/r.json"] }] },
+    staging: { like :release },
+  ]
+}
+"#;
+    let sources = sources_with(ROOT, &[("core/data", data)]).unwrap();
+    let p = Evaluated::new(&sources).project().unwrap();
+    let m = p.module(":core:data").unwrap();
+    let a = m.android.as_ref().unwrap();
+    let demo_debug = m.variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
+    let demo_rules = a.generated_assets_for(&demo_debug);
+    assert_eq!(demo_rules.keys().copied().collect::<Vec<_>>(), ["configPatches", "shared"]);
+    assert!(demo_rules["configPatches"].from_list.is_some());
+    assert_eq!(demo_rules["shared"].into, "demo-cfg");
+
+    let prod_staging = m.variants().into_iter().find(|v| v.name == "prodStaging").unwrap();
+    let staging_rules = a.generated_assets_for(&prod_staging);
+    assert_eq!(staging_rules.keys().copied().collect::<Vec<_>>(), ["configPatches", "releaseOnly", "shared"]);
+    assert_eq!(staging_rules["shared"].into, "cfg");
+    assert!(staging_rules["shared"].flatten);
+
+    for (bad, says) in [
+        (r#"generatedAssets [empty: {}]"#, "must specify 'from' or 'fromList'"),
+        (r#"generatedAssets [bad: { from ["a.json"], into "../escape" }]"#, "invalid 'into'"),
+        (r#"generatedAssets ["a/b": { from ["a.json"] }]"#, "invalid generatedAssets name"),
+    ] {
+        let mod_text = format!("androidLibrary {{\n  namespace \"org.example.data\"\n  {bad}\n}}\n");
+        let e = errors(ROOT, &[("core/data", &mod_text)]);
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn device_helpers_and_standalone_test_targets_must_be_other_applications() {
+    let helper_self = format!("{APP}\n").replace("  compose {}", "  testing { device { helpers [:projects.app] } }\n  compose {}");
+    assert!(errors(ROOT, &[("app", &helper_self)]).contains("cannot be its own device test helper"));
+    let helper_lib = format!("{APP}\n").replace("  compose {}", "  testing { device { helpers [:projects.core.data] } }\n  compose {}");
+    assert!(errors(ROOT, &[("app", &helper_lib)]).contains("device test helper :core:data must be an androidApplication"));
+    let test_lib = "androidTest {\n  app :projects.core.data\n  namespace \"org.example.bench\"\n}\n";
+    assert!(errors(ROOT, &[("feature/home", test_lib)]).contains("can only test an androidApplication"));
+    let test_self = "androidTest {\n  app :projects.feature.home\n  namespace \"org.example.bench\"\n}\n";
+    assert!(errors(ROOT, &[("feature/home", test_self)]).contains("cannot test itself"));
+}
+
+#[test]
+fn git_fields_and_debug_keys_must_be_unambiguous() {
+    for invalid in ["git :branch, short 8", "git :revision, short 3", "git :revision, short 41"] {
+        let app = APP.replace("LIMIT: 5", &format!("REF: {{ {invalid} }}"));
+        assert!(errors(ROOT, &[("app", &app)]).contains("short requires"));
+    }
+    let app = APP.replace("LIMIT: 5", "REF: { git :tag }");
+    assert!(!errors(ROOT, &[("app", &app)]).is_empty());
+    let app = APP.replace("versionCode 3", r#"debugKeystore "a"
+  signing [debug: { storeFile "b", storePassword { env "S" }, keyAlias "x", keyPassword { env "K" } }]"#);
+    assert!(errors(ROOT, &[("app", &app)]).contains("both define the debug key"));
+}

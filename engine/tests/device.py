@@ -1,12 +1,14 @@
 """Build and compare instrumented test APKs. Pass --device SERIAL to also run AndroidJUnitRunner."""
 import argparse
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+import threading
 import xml.etree.ElementTree as ET
 
 
@@ -65,6 +67,296 @@ def check_results(result, expected):
         name for name, status in expected.items() if status == "failed"]
     print("AndroidJUnitRunner", counts, flush=True)
     return suite
+
+
+def check_helpers_library_and_standalone(directory, tools, device):
+    """Exercise Maven/project helpers, library androidTest, and standalone com.android.test."""
+    android = "{http://schemas.android.com/apk/res/android}"
+    proj = Path(directory) / "extended"
+    shutil.copytree(Path(__file__).resolve().parents[1] / "example", proj,
+                    ignore=shutil.ignore_patterns(".kiln"))
+    label = proj.parent.name
+
+    def run_in(*args, success=True):
+        result = subprocess.run(["kiln", "device-test", "--once", "--json", *args], cwd=proj,
+                                stdout=subprocess.PIPE, text=True)
+        report = json.loads(result.stdout)
+        assert (result.returncode == 0) == report["ok"] == success, report
+        return report
+
+    def reject_in(message, *args):
+        report = run_in(*args, success=False)
+        assert any(message in e["message"] for e in report["errors"]), report
+
+    def make_apk(out_dir, pkg):
+        mf = out_dir / f"{pkg}.xml"
+        mf.write_text(f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+            package="{pkg}" android:versionCode="1">
+            <application android:hasCode="false" android:testOnly="true" android:label="{label}"/>
+        </manifest>""")
+        unsigned, signed = out_dir / f"{pkg}-unsigned.apk", out_dir / f"{pkg}.apk"
+        subprocess.run([tools / "aapt2", "link", "--manifest", mf, "--min-sdk-version", "24",
+                        "--target-sdk-version", "36", "-I", tools.parents[1] / "platforms/android-36/android.jar",
+                        "-o", unsigned], check=True)
+        prefs = Path(os.environ.get("ANDROID_PREFS_ROOT") or os.environ.get("ANDROID_SDK_HOME") or Path.home())
+        home = Path(os.environ.get("ANDROID_USER_HOME") or prefs / ".android")
+        subprocess.run([tools / "apksigner", "sign", "--ks", home / "debug.keystore", "--ks-pass", "pass:android",
+                        "--ks-key-alias", "androiddebugkey", "--out", signed, unsigned], check=True)
+        return signed
+
+    # Local Maven repository publishing transitive APK helpers and a non-APK JAR.
+    repo = Path(directory) / "m2"
+    apk_tmp = Path(directory) / "maven-apks"
+    apk_tmp.mkdir()
+    base_apk = make_apk(apk_tmp, "kiln.example.helper.mavenbase")
+    top_apk = make_apk(apk_tmp, "kiln.example.helper.maventop")
+    for group_path, name, pom, artifact in [
+        ("kiln/fixture/helper-base/1.0", "helper-base-1.0.apk",
+         "<project><groupId>kiln.fixture</groupId><artifactId>helper-base</artifactId><version>1.0</version><packaging>apk</packaging></project>",
+         base_apk),
+        ("kiln/fixture/helper-top/1.0", "helper-top-1.0.apk",
+         """<project><groupId>kiln.fixture</groupId><artifactId>helper-top</artifactId><version>1.0</version><packaging>apk</packaging>
+         <dependencies><dependency><groupId>kiln.fixture</groupId><artifactId>helper-base</artifactId><version>1.0</version><type>apk</type></dependency></dependencies></project>""",
+         top_apk),
+    ]:
+        dest = repo / group_path
+        dest.mkdir(parents=True)
+        (dest / name.replace(".apk", ".pom")).write_text(pom)
+        shutil.copyfile(artifact, dest / name)
+    bad = repo / "kiln/fixture/not-apk/1.0"
+    bad.mkdir(parents=True)
+    (bad / "not-apk-1.0.pom").write_text(
+        "<project><groupId>kiln.fixture</groupId><artifactId>not-apk</artifactId><version>1.0</version><packaging>jar</packaging></project>")
+    (bad / "not-apk-1.0.jar").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+
+    class Handler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=str(repo), **kw)
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        root_xdl = proj / "kiln.xdl"
+        root_xdl.write_text(root_xdl.read_text().replace(
+            'defaultVariant "debug"',
+            f'defaultVariant "debug"\n  repositories [:google, :mavenCentral, "http://127.0.0.1:{port}/"]'))
+
+        # Project helper application module.
+        helper_mod = proj / "helper"
+        (helper_mod / "src/main").mkdir(parents=True)
+        (helper_mod / "src/main/AndroidManifest.xml").write_text(
+            f'<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:label="{label}"/></manifest>')
+        (helper_mod / "src/main/java/kiln/example/helper/ProjectHelper.java").parent.mkdir(parents=True)
+        (helper_mod / "src/main/java/kiln/example/helper/ProjectHelper.java").write_text(
+            "package kiln.example.helper; public class ProjectHelper {}")
+        (helper_mod / "kiln.xdl").write_text("""androidApplication {
+  namespace "kiln.example.helper.project"
+  applicationId "kiln.example.helper.project"
+  versionCode 1
+  versionName "1.0"
+  targetSdk 36
+}
+""")
+
+        # Application with Maven (transitive) + project helpers.
+        app_manifest = proj / "app/src/main/AndroidManifest.xml"
+        app_manifest.write_text(app_manifest.read_text().replace("<application ", """<queries>
+        <package android:name="kiln.example.helper.maventop"/>
+        <package android:name="kiln.example.helper.mavenbase"/>
+        <package android:name="kiln.example.helper.project"/>
+    </queries>
+    <application """))
+        app_test = proj / "app/src/androidTest/kotlin/kiln/example/HelperCheckTest.kt"
+        app_test.parent.mkdir(parents=True)
+        app_test.write_text("""package kiln.example
+import org.junit.Test
+import org.junit.Assert.assertEquals
+import androidx.test.platform.app.InstrumentationRegistry
+class HelperCheckTest {
+    @Test fun installedHelpers() {
+        val pm = InstrumentationRegistry.getInstrumentation().targetContext.packageManager
+        for (pkg in listOf("kiln.example.helper.maventop", "kiln.example.helper.mavenbase", "kiln.example.helper.project")) {
+            val info = pm.getApplicationInfo(pkg, 0)
+            assertEquals("HELPER_LABEL", pm.getApplicationLabel(info).toString())
+        }
+    }
+}
+""".replace("HELPER_LABEL", label))
+        app_xdl = proj / "app/kiln.xdl"
+        base_app_xdl = app_xdl.read_text()
+
+        # Android Test Orchestrator must remain refused so tests cannot silently run without isolation.
+        app_xdl.write_text(base_app_xdl.replace("androidApplication {", """androidApplication {
+  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["androidx.test:orchestrator:1.5.0"] } }
+  testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
+        reject_in("Android Test Orchestrator", ":app", "--assemble-only")
+
+        # Non-APK Maven helper must be rejected strictly.
+        app_xdl.write_text(base_app_xdl.replace("androidApplication {", """androidApplication {
+  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["kiln.fixture:not-apk:1.0"] } }
+  testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
+        reject_in("non-APK", ":app", "--assemble-only")
+
+        # Valid Maven (transitive) + project helpers.
+        app_xdl.write_text(base_app_xdl.replace("androidApplication {", """androidApplication {
+  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["kiln.fixture:helper-top:1.0", :projects.helper] } }
+  testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
+        app_report = run_in(":app", "--assemble-only")
+        assert [Path(p).name for p in app_report["helperApks"]] == [
+            "helper-top-1.0.apk", "helper-base-1.0.apk", "helper-debug.apk"], app_report
+        for p in [app_report["apk"], app_report["testApk"], *app_report["helperApks"]]:
+            subprocess.run([tools / "apksigner", "verify", p], check=True)
+
+        # Library instrumentation tests (:greeting, self-instrumenting, accessing internal Kotlin + library res).
+        greeting = proj / "greeting"
+        (greeting / "src/main/res/values").mkdir(parents=True)
+        (greeting / "src/main/res/values/strings.xml").write_text(
+            '<resources><string name="greeting_title">Greeting Lib</string></resources>')
+        (greeting / "src/main/kotlin/kiln/example/greeting/InternalGreeting.kt").write_text(
+            'package kiln.example.greeting\ninternal fun secretWord(): String = "kiln-internal"\n')
+        lib_test = greeting / "src/androidTest/kotlin/kiln/example/greeting/GreetingDeviceTest.kt"
+        lib_test.parent.mkdir(parents=True)
+        lib_test.write_text("""package kiln.example.greeting
+import org.junit.Test
+import org.junit.Assert.assertEquals
+import androidx.test.platform.app.InstrumentationRegistry
+class GreetingDeviceTest {
+    @Test fun librarySelfInstrumented() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        assertEquals("kiln.example.greeting.test", inst.context.packageName)
+        assertEquals("kiln.example.greeting.test", inst.targetContext.packageName)
+        assertEquals("kiln-internal", secretWord())
+        assertEquals("Greeting Lib", inst.targetContext.getString(R.string.greeting_title))
+    }
+}
+""")
+        (greeting / "kiln.xdl").write_text("""androidLibrary {
+  namespace "kiln.example.greeting"
+  testing {
+    targetSdk 36
+    device { runner "androidx.test.runner.AndroidJUnitRunner" }
+  }
+  testDependencies {
+    unit { implementation [:libs.junit] }
+    device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] }
+  }
+}
+""")
+        lib_report = run_in(":greeting", "--assemble-only")
+        assert "apk" not in lib_report, lib_report
+        lib_apk = Path(lib_report["testApk"])
+        subprocess.run([tools / "apksigner", "verify", lib_apk], check=True)
+        lib_mf = ET.parse(lib_apk.parent / "AndroidManifest.xml")
+        assert lib_mf.getroot().get("package") == "kiln.example.greeting.test"
+        assert lib_mf.find("instrumentation").get(android + "targetPackage") == "kiln.example.greeting.test"
+        assert lib_mf.find("application").get(android + "testOnly") == "true"
+
+        # Standalone com.android.test module targeting :app (both target-app and selfInstrumenting modes).
+        standalone = proj / "standalone"
+        (standalone / "src/main/kotlin/kiln/example/standalone").mkdir(parents=True)
+        (standalone / "src/main/AndroidManifest.xml").write_text("""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <queries><package android:name="kiln.example"/></queries>
+</manifest>""")
+        standalone_src = standalone / "src/main/kotlin/kiln/example/standalone/StandaloneDeviceTest.kt"
+        standalone_src.write_text("""package kiln.example.standalone
+import org.junit.Test
+import org.junit.Assert.assertEquals
+import androidx.test.platform.app.InstrumentationRegistry
+class StandaloneDeviceTest {
+    @Test fun targetsApp() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        assertEquals("kiln.example.standalone", inst.context.packageName)
+        assertEquals("kiln.example", inst.targetContext.packageName)
+        assertEquals("kiln.example.MainActivity", kiln.example.MainActivity::class.java.name)
+    }
+}
+""")
+        standalone_xdl = standalone / "kiln.xdl"
+        standalone_xdl.write_text("""androidTest {
+  app :projects.app
+  namespace "kiln.example.standalone"
+  targetSdk 36
+  dependencies {
+    compileOnly [:projects.app]
+    implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"]
+  }
+  testing {
+    device { runner "androidx.test.runner.AndroidJUnitRunner" }
+  }
+}
+""")
+        standalone_report = run_in(":standalone", "--assemble-only")
+        standalone_apk = Path(standalone_report["testApk"])
+        for p in (standalone_report["apk"], standalone_apk):
+            subprocess.run([tools / "apksigner", "verify", p], check=True)
+        st_mf = ET.parse(standalone_apk.parent / "AndroidManifest.xml")
+        assert st_mf.getroot().get("package") == "kiln.example.standalone"
+        assert st_mf.find("instrumentation").get(android + "targetPackage") == "kiln.example"
+        assert st_mf.find("application").get(android + "testOnly") == "true"
+
+        # kiln lock --offline must preserve all three device targets and helper locks.
+        subprocess.run(["kiln", "lock", "--offline"], cwd=proj, check=True)
+        locked = ["--offline", "--locked"]
+        before = {
+            "app": digest(Path(app_report["apk"])),
+            "app_test": digest(Path(app_report["testApk"])),
+            "helper": digest(Path(app_report["helperApks"][-1])),
+            "lib_test": digest(lib_apk),
+            "standalone_test": digest(standalone_apk),
+        }
+        shutil.rmtree(proj / ".kiln")
+        r_app = run_in(":app", *locked, "--assemble-only")
+        r_lib = run_in(":greeting", *locked, "--assemble-only")
+        r_st = run_in(":standalone", *locked, "--assemble-only")
+        assert before == {
+            "app": digest(Path(r_app["apk"])),
+            "app_test": digest(Path(r_app["testApk"])),
+            "helper": digest(Path(r_app["helperApks"][-1])),
+            "lib_test": digest(Path(r_lib["testApk"])),
+            "standalone_test": digest(Path(r_st["testApk"])),
+        }, "clean rebuild APKs differed"
+
+        if device:
+            dev_opts = [*locked, "--device", device]
+            check_results(run_in(":app", *dev_opts), {"kiln.example.HelperCheckTest#installedHelpers": "passed"})
+            check_results(run_in(":greeting", *dev_opts), {"kiln.example.greeting.GreetingDeviceTest#librarySelfInstrumented": "passed"})
+            check_results(run_in(":standalone", *dev_opts), {"kiln.example.standalone.StandaloneDeviceTest#targetsApp": "passed"})
+
+        # Switch :standalone to selfInstrumenting true and verify manifest + clean rebuild (+ live run).
+        standalone_xdl.write_text(standalone_xdl.read_text().replace("androidTest {", "androidTest {\n  selfInstrumenting true"))
+        standalone_src.write_text("""package kiln.example.standalone
+import org.junit.Test
+import org.junit.Assert.assertEquals
+import androidx.test.platform.app.InstrumentationRegistry
+class StandaloneDeviceTest {
+    @Test fun selfInstrumented() {
+        val inst = InstrumentationRegistry.getInstrumentation()
+        assertEquals("kiln.example.standalone", inst.context.packageName)
+        assertEquals("kiln.example.standalone", inst.targetContext.packageName)
+        val info = inst.targetContext.packageManager.getApplicationInfo("kiln.example", 0)
+        assertEquals("kiln.example", info.packageName)
+    }
+}
+""")
+        # Toggling selfInstrumenting changes runtime packaging and must invalidate kiln.lock.
+        reject_in("does not fit the build files", ":standalone", *locked, "--assemble-only")
+        self_report = run_in(":standalone", "--assemble-only")
+        subprocess.run(["kiln", "lock", "--offline"], cwd=proj, check=True)
+        self_mf = ET.parse(Path(self_report["testApk"]).parent / "AndroidManifest.xml")
+        assert self_mf.getroot().get("package") == "kiln.example.standalone"
+        assert self_mf.find("instrumentation").get(android + "targetPackage") == "kiln.example.standalone"
+        self_digest = digest(Path(self_report["testApk"]))
+        shutil.rmtree(proj / ".kiln")
+        assert digest(Path(run_in(":standalone", *locked, "--assemble-only")["testApk"])) == self_digest
+        if device:
+            check_results(run_in(":standalone", *locked, "--device", device),
+                          {"kiln.example.standalone.StandaloneDeviceTest#selfInstrumented": "passed"})
+        print("Verified Maven/project helpers, library androidTest, and standalone com.android.test", flush=True)
+    finally:
+        srv.shutdown()
 
 
 def check_release_profile(project, device, adb):
@@ -237,3 +529,4 @@ public class ExtraTest {
         check_results(run(*options), {target: "passed", skip: "skipped"})
         if args.expect_api == 36:
             check_release_profile(Path(directory) / "profile", device, adb)
+    check_helpers_library_and_standalone(directory, tools, device)

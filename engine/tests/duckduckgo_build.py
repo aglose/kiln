@@ -14,50 +14,115 @@ from duckduckgo import compare_graph
 
 REVISION = "ab60c8c98e1cb9a130389416463ecaf555cec655"
 MODULE = Path("privacy-config/privacy-config-internal")
+PATCH_DIR = Path("config-patches")
 SCRIPT_SHA = "83d93e0d28dceff0e8257f6cdd60aa1c9857319552003c8ddba116a082a0fa0e"
 PATCHES = {"second.json": b'{"value":2}\n', "first.json": b'{"value":1}\n'}
 
+# (module_path, relative_dir, expected_test_count, gradle_test_task)
+COMMON_TEST_MODULES = (
+    (":settings-api", "settings/settings-api", 14, "testDebugUnitTest"),
+    (":voice-search-store", "voice-search/voice-search-store", 5, "testDebugUnitTest"),
+    (":web-compat-store", "web-compat/web-compat-store", 3, "testDebugUnitTest"),
+    (":cookies-store", "cookies/cookies-store", 7, "testDebugUnitTest"),
+    (":user-agent-store", "user-agent/user-agent-store", 6, "testDebugUnitTest"),
+)
+INTERNAL_TEST_MODULES = (
+    (":privacy-config-internal", str(MODULE), 16, "testDebugUnitTest"),
+)
+
+
+def test_modules(variant):
+    """Return the unit test modules compared against Gradle for `variant`."""
+    if variant == "internalDebug":
+        return (*COMMON_TEST_MODULES, *INTERNAL_TEST_MODULES)
+    if variant == "playDebug":
+        return COMMON_TEST_MODULES
+    return ()
+
+
+def gradle_test_tasks(targets):
+    """Build Gradle task paths for Android (`testDebugUnitTest`) and pure-JVM (`test`) modules."""
+    return [f"{module}:{task}" for module, _directory, _count, task in targets]
+
+
+def gradle_reference_args(targets):
+    """Gradle arguments that make the reference run execute every unit test.
+
+    DuckDuckGo enables Develocity Predictive Test Selection by default and pulls from its
+    anonymously readable remote build cache, so `testDebugUnitTest` can be restored FROM-CACHE
+    with a subset of the tests. Turn both off and force the test tasks to run.
+    """
+    args = ["--no-build-cache", "-Dpts.enabled=false"]
+    for task in gradle_test_tasks(targets):
+        args += [task, "--rerun"]
+    return args
+
+
+def gradle_results_dir(root, directory, task="testDebugUnitTest"):
+    """Locate Gradle's JUnit XML output directory for a unit test task."""
+    return root / directory / "build/test-results" / task
+
 
 def snapshot(module, patches):
-    """Freeze this revision's Gradle output as ordinary inputs to both builders."""
+    """Replace this revision's imperative copyConfigPatches doLast task with a declarative Copy task."""
     script = module / "build.gradle"
     if hashlib.sha256(script.read_bytes()).hexdigest() != SCRIPT_SHA:
         raise ValueError("Review the changed copyConfigPatches task before migrating")
     generated = module / "build/generated/assets/configPatches"
     assets = module / "src/main/assets"
+    patch_dir = module / PATCH_DIR
     files = list(generated.iterdir()) if generated.exists() else []
-    if assets.exists() or {p.name: p.read_bytes() for p in files} != patches:
+    if assets.exists() or patch_dir.exists() or {p.name: p.read_bytes() for p in files} != patches:
         raise ValueError("Unexpected config patch output or preexisting assets")
     if files:
-        assets.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(generated, assets)
-    # Keep the existing BuildConfig calculation, including patch order. Refuse
-    # changes to this frozen fixture's inputs instead of silently ignoring them.
+        patch_dir.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(generated, patch_dir)
+    elif generated.exists():
+        shutil.rmtree(generated)
+    # Keep the existing BuildConfig calculation and generated assets wiring,
+    # replacing only the imperative doLast closure with a declarative Copy task.
     prefix, rest = script.read_text().split("def getConfigPatchFiles() {")
     android = rest.split("\nandroid {", 1)[1].split("tasks.register('copyConfigPatches')")[0]
-    paths = ", ".join(f"file('src/main/assets/{name}').absolutePath" for name in patches)
+    build_config_paths = ", ".join(f"file('{PATCH_DIR.as_posix()}/{name}').absolutePath" for name in patches)
+    copy_from = ", ".join(f"file('{PATCH_DIR.as_posix()}/{name}')" for name in patches)
     script.write_text(prefix + """def getConfigPatchFiles() {
     if (rootProject.hasProperty('config_patches') || file('local.properties').exists()) {
         throw new GradleException("Run the migration again to change patches")
     }
-    return [""" + paths + """].join(',')
+    return [""" + build_config_paths + """].join(',')
 }
 
-android {""" + android)
+android {""" + android + """tasks.register('copyConfigPatches', Copy) {
+    from([""" + copy_from + """])
+    into(layout.buildDirectory.dir("generated/assets/configPatches"))
+}
+
+android.sourceSets.main.assets.srcDirs += layout.buildDirectory.dir("generated/assets/configPatches").get().asFile.path
+
+afterEvaluate {
+    tasks.matching { it.name.contains('mergeAssets') }.configureEach { task ->
+        task.dependsOn copyConfigPatches
+    }
+
+    tasks.matching { it.name.contains('preBuild') }.configureEach { task ->
+        task.dependsOn copyConfigPatches
+    }
+}
+""")
 
 
-def migrate(root, patches):
+def migrate(root, patches, targets=None):
     paths = []
     for name, data in patches.items():
         path = root.parent / name
         path.write_bytes(data)
         paths.append(str(path))
-    tests = [":settings-api:testDebugUnitTest"]
-    if patches:
-        tests.append(":privacy-config-internal:testDebugUnitTest")
+    if targets is None:
+        targets = (*COMMON_TEST_MODULES, *INTERNAL_TEST_MODULES) if patches else COMMON_TEST_MODULES
     subprocess.run(["./gradlew", "--no-configuration-cache", "--no-scan", "--quiet",
                     "-Pconfig_patches=" + ",".join(paths),
-                    ":privacy-config-internal:copyConfigPatches", *tests], cwd=root, check=True)
+                    ":privacy-config-internal:copyConfigPatches", *gradle_reference_args(targets)],
+                   cwd=root, check=True)
     snapshot(root / MODULE, patches)
     if patches:
         # The importer keeps dynamically computed strings out of XDL.
@@ -154,12 +219,12 @@ def compare_clean(root, variant, apk, edited, baseline):
 
 
 def edit_patch(root, variant, apk, digest, baseline=None):
-    patch = root / MODULE / "src/main/assets/second.json"
+    patch = root / MODULE / PATCH_DIR / "second.json"
     original = patch.read_bytes()
     for content in (b'{"value":42}\n', original):
         patch.write_bytes(content)
         report = kiln(root, variant, "build", "--once", "--locked", "--offline")
-        assert [s["step"] for s in report["steps"]] == [":app apk"], report["steps"][:5]
+        assert [s["step"] for s in report["steps"]] == [":privacy-config-internal assets", ":app apk"], report["steps"][:5]
         with ZipFile(apk) as archive:
             assert archive.read("assets/second.json") == content
         if content != original:
@@ -168,25 +233,47 @@ def edit_patch(root, variant, apk, digest, baseline=None):
             if baseline is not None:
                 compare_clean(root, variant, apk, edited, baseline)
     assert hashlib.sha256(apk.read_bytes()).hexdigest() == digest
-    print("Editing and restoring a patch only repackaged the APK and restored its original checksum")
+    print("Editing and restoring a patch only reran generated assets and APK packaging and restored its original checksum")
 
 
 def passed(directory):
+    xmls = sorted(directory.glob("TEST-*.xml"))
+    assert xmls, f"No JUnit XML reports in {directory}"
     cases = []
-    for xml in directory.glob("TEST-*.xml"):
+    for xml in xmls:
         for test in ElementTree.parse(xml).iter("testcase"):
             assert not any(test.find(tag) is not None for tag in ("skipped", "failure", "error")), xml
             cases.append((test.attrib["classname"], test.attrib["name"]))
     return sorted(cases)
 
 
-def compare_tests(root, variant, module, directory, count):
-    tests = kiln(root, variant, "test", module, "--once", "--locked", "--offline")
-    assert (tests["passed"], tests["failed"], tests["skipped"]) == (count, 0, 0)
-    gradle = passed(root / directory / "build/test-results/testDebugUnitTest")
-    actual = passed(root / tests["modules"][0]["xml"])
-    assert len(gradle) == count and gradle == actual, (gradle, actual)
-    print(f"All {count} {module} tests passed offline and matched Gradle")
+def compare_test_suite(root, variant, targets):
+    """Run Kiln tests offline for multiple modules and verify exact JUnit XML parity and warm reuse."""
+    assert targets, "No unit test modules selected"
+    modules = [module for module, _directory, _count, _task in targets]
+    assert len(set(modules)) == len(modules), f"Duplicate test modules: {modules}"
+    expected_total = sum(count for _module, _directory, count, _task in targets)
+    tests = kiln(root, variant, "test", *modules, "--once", "--locked", "--offline")
+    assert (tests["passed"], tests["failed"], tests["skipped"]) == (expected_total, 0, 0), tests
+    reported = {entry["module"]: entry for entry in tests["modules"]}
+    assert set(reported) == set(modules), (sorted(reported), sorted(modules))
+    for module, directory, count, task in targets:
+        entry = reported[module]
+        assert (entry["passed"], entry["failed"], entry["skipped"]) == (count, 0, 0), (module, entry)
+        gradle = passed(gradle_results_dir(root, directory, task))
+        actual = passed(root / entry["xml"])
+        assert len(gradle) == count and gradle == actual, (module, gradle, actual)
+    warm = kiln(root, variant, "test", *modules, "--once", "--locked", "--offline")
+    assert (warm["passed"], warm["failed"], warm["skipped"]) == (expected_total, 0, 0), warm
+    warm_by_module = {entry["module"]: entry for entry in warm["modules"]}
+    assert set(warm_by_module) == set(modules), (sorted(warm_by_module), sorted(modules))
+    assert all(warm_by_module[m].get("same") is True for m in modules), warm["modules"]
+    print(f"All {expected_total} tests across {len(targets)} modules ({', '.join(modules)}) "
+          f"passed offline, matched Gradle XML, and reused warm results")
+
+
+def compare_tests(root, variant, module, directory, count, task="testDebugUnitTest"):
+    compare_test_suite(root, variant, [(module, directory, count, task)])
 
 
 def build(root, variant, patches):
@@ -216,8 +303,9 @@ def build(root, variant, patches):
         assert field in gradle.read_text() and field in generated.read_text()
         baseline = (restored, before, misses) if snapshot else None
         edit_patch(root, variant, apk, digest, baseline)
-        compare_tests(root, variant, ":privacy-config-internal", MODULE, 16)
-    compare_tests(root, variant, ":settings-api", "settings/settings-api", 14)
+    targets = test_modules(variant)
+    if targets:
+        compare_test_suite(root, variant, targets)
     assert (root / "kiln.lock").read_bytes() == lock
     return apk
 
@@ -233,12 +321,19 @@ def checkout(source, root):
 def prepare(source, root, variant):
     checkout(source, root)
     patches = PATCHES if variant == "internalDebug" else {}
-    migrate(root, patches)
+    migrate(root, patches, targets=test_modules(variant))
     imported = kiln(root, variant, "import")
     assert imported["variant"] == variant and not imported["gaps"]
     compare_graph(root, variant)
+    xdl = (root / MODULE / "kiln.xdl").read_text()
     expected = '{ localProperty "CONFIG_PATCHES" }' if patches else '""'
-    assert f"CONFIG_PATCHES: {expected}" in (root / MODULE / "kiln.xdl").read_text()
+    assert f"CONFIG_PATCHES: {expected}" in xdl
+    assert "generatedAssets" in xdl and "copyConfigPatches:" in xdl, xdl
+    if patches:
+        for name in patches:
+            assert f'"{PATCH_DIR.as_posix()}/{name}"' in xdl, xdl
+    else:
+        assert "from []" in xdl, xdl
     if os.environ.get("GITHUB_ACTIONS") == "true":
         subprocess.run(["./gradlew", "--stop"], cwd=root, check=True)
     return patches

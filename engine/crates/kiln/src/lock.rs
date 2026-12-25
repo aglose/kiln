@@ -20,7 +20,7 @@ pub const FILE: &str = "kiln.lock";
 pub struct Entry { pub file: String, pub sum: String, /// The repository's name; empty if nobody knows it.
     pub from: String, /// Its address relative to the folder of the version, if that is not its name.
     pub at: Option<String> }
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Lock { pub libraries: BTreeMap<String, Vec<Entry>>, /// `runtime :app demoDebug` to the names of modules and libraries in order.
     pub lists: BTreeMap<String, Vec<String>> }
 /// The name of a list. A module without Android has no variant.
@@ -47,16 +47,22 @@ fn aapt2(plugin: AndroidPlugin) -> (&'static str, [(&'static str, &'static str);
 const PROTOC: [&str; 4] = ["linux-x86_64", "linux-aarch_64", "osx-x86_64", "osx-aarch_64"];
 /// The version of JaCoCo that comes with the Android tools.
 const JACOCO: &str = "0.8.14";
-// The Compose compiler plugin supplies a separate mapping generator. Only
-// enable the version whose mapping format has been compared with Gradle.
-const COMPOSE_MAPPING: &[&str] = &[
-    "org.jetbrains.kotlin:compose-group-mapping:2.4.21",
-    "org.jetbrains.kotlin:kotlin-stdlib:2.2.21",
-    "org.ow2.asm:asm:9.9.1", "org.ow2.asm:asm-tree:9.9.1",
-];
+// The Compose compiler plugin supplies a separate mapping generator starting in Kotlin 2.3.
+const COMPOSE_MAPPING_ASM: &str = "9.9.1";
+pub(crate) fn compose_mapping_artifact(kotlin: &str) -> String {
+    format!("org.jetbrains.kotlin:compose-group-mapping:{kotlin}")
+}
+fn compose_mapping_parts(kotlin: &str) -> Vec<String> {
+    vec![
+        compose_mapping_artifact(kotlin),
+        format!("org.jetbrains.kotlin:kotlin-stdlib:{kotlin}"),
+        format!("org.ow2.asm:asm:{COMPOSE_MAPPING_ASM}"),
+        format!("org.ow2.asm:asm-tree:{COMPOSE_MAPPING_ASM}"),
+    ]
+}
 fn compose_mapping(p: &Project) -> bool {
-    p.kotlin_version == "2.4.21" && p.modules.iter().any(|m| m.features.compose.is_some()
-        && m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.minify.is_some())))
+    p.modules.iter().any(|m| m.features.compose.is_some())
+        && p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.minify.is_some())))
 }
 
 /// What the steps need besides the project's own libraries. `{kotlin}` and the like are replaced; a tool is only there if everything in its first line has a version.
@@ -126,8 +132,9 @@ impl Lock {
         for (a, t) in self.apps() { if let Some(x) = p.module(&a).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
         let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", p.android_plugin.version().into())); }
         let mut want: Vec<(String, Vec<String>)> = vec![];
+        let cm_artifact = compose_mapping_artifact(&p.kotlin_version);
         if users && compose_mapping(p) {
-            want.push(("compose-mapping".into(), COMPOSE_MAPPING.iter().map(|s| s.to_string()).collect()));
+            want.push(("compose-mapping".into(), compose_mapping_parts(&p.kotlin_version)));
         }
         for (tool, parts) in TOOLS {
             if *tool == "d8" {
@@ -143,10 +150,18 @@ impl Lock {
         let new: BTreeSet<&String> = want.iter().flat_map(|w| &w.1).filter(|n| !self.libraries.contains_key(n.split('@').next().unwrap())).collect(); let got = Mutex::new(vec![]);
         kiln_resolve::net::spread(new.into_iter().collect(), 24, |n, _| {
             let (name, ext) = n.split_once('@').unwrap_or((n, "jar")); let q: Vec<&str> = name.split(':').collect(); let file = q.get(3).map_or(format!("{}-{}.{ext}", q[1], q[2]), |c| format!("{}-{}-{c}.{ext}", q[1], q[2])); let id: Id = (q[0].into(), q[1].into());
-            let f = File { name: file.as_str().into(), url: file.as_str().into(), kind: ext.into(), sha256: None, or_jar: false, may_miss: ext == "exe" };
+            let f = File { name: file.as_str().into(), url: file.as_str().into(), kind: ext.into(), sha256: None, or_jar: false, may_miss: ext == "exe" || name == cm_artifact };
             got.lock().unwrap().push(repos.fetch(&id, q[2], ANYWHERE, &f, &store.dir.join("files")).map(|k| k.map(|k| (name.to_string(), Entry { file: k.name, sum: k.sum, from: k.repo.map_or(String::new(), |r| repos.list[r].name.clone()), at: None }))));
         });
-        for g in got.into_inner().unwrap() { if let Some((n, e)) = g? { self.libraries.insert(n, vec![e]); } }
+        let mut fetched = BTreeMap::new();
+        for g in got.into_inner().unwrap() { if let Some((n, e)) = g? { fetched.insert(n, e); } }
+        // Omit the optional Compose mapping tool when a Kotlin compiler version does not ship it,
+        // without leaving unused ASM entries behind in kiln.lock.
+        if !self.libraries.contains_key(&cm_artifact) && !fetched.contains_key(&cm_artifact) {
+            want.retain(|(t, _)| t != "compose-mapping");
+        }
+        let needed: BTreeSet<&str> = want.iter().flat_map(|(_, l)| l.iter().map(|n| n.split('@').next().unwrap())).collect();
+        for (n, e) in fetched { if needed.contains(n.as_str()) { self.libraries.insert(n, vec![e]); } }
         for (t, l) in want { let l: Vec<String> = l.into_iter().map(|n| n.split('@').next().unwrap().to_string()).filter(|n| self.libraries.contains_key(n)).collect(); if l.is_empty() { return Err(format!("no repository has {t}")); } self.lists.insert(format!("tool {t}"), l); }
         let (version, binaries) = aapt2(p.android_plugin);
         let mut l = vec![]; for (o, sum) in binaries { let n = format!("com.android.tools.build:aapt2:{}:{o}", version); self.libraries.insert(n.clone(), vec![Entry { file: format!("aapt2-{}-{o}.jar", version), sum: sum.into(), from: repos.list.iter().find(|r| r.url == kiln_resolve::repos::GOOGLE).map_or(String::new(), |r| r.name.clone()), at: None }]); l.push(n); } self.lists.insert("tool aapt2".into(), l);
@@ -159,7 +174,11 @@ impl Lock {
         let l = self.list("made for"); if l.is_empty() { return Some("it does not say what it was made for".into()); } if l[0] != whole(p) { return Some("the versions of the tools, the repositories or the rules for libraries changed".into()); }
         // A build does not mind what there is for tests. For them, all modules with tests must be there.
         let tests = p.modules.iter().any(|m| m.tests.is_some()); if tests && !self.tests() { return Some("it has no libraries for tests yet".into()); }
-        let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().filter(|l| tests || !l.contains("@test ")).cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
+        let present: HashSet<&str> = p.modules.iter().map(|m| m.path.as_str()).collect();
+        let (old, new): (BTreeSet<String>, BTreeSet<String>) = (l[1..].iter().filter(|l| {
+            let path = l.split(' ').next().unwrap_or("");
+            tests || (!path.ends_with("@test") && (!path.ends_with("@testFixtures") || present.contains(path)))
+        }).cloned().collect(), p.modules.iter().map(|m| format!("{} {}", m.path, declared(m))).collect()); let bad: BTreeSet<&str> = old.symmetric_difference(&new).map(|x| x.split(' ').next().unwrap()).collect();
         (!bad.is_empty()).then(|| { let l: Vec<&str> = bad.iter().take(5).copied().collect(); format!("the dependencies of {}{} changed", l.join(", "), if bad.len() > 5 { format!(" and {} more", bad.len() - 5) } else { String::new() }) })
     }
 
@@ -175,29 +194,44 @@ impl Lock {
             if x["kind"] == "androidApplication" && (!x["compile"].is_array() || !x["runtime"].is_array()) {
                 out.push(format!("{path}: Gradle did not supply both compile and runtime class paths for {v}. Check that the variant is enabled"));
             }
-            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"), ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"),
+            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"),
+                ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"),
+                ("testFixturesCompile", "compile"), ("testFixturesRuntime", "runtime"), ("testFixturesProcessors", "processors"),
                 ("deviceCompile", "compile"), ("deviceRuntime", "runtime")] {
                 let Some(a) = x[theirs].as_array() else { continue };
                 let device = theirs.starts_with("device");
-                let test = if device { format!("{path}@androidTest") } else { format!("{path}@test") };
-                let path = if device || theirs.starts_with("test") { &test } else { path };
+                let fixtures = theirs.starts_with("testFixtures");
+                let unit = theirs.starts_with("test") && !fixtures;
+                let test = if device { format!("{path}@androidTest") } else if fixtures { format!("{path}@testFixtures") } else { format!("{path}@test") };
+                let path = if device || fixtures || unit { &test } else { path };
                 let none = vec![];
-                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || theirs.starts_with("test")).then_some(&none)) else { continue };
+                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit).then_some(&none)) else { continue };
                 // Gradle resolves the test runtime with its target. Compare only
                 // what would remain after removing the target's exact components.
+                let standalone_target = (theirs == "runtime" && x["kind"] == "androidTest" && x["android"]["selfInstrumenting"] != true).then(|| {
+                    x["android"]["targetProjectPath"].as_str()
+                        .or_else(|| x["declared"]["testedApks"].as_array().and_then(|l| l.first()).and_then(|e| e["module"].as_str()))
+                        .and_then(|target| m["modules"].as_array()?.iter().find(|mod_| mod_["path"].as_str() == Some(target)))
+                }).flatten();
                 let supplied: HashSet<&str> = x["runtime"].as_array().filter(|_| theirs == "deviceRuntime")
+                    .or_else(|| standalone_target.and_then(|t| t["runtime"].as_array()))
                     .into_iter().flatten().filter_map(|e| e["module"].as_str().or(e["lib"].as_str())).collect();
                 let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
                 for (i, e) in a.iter().enumerate() {
-                    let name = e["module"].as_str().or(e["lib"].as_str()).unwrap_or("").to_string(); if supplied.contains(name.as_str()) || !seen.insert(name.clone()) || e["module"].is_null() && e["files"].as_array().is_none_or(|f| f.is_empty()) { continue; } names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name.clone()));
+                    let name = e["module"].as_str().or(e["lib"].as_str()).unwrap_or("").to_string(); let tf = e["testFixtures"] == true;
+                    if supplied.contains(name.as_str()) || !seen.insert((name.clone(), tf)) || e["module"].is_null() && e["files"].as_array().is_none_or(|f| f.is_empty()) { continue; } names.push((e["rank"].as_u64().unwrap_or(u64::MAX), i, name.clone()));
                     let file = |f: &str| f.rsplit('/').next().unwrap_or("").to_string(); let want: BTreeSet<String> = e["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(file).collect();
-                    if let Some(n) = mine.iter().find(|n| n.split('#').next() == Some(&name)).filter(|_| e["module"].is_null()) { let got: BTreeSet<String> = self.libraries.get(n).into_iter().flatten().map(|f| f.file.clone()).collect(); if got != want { out.push(format!("{path}: Gradle takes {} from {name}, and Kiln {}", say(&want), say(&got))); } }
+                    let matching = mine.iter().filter(|n| n.split('#').next() == Some(&name)).collect::<Vec<_>>();
+                    if !matching.is_empty() && e["module"].is_null() {
+                        let exact = matching.iter().any(|n| self.libraries.get(*n).into_iter().flatten().map(|f| f.file.clone()).collect::<BTreeSet<_>>() == want);
+                        if !exact { let got: BTreeSet<String> = self.libraries.get(matching[0]).into_iter().flatten().map(|f| f.file.clone()).collect(); out.push(format!("{path}: Gradle takes {} from {name}, and Kiln {}", say(&want), say(&got))); }
+                    }
                 }
                 for e in a.iter().filter(|e| e["unresolved"].is_string()) { let s = format!("Gradle itself does not find {} ({})", e["unresolved"].as_str().unwrap(), e["why"].as_str().unwrap_or("no reason given")); if !out.contains(&s) { out.push(s); } }
-                names.sort(); let me = path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-"); // Gradle adds a module to the class path of its tests in different ways.
+                names.sort(); let me = if fixtures { "-" } else { path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-") }; // Gradle adds a module to the class path of its tests in different ways.
                 let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), kiln.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
-                let to = if less.is_empty() && more.is_empty() && (ours != "runtime" || theirs.starts_with("test")) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != kiln.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
+                let to = if less.is_empty() && more.is_empty() && (ours != "runtime" || unit || fixtures) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != kiln.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
             }
         }
         (out, order)
@@ -215,15 +249,21 @@ fn whole(p: &Project) -> String {
     let aapt2 = aapt2(p.android_plugin);
     let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
-    if compose_mapping(p) { inputs.push(format!("compose-mapping {COMPOSE_MAPPING:?}")); }
+    if compose_mapping(p) { inputs.push(format!("compose-mapping {:?}", compose_mapping_parts(&p.kotlin_version))); }
     short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
-    let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {:?} {}", d.scope, d.configuration(), d.on, d.exclude, d.transitive)).collect();
+    let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {} {:?} {}", d.scope, d.configuration(), d.on, d.test_fixtures, d.exclude, d.transitive)).collect();
+    if let Some(f) = &m.testing.fixtures { l.push(format!("fixtures {} {}", f.enabled, f.android_resources)); }
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
     l.extend(m.dependencies.iter().enumerate().filter_map(|(i, d)| d.artifact.as_ref().map(|a| format!("artifact {i} {a:?}"))));
-    if let Some(a) = &m.android { l.push(format!("{:?} {:?} {:?}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>())); for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); } } else { l.push(m.java.to_string()); }
+    if let Some(a) = &m.android {
+        l.push(format!("{:?} {:?} {:?} {:?} {}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>(), a.tested_app, a.self_instrumenting));
+        for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); }
+    } else { l.push(m.java.to_string()); }
+    let locked_helpers: Vec<_> = m.testing.helpers.iter().filter(|h| !matches!(h, kiln_xdl::project::On::File(_))).collect();
+    if !locked_helpers.is_empty() { l.push(format!("helpers {locked_helpers:?}")); }
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
     let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
 }
@@ -266,10 +306,97 @@ mod tests {
         assert!(gaps[1].contains(":extra"));
     }
 
+    #[test]
+    fn compares_standalone_android_test_runtime_against_target_app() {
+        let mut l = Lock::default();
+        l.lists.insert(key("runtime", ":app", "debug"), vec![":common".into()]);
+        l.lists.insert(key("runtime", ":bench", "debug"), vec![":runner".into()]);
+        let mut model = serde_json::json!({"modules":[
+            {"path":":app", "kind":"androidApplication", "variant":"debug", "compile":[], "runtime":[{"module":":common"}]},
+            {"path":":bench", "kind":"androidTest", "variant":"debug",
+             "android":{"targetProjectPath":":app", "selfInstrumenting":false},
+             "runtime":[{"module":":common"},{"module":":runner"}]}
+        ]});
+        assert_eq!(l.against(&model), (vec![], vec![]));
+        model["modules"][1]["android"]["selfInstrumenting"] = serde_json::json!(true);
+        assert_eq!(l.against(&model).0.len(), 1);
+    }
+
     #[test] fn reads_what_it_writes() {
         let mut l = Lock::default(); let e = |f: &str, from: &str, at: Option<&str>| Entry { file: f.into(), sum: "00".into(), from: from.into(), at: at.map(Into::into) }; l.libraries.insert("a:b:1".into(), vec![e("b-1.jar", "", None), e("c-1.jar", "google", Some("../c.jar"))]);
         for v in ["demoDebug", "prodDebug"] { l.lists.insert(key("runtime", ":app", v), vec![":core".into(), "a:b:1".into()]); } l.lists.insert(key("runtime", ":app", "other"), vec![]); l.lists.insert(key("compile", ":core", ""), vec!["a:b:1".into()]); l.lists.insert("tool x".into(), vec!["a:b:1".into()]);
         let t = l.text(); assert!(t.contains("[runtime :app demoDebug prodDebug]"), "{t}"); let r = Lock::parse(&t).unwrap(); assert_eq!((r.text(), &r.lists, &r.libraries), (t, &l.lists, &l.libraries)); assert_eq!(r.apps().len(), 3); assert!(Lock::parse("nonsense here").unwrap_err().starts_with("kiln.lock:1: "));
     }
     #[test] fn tools_for_this_system() { let mut l = Lock::default(); l.lists.insert("tool aapt2".into(), ["linux", "osx"].map(|o| format!("a:b:1:{o}")).into()); l.lists.insert("tool y".into(), vec!["a:c:1".into()]); assert_eq!(l.parts("aapt2").count(), 1); assert_eq!(l.parts("y").count(), 1); }
+
+    #[test]
+    fn compose_mapping_supports_library_only_compose_and_multiple_kotlin_versions() {
+        use kiln_xdl::{outside::Given, project::{Android, BuildType, Compose, Features, ModuleKind}};
+        let module = |path: &str, kind: ModuleKind, compose: bool, minify: bool| Module {
+            replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
+            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
+            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            sources: vec![], testing: Default::default(), lint: Default::default(),
+            android: (kind != ModuleKind::JvmLibrary).then(|| Android {
+                build_types: vec![BuildType {
+                    name: "release".into(), debuggable: false,
+                    minify: minify.then(|| Given::Here(true)), ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            features: Features {
+                compose: compose.then(|| Compose {
+                    stability_files: vec![], metrics: Given::Here(false), reports: Given::Here(false),
+                }),
+                ..Default::default()
+            },
+        };
+        let mut p = Project {
+            kotlin_version: "2.3.0".into(),
+            modules: vec![
+                module(":app", ModuleKind::AndroidApplication, false, true),
+                module(":ui", ModuleKind::AndroidLibrary, true, false),
+            ],
+            ..Default::default()
+        };
+        assert!(compose_mapping(&p));
+        assert_eq!(compose_mapping_parts(&p.kotlin_version)[0], "org.jetbrains.kotlin:compose-group-mapping:2.3.0");
+        assert_eq!(compose_mapping_parts(&p.kotlin_version)[1], "org.jetbrains.kotlin:kotlin-stdlib:2.3.0");
+        let w230 = whole(&p);
+        p.kotlin_version = "2.4.21".into();
+        assert!(compose_mapping(&p));
+        assert_ne!(w230, whole(&p));
+        p.modules[1].features.compose = None;
+        assert!(!compose_mapping(&p));
+        assert_ne!(whole(&p), {
+            p.modules[1].features.compose = Some(Compose {
+                stability_files: vec![], metrics: Given::Here(false), reports: Given::Here(false),
+            });
+            whole(&p)
+        });
+        p.modules[0].android.as_mut().unwrap().build_types[0].minify = None;
+        assert!(!compose_mapping(&p));
+    }
+
+    #[test]
+    fn compares_test_fixtures_graphs_and_owner_entries() {
+        let mut l = Lock::default();
+        l.lists.insert(key("compile", ":lib@testFixtures", "debug"), vec![":lib".into(), "g:api:1".into()]);
+        l.lists.insert(key("runtime", ":lib@testFixtures", "debug"), vec![":lib".into(), "g:api:1".into(), "g:impl:1".into()]);
+        l.lists.insert(key("compile", ":app@test", "debug"), vec![":app".into(), ":lib@testFixtures".into(), ":lib".into(), "g:api:1".into()]);
+        l.libraries.insert("g:api:1".into(), vec![Entry { file: "api-1.jar".into(), sum: "00".into(), from: "".into(), at: None }]);
+        l.libraries.insert("g:impl:1".into(), vec![Entry { file: "impl-1.jar".into(), sum: "00".into(), from: "".into(), at: None }]);
+        let mut model = serde_json::json!({"modules":[
+            {"path":":lib", "variant":"debug",
+             "testFixturesCompile":[{"module":":lib"},{"lib":"g:api:1","files":["/c/api-1.jar"]}],
+             "testFixturesRuntime":[{"module":":lib"},{"lib":"g:api:1","files":["/c/api-1.jar"]},{"lib":"g:impl:1","files":["/c/impl-1.jar"]}]},
+            {"path":":app", "variant":"debug",
+             "testCompile":[{"module":":lib@testFixtures"},{"module":":lib"},{"lib":"g:api:1","files":["/c/api-1.jar"]}]}
+        ]});
+        assert_eq!(l.against(&model), (vec![], vec![]));
+        model["modules"][0]["testFixturesCompile"].as_array_mut().unwrap().push(serde_json::json!({"lib":"g:extra:1","files":["/c/extra-1.jar"]}));
+        let (gaps, _) = l.against(&model);
+        assert_eq!(gaps.len(), 1);
+        assert!(gaps[0].contains(":lib@testFixtures") && gaps[0].contains("g:extra:1"), "{gaps:?}");
+    }
 }

@@ -64,7 +64,7 @@ type RepositoryAddress = KnownRepository | String
 record OtherRepository {
   /// Its address, or `:google` and the like when only the rules differ.
   url: RepositoryAddress
-  /// For Gradle module metadata without a Maven POM. A relative folder such as "sdk-[revision]".
+  /// For Gradle module metadata without a Maven POM. A relative folder such as "[module]-[revision]".
   /// Use an exclusive repository with exact group:name:version entries in only.
   moduleDirectory: String?
   /// It is asked only for these: "com.company" for a group, "com.company.*" for all groups that start so, "group:name" for one library, "group:name:version" for one version.
@@ -129,12 +129,22 @@ record FromEnvironment {
 type Notation = Symbol | String
 type DeviceHelper = Symbol | String | Files
 
-type Dependency = Symbol | String | Platform | Library | Files
+type Dependency = Symbol | String | Platform | TestFixtures | Library | Files
 
 /// A list of versions (a BOM) that the other dependencies follow.
 record Platform {
   /// The BOM.
   platform: Notation
+}
+
+/// The test fixtures (`src/testFixtures`) of a module or library.
+record TestFixtures {
+  /// The module or library whose test fixtures are used.
+  testFixtures: Notation
+  /// What it would bring along and must not: "group:name", or "group" for all of a group.
+  exclude: [String]?
+  /// `false` leaves out everything it depends on.
+  transitive: Bool = true
 }
 
 /// A dependency with more to say about it.
@@ -178,6 +188,8 @@ record TestDependencies {
   unit: Dependencies?
   /// For the tests on a device, in `src/androidTest`.
   device: Dependencies?
+  /// For the reusable test helpers in `src/testFixtures`.
+  fixtures: Dependencies?
 }
 
 /// What only one build type adds.
@@ -197,6 +209,16 @@ record Testing {
   unit: UnitTests?
   /// Tests on a device, in `src/androidTest`.
   device: DeviceTests?
+  /// Reusable test helpers in `src/testFixtures`.
+  fixtures: Fixtures?
+}
+
+/// Reusable test helpers in `src/testFixtures`.
+record Fixtures {
+  /// Enables `src/testFixtures` on this module.
+  enabled: Bool = true
+  /// Includes Android resources from `src/testFixtures/res`.
+  androidResources: Bool = false
 }
 
 /// Tests on this computer, in `src/test`.
@@ -209,6 +231,18 @@ record UnitTests {
   includeClasses: [String]?
   /// Exclude compiled class paths matching any of these Ant patterns, even when included.
   excludeClasses: [String]?
+  /// Gradle test name patterns to include, matching class or class.method names (`*` wildcards).
+  includeTests: [String]?
+  /// Gradle test name patterns to exclude, winning over `includeTests`.
+  excludeTests: [String]?
+  /// JUnit Platform `@Tag` names or tag expressions to include.
+  includeTags: [String]?
+  /// JUnit Platform `@Tag` names or tag expressions to exclude.
+  excludeTags: [String]?
+  /// JUnit 4 `@Category` class names to include.
+  includeCategories: [String]?
+  /// JUnit 4 `@Category` class names to exclude.
+  excludeCategories: [String]?
   /// Use the JUnit Platform launcher and engines on the test runtime class path.
   junitPlatform: Bool = false
   /// Start a new JVM after this many test classes. Zero runs the module together.
@@ -237,7 +271,7 @@ record DeviceTests {
   runner: String?
   /// Switches the animations of the system off while they run.
   animationsDisabled: Bool = false
-  /// Prebuilt APKs relative to this module. Library and project references still require Gradle.
+  /// Helper APKs installed before instrumentation: prebuilt files relative to this module, Maven APK coordinates, or application modules.
   helpers: [DeviceHelper]?
   /// Emulators that Kiln starts for the tests, by name.
   managedDevices: [String: ManagedDevice]?
@@ -341,6 +375,8 @@ trait Android {
   buildConfig: [String: BuildConfigValue]?
   /// Android resources keyed by type/name, such as `"string/app_label"`.
   resValues: [String: Text]?
+  /// Deterministic files or folders copied into `assets/` before packaging, by name.
+  generatedAssets: [String: AssetCopy]?
   /// What stands in the manifest for `${name}`.
   manifestPlaceholders: [String: Text]?
   /// Versions of the app that differ in content, by name. Modules must agree on the names in a dimension.
@@ -373,13 +409,38 @@ record Bundle {
   libraries: Bool?
 }
 
-type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant
+type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant | GitConstant
+
+type GitField = Symbol where it in [:branch, :revision]
+
+record GitConstant {
+  /// The current branch (HEAD when detached) or commit of the project.
+  git: GitField
+  /// Minimum length of an abbreviated revision, as in git rev-parse --short=8.
+  short: Int?
+}
 
 record JavaConstant {
   /// Such as "long".
   type: String
   /// As Java writes it, such as "3L".
   value: String
+}
+
+/// Deterministic files or folders copied into `assets/` before packaging.
+record AssetCopy {
+  /// Source files or folders to copy, relative to the module folder or absolute.
+  from: [Text]?
+  /// A comma-separated list of source paths, such as from a property or local property. Empty copies nothing.
+  fromList: Text?
+  /// Subfolder inside `assets/` where the copied files are placed. Empty places them at the root of `assets/`.
+  into: String = ""
+  /// Keep only files matching at least one of these relative glob patterns when copying a folder.
+  include: [String]?
+  /// Leave out files matching any of these relative glob patterns.
+  exclude: [String]?
+  /// Place all copied files directly in `into` by their filename instead of preserving subdirectories.
+  flatten: Bool = false
 }
 
 record VariantDependencies {
@@ -420,6 +481,8 @@ record Flavor {
   buildConfig: [String: BuildConfigValue]?
   /// Android resources keyed by type/name, such as `"string/app_label"`.
   resValues: [String: Text]?
+  /// Deterministic files or folders copied into `assets/` for this flavor, by name.
+  generatedAssets: [String: AssetCopy]?
   /// More of them, or other values for those of the module.
   manifestPlaceholders: [String: Text]?
   /// Additional rules for the app when this flavor is selected.
@@ -459,6 +522,8 @@ record BuildType {
   buildConfig: [String: BuildConfigValue]?
   /// Android resources keyed by type/name, such as `"string/app_label"`.
   resValues: [String: Text]?
+  /// Deterministic files or folders copied into `assets/` for this build type, by name.
+  generatedAssets: [String: AssetCopy]?
   /// More placeholders for the manifest, or other values for those of the module.
   manifestPlaceholders: [String: Text]?
   /// Additional rules for apps using this variant of a library.
@@ -533,6 +598,8 @@ record PackagedLibraries {
 /// An app.
 root AndroidApplication with Android & Module {
   androidApplication {
+    /// An existing store for :debug with Android's standard debug credentials.
+    debugKeystore: String?
     /// Rules common to all variants, before flavor and build type rules.
     keepRules: [KeepRules]?
     /// The name of the app on the device and in the Play Store.
@@ -561,6 +628,8 @@ type FromModulePath = Symbol where it in [:fromModulePath]
 /// Tests of an app in a module of their own, such as benchmarks.
 root AndroidTest with Android & Module {
   androidTest {
+    /// Optional application ID for the test APK; defaults to the namespace.
+    applicationId: String?
     /// The app that is tested.
     app: Symbol
     /// The tests run in a process of their own, and not in that of the app.

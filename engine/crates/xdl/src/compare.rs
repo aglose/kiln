@@ -107,7 +107,13 @@ impl Compare<'_> {
                 if self.m.features.metro.is_some() && metro_runtime(c, d["lib"].as_str().unwrap_or("")) {
                     continue;
                 }
+                if t["testFixtures"] == true && d["module"].as_str() == Some(self.m.path.as_str())
+                    && (c == "testFixturesApi" && d["testFixtures"] != true
+                        || matches!(c.as_str(), "testImplementation" | "androidTestImplementation") && d["testFixtures"] == true) {
+                    continue;
+                }
                 let on = d["module"].as_str().or(d["lib"].as_str()).map_or_else(|| d.to_string(), String::from);
+                let on = if d["testFixtures"] == true { format!("testFixtures({on})") } else { on };
                 let bom = if d["bom"] == true { "BOM " } else { "" };
                 let mut exclude = texts(&d["exclude"]);
                 exclude.sort();
@@ -123,6 +129,7 @@ impl Compare<'_> {
                 On::Platform(l) => format!("BOM {l}"),
                 On::File(f) => f.clone(),
             };
+            let on = if d.test_fixtures { format!("testFixtures({on})") } else { on };
             let mut exclude: Vec<_> = d.exclude.iter().map(|(g, n)| n.as_ref().map_or(g.clone(), |n| format!("{g}:{n}"))).collect();
             exclude.sort();
             let exclude = if exclude.is_empty() { String::new() } else { format!(" without {}", exclude.join(", ")) };
@@ -247,6 +254,12 @@ impl Compare<'_> {
         // Gradle has nothing where nothing was said, and that is off.
         self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Kiln has no such second switch");
         self.line("BuildConfig", shown(&g["features"]["buildConfig"]).filter(|v| v == "true"), on(a.build_config.is_some()), "");
+        if self.m.kind == ModuleKind::AndroidTest {
+            self.line("selfInstrumenting", shown(&g["selfInstrumenting"]).filter(|v| v == "true"), on(a.self_instrumenting), "");
+            if let Some(target) = shown(&g["targetProjectPath"]) {
+                self.line("targetProjectPath", Some(target), a.tested_app.clone(), "");
+            }
+        }
 
         let theirs: Vec<Vec<Option<String>>> = g["flavors"].as_array().into_iter().flatten().map(|f| ["name", "dimension", "idSuffix", "nameSuffix"].iter().map(|k| shown(&f[*k])).collect()).collect();
         let text = |v: Vec<Option<String>>| v.into_iter().map(|x| x.unwrap_or("-".into())).collect::<Vec<_>>().join(" ");
