@@ -238,6 +238,7 @@ pub type Placeholder = (String, Given<String>);
 pub struct AssetCopy {
     pub from: Vec<Given<String>>,
     pub from_list: Option<Given<String>>,
+    pub source_dir: Option<String>,
     pub into: String,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -259,6 +260,8 @@ pub enum ConstantValue {
     /// An expression in Java.
     Java(String),
     Git(GitField),
+    /// Ordered basenames from a generatedAssets rule with sourceDir.
+    AssetNames(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1754,7 +1757,16 @@ impl<'e, 'a> Build<'e, 'a> {
                 continue;
             }
             let flatten = self.flag(x, "flatten");
-            out.push((name, AssetCopy { from, from_list, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
+            let source_dir = self.text(x, "sourceDir");
+            if let Some(dir) = &source_dir {
+                if dir.contains(['\\', '\0', ':']) || dir.split('/').any(|p| matches!(p, "" | "." | ".." | ".kiln" | "build")) {
+                    self.error(i.at, format!("generatedAssets '{name}' has invalid sourceDir"), "use a module-relative source folder without '..' or build outputs");
+                }
+                if from_list.is_none() || has_from || !include.is_empty() || !exclude.is_empty() || flatten {
+                    self.error(i.at, format!("generatedAssets '{name}' requires fromList alone with sourceDir"), "remove from, filters and flatten");
+                }
+            }
+            out.push((name, AssetCopy { from, from_list, source_dir, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
         }
         out
     }
@@ -1774,6 +1786,9 @@ impl<'e, 'a> Build<'e, 'a> {
                 }
                 Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "JavaConstant" => {
                     (self.text(See(rec), "type").unwrap_or_default(), ConstantValue::Java(self.text(See(rec), "value").unwrap_or_default()))
+                }
+                Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "AssetNames" => {
+                    ("String".into(), ConstantValue::AssetNames(self.text(See(rec), "assetNames").unwrap_or_default()))
                 }
                 Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "GitConstant" => {
                     let short = self.int(See(rec), "short");

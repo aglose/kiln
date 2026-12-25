@@ -107,7 +107,7 @@ impl Engine {
             let mut fields: BTreeMap<&str, (&str, String)> = BTreeMap::new();
             let flavors: Vec<_> = v.flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)).collect(); let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(a.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.build_config));
             for x in c.iter().chain(more) {
-                fields.insert(&x.name, (&x.java_type, constant(&self.p, x)?));
+                fields.insert(&x.name, (&x.java_type, constant(&self.p, m, &v, x)?));
             }
             let list: Vec<_> = fields.iter().map(|(n, (t, v))| generated::Field { java_type: t, name: n, value: v, comment: None }).collect(); let (id, code, name) = self.app_id(m)?;
             let of = if m.kind == ModuleKind::AndroidApplication { generated::BuildConfigOf::App { application_id: &id, version_code: code.map(|c| c as i32), version_name: name.as_deref() } } else { generated::BuildConfigOf::Library };
@@ -507,12 +507,21 @@ fn java_args(m: &Module) -> Vec<String> {
 }
 /// Compare exactly the Java expression that generation will use. Git values
 /// are read again on each build, even if no source file changed.
-pub fn constant(p: &Project, field: &Constant) -> Res<String> {
+pub fn constant(p: &Project, m: &Module, v: &Variant, field: &Constant) -> Res<String> {
     match &field.value {
         ConstantValue::Java(j) => Ok(j.clone()),
         ConstantValue::Plain(g) => {
             let t = p.outside.text(g)?;
             Ok(if field.java_type == "String" { java_text(&t) } else { t })
+        }
+        ConstantValue::AssetNames(name) => {
+            let rule = m.android.as_ref().and_then(|a| a.generated_assets_for(v).get(name.as_str()).copied())
+                .filter(|r| r.source_dir.is_some())
+                .ok_or_else(|| format!("{}: assetNames '{name}' needs a generatedAssets rule with sourceDir", m.path))?;
+            let files = crate::package::asset_sources(p, m, rule)?;
+            let names = files.iter().map(|f| f.file_name().and_then(|s| s.to_str())
+                .ok_or("invalid generated asset filename")).collect::<Result<Vec<_>, _>>()?;
+            Ok(java_text(&names.join(",")))
         }
         ConstantValue::Git(git) => {
             let mut command = std::process::Command::new("git");

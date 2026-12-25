@@ -1,9 +1,60 @@
 //! From class files and resources to an installable application.
 use crate::{engine::{android, hash, s, Engine, Rec, Res}, files::{err, list, put, remove}, worker::Msg};
 use kiln_android::{aapt2::{list_res, Link, ResFile}, apk::{self, Entry, Source}, assets, bundle::{self, Splits}, dupclasses, generated, javares::{self, Input, Scope}, locale, native, packaging::{Rules, APK_EXCLUDES, DEFAULT_MERGES}, rclass, sign, symbols::{check_duplicates, parse_file, Table}};
-use kiln_xdl::project::{Android, Module, ModuleKind};
+use kiln_xdl::project::{Android, AssetCopy, Module, ModuleKind, Project};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
 
+
+/// Resolve each rule in declaration order, before plan_copy sorts by destination.
+/// Import comparison, BuildConfig and staging must all see the same selection.
+pub fn asset_sources(p: &Project, m: &Module, rule: &AssetCopy) -> Res<Vec<PathBuf>> {
+    let base = p.root.join(&m.dir);
+    let mut out = vec![];
+    for entry in &rule.from {
+        let text = p.outside.text(entry)?;
+        if text.trim().is_empty() {
+            return Err(format!("{}: generatedAssets `from` contains an empty path", m.path));
+        }
+        out.push(crate::files::plain(&base.join(text.trim())));
+    }
+    let Some(list) = &rule.from_list else { return Ok(out) };
+    let text = p.outside.text(list)?;
+    let names = text.split(',').map(str::trim);
+    let Some(dir) = &rule.source_dir else {
+        out.extend(names.filter(|s| !s.is_empty()).map(|part| crate::files::plain(&base.join(part))));
+        return Ok(out);
+    };
+    if text.trim().is_empty() { return Ok(out); }
+
+    // A property can select files, never another directory or a symlink.
+    let mut folder = base;
+    for part in dir.split('/') {
+        folder.push(part);
+        if !folder.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+            return Err(format!("{}: missing generated asset sourceDir or non-directory component", m.path));
+        }
+    }
+    let ignored = kiln_android::packaging::is_ignored;
+    if rule.into.split('/').any(|part| ignored(part, true)) {
+        return Err(format!("{}: Android ignores the generated asset destination", m.path));
+    }
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if name.is_empty() || name.contains(['/', '\\', ':']) || name.chars().any(char::is_control)
+            || ignored(name, false) || name.ends_with(".gz") {
+            return Err(format!("{}: invalid generated asset filename in fromList", m.path));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(format!("{}: duplicate generated asset filename in fromList", m.path));
+        }
+        let path = folder.join(name);
+        if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+            return Err(format!("{}: missing generated asset input or not a regular file in sourceDir", m.path));
+        }
+        out.push(path);
+    }
+    Ok(out)
+}
 
 impl Engine {
     pub fn a<'a>(&self, m: &'a Module) -> Res<&'a Android> { m.android.as_ref().ok_or_else(|| format!("{} is no Android module", m.path)) }
@@ -242,30 +293,6 @@ impl Engine {
             || self.at(&m.path).join("generated-assets").exists()
     }
 
-    fn resolve_asset_sources(&self, m: &Module, rule: &kiln_xdl::project::AssetCopy) -> Res<Vec<PathBuf>> {
-        let base = self.p.root.join(&m.dir);
-        let resolve = |raw: &str| {
-            let p = Path::new(raw);
-            if p.is_absolute() { crate::files::plain(p) } else { crate::files::plain(&base.join(p)) }
-        };
-        let mut out = vec![];
-        for entry in &rule.from {
-            let text = self.p.outside.text(entry)?;
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                return Err(format!("{}: generatedAssets `from` contains an empty path", m.path));
-            }
-            out.push(resolve(trimmed));
-        }
-        if let Some(list) = &rule.from_list {
-            let text = self.p.outside.text(list)?;
-            for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                out.push(resolve(part));
-            }
-        }
-        Ok(out)
-    }
-
     /// Deterministically copies declared generated asset inputs into `.kiln/<variant>/<module>/generated-assets`.
     pub fn generated_assets(&self, m: &Module) -> Res {
         if m.is_synthetic() || crate::instrument::target(m).is_some() { return Ok(()); }
@@ -289,7 +316,9 @@ impl Engine {
         let mut normalized: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut key_parts: Vec<String> = vec![];
         for (name, rule) in &rules {
-            let sources = self.resolve_asset_sources(m, rule)?;
+            let sources = asset_sources(&self.p, m, rule)?;
+            key_parts.push(format!("sources:{}", sources.len()));
+            key_parts.extend(sources.iter().map(|path| s(path)));
             key_parts.push(format!("rule:{name}:into={}:flatten={}:inc={:?}:exc={:?}", rule.into, rule.flatten, rule.include, rule.exclude));
             let spec = assets::CopySpec {
                 sources,
@@ -917,6 +946,52 @@ mod tests {
         let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
         let store = Arc::new(Store::open());
         Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn ordered_asset_names_are_confined_to_regular_files_in_the_selected_folder() {
+        let root = std::env::temp_dir().join(format!("kiln-asset-list-{}", unique()));
+        let w = |path: &str, text: &str| write(&root.join(path), text.as_bytes()).unwrap();
+        w("kiln.xdl", r#"project { name "assets", tools { kotlin "2.3.0" } }"#);
+        w("app/kiln.xdl", r#"androidApplication {
+          namespace "a.b"
+          applicationId "a.b"
+          compileSdk 36
+          minSdk 24
+          generatedAssets [selected: { sourceDir "data", into "cfg", fromList { property "selection", otherwise "" } }]
+          buildConfig [FILES: { assetNames "selected" }]
+        }"#);
+        w("app/data/a", "A");
+        w("app/data/b", "B");
+        w("app/data/nested/file", "C");
+        w("app/other", "outside");
+        let select = |value: &str| {
+            let p = kiln_xdl::load(&root, &[("selection".into(), value.into())]).unwrap();
+            let m = p.module(":app").unwrap();
+            let a = m.android.as_ref().unwrap();
+            let v = &m.variants()[0];
+            let rule = a.generated_assets_for(v)["selected"];
+            let field = &a.build_config.as_ref().unwrap()[0];
+            let result = crate::compile::constant(&p, m, v, field);
+            assert_eq!(asset_sources(&p, m, rule).is_ok(), result.is_ok());
+            result
+        };
+        assert_eq!(select(" b, a ").unwrap(), r#""b,a""#);
+        assert_eq!(select("a,b").unwrap(), r#""a,b""#);
+        assert_eq!(select("").unwrap(), r#""""#);
+        for value in ["a,a", "a,A", "a,,b", ",b", "a,", "nested", "nested/file", "../other",
+                      "/other", ".", "..", "a\\b", "missing", ".hidden", "file.gz"] {
+            assert!(select(value).is_err(), "{value}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("../other", root.join("app/data/link")).unwrap();
+            assert!(select("link").is_err());
+            fs::rename(root.join("app/data"), root.join("app/elsewhere")).unwrap();
+            std::os::unix::fs::symlink("elsewhere", root.join("app/data")).unwrap();
+            assert!(select("a").is_err());
+        }
+        remove(&root).unwrap();
     }
 
     #[test]
