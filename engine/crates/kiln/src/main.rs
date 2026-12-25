@@ -181,7 +181,7 @@ fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps:
     let t = std::time::Instant::now(); let store = files::Store::open(); let r = solve::open(p, &store, how.offline)?; let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut devices = instrument::locked_targets(old, p);
     devices.extend(how.instrument.iter().cloned());
-    let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } p.modules.retain(|m| before.contains(&m.path));
+    let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import", "included builds"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } p.modules.retain(|m| before.contains(&m.path));
     files::put(&root.join(lock::FILE), l.text().as_bytes())?; let (n, b) = r.requests(); if !how.json { out('o', &format!("wrote {} with {} libraries in {:.2} s ({n} requests, {:.1} MB)", lock::FILE, l.libraries.len(), t.elapsed().as_secs_f32(), b as f32 / 1e6)); } Ok(l)
 }
 fn read_lock(root: &Path) -> Result<Option<Lock>, String> { let f = root.join(lock::FILE); match fs::read_to_string(&f) { Ok(t) => Lock::parse(&t).map(Some), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(format!("{}: {e}", f.display())) } }

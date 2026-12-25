@@ -93,6 +93,13 @@ impl Lock {
             if let Some(n) = t.strip_prefix('[').and_then(|t| t.strip_suffix(']')) { let p: Vec<&str> = n.split(' ').collect(); list = if p.len() < 3 || p[0] == "tool" { vec![n.into()] } else { p[2..].iter().map(|v| key(p[0], p[1], v)).collect() }; for n in &list { l.lists.insert(n.clone(), vec![]); } continue; }
             if !list.is_empty() { for n in &list { l.lists.get_mut(n).unwrap().push(t.into()); } continue; }
             let p: Vec<&str> = t.split(' ').collect(); let ["library", n, f, s, ref more @ ..] = p[..] else { return Err(format!("{FILE}:{}: this line means nothing here. Kiln writes the file: delete it, and the next build makes a new one", i + 1)) };
+            let mut parts = n.split('#').next().unwrap().split(':').skip(1);
+            if let (Some(name), Some(version)) = (parts.next(), parts.next()) {
+                if version.ends_with("-SNAPSHOT") && (s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit())
+                    || !matches!(more, [repo, path] if *repo != "?" && kiln_resolve::snapshot::pinned(name, version, f, path))) {
+                    return Err(format!("{FILE}:{}: {n} needs a timestamped snapshot file, repository and SHA-256 checksum. Restore the lock or remove it and run kiln lock", i + 1));
+                }
+            }
             l.libraries.entry(n.into()).or_default().push(Entry { file: f.into(), sum: s.into(), from: more.first().filter(|x| **x != "?").map_or(String::new(), |x| x.to_string()), at: more.get(1).map(|x| x.to_string()) });
         }
         Ok(l)
@@ -151,7 +158,7 @@ impl Lock {
         kiln_resolve::net::spread(new.into_iter().collect(), 24, |n, _| {
             let (name, ext) = n.split_once('@').unwrap_or((n, "jar")); let q: Vec<&str> = name.split(':').collect(); let file = q.get(3).map_or(format!("{}-{}.{ext}", q[1], q[2]), |c| format!("{}-{}-{c}.{ext}", q[1], q[2])); let id: Id = (q[0].into(), q[1].into());
             let f = File { name: file.as_str().into(), url: file.as_str().into(), kind: ext.into(), sha256: None, or_jar: false, may_miss: ext == "exe" || name == cm_artifact };
-            got.lock().unwrap().push(repos.fetch(&id, q[2], ANYWHERE, &f, &store.dir.join("files")).map(|k| k.map(|k| (name.to_string(), Entry { file: k.name, sum: k.sum, from: k.repo.map_or(String::new(), |r| repos.list[r].name.clone()), at: None }))));
+            got.lock().unwrap().push(repos.fetch(&id, q[2], ANYWHERE, &f, &store.dir.join("files")).map(|k| k.map(|k| (name.to_string(), Entry { file: k.name, sum: k.sum, from: k.repo.map_or(String::new(), |r| repos.list[r].name.clone()), at: k.at }))));
         });
         let mut fetched = BTreeMap::new();
         for g in got.into_inner().unwrap() { if let Some((n, e)) = g? { fetched.insert(n, e); } }
@@ -205,7 +212,7 @@ impl Lock {
                 let test = if device { format!("{path}@androidTest") } else if fixtures { format!("{path}@testFixtures") } else { format!("{path}@test") };
                 let path = if device || fixtures || unit { &test } else { path };
                 let none = vec![];
-                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit).then_some(&none)) else { continue };
+                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit || x["includedRoot"].is_string()).then_some(&none)) else { continue };
                 // Gradle resolves the test runtime with its target. Compare only
                 // what would remain after removing the target's exact components.
                 let standalone_target = (theirs == "runtime" && x["kind"] == "androidTest" && x["android"]["selfInstrumenting"] != true).then(|| {
@@ -223,7 +230,23 @@ impl Lock {
                     let file = |f: &str| f.rsplit('/').next().unwrap_or("").to_string(); let want: BTreeSet<String> = e["files"].as_array().into_iter().flatten().filter_map(Value::as_str).map(file).collect();
                     let matching = mine.iter().filter(|n| n.split('#').next() == Some(&name)).collect::<Vec<_>>();
                     if !matching.is_empty() && e["module"].is_null() {
-                        let exact = matching.iter().any(|n| self.libraries.get(*n).into_iter().flatten().map(|f| f.file.clone()).collect::<BTreeSet<_>>() == want);
+                        let exact = matching.iter().any(|n| {
+                            let entries = self.libraries.get(*n).map(Vec::as_slice).unwrap_or_default();
+                            if name.ends_with("-SNAPSHOT") {
+                                let Some(sums) = e["snapshotSums"].as_array() else { return false };
+                                return sums.len() == entries.len() && entries.iter().all(|entry| {
+                                    e["files"].as_array().into_iter().flatten().zip(sums).any(|(path, sum)| {
+                                        let Some(f) = path.as_str().map(file) else { return false };
+                                        (entry.file == f || entry.at.as_ref() == Some(&f)) && sum == &entry.sum
+                                    })
+                                });
+                            }
+                            entries.iter().map(|f| f.file.clone()).collect::<BTreeSet<_>>() == want
+                        });
+                        if !exact && name.ends_with("-SNAPSHOT") {
+                            out.push(format!("{path}: the snapshot files or SHA-256 checksums for {name} differ from Gradle's"));
+                            continue;
+                        }
                         if !exact { let got: BTreeSet<String> = self.libraries.get(matching[0]).into_iter().flatten().map(|f| f.file.clone()).collect(); out.push(format!("{path}: Gradle takes {} from {name}, and Kiln {}", say(&want), say(&got))); }
                     }
                 }
@@ -254,6 +277,7 @@ fn whole(p: &Project) -> String {
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {} {:?} {}", d.scope, d.configuration(), d.on, d.test_fixtures, d.exclude, d.transitive)).collect();
+    if m.dir != m.path.trim_start_matches(':').replace(':', "/") { l.push(format!("directory {}", m.dir)); }
     if let Some(f) = &m.testing.fixtures { l.push(format!("fixtures {} {}", f.enabled, f.android_resources)); }
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
@@ -320,6 +344,27 @@ mod tests {
         assert_eq!(l.against(&model), (vec![], vec![]));
         model["modules"][1]["android"]["selfInstrumenting"] = serde_json::json!(true);
         assert_eq!(l.against(&model).0.len(), 1);
+    }
+
+    #[test]
+    fn snapshots_require_a_pin_and_match_gradles_bytes() {
+        let sum = "ab".repeat(32);
+        let logical = "lib-1-SNAPSHOT.jar";
+        let concrete = "lib-1-20261201.010203-4.jar";
+        let row = format!("library g:lib:1-SNAPSHOT {logical} {sum} local");
+        for bad in [row.clone(), format!("{row} {logical}"), format!("{row} ../{concrete}"),
+                    format!("{row} {concrete}").replace(&sum, "bad")] {
+            assert!(Lock::parse(&bad).is_err());
+        }
+        let text = format!("{row} {concrete}\n[compile :app debug]\ng:lib:1-SNAPSHOT");
+        let l = Lock::parse(&text).unwrap();
+        let mut model = serde_json::json!({"modules":[{"path":":app","variant":"debug",
+            "compile":[{"lib":"g:lib:1-SNAPSHOT","files":[logical],"snapshotSums":[sum]}]}]});
+        assert_eq!(l.against(&model), (vec![], vec![]));
+        model["modules"][0]["compile"][0]["files"][0] = concrete.into();
+        assert_eq!(l.against(&model), (vec![], vec![]));
+        model["modules"][0]["compile"][0]["snapshotSums"][0] = "different".into();
+        assert!(l.against(&model).0[0].contains("SHA-256"));
     }
 
     #[test] fn reads_what_it_writes() {

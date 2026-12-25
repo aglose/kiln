@@ -1,7 +1,7 @@
 //! The repositories of a project: which one has a library, what it says about it, and the files themselves.
 //!
 //! As with Gradle, the first repository in order that has the POM of a library is the one that counts, for its metadata and its files.
-use crate::{graph::{File, Item, Source}, model::*, module, net::{self, below, sha256, write, Net}, pom, version::{self, Ask}};
+use crate::{snapshot::Snapshot, graph::{File, Item, Source}, model::*, module, net::{self, below, sha256, write, Net}, pom, version::{self, Ask}};
 use std::{borrow::Cow, collections::{HashMap, HashSet, VecDeque}, fs, path::{Path, PathBuf}, sync::{Arc, Condvar, Mutex, OnceLock}, time::Duration};
 
 pub const GOOGLE: &str = "https://dl.google.com/dl/android/maven2/";
@@ -45,11 +45,13 @@ impl Repo {
 }
 fn like(p: &str, s: &str) -> bool { match p.split_once('*') { None => p == s, Some((a, b)) => s.strip_prefix(a).is_some_and(|r| b.is_empty() || (0..=r.len()).filter(|&i| r.is_char_boundary(i)).any(|i| like(b, &r[i..]))) } }
 
+type Publication = Arc<OnceLock<Result<Arc<Snapshot>, String>>>;
 type Known = Arc<OnceLock<Result<Arc<Component>, String>>>;
-pub struct Repos { pub list: Vec<Repo>, net: Net, dir: PathBuf, /// Gradle's own cache, for a machine that has one.
+pub struct Repos { pub list: Vec<Repo>, net: Net, dir: PathBuf, snapshots: Mutex<HashMap<(Id, Text), Publication>>,
+    /// Gradle's own cache, for a machine that has one.
     gradle: Option<PathBuf>, known: Mutex<HashMap<(Id, Text), Known>>, texts: Mutex<HashMap<String, Arc<OnceLock<Result<(Arc<str>, usize), String>>>>>, google: OnceLock<Option<HashSet<String>>>, projects: HashMap<Id, Arc<Component>>, todo: Mutex<Todo>, wake: Condvar }
 /// A file in the store. The repository is known unless the file was found in Gradle's cache.
-#[derive(Debug, Clone)] pub struct Kept { pub name: String, pub sum: String, pub repo: Option<usize> }
+#[derive(Debug, Clone)] pub struct Kept { pub name: String, pub sum: String, pub repo: Option<usize>, pub at: Option<String> }
 #[derive(Default)] struct Todo { list: VecDeque<(Id, Text, bool)>, highest: HashMap<Id, Text>, over: bool, /// Something that is needed was not on this machine.
     cold: bool }
 /// Found in Gradle's cache, which does not say from which repository.
@@ -57,7 +59,7 @@ pub const ANYWHERE: usize = usize::MAX - 1;
 
 impl Repos {
     /// `dir` is where metadata is kept for good. `projects` are the modules of the project, already as components.
-    pub fn new(list: Vec<Repo>, net: Net, dir: &Path, gradle: Option<PathBuf>, projects: HashMap<Id, Arc<Component>>) -> Repos { Repos { list, net, dir: dir.into(), gradle, known: Default::default(), texts: Default::default(), google: OnceLock::new(), projects, todo: Default::default(), wake: Condvar::new() } }
+    pub fn new(list: Vec<Repo>, net: Net, dir: &Path, gradle: Option<PathBuf>, projects: HashMap<Id, Arc<Component>>) -> Repos { Repos { list, net, dir: dir.into(), gradle, snapshots: Default::default(), known: Default::default(), texts: Default::default(), google: OnceLock::new(), projects, todo: Default::default(), wake: Condvar::new() } }
     pub fn requests(&self) -> (u32, u64) { use std::sync::atomic::Ordering::Relaxed; (self.net.requests.load(Relaxed), self.net.bytes.load(Relaxed)) }
     /// Runs `f` while other threads get what it will ask for next.
     pub fn run<R>(&self, threads: usize, f: impl FnOnce() -> R) -> R {
@@ -101,9 +103,43 @@ impl Repos {
     pub fn licences(&self, id: &Id, v: &str) -> Option<(String, Vec<(String, String)>)> { pom::licences(&self.pom(id, v).ok()?.0) }
     /// For a file that must be there. A busy server has been seen to say "not found" about files that it has, so it is asked again.
     fn surely(&self, url: &str) -> Result<Option<Vec<u8>>, net::Failure> { for wait in [0, 1000, 2000] { if wait > 0 { if url.starts_with("file:") { break; } std::thread::sleep(Duration::from_millis(wait)); } if let Some(b) = self.net.get(url)? { return Ok(Some(b)); } } Ok(None) }
+    // One publication per resolution, including concurrent prefetches, POM
+    // parents, variants and classifiers. Never persist a moving metadata URL.
+    fn snapshot(&self, id: &Id, v: &str) -> Result<Arc<Snapshot>, String> {
+        Self::validate(id, v)?;
+        let slot = self.snapshots.lock().unwrap().entry((id.clone(), v.into())).or_default().clone();
+        slot.get_or_init(|| {
+            for (i, r) in self.list.iter().enumerate() {
+                if r.module_directory.is_some() || !r.allows(id, v) { continue; }
+                if self.net.offline && !r.url.starts_with("file:") { continue; }
+                if r.url == GOOGLE && !self.at_google(&id.0) { continue; }
+                let url = r.artifact_url(id, v, "maven-metadata.xml")?;
+                if let Some(bytes) = self.net.get(&url).map_err(|e| e.to_string())? {
+                    return Snapshot::parse(i, id, v, &bytes).map(Arc::new).map_err(|e| format!("{url}: {e}"));
+                }
+            }
+            Err(format!("{}:{}:{v}: no maven-metadata.xml to pin the snapshot{}", id.0, id.1,
+                if self.net.offline { " offline (use an existing lock or run kiln lock online)" } else { "" }))
+        }).clone()
+    }
+    fn snapshot_file(&self, id: &Id, v: &str, file: &str, optional: bool) -> Result<Option<(Vec<u8>, usize, String)>, String> {
+        let s = self.snapshot(id, v)?;
+        let Some(name) = s.file(file) else {
+            if optional { return Ok(None); }
+            return Err(format!("maven-metadata.xml does not pin {file}"));
+        };
+        let url = self.list[s.repo].artifact_url(id, v, &name)?;
+        let bytes = self.surely(&url).map_err(|e| e.to_string())?;
+        if bytes.is_none() && optional { return Ok(None); }
+        Ok(Some((bytes.ok_or_else(|| format!("missing snapshot file {url}"))?, s.repo, name)))
+    }
     fn find_pom(&self, id: &Id, v: &str) -> Result<(Vec<u8>, usize), String> {
         Self::validate(id, v)?;
         let file = format!("{}-{v}.pom", id.1); let (mut asked, mut problem) = (vec![], None);
+        if v.ends_with("-SNAPSHOT") {
+            return self.snapshot_file(id, v, &file, false)?.map(|(bytes, repo, _)| (bytes, repo))
+                .ok_or_else(|| format!("missing snapshot POM for {file}"));
+        }
         for (i, r) in self.list.iter().enumerate() {
             if r.module_directory.is_some() || !r.allows(id, v) { continue; } let own = self.kept(i, id, v, "pom"); if let Ok(b) = fs::read(&own) { return Ok((b, i)); } if self.kept(i, id, v, "none").exists() { continue; }
             if self.net.offline { if let Some(p) = self.in_gradle(id, v, &file) { return fs::read(&p).map(|b| (b, ANYWHERE)).map_err(|e| e.to_string()); } }
@@ -123,13 +159,13 @@ impl Repos {
     }
     fn validate(id: &Id, v: &str) -> Result<(), String> {
         if id.0.is_empty() || id.1.is_empty() || v.is_empty() || [&*id.0, &*id.1, v].iter().any(|x| x.contains("${") || x.contains(['/', '\\']) || x.contains("..")) { return Err(format!("{}:{}:{v} is not a library that can be looked for", id.0, id.1)); }
-        if v.ends_with("-SNAPSHOT") { return Err("snapshots are not supported yet: their content changes under the same name".into()); }
         Ok(())
     }
     fn read(&self, id: &Id, v: &str) -> Result<Arc<Component>, String> {
         // Exact, exclusive imports may use Gradle metadata without a POM.
         if let Some((i, repo)) = self.list.iter().enumerate().find(|(_, r)| r.module_directory.is_some() && r.allows(id, v)) {
             Self::validate(id, v)?;
+            if v.ends_with("-SNAPSHOT") { return Err("snapshots require a Maven repository with maven-metadata.xml".into()); }
             let name = format!("{}-{v}.module", id.1);
             let url = repo.artifact_url(id, v, &name)?;
             let own = self.kept(i, id, v, "module");
@@ -152,7 +188,9 @@ impl Repos {
         let (text, from) = self.pom(id, v)?;
         if pom::has_module(&text) {
             let name = format!("{}-{v}.module", id.1);
-            let b: Option<Cow<[u8]>> = if from == ANYWHERE { self.in_gradle(id, v, &name).and_then(|p| fs::read(p).ok()).map(Cow::from) } else {
+            let b: Option<Cow<[u8]>> = if v.ends_with("-SNAPSHOT") {
+                self.snapshot_file(id, v, &name, false)?.map(|(b, _, _)| Cow::Owned(b))
+            } else if from == ANYWHERE { self.in_gradle(id, v, &name).and_then(|p| fs::read(p).ok()).map(Cow::from) } else {
                 let own = self.kept(from, id, v, "module"); match fs::read(&own) { Ok(b) if b.is_empty() => None, Ok(b) => Some(b.into()), Err(_) => { let b = self.surely(&format!("{}{}{name}", self.list[from].url, Repos::folder(id, v))).map_err(|e| e.to_string())?; write(&own, b.as_deref().unwrap_or(b""))?; b.map(Cow::from) } }
             };
             if let Some(b) = b { return module::parse(&b, from).map(Arc::new).map_err(|e| format!("its .module file cannot be read: {e}")); }
@@ -178,14 +216,28 @@ impl Repos {
 
     /// Puts a file of a library into `files/<sha256>/<name>` of the store, and gives its name and checksum. None: it need not exist and does not.
     pub fn fetch(&self, id: &Id, v: &str, from: usize, f: &File, store: &Path) -> Result<Option<Kept>, String> {
+        if v.ends_with("-SNAPSHOT") {
+            // A checksum or a Gradle cache hit for the logical name cannot
+            // establish the current timestamped path. Pin that path first.
+            let jar = f.or_jar.then(|| format!("{}-{v}.jar", id.1));
+            for name in std::iter::once(&*f.name).chain(jar.as_deref()) {
+                let optional = f.may_miss || (f.or_jar && name == &*f.name);
+                if let Some((bytes, repo, at)) = self.snapshot_file(id, v, name, optional)? {
+                    let mut kept = self.keep(bytes, f, name, store, Some(repo))?;
+                    kept.at = Some(at);
+                    return Ok(Some(kept));
+                }
+            }
+            return Ok(None);
+        }
         let known = (from < self.list.len()).then_some(from);
-        if let Some(s) = &f.sha256 { if store.join(&**s).join(&*f.name).is_file() || self.in_gradle(id, v, &f.name).is_some_and(|p| fs::read(p).is_ok_and(|b| sha256(&b) == **s)) { return Ok(Some(Kept { name: f.name.to_string(), sum: s.to_string(), repo: known })); } }
+        if let Some(s) = &f.sha256 { if store.join(&**s).join(&*f.name).is_file() || self.in_gradle(id, v, &f.name).is_some_and(|p| fs::read(p).is_ok_and(|b| sha256(&b) == **s)) { return Ok(Some(Kept { name: f.name.to_string(), sum: s.to_string(), repo: known, at: None })); } }
         let names: Vec<Text> = std::iter::once(f.url.clone()).chain(f.or_jar.then(|| f.url.rsplit_once('.').map(|x| format!("{}.jar", x.0).into())).flatten()).collect(); let mut problem = None;
         for u in &names {
             let last = u.rsplit('/').next().unwrap(); let name = if *u == f.url { &*f.name } else { last };
             // What was found out before, for files whose metadata does not say it.
             let mark = |r: usize| self.kept(r, id, v, &format!("{last}.sum")); let repos: Vec<usize> = if from == ANYWHERE { (0..self.list.len()).filter(|&r| self.list[r].allows(id, v)).collect() } else { vec![from] };
-            for &r in &repos { if let Ok(s) = fs::read_to_string(mark(r)) { if f.sha256.as_deref().is_none_or(|want| want == s) && store.join(&s).join(name).is_file() { return Ok(Some(Kept { name: name.into(), sum: s, repo: Some(r) })); } } }
+            for &r in &repos { if let Ok(s) = fs::read_to_string(mark(r)) { if f.sha256.as_deref().is_none_or(|want| want == s) && store.join(&s).join(name).is_file() { return Ok(Some(Kept { name: name.into(), sum: s, repo: Some(r), at: None })); } } }
             if self.net.offline { let at = u.rsplit('/').nth(1).filter(|x| *x != "..").unwrap_or(v); if let Some(p) = self.in_gradle(id, at, name).or_else(|| self.in_gradle(id, v, name)) { let b = fs::read(&p).map_err(|e| e.to_string())?; return self.keep(b, f, name, store, None).map(Some); } }
             for &r in &repos {
                 if from == ANYWHERE && !self.net.offline && self.list[r].url == GOOGLE && !self.at_google(&id.0) { continue; }
@@ -194,7 +246,7 @@ impl Repos {
                     if let Some((bytes, sum)) = self.verified_gradle_copy(id, v, name, &url) {
                         write(&store.join(&sum).join(name), &bytes)?;
                         write(&mark(r), sum.as_bytes())?;
-                        return Ok(Some(Kept { name: name.into(), sum, repo: Some(r) }));
+                        return Ok(Some(Kept { name: name.into(), sum, repo: Some(r), at: None }));
                     }
                 }
                 match if f.may_miss || f.or_jar || from == ANYWHERE { self.net.get(&url) } else { self.surely(&url) } { Ok(Some(b)) => { let k = self.keep(b, f, name, store, Some(r))?; write(&mark(r), k.sum.as_bytes())?; return Ok(Some(k)); } Ok(None) => problem = Some(format!("{url} is not there")), Err(e) => return Err(e.to_string()) }
@@ -202,12 +254,16 @@ impl Repos {
         }
         if f.may_miss { Ok(None) } else { Err(format!("{}:{}:{v}: {}", id.0, id.1, problem.unwrap_or_else(|| "no repository has its file".into()))) }
     }
-    fn keep(&self, b: Vec<u8>, f: &File, name: &str, store: &Path, repo: Option<usize>) -> Result<Kept, String> { let s = sha256(&b); if let Some(w) = &f.sha256 { if **w != *s { return Err(format!("{name} is not the file that its library describes: its checksum is {s}, it should be {w}")); } } write(&store.join(&s).join(name), &b)?; Ok(Kept { name: name.into(), sum: s, repo }) }
+    fn keep(&self, b: Vec<u8>, f: &File, name: &str, store: &Path, repo: Option<usize>) -> Result<Kept, String> { let s = sha256(&b); if let Some(w) = &f.sha256 { if **w != *s { return Err(format!("{name} is not the file that its library describes: its checksum is {s}, it should be {w}")); } } write(&store.join(&s).join(name), &b)?; Ok(Kept { name: name.into(), sum: s, repo, at: None }) }
     /// All files of these, each with its checksum, in the same order.
     pub fn files(&self, l: &[&Item], store: &Path) -> Result<Vec<Vec<(File, String, String)>>, Vec<String>> {
         let out: Mutex<Vec<Vec<Option<(File, String, String)>>>> = Mutex::new(l.iter().map(|i| vec![None; i.files.len()]).collect()); let bad = Mutex::new(vec![]);
         let work: Vec<(usize, usize)> = l.iter().enumerate().flat_map(|(i, x)| (0..x.files.len()).map(move |j| (i, j))).rev().collect();
-        net::spread(work, 24, |(i, j), _| { let f = &l[i].files[j]; match self.fetch(&l[i].id, &l[i].version, l[i].component.from, f, store) { Ok(Some(k)) => out.lock().unwrap()[i][j] = Some((f.clone(), k.name, k.sum)), Ok(None) => {} Err(e) => bad.lock().unwrap().push(e) } });
+        net::spread(work, 24, |(i, j), _| { let f = &l[i].files[j]; match self.fetch(&l[i].id, &l[i].version, l[i].component.from, f, store) { Ok(Some(k)) => {
+            let mut file = f.clone();
+            if let Some(at) = k.at { file.url = at.into(); file.name = k.name.as_str().into(); }
+            out.lock().unwrap()[i][j] = Some((file, k.name, k.sum));
+        }, Ok(None) => {} Err(e) => bad.lock().unwrap().push(e) } });
         let mut b = bad.into_inner().unwrap(); if b.is_empty() { Ok(out.into_inner().unwrap().into_iter().map(|x| x.into_iter().flatten().collect()).collect()) } else { b.sort(); b.dedup(); Err(b) }
     }
 }

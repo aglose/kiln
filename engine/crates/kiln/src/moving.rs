@@ -32,7 +32,8 @@ pub fn import(model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<(
     let file = match model { Some(m) => m.to_path_buf(), None => { let f = crate::engine::out_dir(&root).join("gradle.json"); ask_gradle(&root, &f, how, out)?; f } };
     let mut m: Value = serde_json::from_slice(&fs::read(&file).map_err(files::err(&file))?).map_err(|e| format!("{}: {e}", file.display()))?;
     if model.is_none() {
-        m["gradleInputs"] = inputs(&root, m["modules"].as_array().into_iter().flatten().filter(|x| x["kind"] != "none").filter_map(|x| x["dir"].as_str()))?.into();
+        let dirs = included_dirs(&m);
+        m["gradleInputs"] = inputs(&root, m["modules"].as_array().into_iter().flatten().filter(|x| x["kind"] != "none").filter_map(|x| x["dir"].as_str()).chain(dirs.iter().map(String::as_str)))?.into();
         files::write(&file, &serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
     }
     // A failed first comparison leaves editable files. Never let a build auto-lock them
@@ -57,6 +58,10 @@ fn together(l: &[String]) -> Vec<String> {
     let mut said: Vec<String> = by.into_iter().map(|(t, m)| { let more = if m.len() > 4 { m.len() - 3 } else { 0 }; format!("{}{}: {t}", m[..m.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }).collect(); said.append(&mut out); said
 }
 fn list(l: &[String]) -> String { l.iter().map(|g| format!("- {g}")).collect::<Vec<_>>().join("\n") }
+
+fn included_dirs(model: &Value) -> Vec<String> {
+    model["includedDirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect()
+}
 
 /// What Kiln would build against what Gradle did.
 fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()> {
@@ -85,6 +90,8 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
         return Err(String::new());
     }
     if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
+    let dirs = included_dirs(m);
+    if !dirs.is_empty() { l.lists.insert("included builds".into(), dirs); }
     l.lists.insert("import".into(), vec![v, m["gradleInputs"].as_str().unwrap_or("unknown").into()]);
     files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     if how.json {
@@ -143,7 +150,7 @@ fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>
     if let [variant, stamp] = l.list("import") {
         if variant != v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
-        else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()))? != *stamp {
+        else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))? != *stamp {
             notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {
