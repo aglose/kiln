@@ -357,6 +357,82 @@ def kotlinStrings = { p ->
   known
 }
 
+// Follow only a direct, quoted String mapping of a no-argument Kotlin
+// ValueSource. A field name or a value that happens to match HEAD is not
+// evidence of its origin. Kiln compares the result with the task separately.
+def gitFields = { p, constants ->
+  if (p.buildFile.name != "build.gradle.kts" || !constants) return
+  def plugins = new File(p.rootDir, "plugins")
+  if (!gradle.includedBuilds.any { it.projectDir == plugins }) return
+  def source = { file ->
+    if (!file.isFile() || file.canonicalFile != file.absoluteFile) return ""
+    def code = file.getText("UTF-8").replaceFirst(/(?s)^\s*\/\*.*?\*\//, "")
+    // Do not match examples in comments or multiline strings.
+    code.contains("/*") || code.contains('"""') ? "" : code
+  }
+  def script = source(p.buildFile)
+  def provider = ~/(?m)^[ \t]*val +(\w+) *= *providers\.of\((\w+)::class\.java\) *\{\s*\} *$/
+  def mapping = ~/(?m)^[ \t]*(\w+)\.buildConfigFields\??\.put\("(\w+)", *(\w+)\.map *\{ (.+) \}\) *$/
+  def sources = [:]
+  (script =~ provider).each { line, name, type ->
+    def imports = (script =~ /(?m)^import ((?:\w+\.)+)(\w+) *$/).findAll().findAll { it[2] == type }
+    if (imports.size() != 1 || (script =~ ("\\b" + name + "\\b")).count != 2) return
+    def prefix = imports[0][1].dropRight(1)
+    def folder = new File(plugins, "src/main/kotlin/" + prefix.replace('.', '/'))
+    def matches = []
+    folder.listFiles()?.findAll { it.name.endsWith(".kt") }?.each { file ->
+      def code = source(file)
+      if (!code.readLines().contains("package " + prefix)) return
+      // Only accept a helper that passes the literal arguments directly to
+      // ExecOperations and returns trimmed stdout without transforming it.
+      def helper = ~/(?xm)
+        ^private\ fun\ ExecOperations\.runCommand\(cmd:\ String\):\ String\ \{\s*
+          val\ (\w+)\ =\ ByteArrayOutputStream\(\)\s*
+          val\ (\w+)\ =\ ByteArrayOutputStream\(\)\s*
+          exec\ \{\s*
+            commandLine\ =\ cmd\.split\("\ "\)\s*
+            standardOutput\ =\ \1\s*
+            errorOutput\ =\ \2\s*
+          \}\s*
+          (?:if\ \(\2\.size\(\)\ >\ 0\)\ \{\s*
+            (?:println\("[^"\n]*"\)\s*)?
+            throw\ IOException\(String\(\2\.toByteArray\(\)\)\)\s*
+          \}\s*)?
+          return\ String\(\1\.toByteArray\(\)\)\.trim\(\)\s*
+        \}[ \t]*$/
+      if (!(code =~ helper)) return
+      def value = ~/(?xm)
+        ^abstract\ class\ (\w+)\ :\ ValueSource<String,\ ValueSourceParameters\.None>\ \{\s*
+          @get:Inject\s*abstract\ val\ (\w+):\ ExecOperations\s*
+          override\ fun\ obtain\(\):\ String\??\ \{\s*
+            return\ \2\.runCommand\("git\ rev-parse\ (?:--(abbrev-ref|short=[0-9]{1,2})\ )?HEAD"\)\s*
+          \}\s*
+        \}[ \t]*$/
+      (code =~ value).each { declaration, cls, receiver, flag ->
+        if (type == cls) matches << (flag ?: "revision")
+      }
+    }
+    if (matches.size() == 1) sources[name] = matches[0]
+  }
+  // Convert only the unconditional mappings at the start of onVariants.
+  def receiver = null
+  script.readLines().each { line ->
+    if (!line.trim() || line.trim().startsWith("//")) return
+    def start = line =~ /^\s*onVariants\s*\{\s*(\w+)\s*->\s*$/
+    if (start.matches()) { receiver = start.group(1); return }
+    def put = line =~ mapping
+    if (!receiver || !put.matches() || put.group(1) != receiver) { receiver = null; return }
+    def field = put.group(2), name = put.group(3), expression = put.group(4)
+    def c = constants[field], flag = sources[name]
+    if (!flag || c?.type != "String" || c.from || script.count('"' + field + '"') != 1 ||
+        expression != 'BuildConfigField("String", "\\"$it\\"", null)') return
+    if (flag.startsWith("short=") && !(flag.substring(6).toInteger() in 4..40)) return
+    c.value = null
+    c.git = flag == "abbrev-ref" ? "branch" : "revision"
+    if (flag.startsWith("short=")) c.short = flag.substring(6).toInteger()
+  }
+}
+
 // Constants for BuildConfig: type, value, and where the value comes from. A value that stands in no build file may be a secret; then only its name goes on.
 def scripts = null; def localNames = null
 def filteredConstants = { fields, literals ->
@@ -463,7 +539,15 @@ def describe = { p ->
         excludes: a.packagingOptions.resources.excludes, pickFirsts: a.packagingOptions.resources.pickFirsts, merges: a.packagingOptions.resources.merges, jniExcludes: attempt { a.packaging.jniLibs.excludes.toList() }, jniPickFirsts: attempt { a.packaging.jniLibs.pickFirsts.toList() }, keepDebugSymbols: attempt { a.packaging.jniLibs.keepDebugSymbols.toList() }, legacyJni: a.packagingOptions.jniLibs.useLegacyPackaging, legacyDex: a.packagingOptions.dex.useLegacyPackaging] },
       bundle: app ? [splitAbi: attempt { a.bundle.abi.enableSplit }, splitDensity: attempt { a.bundle.density.enableSplit }, splitLanguage: attempt { a.bundle.language.enableSplit }, archive: attempt { a.bundle.storeArchive.enable }, libraries: attempt { a.dependenciesInfo.includeInBundle }] : null,
       sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
+    if (app) {
+      // Store only whether the public Android debug credentials apply.
+      def key = a.signingConfigs.findByName("debug")
+      m.android.standardDebugCredentials = attempt {
+        key.keyAlias.equalsIgnoreCase("androiddebugkey") && key.keyPassword == "android" && key.storePassword == "android"
+      } == true
+    }
     v = variantOf(a); m.effective = effective(p, a, app, testMod, hasAndroidTest, v, holders, resourcesOf); m.android.constantsInEffect = constants(m.effective?.buildConfigFields); m.variant = v; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
+    if (app) attempt { gitFields(p, m.android.constantsInEffect) }
     if (app) {
       def code = attempt { universalCode(p, m) }
       if (code != null) {
@@ -657,7 +741,8 @@ if (gradle.parent == null) {
         def folder = pattern.endsWith(suffix) ? pattern.dropRight(suffix.size()) : ""
         def uri = attempt { repo.url }
         if (uri && !uri.userInfo && !uri.query && !uri.fragment && folder.contains("[revision]") &&
-            folder.replace("[revision]", "version") ==~ /[a-zA-Z0-9._\/-]+/ &&
+            folder.replace("[revision]", "version").replace("[module]", "module") ==~ /[a-zA-Z0-9._\/-]+/ &&
+            !folder.split("/", -1).any { !it || it == "." || it.contains("..") } &&
             attempt { repo.metadataSources.gradleMetadataEnabled && !repo.metadataSources.ivyDescriptorEnabled } &&
             !(attempt { repo.configuredCredentials.isPresent() })) {
           def item = [url: uri.toString(), moduleDirectory: folder, only: coordinates.toList()]

@@ -64,7 +64,7 @@ type RepositoryAddress = KnownRepository | String
 record OtherRepository {
   /// Its address, or `:google` and the like when only the rules differ.
   url: RepositoryAddress
-  /// For Gradle module metadata without a Maven POM. A relative folder such as "sdk-[revision]".
+  /// For Gradle module metadata without a Maven POM. A relative folder such as "[module]-[revision]".
   /// Use an exclusive repository with exact group:name:version entries in only.
   moduleDirectory: String?
   /// It is asked only for these: "com.company" for a group, "com.company.*" for all groups that start so, "group:name" for one library, "group:name:version" for one version.
@@ -409,7 +409,16 @@ record Bundle {
   libraries: Bool?
 }
 
-type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant
+type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant | GitConstant
+
+type GitField = Symbol where it in [:branch, :revision]
+
+record GitConstant {
+  /// The current branch (HEAD when detached) or commit of the project.
+  git: GitField
+  /// Minimum length of an abbreviated revision, as in git rev-parse --short=8.
+  short: Int?
+}
 
 record JavaConstant {
   /// Such as "long".
@@ -589,6 +598,8 @@ record PackagedLibraries {
 /// An app.
 root AndroidApplication with Android & Module {
   androidApplication {
+    /// An existing store for :debug with Android's standard debug credentials.
+    debugKeystore: String?
     /// Rules common to all variants, before flavor and build type rules.
     keepRules: [KeepRules]?
     /// The name of the app on the device and in the Play Store.

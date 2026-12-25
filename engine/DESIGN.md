@@ -86,7 +86,7 @@ When a library publishes several files, `{ library "sample:bridge:1", artifactTy
 
 Both `only` and `except` accept a group, `group:name` or `group:name:version`. A star matches any text in its part. Import translates simple filters and common Gradle regular expressions for prefixes, subgroups and suffixes. For an expression it cannot translate, it reports the gap and limits the repository to the coordinates observed there.
 
-Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "sdk-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
+Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "[module]-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. The folder must contain `[revision]` and may use `[module]` for the module name. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
 
 Kiln resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Rules that a Gradle script would write by hand are two lists in the root file:
 
@@ -127,6 +127,7 @@ androidLibrary {
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
 - The importer preserves non-default Kotlin module names with `kotlin { moduleName "root:name" }`. Kotlin and KSP both receive that name.
+- `buildConfig [BRANCH: { git :branch }, COMMIT: { git :revision, short 8 }]` reads Git at the project root on each build. Detached checkouts report `HEAD` for the branch. The revision uses Git's unique abbreviation with a minimum length of 4 to 40 characters. Omit `short` for the full commit ID. Missing Git or an unreadable HEAD stops generation. The importer recognizes direct Kotlin string mappings from simple Git value sources in the included `plugins` build and compares each value with Gradle.
 
 ## For agents, and for people in a hurry
 
@@ -298,6 +299,8 @@ buildTypes [
 ```
 
 An explicit build type key takes precedence over a flavor key. If neither supplies one, `unsigned true` on the build type leaves the APK or bundle unsigned for external signing. Imports preserve this setting when Gradle has no key. Older files without a signing choice still use the debug key. Installation and device tests require signed APKs.
+
+Use `debugKeystore "signature/debug.keystore"` in the application to choose an existing store relative to the module for every variant that uses `:debug`. It must use Android's standard debug alias and passwords. Kiln stops if the file is missing. The importer preserves project-local debug stores after checking the credentials in Gradle. For other credentials, supply the full `debug` entry in `signing` with environment or property references.
 
 For an APK with `minSdk` 21 through 23, Kiln signs with v1 and v2 using the SDK's [apksigner](https://developer.android.com/tools/apksigner). APKs with JCEKS keys also use this tool. Choose `androidBuildTools "36.0.0"` in `tools` to match the tested version. Kiln passes the two single-line passwords on standard input. Signing takes place in a temporary folder beside the APK. A failed signing step leaves the previous APK in place. For app bundles signed with an RSA key in JCEKS, a separate JDK process signs the JAR signature file. It receives passwords through a private pipe and returns the signature and certificate chain. Kiln packages these with the same reproducible ZIP metadata it uses for JKS and PKCS12.
 

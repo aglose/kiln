@@ -416,6 +416,19 @@ pub(crate) fn internal(configuration: &str) -> bool {
 fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
     for (n, c) in all.as_object().into_iter().flatten() {
         let (ty, value) = (text(c, "type").unwrap_or_default(), c["value"].as_str());
+        if ty == "String" && c["from"].is_null() && value.is_none() {
+            let git = match (c["git"].as_str(), &c["short"]) {
+                (Some("branch"), Json::Null) => Some("{ git :branch }".to_string()),
+                (Some("revision"), Json::Null) => Some("{ git :revision }".to_string()),
+                (Some("revision"), n) => n.as_u64().filter(|n| (4..=40).contains(n))
+                    .map(|n| format!("{{ git :revision, short {n} }}")),
+                _ => None,
+            };
+            if let Some(expr) = git {
+                f.push(Fact::one(format!("{at}buildConfig[{n}]"), expr));
+                continue;
+            }
+        }
         let plain = value.and_then(|v| match ty.as_str() {
             "String" | "java.lang.String" => v.strip_prefix('"')?.strip_suffix('"').filter(|s| !s.contains(['"', '\\'])).map(quote),
             "boolean" => matches!(v, "true" | "false").then(|| v.to_string()),
@@ -830,7 +843,9 @@ impl Names<'_> {
                 if x["unsigned"] == true {
                     f.push(Fact::one(at("unsigned"), "true"));
                 }
-                if let Some(s) = text(x, "signing").filter(|s| s != "debug" || name != "debug") {
+                // An explicit debug key also takes precedence over any flavor key.
+                if let Some(s) = text(x, "signing").filter(|s| s != "debug" || name != "debug"
+                    || list(a, "flavors").any(|fl| fl["signing"].is_string())) {
                     f.push(Fact::one(at("signing"), format!(":{s}")));
                     if s != "debug" { keys.insert(s); }
                 }
@@ -840,6 +855,15 @@ impl Names<'_> {
             }
         }
 
+        if kind == "androidApplication" && a["standardDebugCredentials"] == true {
+            use std::path::{Component, Path};
+            let local = |file: &&str| Path::new(self.root).is_absolute() &&
+                Path::new(file).strip_prefix(self.root).is_ok_and(|path| path.file_name().is_some()
+                    && path.components().all(|c| matches!(c, Component::Normal(_))));
+            if let Some(file) = a["keys"]["debug"].as_str().filter(local) {
+                f.push(Fact::one("debugKeystore", quote(&in_module(file))));
+            }
+        }
         for s in keys {
             let var = |what: &str| format!("{{ env {} }}", quote(&format!("{}_{what}", s.to_uppercase())));
             let store = text(&a["keys"], &s).map_or_else(|| var("STORE_FILE"), |p| quote(&in_module(&p)));

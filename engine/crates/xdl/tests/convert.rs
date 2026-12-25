@@ -354,7 +354,8 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
     let mut m = model();
     m["repositories"] = json!([
         {"url":"https://repo.maven.apache.org/maven2/", "except":["a:b:*-nightly"]},
-        {"url":"https://repo.example", "only":["a:b:1-nightly"], "moduleDirectory":"sdk-[revision]"}
+        {"url":"https://repo.example", "only":["a:b:1-nightly"], "moduleDirectory":"sdk-[revision]"},
+        {"url":"https://repo.other", "only":["a:c:2"], "moduleDirectory":"[module]/v[revision]"}
     ]);
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
@@ -364,6 +365,59 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
     assert_eq!(r[1].only, ["a:b:1-nightly"]);
     assert_eq!(r[1].module_directory.as_deref(), Some("sdk-[revision]"));
     assert!(r[1].exclusive);
+    assert_eq!(r[2].module_directory.as_deref(), Some("[module]/v[revision]"));
+    assert!(r[2].exclusive);
+}
+
+#[test]
+fn project_debug_key_and_git_providers_survive_conversion() {
+    use kiln_xdl::project::{ConstantValue, GitField};
+    let mut data = model();
+    let app = &mut data["modules"][0];
+    app["kind"] = json!("androidApplication");
+    let a = &mut app["android"];
+    a["resourcePrefix"] = Value::Null;
+    a["applicationId"] = json!("org.example.app");
+    a["keys"] = json!({"debug":"/p/keys/team store.jks", "upload":"/p/keys/release.jks"});
+    a["standardDebugCredentials"] = json!(true);
+    a["buildTypes"][0]["signing"] = json!("debug");
+    a["buildTypes"][1]["unsigned"] = json!(true);
+    a["flavors"][0]["signing"] = json!("upload");
+    a["features"]["buildConfig"] = json!(true);
+    a["constantsInEffect"] = json!({
+        "REF":{"type":"String", "git":"branch"},
+        "SHA":{"type":"String", "git":"revision", "short":8},
+        "FULL":{"type":"String", "git":"revision"},
+        "GIT_REVISION":{"type":"String", "value":null},
+        "OTHER":{"type":"String", "git":"revision", "short":-1},
+        "LOCAL":{"type":"String", "git":"branch", "from":"local"},
+    });
+    let convert_app = |data: &Value| convert(data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let done = convert_app(&data);
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap();
+    let app = p.module(":core:data").unwrap();
+    let a = app.android.as_ref().unwrap();
+    assert_eq!(a.debug_keystore.as_deref(), Some("../../keys/team store.jks"));
+    for v in app.variants() {
+        assert_eq!(a.signing_for(&v), match v.name.as_str() {
+            "demoRelease" => Some("upload"), "prodRelease" => None, _ => Some("debug"),
+        });
+    }
+    let field = |n| &a.build_config.as_ref().unwrap().iter().find(|c| c.name == n).unwrap().value;
+    assert_eq!(field("REF"), &ConstantValue::Git(GitField::Branch));
+    assert_eq!(field("SHA"), &ConstantValue::Git(GitField::Revision(Some(8))));
+    assert_eq!(field("FULL"), &ConstantValue::Git(GitField::Revision(None)));
+    for n in ["GIT_REVISION", "OTHER", "LOCAL"] {
+        assert!(matches!(field(n), ConstantValue::Plain(kiln_xdl::outside::Given::From(_))));
+    }
+    for (credentials, path) in [(json!(false), "/p/key"), (Value::Null, "/p/key"),
+        (json!(true), "/private/key"), (json!(true), "/p/../outside")] {
+        data["modules"][0]["android"]["standardDebugCredentials"] = credentials;
+        data["modules"][0]["android"]["keys"]["debug"] = json!(path);
+        assert!(convert_app(&data).files.iter().all(|(_, t)| !t.contains("debugKeystore")));
+    }
 }
 
 #[test]

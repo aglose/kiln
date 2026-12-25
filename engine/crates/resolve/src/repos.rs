@@ -29,11 +29,16 @@ impl Repo {
     }
     pub fn artifact_url(&self, id: &Id, version: &str, file: &str) -> Result<String, String> {
         if let Some(dir) = &self.module_directory {
-            if [version, file].iter().any(|s| s.is_empty() || s.contains("..") ||
-                !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))) {
-                return Err("invalid file or version in module directory".into());
+            let invalid = |s: &str| s.is_empty() || s == "." || s.contains("..") ||
+                !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b));
+            if [&*id.1, version, file].into_iter().any(invalid) {
+                return Err("invalid module, file or version in module directory".into());
             }
-            return Ok(format!("{}{}/{file}", self.url, dir.replace("[revision]", version)));
+            let folder = dir.replace("[revision]", version).replace("[module]", &id.1);
+            if !dir.contains("[revision]") || folder.split('/').any(invalid) {
+                return Err("invalid module directory".into());
+            }
+            return Ok(format!("{}{folder}/{file}", self.url));
         }
         Ok(join(&format!("{}{}", self.url, Repos::folder(id, version)), file))
     }
@@ -230,6 +235,24 @@ mod tests {
     use super::*;
     #[test] fn filters() { let r = Repo { only: vec!["androidx.*".into(), "com.google.firebase".into()], not: vec!["*:secret-*".into()], ..Repo::new("g", "https://x/y") }; let may = |g: &str, n: &str| r.may(&(g.into(), n.into())); assert!(may("androidx.core", "core") && may("com.google.firebase", "x") && !may("com.google.firebase.x", "x") && !may("androidx.core", "secret-core")); assert_eq!(r.url, "https://x/y/"); }
     #[test]
+    fn module_folder_checks_each_substitution_and_the_result() {
+        let mut repo = Repo::new("ivy", "https://example.org/releases");
+        repo.module_directory = Some("[module]/[module]-[revision]".into());
+        let id = ("a.b".into(), "sdk".into());
+        assert_eq!(repo.artifact_url(&id, "1.2", "sdk-1.2.module").unwrap(),
+                   "https://example.org/releases/sdk/sdk-1.2/sdk-1.2.module");
+        for bad in ["", ".", "..", "a/b", "%2f", "x?y", "[revision]"] {
+            assert!(repo.artifact_url(&("g".into(), bad.into()), "2", "file").is_err());
+            assert!(repo.artifact_url(&id, bad, "file").is_err());
+            assert!(repo.artifact_url(&id, "2", bad).is_err());
+        }
+        for bad in ["[module]", "../[revision]", "[other]/[revision]", "/[revision]", "a//[revision]"] {
+            repo.module_directory = Some(bad.into());
+            assert!(repo.artifact_url(&id, "2", "file").is_err());
+        }
+    }
+
+    #[test]
     fn exclusive_gradle_metadata_without_a_pom() {
         let d = std::env::temp_dir().join(format!("kiln-nightly-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
@@ -255,6 +278,11 @@ mod tests {
         assert_eq!(repos.component(&id, v).unwrap().from, 0);
         assert!(repos.component(&id, "2").is_err());
         assert_eq!(repos.fetch(&id, v, 0, &f, &files).unwrap().unwrap().sum, sha256(b"content"));
+        let by_name = Repo { module_directory: Some("[module]-[revision]".into()), ..repo.clone() };
+        let named = Repos::new(vec![by_name], Net::new(false, vec![]), &d.join("metadata"), None, HashMap::new());
+        assert_ne!(named.kept(0, &id, v, "module"), repos.kept(0, &id, v, "module"));
+        assert_eq!(named.component(&id, v).unwrap().from, 0);
+        assert_eq!(named.fetch(&id, v, 0, &f, &files).unwrap().unwrap().sum, sha256(b"content"));
         f.sha256 = Some(sha256(b"different").into());
         assert!(repos.fetch(&id, v, 0, &f, &files).unwrap_err().contains("checksum"));
         fs::remove_dir_all(d.join("repo")).unwrap();

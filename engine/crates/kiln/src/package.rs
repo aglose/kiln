@@ -532,6 +532,13 @@ impl Engine {
     /// The keystore of this variant with its password, the alias, and the password of the key. None: the debug key that Android's tools share.
     fn key(&self, app: &Module) -> Res<Option<(PathBuf, String, String, String)>> {
         let a = self.a(app)?; let v = self.variant(app); let name = a.signing_for(&v).ok_or("an unsigned application has no signing key")?;
+        if name == "debug" {
+            if let Some(file) = &a.debug_keystore {
+                // A missing project key must never be replaced with a new identity.
+                return Ok(Some((self.p.root.join(&app.dir).join(file), sign::DEBUG_PASSWORD.into(),
+                                sign::DEBUG_ALIAS.into(), sign::DEBUG_PASSWORD.into())));
+            }
+        }
         let Some(k) = a.signing.iter().find(|k| k.name == name) else { return if name == "debug" { Ok(None) } else { Err(format!("{} signs with '{name}', which `signing` does not have", app.path)) } }; let o = &self.p.outside;
         Ok(Some((self.p.root.join(&app.dir).join(o.text(&k.store_file)?), o.text(&k.store_password)?, o.text(&k.key_alias)?, o.text(&k.key_password)?)))
     }

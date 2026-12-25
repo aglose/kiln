@@ -1,9 +1,9 @@
 //! Where Kiln would build something else than Gradle, as far as Gradle's own model shows it.
 //!
 //! Kiln does not have a word for everything Android's plugin can do. That is no harm as long as nobody finds out from a wrong app: `kiln import` lists every such place.
-use crate::{compile::java_text, files, lock::Lock};
+use crate::{compile::constant, files, lock::Lock};
 use kiln_xdl::convert::NATIVE;
-use kiln_xdl::project::{ConstantValue, Features, KeepRules, Module, ModuleKind, On, Project, Variant};
+use kiln_xdl::project::{Features, KeepRules, Module, ModuleKind, On, Project, Variant};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
 
@@ -201,16 +201,36 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
             }
         } else { out.push("cannot read the application version".into()); }
         if let Some(f) = e["signing"]["file"].as_str() {
-            let key = k.signing_for(&v).unwrap_or("debug"); let own = k.signing.iter().find(|s| s.name == key).and_then(|s| o.text(&s.store_file).ok()).map(|s| base.join(s));
-            if own.as_deref().map_or(!f.ends_with(".android/debug.keystore"), |s| s != Path::new(f)) { out.push(format!("Gradle signs with {}, and the build files do not", f.strip_prefix(root).unwrap_or(f))); }
+            let key = k.signing_for(&v);
+            let explicit = k.signing.iter().find(|s| Some(s.name.as_str()) == key);
+            let own = match explicit {
+                Some(s) => o.text(&s.store_file).ok().map(|s| base.join(s)),
+                None if key == Some("debug") => match &k.debug_keystore {
+                    Some(file) if a["standardDebugCredentials"] == true => Some(base.join(file)),
+                    None if a["standardDebugCredentials"] != false => kiln_android::sign::default_debug_keystore().ok(),
+                    _ => None,
+                },
+                None => None,
+            };
+            if own.as_deref().map(files::plain).as_deref() != Some(Path::new(f)) {
+                out.push(format!("Gradle signs with {}, and the build files do not", f.strip_prefix(root).unwrap_or(f)));
+            }
         }
     }
     // Names only: a value may be a secret.
     if a["features"]["buildConfig"] == true {
-        let mut mine: BTreeMap<&str, (String, String)> = BTreeMap::new(); let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(bt.into_iter().flat_map(|b| &b.build_config));
-        for c in k.build_config.iter().flatten().chain(more) { let v = match &c.value { ConstantValue::Java(j) => j.clone(), ConstantValue::Plain(g) => { let t = o.text(g).unwrap_or_default(); if c.java_type == "String" { java_text(&t) } else { t } } }; mine.insert(&c.name, (c.java_type.clone(), v)); }
-        let theirs: BTreeMap<&str, (String, String)> = e["buildConfigFields"].as_object().into_iter().flatten().map(|(n, f)| (n.as_str(), (f[0].as_str().unwrap_or("").into(), f[1].as_str().unwrap_or("").into()))).collect();
-        let odd: BTreeSet<&str> = mine.keys().chain(theirs.keys()).copied().filter(|n| mine.get(n) != theirs.get(n)).collect(); if !odd.is_empty() { out.push(format!("these fields of BuildConfig are not the same in Gradle and in the build files: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
+        let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(bt.into_iter().flat_map(|b| &b.build_config));
+        let mine: BTreeMap<_, _> = k.build_config.iter().flatten().chain(more).map(|c| (c.name.as_str(), c)).collect();
+        let theirs = &e["buildConfigFields"];
+        let mut odd: BTreeSet<&str> = theirs.as_object().into_iter().flatten().map(|(n, _)| n.as_str())
+            .filter(|n| !mine.contains_key(n)).collect();
+        for (name, c) in mine {
+            let expected = &theirs[name];
+            if expected[0] != c.java_type || !constant(p, c).is_ok_and(|v| expected[1] == v) {
+                odd.insert(name);
+            }
+        }
+        if !odd.is_empty() { out.push(format!("these fields of BuildConfig are not the same in Gradle and in the build files: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
         if k.build_config.is_none() { out.push("Gradle gives it a class BuildConfig, and the build files do not".into()); }
     }
 }
@@ -639,12 +659,35 @@ mod tests {
     }
 
     /// A small application as Gradle and the build file have it, with one thing changed in Gradle at a time.
-    fn gaps(change: &str) -> Vec<String> {
+    fn gaps(change: &str) -> Vec<String> { gaps_with(change, "") }
+
+    fn gaps_with(change: &str, extra: &str) -> Vec<String> {
         let d = std::env::temp_dir().join(format!("kiln-gaps-{}", crate::files::unique())); let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
-        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}\n"); w("shared/res/values/a.xml", "<resources/>");
-        let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{"file":"/home/u/.android/debug.keystore"}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", &format!("androidApplication {{\n  {extra}\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}}\n")); w("shared/res/values/a.xml", "<resources/>");
+        let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
+        m["modules"][0]["effective"]["signing"]["file"] = kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap().into();
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
         merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
+    }
+    #[test]
+    fn debug_credentials_and_file_must_both_agree() {
+        let model = r#"{"android":{"standardDebugCredentials":true},"effective":{"signing":{"file":"ROOT/team/.android/debug.keystore","alias":"AndroidDebugKey"}}}"#;
+        let key = r#"debugKeystore "../team/.android/debug.keystore""#;
+        assert!(gaps_with(model, key).is_empty());
+        assert!(gaps(model)[0].contains("signs with"));
+        assert!(gaps_with(&model.replace("true", "false"), key)[0].contains("signs with"));
+        assert!(gaps_with(&model.replace("true", "null"), key)[0].contains("signs with"));
+        assert!(gaps_with(&model.replace("AndroidDebugKey", "other"), key)[0].contains("alias"));
+    }
+    #[test]
+    fn unreadable_build_config_inputs_never_match_an_empty_string() {
+        let model = r#"{"android":{"features":{"buildConfig":true}},"effective":{"buildConfigFields":{"FIELD":["String","\"\""]}}}"#;
+        for value in [r#"{ localProperty "missing" }"#, "{ git :branch }", "{ git :revision, short 8 }"] {
+            let result = gaps_with(model, &format!("buildConfig [FIELD: {value}]"));
+            assert_eq!(result.len(), 1, "{result:?}");
+            assert!(result[0].ends_with("BuildConfig are not the same in Gradle and in the build files: FIELD"));
+        }
+        assert!(gaps_with(model, r#"buildConfig [FIELD: ""]"#).is_empty());
     }
     #[test]
     fn import_rejects_unresolved_device_helpers() {
