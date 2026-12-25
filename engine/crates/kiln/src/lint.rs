@@ -267,7 +267,7 @@ impl Engine {
     // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
     fn prepare_lint(&self, app: &Module, roots: &[&Module]) -> Res {
         let all = self.needed(roots)?;
-        let manifests: BTreeSet<_> = self.parts(app)?.0.iter().map(|m| m.path.as_str()).collect();
+        let manifests: BTreeSet<_> = self.parts(app)?.0.iter().filter(|m| m.fixtures_of.is_none() || m.fixtures_android_resources()).map(|m| m.path.as_str()).collect();
         let mut plan = Plan::default();
         self.compile_steps(&mut plan, &all, &manifests)?;
         plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
@@ -391,7 +391,7 @@ impl Engine {
             }
             let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
             if generated.is_file() { item(r#"resource generated="true""#, &generated); }
-            if m.android.is_some() {
+            if m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources()) {
                 for set in self.sets(m) {
                     let file = dir.join("src").join(set).join("AndroidManifest.xml");
                     if file.is_file() { item("manifest", &file); }

@@ -105,7 +105,7 @@ impl Engine {
         for x in self.sets(m).iter().skip(usize::from(!instrumented)).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
             q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(m).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
-            for n in self.libs("manifests", m) { let f = if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
+            for n in self.libs("manifests", m) { let f = if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
         }
         let mut k: Vec<String> = q.0.iter().map(|x| x.1.clone()).collect(); for f in &files { k.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() }); } k.push(self.tool_sum("manifest"));
         self.keyed(&format!("{} manifest", m.path), hash(k), &[&out], || { for f in self.tool("manifest")? { q = q.with("tool", s(&f)); } self.call(q).map(|_| vec![]) })?; Ok(())
