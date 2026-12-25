@@ -190,6 +190,8 @@ tasks.register("unrelated") { doLast guard }
         assert app["effective"]["splits"] == ["abi"]
         assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 37
         assert app["android"]["declaredVersionCode"] == 1
+        assert app["android"]["splits"]["abi"]["versionCodeOffsets"] == {"arm64-v8a": 5, "x86_64": 5}, app["effective"]
+        assert "abiSplitUnsupported" not in app["effective"]
         strings = modules[":strings"]
         report_plugin = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"
         assert strings["inactiveTools"][report_plugin]
@@ -219,6 +221,8 @@ tasks.register("unrelated") { doLast guard }
         assert app["android"]["standardDebugCredentials"] is False
         assert "private-password-fixture" not in model.read_text()
         assert app["effective"]["versionCode"] == 37 and app["android"]["versionCode"] == 1
+        assert "versionCodeOffsets" not in app["android"]["splits"]["abi"]
+        assert "variant-dependent universal versionCode" in app["effective"]["abiSplitUnsupported"]
         model.unlink()
         disabled = subprocess.run(command, cwd=root, text=True, capture_output=True, timeout=360,
                                   env=dict(env, KILN_VARIANT="disabled"))

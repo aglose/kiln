@@ -118,6 +118,7 @@ impl Engine {
         for f in list(&at.join("java"), &|_| true) { if Some(&f) != own.as_ref() { remove(&f)?; } }
         let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !m.features.aidl { gone.push(("aidl", at.join("aidl"))); } if !self.has_ksp(m) { gone.extend(["ksp", "ksp-previous", "ksp-saving"].map(|d| ("ksp", self.at(&m.path).join(d)))); }
         if m.features.hilt.is_none() && (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
+        if m.features.sql_delight.is_none() { gone.push(("sqldelight", at.join("sqldelight"))); }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
             let roots = self.folders(m, "proto"); let files: Vec<PathBuf> = roots.iter().flat_map(|r| list(r, &|n| n.ends_with(".proto"))).collect(); let h = self.hashed(&files, |f| self.content(f))?; let (j, k) = (at.join("proto-java"), at.join("proto-kotlin"));

@@ -21,6 +21,7 @@ mod sched;
 mod server;
 mod shape;
 mod solve;
+mod sqldelight;
 mod test;
 mod worker;
 use engine::Engine;
