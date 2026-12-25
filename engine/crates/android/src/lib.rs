@@ -4,6 +4,7 @@
 
 pub mod aapt2;
 pub mod aar;
+pub mod aidl;
 pub mod apk;
 pub mod assets;
 pub mod bundle;
@@ -11,6 +12,7 @@ pub mod dupclasses;
 pub mod error;
 pub mod generated;
 pub mod javares;
+pub mod locale;
 pub mod mockable;
 pub mod native;
 pub mod packaging;

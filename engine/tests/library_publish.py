@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""End-to-end verification of library-only projects, root-module projects, and deterministic `kiln publish`."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
+
+
+def default_kiln_bin():
+    engine_dir = Path(__file__).resolve().parents[1]
+    for profile in ("debug", "release"):
+        candidate = engine_dir / "target" / profile / "kiln"
+        if candidate.is_file():
+            return str(candidate)
+    return "kiln"
+
+
+def make_env(extra=None):
+    env = dict(os.environ)
+    if not env.get("ANDROID_HOME") and not env.get("ANDROID_SDK_ROOT"):
+        for candidate in (Path.home() / "Library/Android/sdk", Path.home() / "Android/Sdk"):
+            if candidate.is_dir():
+                env["ANDROID_HOME"] = str(candidate)
+                break
+    if extra:
+        env.update(extra)
+    return env
+
+
+def kiln(bin_path, root, *args, env=None, ok=True, want_json=True):
+    cmd = [bin_path, *args]
+    if want_json:
+        cmd.append("--json")
+    result = subprocess.run(cmd, cwd=root, text=True,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            env=make_env(env))
+    if want_json:
+        report = json.loads(result.stdout)
+        assert (result.returncode == 0) == report["ok"] == ok, (cmd, result.returncode, report, result.stderr)
+        return report
+    assert (result.returncode == 0) == ok, (cmd, result.returncode, result.stdout, result.stderr)
+    return result.stdout + result.stderr
+
+
+def write(root, rel, content):
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        p.write_bytes(content)
+    else:
+        p.write_text(content, encoding="utf-8")
+    return p
+
+
+def sha256(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def md5(path):
+    return hashlib.md5(Path(path).read_bytes()).hexdigest()
+
+
+def verify_maven_sidecars(artifact_path, pom_path):
+    for p in (artifact_path, pom_path):
+        assert p.is_file(), f"missing {p}"
+        sha_file = Path(f"{p}.sha256")
+        md5_file = Path(f"{p}.md5")
+        assert sha_file.read_text(encoding="utf-8").strip() == sha256(p), p
+        assert md5_file.read_text(encoding="utf-8").strip() == md5(p), p
+
+
+def check_library_only_and_publish(bin_path, m2_repo, tmp_dir):
+    """Multi-module library-only project (JVM + Android): check, lock, build, test, run refusal, publish + determinism."""
+    proj = tmp_dir / "lib-only"
+    write(proj, "kiln.xdl", """\
+project {
+  name "lib-only"
+  tools { kotlin "2.3.0" }
+  defaults [
+    Module { java 17 },
+    Android { compileSdk 36, minSdk 24 },
+  ]
+}
+""")
+    write(proj, "core/kiln.xdl", """\
+jvmLibrary {
+  publishing {
+    group "com.example.kilnpub"
+    artifact "core-jvm"
+    version "1.0.0"
+  }
+  testDependencies {
+    unit { implementation ["junit:junit:4.13.2"] }
+  }
+}
+""")
+    write(proj, "core/src/main/kotlin/com/example/core/CoreGreeting.kt", """\
+package com.example.core
+
+object CoreGreeting {
+    fun format(name: String): String = "Hello, $name!"
+}
+""")
+    write(proj, "core/src/main/resources/core-meta.txt", "core-v1\n")
+    write(proj, "core/src/test/kotlin/com/example/core/CoreGreetingTest.kt", """\
+package com.example.core
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class CoreGreetingTest {
+    @Test fun formatsGreeting() {
+        assertEquals("Hello, Kiln!", CoreGreeting.format("Kiln"))
+    }
+}
+""")
+
+    write(proj, "ui/kiln.xdl", """\
+androidLibrary {
+  namespace "com.example.ui"
+  consumerKeepRules ["consumer-rules.pro"]
+  dependencies {
+    api [:projects.core]
+  }
+  testDependencies {
+    unit { implementation ["junit:junit:4.13.2"] }
+  }
+}
+""")
+    write(proj, "ui/consumer-rules.pro", "-keep class com.example.ui.UiBanner { *; }\n")
+    write(proj, "ui/src/main/res/values/strings.xml", """\
+<resources>
+  <string name="ui_greeting">Welcome from published AAR</string>
+</resources>
+""")
+    write(proj, "ui/src/main/assets/ui-info.txt", "published-ui-asset\n")
+    write(proj, "ui/src/main/aidl/com/example/ui/IGreeting.aidl", "package com.example.ui;\ninterface IGreeting { String hello(); }\n")
+    write(proj, "ui/src/main/kotlin/com/example/ui/UiBanner.kt", """\
+package com.example.ui
+
+import com.example.core.CoreGreeting
+
+object UiBanner {
+    fun banner(who: String): String = "[UI] " + CoreGreeting.format(who)
+    fun greetingResId(): Int = R.string.ui_greeting
+}
+""")
+    write(proj, "ui/src/test/kotlin/com/example/ui/UiBannerTest.kt", """\
+package com.example.ui
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class UiBannerTest {
+    @Test fun buildsBanner() {
+        assertEquals("[UI] Hello, World!", UiBanner.banner("World"))
+    }
+}
+""")
+
+    # 1. check & lock
+    chk = kiln(bin_path, proj, "check")
+    assert chk["modules"] == 2, chk
+    kiln(bin_path, proj, "lock", want_json=False)
+    assert (proj / "kiln.lock").is_file()
+
+    # 2. APK-only commands preserve exact error on library-only projects
+    run_err = kiln(bin_path, proj, "run", "--once", ok=False)
+    assert "this project has no application" in json.dumps(run_err), run_err
+    bundle_err = kiln(bin_path, proj, "build", "--bundle", "--once", ok=False)
+    assert "this project has no application" in json.dumps(bundle_err), bundle_err
+
+    # 3. `kiln build` with no module builds ALL library modules
+    built_all = kiln(bin_path, proj, "build", "--once", "--locked")
+    arts = {a["module"]: a for a in built_all["artifacts"]}
+    assert set(arts.keys()) == {":core", ":ui"}, arts
+    assert arts[":core"]["kind"] == "jar" and Path(arts[":core"]["file"]).is_file()
+    assert arts[":ui"]["kind"] == "aar" and Path(arts[":ui"]["file"]).is_file()
+
+    # 4. Warm rebuild of all libraries runs zero steps; `--module :core` builds the exact same JAR bytes and caches cleanly
+    warm_all = kiln(bin_path, proj, "build", "--once", "--locked", "--offline")
+    assert not warm_all["steps"], warm_all["steps"]
+    core_only = kiln(bin_path, proj, "build", "--module", ":core", "--once", "--locked", "--offline")
+    assert sha256(core_only["jar"]) == sha256(arts[":core"]["file"])
+    warm_core = kiln(bin_path, proj, "build", "--module", ":core", "--once", "--locked", "--offline")
+    assert not warm_core["steps"], warm_core["steps"]
+
+    # 5. `kiln test` runs unit tests across both JVM and Android libraries
+    tested = kiln(bin_path, proj, "test", "--once")
+    assert tested["passed"] == 2 and tested["failed"] == 0, tested
+
+    # 6. `kiln publish` refuses remote repos
+    remote_err = kiln(bin_path, proj, "publish", ":core", "--repo", "https://maven.example/repo", "--once", ok=False)
+    assert "remote repository" in json.dumps(remote_err), remote_err
+
+    # 7. Publish JVM library (via XDL `publishing` block) and Android library (via CLI flags)
+    pub_core = kiln(bin_path, proj, "publish", ":core", "--repo", str(m2_repo), "--once", "--locked", "--offline")
+    assert pub_core["packaging"] == "jar"
+    assert (pub_core["group"], pub_core["artifact"], pub_core["version"]) == ("com.example.kilnpub", "core-jvm", "1.0.0")
+    core_jar = Path(pub_core["file"])
+    core_pom = Path(pub_core["pom"])
+    verify_maven_sidecars(core_jar, core_pom)
+    with ZipFile(core_jar) as zf:
+        names = set(zf.namelist())
+        assert "META-INF/MANIFEST.MF" in names
+        assert "com/example/core/CoreGreeting.class" in names
+        assert "core-meta.txt" in names
+        assert zf.read("core-meta.txt") == b"core-v1\n"
+
+    pub_ui = kiln(bin_path, proj, "publish", ":ui",
+                  "--group", "com.example.kilnpub",
+                  "--artifact", "ui-android",
+                  "--version", "1.0.0",
+                  "--repo", str(m2_repo),
+                  "--once", "--locked", "--offline")
+    assert pub_ui["packaging"] == "aar"
+    ui_aar = Path(pub_ui["file"])
+    ui_pom = Path(pub_ui["pom"])
+    verify_maven_sidecars(ui_aar, ui_pom)
+    with ZipFile(ui_aar) as zf:
+        names = set(zf.namelist())
+        for req in (
+            "AndroidManifest.xml",
+            "classes.jar",
+            "R.txt",
+            "res/values/strings.xml",
+            "assets/ui-info.txt",
+            "proguard.txt",
+            "aidl/com/example/ui/IGreeting.aidl",
+            "META-INF/com/android/build/gradle/aar-metadata.properties",
+        ):
+            assert req in names, (req, sorted(names))
+        assert b"com.example.ui" in zf.read("AndroidManifest.xml")
+        assert b"ui_greeting" in zf.read("R.txt")
+        assert b"-keep class com.example.ui.UiBanner" in zf.read("proguard.txt")
+
+    # Verify POM XML structure & transitive api -> compile dependency
+    ns = {"m": "http://maven.apache.org/POM/4.0.0"}
+    ui_tree = ET.fromstring(ui_pom.read_text(encoding="utf-8"))
+    assert ui_tree.findtext("m:packaging", namespaces=ns) == "aar"
+    deps = {
+        (d.findtext("m:groupId", namespaces=ns), d.findtext("m:artifactId", namespaces=ns)): (
+            d.findtext("m:version", namespaces=ns),
+            d.findtext("m:scope", namespaces=ns),
+        )
+        for d in ui_tree.findall("m:dependencies/m:dependency", namespaces=ns)
+    }
+    assert deps[("com.example.kilnpub", "core-jvm")] == ("1.0.0", "compile"), deps
+
+    # 8. Byte-for-byte reproducibility from a clean KILN_OUT into a second repo
+    m2_repo_2 = tmp_dir / "m2-clean"
+    clean_out = tmp_dir / "clean-out-lib-only"
+    kiln(bin_path, proj, "publish", ":core", "--repo", str(m2_repo_2), "--once", "--locked", "--offline",
+         env={"KILN_OUT": str(clean_out)})
+    kiln(bin_path, proj, "publish", ":ui",
+         "--group", "com.example.kilnpub", "--artifact", "ui-android", "--version", "1.0.0",
+         "--repo", str(m2_repo_2), "--once", "--locked", "--offline",
+         env={"KILN_OUT": str(clean_out)})
+    for rel in (
+        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.jar",
+        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.jar.sha256",
+        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.jar.md5",
+        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom",
+        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom.sha256",
+        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom.md5",
+        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar",
+        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar.sha256",
+        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar.md5",
+        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.pom",
+        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.pom.sha256",
+        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.pom.md5",
+    ):
+        assert (m2_repo / rel).read_bytes() == (m2_repo_2 / rel).read_bytes(), f"non-deterministic: {rel}"
+    print("  [ok] library-only project: check, lock, build, test, run refusal, deterministic JAR/AAR publish")
+
+
+def check_root_projects(bin_path, m2_repo, tmp_dir):
+    """Root-module `:` JVM library, Android library, and Android application."""
+    # 1. Pure-JVM root-module library (no :google repo, no Android SDK tools!)
+    root_jvm = tmp_dir / "root-jvm"
+    write(root_jvm, "kiln.xdl", """\
+project {
+  name "root-jvm"
+  repositories [:mavenCentral]
+  tools { kotlin "2.3.0" }
+}
+
+jvmLibrary {
+  java 17
+  publishing {
+    group "com.example.root"
+    version "0.1.0"
+  }
+  testDependencies {
+    unit { implementation ["junit:junit:4.13.2"] }
+  }
+}
+""")
+    write(root_jvm, "src/main/kotlin/com/example/root/RootMath.kt", """\
+package com.example.root
+
+object RootMath {
+    fun answer(): Int = 42
+}
+""")
+    write(root_jvm, "src/test/kotlin/com/example/root/RootMathTest.kt", """\
+package com.example.root
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class RootMathTest {
+    @Test fun computesAnswer() {
+        assertEquals(42, RootMath.answer())
+    }
+}
+""")
+    assert kiln(bin_path, root_jvm, "check")["modules"] == 1
+    kiln(bin_path, root_jvm, "lock", want_json=False)
+    lock_text = (root_jvm / "kiln.lock").read_text(encoding="utf-8")
+    assert "[tool aapt2]" not in lock_text and "[tool d8]" not in lock_text and "[tool manifest]" not in lock_text
+    built_jvm = kiln(bin_path, root_jvm, "build", "--once", "--locked")
+    assert Path(built_jvm["jar"]).is_file()
+    tested_jvm = kiln(bin_path, root_jvm, "test", "--once")
+    assert tested_jvm["passed"] == 1 and tested_jvm["failed"] == 0
+    assert "this project has no application" in json.dumps(kiln(bin_path, root_jvm, "run", "--once", ok=False))
+    pub_root_jvm = kiln(bin_path, root_jvm, "publish", ":", "--repo", str(m2_repo), "--once", "--locked", "--offline")
+    assert (pub_root_jvm["group"], pub_root_jvm["artifact"], pub_root_jvm["version"]) == ("com.example.root", "root-jvm", "0.1.0")
+    verify_maven_sidecars(Path(pub_root_jvm["file"]), Path(pub_root_jvm["pom"]))
+
+    # Verify default --repo falls back to ~/.m2/repository (using an isolated HOME and existing KILN_STORE)
+    fake_home = tmp_dir / "fake-home"
+    fake_home.mkdir()
+    real_store = os.environ.get("KILN_STORE") or str(Path.home() / ".cache/kiln")
+    real_gradle = os.environ.get("GRADLE_USER_HOME") or str(Path.home() / ".gradle")
+    pub_default_repo = kiln(
+        bin_path, root_jvm, "publish", ":", "--once", "--locked", "--offline",
+        env={"HOME": str(fake_home), "KILN_STORE": real_store, "GRADLE_USER_HOME": real_gradle},
+    )
+    expected_default = fake_home / ".m2/repository/com/example/root/root-jvm/0.1.0/root-jvm-0.1.0.jar"
+    assert Path(pub_default_repo["file"]).resolve() == expected_default.resolve(), pub_default_repo
+    assert expected_default.read_bytes() == Path(pub_root_jvm["file"]).read_bytes()
+
+    # Verify `kiln import --model` works on a library-only root-module Gradle model
+    imp_dir = tmp_dir / "import-root-jvm"
+    imp_dir.mkdir()
+    write(imp_dir, "settings.gradle.kts", 'rootProject.name = "imported-root"\n')
+    write(imp_dir, "src/main/kotlin/com/example/imp/Imported.kt", """\
+package com.example.imp
+object Imported { fun value(): Int = 7 }
+""")
+    model_path = imp_dir / "gradle.json"
+    model_path.write_text(json.dumps({
+        "root": str(imp_dir),
+        "name": "imported-root",
+        "gradle": "9.0.0",
+        "plugins": [],
+        "rootTools": {},
+        "variant": "",
+        "repositories": [{"url": "https://repo.maven.apache.org/maven2", "login": False}],
+        "unverifiedIvy": [],
+        "unverifiedFilters": [],
+        "rules": {},
+        "modules": [{
+            "path": ":",
+            "dir": "",
+            "kind": "jvmLibrary",
+            "plugins": [],
+            "declared": {
+                "api": [{"lib": "org.jetbrains.kotlin:kotlin-stdlib:2.3.0"}],
+            },
+            "compile": [
+                {"lib": "org.jetbrains.kotlin:kotlin-stdlib:2.3.0", "files": ["kotlin-stdlib-2.3.0.jar"], "rank": 0},
+                {"lib": "org.jetbrains:annotations:13.0", "files": ["annotations-13.0.jar"], "rank": 1},
+            ],
+            "runtime": [
+                {"lib": "org.jetbrains.kotlin:kotlin-stdlib:2.3.0", "files": ["kotlin-stdlib-2.3.0.jar"], "rank": 0},
+                {"lib": "org.jetbrains:annotations:13.0", "files": ["annotations-13.0.jar"], "rank": 1},
+            ],
+            "desugar": False,
+            "sourceSets": {"main": {"java": [], "kotlin": [], "resources": []}},
+            "tasks": {
+                "java": {"source": "17", "target": "17", "args": []},
+                "kotlin": {"free": [], "jvmTarget": "17", "moduleName": "imported-root", "optIn": [], "pluginOptions": []},
+            },
+            "extraWork": [],
+            "versions": {"kotlin": "2.3.0"},
+        }],
+    }), encoding="utf-8")
+    imported = kiln(bin_path, imp_dir, "import", "--model", str(model_path), "--offline")
+    assert (imp_dir / "kiln.xdl").is_file() and (imp_dir / "kiln.lock").is_file(), imported
+    assert kiln(bin_path, imp_dir, "check")["modules"] == 1
+    imp_built = kiln(bin_path, imp_dir, "build", "--once", "--locked", "--offline")
+    assert Path(imp_built["jar"]).is_file(), imp_built
+
+    # 2. Root-module Android library
+    root_alib = tmp_dir / "root-alib"
+    write(root_alib, "kiln.xdl", """\
+project {
+  name "root-alib"
+  tools { kotlin "2.3.0" }
+}
+
+androidLibrary {
+  namespace "com.example.rootalib"
+  compileSdk 36
+  minSdk 24
+  testDependencies {
+    unit { implementation ["junit:junit:4.13.2"] }
+  }
+}
+""")
+    write(root_alib, "src/main/res/values/strings.xml", "<resources><string name=\"root_label\">RootLib</string></resources>\n")
+    write(root_alib, "src/main/kotlin/com/example/rootalib/RootLib.kt", """\
+package com.example.rootalib
+
+object RootLib {
+    fun tag(): String = "rootalib"
+    fun labelId(): Int = R.string.root_label
+}
+""")
+    write(root_alib, "src/test/kotlin/com/example/rootalib/RootLibTest.kt", """\
+package com.example.rootalib
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class RootLibTest {
+    @Test fun checksTag() { assertEquals("rootalib", RootLib.tag()) }
+}
+""")
+    assert kiln(bin_path, root_alib, "check")["modules"] == 1
+    kiln(bin_path, root_alib, "lock", want_json=False)
+    built_alib = kiln(bin_path, root_alib, "build", "--once", "--locked")
+    assert Path(built_alib["aar"]).is_file()
+    tested_alib = kiln(bin_path, root_alib, "test", "--once")
+    assert tested_alib["passed"] == 1 and tested_alib["failed"] == 0
+    assert "this project has no application" in json.dumps(kiln(bin_path, root_alib, "run", "--once", ok=False))
+
+    # 3. Root-module Android application (`:` is `androidApplication`)
+    root_app = tmp_dir / "root-app"
+    write(root_app, "kiln.xdl", """\
+project {
+  name "solo-app"
+  tools { kotlin "2.3.0" }
+}
+
+androidApplication {
+  namespace "com.example.solo"
+  applicationId "com.example.solo"
+  versionCode 1
+  versionName "1.0"
+  compileSdk 36
+  minSdk 24
+  targetSdk 36
+}
+""")
+    write(root_app, "src/main/AndroidManifest.xml", """\
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:label="Solo"/>
+</manifest>
+""")
+    write(root_app, "src/main/kotlin/com/example/solo/Solo.kt", """\
+package com.example.solo
+
+class Solo {
+    fun ok(): Boolean = true
+}
+""")
+    assert kiln(bin_path, root_app, "check")["modules"] == 1
+    kiln(bin_path, root_app, "lock", want_json=False)
+    built_app = kiln(bin_path, root_app, "build", "--once", "--locked")
+    apk = Path(built_app["apk"])
+    assert apk.is_file() and apk.name == "solo-app-debug.apk", apk
+    # Publishing an androidApplication is refused cleanly
+    pub_app_err = kiln(bin_path, root_app, "publish", ":", "--group", "com.example", "--version", "1.0",
+                       "--repo", str(m2_repo), "--once", ok=False)
+    assert "not a library" in json.dumps(pub_app_err), pub_app_err
+    # Clean rebuild matches byte for byte
+    clean_app = kiln(bin_path, root_app, "build", "--once", "--locked", "--offline",
+                     env={"KILN_OUT": str(tmp_dir / "clean-out-root-app")})
+    assert sha256(apk) == sha256(clean_app["apk"])
+    print("  [ok] root-module `:` projects: JVM library, Android library, Android application (byte-for-byte)")
+
+
+def check_consumer_project(bin_path, m2_repo, tmp_dir):
+    """Second Kiln project consuming published local Maven JAR & AAR via file:// repository."""
+    consumer = tmp_dir / "consumer-app"
+    repo_url = f"file://{m2_repo.resolve()}"
+    write(consumer, "kiln.xdl", f"""\
+project {{
+  name "consumer"
+  repositories ["{repo_url}", :google, :mavenCentral]
+  tools {{ kotlin "2.3.0" }}
+  defaults [
+    Module {{ java 17 }},
+    Android {{ compileSdk 36, minSdk 24 }},
+  ]
+}}
+""")
+    write(consumer, "app/kiln.xdl", """\
+androidApplication {
+  namespace "com.example.consumer"
+  applicationId "com.example.consumer"
+  versionCode 1
+  versionName "1.0"
+  targetSdk 36
+
+  dependencies {
+    implementation [
+      "com.example.kilnpub:ui-android:1.0.0",
+      "com.example.root:root-jvm:0.1.0",
+    ]
+  }
+  testDependencies {
+    unit { implementation ["junit:junit:4.13.2"] }
+  }
+}
+""")
+    write(consumer, "app/src/main/AndroidManifest.xml", """\
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:label="@string/ui_greeting"/>
+</manifest>
+""")
+    write(consumer, "app/src/main/kotlin/com/example/consumer/Consumer.kt", """\
+package com.example.consumer
+
+import com.example.core.CoreGreeting
+import com.example.root.RootMath
+import com.example.ui.UiBanner
+
+object Consumer {
+    fun message(): String = UiBanner.banner("Consumer") + " / " + CoreGreeting.format("Transitive") + " / " + RootMath.answer()
+    fun uiStringId(): Int = com.example.ui.R.string.ui_greeting
+}
+""")
+    write(consumer, "app/src/test/kotlin/com/example/consumer/ConsumerTest.kt", """\
+package com.example.consumer
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+
+class ConsumerTest {
+    @Test fun usesPublishedLibraries() {
+        assertEquals("[UI] Hello, Consumer! / Hello, Transitive! / 42", Consumer.message())
+    }
+}
+""")
+
+    kiln(bin_path, consumer, "lock", want_json=False)
+    built = kiln(bin_path, consumer, "build", "--once", "--locked")
+    apk = Path(built["apk"])
+    assert apk.is_file(), apk
+    with ZipFile(apk) as zf:
+        assert zf.read("assets/ui-info.txt") == b"published-ui-asset\n"
+
+    # Unit test executes classes from published JAR, AAR, and transitive JAR dependency
+    tested = kiln(bin_path, consumer, "test", "--once")
+    assert tested["passed"] == 1 and tested["failed"] == 0, tested
+
+    # Clean rebuild in a fresh output directory matches byte for byte
+    clean = kiln(bin_path, consumer, "build", "--once", "--locked", "--offline",
+                 env={"KILN_OUT": str(tmp_dir / "clean-out-consumer")})
+    assert sha256(apk) == sha256(clean["apk"]), (sha256(apk), sha256(clean["apk"]))
+    print("  [ok] consumer project: resolves published local Maven JAR & AAR, passes tests, byte-for-byte APK")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--kiln", default=default_kiln_bin())
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix="kiln-lib-pub-") as d:
+        tmp = Path(d)
+        m2 = tmp / "m2"
+        check_library_only_and_publish(args.kiln, m2, tmp)
+        check_root_projects(args.kiln, m2, tmp)
+        check_consumer_project(args.kiln, m2, tmp)
+    print("All library-only, root-module, and local Maven publishing checks passed.")
+
+
+if __name__ == "__main__":
+    main()

@@ -180,6 +180,8 @@ record Dependencies {
   runtimeOnly: [Dependency]?
   /// Code generators that KSP runs.
   ksp: [Dependency]?
+  /// Code generators that `javac` runs (Java annotation processors).
+  annotationProcessor: [Dependency]?
 }
 
 /// What tests use on top of what the module itself uses.
@@ -296,7 +298,7 @@ trait Module {
   java: Int = 17
   /// How Kotlin is compiled.
   kotlin: Kotlin?
-  /// Options for the code generators in `ksp`, such as `["room.incremental": "true"]`. Features set their own.
+  /// Options for the code generators in `ksp` and `annotationProcessor`, such as `["room.incremental": "true"]`. Features set their own.
   processorOptions: [String: String]?
   /// What the code uses.
   dependencies: Dependencies?
@@ -308,6 +310,18 @@ trait Module {
   testing: Testing?
   /// How Android Lint checks the code.
   lint: Lint?
+  /// Coordinates for publishing this library to a local Maven repository (`kiln publish`).
+  publishing: Publishing?
+}
+
+/// Maven coordinates used by `kiln publish`.
+record Publishing {
+  /// Maven groupId, such as `"com.example.libs"`.
+  group: String?
+  /// Maven artifactId, such as `"core"`. Defaults to the module name when omitted.
+  artifact: String?
+  /// Maven version, such as `"1.0.0"`.
+  version: String?
 }
 
 /// Folders, named from the folder of the module.
@@ -322,9 +336,13 @@ record Sources {
   res: [String]?
   /// Finished native libraries, in a folder for each kind of processor.
   jniLibs: [String]?
+  /// AIDL interface and parcelable definitions (`*.aidl`).
+  aidl: [String]?
 }
 
 record Kotlin {
+  /// Add the Kotlin standard library when the module does not declare it.
+  addStdlib: Bool = true
   /// Name used in Kotlin metadata and internal JVM member names.
   moduleName: String?
   /// Annotations whose use needs no `@OptIn`.
@@ -556,6 +574,10 @@ record Packaging {
   noCompress: [String]?
   /// Resource configurations to keep, as understood by aapt2 -c.
   locales: [String]?
+  /// Generate an Android 13+ per-app locale configuration from packaged resource locales.
+  generateLocaleConfig: Bool = false
+  /// Default BCP-47 locale for `generateLocaleConfig`, when not set in `res/resources.properties`.
+  defaultLocale: String?
   /// Java resources, such as those in `META-INF`.
   resources: PackagedFiles?
   /// The files `*.so`.
@@ -602,6 +624,8 @@ root AndroidApplication with Android & Module {
     debugKeystore: String?
     /// Rules common to all variants, before flavor and build type rules.
     keepRules: [KeepRules]?
+    /// Separate APKs produced by `kiln build`, such as per-ABI splits.
+    splits: Splits?
     /// The name of the app on the device and in the Play Store.
     applicationId: String
     /// The number that must grow with each release.
@@ -609,6 +633,24 @@ root AndroidApplication with Android & Module {
     /// The version that people see.
     versionName: Text?
   }
+}
+
+/// Separate APKs produced by `kiln build`.
+record Splits {
+  /// Separate APKs by processor architecture.
+  abi: AbiSplits?
+}
+
+/// Configuration for per-ABI APK splits.
+record AbiSplits {
+  /// Produce separate APKs per processor architecture.
+  enable: Bool = false
+  /// Processor architectures to include. When empty, defaults to `arm64-v8a`, `armeabi-v7a`, `x86` and `x86_64`.
+  include: [String]?
+  /// Processor architectures to exclude from the split set.
+  exclude: [String]?
+  /// Also produce a universal APK containing all native libraries.
+  universalApk: Bool = false
 }
 
 /// Code and resources that apps and other libraries use.
@@ -710,6 +752,12 @@ extension ViewBinding with Feature for Android {
   viewBinding {
     /// The version of the library `androidx.databinding:viewbinding`.
     version: Version?
+  }
+}
+
+/// Android Interface Definition Language (`*.aidl` in `src/<set>/aidl`).
+extension Aidl with Feature for Android {
+  aidl {
   }
 }
 

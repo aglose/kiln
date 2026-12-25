@@ -1,0 +1,517 @@
+"""End-to-end verification of APK ABI splits and generateLocaleConfig in Kiln and Gradle import."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+
+def find_kiln():
+    found = shutil.which("kiln")
+    if found:
+        return found
+    engine = Path(__file__).resolve().parents[1]
+    for profile in ("release", "debug"):
+        cand = engine / "target" / profile / "kiln"
+        if cand.is_file():
+            return str(cand)
+    raise RuntimeError("kiln binary not found in PATH or engine/target/{release,debug}")
+
+
+def find_android_home():
+    for var in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        val = os.environ.get(var)
+        if val and Path(val).is_dir():
+            return Path(val)
+    mac = Path.home() / "Library/Android/sdk"
+    if mac.is_dir():
+        return mac
+    raise RuntimeError("Android SDK not found; set ANDROID_HOME")
+
+
+def find_gradle(explicit):
+    if explicit:
+        return explicit.resolve()
+    dists = Path.home() / ".gradle/wrapper/dists"
+    if dists.is_dir():
+        for cand in sorted(dists.glob("gradle-9.9.4-*/**/bin/gradle")):
+            if cand.is_file():
+                return cand
+    found = shutil.which("gradle")
+    return Path(found) if found else None
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def kiln_run(kiln_bin, root, *args, env=None, ok=True):
+    merged = dict(os.environ)
+    merged.setdefault("ANDROID_HOME", str(find_android_home()))
+    if env:
+        merged.update(env)
+    p = subprocess.run(
+        [kiln_bin, *args, "--json"],
+        cwd=root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=merged,
+    )
+    assert p.stdout.strip(), f"empty stdout (rc={p.returncode}): {p.stderr}"
+    report = json.loads(p.stdout)
+    assert (p.returncode == 0) == report["ok"] == ok, (p.returncode, report, p.stderr)
+    return report
+
+
+def parse_locale_xmltree(aapt2, apk: Path, xml_file: str):
+    tree = subprocess.check_output(
+        [str(aapt2), "dump", "xmltree", "--file", xml_file, str(apk)],
+        text=True,
+    )
+    default_match = re.search(r'defaultLocale\([^)]+\)="([^"]+)"', tree)
+    locales = re.findall(r'name\([^)]+\)="([^"]+)"', tree)
+    return (default_match.group(1) if default_match else None, locales)
+
+
+def check_apk_valid(tools: Path, apk: Path, signed: bool):
+    if signed:
+        subprocess.run([str(tools / "apksigner"), "verify", str(apk)], check=True, stdout=subprocess.DEVNULL)
+    else:
+        assert subprocess.run([str(tools / "apksigner"), "verify", str(apk)], capture_output=True).returncode != 0
+    subprocess.run([str(tools / "zipalign"), "-c", "-P", "16", "4", str(apk)], check=True)
+
+
+def check_engine(kiln_bin: str):
+    sdk = find_android_home()
+    tools = sdk / "build-tools/36.0.0"
+    aapt2 = tools / "aapt2"
+    example = Path(__file__).resolve().parents[1] / "example"
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory) / "example"
+        shutil.copytree(example, root, ignore=shutil.ignore_patterns(".kiln"))
+        app_xdl = root / "app/kiln.xdl"
+        orig_app_xdl = app_xdl.read_text(encoding="utf-8")
+        app_manifest = root / "app/src/main/AndroidManifest.xml"
+        orig_manifest = app_manifest.read_text(encoding="utf-8")
+
+        # Add native libraries across all 4 ABIs in both :app and :greeting.
+        for abi in ("arm64-v8a", "armeabi-v7a", "x86", "x86_64"):
+            p = root / f"app/src/main/jniLibs/{abi}/libapp.so"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes((f"app-native-{abi}-" * 64).encode())
+            g = root / f"greeting/src/main/jniLibs/{abi}/libgreet.so"
+            g.parent.mkdir(parents=True, exist_ok=True)
+            g.write_bytes((f"greet-native-{abi}-" * 64).encode())
+
+        # Add multi-locale resources (including BCP-47, region, non-locale qualifiers, empty folder, and library locale).
+        def write_res(rel, text):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+
+        write_res("app/src/main/res/resources.properties", "unqualifiedResLocale=en-US\n")
+        write_res("app/src/main/res/values-fr/strings.xml", '<resources><string name="hi">Bonjour</string></resources>\n')
+        write_res("app/src/main/res/values-pt-rBR/strings.xml", '<resources><string name="hi">Ola</string></resources>\n')
+        write_res("app/src/main/res/values-b+sr+Latn/strings.xml", '<resources><string name="hi">Zdravo</string></resources>\n')
+        write_res("app/src/main/res/values-night/strings.xml", '<resources><string name="hi">Night</string></resources>\n')
+        write_res("app/src/main/res/values-car/strings.xml", '<resources><string name="hi">Car</string></resources>\n')
+        (root / "app/src/main/res/values-vo").mkdir(parents=True, exist_ok=True)  # intentionally empty
+        write_res("greeting/src/main/res/values-de/strings.xml", '<resources><string name="lib_hi">Hallo</string></resources>\n')
+
+        def set_app_extra(extra: str):
+            body = orig_app_xdl.rstrip()
+            assert body.endswith("}")
+            app_xdl.write_text(body[:-1] + "\n" + extra + "\n}\n", encoding="utf-8")
+
+        # 1. Build with ABI splits + universalApk + generateLocaleConfig.
+        set_app_extra("""
+  splits {
+    abi {
+      enable true
+      include ["x86_64", "arm64-v8a"]
+      universalApk true
+    }
+  }
+  packaging {
+    generateLocaleConfig true
+  }
+""")
+        cold = kiln_run(kiln_bin, root, "build", "--once", "--locked")
+        assert any(s["step"] == ":app locale config" for s in cold["steps"]), cold["steps"]
+        out_dir = Path(cold["apk"]).parent
+        assert Path(cold["apk"]).name == "app-universal-debug.apk"
+        apk_arm64 = out_dir / "app-arm64-v8a-debug.apk"
+        apk_x86_64 = out_dir / "app-x86_64-debug.apk"
+        apk_univ = out_dir / "app-universal-debug.apk"
+        assert sorted(p.name for p in out_dir.glob("*.apk")) == [
+            "app-arm64-v8a-debug.apk",
+            "app-universal-debug.apk",
+            "app-x86_64-debug.apk",
+        ]
+
+        expected_abis = {
+            apk_arm64: ["arm64-v8a"],
+            apk_x86_64: ["x86_64"],
+            apk_univ: ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"],
+        }
+        for apk, abis in expected_abis.items():
+            check_apk_valid(tools, apk, signed=True)
+            with ZipFile(apk) as z:
+                actual_libs = sorted(n for n in z.namelist() if n.startswith("lib/"))
+                actual_abis = sorted({n.split("/")[1] for n in actual_libs})
+                assert actual_abis == abis, (apk.name, actual_abis, actual_libs)
+                for abi in abis:
+                    assert f"lib/{abi}/libapp.so" in actual_libs, (apk.name, actual_libs)
+                    assert f"lib/{abi}/libgreet.so" in actual_libs, (apk.name, actual_libs)
+                    assert f"lib/{abi}/libandroidx.graphics.path.so" in actual_libs, (apk.name, actual_libs)
+                assert "res/xml/_generated_res_locale_config.xml" in z.namelist()
+                assert "res/xml-v35/_generated_res_locale_config.xml" in z.namelist()
+            manifest_tree = subprocess.check_output(
+                [str(aapt2), "dump", "xmltree", "--file", "AndroidManifest.xml", str(apk)],
+                text=True,
+            )
+            assert "android:localeConfig(" in manifest_tree, manifest_tree
+            default_loc, locs = parse_locale_xmltree(aapt2, apk, "res/xml/_generated_res_locale_config.xml")
+            assert default_loc == "en-US", default_loc
+            assert locs[0] == "en-US" and locs[1:] == sorted(locs[1:]), locs
+            for expected_loc in ("en-US", "de", "fr", "pt-BR", "sr-Latn", "es"):
+                assert expected_loc in locs, (expected_loc, locs)
+            for excluded_loc in ("night", "car", "vo"):
+                assert excluded_loc not in locs, (excluded_loc, locs)
+            v35_default, v35_locs = parse_locale_xmltree(aapt2, apk, "res/xml-v35/_generated_res_locale_config.xml")
+            assert v35_default is None and v35_locs == locs, (v35_default, v35_locs)
+
+        baseline_hashes = {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)}
+
+        # 2. Warm rebuild runs 0 steps and preserves all 3 APKs byte-for-byte.
+        warm = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        assert not warm["steps"], warm["steps"]
+        assert {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)} == baseline_hashes
+
+        # 3. Edit an arm64-v8a native library -> matches clean build byte-for-byte across all 3 APKs.
+        arm_so = root / "app/src/main/jniLibs/arm64-v8a/libapp.so"
+        orig_arm_so = arm_so.read_bytes()
+        arm_so.write_bytes(b"updated-arm64-binary" * 64)
+        edited = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        assert [s["step"] for s in edited["steps"]] == [":app apk"], edited["steps"]
+        edited_hashes = {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)}
+        assert edited_hashes["app-arm64-v8a-debug.apk"] != baseline_hashes["app-arm64-v8a-debug.apk"]
+        assert edited_hashes["app-universal-debug.apk"] != baseline_hashes["app-universal-debug.apk"]
+        assert edited_hashes["app-x86_64-debug.apk"] == baseline_hashes["app-x86_64-debug.apk"]
+
+        clean_out_1 = Path(directory) / "clean-1"
+        clean_1 = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", env={"KILN_OUT": str(clean_out_1)})
+        clean_dir_1 = Path(clean_1["apk"]).parent
+        assert {p.name: sha256(p) for p in clean_dir_1.glob("*.apk")} == edited_hashes
+
+        # Revert native library edit -> restores exact baseline checksums.
+        arm_so.write_bytes(orig_arm_so)
+        kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        assert {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)} == baseline_hashes
+
+        # 4. Incremental library locale addition -> only resources + locale config + link + apk run; matches clean build byte-for-byte.
+        write_res("greeting/src/main/res/values-b+eo/strings.xml", '<resources><string name="lib_hi">Saluton</string></resources>\n')
+        loc_edit = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        step_names = [s["step"] for s in loc_edit["steps"]]
+        assert ":app locale config" in step_names and ":app kotlin" not in step_names, step_names
+        _, locs_after = parse_locale_xmltree(aapt2, apk_arm64, "res/xml/_generated_res_locale_config.xml")
+        assert "eo" in locs_after and locs_after[0] == "en-US", locs_after
+
+        # 5. Edit resources.properties defaultLocale -> updates generated XML and matches clean build byte-for-byte.
+        write_res("app/src/main/res/resources.properties", "unqualifiedResLocale=en-GB\n")
+        prop_edit = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        assert ":app locale config" in [s["step"] for s in prop_edit["steps"]]
+        d_loc, locs_gb = parse_locale_xmltree(aapt2, apk_univ, "res/xml/_generated_res_locale_config.xml")
+        assert d_loc == "en-GB" and locs_gb[0] == "en-GB" and "eo" in locs_gb, (d_loc, locs_gb)
+
+        clean_out_2 = Path(directory) / "clean-2"
+        clean_2 = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", env={"KILN_OUT": str(clean_out_2)})
+        clean_dir_2 = Path(clean_2["apk"]).parent
+        assert {p.name: sha256(p) for p in out_dir.glob("*.apk")} == {p.name: sha256(p) for p in clean_dir_2.glob("*.apk")}
+
+        # 6. localeFilters interacts with generateLocaleConfig (keeps defaultLocale + filtered locales only).
+        set_app_extra("""
+  splits {
+    abi {
+      enable true
+      exclude ["x86"]
+      universalApk false
+    }
+  }
+  packaging {
+    locales ["fr", "de"]
+    generateLocaleConfig true
+  }
+""")
+        no_univ = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        assert Path(no_univ["apk"]).name == "app-arm64-v8a-debug.apk"
+        # Stale universal APK was cleaned up; default 4 ABIs minus x86 leaves 3 split APKs.
+        assert sorted(p.name for p in out_dir.glob("*.apk")) == [
+            "app-arm64-v8a-debug.apk",
+            "app-armeabi-v7a-debug.apk",
+            "app-x86_64-debug.apk",
+        ]
+        d_loc, locs_filt = parse_locale_xmltree(aapt2, out_dir / "app-arm64-v8a-debug.apk", "res/xml/_generated_res_locale_config.xml")
+        assert d_loc == "en-GB" and locs_filt == ["en-GB", "de", "fr"], (d_loc, locs_filt)
+
+        # 7. Unsigned minified + shrunk release build with ABI splits + --bundle produces split APKs and a single AAB with all ABIs.
+        rel_xdl = orig_app_xdl.replace(
+            "signing :debug // so that anyone can try it; an app for users needs its own key",
+            "unsigned true",
+        ).rstrip()
+        assert rel_xdl.endswith("}")
+        app_xdl.write_text(rel_xdl[:-1] + """
+  splits {
+    abi {
+      enable true
+      include ["arm64-v8a", "x86_64"]
+      universalApk true
+    }
+  }
+  packaging {
+    generateLocaleConfig true
+  }
+}
+""", encoding="utf-8")
+        rel = kiln_run(kiln_bin, root, "build", "--variant", "release", "--once")
+        rel_dir = Path(rel["apk"]).parent
+        assert not rel["signed"] and Path(rel["apk"]).name == "app-universal-release-unsigned.apk"
+        assert sorted(p.name for p in rel_dir.glob("*.apk")) == [
+            "app-arm64-v8a-release-unsigned.apk",
+            "app-universal-release-unsigned.apk",
+            "app-x86_64-release-unsigned.apk",
+        ]
+        for apk in rel_dir.glob("*.apk"):
+            check_apk_valid(tools, apk, signed=False)
+            # Even with R8 shrinkResources + path shortening, AndroidManifest.xml retains android:localeConfig.
+            m_tree = subprocess.check_output(
+                [str(aapt2), "dump", "xmltree", "--file", "AndroidManifest.xml", str(apk)],
+                text=True,
+            )
+            assert "android:localeConfig(" in m_tree, m_tree
+        aab = kiln_run(kiln_bin, root, "build", "--variant", "release", "--bundle", "--once", "--locked", "--offline")
+        with ZipFile(aab["bundle"]) as z:
+            bundle_libs = sorted(n for n in z.namelist() if n.startswith("base/lib/"))
+            assert sorted({n.split("/")[2] for n in bundle_libs}) == ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"], bundle_libs
+            assert "base/res/xml/_generated_res_locale_config.xml" in z.namelist()
+
+        # 8. Refusal checks: missing resources.properties, conflicting defaultLocale, duplicate manifest android:localeConfig.
+        (root / "app/src/main/res/resources.properties").unlink()
+        missing = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", ok=False)
+        assert "resources.properties" in json.dumps(missing), missing
+
+        write_res("app/src/main/res/resources.properties", "unqualifiedResLocale=en-US\n")
+        set_app_extra('  packaging { generateLocaleConfig true, defaultLocale "fr" }')
+        conflict = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", ok=False)
+        assert "conflicting defaultLocale" in json.dumps(conflict), conflict
+
+        set_app_extra('  packaging { generateLocaleConfig true }')
+        write_res("app/src/main/res/xml/manual_locales.xml", '<locale-config xmlns:android="http://schemas.android.com/apk/res/android"/>\n')
+        app_manifest.write_text(orig_manifest.replace("<application", '<application android:localeConfig="@xml/manual_locales"'), encoding="utf-8")
+        dup_attr = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", ok=False)
+        assert not dup_attr["ok"]
+        app_manifest.write_text(orig_manifest, encoding="utf-8")
+        (root / "app/src/main/res/xml/manual_locales.xml").unlink()
+
+        # 9. Disabling splits and generateLocaleConfig cleans stale APKs and removes localeConfig cleanly.
+        app_xdl.write_text(orig_app_xdl, encoding="utf-8")
+        plain = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        assert sorted(p.name for p in out_dir.glob("*.apk")) == ["app-debug.apk"]
+        with ZipFile(plain["apk"]) as z:
+            assert "res/xml/_generated_res_locale_config.xml" not in z.namelist()
+        manifest_tree = subprocess.check_output(
+            [str(aapt2), "dump", "xmltree", "--file", "AndroidManifest.xml", plain["apk"]],
+            text=True,
+        )
+        assert "android:localeConfig(" not in manifest_tree
+
+    print("Engine ABI splits + generateLocaleConfig checks passed (cold, warm, edits, clean parity, release/bundle, refusals, cleanup)")
+
+
+def check_gradle_parity(kiln_bin: str, gradle_bin: Path):
+    sdk = find_android_home()
+    aapt2 = sdk / "build-tools/36.0.0/aapt2"
+    init_script = Path(__file__).resolve().parents[1] / "import/model.init.gradle"
+    env = dict(os.environ, ANDROID_HOME=str(sdk))
+
+    with TemporaryDirectory() as directory:
+        root = Path(directory) / "parity"
+        root.mkdir()
+        (root / "settings.gradle").write_text(
+            'dependencyResolutionManagement { repositories { google(); mavenCentral() } }\n'
+            'rootProject.name = "splits-locale-parity"\n'
+            'include ":app", ":lib"\n',
+            encoding="utf-8",
+        )
+        (root / "build.gradle").write_text(
+            'buildscript {\n'
+            '    repositories { google(); mavenCentral() }\n'
+            '    dependencies {\n'
+            '        classpath "com.android.tools.build:gradle:9.3.2"\n'
+            '        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0"\n'
+            '    }\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (root / "gradle.properties").write_text("org.gradle.jvmargs=-Xmx2g\n", encoding="utf-8")
+
+        def w(rel, data):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(data, bytes):
+                p.write_bytes(data)
+            else:
+                p.write_text(data, encoding="utf-8")
+
+        w("app/src/main/AndroidManifest.xml", '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:label="Parity"/></manifest>\n')
+        w("app/src/main/java/ex/app/Main.kt", "package ex.app\nclass Main { fun v() = ex.lib.Lib.x() }\n")
+        w("app/src/main/res/resources.properties", "unqualifiedResLocale=en-US\n")
+        w("app/src/main/res/values/strings.xml", '<resources><string name="a">en</string></resources>\n')
+        w("app/src/main/res/values-fr/strings.xml", '<resources><string name="a">fr</string></resources>\n')
+        w("app/src/main/res/values-pt-rBR/strings.xml", '<resources><string name="a">pt</string></resources>\n')
+        w("app/src/main/res/values-b+sr+Latn/strings.xml", '<resources><string name="a">sr</string></resources>\n')
+        w("app/src/main/res/values-night/strings.xml", '<resources><string name="a">night</string></resources>\n')
+        w("app/src/main/res/values-car/strings.xml", '<resources><string name="a">car</string></resources>\n')
+        for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+            w(f"app/src/main/jniLibs/{abi}/libfoo.so", (f"foo-{abi}-" * 32).encode())
+
+        w("lib/src/main/AndroidManifest.xml", "<manifest/>\n")
+        w("lib/src/main/java/ex/lib/Lib.kt", 'package ex.lib\nobject Lib { fun x() = "ok" }\n')
+        w("lib/src/main/res/values-de/strings.xml", '<resources><string name="b">de</string></resources>\n')
+        w("lib/build.gradle", """\
+plugins {
+    id "com.android.library"
+}
+android {
+    namespace "ex.lib"
+    compileSdk 36
+    defaultConfig { minSdk 24 }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+""")
+        app_gradle = """\
+plugins {
+    id "com.android.application"
+}
+android {
+    namespace "ex.app"
+    compileSdk 36
+    defaultConfig {
+        applicationId "ex.app"
+        minSdk 24
+        targetSdk 36
+        versionCode 1
+        versionName "1.0"
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    androidResources { generateLocaleConfig = true }
+    splits {
+        abi {
+            enable = true
+            reset()
+            include "arm64-v8a", "x86_64"
+            universalApk = true
+        }
+    }
+}
+dependencies { implementation project(":lib") }
+"""
+        w("app/build.gradle", app_gradle)
+
+        # Build with Gradle 9.9.4 + emit kilnModel in one invocation.
+        model_path = root / "model.json"
+        subprocess.run(
+            [str(gradle_bin), "kilnModel", "assembleDebug", "-q", "--no-daemon", "--no-configuration-cache", "-I", str(init_script)],
+            cwd=root,
+            env=dict(env, KILN_MODEL=str(model_path), KILN_VARIANT="debug"),
+            check=True,
+        )
+
+        # Import into Kiln strictly (ZERO gaps, no --accept-gaps!).
+        imp = subprocess.run(
+            [kiln_bin, "import", "--model", str(model_path), "--variant", "debug"],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert imp.returncode == 0, f"kiln import failed:\nSTDOUT:\n{imp.stdout}\nSTDERR:\n{imp.stderr}"
+        imported_app = (root / "app/kiln.xdl").read_text(encoding="utf-8")
+        assert "generateLocaleConfig true" in imported_app, imported_app
+        assert "universalApk true" in imported_app and "arm64-v8a" in imported_app and "x86_64" in imported_app, imported_app
+
+        # Build with Kiln from the imported project and compare against Gradle's APKs.
+        built = kiln_run(kiln_bin, root, "build", "--variant", "debug", "--once", "--locked")
+        kiln_dir = Path(built["apk"]).parent
+        gradle_dir = root / "app/build/outputs/apk/debug"
+
+        gradle_apks = sorted(p.name for p in gradle_dir.glob("*.apk"))
+        kiln_apks = sorted(p.name for p in kiln_dir.glob("*.apk"))
+        assert kiln_apks == gradle_apks == [
+            "app-arm64-v8a-debug.apk",
+            "app-universal-debug.apk",
+            "app-x86_64-debug.apk",
+        ], (kiln_apks, gradle_apks)
+
+        for name in gradle_apks:
+            g_apk, k_apk = gradle_dir / name, kiln_dir / name
+            with ZipFile(g_apk) as gz, ZipFile(k_apk) as kz:
+                g_libs = sorted(n for n in gz.namelist() if n.startswith("lib/"))
+                k_libs = sorted(n for n in kz.namelist() if n.startswith("lib/"))
+                assert k_libs == g_libs, (name, k_libs, g_libs)
+                for lib in g_libs:
+                    assert kz.read(lib) == gz.read(lib), (name, lib)
+            for xml in ("res/xml/_generated_res_locale_config.xml", "res/xml-v35/_generated_res_locale_config.xml"):
+                g_def, g_locs = parse_locale_xmltree(aapt2, g_apk, xml)
+                k_def, k_locs = parse_locale_xmltree(aapt2, k_apk, xml)
+                assert k_def == g_def, (name, xml, k_def, g_def)
+                assert set(k_locs) == set(g_locs), (name, xml, k_locs, g_locs)
+
+        # Verify unsupported split/locale options (per-ABI versionCode + pseudoLocalesEnabled) are strictly refused on import.
+        w("app/build.gradle", app_gradle + """
+android.buildTypes.debug.pseudoLocalesEnabled = true
+androidComponents.onVariants(androidComponents.selector().all()) { v ->
+    v.outputs.each { o -> if (!o.filters.empty) o.versionCode.set(99) }
+}
+""")
+        bad_model = root / "bad-model.json"
+        subprocess.run(
+            [str(gradle_bin), "kilnModel", "-q", "--no-daemon", "--no-configuration-cache", "-I", str(init_script)],
+            cwd=root,
+            env=dict(env, KILN_MODEL=str(bad_model), KILN_VARIANT="debug"),
+            check=True,
+        )
+        refused = subprocess.run(
+            [kiln_bin, "import", "--model", str(bad_model), "--variant", "debug"],
+            cwd=root,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        combined = refused.stdout + "\n" + refused.stderr
+        assert refused.returncode != 0, combined
+        assert "per-ABI versionCode" in combined and "pseudoLocalesEnabled" in combined, combined
+
+    print(f"Gradle {gradle_bin} parity + strict import checks passed")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gradle", type=Path, help="Optional path to gradle executable for AGP parity checks")
+    args = parser.parse_args()
+    kiln_bin = find_kiln()
+    check_engine(kiln_bin)
+    gradle_bin = find_gradle(args.gradle)
+    if gradle_bin:
+        check_gradle_parity(kiln_bin, gradle_bin)
+    else:
+        print("Skipping Gradle parity check (no gradle binary found)")

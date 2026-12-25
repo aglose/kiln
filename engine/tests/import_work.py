@@ -27,6 +27,30 @@ dependencyResolutionManagement { repositories {
         metadataSources { gradleMetadata() }
         content { includeGroup("fixture") }
     }
+    ivy {
+        name = "groupedNightlies"
+        url = uri("releases")
+        patternLayout {
+            m2compatible = true
+            artifact("[organisation]/[module]/[revision]/[artifact]-[revision](-[classifier]).[ext]")
+        }
+        metadataSources { gradleMetadata() }
+        content { includeGroup("fixture.group") }
+    }
+    ivy {
+        name = "dottedNightlies"
+        url = uri("releases")
+        patternLayout { artifact("[organization]/[module]/[revision]/[artifact]-[revision](-[classifier])(.[ext])") }
+        metadataSources { gradleMetadata() }
+        content { includeGroup("fixture.dotted") }
+    }
+    maven {
+        url = uri("filtered")
+        content {
+            includeGroupAndSubgroups("example.public")
+            excludeGroupAndSubgroups("example.public.internal")
+        }
+    }
     google()
     mavenCentral()
 } }
@@ -40,14 +64,16 @@ buildscript {
 }
 """)
         write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
-        release = root / "releases/sdk/v1"
-        write(release / "sdk-1.module", json.dumps({
-            "formatVersion": "1.1", "component": {"group": "fixture", "module": "sdk", "version": "1"},
-            "variants": [{"name": "runtime", "attributes": {"org.gradle.usage": "java-runtime"},
-                          "files": [{"name": "sdk-1.jar", "url": "sdk-1.jar"}]}],
-        }))
-        with ZipFile(release / "sdk-1.jar", "w") as jar:
-            jar.writestr("example.txt", "fixture")
+        for group, directory in [("fixture", "sdk/v1"), ("fixture.group", "fixture/group/sdk/1"),
+                                 ("fixture.dotted", "fixture.dotted/sdk/1")]:
+            release = root / "releases" / directory
+            write(release / "sdk-1.module", json.dumps({
+                "formatVersion": "1.1", "component": {"group": group, "module": "sdk", "version": "1"},
+                "variants": [{"name": "runtime", "attributes": {"org.gradle.usage": "java-runtime"},
+                              "files": [{"name": "sdk-1.jar", "url": "sdk-1.jar"}]}],
+            }))
+            with ZipFile(release / "sdk-1.jar", "w") as jar:
+                jar.writestr("example.txt", group)
         # A project-local compiler plugin masquerading as a routine support JAR.
         # The model must expose the actual file without loading its provider.
         plugin = root / "app/annotations-13.0.jar"
@@ -94,6 +120,8 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
 }
 dependencies {
     runtimeOnly "fixture:sdk:1"
+    runtimeOnly "fixture.group:sdk:1"
+    runtimeOnly "fixture.dotted:sdk:1"
     implementation project(":shared")
     androidTestUtil files("fixtures/local helper.apk")
 }
@@ -112,6 +140,9 @@ tasks.configureEach { task ->
         write(root / "strings/src/main/AndroidManifest.xml", "<manifest/>")
         write(root / "strings/build.gradle.kts", """\
 plugins { id("com.android.library") }
+if (project.hasProperty("differentRelease")) {
+    tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn("kotlinDslAccessorsReport") }
+}
 android {
     namespace = "org.example.strings"
     compileSdk = 36
@@ -144,15 +175,24 @@ tasks.register("unrelated") { doLast guard }
         data = json.loads(model.read_text(encoding="utf-8"))
         modules = {mod["path"]: mod for mod in data["modules"]}
         app = modules[":app"]
-        repo, = [r for r in data["repositories"] if "moduleDirectory" in r]
-        assert repo["moduleDirectory"] == "[module]/v[revision]" and repo["only"] == ["fixture:sdk:1"]
+        assert {r["moduleDirectory"]: r["only"] for r in data["repositories"] if "moduleDirectory" in r} == {
+            "[module]/v[revision]": ["fixture:sdk:1"],
+            "[organisationPath]/[module]/[revision]": ["fixture.group:sdk:1"],
+            "[organisation]/[module]/[revision]": ["fixture.dotted:sdk:1"],
+        }
         assert not data["unverifiedIvy"]
+        filtered, = [r for r in data["repositories"] if r["url"].rstrip("/").endswith("/filtered")]
+        assert filtered["only"] == ["example.public", "example.public.*"]
+        assert filtered["except"] == ["example.public.internal", "example.public.internal.*"]
+        assert not data["unverifiedFilters"]
         assert app["android"]["standardDebugCredentials"] is True
         assert app["effective"]["signing"]["file"] == str((root / "app/signature/project.jks").resolve())
         assert app["effective"]["splits"] == ["abi"]
         assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 37
         assert app["android"]["declaredVersionCode"] == 1
         strings = modules[":strings"]
+        report_plugin = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"
+        assert strings["inactiveTools"][report_plugin]
         assert strings["android"]["placeholders"]["publicRoute"]["value"] == '"org.example.debug"'
         assert strings["effective"]["placeholderValues"]["privateRoute"]["value"] is None
         assert strings["effective"]["resourceValues"]["string/label"]["value"] == '"org.example preview"'
@@ -171,6 +211,10 @@ tasks.register("unrelated") { doLast guard }
         subprocess.run([*command, "-PdifferentRelease"], cwd=root, check=True, timeout=360,
                        env=dict(env, KILN_VARIANT="debug"))
         mixed = json.loads(model.read_text(encoding="utf-8"))
+        strings = next(mod for mod in mixed["modules"] if mod["path"] == ":strings")
+        assert report_plugin in strings["plugins"] and report_plugin not in strings.get("inactiveTools", {})
+        assert any("task :strings:kotlinDslAccessorsReport wired to :strings:preDebugBuild" in s
+                   for s in strings["extraWork"]), strings["extraWork"]
         app = next(mod for mod in mixed["modules"] if mod["path"] == ":app")
         assert app["android"]["standardDebugCredentials"] is False
         assert "private-password-fixture" not in model.read_text()
