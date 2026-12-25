@@ -100,6 +100,18 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); (out, advice)
 }
 fn words(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
+fn generated_asset_dir_covered(x: &Value, m: &Module, d: &Path) -> bool {
+    let Some(a) = &m.android else { return false };
+    let Some(name) = x["variant"].as_str() else { return false };
+    let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { return false };
+    let ours = a.generated_assets_for(&v);
+    let target = crate::files::plain(d);
+    x["generatedAssets"].as_array().into_iter().flatten().any(|entry| {
+        entry["dest"].as_str().is_some_and(|dest| crate::files::plain(Path::new(dest)) == target)
+            && entry["name"].as_str().is_some_and(|n| ours.contains_key(n))
+    })
+}
+
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     let generated = base.join("build/generated");
     d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
@@ -107,6 +119,7 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
         || d.starts_with(generated.join("ksp")) && x["processors"].as_array().is_some_and(|l| !l.is_empty())
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
         || d.starts_with(generated.join("res/google-services")) && m.features.google_services
+        || generated_asset_dir_covered(x, m, d)
 }
 
 fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
@@ -487,6 +500,52 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
         }
     }
     if !odd.is_empty() { out.push(format!("manifest placeholders differ or cannot be verified: {}", odd.into_iter().collect::<Vec<_>>().join(", "))); }
+    let resolve_asset_path = |raw: &str| {
+        let path = Path::new(raw);
+        if path.is_absolute() { crate::files::plain(path) } else { crate::files::plain(&base.join(path)) }
+    };
+    let mut theirs_assets = BTreeMap::new();
+    for entry in x["generatedAssets"].as_array().into_iter().flatten() {
+        let Some(name) = entry["name"].as_str() else { continue };
+        let sources: Vec<_> = words(&entry["from"]).into_iter().map(resolve_asset_path).collect();
+        let into = entry["into"].as_str().unwrap_or("").trim_end_matches('/').to_string();
+        let mut inc: Vec<String> = words(&entry["include"]).into_iter().map(String::from).collect();
+        inc.sort();
+        let mut exc: Vec<String> = words(&entry["exclude"]).into_iter().map(String::from).collect();
+        exc.sort();
+        let flatten = entry["flatten"] == true;
+        theirs_assets.insert(name, (sources, into, inc, exc, flatten));
+    }
+    let ours_assets = k.generated_assets_for(v);
+    let mut odd_assets = BTreeSet::new();
+    for name in theirs_assets.keys().copied().chain(ours_assets.keys().copied()) {
+        let resolved = ours_assets.get(name).and_then(|rule| {
+            let mut sources = vec![];
+            for entry in &rule.from {
+                let text = p.outside.text(entry).ok()?;
+                let trimmed = text.trim();
+                if trimmed.is_empty() { return None; }
+                sources.push(resolve_asset_path(trimmed));
+            }
+            if let Some(list) = &rule.from_list {
+                let text = p.outside.text(list).ok()?;
+                for part in text.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    sources.push(resolve_asset_path(part));
+                }
+            }
+            let mut inc = rule.include.clone();
+            inc.sort();
+            let mut exc = rule.exclude.clone();
+            exc.sort();
+            Some((sources, rule.into.trim_end_matches('/').to_string(), inc, exc, rule.flatten))
+        });
+        if theirs_assets.get(name) != resolved.as_ref() {
+            odd_assets.insert(name);
+        }
+    }
+    if !odd_assets.is_empty() {
+        out.push(format!("generatedAssets differ or cannot be verified: {}", odd_assets.into_iter().collect::<Vec<_>>().join(", ")));
+    }
 }
 
 fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() }
@@ -621,5 +680,66 @@ mod tests {
             let r = gaps(change).join("\n");
             assert!(r.contains(name) && !r.contains("PRIVATE"), "{change}: {r}");
         }
+    }
+
+    #[test]
+    fn declarative_generated_assets_are_verified_strictly() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-assets-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        w("app/patches/a.json", "{}");
+        let base_xdl = |extra: &str| format!(
+            "androidApplication {{\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n{extra}}}\n"
+        );
+        let dest = d.join("app/build/generated/assets/configPatches");
+        let src = d.join("app/patches/a.json");
+        let model = |extra_work: Vec<&str>, include_verified: bool| {
+            let mut m = serde_json::json!({
+                "root": d.to_str().unwrap(),
+                "modules": [{
+                    "path": ":app",
+                    "variant": "debug",
+                    "agp": "9.3.2",
+                    "plugins": [],
+                    "declared": {},
+                    "extraWork": extra_work,
+                    "android": {"features": {}, "sourceSets": {"main": {"assets": [dest.to_str().unwrap()]}}},
+                    "variantSources": {"assets": [dest.to_str().unwrap()]},
+                    "effective": {"applicationId": "a.b", "versionCode": 1, "versionName": "1", "minSdk": 24, "sets": ["main", "debug"], "signing": {"file": "/home/u/.android/debug.keystore"}}
+                }]
+            });
+            if include_verified {
+                m["modules"][0]["generatedAssets"] = serde_json::json!([{
+                    "name": "copyConfigPatches",
+                    "dest": dest.to_str().unwrap(),
+                    "from": [src.to_str().unwrap()],
+                    "into": "",
+                    "include": [],
+                    "exclude": [],
+                    "flatten": false
+                }]);
+            }
+            m
+        };
+
+        // Verified declarative Copy matching kiln.xdl passes with zero gaps.
+        w("app/kiln.xdl", &base_xdl("  generatedAssets [copyConfigPatches: { from [\"patches/a.json\"] }]\n"));
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        assert!(find(&model(vec![], true), &p, &Lock::default()).0.is_empty());
+
+        // Mismatched source path in kiln.xdl is rejected.
+        w("app/kiln.xdl", &base_xdl("  generatedAssets [copyConfigPatches: { from [\"patches/other.json\"] }]\n"));
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let g = find(&model(vec![], true), &p, &Lock::default()).0;
+        assert!(g.iter().any(|x| x.contains("generatedAssets differ or cannot be verified: copyConfigPatches")), "{g:?}");
+
+        // Unverified imperative task stays blocked even if kiln.xdl declares generatedAssets.
+        w("app/kiln.xdl", &base_xdl("  generatedAssets [copyConfigPatches: { from [\"patches/a.json\"] }]\n"));
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let g = find(&model(vec!["added actions on :app:copyConfigPatches"], false), &p, &Lock::default()).0;
+        assert!(g.iter().any(|x| x.contains("added actions on :app:copyConfigPatches")), "{g:?}");
+        assert!(g.iter().any(|x| x.contains("Gradle adds a source or generated directory")), "{g:?}");
+
+        crate::files::remove(&d).unwrap();
     }
 }

@@ -710,6 +710,28 @@ impl Names<'_> {
                 }
             }
         }
+        if a.is_object() {
+            for copy in list(m, "generatedAssets") {
+                let Some(name) = text(copy, "name") else { continue };
+                let sources: Vec<String> = list(copy, "from").filter_map(Json::as_str).map(|p| quote(&in_module(p))).collect();
+                let mut parts = vec![format!("from [{}]", sources.join(", "))];
+                if let Some(into) = text(copy, "into").filter(|s| !s.is_empty()) {
+                    parts.push(format!("into {}", quote(&into)));
+                }
+                let include: Vec<String> = list(copy, "include").filter_map(Json::as_str).map(quote).collect();
+                if !include.is_empty() {
+                    parts.push(format!("include [{}]", include.join(", ")));
+                }
+                let exclude: Vec<String> = list(copy, "exclude").filter_map(Json::as_str).map(quote).collect();
+                if !exclude.is_empty() {
+                    parts.push(format!("exclude [{}]", exclude.join(", ")));
+                }
+                if copy["flatten"] == true {
+                    parts.push("flatten true".into());
+                }
+                f.push(Fact::one(format!("generatedAssets[{}]", key(&name)), format!("{{ {} }}", parts.join(", "))));
+            }
+        }
 
         // Flavors and build types.
         let (mut flavors, mut types) = (vec![], vec![]);

@@ -445,3 +445,49 @@ fn one_flavor_cannot_supply_metro_to_every_variant() {
     let demo = m.variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
     assert!(m.dependencies_in(Scope::Main, &demo).any(|d| d.via == Some("metro")));
 }
+
+#[test]
+fn generated_assets_parse_merge_and_validate() {
+    let data = r#"androidLibrary {
+  namespace "org.example.data"
+  generatedAssets [
+    configPatches: { fromList { property "config_patches", otherwise "" } },
+    shared: { from ["extra/a.json"], into "cfg", include ["**/*.json"], exclude ["**/draft/**"], flatten true },
+  ]
+  flavors {
+    put [
+      demo: { generatedAssets [shared: { from ["demo/a.json"], into "demo-cfg" }] },
+    ]
+  }
+  buildTypes [
+    release: { generatedAssets [releaseOnly: { from ["rel/r.json"] }] },
+    staging: { like :release },
+  ]
+}
+"#;
+    let sources = sources_with(ROOT, &[("core/data", data)]).unwrap();
+    let p = Evaluated::new(&sources).project().unwrap();
+    let m = p.module(":core:data").unwrap();
+    let a = m.android.as_ref().unwrap();
+    let demo_debug = m.variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
+    let demo_rules = a.generated_assets_for(&demo_debug);
+    assert_eq!(demo_rules.keys().copied().collect::<Vec<_>>(), ["configPatches", "shared"]);
+    assert!(demo_rules["configPatches"].from_list.is_some());
+    assert_eq!(demo_rules["shared"].into, "demo-cfg");
+
+    let prod_staging = m.variants().into_iter().find(|v| v.name == "prodStaging").unwrap();
+    let staging_rules = a.generated_assets_for(&prod_staging);
+    assert_eq!(staging_rules.keys().copied().collect::<Vec<_>>(), ["configPatches", "releaseOnly", "shared"]);
+    assert_eq!(staging_rules["shared"].into, "cfg");
+    assert!(staging_rules["shared"].flatten);
+
+    for (bad, says) in [
+        (r#"generatedAssets [empty: {}]"#, "must specify 'from' or 'fromList'"),
+        (r#"generatedAssets [bad: { from ["a.json"], into "../escape" }]"#, "invalid 'into'"),
+        (r#"generatedAssets ["a/b": { from ["a.json"] }]"#, "invalid generatedAssets name"),
+    ] {
+        let mod_text = format!("androidLibrary {{\n  namespace \"org.example.data\"\n  {bad}\n}}\n");
+        let e = errors(ROOT, &[("core/data", &mod_text)]);
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}

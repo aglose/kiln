@@ -121,6 +121,96 @@ def declared = { p ->
 // variants and their toolchains, including ones this machine cannot build.
 def checkedTasks = java.util.concurrent.ConcurrentHashMap.newKeySet()
 def workByModule = new java.util.concurrent.ConcurrentHashMap()
+def verifiedAssetCopies = new java.util.concurrent.ConcurrentHashMap()
+def flattenSources
+flattenSources = { item, out ->
+  if (item == null) return true
+  if (item instanceof Collection) {
+    for (def x : item) { if (!flattenSources(x, out)) return false }
+    return true
+  }
+  if (item.getClass().isArray()) {
+    for (def x : item) { if (!flattenSources(x, out)) return false }
+    return true
+  }
+  out << item
+  true
+}
+def mainAssetDirsOf = { proj ->
+  def a = proj.extensions.findByName("android")
+  if (a == null) return [] as Set
+  def main = a.sourceSets.findByName("main")
+  if (main == null) return [] as Set
+  def dirs = [] as Set
+  (attempt { main.assets.srcDirs } ?: []).each { d -> dirs << d.toPath().toAbsolutePath().normalize() }
+  dirs
+}
+// Recognize only pure declarative Gradle Copy/Sync tasks writing into a
+// module-wide `main` generated assets directory, with zero custom actions,
+// `onlyIf` predicates, filters, renames, closure specs, task dependencies or generated inputs.
+def inspectAssetCopy = { t ->
+  def cls = t.class.name.replace("_Decorated", "")
+  if (!(cls in ["org.gradle.api.tasks.Copy", "org.gradle.api.tasks.Sync"])) return null
+  if (!t.enabled) return null
+  def onlyIfSpecs = attempt { t.onlyIf.specs }
+  if (onlyIfSpecs == null || onlyIfSpecs.size() != 1 || (attempt { onlyIfSpecs[0].description } ?: "") != "Task is enabled") return null
+  if (t.actions.size() != 1) return null
+  def act = t.actions[0]
+  if (act.class.name != "org.gradle.api.internal.project.taskfactory.StandardTaskAction" ||
+      (attempt { act.displayName } ?: "") != "Execute copy") return null
+  def deps = attempt { t.taskDependencies.getDependencies(t) }
+  def fins = attempt { t.finalizedBy.getDependencies(t) }
+  if (deps == null || !deps.empty || fins == null || !fins.empty) return null
+  def proj = t.project
+  if (proj.extensions.findByName("android") == null) return null
+  def dest = attempt { t.destinationDir }
+  if (dest == null) return null
+  def destPath = dest.toPath().toAbsolutePath().normalize()
+  def buildDir = proj.layout.buildDirectory.asFile.get().toPath().toAbsolutePath().normalize()
+  if (!destPath.startsWith(buildDir)) return null
+  if (!mainAssetDirsOf(proj).contains(destPath)) return null
+  def spec = attempt { t.mainSpec }
+  if (spec == null || !spec.children.empty || !spec.caseSensitive) return null
+  if (!(spec.duplicatesStrategy.toString() in ["INCLUDE", "FAIL"])) return null
+  def resolver = attempt { spec.buildRootResolver() }
+  if (resolver == null) return null
+  if (!resolver.allCopyActions.empty) return null
+  if (!resolver.patternSet.includeSpecs.empty || !resolver.patternSet.excludeSpecs.empty) return null
+  def destRel = attempt { resolver.destPath.pathString }
+  if (destRel != "") return null
+  def raw = []
+  if (!flattenSources(spec.sourcePaths, raw)) return null
+  def rootPath = proj.rootDir.toPath().toAbsolutePath().normalize()
+  def files = []
+  for (def entry : raw) {
+    def resolved = []
+    if (entry instanceof CharSequence || entry instanceof File || entry instanceof java.nio.file.Path) {
+      resolved << proj.file(entry)
+    } else if (entry instanceof org.gradle.api.file.RegularFile || entry instanceof org.gradle.api.file.Directory) {
+      resolved << entry.asFile
+    } else if (entry instanceof org.gradle.api.file.FileCollection) {
+      def bdeps = attempt { entry.buildDependencies.getDependencies(null) }
+      if (bdeps == null || !bdeps.empty) return null
+      resolved.addAll(entry.files.toList().sort { it.path })
+    } else {
+      return null
+    }
+    for (def f : resolved) {
+      if (f == null || !f.exists()) return null
+      def fp = f.toPath().toAbsolutePath().normalize()
+      if (fp.startsWith(buildDir)) return null
+      if (fp.startsWith(rootPath)) {
+        def parts = rootPath.relativize(fp).collect { it.toString() }
+        if (parts.any { it == "build" || it == ".kiln" }) return null
+      }
+      files << fp.toString()
+    }
+  }
+  def includes = (attempt { spec.includes.toList().sort() } ?: [])
+  def excludes = (attempt { spec.excludes.toList().sort() } ?: [])
+  if ((includes + excludes).any { !(it instanceof String) || it.empty || it.contains("\0") || it.contains("\\") || it.contains("[") || it.contains("{") }) return null
+  [name: t.name, dest: destPath.toString(), from: files, into: "", include: includes, exclude: excludes, flatten: false]
+}
 def extraWork = { p, v ->
   def variant = cap(v)
   def android = p.extensions.findByName("android") != null
@@ -143,6 +233,7 @@ def extraWork = { p, v ->
     def before = attempt { t.taskDependencies.getDependencies(t) }
     def after = attempt { t.finalizedBy.getDependencies(t) }
     if (before == null || after == null) result << "unverified task wiring for ${t.path}".toString()
+    def assetHook = (t.name ==~ /(pre.*Build|merge.*Assets|generate.*Assets|package.*)/)
     ((before ?: []) + (after ?: [])).each { dep ->
       if (dep.project.gradle == gradle && !checkedTasks.contains(dep.path)) todo.addLast(dep)
       def type = dep.class.name.replace("_Decorated", "")
@@ -151,6 +242,13 @@ def extraWork = { p, v ->
           type in ["androidx.room.gradle.RoomSchemaCopyTask", "org.gradle.api.tasks.compile.JavaCompile", "org.gradle.api.tasks.bundling.Jar",
                    "org.gradle.language.jvm.tasks.ProcessResources", "org.gradle.api.tasks.compile.GroovyCompile"]) return
       if (type == "org.gradle.api.DefaultTask" && dep.actions.empty) return
+      if (assetHook && dep.project.gradle == gradle && before?.contains(dep)) {
+        def copy = attempt { inspectAssetCopy(dep) }
+        if (copy != null) {
+          verifiedAssetCopies.computeIfAbsent(dep.project.path, { new java.util.concurrent.ConcurrentHashMap() })[dep.name] = copy
+          return
+        }
+      }
       result << "task ${dep.path} wired to ${t.path}".toString()
     }
   }
@@ -396,6 +494,8 @@ def describe = { p ->
   }
   m.tasks = tasksOf(p, v)
   m.extraWork = workByModule.getOrDefault(p.path, ["unverified task wiring for ${p.path}".toString()])
+  def assetCopies = verifiedAssetCopies[p.path]?.values()?.toList()?.sort { it.name }
+  if (assetCopies) m.generatedAssets = assetCopies
   m.versions = [kotlin: attempt { p.extensions.findByName("kotlin")?.coreLibrariesVersion }, ksp: m.tasks.ksp?.kspJars?.findResult { def x = it =~ /symbol-processing-aa(?:-embeddable)?-(\d[^\/]*)\.jar$/; x ? x[0][1] : null }]
   m
 }

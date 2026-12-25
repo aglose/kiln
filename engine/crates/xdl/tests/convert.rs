@@ -195,6 +195,29 @@ fn features_of_large_apps() {
 }
 
 #[test]
+fn declarative_generated_assets_round_trip() {
+    let mut m = model();
+    m["modules"][0]["generatedAssets"] = json!([
+        {"name": "copyConfigPatches", "dest": "/p/core/data/build/generated/assets/configPatches", "from": ["/p/core/data/patches/second.json", "/p/core/data/patches/first.json"], "into": "", "include": ["**/*.json"], "exclude": ["**/draft/**"], "flatten": false},
+        {"name": "emptyCopy", "dest": "/p/core/data/build/generated/assets/empty", "from": [], "into": "", "include": [], "exclude": [], "flatten": false}
+    ]);
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let text = file("core/data/kiln.xdl");
+    assert!(text.contains("copyConfigPatches:") && text.contains("\"patches/second.json\"") && text.contains("emptyCopy: { from [] }"), "{text}");
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let a = p.module(":core:data").unwrap().android.as_ref().unwrap();
+    let v = p.module(":core:data").unwrap().variants().into_iter().next().unwrap();
+    let rules = a.generated_assets_for(&v);
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules["copyConfigPatches"].include, ["**/*.json"]);
+    assert_eq!(rules["copyConfigPatches"].exclude, ["**/draft/**"]);
+    assert!(rules["emptyCopy"].from.is_empty());
+}
+
+#[test]
 fn variant_inputs_survive_import() {
     use kiln_xdl::project::KeepRules;
     let mut data = model();
