@@ -775,6 +775,11 @@ impl Names<'_> {
             }
         }
         if a.is_object() {
+            if kind == "androidApplication" {
+                if let Some(asset) = text(&m["licensee"], "asset") {
+                    f.push(Fact::one("licenseeAsset", quote(&asset)));
+                }
+            }
             for copy in list(m, "generatedAssets") {
                 let Some(name) = text(copy, "name") else { continue };
                 let sources: Vec<String> = list(copy, "from").filter_map(Json::as_str).map(|p| quote(&in_module(p))).collect();

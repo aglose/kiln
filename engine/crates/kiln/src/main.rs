@@ -11,6 +11,7 @@ mod lock;
 mod ksp;
 mod kotlin_history;
 mod lint;
+mod licensee;
 mod moving;
 mod symbols;
 mod package;
@@ -205,6 +206,13 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
 #[derive(Default, Clone)] struct How { run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
     bundle: bool }
 fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
+    // Licensee also resolves POM-only components and applies project policy.
+    // Only a fresh import can refresh that part of the lock.
+    if old.list("import").first().is_none_or(|s| s != "pending") &&
+        (old.lists.keys().any(|k| k.starts_with("licensee ")) ||
+         p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()))) {
+        return Err("Licensee assets require a fresh `kiln import` to update the lock".into());
+    }
     // Who once asked for the libraries of tests keeps getting them.
     let before: BTreeSet<String> = p.modules.iter().map(|m| m.path.clone()).collect();
     if old.tests() { with_tests(p); }

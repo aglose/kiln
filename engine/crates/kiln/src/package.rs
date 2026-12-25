@@ -238,7 +238,7 @@ impl Engine {
     /// Whether this module declares generated assets for the selected variant or still has stale outputs to clean.
     pub fn has_generated_assets(&self, m: &Module) -> bool {
         if m.is_synthetic() || crate::instrument::target(m).is_some() { return false; }
-        m.android.as_ref().is_some_and(|a| !a.generated_assets_for(&self.variant(m)).is_empty())
+        m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some() || !a.generated_assets_for(&self.variant(m)).is_empty())
             || self.at(&m.path).join("generated-assets").exists()
     }
 
@@ -275,8 +275,10 @@ impl Engine {
         // (e.g. parallel unit test runs reading asset_layers) cannot race.
         let lock = asset_lock(&at);
         let _guard = lock.lock().unwrap();
-        let rules = self.a(m)?.generated_assets_for(&self.variant(m));
-        if rules.is_empty() {
+        let variant = self.variant(m);
+        let rules = self.a(m)?.generated_assets_for(&variant);
+        let licensee = self.a(m)?.licensee_asset.as_deref();
+        if rules.is_empty() && licensee.is_none() {
             if at.exists() {
                 let t = Instant::now();
                 self.forget(&step)?;
@@ -307,6 +309,17 @@ impl Engine {
                 key_parts.push(format!("{dest}={}", s(&src)));
                 all_planned.insert(dest, src);
             }
+        }
+        if let Some(name) = licensee {
+            if normalized.contains_key(name) || self.folders(m, "assets").iter().any(|d|
+                d.join(name).exists() || d.join(format!("{name}.gz")).exists()) {
+                return Err(format!("{}: duplicate Licensee asset '{name}'", m.path));
+            }
+            let bytes = crate::licensee::asset(&self.lock, &m.path, &variant.name, name)?;
+            let source = self.at(&m.path).join("licensee/artifacts.json");
+            put(&source, &bytes)?;
+            key_parts.push(format!("licensee:{name}"));
+            all_planned.insert(name.into(), source);
         }
         let mut files = BTreeMap::new();
         for src in all_planned.values() {

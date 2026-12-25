@@ -216,6 +216,7 @@ pub struct Android {
     pub splits: Splits,
     pub signing: Vec<SigningKey>,
     pub debug_keystore: Option<String>,
+    pub licensee_asset: Option<String>,
     pub bundle: Bundle,
     // Of an app.
     pub keep_rules: Vec<KeepRules>,
@@ -1934,6 +1935,13 @@ impl<'e, 'a> Build<'e, 'a> {
         match kind {
             ModuleKind::AndroidApplication => {
                 a.debug_keystore = self.text(r, "debugKeystore");
+                if let Some(file) = self.text(r, "licenseeAsset") {
+                    let valid = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                    if !file.strip_suffix(".json").is_some_and(|stem| stem.split('/').all(valid)) {
+                        self.error(r.0.at, "invalid licenseeAsset", "use a relative JSON asset path");
+                    }
+                    a.licensee_asset = Some(file);
+                }
                 if a.debug_keystore.is_some() && a.signing.iter().any(|k| k.name == "debug") {
                     self.error(r.0.at, "debugKeystore and signing both define the debug key", "choose one");
                 }

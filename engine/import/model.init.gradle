@@ -581,6 +581,65 @@ def sqlDelight = { p, m ->
    classpath: t.classpath.files.collect(digest)]
 }
 
+// Licensee resolves more than runtime files (notably Kotlin multiplatform
+// metadata). Inspect its normalized POM inputs and policy without executing
+// either Gradle task or reading a possibly stale report from build/.
+def licensee = { p, v ->
+  def plugin = p.plugins.findPlugin("app.cash.licensee")
+  if (plugin?.class?.name != "app.cash.licensee.LicenseePlugin") return null
+  def sha = { bytes -> java.security.MessageDigest.getInstance("SHA-256").digest(bytes).encodeHex().toString() }
+  def jar = { type -> new File(type.protectionDomain.codeSource.location.toURI()) }
+  def source = jar(plugin.class)
+  def hash = sha(source.bytes)
+  if (hash != "91212c82306ffdbd908788c1cf7a68bd9aff18dc41c972bd367a15a8fbb0f3e8") return null
+  def variant = cap(v)
+  def report = p.tasks.getByName("licenseeAndroid${variant}")
+  def copy = p.tasks.getByName("copy${variant}LicenseeReportToAssets")
+  def merge = p.tasks.getByName("merge${variant}Assets")
+  def standard = { t, action ->
+    def type = action == "taskAction" ? "IncrementalTaskAction" : "StandardTaskAction"
+    t.enabled && t.onlyIf.specs*.description == ["Task is enabled"] &&
+      t.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory." + type] &&
+      t.actions[0].displayName == "Execute $action" && t.finalizedBy.getDependencies(t).empty
+  }
+  if (report.class.name != "app.cash.licensee.LicenseeTask_Decorated" || jar(report.class.superclass) != source ||
+      !standard(report, "execute") || !report.taskDependencies.getDependencies(report).empty ||
+      !standard(copy, "action") || !standard(merge, "taskAction") || !merge.ignoreAssetsPatterns.get().empty ||
+      copy.taskDependencies.getDependencies(copy) != [report].toSet() ||
+      merge.sourceFolderInputs.buildDependencies.getDependencies(merge) != [copy].toSet()) return null
+  def copyHash, asset, output
+  if (copy.class.name == "app.cash.licensee.AssetCopyTask_Decorated" && jar(copy.class.superclass) == source) {
+    copyHash = hash
+    asset = copy.outputFilePath.get()
+    output = copy.assetDirectory.get().asFile
+  } else if (copy.class.name == "extension.AssetCopyTask_Decorated") {
+    // Element X supplies a single-file copy. Check its actual implementation,
+    // independently of unrelated convention plugins compiled into this JAR.
+    copyHash = new java.util.jar.JarFile(jar(copy.class.superclass)).withCloseable { j ->
+      sha(j.getInputStream(j.getJarEntry("extension/AssetCopyTask.class")).bytes)
+    }
+    if (copyHash != "046c2c603330421c9db3e59dfc5ca9097d7547d0c41fc8e3a7c9b0f0e4cea42f") return null
+    asset = copy.targetFileName.get()
+    output = copy.outputDirectory.get().asFile
+  } else return null
+  if (!(asset ==~ /([a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.json/) ||
+      copy.inputFile.get().asFile != report.jsonOutput.get().asFile ||
+      output != p.file("build/generated/assets/${copy.name}")) return null
+  def load = { name ->
+    def cls = plugin.class.classLoader.loadClass("app.cash.licensee." + name)
+    if (jar(cls) != source) throw new IllegalStateException()
+    cls
+  }
+  def info = report.'getCoordinatesToPomInfo$licensee'().get()
+  def artifacts = load("LicensesKt").normalizeLicenseInfo(info)
+  def validation = load("LicenseValidationKt").validateArtifacts(report.'getValidationConfig$licensee'().get(), artifacts)
+  if (validation.containsErrors || artifacts.empty) return null
+  def serializer = load("TaskKt")
+  def json = serializer.'access$getOutputFormat$p'().encodeToString(serializer.'access$getListOfArtifactDetail$p'(), artifacts)
+  [plugin: hash, copy: copyHash, asset: asset, sha256: sha((json + "\n").getBytes("UTF-8")),
+   artifacts: new groovy.json.JsonSlurper().parseText(json)]
+}
+
 def describe = { p ->
   def v = V
   def a = p.extensions.findByName("android"); def m = [path: p.buildTreePath, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: gradle.rootProject.rootDir.toPath().relativize(p.projectDir.toPath()).toString(), plugins: p.plugins.collect { it.class.name }.unique()]
@@ -784,6 +843,10 @@ def describe = { p ->
   if (a && p.plugins.hasPlugin("app.cash.sqldelight")) {
     def sql = attempt { sqlDelight(p, m) }
     if (sql) m.sqlDelight = sql
+  }
+  if (m.kind == "androidApplication") {
+    def data = attempt { licensee(p, v) }
+    if (data) m.licensee = data
   }
   m.tasks = tasksOf(p, v)
   m.extraWork = workByModule.getOrDefault(p.buildTreePath, ["unverified task wiring for ${p.buildTreePath}".toString()])

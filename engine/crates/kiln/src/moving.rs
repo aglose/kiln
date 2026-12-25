@@ -110,7 +110,23 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
             }
         }
     }
-    let mut l = write_lock(root, &mut p, &pending, targets.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p, &l); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);
+    let mut l = write_lock(root, &mut p, &pending, targets.into_iter().collect(), &how, out)?;
+    let (more, order) = l.against(m);
+    let dirs = included_dirs(m);
+    if more.is_empty() && m["modules"].as_array().into_iter().flatten().any(|x| x["licensee"].is_object()) &&
+        m["gradleInputs"] == inputs(root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(dirs.iter().map(String::as_str)))? {
+        for x in m["modules"].as_array().into_iter().flatten().filter(|x| x["licensee"].is_object()) {
+            let Some(module) = x["path"].as_str().and_then(|name| p.module(name)) else { continue };
+            if let Some((key, rows)) = crate::licensee::metadata(x, module, &l) {
+                l.lists.insert(key, rows);
+            }
+        }
+        // Keep the inspected metadata available even if another gap blocks import.
+        files::write(&root.join(lock::FILE), l.text().as_bytes())?;
+    }
+    let (differences, advice) = gaps::find(m, &p, &l);
+    let mut gaps = together(&differences);
+    gaps.extend(more);
     if !how.json { for note in &advice { out('o', note); } }
     if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }
@@ -122,7 +138,6 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
         return Err(String::new());
     }
     if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
-    let dirs = included_dirs(m);
     if !dirs.is_empty() { l.lists.insert("included builds".into(), dirs); }
     let recorded_variant = if v.is_empty() { "main".to_string() } else { v };
     l.lists.insert("import".into(), vec![recorded_variant, m["gradleInputs"].as_str().unwrap_or("unknown").into()]);
@@ -180,11 +195,16 @@ pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
 /// Projects written directly in XDL have no import record to check.
 fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>> {
     let mut notes: Vec<_> = l.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")).collect();
+    let licensee = p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()));
+    if licensee && !matches!(l.list("import"), [_, stamp] if stamp != "unknown") {
+        return Err("Licensee requires a current Gradle comparison. Run `kiln import` again".into());
+    }
     let effective_v = if v.is_empty() { "main" } else { v };
     if let [variant, stamp] = l.list("import") {
         if variant != effective_v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {effective_v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
         else if inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))? != *stamp {
+            if licensee { return Err("Gradle inputs for Licensee changed. Run `kiln import` again".into()); }
             notes.push("Gradle build files have changed since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {

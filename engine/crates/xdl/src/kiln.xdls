@@ -620,6 +620,8 @@ record PackagedLibraries {
 /// An app.
 root AndroidApplication with Android & Module {
   androidApplication {
+    /// Generate this asset from the variant's validated Licensee metadata in kiln.lock.
+    licenseeAsset: String?
     /// An existing store for :debug with Android's standard debug credentials.
     debugKeystore: String?
     /// Rules common to all variants, before flavor and build type rules.
