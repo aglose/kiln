@@ -155,6 +155,11 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         let mut todo: Vec<&Module> = if app.kind == ModuleKind::AndroidApplication {
             p.modules.iter().filter(|m| m.is_synthetic()).chain([app]).collect()
         } else { vec![app] };
+        // A substitution can also be selected through a transitive Maven
+        // dependency. Its project must be available before graph resolution.
+        for (_, target) in &p.replace {
+            if let On::Module(n) = target { todo.push(p.module(n).ok_or_else(|| format!("unknown replacement module {n}"))?); }
+        }
         let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
         if device && matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidLibrary) {
             for d in app.dependencies_in(Scope::Device, &v) {
@@ -174,6 +179,9 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                     let target = if d.test_fixtures { format!("{n}@testFixtures") } else { n.clone() };
                     todo.push(p.module(&target).ok_or_else(|| format!("{}:{}: there is no module {target}", d.from.file, d.from.line))?);
                 }
+            }
+            for (_, target) in &m.replace {
+                if let On::Module(n) = target { todo.push(p.module(n).ok_or_else(|| format!("unknown replacement module {n}"))?); }
             }
             todo.extend(m.owner().and_then(|t| p.module(t)));
             if let Some(t) = &m.tests { todo.extend(p.module(&format!("{t}@testFixtures"))); }
@@ -737,5 +745,32 @@ fn java_apt_and_test_apt_resolve_independently_and_invalidate_lock() {
     let changed_test = write_lib(r#":projects.proc, "sample:main-apt:1", { files ["libs/local.jar"] }"#, r#""sample:test-apt:2""#);
     assert!(lock.stale(&changed_test).unwrap().contains(":lib"));
 
+    crate::files::remove(&root).unwrap();
+}
+
+#[test]
+fn locked_snapshot_fetch_uses_only_the_pinned_file_and_verifies_its_bytes() {
+    let root = std::env::temp_dir().join(format!("kiln-pin-{}", crate::files::unique()));
+    let mut store = Store::open();
+    store.dir = root.join("store");
+    store.gradle = root.join("gradle");
+    let repos = [Repo::new("here", &format!("file://{}/repo", root.display()))];
+    let net = Net::new(true, vec![]);
+    let id = "g:lib:1-SNAPSHOT";
+    let at = "lib-1-20261201.123456-4.jar";
+    let file = root.join("repo/g/lib/1-SNAPSHOT").join(at);
+    let entry = Entry { file: "lib-1-SNAPSHOT.jar".into(), sum: net::sha256(b"expected"),
+        from: "here".into(), at: Some(at.into()) };
+    // There is no maven-metadata.xml. A non-unique file must never be tried.
+    crate::files::write(&file.with_file_name(&entry.file), b"expected").unwrap();
+    assert!(get(&net, &repos, id, &entry, &store).unwrap_err().contains(at));
+    crate::files::write(&file, b"changed").unwrap();
+    assert!(get(&net, &repos, id, &entry, &store).unwrap_err().contains("checksum"));
+    assert!(store.has(id, &entry).is_none());
+    crate::files::write(&file, b"expected").unwrap();
+    let cached = get(&net, &repos, id, &entry, &store).unwrap();
+    assert_eq!(store.find(id, &entry).unwrap(), cached);
+    crate::files::write(&cached, b"changed").unwrap();
+    assert!(store.has(id, &entry).is_none());
     crate::files::remove(&root).unwrap();
 }

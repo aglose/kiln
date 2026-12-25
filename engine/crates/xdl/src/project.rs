@@ -1537,7 +1537,7 @@ impl<'e, 'a> Build<'e, 'a> {
         deps.sort_by_key(|d| d.from.order);
         // Kotlin's own library comes with the compiler, unless the module names it.
         let stdlib = |d: &Dependency| matches!(&d.on, On::Library(l) if l.group == "org.jetbrains.kotlin" && l.name.starts_with("kotlin-stdlib"));
-        if !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {
+        if self.rec(r, "kotlin").is_none_or(|k| self.flag(k, "addStdlib")) && !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {
             let on = On::Library(Library { group: "org.jetbrains.kotlin".into(), name: "kotlin-stdlib".into(), version: Some(kotlin.into()) });
             let from = self.at(Origin { by: By::File, pos: self.doc.blocks[0].span.start });
             deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });

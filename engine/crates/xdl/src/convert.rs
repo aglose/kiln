@@ -480,7 +480,12 @@ pub fn device_helper_files(root: &str, dir: &str, files: &Json) -> Option<Vec<St
 
 /// Folders of a source set outside `src/<name>`, relative to the module. Folders in `build` are made by plugins.
 pub fn other_folders(root: &str, dir: &str, set: &str, kinds: &Json) -> Vec<(&'static str, String)> {
-    let base = std::path::Path::new(root).join(dir);
+    // A sibling included build is stored relative to the main project.
+    // Gradle reports absolute source paths with the parent steps removed.
+    let mut base = std::path::PathBuf::from(root);
+    for part in std::path::Path::new(dir).components() {
+        if part == std::path::Component::ParentDir { base.pop(); } else { base.push(part); }
+    }
     let mut out = vec![];
     for (theirs, ours) in [("java", "kotlin"), ("kotlin", "kotlin"), ("resources", "resources"), ("assets", "assets"), ("res", "res"), ("jni", "jniLibs"), ("aidl", "aidl")] {
         for d in list(kinds, theirs).filter_map(Json::as_str).map(std::path::Path::new) {
@@ -592,7 +597,8 @@ impl Names<'_> {
         let mut f: Vec<Fact> = vec![];
         for (key, value) in m["replacements"].as_object().into_iter().flatten() {
             if let Some(value) = value.as_str() {
-                f.push(Fact::one(format!("replace[{}]", quote(key)), quote(value)));
+                let target = if value.starts_with(':') { format!(":projects{}", value.replace(':', ".")) } else { quote(value) };
+                f.push(Fact::one(format!("replace[{}]", quote(key)), target));
             }
         }
         let mut note = |t: String| notes.push(format!("{path}: {t}"));
@@ -635,6 +641,9 @@ impl Names<'_> {
         let java = text(&m["tasks"]["java"], "target").or_else(|| text(k, "jvmTarget"));
         if let (Some(j), Some(t)) = (&java, text(k, "jvmTarget").filter(|t| Some(t) != java.as_ref())) {
             note(format!("Java is compiled for {j} and Kotlin for {t}; Kiln has one version for both"));
+        }
+        if kind == "jvmLibrary" && !k.is_object() && m["tasks"]["java"].is_object() {
+            one("kotlin.addStdlib", Some("false".into()));
         }
         let default_module = if path == ":" { Some(self.project_name) } else { path.rsplit(':').next() };
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != default_module).map(|n| quote(&n)));

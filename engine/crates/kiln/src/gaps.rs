@@ -173,7 +173,7 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
 fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     let (a, e) = (&x["android"], &x["effective"]);
     // Folders with sources in places Kiln does not look at.
-    let base = Path::new(root).join(&m.dir);
+    let base = files::plain(&Path::new(root).join(&m.dir));
     let mut all: Vec<String> = if m.android.is_some() { words(&e["sets"]).into_iter().map(String::from).collect() } else { vec!["main".into()] };
     if x["testFixtures"] == true {
         let tf_sets: Vec<String> = all.iter().enumerate().map(|(i, s)| if i == 0 { "testFixtures".into() } else { format!("testFixtures{}", kiln_xdl::project::upper(s)) }).collect();
