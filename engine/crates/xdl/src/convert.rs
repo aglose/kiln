@@ -796,6 +796,8 @@ impl Names<'_> {
         }
 
         // Flavors and build types.
+        let debug_aliases: BTreeSet<&str> = list(a, "standardDebugAliases").filter_map(Json::as_str).collect();
+        let signing_name = |s: String| if a["standardDebugCredentials"] == true && debug_aliases.contains(s.as_str()) { "debug".into() } else { s };
         let (mut flavors, mut types) = (vec![], vec![]);
         for x in list(a, "flavors") {
             let name = text(x, "name").unwrap_or_default();
@@ -809,7 +811,7 @@ impl Names<'_> {
             if matches!(kind.as_str(), "androidApplication" | "androidTest") {
                 f.extend(quoted(x, "applicationId").map(|v| Fact::one(at("applicationId"), v)));
                 f.extend(number(x, "targetSdk").map(|v| Fact::one(at("targetSdk"), v)));
-                if let Some(s) = text(x, "signing") {
+                if let Some(s) = text(x, "signing").map(&signing_name) {
                     f.push(Fact::one(at("signing"), format!(":{s}")));
                     if s != "debug" { keys.insert(s); }
                 }
@@ -870,7 +872,7 @@ impl Names<'_> {
                     f.push(Fact::one(at("unsigned"), "true"));
                 }
                 // An explicit debug key also takes precedence over any flavor key.
-                if let Some(s) = text(x, "signing").filter(|s| s != "debug" || name != "debug"
+                if let Some(s) = text(x, "signing").map(&signing_name).filter(|s| s != "debug" || name != "debug"
                     || list(a, "flavors").any(|fl| fl["signing"].is_string())) {
                     f.push(Fact::one(at("signing"), format!(":{s}")));
                     if s != "debug" { keys.insert(s); }
@@ -881,7 +883,7 @@ impl Names<'_> {
             }
         }
 
-        if kind == "androidApplication" && a["standardDebugCredentials"] == true {
+        if matches!(kind.as_str(), "androidApplication" | "androidTest") && a["standardDebugCredentials"] == true {
             use std::path::{Component, Path};
             let local = |file: &&str| Path::new(self.root).is_absolute() &&
                 Path::new(file).strip_prefix(self.root).is_ok_and(|path| path.file_name().is_some()

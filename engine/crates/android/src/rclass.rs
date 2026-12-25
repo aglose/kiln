@@ -9,8 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 type Classes = Vec<(String, Vec<u8>)>;
 
 /// The R class that a module compiles against: its own resources only, all ids 0.
-/// The real ids exist only in the app; the fields are not final unless the build file asks for it
-/// (`android.nonFinalResIds=false`), because a compiler copies final values into its output.
+/// Keep placeholder ids non-final so compilers cannot inline them, even when the linked ids are final.
 pub fn compile_jar(package: &str, table: &Table, final_fields: bool) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     package_classes(package, table, final_fields, &mut out)?;
@@ -20,7 +19,8 @@ pub fn compile_jar(package: &str, table: &Table, final_fields: bool) -> Result<V
 /// The R classes of the app: one per package, for the app itself, every module and every AAR.
 /// `packages` lists the package names with their own resources; a package may come more than once.
 /// `app` is the R.txt of the link step and gives the ids. A package without resources gets an empty R class.
-pub fn app_jar(packages: &[(&str, &Table)], app: &Table) -> Result<Vec<u8>> {
+/// `final_fields` applies to every linked package, including styleable arrays and indices.
+pub fn app_jar(packages: &[(&str, &Table)], app: &Table, final_fields: bool) -> Result<Vec<u8>> {
     let mut order: Vec<&str> = Vec::new();
     let mut merged: HashMap<&str, Vec<&Table>> = HashMap::new();
     for (p, t) in packages {
@@ -36,7 +36,7 @@ pub fn app_jar(packages: &[(&str, &Table)], app: &Table) -> Result<Vec<u8>> {
         for other in &merged[p][1..] {
             t.merge(&other.with_ids_of(app));
         }
-        package_classes(p, &t, false, &mut out)?;
+        package_classes(p, &t, final_fields, &mut out)?;
     }
     zip::stored(&out)
 }

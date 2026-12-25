@@ -219,11 +219,14 @@ impl Engine {
         let pk = &a.packaging;
         k.push(format!("{:?} {:?}", pk.no_compress, pk.locales));
         let sdk = self.sdk(a.compile_sdk)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2"), format!("{proto} {}", rules.is_some())]); k.extend(libs.iter().map(|l| self.sum(l))); k.push(a.namespace.clone()); k.extend(mods.iter().filter_map(|m| m.android.as_ref()).map(|a| a.namespace.clone()));
+        // Only the linked R classes have real ids that may be inlined.
+        let final_fields = !self.property("android.nonFinalResIds", true)?;
+        k.push(final_fields.to_string());
         let mut made: Vec<&Path> = vec![&ap, &txt, &jar]; made.extend(rules.as_deref());
         self.keyed(&step, hash(k), &made, || {
             let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None }; let done = android(self.aapt()?.link(&l))?; self.notes.lock().unwrap().extend(done.warnings);
             let all = android(Table::read(&txt))?; let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
-            put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all))?)?; Ok(vec![])
+            put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, final_fields))?)?; Ok(vec![])
         })?; Ok(())
     }
 

@@ -580,12 +580,27 @@ def describe = { p ->
       ] : null,
       bundle: app ? [splitAbi: attempt { a.bundle.abi.enableSplit }, splitDensity: attempt { a.bundle.density.enableSplit }, splitLanguage: attempt { a.bundle.language.enableSplit }, archive: attempt { a.bundle.storeArchive.enable }, libraries: attempt { a.dependenciesInfo.includeInBundle }] : null,
       sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, aidl: attempt { s.aidl.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
-    if (app) {
+    if (app || testMod) {
       // Store only whether the public Android debug credentials apply.
+      def standard = { sc ->
+        attempt {
+          sc.keyAlias.equalsIgnoreCase("androiddebugkey") && sc.keyPassword == "android" && sc.storePassword == "android"
+        } == true
+      }
       def key = a.signingConfigs.findByName("debug")
-      m.android.standardDebugCredentials = attempt {
-        key.keyAlias.equalsIgnoreCase("androiddebugkey") && key.keyPassword == "android" && key.storePassword == "android"
-      } == true
+      m.android.standardDebugCredentials = standard(key)
+      def debugFiles = [] as Set
+      def debugFile = attempt { key?.storeFile?.toPath()?.toAbsolutePath()?.normalize() }
+      if (debugFile != null) debugFiles << debugFile
+      if (!["ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR"].any { System.getenv(it) }) {
+        def homeDebug = attempt { new File(System.getProperty("user.home"), ".android/debug.keystore").toPath().toAbsolutePath().normalize() }
+        if (homeDebug != null) debugFiles << homeDebug
+      }
+      def aliases = a.signingConfigs.findAll { sc ->
+        sc.name != "debug" && standard(sc) &&
+          debugFiles.contains(attempt { sc.storeFile?.toPath()?.toAbsolutePath()?.normalize() })
+      }.collect { it.name }.sort()
+      if (aliases) m.android.standardDebugAliases = aliases
     }
     v = variantOf(a); m.effective = effective(p, a, app, testMod, hasAndroidTest, v, holders, resourcesOf); m.android.constantsInEffect = constants(m.effective?.buildConfigFields); m.variant = v; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
     if (app) attempt { gitFields(p, m.android.constantsInEffect) }
@@ -956,7 +971,7 @@ if (gradle.parent == null) {
         }
       }
     }
-    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, inactiveTools: inactiveTools(root), includedDirs: includedDirs.toList(), variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
+    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, userHome: System.getProperty("user.home"), name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, inactiveTools: inactiveTools(root), includedDirs: includedDirs.toList(), variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
   }
 } else if (gradle.parent.ext.has("kilnRegister")) {
   gradle.beforeProject { p -> gradle.parent.ext.kilnRegister.call(p) }

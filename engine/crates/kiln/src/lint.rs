@@ -253,6 +253,22 @@ fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
 }
 
+fn disabled_checks(m: &Module, report: &Report, manifest_versioned: bool) -> Vec<String> {
+    let mut disabled = m.lint.disable.clone();
+    if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication && manifest_versioned
+        && !disabled.iter().any(|s| s == "MissingVersion") {
+        disabled.push("MissingVersion".into());
+    }
+    // AGP's UnusedResourceDetector skips libraries by default (skip-libraries = true)
+    // because an isolated library run cannot see consuming apps. Older SDK cmdline-tools
+    // lint binaries do not skip libraries in global analysis mode.
+    if matches!(report, Report::Module) && m.kind == ModuleKind::AndroidLibrary
+        && !disabled.iter().any(|s| s == "UnusedResources") {
+        disabled.push("UnusedResources".into());
+    }
+    disabled
+}
+
 // Standalone lint checks the source manifest for both fields. Kiln injects
 // them at merge time. Leave the SDK check enabled if either is absent.
 fn versioned(manifest: &str) -> bool {
@@ -427,13 +443,13 @@ impl Engine {
         if vital { cmd.arg("--fatalOnly"); }
         if !l.allow_errors { cmd.arg("--exitcode"); }
         if l.warnings_as_errors { cmd.arg("-Werror"); }
-        let mut disabled = l.disable.clone();
-        if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication {
+        let manifest_versioned = if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication {
             let manifest = at.join("AndroidManifest.xml");
-            if versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?) && !disabled.iter().any(|s| s == "MissingVersion") {
-                disabled.push("MissingVersion".into());
-            }
-        }
+            versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?)
+        } else {
+            false
+        };
+        let disabled = disabled_checks(m, &report, manifest_versioned);
         if !disabled.is_empty() { cmd.arg("--disable").arg(disabled.join(",")); }
         if let Some(f) = &l.baseline {
             let file = dir.join(f);
@@ -486,6 +502,31 @@ mod tests {
             assert!(!versioned(&xml(attrs)));
         }
         assert!(!versioned("<manifest"));
+    }
+
+    #[test]
+    fn isolated_library_lint_disables_unused_resources_without_affecting_combined_reports() {
+        use super::{disabled_checks, Report};
+        use kiln_xdl::project::{Lint, Module, ModuleKind};
+
+        let make = |kind: ModuleKind, disable: Vec<String>| Module {
+            replace: vec![], path: ":m".into(), dir: "m".into(), file: "m/kiln.xdl".into(),
+            kind, tests: None, fixtures_of: None, preset: None, java: 17, kotlin: Default::default(),
+            processor_options: vec![], dependencies: vec![], sources: vec![], testing: Default::default(),
+            lint: Lint { disable, ..Default::default() }, android: None, features: Default::default(),
+        };
+        let lib = make(ModuleKind::AndroidLibrary, vec!["HardcodedText".into()]);
+        assert_eq!(disabled_checks(&lib, &Report::Module, false), ["HardcodedText", "UnusedResources"]);
+        // Does not duplicate when already disabled.
+        let lib_dup = make(ModuleKind::AndroidLibrary, vec!["UnusedResources".into()]);
+        assert_eq!(disabled_checks(&lib_dup, &Report::Module, false), ["UnusedResources"]);
+        // Combined app reports keep UnusedResources enabled so cross-module resource use is checked.
+        let app = make(ModuleKind::AndroidApplication, vec![]);
+        assert_eq!(disabled_checks(&app, &Report::Combined, true), ["MissingVersion"]);
+        assert_eq!(disabled_checks(&app, &Report::Module, false), Vec::<String>::new());
+        // Test-only reports do not add MissingVersion or UnusedResources.
+        assert_eq!(disabled_checks(&lib, &Report::Test, false), ["HardcodedText"]);
+        assert_eq!(disabled_checks(&app, &Report::Test, true), Vec::<String>::new());
     }
 
     #[test]

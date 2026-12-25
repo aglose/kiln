@@ -422,6 +422,46 @@ fn project_debug_key_and_git_providers_survive_conversion() {
         data["modules"][0]["android"]["keys"]["debug"] = json!(path);
         assert!(convert_app(&data).files.iter().all(|(_, t)| !t.contains("debugKeystore")));
     }
+
+    // A standalone androidTest module with a named alias for the standard Android debug keystore
+    // (such as DuckDuckGo's :macrobenchmark `debugKey`) collapses to `:debug` without inventing
+    // env-var signing credentials, while non-standard aliases stay explicit.
+    let mut bench = model();
+    bench["modules"][0]["kind"] = json!("androidApplication");
+    bench["modules"][0]["android"]["applicationId"] = json!("org.example.app");
+    bench["modules"][0]["android"]["resourcePrefix"] = Value::Null;
+    let m = &mut bench["modules"][2];
+    m["kind"] = json!("androidTest");
+    let ba = &mut m["android"];
+    ba["resourcePrefix"] = Value::Null;
+    ba["targetProjectPath"] = json!(":core:data");
+    ba["selfInstrumenting"] = json!(true);
+    ba["flavors"] = json!([]);
+    ba["missing"] = json!({"content": ["demo"]});
+    ba["keys"] = json!({"debug": "/home/user/.android/debug.keystore", "debugKey": "/home/user/.android/debug.keystore", "custom": "/home/user/custom.jks"});
+    ba["standardDebugCredentials"] = json!(true);
+    ba["standardDebugAliases"] = json!(["debugKey"]);
+    ba["buildTypes"] = json!([
+        {"name": "debug", "debuggable": true, "signing": "debug"},
+        {"name": "release", "debuggable": false, "signing": "debugKey"}
+    ]);
+    let done = convert_app(&bench);
+    let xdl = &done.files.iter().find(|(f, _)| f == "home/kiln.xdl").unwrap().1;
+    assert!(xdl.contains("signing :debug"), "{xdl}");
+    assert!(!xdl.contains("debugKey") && !xdl.contains("DEBUGKEY_"), "{xdl}");
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap();
+    let bm = p.module(":home").unwrap();
+    let rel = bm.variants().into_iter().find(|v| v.name == "release").unwrap();
+    assert_eq!(bm.android.as_ref().unwrap().signing_for(&rel), Some("debug"));
+    assert!(bm.android.as_ref().unwrap().signing.is_empty());
+
+    // Without standardDebugCredentials=true, debugKey must NOT collapse to :debug.
+    bench["modules"][2]["android"]["standardDebugCredentials"] = json!(false);
+    let strict = convert_app(&bench);
+    let strict_xdl = &strict.files.iter().find(|(f, _)| f == "home/kiln.xdl").unwrap().1;
+    assert!(strict_xdl.contains("DEBUGKEY_KEY_ALIAS"), "{strict_xdl}");
 }
 
 #[test]

@@ -57,6 +57,32 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
     for (c, d) in more { by.entry(c).or_default().0.push(d); } by.into_values().flat_map(|(a, b)| a.into_iter().chain(b)).collect()
 }
 fn side(name: &str, usage: &str, deps: Vec<Dep>) -> Side { let own = !usage.is_empty(); Side { name: name.into(), attributes: if own { vec![(USAGE.into(), usage.into())] } else { vec![] }, capabilities: vec![], deps, files: if own { Files::Listed(vec![("module.jar".into(), "module.jar".into(), None)]) } else { Files::None }, elsewhere: false, exclude: vec![] } }
+fn parcelize_in(p: &Project, m: &Module, v: &Variant, part: &str, kind: &str) -> Option<(String, Dep)> {
+    m.features.parcelize.then(|| (
+        format!("{}{part}{kind}Classpath", v.name),
+        Dep { group: "org.jetbrains.kotlin".into(), name: "kotlin-parcelize-runtime".into(), version: Want::of(&p.kotlin_version), ..Default::default() },
+    ))
+}
+/// Metro adds its runtime to each Android variant's Implementation configuration,
+/// including UnitTest and AndroidTest variants.
+fn metro_in(m: &Module, v: &Variant, part: &str) -> Option<(String, Dep)> {
+    if m.android.is_none() { return None; }
+    let d = m.dependencies_in(Scope::Main, v).find(|d| d.via == Some("metro"))?;
+    let On::Library(l) = &d.on else { return None };
+    Some((
+        format!("{}{part}Implementation", v.name),
+        Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(l.version.as_deref().unwrap_or("")), ..Default::default() },
+    ))
+}
+fn library_device_deps(p: &Project, m: &Module, v: &Variant, kind: &str, buckets: &[Bucket], label: &str) -> Vec<Dep> {
+    let lib_dep = (format!("{}AndroidTest{label}Classpath", v.name), Dep { group: PROJECT.into(), name: m.path.as_str().into(), version: Want::of("local"), ..Default::default() });
+    let extra = [lib_dep].into_iter()
+        .chain(metro_in(m, v, "AndroidTest"))
+        .chain(parcelize_in(p, m, v, "AndroidTest", label));
+    let mut all = deps(p, m, v, Scope::Device, buckets, extra);
+    if kind != "runtime" { all.extend(deps(p, m, v, Scope::Main, buckets, None)); }
+    all
+}
 const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::CompileOnly, Bucket::CompileOnlyApi];
 const RUNTIME: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::RuntimeOnly];
 /// Files a module names itself, as they stand in `kiln.lock`.
@@ -194,7 +220,9 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         // An application that is measured carries the agent with it.
         let measured = |m: &Module, v: &Variant| agent(m, &v.build_type).filter(|_| m.kind == ModuleKind::AndroidApplication && !m.is_synthetic()).map(|x| (format!("{}RuntimeClasspath", v.name), Dep { group: "org.jacoco".into(), name: "org.jacoco.agent".into(), version: Want::of(&x), force: true, files: vec![Named { name: "org.jacoco.agent".into(), extension: "jar".into(), kind: "jar".into(), classifier: Some("runtime".into()) }], ..Default::default() }));
         // Kotlin's plugin adds this to the class paths themselves. What a module has for others at run time is made of its class path for running, that for compiling is not.
-        let parcelize = |m: &Module, v: &Variant, kind: &str| m.features.parcelize.then(|| (format!("{}{}{kind}Classpath", v.name, if m.tests.is_some() { "UnitTest" } else if m.fixtures_of.is_some() { "TestFixtures" } else { "" }), Dep { group: "org.jetbrains.kotlin".into(), name: "kotlin-parcelize-runtime".into(), version: Want::of(&p.kotlin_version), ..Default::default() }));
+        let parcelize = |m: &Module, v: &Variant, kind: &str| {
+            parcelize_in(p, m, v, if m.tests.is_some() { "UnitTest" } else if m.fixtures_of.is_some() { "TestFixtures" } else { "" }, kind)
+        };
         let own_for_fixtures = |m: &Module| m.fixtures_of.as_ref().map(|t| ("testFixturesApi".to_string(), Dep { group: PROJECT.into(), name: t.as_str().into(), version: Want::of("local"), ..Default::default() }));
         let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api, Bucket::CompileOnlyApi], own_for_fixtures(m))), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, own_for_fixtures(m).into_iter().chain(measured(m, v)).chain(parcelize(m, v, "Runtime"))))] }))).collect());
         own_files.push(used.iter().map(|(n, (m, v))| (n.to_string(), own(m, v, RUNTIME).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect());
@@ -230,7 +258,10 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             if m.is_synthetic() && seen.insert(id("runtime")) {
                 let manifests = (m.tests.is_some() && m.android.is_some() || m.fixtures_android_resources()).then(|| id("manifests"));
                 let scope = if m.tests.is_some() && m.android.is_some() { Scope::Unit } else { Scope::Main };
-                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, scope, RUNTIME, own_modules("Runtime").into_iter().chain(parcelize(m, v, "Runtime")))), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
+                let extra = own_modules("Runtime").into_iter()
+                    .chain(m.tests.is_some().then(|| metro_in(m, v, "UnitTest")).flatten())
+                    .chain(parcelize(m, v, "Runtime"));
+                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, scope, RUNTIME, extra)), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
             }
             if m.path == *path {
                 if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) && seen.insert(id("runtime")) {
@@ -250,11 +281,12 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                     }
                     if device && m.kind == ModuleKind::AndroidApplication {
                         let test = format!("{path}@androidTest");
-                        for (kind, usage, buckets) in [("compile", Use::Compile, COMPILE), ("runtime", Use::Runtime, RUNTIME)] {
+                        for (kind, usage, buckets, label) in [("compile", Use::Compile, COMPILE, "Compile"), ("runtime", Use::Runtime, RUNTIME, "Runtime")] {
                             // Tests compile against the target, but their runtime only
                             // requests test dependencies, constrained by the target.
-                            let mut all = deps(p, m, v, Scope::Device, buckets, None);
-                            if kind == "compile" { all.extend(deps(p, m, v, Scope::Main, buckets, parcelize(m, v, "Compile"))); }
+                            let extra = metro_in(m, v, "AndroidTest").into_iter().chain(parcelize_in(p, m, v, "AndroidTest", label));
+                            let mut all = deps(p, m, v, Scope::Device, buckets, extra);
+                            if kind == "compile" { all.extend(deps(p, m, v, Scope::Main, buckets, None)); }
                             let first = own_in(m, v, Scope::Device, buckets).collect();
                             let manifests = (kind == "runtime").then(|| crate::lock::key("manifests", &test, &v.name));
                             let job = Job { key: crate::lock::key(kind, &test, &v.name), m, request: request(usage),
@@ -279,19 +311,12 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                 }
                 if device && m.kind == ModuleKind::AndroidLibrary {
                     let test = format!("{path}@androidTest");
-                    let lib_dep = |kind: &str| (format!("{}AndroidTest{kind}Classpath", v.name), Dep { group: PROJECT.into(), name: path.as_str().into(), version: Want::of("local"), ..Default::default() });
                     for (kind, usage, buckets, label) in [("compile", Use::Compile, COMPILE, "Compile"), ("runtime", Use::Runtime, RUNTIME, "Runtime")] {
                         let key = crate::lock::key(kind, &test, &v.name);
                         if !seen.insert(key.clone()) { continue; }
                         // Library device tests are self-instrumenting and reach the library's
                         // runtime graph through the library project node, matching Gradle's order.
-                        let all = if kind == "runtime" {
-                            deps(p, m, v, Scope::Device, buckets, [lib_dep(label)])
-                        } else {
-                            let mut all = deps(p, m, v, Scope::Device, buckets, [lib_dep(label)]);
-                            all.extend(deps(p, m, v, Scope::Main, buckets, parcelize(m, v, label)));
-                            all
-                        };
+                        let all = library_device_deps(p, m, v, kind, buckets, label);
                         let mut first: Vec<String> = own_in(m, v, Scope::Device, buckets).collect();
                         if kind == "compile" {
                             for f in own_in(m, v, Scope::Main, buckets) {
@@ -330,9 +355,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     let done: Mutex<Vec<Option<Result<Vec<Item>, Vec<String>>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
     repos.run(16, || {
         let resolve = |j: &Job| {
-            let root_name = j.key.split(' ').nth(1).filter(|n| n.ends_with("@androidTest") && j.m.kind == ModuleKind::AndroidLibrary)
-                .unwrap_or_else(|| j.m.tests.as_deref().unwrap_or(&j.m.path));
-            Graph::resolve((PROJECT.into(), root_name.into()),
+            Graph::resolve((PROJECT.into(), j.m.tests.as_deref().unwrap_or(&j.m.path).into()),
                 j.root.clone(), &worlds[j.app], &j.request, scoped.get(j.m.path.as_str()).unwrap_or(&global))
         };
         net::spread((0..jobs.len()).rev().collect(), threads, |i, _| {
@@ -772,5 +795,94 @@ fn locked_snapshot_fetch_uses_only_the_pinned_file_and_verifies_its_bytes() {
     assert_eq!(store.find(id, &entry).unwrap(), cached);
     crate::files::write(&cached, b"changed").unwrap();
     assert!(store.has(id, &entry).is_none());
+    crate::files::remove(&root).unwrap();
+}
+
+#[test]
+fn library_device_runtime_orders_metro_and_project_deps_like_gradle() {
+    let root = std::env::temp_dir().join(format!("kiln-lib-device-order-{}", crate::files::unique()));
+    let w = |p: &str, b: &[u8]| crate::files::write(&root.join(p), b).unwrap();
+    let repo = root.join("repo");
+    // Local Maven repo mirroring mockito-android -> mockito-core and metro:runtime -> runtime-jvm.
+    w("repo/org/jetbrains/kotlin/kotlin-stdlib/2.3.0/kotlin-stdlib-2.3.0.pom",
+      b"<project><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>2.3.0</version></project>");
+    w("repo/org/mockito/mockito-core/5.13.0/mockito-core-5.13.0.pom",
+      b"<project><groupId>org.mockito</groupId><artifactId>mockito-core</artifactId><version>5.13.0</version></project>");
+    w("repo/org/mockito/mockito-android/5.13.0/mockito-android-5.13.0.pom",
+      b"<project><groupId>org.mockito</groupId><artifactId>mockito-android</artifactId><version>5.13.0</version><dependencies><dependency><groupId>org.mockito</groupId><artifactId>mockito-core</artifactId><version>5.13.0</version></dependency></dependencies></project>");
+    w("repo/dev/zacsweers/metro/runtime-jvm/1.6.0/runtime-jvm-1.6.0.pom",
+      b"<project><groupId>dev.zacsweers.metro</groupId><artifactId>runtime-jvm</artifactId><version>1.6.0</version><dependencies><dependency><groupId>org.jetbrains.kotlin</groupId><artifactId>kotlin-stdlib</artifactId><version>2.3.0</version></dependency></dependencies></project>");
+    w("repo/dev/zacsweers/metro/runtime/1.6.0/runtime-1.6.0.pom",
+      b"<!-- do_not_remove: published-with-gradle-metadata --><project><groupId>dev.zacsweers.metro</groupId><artifactId>runtime</artifactId><version>1.6.0</version><packaging>pom</packaging></project>");
+    w("repo/dev/zacsweers/metro/runtime/1.6.0/runtime-1.6.0.module",
+      br#"{"formatVersion":"1.1","variants":[{"name":"jvmRuntimeElements-published","attributes":{"org.gradle.usage":"java-runtime","org.jetbrains.kotlin.platform.type":"jvm"},"available-at":{"url":"../../runtime-jvm/1.6.0/runtime-jvm-1.6.0.module","group":"dev.zacsweers.metro","module":"runtime-jvm","version":"1.6.0"}}]}"#);
+
+    w("kiln.xdl", br#"project {
+  name "order"
+  tools { kotlin "2.3.0" }
+  defaults [Android { compileSdk 36, minSdk 24 }]
+}
+"#);
+    w("other/kiln.xdl", br#"androidLibrary { namespace "a.other" }"#);
+    w("store/kiln.xdl", br#"androidLibrary {
+  namespace "a.store"
+  metro { version "1.6.0" }
+}
+"#);
+    w("lib/kiln.xdl", br#"androidLibrary {
+  namespace "a.lib"
+  metro { version "1.6.0" }
+  dependencies { implementation [:projects.other, :projects.store] }
+  testDependencies { device { implementation ["org.mockito:mockito-android:5.13.0"] } }
+}
+"#);
+    let p = kiln_xdl::load(&root, &[]).unwrap();
+    let lib = p.module(":lib").unwrap();
+    let v = &lib.variants()[0];
+    let projects: HashMap<Text, Arc<Component>> = [":lib", ":other", ":store"].into_iter().map(|n| {
+        let m = p.module(n).unwrap();
+        let mv = &m.variants()[0];
+        (Text::from(n), Arc::new(Component {
+            from: usize::MAX,
+            variants: vec![
+                side("api", "java-api", deps(&p, m, mv, Scope::Main, &[Bucket::Api, Bucket::CompileOnlyApi], None)),
+                side("runtime", "java-runtime", deps(&p, m, mv, Scope::Main, RUNTIME, None)),
+            ],
+        }))
+    }).collect();
+    let repos = Repos::new(vec![Repo::new("test", &format!("file://{}", repo.display()))],
+        Net::new(false, vec![]), &root.join("metadata"), None, HashMap::new());
+    let source = With { repos: &repos, projects };
+    let root_deps = library_device_deps(&p, lib, v, "runtime", RUNTIME, "Runtime");
+    let items = Graph::resolve((PROJECT.into(), lib.path.as_str().into()), side("root", "", root_deps),
+        &source, &Request::android(Use::Runtime, "debug", &[]), &Rules::default()).unwrap();
+    let order: Vec<String> = items.iter().filter(|i| !i.root && !i.files.is_empty()).map(|i| {
+        if &*i.id.0 == PROJECT { i.id.1.to_string() } else { format!("{}:{}:{}", i.id.0, i.id.1, i.version) }
+    }).collect();
+    // Matches Gradle's debugAndroidTestRuntimeClasspath: :lib first (same component as root),
+    // then androidTestImplementation (mockito-android), then :store pulled ahead of transitive
+    // mockito-core because debugAndroidTestImplementation includes metro:runtime, and runtime-jvm
+    // ahead of :other.
+    assert_eq!(order, [
+        ":lib",
+        "org.mockito:mockito-android:5.13.0",
+        ":store",
+        "org.mockito:mockito-core:5.13.0",
+        "dev.zacsweers.metro:runtime-jvm:1.6.0",
+        ":other",
+        "org.jetbrains.kotlin:kotlin-stdlib:2.3.0",
+    ]);
+
+    // addLibraries false suppresses Metro's automatic AndroidTest runtime injection.
+    w("lib/kiln.xdl", br#"androidLibrary {
+  namespace "a.lib"
+  metro { version "1.6.0", addLibraries false }
+  dependencies { implementation [:projects.other, :projects.store] }
+  testDependencies { device { implementation ["org.mockito:mockito-android:5.13.0"] } }
+}
+"#);
+    let p_no_lib = kiln_xdl::load(&root, &[]).unwrap();
+    let lib_no_lib = p_no_lib.module(":lib").unwrap();
+    assert!(metro_in(lib_no_lib, &lib_no_lib.variants()[0], "AndroidTest").is_none());
     crate::files::remove(&root).unwrap();
 }
