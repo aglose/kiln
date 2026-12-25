@@ -285,7 +285,8 @@ fn whole(p: &Project) -> String {
     let versions = versions(p.android_plugin);
     let aapt2 = aapt2(p.android_plugin);
     let has_android = p.modules.iter().any(|m| m.android.is_some());
-    let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{has_android} {:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
+    let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
+    if !has_android { inputs.push("jvm-only".into()); }
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
     if compose_mapping(p) { inputs.push(format!("compose-mapping {:?}", compose_mapping_parts(&p.kotlin_version))); }
     short(&inputs) }

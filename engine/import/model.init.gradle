@@ -40,7 +40,7 @@ def choose = {
     }
     if (!every) throw new GradleException(apps ? "no enabled application variant has resolvable compile and runtime classpaths" : "no enabled Android variant has a resolvable compile classpath")
     def one = V ? every.find { it.name == V } : every[0]
-    if (one == null) throw new GradleException("no Android module has the variant $V; there are: ${every*.name.unique().join(', ')}")
+    if (one == null) throw new GradleException(apps ? "no application has the variant $V; there are: ${every*.name.unique().join(', ')}" : "no Android module has the variant $V; there are: ${every*.name.unique().join(', ')}")
     V = one.name; flavorsOf = one.flavors; typeOf = one.type
   } else {
     def jvms = gradle.rootProject.allprojects.findAll { it.extensions.findByName("java") != null }
