@@ -136,24 +136,24 @@ flattenSources = { item, out ->
   out << item
   true
 }
-def assetDirsOf = { proj ->
+def mainAssetDirsOf = { proj ->
   def a = proj.extensions.findByName("android")
   if (a == null) return [] as Set
+  def main = a.sourceSets.findByName("main")
+  if (main == null) return [] as Set
   def dirs = [] as Set
-  a.sourceSets.each { s -> (attempt { s.assets.srcDirs } ?: []).each { d -> dirs << d.toPath().toAbsolutePath().normalize() } }
-  def vs = variantSources[proj.path + ":" + variantOf(a)]
-  if (vs != null) {
-    (attempt { vs.assets?.all?.get()?.flatten()?.collect { it.asFile } } ?: []).each { d -> dirs << d.toPath().toAbsolutePath().normalize() }
-  }
+  (attempt { main.assets.srcDirs } ?: []).each { d -> dirs << d.toPath().toAbsolutePath().normalize() }
   dirs
 }
 // Recognize only pure declarative Gradle Copy/Sync tasks writing into a
-// registered generated assets directory of the module, with zero custom
-// actions, filters, renames, closure specs, task dependencies or generated inputs.
+// module-wide `main` generated assets directory, with zero custom actions,
+// `onlyIf` predicates, filters, renames, closure specs, task dependencies or generated inputs.
 def inspectAssetCopy = { t ->
   def cls = t.class.name.replace("_Decorated", "")
   if (!(cls in ["org.gradle.api.tasks.Copy", "org.gradle.api.tasks.Sync"])) return null
   if (!t.enabled) return null
+  def onlyIfSpecs = attempt { t.onlyIf.specs }
+  if (onlyIfSpecs == null || onlyIfSpecs.size() != 1 || (attempt { onlyIfSpecs[0].description } ?: "") != "Task is enabled") return null
   if (t.actions.size() != 1) return null
   def act = t.actions[0]
   if (act.class.name != "org.gradle.api.internal.project.taskfactory.StandardTaskAction" ||
@@ -168,7 +168,7 @@ def inspectAssetCopy = { t ->
   def destPath = dest.toPath().toAbsolutePath().normalize()
   def buildDir = proj.layout.buildDirectory.asFile.get().toPath().toAbsolutePath().normalize()
   if (!destPath.startsWith(buildDir)) return null
-  if (!assetDirsOf(proj).contains(destPath)) return null
+  if (!mainAssetDirsOf(proj).contains(destPath)) return null
   def spec = attempt { t.mainSpec }
   if (spec == null || !spec.children.empty || !spec.caseSensitive) return null
   if (!(spec.duplicatesStrategy.toString() in ["INCLUDE", "FAIL"])) return null
@@ -208,7 +208,7 @@ def inspectAssetCopy = { t ->
   }
   def includes = (attempt { spec.includes.toList().sort() } ?: [])
   def excludes = (attempt { spec.excludes.toList().sort() } ?: [])
-  if ((includes + excludes).any { !(it instanceof String) || it.empty || it.contains("\0") }) return null
+  if ((includes + excludes).any { !(it instanceof String) || it.empty || it.contains("\0") || it.contains("\\") || it.contains("[") || it.contains("{") }) return null
   [name: t.name, dest: destPath.toString(), from: files, into: "", include: includes, exclude: excludes, flatten: false]
 }
 def extraWork = { p, v ->

@@ -174,6 +174,10 @@ impl Engine {
         if m.tests.is_some() || crate::instrument::target(m).is_some() { return Ok(()); }
         let step = format!("{} assets", m.path);
         let at = self.at(&m.path).join("generated-assets");
+        // Serialize staging per module output directory so concurrent callers
+        // (e.g. parallel unit test runs reading asset_layers) cannot race.
+        let lock = asset_lock(&at);
+        let _guard = lock.lock().unwrap();
         let rules = self.a(m)?.generated_assets_for(&self.variant(m));
         if rules.is_empty() {
             if at.exists() {
@@ -526,6 +530,13 @@ impl Engine {
     }
 }
 
+/// Per-directory lock guarding concurrent `generated_assets` staging on the same module.
+fn asset_lock(dir: &Path) -> Arc<std::sync::Mutex<()>> {
+    use std::sync::{Mutex, OnceLock};
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(Default::default).lock().unwrap().entry(dir.to_path_buf()).or_default().clone()
+}
+
 /// What Android's build leaves out of every application unless the build file says otherwise.
 const DEFAULT_EXCLUDES: &[&str] = &["/META-INF/LICENSE", "/META-INF/LICENSE.txt", "/META-INF/MANIFEST.MF", "/META-INF/**/MANIFEST.MF", "/META-INF/NOTICE", "/META-INF/NOTICE.txt", "/META-INF/*.DSA", "/META-INF/*.EC", "/META-INF/*.SF", "/META-INF/*.RSA", "/META-INF/maven/**", "/META-INF/proguard/*", "/META-INF/com.android.tools/**",
     "/NOTICE", "/NOTICE.txt", "/LICENSE.txt", "/LICENSE", "**/.svn/**", "**/CVS/**", "**/SCCS/**", "**/.*/**", "**/.*", "**/*~", "**/thumbs.db", "**/picasa.ini", "**/about.html", "**/package.html", "**/overview.html", "**/protobuf.meta", "**/_*", "**/_*/**", "**/*.kotlin_metadata"];
@@ -619,6 +630,20 @@ mod tests {
         // Missing source files are refused instead of silently skipped.
         let e4 = open_engine(&root, &[("config_patches".into(), "patches/missing.json".into())]);
         assert!(e4.generated_assets(e4.module(":app").unwrap()).unwrap_err().contains("missing generated asset"));
+
+        // Concurrent callers on the same module serialize cleanly without racing.
+        let e5 = Arc::new(open_engine(&root, &props));
+        let mut threads = vec![];
+        for _ in 0..8 {
+            let e = e5.clone();
+            threads.push(std::thread::spawn(move || {
+                let app = e.module(":app").unwrap();
+                e.generated_assets(app).unwrap();
+                let layers = e.asset_layers(app).unwrap();
+                assert_eq!(layers.len(), 2);
+            }));
+        }
+        for t in threads { t.join().unwrap(); }
 
         remove(&root).unwrap();
     }

@@ -33,6 +33,8 @@ def check_engine():
         (tree / "skip").mkdir(parents=True)
         (tree / "keep/nested.json").write_bytes(b'{"nested":true}\n')
         (tree / "skip/ignored.json").write_bytes(b'{"ignored":true}\n')
+        (tree / "top.json").write_bytes(b'{"top":true}\n')
+        (tree / "top.tmp").write_bytes(b'tmp\n')
         (root / "local.properties").write_text("config_patches=patches/second.json,patches/first.json\n", encoding="utf-8")
 
         xdl = greeting / "kiln.xdl"
@@ -40,7 +42,8 @@ def check_engine():
         xdl.write_text(original_xdl.rstrip()[:-1] + """
   generatedAssets [
     configPatches: { fromList { localProperty "config_patches", otherwise "" } },
-    filtered: { from ["tree"], into "cfg", include ["**/*.json"], exclude ["skip/**"], flatten true },
+    filtered: { from ["tree"], into "cfg", include ["**/*.json"], exclude ["skip/", "top.json"], flatten true },
+    rootOnly: { from ["tree"], into "root", include ["*.json", "*.tmp"], exclude ["*.tmp"] },
   ]
 }
 """, encoding="utf-8")
@@ -52,7 +55,10 @@ def check_engine():
             assert archive.read("assets/first.json") == b'{"v":1}\n'
             assert archive.read("assets/second.json") == b'{"v":2}\n'
             assert archive.read("assets/cfg/nested.json") == b'{"nested":true}\n'
+            assert archive.read("assets/root/top.json") == b'{"top":true}\n'
             assert "assets/cfg/ignored.json" not in archive.namelist()
+            assert "assets/root/top.tmp" not in archive.namelist()
+            assert "assets/root/keep/nested.json" not in archive.namelist()
         baseline_sha = hashlib.sha256(apk.read_bytes()).hexdigest()
 
         # Unchanged rebuild runs zero steps and preserves APK bytes.
@@ -147,11 +153,25 @@ android {
 def cleanCopy = tasks.register("copyDeclarative", Copy) {
     from(file("patches/a.json"))
     into(layout.buildDirectory.dir("generated/assets/declarative"))
-    include("**/*.json")
+    include("*.json")
+    exclude("*.tmp")
 }
 def emptySync = tasks.register("syncEmpty", Sync) {
     from([])
     into(layout.buildDirectory.dir("generated/assets/empty"))
+}
+def onlyIfCopy = tasks.register("copyOnlyIf", Copy) {
+    from(file("patches/a.json"))
+    into(layout.buildDirectory.dir("generated/assets/onlyIf"))
+    onlyIf { false }
+}
+def releaseOnlyCopy = tasks.register("copyReleaseOnly", Copy) {
+    from(file("patches/a.json"))
+    into(layout.buildDirectory.dir("generated/assets/releaseOnly"))
+}
+def debugOnlyCopy = tasks.register("copyDebugOnly", Copy) {
+    from(file("patches/a.json"))
+    into(layout.buildDirectory.dir("generated/assets/debugOnly"))
 }
 def filteredCopy = tasks.register("copyFiltered", Copy) {
     from(file("patches/a.json"))
@@ -183,12 +203,14 @@ def fromBuildCopy = tasks.register("copyFromBuild", Copy) {
 def imperativeTask = tasks.register("copyImperative") {
     doLast { throw new GradleException("must not execute") }
 }
-["declarative", "empty", "filtered", "closureInc", "doLast", "chained", "fromBuild"].each { dir ->
+["declarative", "empty", "onlyIf", "filtered", "closureInc", "doLast", "chained", "fromBuild"].each { dir ->
     android.sourceSets.main.assets.srcDirs += layout.buildDirectory.dir("generated/assets/$dir").get().asFile.path
 }
+android.sourceSets.release.assets.srcDirs += layout.buildDirectory.dir("generated/assets/releaseOnly").get().asFile.path
+android.sourceSets.debug.assets.srcDirs += layout.buildDirectory.dir("generated/assets/debugOnly").get().asFile.path
 afterEvaluate {
     tasks.named("preDebugBuild") {
-        dependsOn cleanCopy, emptySync, filteredCopy, closureInclude, doLastCopy, chainedCopy, fromBuildCopy, imperativeTask
+        dependsOn cleanCopy, emptySync, onlyIfCopy, releaseOnlyCopy, debugOnlyCopy, filteredCopy, closureInclude, doLastCopy, chainedCopy, fromBuildCopy, imperativeTask
     }
 }
 """, encoding="utf-8")
@@ -203,12 +225,13 @@ afterEvaluate {
         gen = {g["name"]: g for g in (app.get("generatedAssets") or [])}
         assert sorted(gen) == ["copyDeclarative", "syncEmpty"], gen
         assert [Path(p).resolve() for p in gen["copyDeclarative"]["from"]] == [(root / "app/patches/a.json").resolve()], gen
-        assert gen["copyDeclarative"]["include"] == ["**/*.json"], gen
+        assert gen["copyDeclarative"]["include"] == ["*.json"], gen
+        assert gen["copyDeclarative"]["exclude"] == ["*.tmp"], gen
         assert gen["syncEmpty"]["from"] == [], gen
         work = app["extraWork"]
         for allowed in ("copyDeclarative", "syncEmpty"):
             assert not any(allowed in w for w in work), (allowed, work)
-        for blocked in ("copyFiltered", "copyClosureInclude", "copyDoLast", "copyChained", "copyFromBuild", "copyImperative"):
+        for blocked in ("copyOnlyIf", "copyReleaseOnly", "copyDebugOnly", "copyFiltered", "copyClosureInclude", "copyDoLast", "copyChained", "copyFromBuild", "copyImperative"):
             assert any(blocked in w for w in work), (blocked, work)
     print("Gradle model.init.gradle declarative Copy inspection check passed")
 

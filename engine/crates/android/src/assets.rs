@@ -25,8 +25,8 @@ pub struct CopySpec {
 /// Refuses missing sources, invalid destination subpaths, and duplicate output paths.
 pub fn plan_copy(spec: &CopySpec) -> Result<BTreeMap<String, PathBuf>> {
     let prefix = clean_into(&spec.into)?;
-    let includes = spec.include.iter().map(|p| packaging::Glob::new(p)).collect::<Result<Vec<_>>>()?;
-    let excludes = spec.exclude.iter().map(|p| packaging::Glob::new(p)).collect::<Result<Vec<_>>>()?;
+    let includes = spec.include.iter().map(|p| AntGlob::new(p)).collect::<Result<Vec<_>>>()?;
+    let excludes = spec.exclude.iter().map(|p| AntGlob::new(p)).collect::<Result<Vec<_>>>()?;
     let wanted = |rel: &str| {
         (includes.is_empty() || includes.iter().any(|g| g.matches(rel)))
             && !excludes.iter().any(|g| g.matches(rel))
@@ -124,6 +124,72 @@ fn clean_into(into: &str) -> Result<String> {
         return Err(Error::new(format!("invalid generated asset destination folder '{into}'")));
     }
     Ok(trimmed.to_string())
+}
+
+/// Ant-style `PatternSet` matcher matching Gradle `CopySpec` include/exclude semantics:
+/// `*` matches within one path segment, `?` matches one character, `**` matches zero or more
+/// segments, and a trailing `/` matches everything below that directory (`dir/` == `dir/**`).
+struct AntGlob {
+    segments: Vec<String>,
+}
+
+impl AntGlob {
+    fn new(pattern: &str) -> Result<AntGlob> {
+        if pattern.is_empty() || pattern.contains(['\0', '\\']) {
+            return Err(Error::new(format!("invalid generated asset pattern \"{pattern}\"")));
+        }
+        let normalized = pattern.trim_start_matches('/');
+        let expanded = if normalized.ends_with('/') {
+            format!("{normalized}**")
+        } else {
+            normalized.to_string()
+        };
+        let segments: Vec<String> = expanded.split('/').filter(|s| !s.is_empty()).map(String::from).collect();
+        if segments.is_empty() {
+            return Err(Error::new(format!("invalid generated asset pattern \"{pattern}\"")));
+        }
+        Ok(AntGlob { segments })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        let path_segs: Vec<&str> = path.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+        match_segments(&self.segments, &path_segs)
+    }
+}
+
+fn match_segments(pat: &[String], path: &[&str]) -> bool {
+    match (pat.first().map(String::as_str), path.first()) {
+        (None, None) => true,
+        (Some("**"), _) => match_segments(&pat[1..], path) || (!path.is_empty() && match_segments(pat, &path[1..])),
+        (Some(p), Some(s)) => match_segment(p, s) && match_segments(&pat[1..], &path[1..]),
+        _ => false,
+    }
+}
+
+fn match_segment(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((sp, st)) = star {
+            star = Some((sp, st + 1));
+            ti = st + 1;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn clean_stale(dir: &Path, want: &BTreeSet<PathBuf>) -> Result<bool> {

@@ -212,16 +212,40 @@ fn deterministic_generated_asset_copy_and_staging() {
     assets::stage_copy(&clean, &planned).unwrap();
     assert_eq!(texts(&assets::merge(&[staged.clone()], &[]).unwrap()), texts(&assets::merge(&[clean], &[]).unwrap()));
 
-    // Directory filtering + flatten.
+    // Directory filtering + flatten (including Ant single-star, trailing-slash, and ** patterns).
+    d.file("tree/root.json", "r");
+    d.file("tree/root.tmp", "tmp");
+    d.file("tree/keep/deep/nested.json", "n");
     let tree_spec = assets::CopySpec {
         sources: vec![d.join("tree")],
         into: String::new(),
         include: vec!["**/*.json".into()],
-        exclude: vec!["skip/**".into()],
+        exclude: vec!["skip/".into(), "keep/**/nested.json".into()],
         flatten: true,
     };
     let tree_plan = assets::plan_copy(&tree_spec).unwrap();
-    assert_eq!(tree_plan.keys().map(String::as_str).collect::<Vec<_>>(), ["a.json"]);
+    assert_eq!(tree_plan.keys().map(String::as_str).collect::<Vec<_>>(), ["a.json", "root.json"]);
+
+    // Single-star root-only include and exclude patterns match Gradle CopySpec Ant semantics.
+    let root_only = assets::CopySpec {
+        sources: vec![d.join("tree")],
+        into: String::new(),
+        include: vec!["*.json".into(), "*.tmp".into()],
+        exclude: vec!["*.tmp".into()],
+        flatten: false,
+    };
+    let root_plan = assets::plan_copy(&root_only).unwrap();
+    assert_eq!(root_plan.keys().map(String::as_str).collect::<Vec<_>>(), ["root.json"]);
+
+    // Single file with single-star include pattern also matches.
+    let single_file = assets::CopySpec {
+        sources: vec![d.join("patches/first.json")],
+        into: String::new(),
+        include: vec!["*.json".into()],
+        exclude: vec!["*.tmp".into()],
+        flatten: false,
+    };
+    assert_eq!(assets::plan_copy(&single_file).unwrap().keys().map(String::as_str).collect::<Vec<_>>(), ["first.json"]);
 
     // Empty plan cleans the destination folder completely.
     assets::stage_copy(&staged, &std::collections::BTreeMap::new()).unwrap();
