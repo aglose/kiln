@@ -6,6 +6,12 @@ on:
     branches: [main]
     paths: ['engine/**', '.github/workflows/engine-device.yml']
   workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Device test suite to run on the headless emulator'
+        type: choice
+        default: all
+        options: [all, core, extended]
 permissions: { contents: read }
 
 concurrency:
@@ -16,7 +22,7 @@ jobs:
   device-test:
     name: Android ${{ matrix.android }} headless device tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -26,6 +32,8 @@ jobs:
     env:
       API_LEVEL: ${{ matrix.api }}
       SYSTEM_IMAGE: 'system-images;android-${{ matrix.api }};google_apis;x86_64'
+      KILN_HEAP: 2g
+      KILN_THREADS: '2'
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -35,5 +43,24 @@ jobs:
         run: |
           cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
-      - name: Run AndroidJUnitRunner and verify failure reporting, selection and clean rebuilds
-        run: bash engine/tests/headless.sh python3 engine/tests/device.py --expect-avd kiln --expect-api "$API_LEVEL"
+      # Only the public example dependencies and dex conversions use this cache. Pull requests never save it.
+      - uses: actions/cache/restore@v5
+        id: store
+        with:
+          path: &device-store |
+            ${{ runner.temp }}/kiln-store/files
+            ${{ runner.temp }}/kiln-store/dex
+            ${{ runner.temp }}/kiln-store/synthetics
+            ${{ runner.temp }}/kiln-store/resources
+          key: kiln-device-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ hashFiles('engine/example/kiln.lock', 'engine/worker/src/**', 'engine/Cargo.lock') }}
+      - name: Run AndroidJUnitRunner (app, Maven/project helpers, library androidTest, standalone com.android.test)
+        env:
+          KILN_STORE: ${{ runner.temp }}/kiln-store
+          GRADLE_USER_HOME: ${{ runner.temp }}/empty-gradle
+          SUITE: ${{ inputs.suite || 'all' }}
+        run: bash engine/tests/headless.sh python3 -u engine/tests/device.py --expect-avd kiln --expect-api "$API_LEVEL" --suite "$SUITE"
+      - uses: actions/cache/save@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.api == 36 && steps.store.outputs.cache-hit != 'true'
+        with:
+          path: *device-store
+          key: ${{ steps.store.outputs.cache-primary-key }}

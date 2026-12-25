@@ -15,9 +15,25 @@ import xml.etree.ElementTree as ET
 def run(*args, success=True):
     result = subprocess.run(["kiln", "device-test", "--once", "--json", *args], cwd=root,
                             stdout=subprocess.PIPE, text=True)
+    assert result.stdout.strip(), f"kiln exited {result.returncode} with empty stdout"
     report = json.loads(result.stdout)
     assert (result.returncode == 0) == report["ok"] == success, report
     return report
+
+
+def debug_keystore():
+    prefs = Path(os.environ.get("ANDROID_PREFS_ROOT") or os.environ.get("ANDROID_SDK_HOME") or Path.home())
+    home = Path(os.environ.get("ANDROID_USER_HOME") or prefs / ".android")
+    keystore = home / "debug.keystore"
+    if not keystore.is_file():
+        home.mkdir(parents=True, exist_ok=True)
+        subprocess.run([
+            "keytool", "-genkeypair", "-keystore", keystore, "-storepass", "android",
+            "-keypass", "android", "-alias", "androiddebugkey",
+            "-dname", "CN=Android Debug,O=Android,C=US",
+            "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000",
+        ], check=True)
+    return keystore
 
 
 def digest(apk):
@@ -40,9 +56,7 @@ def helper(name):
     subprocess.run([tools / "aapt2", "link", "--manifest", manifest, "--min-sdk-version", "24",
                     "--target-sdk-version", "36", "-I", tools.parents[1] / "platforms/android-36/android.jar",
                     "-o", unsigned], check=True)
-    prefs = Path(os.environ.get("ANDROID_PREFS_ROOT") or os.environ.get("ANDROID_SDK_HOME") or Path.home())
-    home = Path(os.environ.get("ANDROID_USER_HOME") or prefs / ".android")
-    subprocess.run([tools / "apksigner", "sign", "--ks", home / "debug.keystore", "--ks-pass", "pass:android",
+    subprocess.run([tools / "apksigner", "sign", "--ks", debug_keystore(), "--ks-pass", "pass:android",
                     "--ks-key-alias", "androiddebugkey", "--out", signed, unsigned], check=True)
     return signed
 
@@ -80,6 +94,7 @@ def check_helpers_library_and_standalone(directory, tools, device):
     def run_in(*args, success=True):
         result = subprocess.run(["kiln", "device-test", "--once", "--json", *args], cwd=proj,
                                 stdout=subprocess.PIPE, text=True)
+        assert result.stdout.strip(), f"kiln exited {result.returncode} with empty stdout"
         report = json.loads(result.stdout)
         assert (result.returncode == 0) == report["ok"] == success, report
         return report
@@ -98,9 +113,7 @@ def check_helpers_library_and_standalone(directory, tools, device):
         subprocess.run([tools / "aapt2", "link", "--manifest", mf, "--min-sdk-version", "24",
                         "--target-sdk-version", "36", "-I", tools.parents[1] / "platforms/android-36/android.jar",
                         "-o", unsigned], check=True)
-        prefs = Path(os.environ.get("ANDROID_PREFS_ROOT") or os.environ.get("ANDROID_SDK_HOME") or Path.home())
-        home = Path(os.environ.get("ANDROID_USER_HOME") or prefs / ".android")
-        subprocess.run([tools / "apksigner", "sign", "--ks", home / "debug.keystore", "--ks-pass", "pass:android",
+        subprocess.run([tools / "apksigner", "sign", "--ks", debug_keystore(), "--ks-pass", "pass:android",
                         "--ks-key-alias", "androiddebugkey", "--out", signed, unsigned], check=True)
         return signed
 
@@ -354,9 +367,11 @@ class StandaloneDeviceTest {
         if device:
             check_results(run_in(":standalone", *locked, "--device", device),
                           {"kiln.example.standalone.StandaloneDeviceTest#selfInstrumented": "passed"})
-        print("Verified Maven/project helpers, library androidTest, and standalone com.android.test", flush=True)
+        print("Verified Maven/project helpers, library androidTest, and standalone com.android.test"
+              + (f" on {device}" if device else " (assemble-only)"), flush=True)
     finally:
         srv.shutdown()
+        srv.server_close()
 
 
 def check_release_profile(project, device, adb):
@@ -400,6 +415,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--device")
 parser.add_argument("--expect-avd", help="Check the emulator name before installing the APKs")
 parser.add_argument("--expect-api", type=int, help="Check the Android API level before installing the APKs")
+parser.add_argument("--suite", choices=("all", "core", "extended"), default="all",
+                    help="Which device test suite to run: core, extended (helpers/library/standalone), or all")
 args = parser.parse_args()
 device = args.device
 if args.expect_avd is not None or args.expect_api is not None:
@@ -417,25 +434,27 @@ if args.expect_avd is not None or args.expect_api is not None:
         print(f"Verified {device} running Android API {api}", flush=True)
 
 with TemporaryDirectory() as directory:
-    root = Path(directory) / "app & library"
-    shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,
-                    ignore=shutil.ignore_patterns(".kiln"))
-    app = root / "app"
-    manifest = app / "src/main/AndroidManifest.xml"
-    manifest.write_text(manifest.read_text().replace("<application ", """<queries>
+    tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+    if args.suite in ("all", "core"):
+        root = Path(directory) / "app & library"
+        shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,
+                        ignore=shutil.ignore_patterns(".kiln"))
+        app = root / "app"
+        manifest = app / "src/main/AndroidManifest.xml"
+        manifest.write_text(manifest.read_text().replace("<application ", """<queries>
         <package android:name="kiln.example.helper.one"/>
         <package android:name="kiln.example.helper.two"/>
     </queries>
     <application """))
-    build = app / "kiln.xdl"
-    build.write_text(build.read_text().replace("androidApplication {", """androidApplication {
+        build = app / "kiln.xdl"
+        build.write_text(build.read_text().replace("androidApplication {", """androidApplication {
   testing { device { runner "androidx.test.runner.AndroidJUnitRunner", animationsDisabled true,
     applicationId "kiln.example.checks", namespace "kiln.example.testing",
     runnerArguments [message: "it's a test"] } }
   testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
-    source = app / "src/androidTest/kotlin/kiln/example/DeviceTest.kt"
-    source.parent.mkdir(parents=True)
-    source.write_text("""package kiln.example
+        source = app / "src/androidTest/kotlin/kiln/example/DeviceTest.kt"
+        source.parent.mkdir(parents=True)
+        source.write_text("""package kiln.example
 import org.junit.Test
 import org.junit.Ignore
 import org.junit.Assert.assertEquals
@@ -452,9 +471,9 @@ class DeviceTest {
     @Test @Ignore fun skip() {}
 }
 """)
-    extra = app / "src/androidTestDebug/java/kiln/example/ExtraTest.java"
-    extra.parent.mkdir(parents=True)
-    extra.write_text("""package kiln.example;
+        extra = app / "src/androidTestDebug/java/kiln/example/ExtraTest.java"
+        extra.parent.mkdir(parents=True)
+        extra.write_text("""package kiln.example;
 public class ExtraTest {
     @org.junit.Test public void failure() { org.junit.Assert.fail("debug <&>"); }
     @org.junit.Test public void helpers() throws Exception {
@@ -467,66 +486,66 @@ public class ExtraTest {
     }
 }
 """.replace("HELPER_LABEL", root.parent.name))
-    lock = root / "kiln.lock"
-    original = lock.read_bytes()
-    reject("--helper-apk needs a file", "--helper-apk")
-    reject("--helper-apk needs a file", "--helper-apk", "--json")
-    reject("without --assemble-only", "--helper-apk", "test.apk", "--assemble-only")
-    reject("existing .apk", "--helper-apk", "missing.apk")
-    run("--locked", "--assemble-only", success=False)
-    assert original == lock.read_bytes()
-    report = run("--assemble-only")
-    apk, tests = map(Path, (report["apk"], report["testApk"]))
-    before = digest(apk), digest(tests)
-    tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
-    subprocess.run([tools / "apksigner", "verify", tests], check=True)
-    manifest = ET.parse(tests.parent / "AndroidManifest.xml")
-    android = "{http://schemas.android.com/apk/res/android}"
-    assert manifest.getroot().get("package") == "kiln.example.checks"
-    assert manifest.find("instrumentation").get(android + "targetPackage") == "kiln.example"
-    assert manifest.find("application").get(android + "testOnly") == "true"
-    subprocess.run(["kiln", "lock", "--offline"], cwd=root, check=True)
-    locked = ["--offline", "--locked"]
-    invalid = [*locked, "--device", "no-such-device"]
-    (root / "invalid.apk").write_bytes(b"bad apk")
-    reject("cannot read APK package name", *invalid, "--helper-apk", "invalid.apk")
-    for built in (apk, tests):
-        reject("conflicts with the app", *invalid, "--helper-apk", built)
-    if device:
-        options = [*locked, "--device", device]
-        target = "kiln.example.DeviceTest#target"
-        skip = "kiln.example.DeviceTest#skip"
-        helpers = "kiln.example.ExtraTest#helpers"
-        first, second = helper("one"), helper("two")
-        reject("another helper", *options, "--helper-apk", first, "--helper-apk", first.name)
-        result = run(*options, "--helper-apk", first.name, "--helper-apk", second, success=False)
-        assert [Path(p).resolve() for p in result["helperApks"]] == [first.resolve(), second.resolve()]
-        suite = check_results(result, {target: "passed", skip: "skipped", helpers: "passed",
-                                       "kiln.example.ExtraTest#failure": "failed"})
-        assert "debug <&>" in suite.find("testcase/failure").text
-        assert "debug <&>" in result["failures"][0]["trace"]
-        # Android must reject an unsigned replacement. Both helpers should still be installed.
-        reject("unsigned one.apk", *options, "--helper-apk", "unsigned one.apk", "--only", target)
-        check_results(run(*options, "--only", helpers), {helpers: "passed"})
-        # File helpers imported from Gradle are relative to the module. They
-        # precede explicit APKs and stay outside the app and runner classpaths.
-        original_build = build.read_text()
-        build.write_text(original_build.replace("device { runner", 'device { helpers [{ files ["../helper one.apk"] }], runner'))
-        reject("another helper", *options, "--helper-apk", first)
-        both = run(*options, "--helper-apk", second, "--only", helpers)
-        assert [Path(p).resolve() for p in both["helperApks"]] == [first.resolve(), second.resolve()]
-        check_results(both, {helpers: "passed"})
-        build.write_text(original_build)
-        check_results(run(*options, "--only", target), {target: "passed"})
-    extra.unlink()
-    run(*locked, "--assemble-only")
-    after = digest(apk), digest(tests)
-    assert before[0] == after[0] and before[1] != after[1]
-    shutil.rmtree(root / ".kiln")
-    run(*locked, "--assemble-only")
-    assert (digest(apk), digest(tests)) == after
-    if device:
-        check_results(run(*options), {target: "passed", skip: "skipped"})
-        if args.expect_api == 36:
-            check_release_profile(Path(directory) / "profile", device, adb)
-    check_helpers_library_and_standalone(directory, tools, device)
+        lock = root / "kiln.lock"
+        original = lock.read_bytes()
+        reject("--helper-apk needs a file", "--helper-apk")
+        reject("--helper-apk needs a file", "--helper-apk", "--json")
+        reject("without --assemble-only", "--helper-apk", "test.apk", "--assemble-only")
+        reject("existing .apk", "--helper-apk", "missing.apk")
+        run("--locked", "--assemble-only", success=False)
+        assert original == lock.read_bytes()
+        report = run("--assemble-only")
+        apk, tests = map(Path, (report["apk"], report["testApk"]))
+        before = digest(apk), digest(tests)
+        subprocess.run([tools / "apksigner", "verify", tests], check=True)
+        manifest = ET.parse(tests.parent / "AndroidManifest.xml")
+        android = "{http://schemas.android.com/apk/res/android}"
+        assert manifest.getroot().get("package") == "kiln.example.checks"
+        assert manifest.find("instrumentation").get(android + "targetPackage") == "kiln.example"
+        assert manifest.find("application").get(android + "testOnly") == "true"
+        subprocess.run(["kiln", "lock", "--offline"], cwd=root, check=True)
+        locked = ["--offline", "--locked"]
+        invalid = [*locked, "--device", "no-such-device"]
+        (root / "invalid.apk").write_bytes(b"bad apk")
+        reject("cannot read APK package name", *invalid, "--helper-apk", "invalid.apk")
+        for built in (apk, tests):
+            reject("conflicts with the app", *invalid, "--helper-apk", built)
+        if device:
+            options = [*locked, "--device", device]
+            target = "kiln.example.DeviceTest#target"
+            skip = "kiln.example.DeviceTest#skip"
+            helpers = "kiln.example.ExtraTest#helpers"
+            first, second = helper("one"), helper("two")
+            reject("another helper", *options, "--helper-apk", first, "--helper-apk", first.name)
+            result = run(*options, "--helper-apk", first.name, "--helper-apk", second, success=False)
+            assert [Path(p).resolve() for p in result["helperApks"]] == [first.resolve(), second.resolve()]
+            suite = check_results(result, {target: "passed", skip: "skipped", helpers: "passed",
+                                           "kiln.example.ExtraTest#failure": "failed"})
+            assert "debug <&>" in suite.find("testcase/failure").text
+            assert "debug <&>" in result["failures"][0]["trace"]
+            # Android must reject an unsigned replacement. Both helpers should still be installed.
+            reject("unsigned one.apk", *options, "--helper-apk", "unsigned one.apk", "--only", target)
+            check_results(run(*options, "--only", helpers), {helpers: "passed"})
+            # File helpers imported from Gradle are relative to the module. They
+            # precede explicit APKs and stay outside the app and runner classpaths.
+            original_build = build.read_text()
+            build.write_text(original_build.replace("device { runner", 'device { helpers [{ files ["../helper one.apk"] }], runner'))
+            reject("another helper", *options, "--helper-apk", first)
+            both = run(*options, "--helper-apk", second, "--only", helpers)
+            assert [Path(p).resolve() for p in both["helperApks"]] == [first.resolve(), second.resolve()]
+            check_results(both, {helpers: "passed"})
+            build.write_text(original_build)
+            check_results(run(*options, "--only", target), {target: "passed"})
+        extra.unlink()
+        run(*locked, "--assemble-only")
+        after = digest(apk), digest(tests)
+        assert before[0] == after[0] and before[1] != after[1]
+        shutil.rmtree(root / ".kiln")
+        run(*locked, "--assemble-only")
+        assert (digest(apk), digest(tests)) == after
+        if device:
+            check_results(run(*options), {target: "passed", skip: "skipped"})
+            if args.expect_api == 36:
+                check_release_profile(Path(directory) / "profile", device, adb)
+    if args.suite in ("all", "extended"):
+        check_helpers_library_and_standalone(directory, tools, device)
