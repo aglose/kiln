@@ -143,6 +143,7 @@ def declared = { p ->
 // Restrict this to the selected variant. Realizing every task can configure other
 // variants and their toolchains, including ones this machine cannot build.
 def checkedTasks = java.util.concurrent.ConcurrentHashMap.newKeySet()
+def checkedTaskTypes = java.util.concurrent.ConcurrentHashMap.newKeySet()
 def workByModule = new java.util.concurrent.ConcurrentHashMap()
 def verifiedAssetCopies = new java.util.concurrent.ConcurrentHashMap()
 def flattenSources
@@ -248,6 +249,7 @@ def extraWork = { p, v ->
   while (!todo.isEmpty()) {
     def t = todo.removeFirst()
     if (!checkedTasks.add(t.path)) continue
+    checkedTaskTypes.add(t.class.name)
     if (!t.enabled) result << "disabled task ${t.path}".toString()
     if (t.name ==~ /transform.*ClassesWithAsm/ || t.class.name.contains(".AsmClassesTransform")) result << "bytecode instrumentation in ${t.path}".toString()
     if (t.actions.any { a -> a.class.simpleName == "ClosureTaskAction" ||
@@ -754,11 +756,16 @@ if (gradle.parent == null) {
     def filters = { specs ->
       (specs ?: []).collectMany { spec ->
         def segments = [spec.group, spec.module, spec.version].findAll { it != null }
-        if (spec.matcherKind.toString() == "SIMPLE") {
+        def kind = spec.matcherKind.toString()
+        if (kind in ["SIMPLE", "SUB_GROUP"]) {
           if (segments.any { it.contains("*") || it.contains(":") }) throw new IllegalArgumentException()
+          if (kind == "SUB_GROUP") {
+            if (segments.size() != 1) throw new IllegalArgumentException()
+            return [spec.group, spec.group + ".*"]
+          }
           return [segments.join(":")]
         }
-        if (spec.matcherKind.toString() != "REGEX") throw new IllegalArgumentException()
+        if (kind != "REGEX") throw new IllegalArgumentException()
         def optional = segments[0].endsWith('(\\..*)?')
         if (optional) segments[0] = segments[0].dropRight('(\\..*)?'.size())
         def values = segments.collect { part ->
@@ -800,31 +807,78 @@ if (gradle.parent == null) {
         def coordinates = resolvedAt[repo.name]
         if (!coordinates) return
         def patterns = attempt { repo.descriptor.artifactPatterns.toList() }
-        def suffix = "/[artifact]-[revision](-[classifier])(.[ext])"
         def pattern = patterns?.size() == 1 ? patterns[0].toString() : ""
-        def folder = pattern.endsWith(suffix) ? pattern.dropRight(suffix.size()) : ""
+        def suffix = ["/[artifact]-[revision](-[classifier])(.[ext])",
+                      "/[artifact]-[revision](-[classifier]).[ext]"].find { pattern.endsWith(it) }
+        def folder = suffix ? pattern.dropRight(suffix.size()).replace("[organization]", "[organisation]") : ""
+        def maven = attempt { repo.descriptor.isM2Compatible() }
         def uri = attempt { repo.url }
         if (uri && !uri.userInfo && !uri.query && !uri.fragment && folder.contains("[revision]") &&
-            folder.replace("[revision]", "version").replace("[module]", "module") ==~ /[a-zA-Z0-9._\/-]+/ &&
+            (!folder.contains("[organisation]") || maven != null) &&
+            folder.replace("[revision]", "version").replace("[module]", "module").replace("[organisation]", "group") ==~ /[a-zA-Z0-9._\/-]+/ &&
             !folder.split("/", -1).any { !it || it == "." || it.contains("..") } &&
             attempt { repo.metadataSources.gradleMetadataEnabled && !repo.metadataSources.ivyDescriptorEnabled } &&
             !(attempt { repo.configuredCredentials.isPresent() })) {
+          // In m2-compatible layouts Gradle turns the dots in the group into slashes.
+          if (maven) folder = folder.replace("[organisation]", "[organisationPath]")
           def item = [url: uri.toString(), moduleDirectory: folder, only: coordinates.toList()]
           if (!all.contains(item)) all << item
         } else unsupported << repo.name
       }
     }
-    // A root tool is advisory only for a reviewed release, and only when
-    // none of its tasks participate in the selected build. Record original
-    // JAR checksums, never installation paths or plugin configuration.
+    // Only after traversing every project's prerequisites and finalizers can
+    // we tell whether a reporting tool is separate from the selected build.
+    // Check types too, since a script can give a task an arbitrary name.
     def root = gradle.rootProject
     def rootTools = [:]
-    def fingerprint = { owner, id ->
-      def plugin = owner.plugins.findPlugin(id)
+    def digests = [:]
+    def jarHash = { plugin ->
       if (plugin == null) return null
       def jar = new File(plugin.class.protectionDomain.codeSource.location.toURI())
       if (!jar.isFile()) return null
-      java.security.MessageDigest.getInstance("SHA-256").digest(jar.bytes).encodeHex().toString()
+      digests.computeIfAbsent(jar, { java.security.MessageDigest.getInstance("SHA-256").digest(jar.bytes).encodeHex().toString() })
+    }
+    def fingerprint = { owner, id -> jarHash(owner.plugins.findPlugin(id)) }
+    def names = checkedTasks.collect { it.tokenize(":").last() } as Set
+    def tools = [
+      ["dev.detekt", "dev.detekt.gradle.", "detekt", ~/(?i).*detekt.*/],
+      ["org.jlleitschuh.gradle.ktlint", "org.jlleitschuh.gradle.ktlint.", "ktlintCheck", ~/(?i).*ktlint.*/],
+      ["org.owasp.dependencycheck", "org.owasp.dependencycheck.gradle.", "dependencyCheckAnalyze", ~/(?i).*dependencyCheck.*/],
+      ["com.savvasdalkitsis.module-dependency-graph", "com.savvasdalkitsis.module.deps.graph.", "graphModules", ~/graphModules/],
+      ["com.google.firebase.appdistribution", "com.google.firebase.appdistribution.gradle.", "appDistributionAddTesters", ~/(?i).*appDistribution.*/],
+      ["org.jetbrains.kotlinx.kover", "kotlinx.kover.gradle.", "koverHtmlReport", ~/(?i).*kover.*/],
+    ].findAll { id, pkg, task, pattern ->
+      !names.any { it ==~ pattern } && !checkedTaskTypes.any { it.startsWith(pkg) }
+    }
+    def inactiveTools = { p ->
+      def hashes = [:]
+      // Gradle's Kotlin DSL base plugin just registers an accessors report.
+      attempt {
+        def type = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"
+        def plugin = p.plugins.find { it.class.name == type }
+        if (plugin && p.tasks.names.contains("kotlinDslAccessorsReport") && !names.contains("kotlinDslAccessorsReport") &&
+            !checkedTaskTypes.any { it.startsWith("org.gradle.kotlin.dsl.accessors.tasks.") }) {
+          hashes[type] = jarHash(plugin)
+        }
+      }
+      tools.each { id, pkg, task, pattern -> attempt {
+        if (!p.plugins.hasPlugin(id) || !p.tasks.names.contains(task)) return
+        if (id == "org.jetbrains.kotlinx.kover" &&
+            p.extensions.getByName("kover").currentProject.instrumentation.disabledForAll.orNull != true) return
+        def hash = fingerprint(p, id)
+        if (hash == null) return
+        // The base plugins applied by Detekt and ktlint must come from
+        // the same reviewed JAR as their registered plugin.
+        p.plugins.each { plugin ->
+          if (plugin.class.name.startsWith(pkg) && jarHash(plugin) == hash) hashes[plugin.class.name] = hash
+        }
+      } }
+      hashes
+    }
+    def projects = root.allprojects.collectEntries { [(it.path): it] }
+    mods.each { m ->
+      def hashes = inactiveTools(projects[m.path])
+      if (hashes) m.inactiveTools = hashes
     }
     attempt {
       if (root.tasks.names.containsAll(["configureFulladle", "execFlank"]) &&
@@ -845,6 +899,6 @@ if (gradle.parent == null) {
         }
       }
     }
-    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
+    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, inactiveTools: inactiveTools(root), variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
   }
 }
