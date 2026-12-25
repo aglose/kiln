@@ -295,7 +295,7 @@ fn pick_variant(p: &kiln_xdl::project::Project, m: &kiln_xdl::project::Module, h
 }
 /// For a library-only project, selects an anchor `(module, variant)` and every non-synthetic library's `(path, variant)`.
 fn library_targets(p: &kiln_xdl::project::Project, how: &How) -> Result<(String, kiln_xdl::project::Variant, Vec<(String, String)>), String> {
-    let libs: Vec<&kiln_xdl::project::Module> = p.modules.iter().filter(|m| !m.is_synthetic() && matches!(m.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary)).collect();
+    let libs: Vec<&kiln_xdl::project::Module> = p.modules.iter().filter(|m| !m.is_synthetic() && !m.is_feature() && !m.is_asset_pack() && matches!(m.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary)).collect();
     if libs.is_empty() { return Err("this project has no application".into()); }
     let android_libs: Vec<_> = libs.iter().copied().filter(|m| m.android.is_some()).collect();
     let (anchor, v) = if !android_libs.is_empty() {
@@ -330,8 +330,11 @@ fn lock_cmd(r: &Path, module: Option<&str>, how: &How, out: &Out) -> Result<(), 
             targets.insert((a, v.name));
         }
     } else if targets.is_empty() || how.variant.is_some() {
-        let (_, _, libs) = library_targets(&p, how)?;
-        targets.extend(libs);
+        match library_targets(&p, how) {
+            Ok((_, _, libs)) => targets.extend(libs),
+            Err(_) if how.variant.is_none() && style::used(&p) => {}
+            Err(e) => return Err(e),
+        }
     }
     write_lock(r, &mut p, &old, targets, how, out).map(|_| ())
 }
@@ -348,7 +351,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     if !how.run {
         if let Some(m) = module {
             let found = p.module(m).ok_or_else(|| format!("there is no module {m}"))?;
-            if matches!(found.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary) {
+            if !found.is_feature() && !found.is_asset_pack() && matches!(found.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary) {
                 if how.bundle { return Err(format!("{} is not an application and cannot build an app bundle", found.path)); }
                 let path = found.path.clone();
                 let v = pick_variant(&p, found, how)?;

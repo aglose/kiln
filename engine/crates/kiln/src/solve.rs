@@ -565,7 +565,7 @@ fn rules(p: &Project, module: Option<&Module>) -> Rules {
 /// Which applications there are to choose from.
 pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
 /// Which library modules there are to choose from.
-pub fn libraries(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
+pub fn libraries(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && !m.is_synthetic() && !m.is_feature() && !m.is_asset_pack()).map(|m| m.path.as_str()).collect() }
 
 /// Gets the files that this machine does not have yet; all of them at the same time, without reading what the repositories say about them.
 pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, store: &Store, offline: bool) -> Res<(usize, u64)> {

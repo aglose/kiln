@@ -138,7 +138,7 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
 fn choose_library(p: &Project, module: Option<&str>) -> Result<String, String> {
     if let Some(m) = module {
         let found = p.module(m).ok_or_else(|| format!("there is no module {m}"))?;
-        if !matches!(found.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) {
+        if !matches!(found.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) || found.is_feature() || found.is_asset_pack() {
             return Err(format!("{} is not a library; only androidLibrary and jvmLibrary modules can be published", found.path));
         }
         return Ok(found.path.clone());
