@@ -671,7 +671,9 @@ record AbiSplits {
   include: [String]?
   /// Processor architectures to exclude from the split set.
   exclude: [String]?
-  /// Also produce a universal APK containing all native libraries.
+  /// Add to the variant versionCode for the named APKs only. Unlisted ABIs use the base code.
+  versionCodeOffsets: [String: Int]?
+  /// Also produce a universal APK containing all native libraries allowed by abiFilters.
   universalApk: Bool = false
 }
 
@@ -787,6 +789,18 @@ extension Aidl with Feature for Android {
 /// `$(call import-module,prefab/name)` in an Android.mk.
 extension Prefab with Feature for Android {
   prefab {
+  }
+}
+
+/// Generate Kotlin interfaces from src/<set>/sqldelight with SQLDelight 2.4.1 and SQLite 3.18.
+extension SqlDelight with Feature for Android {
+  sqlDelight {
+    /// Generated database class name.
+    database: String
+    /// Package of the generated database class.
+    packageName: String
+    /// Check migration files during interface generation.
+    verifyMigrations: Bool = false
   }
 }
 

@@ -327,6 +327,9 @@ impl Compare<'_> {
                 self.line("splits abi enable", on(g_on), on(a.splits.abi.enable), "");
                 if g_on || a.splits.abi.enable {
                     self.sets("splits abi include", if g_on { texts(&g_abi["include"]) } else { vec![] }, a.splits.abi.abis(), |_, _| "");
+                    self.sets("splits abi versionCodeOffsets",
+                        g_abi["versionCodeOffsets"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={v}")).collect(),
+                        a.splits.abi.version_code_offsets.iter().map(|(k, v)| format!("{k}={v}")).collect(), |_, _| "");
                     self.line("splits abi universalApk", on(g_on && g_abi["universalApk"] == true), on(a.splits.abi.enable && a.splits.abi.universal_apk), "");
                 }
             }

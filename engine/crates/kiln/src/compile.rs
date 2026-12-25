@@ -124,6 +124,7 @@ impl Engine {
             remove(&d)?;
             self.look(&format!("{} kapt/classes", m.path), &d.join("classes"), &Msg::default())?;
         }
+        if m.features.sql_delight.is_none() { gone.push(("sqldelight", at.join("sqldelight"))); }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
             let roots = self.folders(m, "proto"); let files: Vec<PathBuf> = roots.iter().flat_map(|r| list(r, &|n| n.ends_with(".proto"))).collect(); let h = self.hashed(&files, |f| self.content(f))?; let (j, k) = (at.join("proto-java"), at.join("proto-kotlin"));

@@ -12,6 +12,7 @@ pub mod project;
 mod relations;
 pub mod schema;
 pub mod show;
+pub mod sqldelight;
 pub mod syntax;
 
 pub use project::{load, Project};

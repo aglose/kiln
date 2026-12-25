@@ -19,18 +19,12 @@ def diagnostics(messages):
     plugins = """Io_element_androidCommonPlugin Io_element_androidComposeApplicationPlugin
         Io_element_androidComposeLibraryPlugin Io_element_androidLibraryPlugin
         Io_element_androidRootPlugin Io_element_jvmLibraryPlugin
-        LicenseePlugin PaparazziPlugin SqlDelightPlugin"""
+        LicenseePlugin PaparazziPlugin"""
     expected = set(plugins.split())
     expected.update({
         "- :app: Kiln cannot verify Gradle's task :app:copyFdroidDebugLicenseeReportToAssets wired to :app:mergeFdroidDebugAssets",
         "- :app: Kiln cannot verify Gradle's task :app:licenseeAndroidFdroidDebug wired to :app:copyFdroidDebugLicenseeReportToAssets",
-        "- :app: ABI splits use unsupported options: per-ABI versionCode",
     })
-    for module, database in [("cachestore", "Cache"), ("push", "Push"), ("session-storage", "Session")]:
-        path = f":libraries:{module}:impl"
-        expected.add(f"- :app: Kiln cannot verify Gradle's task {path}:generateDebug{database}DatabaseInterface wired to {path}:compileDebugKotlin")
-        expected.add(f"- {path}: Gradle adds a source or generated directory that Kiln does not supply: libraries/{module}/impl/build/generated/sqldelight/code/{database}Database/debug")
-
     if not messages or messages[0] != "Kiln would build something else than Gradle here:":
         raise AssertionError("Comparison did not run\n" + "\n".join(messages[:12])[:2400])
     if not messages[-1].startswith("Say it in the build files"):
@@ -69,6 +63,13 @@ def compare(root, messages):
     assert app["android"]["declaredVersionCode"] == 20261203
     assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 202612030
     assert "versionCode 202612030" in app_xdl
+    offsets = {"arm64-v8a": 2, "armeabi-v7a": 1, "x86": 3, "x86_64": 4}
+    assert app["android"]["splits"]["abi"] == {
+        "enable": True, "include": sorted(offsets), "universalApk": True, "versionCodeOffsets": offsets,
+    }
+    assert "abiSplitUnsupported" not in app["effective"]
+    assert sorted(app["effective"]["abiFilters"]) == sorted(offsets)
+    assert 'versionCodeOffsets ["arm64-v8a": 2, "armeabi-v7a": 1, "x86": 3, "x86_64": 4]' in app_xdl
     assert '"string/app_name": "Element X dbg"' in app_xdl
     assert '"string/login_redirect_scheme": "io.element.android.debug"' in app_xdl
     assert 'OAUTH_CLIENT_URI_PATH: "apps/android"' in (root / "libraries/matrix/api/kiln.xdl").read_text()
@@ -87,6 +88,18 @@ def compare(root, messages):
     lock = (root / "kiln.lock").read_text()
     if app["agp"] != "9.5.3" or 'androidPlugin "9.5.3"' not in (root / "kiln.xdl").read_text():
         raise AssertionError("Element X did not import the 9.5.3 Android plugin profile")
+    assert "[tool sqldelight]\n" in lock and "app.cash.sqldelight:compiler-env:2.4.1" in lock
+    for module, database in [("cachestore", "Cache"), ("push", "Push"), ("session-storage", "Session")]:
+        path = f":libraries:{module}:impl"
+        library = next(m for m in modules if m["path"] == path)
+        sql = library["sqlDelight"]
+        assert sql["database"] == f"{database}Database" and sql["verifyMigrations"] is True
+        assert sql["packageName"] == library["android"]["namespace"]
+        assert f"task {path}:generateDebug{database}DatabaseInterface wired to {path}:compileDebugKotlin" in app["extraWork"]
+        folder = root / "libraries" / module / "impl"
+        assert str(folder / f"build/generated/sqldelight/code/{database}Database/debug") in library["variantSources"]["kotlin"]
+        xdl = (folder / "kiln.xdl").read_text()
+        assert f'database "{database}Database"' in xdl and "verifyMigrations true" in xdl
     # The Matrix SDK comes from an Ivy release folder without a Maven POM.
     # Check the actual Gradle AAR and the locked file against the pinned bytes.
     sdk = "org.matrix.rustcomponents:sdk-android:26.12.20-nightly"
@@ -116,7 +129,7 @@ def compare(root, messages):
             raise AssertionError(f"{field} order differs from Gradle")
     if "last import did not pass" not in refused(root, "build", "--locked", "--offline")[0]:
         raise AssertionError("The import refusal did not block the build")
-    print("270 modules, 465 ordered runtime entries, 18 known diagnostics, build blocked")
+    print("270 modules, 465 ordered runtime entries, 10 known diagnostics, build blocked")
 
 
 def check(root):

@@ -88,6 +88,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         }
         if p == "com.android.build.gradle.AndroidKaptPlugin" { return true; }
         if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin") { return true; }
+        if p == "app.cash.sqldelight.gradle.SqlDelightPlugin" && crate::sqldelight::model(m).is_some() { return true; }
         PLUGINS.iter().any(|x| x.0 == name)
     };
     list(m, "plugins").filter_map(Json::as_str).filter(|p| !known(p)).map(class).collect()
@@ -610,6 +611,7 @@ impl Names<'_> {
         let mut conventions = BTreeSet::new();
         for p in list(m, "plugins").filter_map(Json::as_str) {
             let class = p.trim_end_matches("_Decorated").rsplit('.').next().unwrap_or(p);
+            if p == crate::sqldelight::PLUGIN && crate::sqldelight::model(m).is_some() { continue; }
             if !p.contains('.') {
                 conventions.insert(class.to_string());
             } else if !p.starts_with("org.gradle.") && !p.starts_with("com.android.") {
@@ -1052,6 +1054,11 @@ impl Names<'_> {
                 f.push(Fact::one(path, quote(v)));
             }
         }
+        if let Some(sql) = crate::sqldelight::model(m) {
+            f.push(Fact::one("sqlDelight.database", quote(&sql.database)));
+            f.push(Fact::one("sqlDelight.packageName", quote(&sql.package_name)));
+            if sql.verify_migrations { f.push(Fact::one("sqlDelight.verifyMigrations", "true")); }
+        }
         if features.contains("protobuf") {
             match protoc {
                 Some(p) => f.push(Fact::one("protobuf.protoc", p)),
@@ -1102,6 +1109,11 @@ impl Names<'_> {
                 } else if abis != crate::project::DEFAULT_SPLIT_ABIS {
                     for abi in abis {
                         f.push(Fact::of("splits.abi.include", quote(abi)));
+                    }
+                }
+                for (abi, offset) in abi_split["versionCodeOffsets"].as_object().into_iter().flatten() {
+                    if let Some(n) = offset.as_i64() {
+                        f.push(Fact::one(format!("splits.abi.versionCodeOffsets[{}]", quote(abi)), n.to_string()));
                     }
                 }
                 if abi_split["universalApk"] == true {
@@ -1434,7 +1446,7 @@ mod tests {
                     "versionCode": 1, "versionName": "1.0", "desugar": false, "features": {},
                     "flavors": [], "buildTypes": [{"name": "debug", "debuggable": true, "minify": false, "coverage": false}],
                     "packaging": {"excludes": [], "pickFirsts": [], "merges": [], "generateLocaleConfig": true},
-                    "splits": {"abi": {"enable": true, "include": ["arm64-v8a", "x86_64"], "universalApk": true}, "density": false}
+                    "splits": {"abi": {"enable": true, "include": ["arm64-v8a", "x86_64"], "universalApk": true, "versionCodeOffsets": {"arm64-v8a": 2}}, "density": false}
                 },
                 "effective": {"splits": ["abi"], "localeConfig": true},
                 "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}}
@@ -1449,8 +1461,9 @@ mod tests {
         assert!(a.splits.abi.enable);
         assert!(a.splits.abi.universal_apk);
         assert_eq!(a.splits.abi.abis(), ["arm64-v8a", "x86_64"]);
+        assert_eq!(a.splits.abi.version_code_offsets["arm64-v8a"], 2);
         let diffs: Vec<_> = compare(&model, &p).into_iter()
-            .filter(|l| matches!(l.what.as_str(), "generateLocaleConfig" | "splits abi enable" | "splits abi include" | "splits abi universalApk") && !l.same())
+            .filter(|l| matches!(l.what.as_str(), "generateLocaleConfig" | "splits abi enable" | "splits abi include" | "splits abi universalApk" | "splits abi versionCodeOffsets") && !l.same())
             .collect();
         assert!(diffs.is_empty(), "{diffs:#?}");
     }

@@ -294,6 +294,7 @@ The first build ever is long because every library is converted to dex once. Tha
 | R classes, BuildConfig, small generated resources | Rust |
 | Manifest | Google's manifest merger, in the JVM |
 | Protobuf | protoc |
+| SQLDelight interfaces | SQLDelight 2.4.1 in an isolated JVM before KSP and Kotlin |
 | KSP | KSP 2, in the JVM |
 | Kotlin | Kotlin's Build Tools API, in the JVM, incremental |
 | Java | javac, in the JVM |
@@ -306,6 +307,29 @@ The first build ever is long because every library is converted to dex once. Tha
 | Package and sign | Rust; unchanged entries keep their compressed bytes |
 
 A library's dex depends on more than its jar: the class changes, the libraries it is desugared against, `minSdk`, the desugaring settings and D8's version are all part of its key.
+
+### SQLDelight interfaces
+
+An Android module can declare `sqlDelight { database "Catalog", packageName "ex.db", verifyMigrations true }`. Kiln pins the compiler and SQLite 3.18 dialect in the lock. It reads `.sq` and `.sqm` files from `src/<set>/sqldelight` and regenerates the Kotlin sources when the inputs change or an output goes missing. Keep the runtime dependency in the module. The separate Gradle tasks for schema snapshots and migration tests remain outside the build.
+
+Import checks one database with the standard Android source folders, output directory, generator action, options and compiler JARs. It reports custom generators, database dependencies, flavored modules and other dialects as gaps.
+
+### ABI split versions
+
+With `versionCode 100`, the following configuration gives the universal APK code 100, the arm64 APK code 102 and the x86_64 APK code 104.
+
+```
+splits {
+  abi {
+    enable true
+    include ["arm64-v8a", "x86_64"]
+    universalApk true
+    versionCodeOffsets ["arm64-v8a": 2, "x86_64": 4]
+  }
+}
+```
+
+The base code stays in BuildConfig and the app bundle. Kiln applies positive offsets to the linked APK manifest before signing. Unlisted splits use the base code. Import checks that all enabled variants use the same offsets. With a universal APK, `abiFilters` may select exactly the split ABIs. Other combinations remain blocked.
 
 ## Release builds
 

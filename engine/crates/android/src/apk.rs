@@ -57,6 +57,60 @@ pub fn linked_resources(path: &Path) -> Result<Vec<Entry>> {
     Ok(entries.map(|(i, e)| Entry { name: e.name.clone(), source: Source::Zip(zip.clone(), i), stored: e.method == STORED }).collect())
 }
 
+/// Change only the typed android:versionCode of the root element, after
+/// resource shrinking and before compression and signing. AAPT2 does not
+/// keep a raw string for this integer. Reject other encodings.
+pub fn split_version_code(xml: &mut [u8], base: i32, code: i32) -> Result<()> {
+    let at = version_code_position(xml).ok_or_else(|| Error::new("cannot locate integer android:versionCode in linked AndroidManifest.xml"))?;
+    if xml[at..at + 4] != base.to_le_bytes() {
+        return Err(Error::new("linked AndroidManifest.xml versionCode differs from the variant"));
+    }
+    xml[at..at + 4].copy_from_slice(&code.to_le_bytes());
+    Ok(())
+}
+
+// Android ResXMLTree, with attribute names identified by the resource map
+// (string pool indexes and attribute order can change between builds).
+fn version_code_position(xml: &[u8]) -> Option<usize> {
+    fn short(b: &[u8], i: usize) -> Option<usize> {
+        Some(u16::from_le_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize)
+    }
+    fn word(b: &[u8], i: usize) -> Option<usize> {
+        Some(u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize)
+    }
+    if short(xml, 0)? != 3 || short(xml, 2)? != 8 || word(xml, 4)? != xml.len() { return None; }
+    let mut pos = 8;
+    let mut ids = None;
+    while pos < xml.len() {
+        let header = short(xml, pos + 2)?;
+        let size = word(xml, pos + 4)?;
+        if header < 8 || size < header { return None; }
+        let body = xml.get(pos + header..pos + size)?;
+        match short(xml, pos)? {
+            0x0180 if ids.is_none() => ids = Some(body), // RES_XML_RESOURCE_MAP_TYPE
+            0x0102 => { // RES_XML_START_ELEMENT_TYPE
+                let ids = ids?;
+                let start = short(body, 8)?;
+                let count = short(body, 12)?;
+                if header != 16 || start != 20 || short(body, 10)? != 20 { return None; }
+                let attrs = body.get(start..start + count * 20)?;
+                let mut found = None;
+                for (i, attr) in attrs.chunks_exact(20).enumerate() {
+                    let name = word(attr, 4)?;
+                    if word(ids, name.checked_mul(4)?) != Some(0x0101021b) { continue; }
+                    if found.is_some() || word(attr, 8)? != 0xffffffff || attr[12..16] != [8, 0, 0, 0x10] { return None; }
+                    found = Some(pos + header + start + i * 20 + 16);
+                }
+                return found;
+            }
+            0x0001 | 0x0100 => {} // string pool, start namespace
+            _ => return None,
+        }
+        pos += size;
+    }
+    None
+}
+
 /// The dex files of some folders as classes.dex, classes2.dex, … in the order of the folders and, within one,
 /// of their numbers. They are numbered anew, because Android stops loading at the first number that is missing.
 pub fn dex_files(dirs: &[PathBuf], stored: bool) -> Result<Vec<Entry>> {
@@ -648,6 +702,31 @@ impl Drop for StopOnDrop<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_code_requires_the_linked_root_integer_and_expected_base() {
+        // ResXMLTree, resource map, start element, one integer attribute.
+        let mut xml = vec![
+            3,0,8,0,76,0,0,0,
+            128,1,8,0,12,0,0,0,27,2,1,1,
+            2,1,16,0,56,0,0,0,1,0,0,0,255,255,255,255,
+            255,255,255,255,3,0,0,0,20,0,20,0,1,0,0,0,0,0,0,0,
+            2,0,0,0,0,0,0,0,255,255,255,255,8,0,0,16,7,0,0,0,
+        ];
+        for n in 0..xml.len() {
+            assert!(split_version_code(&mut xml[..n], 7, 9).is_err());
+        }
+        for i in [4, 12, 16, 24, 44, 46, 48, 60, 64, 71] {
+            let mut bad = xml.clone();
+            bad[i] ^= 1;
+            assert!(split_version_code(&mut bad, 7, 9).is_err(), "byte {i}");
+        }
+        assert!(split_version_code(&mut xml, 8, 9).is_err());
+        let mut expected = xml.clone();
+        expected[72..].copy_from_slice(&202612034_i32.to_le_bytes());
+        split_version_code(&mut xml, 7, 202612034).unwrap();
+        assert_eq!(xml, expected);
+    }
 
     #[test]
     fn split_apks_align_sign_and_reuse_state_deterministically() {

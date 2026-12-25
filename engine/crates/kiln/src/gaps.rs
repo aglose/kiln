@@ -127,6 +127,15 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
     let has_app = p.modules.iter().any(|m| m.kind == ModuleKind::AndroidApplication);
+    // Traversal records a prerequisite on the first module that reached it.
+    // Only cover the exact compile edge of a verified, matching generator.
+    let generators: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
+        let path = x["path"].as_str()?;
+        let sql = kiln_xdl::sqldelight::model(x)?;
+        if p.module(path)?.features.sql_delight.as_ref()? != &sql { return None; }
+        let v = kiln_xdl::project::upper(x["variant"].as_str()?);
+        Some(format!("task {path}:generate{v}{}Interface wired to {path}:compile{v}Kotlin", sql.database))
+    }).collect();
     let mut checked_agp = false;
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or("");
@@ -134,7 +143,13 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
             for u in unknown_plugins(x, &mut advice) { plugins.entry(u).or_default().push(path); }
         }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
-        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l); out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
+        let mut l = vec![];
+        for work in words(&x["extraWork"]) {
+            if !generators.contains(work) { l.push(format!("Kiln cannot verify Gradle's {work}")); }
+        }
+        settings(x, m, p, root, &mut jars, &mut l);
+        module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l);
+        out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
         let agp_owner = if has_app { m.kind == ModuleKind::AndroidApplication } else { m.android.is_some() && !checked_agp };
         if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && agp_owner) {
@@ -246,6 +261,10 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
                         .any(|(name, path)| *name == k && crate::files::plain(&base.join(path)) == crate::files::plain(d))
             }) { continue; }
             if generated(x, m, &base, d) || k == "assets" && asset_dirs.contains(&files::plain(d)) { continue; }
+            if kind == "kotlin" && m.features.sql_delight.as_ref().is_some_and(|sql| {
+                x["variant"].as_str().is_some_and(|v| d == base.join("build/generated/sqldelight/code").join(&sql.database).join(v))
+                    && kiln_xdl::sqldelight::model(x).as_ref() == Some(sql)
+            }) { continue; }
             odd.insert(dir.to_string());
         }
     }
@@ -326,6 +345,9 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
+    if k.splits.abi.enable && !k.splits.abi.accepts_filters(&k.abis_for(&v)) {
+        out.push("ABI splits cannot reproduce this variant's abiFilters".into());
+    }
     if e["abiFilters"].is_array() && words(&e["abiFilters"]).into_iter().collect::<BTreeSet<_>>()
         != k.abis_for(&v).iter().map(String::as_str).collect() {
         out.push("abiFilters differ for this variant".into());
@@ -484,8 +506,8 @@ impl CompilerJars<'_> {
 /// Only report names. Arguments, properties, aliases and placeholder values can be private.
 fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJars, out: &mut Vec<String>) {
     let (a, tasks, run) = (&x["android"], &x["tasks"], &x["testRun"]);
-    for work in words(&x["extraWork"]) {
-        out.push(format!("Kiln cannot verify Gradle's {work}"));
+    if kiln_xdl::sqldelight::model(x) != m.features.sql_delight {
+        out.push("SQLDelight interface generation differs from Gradle".into());
     }
     let mut different = BTreeSet::new();
     if x["kind"].is_string() {

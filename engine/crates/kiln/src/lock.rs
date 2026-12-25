@@ -169,6 +169,10 @@ impl Lock {
             if all.iter().any(|(n, may)| n.contains('{') && !may) || *tool == "transform" && !v.iter().any(|x| x.0 == "{hilt}" || x.0 == "{perf}") { continue; } want.push((tool.to_string(), all.into_iter().map(|x| x.0).filter(|n| !n.contains('{')).collect()));
         }
         if let Some(x) = p.modules.iter().find_map(|m| m.features.protobuf.as_ref()) { let l = &x.protoc; let ver = l.version.as_ref().ok_or_else(|| format!("protoc ({}:{}) needs a version", l.group, l.name))?; want.push(("protoc".into(), PROTOC.iter().map(|o| format!("{}:{}:{ver}:{o}@exe", l.group, l.name)).collect())); }
+        let sql = p.modules.iter().any(|m| m.features.sql_delight.is_some());
+        if sql {
+            want.push(("sqldelight".into(), kiln_xdl::sqldelight::tools().map(|(name, _)| name.to_string()).collect()));
+        }
         let new: BTreeSet<&String> = want.iter().flat_map(|w| &w.1).filter(|n| !self.libraries.contains_key(n.split('@').next().unwrap())).collect(); let got = Mutex::new(vec![]);
         kiln_resolve::net::spread(new.into_iter().collect(), 24, |n, _| {
             let (name, ext) = n.split_once('@').unwrap_or((n, "jar")); let q: Vec<&str> = name.split(':').collect(); let file = q.get(3).map_or(format!("{}-{}.{ext}", q[1], q[2]), |c| format!("{}-{}-{c}.{ext}", q[1], q[2])); let id: Id = (q[0].into(), q[1].into());
@@ -184,6 +188,13 @@ impl Lock {
         }
         let needed: BTreeSet<&str> = want.iter().flat_map(|(_, l)| l.iter().map(|n| n.split('@').next().unwrap())).collect();
         for (n, e) in fetched { if needed.contains(n.as_str()) { self.libraries.insert(n, vec![e]); } }
+        if sql {
+            for (name, sum) in kiln_xdl::sqldelight::tools() {
+                if !self.libraries.get(name).is_some_and(|files| files.len() == 1 && files[0].sum == sum) {
+                    return Err(format!("SQLDelight requires the pinned JAR for {name}"));
+                }
+            }
+        }
         for (t, l) in want { let l: Vec<String> = l.into_iter().map(|n| n.split('@').next().unwrap().to_string()).filter(|n| self.libraries.contains_key(n)).collect(); if l.is_empty() { return Err(format!("no repository has {t}")); } self.lists.insert(format!("tool {t}"), l); }
         if has_android {
             let (version, binaries) = aapt2(p.android_plugin);
@@ -318,6 +329,7 @@ fn declared(m: &Module) -> String {
     let locked_helpers: Vec<_> = m.testing.helpers.iter().filter(|h| !matches!(h, kiln_xdl::project::On::File(_))).collect();
     if !locked_helpers.is_empty() { l.push(format!("helpers {locked_helpers:?}")); }
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
+    if m.features.sql_delight.is_some() { l.push("sqldelight 2.4.1".into()); }
     let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
 }
 

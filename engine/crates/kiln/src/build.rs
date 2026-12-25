@@ -59,6 +59,10 @@ impl Engine {
                 p.add(self, n(a, "assets"), [], 0.05, 5, move || self.generated_assets(m));
             }
             if m.features.view_binding.is_some() && !m.is_synthetic() { let need: Vec<String> = [n(a, "generate"), n(a, "resources")].into_iter().chain(uses.iter().flat_map(|x| [n(x, "resources"), n(x, "binding")])).collect(); p.add(self, n(a, "binding"), need, 0.05, 5, move || self.binding(m)); wait.push(n(a, "binding")); }
+            if m.features.sql_delight.is_some() && !m.is_synthetic() {
+                p.add(self, n(a, "sqldelight"), [], 1.0, 450, move || self.sql_delight(m));
+                wait.push(n(a, "sqldelight"));
+            }
             if m.features.aidl && !m.is_synthetic() { p.add(self, n(a, "aidl"), [], 0.1, 20, move || self.aidl(m)); wait.push(n(a, "aidl")); }
             if m.features.native_code.is_some() && !m.is_synthetic() { p.add(self, n(a, "native"), [], 5.0, 400, move || self.native(m)); }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.

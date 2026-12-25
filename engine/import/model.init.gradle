@@ -483,18 +483,16 @@ def filteredConstants = { fields, literals ->
   } } ?: [:]
 }
 
-// Kiln makes one APK. When Gradle also emits ABI splits, its universal
-// output may have a different code from defaultConfig. Only use a single
-// module-wide code if every enabled variant has exactly one such APK and
-// they all agree. Keep reporting the unsupported split outputs separately.
+// The universal output supplies the base code, including BuildConfig.
+// Promote an override to the module only if every enabled variant agrees.
 def universalCode = { p, m ->
   if (m.effective?.splits != ["abi"] || m.android.flavors.any { it.versionCode != null }) return null
   def code = m.effective.versionCode
   if (!code || code == m.android.versionCode || code < 1) return null
   def variants = applicationOutputs[p.buildTreePath]
   if (!variants?.containsKey(m.variant)) return null
-  if (!variants.values().every { outputs ->
-    def universal = outputs.findAll { it.enabled.get() && it.filters.empty }
+  if (!variants.values().every { variant ->
+    def universal = variant.outputs.findAll { it.enabled.get() && it.filters.empty }
     universal.size() == 1 && universal[0].outputType.name() == "UNIVERSAL" && universal[0].versionCode.get() == code
   }) return null
   if (m.android.features.buildConfig) {
@@ -578,6 +576,90 @@ def kaptModel = { p, m, v, tests ->
   }
   m.kaptOptions = options
   m.unsupportedKapt = unsupported.toList().sort()
+}
+
+// The XDL offsets apply to every variant. Read the final providers, checking
+// the full set of outputs before promoting any of them to module settings.
+def splitVersions = { p, m ->
+  def variants = applicationOutputs[p.buildTreePath]
+  if (!variants?.containsKey(m.variant)) return ["unverified split outputs"]
+  def abi = m.android.splits.abi
+  def unsupported = [] as Set
+  def common = null
+  variants.each { name, variant ->
+    def codes = [:]
+    def names = [] as Set
+    def universal = []
+    variant.outputs.each { o ->
+      if (!o.enabled.get()) unsupported << "disabled split output"
+      def filters = o.filters.toList()
+      def code = o.versionCode.orNull
+      names << o.versionName.orNull
+      if (filters.empty && o.outputType.name() == "UNIVERSAL") {
+        universal << code
+      } else if (filters.size() == 1 && filters[0].filterType.name() == "ABI") {
+        def id = filters[0].identifier
+        if (codes.containsKey(id)) unsupported << "duplicate ABI split"
+        codes[id] = code
+      } else {
+        unsupported << "non-ABI split filter"
+      }
+    }
+    if (names.size() != 1 || (name == m.variant && !names.contains(m.effective.versionName))) unsupported << "per-ABI versionName"
+    if (universal.size() != (abi.universalApk ? 1 : 0) || codes.keySet() != abi.include.toSet()) unsupported << "unexpected split outputs"
+    def flavorCode = variant.flavors.collect { flavor -> m.android.flavors.find { it.name == flavor }?.versionCode }.find { it != null }
+    def base = flavorCode != null ? flavorCode : m.android.versionCode
+    if (universal && universal[0] != base) unsupported << "variant-dependent universal versionCode"
+    if (name == m.variant && base != m.effective.versionCode) unsupported << "per-ABI versionCode"
+    def offsets = [:]
+    codes.each { id, code ->
+      if (code != base) {
+        if (base == null || base < 1 || code == null || code < base) unsupported << "per-ABI versionCode"
+        else offsets[id] = code - base
+      }
+    }
+    if (common != null && common != offsets) unsupported << "variant-dependent per-ABI versionCode"
+    common = offsets
+  }
+  if (unsupported.isEmpty() && common) abi.versionCodeOffsets = common.sort()
+  unsupported.toList().sort()
+}
+
+// Inspect only the standard Android Kotlin interface generator. Do not execute
+// user actions or read existing generated files. The importer also checks the
+// plugin and compiler fingerprints against the toolchain it can reproduce.
+def sqlDelight = { p, m ->
+  def plugin = p.plugins.findPlugin("app.cash.sqldelight")
+  if (!plugin || m.android.flavors || p.path == ":") return null
+  def dbs = p.extensions.getByName("sqldelight").databases
+  if (dbs.size() != 1) return null
+  def db = dbs.first().name
+  def variant = cap(m.variant)
+  def t = p.tasks.getByName("generate${variant}${db}Interface")
+  def compile = p.tasks.getByName("compile${variant}Kotlin")
+  if (t.class.name != "app.cash.sqldelight.gradle.SqlDelightTask_Decorated" ||
+      !compile.taskDependencies.getDependencies(compile).contains(t) || !t.enabled ||
+      t.onlyIf.specs*.description != ["Task is enabled"] || t.actions*.displayName != ["Execute generateSqlDelightFiles"] ||
+      t.actions[0].class.name != "org.gradle.api.internal.project.taskfactory.StandardTaskAction" ||
+      !t.taskDependencies.getDependencies(t).empty || !t.finalizedBy.getDependencies(t).empty) return null
+  def o = t.options.get()
+  def unit = t.compilationUnit.get()
+  def dest = p.file("build/generated/sqldelight/code/${db}/${m.variant}")
+  if (o.className != db || o.dependencies || o.deriveSchemaFromMigrations || o.treatNullAsUnknownForEquality ||
+      o.generateAsync || !o.expandSelectStar || o.codegenExcludedColumns || t.projectName.get() != p.name ||
+      unit.name != m.variant || unit.outputDirectoryFile != dest || t.outputDirectory.get().asFile != dest ||
+      !m.variantSources.kotlin.contains(dest.path)) return null
+  def dirs = ["main", m.variant].collect { p.file("src/$it/sqldelight") }
+  if (unit.sourceFolders.any { it.dependency } || unit.sourceFolders*.folder != dirs ||
+      t.includes != ["**/*.sq", "**/*.sqm"].toSet() || t.excludes ||
+      t.source.files != dirs.collectMany { p.fileTree(it).matching { include "**/*.sq", "**/*.sqm" }.files }.toSet()) return null
+  def digest = { file -> java.security.MessageDigest.getInstance("SHA-256").digest(file.bytes).encodeHex().toString() }
+  def jar = { cls -> new File(cls.protectionDomain.codeSource.location.toURI()) }
+  def pluginJar = jar(plugin.class)
+  if (jar(t.class) != pluginJar) return null
+  [database: db, packageName: o.packageName, verifyMigrations: t.verifyMigrations.get(),
+   plugin: digest(pluginJar), core: digest(jar(t.class.classLoader.loadClass("app.cash.sqldelight.core.SqlDelightDatabaseOptions"))),
+   classpath: t.classpath.files.collect(digest)]
 }
 
 def describe = { p ->
@@ -692,23 +774,9 @@ def describe = { p ->
         m.android.versionCode = code
       }
       if (m.android.splits?.abi?.enable == true) {
-        def outs = applicationOutputs[p.buildTreePath]?.get(v)
-        if (outs != null) {
-          def unsupported = [] as Set
-          outs.each { o ->
-            def enabled = attempt { o.enabled.get() }
-            if (enabled == false) unsupported << "disabled split output"
-            def filters = attempt { o.filters } ?: []
-            if (filters.any { fl -> attempt { fl.filterType.name() } != "ABI" }) unsupported << "non-ABI split filter"
-            if (enabled != false) {
-              def oc = attempt { o.versionCode.get() }
-              if (oc != null && m.effective?.versionCode != null && oc != m.effective.versionCode) unsupported << "per-ABI versionCode"
-              def on = attempt { o.versionName.get() }
-              if (on != null && m.effective?.versionName != null && on != m.effective.versionName) unsupported << "per-ABI versionName"
-            }
-          }
-          if (!unsupported.empty) m.effective.abiSplitUnsupported = unsupported.toList().sort()
-        }
+        def unsupported = attempt { splitVersions(p, m) }
+        if (unsupported == null) unsupported = ["unverified split outputs"]
+        if (unsupported) m.effective.abiSplitUnsupported = unsupported
       }
       if (m.effective?.localeConfig == true) {
         def resDirs = []
@@ -794,6 +862,10 @@ def describe = { p ->
     }
     if (a) m.testManifests = classpath(p, "${u}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
   }
+  if (a && p.plugins.hasPlugin("app.cash.sqldelight")) {
+    def sql = attempt { sqlDelight(p, m) }
+    if (sql) m.sqlDelight = sql
+  }
   m.tasks = tasksOf(p, v)
   kaptModel(p, m, a ? v : "", m.testCompile != null)
   m.extraWork = workByModule.getOrDefault(p.buildTreePath, ["unverified task wiring for ${p.buildTreePath}".toString()])
@@ -833,7 +905,7 @@ if (gradle.parent == null) {
         def components = p.extensions.findByName("androidComponents")
         if (components != null) components.onVariants(components.selector().all()) { v ->
           variantSources[p.buildTreePath + ":" + v.name] = v.sources
-          if (id == "com.android.application") applicationOutputs.computeIfAbsent(p.buildTreePath, { [:] })[v.name] = v.outputs
+          if (id == "com.android.application") applicationOutputs.computeIfAbsent(p.buildTreePath, { [:] })[v.name] = [outputs: v.outputs, flavors: v.productFlavors*.second]
         }
       }
     }
