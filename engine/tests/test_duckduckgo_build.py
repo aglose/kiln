@@ -117,6 +117,14 @@ class MultiModuleTests(unittest.TestCase):
             [":settings-api:testDebugUnitTest", ":lint-rules:test"],
         )
 
+    def test_gradle_reference_runs_every_test_without_cache_or_predictive_selection(self):
+        args = fixture.gradle_reference_args([(":cookies-store", "cookies/cookies-store", 7, "testDebugUnitTest"),
+                                              (":lint-rules", "lint-rules", 10, "test")])
+        self.assertIn("--no-build-cache", args)
+        self.assertIn("-Dpts.enabled=false", args)
+        # Every test task is followed by its own --rerun option.
+        self.assertEqual(args[-4:], [":cookies-store:testDebugUnitTest", "--rerun", ":lint-rules:test", "--rerun"])
+
     def test_compare_test_suite_supports_android_and_pure_jvm_modules_with_warm_reuse(self):
         targets = (
             (":settings-api", "settings/settings-api", 2, "testDebugUnitTest"),

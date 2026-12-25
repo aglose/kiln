@@ -45,6 +45,19 @@ def gradle_test_tasks(targets):
     return [f"{module}:{task}" for module, _directory, _count, task in targets]
 
 
+def gradle_reference_args(targets):
+    """Gradle arguments that make the reference run execute every unit test.
+
+    DuckDuckGo enables Develocity Predictive Test Selection by default and pulls from its
+    anonymously readable remote build cache, so `testDebugUnitTest` can be restored FROM-CACHE
+    with a subset of the tests. Turn both off and force the test tasks to run.
+    """
+    args = ["--no-build-cache", "-Dpts.enabled=false"]
+    for task in gradle_test_tasks(targets):
+        args += [task, "--rerun"]
+    return args
+
+
 def gradle_results_dir(root, directory, task="testDebugUnitTest"):
     """Locate Gradle's JUnit XML output directory for a unit test task."""
     return root / directory / "build/test-results" / task
@@ -106,10 +119,10 @@ def migrate(root, patches, targets=None):
         paths.append(str(path))
     if targets is None:
         targets = (*COMMON_TEST_MODULES, *INTERNAL_TEST_MODULES) if patches else COMMON_TEST_MODULES
-    tests = gradle_test_tasks(targets)
     subprocess.run(["./gradlew", "--no-configuration-cache", "--no-scan", "--quiet",
                     "-Pconfig_patches=" + ",".join(paths),
-                    ":privacy-config-internal:copyConfigPatches", *tests], cwd=root, check=True)
+                    ":privacy-config-internal:copyConfigPatches", *gradle_reference_args(targets)],
+                   cwd=root, check=True)
     snapshot(root / MODULE, patches)
     if patches:
         # The importer keeps dynamically computed strings out of XDL.
