@@ -80,7 +80,10 @@ impl Engine {
         self.compile_steps(&mut p, &all, &used)?;
         let every = |k: &'static str| -> Vec<String> { all.iter().map(|m| n(&m.path, k)).collect() }; let a = app.path.as_str();
         p.add(self, n(a, "manifest"), every("manifest"), 0.5, 50, move || self.manifest(app));
-        p.add(self, n(a, "link"), every("resources").into_iter().chain([n(a, "manifest")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(app)); if !small { p.add(self, n(a, "R dex"), [n(a, "link")], 0.5, 200, move || self.r_dex(app)); }
+        if self.has_locale_config(app) {
+            p.add(self, n(a, "locale config"), every("resources").into_iter().chain(libs.iter().map(|l| n(l, "res"))), 0.1, 20, move || self.locale_config(app));
+        }
+        p.add(self, n(a, "link"), every("resources").into_iter().chain([n(a, "manifest"), n(a, "locale config")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(app)); if !small { p.add(self, n(a, "R dex"), [n(a, "link")], 0.5, 200, move || self.r_dex(app)); }
         if app.features.hilt.is_some() { p.add(self, n(a, "hilt"), every("kotlin").into_iter().chain(every("javac")), 3.0, 600, move || self.hilt(app)); }
         if !small { for m in all.iter().copied().filter(|m| used.contains(m.path.as_str()) || m.path == app.path) {
             let mut below = self.closure(&[m])?; below.pop(); p.add(self, n(&m.path, "dex"), [n(&m.path, "kotlin"), n(&m.path, "javac")].into_iter().chain((m.path == app.path).then(|| n(a, "hilt"))), 0.4, 250, move || self.dex(app, m, &below));
@@ -98,7 +101,7 @@ impl Engine {
             }
             if !self.debuggable(app) { p.add(self, n(a, "profile"), [n(a, "library dex")], 1.0, 300, move || self.profile(app)); }
         }
-        if bundle && !self.shrinks(app)? { p.add(self, n(a, "bundle resources"), every("resources").into_iter().chain([n(a, "manifest")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.bundle_resources(app)); }
+        if bundle && !self.shrinks(app)? { p.add(self, n(a, "bundle resources"), every("resources").into_iter().chain([n(a, "manifest"), n(a, "locale config")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.bundle_resources(app)); }
         let before: Vec<String> = p.steps.iter().map(|s| s.name.clone()).collect(); p.add(self, n(a, if bundle { "bundle" } else { "apk" }), before, 0.5, 100, move || self.pack(app, bundle));
 
         let limits = Limits { at_once: self.threads, memory: 2600 }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();

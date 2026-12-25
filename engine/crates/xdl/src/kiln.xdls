@@ -556,6 +556,10 @@ record Packaging {
   noCompress: [String]?
   /// Resource configurations to keep, as understood by aapt2 -c.
   locales: [String]?
+  /// Generate an Android 13+ per-app locale configuration from packaged resource locales.
+  generateLocaleConfig: Bool = false
+  /// Default BCP-47 locale for `generateLocaleConfig`, when not set in `res/resources.properties`.
+  defaultLocale: String?
   /// Java resources, such as those in `META-INF`.
   resources: PackagedFiles?
   /// The files `*.so`.
@@ -602,6 +606,8 @@ root AndroidApplication with Android & Module {
     debugKeystore: String?
     /// Rules common to all variants, before flavor and build type rules.
     keepRules: [KeepRules]?
+    /// Separate APKs produced by `kiln build`, such as per-ABI splits.
+    splits: Splits?
     /// The name of the app on the device and in the Play Store.
     applicationId: String
     /// The number that must grow with each release.
@@ -609,6 +615,24 @@ root AndroidApplication with Android & Module {
     /// The version that people see.
     versionName: Text?
   }
+}
+
+/// Separate APKs produced by `kiln build`.
+record Splits {
+  /// Separate APKs by processor architecture.
+  abi: AbiSplits?
+}
+
+/// Configuration for per-ABI APK splits.
+record AbiSplits {
+  /// Produce separate APKs per processor architecture.
+  enable: Bool = false
+  /// Processor architectures to include. When empty, defaults to `arm64-v8a`, `armeabi-v7a`, `x86` and `x86_64`.
+  include: [String]?
+  /// Processor architectures to exclude from the split set.
+  exclude: [String]?
+  /// Also produce a universal APK containing all native libraries.
+  universalApk: Bool = false
 }
 
 /// Code and resources that apps and other libraries use.

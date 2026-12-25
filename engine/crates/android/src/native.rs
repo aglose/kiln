@@ -67,6 +67,16 @@ pub fn merge(inputs: &[Input], rules: &Rules, options: &Options) -> Result<Merge
     Ok(Merged { entries, warnings })
 }
 
+/// Returns the ABI of a native library APK entry (`lib/<abi>/<file>`).
+pub fn entry_abi(name: &str) -> Option<&str> {
+    name.strip_prefix("lib/")?.split_once('/').map(|(abi, _)| abi)
+}
+
+/// Filters merged native library entries to those belonging to `abi`.
+pub fn filter_abi(entries: &[Entry], abi: &str) -> Vec<Entry> {
+    entries.iter().filter(|e| entry_abi(&e.name) == Some(abi)).cloned().collect()
+}
+
 /// Whether an ELF file still has a symbol table (a section of type SHT_SYMTAB). Something that is not ELF has none.
 pub fn has_symbols(source: &Source) -> Result<bool> {
     let read: Box<dyn Fn(u64, usize) -> Option<Vec<u8>>> = match source {
@@ -97,4 +107,25 @@ pub fn has_symbols(source: &Source) -> Result<bool> {
         Some(size >= 40 && sections.chunks_exact(size as usize).any(|s| num(&s[4..8]) == 2))
     };
     Ok(look().unwrap_or(false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_entries_by_abi() {
+        let mk = |name: &str| Entry { name: name.into(), source: Source::Bytes(vec![1]), stored: true };
+        let entries = vec![
+            mk("lib/arm64-v8a/liba.so"),
+            mk("lib/arm64-v8a/libb.so"),
+            mk("lib/x86_64/liba.so"),
+            mk("lib/armeabi-v7a/liba.so"),
+        ];
+        assert_eq!(entry_abi("lib/arm64-v8a/liba.so"), Some("arm64-v8a"));
+        assert_eq!(entry_abi("assets/foo.so"), None);
+        let arm64: Vec<_> = filter_abi(&entries, "arm64-v8a").into_iter().map(|e| e.name).collect();
+        assert_eq!(arm64, ["lib/arm64-v8a/liba.so", "lib/arm64-v8a/libb.so"]);
+        assert!(filter_abi(&entries, "x86").is_empty());
+    }
 }

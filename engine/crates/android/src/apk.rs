@@ -644,3 +644,58 @@ impl Drop for StopOnDrop<'_, '_> {
         self.0.wake.notify_all();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_apks_align_sign_and_reuse_state_deterministically() {
+        let dir = std::env::temp_dir().join(format!("kiln-apk-splits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ks = dir.join("debug.keystore");
+        let signer = crate::sign::debug_signer(&ks).unwrap();
+        let common = vec![
+            Entry { name: "AndroidManifest.xml".into(), source: Source::Bytes(b"<manifest/>".to_vec()), stored: false },
+            Entry { name: "resources.arsc".into(), source: Source::Bytes(b"arsc-data".to_vec()), stored: true },
+            Entry { name: "classes.dex".into(), source: Source::Bytes(b"dex-payload".repeat(200)), stored: false },
+        ];
+        let natives = vec![
+            Entry { name: "lib/arm64-v8a/libdemo.so".into(), source: Source::Bytes(b"arm64".repeat(64)), stored: true },
+            Entry { name: "lib/x86_64/libdemo.so".into(), source: Source::Bytes(b"x86_64".repeat(64)), stored: true },
+        ];
+        let build_one = |out: &Path, state: Option<&Path>, extra: Vec<Entry>| {
+            let mut entries = common.clone();
+            entries.extend(extra);
+            write(out, entries, &Options { signer: Some(&signer), min_sdk: 24, level: DEBUG_LEVEL, threads: 2, state }).unwrap()
+        };
+
+        let arm_apk = dir.join("app-arm64-v8a-debug.apk");
+        let arm_state = dir.join("apk-state-arm64-v8a");
+        let univ_apk = dir.join("app-universal-debug.apk");
+        let univ_state = dir.join("apk-state-universal");
+        build_one(&arm_apk, Some(&arm_state), crate::native::filter_abi(&natives, "arm64-v8a"));
+        build_one(&univ_apk, Some(&univ_state), natives.clone());
+
+        let check_apk = |path: &Path, expected_libs: &[&str]| {
+            let z = Archive::open(path).unwrap();
+            let libs: Vec<&str> = z.entries.iter().filter(|e| e.name.starts_with("lib/")).map(|e| e.name.as_str()).collect();
+            assert_eq!(libs, expected_libs);
+            for e in &z.entries {
+                if e.name.starts_with("lib/") && e.name.ends_with(".so") {
+                    assert_eq!(z.data_offset(e).unwrap() % 16384, 0, "{} not 16KB aligned", e.name);
+                }
+            }
+        };
+        check_apk(&arm_apk, &["lib/arm64-v8a/libdemo.so"]);
+        check_apk(&univ_apk, &["lib/arm64-v8a/libdemo.so", "lib/x86_64/libdemo.so"]);
+
+        // Clean write without state matches incremental write with state byte-for-byte.
+        let clean_arm = dir.join("clean-arm64-v8a.apk");
+        build_one(&clean_arm, None, crate::native::filter_abi(&natives, "arm64-v8a"));
+        assert_eq!(std::fs::read(&arm_apk).unwrap(), std::fs::read(&clean_arm).unwrap());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

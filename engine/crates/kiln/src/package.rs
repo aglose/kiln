@@ -1,6 +1,6 @@
 //! From class files and resources to an installable application.
 use crate::{engine::{android, hash, s, Engine, Rec, Res}, files::{err, list, put, remove}, worker::Msg};
-use kiln_android::{aapt2::{list_res, Link, ResFile}, apk::{self, Entry, Source}, assets, bundle::{self, Splits}, dupclasses, generated, javares::{self, Input, Scope}, native, packaging::{Rules, APK_EXCLUDES, DEFAULT_MERGES}, rclass, sign, symbols::{check_duplicates, parse_file, Table}};
+use kiln_android::{aapt2::{list_res, Link, ResFile}, apk::{self, Entry, Source}, assets, bundle::{self, Splits}, dupclasses, generated, javares::{self, Input, Scope}, locale, native, packaging::{Rules, APK_EXCLUDES, DEFAULT_MERGES}, rclass, sign, symbols::{check_duplicates, parse_file, Table}};
 use kiln_xdl::project::{Android, Module, ModuleKind};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, sync::Arc, time::Instant};
 
@@ -105,17 +105,100 @@ impl Engine {
         for x in self.sets(m).iter().skip(usize::from(!instrumented)).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
             q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(m).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
+            if m.kind == ModuleKind::AndroidApplication && !instrumented && a.packaging.generate_locale_config {
+                q = q.with("localeConfig", locale::MANIFEST_ATTR);
+            }
             for n in self.libs("manifests", m) { let f = if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
         }
         let mut k: Vec<String> = q.0.iter().map(|x| x.1.clone()).collect(); for f in &files { k.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() }); } k.push(self.tool_sum("manifest"));
         self.keyed(&format!("{} manifest", m.path), hash(k), &[&out], || { for f in self.tool("manifest")? { q = q.with("tool", s(&f)); } self.call(q).map(|_| vec![]) })?; Ok(())
     }
+    /// Whether this application enables `generateLocaleConfig` or still has stale generated outputs to clean.
+    pub fn has_locale_config(&self, app: &Module) -> bool {
+        if app.kind != ModuleKind::AndroidApplication || app.is_synthetic() || crate::instrument::target(app).is_some() {
+            return false;
+        }
+        app.android.as_ref().is_some_and(|a| a.packaging.generate_locale_config)
+            || self.at(&app.path).join("locale-config").exists()
+    }
+
+    /// Discovers packaged resource locales (including transitive modules and AARs), generates
+    /// `_generated_res_locale_config.xml`, and compiles it to `.flat` files for linking.
+    pub fn locale_config(&self, app: &Module) -> Res {
+        let step = format!("{} locale config", app.path);
+        let at = self.at(&app.path).join("locale-config");
+        let a = self.a(app)?;
+        if app.kind != ModuleKind::AndroidApplication || app.is_synthetic() || crate::instrument::target(app).is_some() || !a.packaging.generate_locale_config {
+            if at.exists() {
+                let t = Instant::now();
+                self.forget(&step)?;
+                remove(&at)?;
+                self.worked(&step, t, "disabled generateLocaleConfig");
+            }
+            return Ok(());
+        }
+        let own_res = self.folders(app, "res");
+        let default_locale = android(locale::resolve_default_locale(&own_res, a.packaging.default_locale.as_deref()))?;
+        let mut all_res = vec![];
+        for n in self.libs("manifests", app).iter().rev() {
+            if n.starts_with(':') {
+                let dep = self.module(n)?;
+                if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; }
+                all_res.extend(self.folders(dep, "res"));
+            } else if let Some(res) = self.library(n)?.1.as_ref().and_then(|aar| aar.res.clone()) {
+                all_res.push(res);
+            }
+        }
+        all_res.extend(own_res);
+        let discovered = android(locale::discover_locales(&all_res))?;
+        let locales = android(locale::resolve_locales(&discovered, &default_locale, &a.packaging.locales))?;
+        let generated_files = locale::generate_files(&locales, &default_locale, a.compile_sdk, self.min_sdk(app));
+        let flat_dir = at.join("flat");
+        let res_dir = at.join("res");
+        let mut key_parts = vec![
+            default_locale,
+            a.compile_sdk.to_string(),
+            self.min_sdk(app).to_string(),
+            self.tool_sum("aapt2"),
+        ];
+        let mut expected_flats = vec![];
+        for (rel, content) in &generated_files {
+            key_parts.push(rel.clone());
+            key_parts.push(content.clone());
+            let (folder, name) = rel.split_once('/').unwrap();
+            let rf = ResFile { path: res_dir.join(rel), folder: folder.into(), name: name.into() };
+            expected_flats.push(flat_dir.join(rf.flat_name()));
+        }
+        let out_refs: Vec<&Path> = expected_flats.iter().map(PathBuf::as_path).collect();
+        self.keyed(&step, hash(key_parts), &out_refs, || {
+            remove(&at)?;
+            let mut jobs = vec![];
+            for (rel, content) in &generated_files {
+                let path = res_dir.join(rel);
+                put(&path, content.as_bytes())?;
+                let (folder, name) = rel.split_once('/').unwrap();
+                jobs.push((ResFile { path, folder: folder.into(), name: name.into() }, flat_dir.clone()));
+            }
+            let flats = android(self.aapt()?.compile_all(&jobs, false))?;
+            Ok(flats.iter().map(|p| s(p)).collect())
+        })?;
+        Ok(())
+    }
+
     /// The compiled resources of an application or of tests, the strongest last, and what changes with them.
     fn layers(&self, m: &Module) -> Res<(Vec<PathBuf>, Vec<String>)> {
         let (mut layers, mut k): (Vec<PathBuf>, Vec<String>) = (vec![], vec![]);
         // The strongest last: a consumer after what it uses.
         for n in self.libs("manifests", m).iter().rev().chain(Some(&m.path).filter(|_| m.tests.is_none())) {
             if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } let r = self.rec(&format!("{n} resources")).ok_or("the resources of a module are missing")?; layers.extend(r.gives.iter().map(PathBuf::from)); k.push(hash(r.files.iter().flat_map(|(a, b)| [a, b]))); } else if let Some(z) = self.library_resources(n)? { k.push(s(&z)); layers.push(z); }
+        }
+        if m.kind == ModuleKind::AndroidApplication && m.tests.is_none() && m.fixtures_of.is_none()
+            && crate::instrument::target(m).is_none()
+            && self.a(m)?.packaging.generate_locale_config
+        {
+            let r = self.rec(&format!("{} locale config", m.path)).ok_or("locale config resources are missing")?;
+            layers.extend(r.gives.iter().map(PathBuf::from));
+            k.push(r.key);
         }
         Ok((layers, k))
     }
@@ -362,11 +445,66 @@ impl Engine {
         let variant = self.variant(app);
         app.android.as_ref().is_some_and(|a| a.signing_for(&variant).is_none())
     }
-    /// Where the finished application goes.
-    pub fn product(&self, app: &Module, store: bool) -> PathBuf { self.at(&app.path).join(format!("{}-{}{}.{}", app.path.rsplit(':').next().unwrap(), self.variant(app).name, if self.unsigned(app) { "-unsigned" } else { "" }, if store { "aab" } else { "apk" })) }
-    /// Puts everything together: as an APK for devices, or as a bundle for a store.
+    /// Path for a single APK (when `abi` is `None`), a per-ABI split APK, or the universal split APK.
+    pub fn apk_path(&self, app: &Module, abi: Option<&str>) -> PathBuf {
+        let module = app.path.rsplit(':').next().unwrap();
+        let variant = self.variant(app).name;
+        let unsigned = if self.unsigned(app) { "-unsigned" } else { "" };
+        match abi {
+            Some(abi) => self.at(&app.path).join(format!("{module}-{abi}-{variant}{unsigned}.apk")),
+            None => self.at(&app.path).join(format!("{module}-{variant}{unsigned}.apk")),
+        }
+    }
+
+    /// All APK outputs produced for this application variant, in deterministic order.
+    pub fn apk_outputs(&self, app: &Module) -> Res<Vec<(Option<String>, PathBuf)>> {
+        let a = self.a(app)?;
+        if app.kind != ModuleKind::AndroidApplication || !a.splits.abi.enable {
+            return Ok(vec![(None, self.apk_path(app, None))]);
+        }
+        let abis = a.splits.abi.abis();
+        if abis.is_empty() && !a.splits.abi.universal_apk {
+            return Err(format!("{}: splits.abi is enabled with no ABIs and universalApk false", app.path));
+        }
+        let mut out: Vec<(Option<String>, PathBuf)> = abis.into_iter().map(|abi| {
+            let path = self.apk_path(app, Some(&abi));
+            (Some(abi), path)
+        }).collect();
+        if a.splits.abi.universal_apk {
+            out.push((Some("universal".into()), self.apk_path(app, Some("universal"))));
+        }
+        Ok(out)
+    }
+
+    /// Where the finished application goes. When ABI splits are enabled, returns the universal APK
+    /// if configured, otherwise the first sorted ABI split APK.
+    pub fn product(&self, app: &Module, store: bool) -> PathBuf {
+        if store {
+            return self.at(&app.path).join(format!("{}-{}{}.aab", app.path.rsplit(':').next().unwrap(), self.variant(app).name, if self.unsigned(app) { "-unsigned" } else { "" }));
+        }
+        if app.kind == ModuleKind::AndroidApplication {
+            if let Some(a) = app.android.as_ref().filter(|a| a.splits.abi.enable) {
+                if a.splits.abi.universal_apk {
+                    return self.apk_path(app, Some("universal"));
+                }
+                if let Some(first) = a.splits.abi.abis().into_iter().next() {
+                    return self.apk_path(app, Some(&first));
+                }
+            }
+        }
+        self.apk_path(app, None)
+    }
+    /// Puts everything together: as an APK (or per-ABI split APKs) for devices, or as a bundle for a store.
     pub fn pack(&self, app: &Module, bundle: bool) -> Res {
-        let at = self.at(&app.path); let a = self.a(app)?; let (mods, libs) = self.parts(app)?; let out = self.product(app, bundle); let rj = at.join("R-all.jar"); let (debug, small) = (self.debuggable(app), self.minified(app)?); let ap = at.join(if bundle { if self.shrinks(app)? { "r8/resources.pb" } else { "bundle.ap_" } } else if debug && !small { "linked.ap_" } else { "small.ap_" });
+        let at = self.at(&app.path); let a = self.a(app)?;
+        let abis = a.abis_for(&self.variant(app));
+        let abi_splits = !bundle && app.kind == ModuleKind::AndroidApplication && a.splits.abi.enable;
+        let split_abis = if abi_splits { a.splits.abi.abis() } else { vec![] };
+        if abi_splits && !abis.is_empty() {
+            return Err(format!("{}: cannot combine splits.abi with abiFilters ({})", app.path, abis.join(", ")));
+        }
+        let apk_targets = if bundle { vec![] } else { self.apk_outputs(app)? };
+        let (mods, libs) = self.parts(app)?; let out = self.product(app, bundle); let rj = at.join("R-all.jar"); let (debug, small) = (self.debuggable(app), self.minified(app)?); let ap = at.join(if bundle { if self.shrinks(app)? { "r8/resources.pb" } else { "bundle.ap_" } } else if debug && !small { "linked.ap_" } else { "small.ap_" });
         let (java, natives, mut k) = self.file_inputs(app)?; let mut classes = vec![rj.clone()]; for l in &libs { classes.extend(self.library(l)?.0.iter().cloned()); }
         let dex = if debug && !small {
             let mut dex = vec![at.join("dex"), at.join("dex-R")]; dex.extend(mods.iter().map(|m| self.at(&m.path).join("dex"))); let all = self.libraries_dex(app)?; for l in &libs { dex.extend(self.library_dex(app, l, &all)?); } dex.extend(self.fixed_dex(app)?); dex
@@ -375,8 +513,7 @@ impl Engine {
         let mut more: Vec<(&str, Vec<u8>)> = vec![]; if !debug { more.push(("META-INF/version-control-info.textproto", self.version_control().into_bytes())); if !bundle { for (n, f) in [("assets/dexopt/baseline.prof", "baseline.prof"), ("assets/dexopt/baseline.profm", "baseline.profm")] { let f = at.join("profile").join(f); if f.is_file() { more.push((n, fs::read(&f).map_err(err(&f))?)); } } } } let facts = if bundle { self.bundle_facts(app)? } else { vec![] }; k.extend(more.iter().chain(&facts).map(|m| hash([m.0.to_string(), blake3::hash(&m.1).to_hex().to_string()]))); if bundle { k.push(format!("{:?}", a.bundle)); }
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) || d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
-        let abis = a.abis_for(&self.variant(app));
-        k.push(format!("abis {abis:?}"));
+        k.push(format!("abis {abis:?} splits {split_abis:?} {}", abi_splits && a.splits.abi.universal_apk));
         let symbols = self.native_symbols(app)?;
         k.push(symbols.key.clone());
         if !debug && small {
@@ -403,7 +540,7 @@ impl Engine {
         } else { None };
         k.extend([self.hashes.of(&ap)?.to_hex().to_string(), self.min_sdk(app).to_string(), self.p.android_plugin.version().into(), self.signature(app)?]); let id = hash(&k); let step = format!("{} {}", app.path, if bundle { "bundle" } else { "apk" });
         let archive = at.join(crate::symbols::ARCHIVE);
-        let mut outputs = vec![out.as_path()];
+        let mut outputs: Vec<&Path> = if bundle { vec![out.as_path()] } else { apk_targets.iter().map(|(_, p)| p.as_path()).collect() };
         if !bundle && self.rec(&step).is_some_and(|r| r.gives.iter().any(|s| s == crate::symbols::ARCHIVE)) {
             outputs.push(archive.as_path());
         }
@@ -412,19 +549,25 @@ impl Engine {
                 let l = android(kiln_android::par_map(&classes, self.threads, |j| dupclasses::class_list(j)))?; let n: Vec<String> = classes.iter().map(|c| s(c)).collect(); android(dupclasses::check(&n.iter().map(String::as_str).zip(l.iter().map(Vec::as_slice)).collect::<Vec<_>>()))?; Ok(vec![])
             })?;
             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
-            let mut n = android(native::merge(&natives, &nr, &native::Options { abis: &abis, compressed: pk.compress_native, threads: self.threads }))?;
+            let merge_abis: &[String] = if abi_splits {
+                if a.splits.abi.universal_apk { &[] } else { &split_abis }
+            } else {
+                &abis
+            };
+            let mut n = android(native::merge(&natives, &nr, &native::Options { abis: merge_abis, compressed: pk.compress_native, threads: self.threads }))?;
             let native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
             if !debug && app.features.crashlytics.is_some() && !n.entries.is_empty() {
                 n.warnings.push(format!("{}: Kiln does not upload native symbols to Crashlytics", app.path));
             }
-            let mut e = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut e { x.stored |= kiln_android::packaging::is_stored(&x.name, &pk.no_compress); } } // R8 packs all of them.
-            if small { if let Some(f) = &rest { e.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: kiln_android::packaging::is_stored(&x.name, &pk.no_compress), ..x })); } } else { e.extend(self.merged_java(app, &java)?); }
-            e.extend(n.entries); e.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(self.p.android_plugin.version()); e.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
+            let mut base = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut base { x.stored |= kiln_android::packaging::is_stored(&x.name, &pk.no_compress); } } // R8 packs all of them.
+            if small { if let Some(f) = &rest { base.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: kiln_android::packaging::is_stored(&x.name, &pk.no_compress), ..x })); } } else { base.extend(self.merged_java(app, &java)?); }
+            base.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(self.p.android_plugin.version()); base.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
             // Android reads the profile straight from the package.
-            for (n, b) in more { e.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
-            e.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!jceks && apksigner.is_none() && !self.unsigned(app)).then(|| self.signer(app)).transpose()?;
+            for (n, b) in more { base.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
+            base.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!jceks && apksigner.is_none() && !self.unsigned(app)).then(|| self.signer(app)).transpose()?;
             if bundle {
-                let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::base(e))?; e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, pk.compress_native, &pk.no_compress)), stored: false });
+                base.extend(n.entries);
+                let b = &a.bundle; let splits = Splits { abi: b.split_abi, density: b.split_density, language: b.split_language, archive: b.archive }; let mut e = android(bundle::base(base))?; e.push(Entry { name: "BundleConfig.pb".into(), source: Source::Bytes(bundle::config(&splits, pk.compress_native, &pk.no_compress)), stored: false });
                 for (name, data) in native_debug {
                     e.push(Entry { name: format!("BUNDLE-METADATA/com.android.tools.build.debugsymbols/{name}"), source: Source::Bytes(data), stored: false });
                 }
@@ -444,12 +587,42 @@ impl Engine {
                 put(&archive, &android(kiln_android::zip::stored(&native_debug))?)?;
                 n.warnings.push(crate::symbols::ARCHIVE.into());
             }
-            let state = at.join("apk-state");
-            let options = apk::Options { signer: signer.as_ref(), min_sdk: self.min_sdk(app) as u32, level: if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL }, threads: self.threads, state: Some(&state) };
-            if let Some(jar) = apksigner {
-                self.sign_with_sdk(app, &jar, jceks, &out, e, &options)?;
-            } else {
-                android(apk::write(&out, e, &options))?;
+            // Remove stale APKs and incremental state files when split configuration or signing mode changes.
+            let keep_apks: BTreeSet<PathBuf> = apk_targets.iter().map(|(_, p)| p.clone()).collect();
+            let keep_states: BTreeSet<PathBuf> = apk_targets.iter().map(|(tag, _)| match tag {
+                Some(t) => at.join(format!("apk-state-{t}")),
+                None => at.join("apk-state"),
+            }).collect();
+            if let Ok(entries) = fs::read_dir(&at) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !path.is_file() { continue; }
+                    let Some(fname) = path.file_name().and_then(|f| f.to_str()) else { continue };
+                    if fname.ends_with(".apk") && !keep_apks.contains(&path) {
+                        remove(&path)?;
+                    } else if (fname == "apk-state" || fname.starts_with("apk-state-")) && !keep_states.contains(&path) {
+                        remove(&path)?;
+                    }
+                }
+            }
+            let level = if debug { apk::DEBUG_LEVEL } else { apk::RELEASE_LEVEL };
+            let min_sdk = self.min_sdk(app) as u32;
+            for (tag, target_out) in &apk_targets {
+                let mut entries = base.clone();
+                match tag.as_deref() {
+                    None | Some("universal") => entries.extend(n.entries.clone()),
+                    Some(abi) => entries.extend(native::filter_abi(&n.entries, abi)),
+                }
+                let state = match tag {
+                    Some(t) => at.join(format!("apk-state-{t}")),
+                    None => at.join("apk-state"),
+                };
+                let options = apk::Options { signer: signer.as_ref(), min_sdk, level, threads: self.threads, state: Some(&state) };
+                if let Some(jar) = &apksigner {
+                    self.sign_with_sdk(app, jar, jceks, target_out, entries, &options)?;
+                } else {
+                    android(apk::write(target_out, entries, &options))?;
+                }
             }
             Ok(n.warnings)
         })?;
@@ -664,6 +837,67 @@ mod tests {
             }));
         }
         for t in threads { t.join().unwrap(); }
+
+        remove(&root).unwrap();
+    }
+
+    #[test]
+    fn apk_outputs_and_product_reflect_abi_splits_deterministically() {
+        let root = std::env::temp_dir().join(format!("kiln-splits-out-{}", unique()));
+        let w = |f: &str, b: &[u8]| write(&root.join(f), b).unwrap();
+        w("kiln.xdl", b"project {\n  name \"splits\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        w("app/kiln.xdl", br#"androidApplication {
+  applicationId "a.b"
+  versionCode 1
+  versionName "1"
+  namespace "a.b"
+  compileSdk 36
+  minSdk 24
+  splits { abi { enable true, include ["x86_64", "arm64-v8a"], universalApk true } }
+}
+"#);
+        let e = open_engine(&root, &[]);
+        let app = e.module(":app").unwrap();
+        let outs = e.apk_outputs(app).unwrap();
+        let names: Vec<(Option<&str>, String)> = outs.iter().map(|(t, p)| (t.as_deref(), p.file_name().unwrap().to_string_lossy().into_owned())).collect();
+        assert_eq!(names, [
+            (Some("arm64-v8a"), "app-arm64-v8a-debug.apk".into()),
+            (Some("x86_64"), "app-x86_64-debug.apk".into()),
+            (Some("universal"), "app-universal-debug.apk".into()),
+        ]);
+        assert_eq!(e.product(app, false).file_name().unwrap(), "app-universal-debug.apk");
+        assert_eq!(e.product(app, true).file_name().unwrap(), "app-debug.aab");
+
+        // Without universalApk, product returns the first sorted split APK.
+        w("app/kiln.xdl", br#"androidApplication {
+  applicationId "a.b"
+  versionCode 1
+  versionName "1"
+  namespace "a.b"
+  compileSdk 36
+  minSdk 24
+  splits { abi { enable true, include ["x86_64", "arm64-v8a"], universalApk false } }
+}
+"#);
+        let e2 = open_engine(&root, &[]);
+        let app2 = e2.module(":app").unwrap();
+        assert_eq!(e2.product(app2, false).file_name().unwrap(), "app-arm64-v8a-debug.apk");
+
+        // Variant-level abiFilters combined with splits.abi is refused in pack().
+        w("app/kiln.xdl", br#"androidApplication {
+  applicationId "a.b"
+  versionCode 1
+  versionName "1"
+  namespace "a.b"
+  compileSdk 36
+  minSdk 24
+  buildTypes [debug: { abiFilters ["arm64-v8a"] }]
+  splits { abi { enable true, include ["arm64-v8a"] } }
+}
+"#);
+        let e3 = open_engine(&root, &[]);
+        let app3 = e3.module(":app").unwrap();
+        assert!(e3.pack(app3, false).unwrap_err().contains("cannot combine splits.abi with abiFilters"));
 
         remove(&root).unwrap();
     }
