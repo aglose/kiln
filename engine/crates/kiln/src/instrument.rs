@@ -252,7 +252,7 @@ fn choose_target(p: &Project, module: Option<&str>, how: &How) -> Res<(String, V
         l if l.contains(&":app") => ":app".into(),
         [] => {
             let tests: Vec<&str> = p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidTest).map(|m| m.path.as_str()).collect();
-            let libs: Vec<&str> = p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidLibrary && m.tests.is_none()).map(|m| m.path.as_str()).collect();
+            let libs: Vec<&str> = p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidLibrary && !m.is_synthetic()).map(|m| m.path.as_str()).collect();
             match (&tests[..], &libs[..]) {
                 ([x], _) => (*x).to_string(),
                 ([], [x]) => (*x).to_string(),
@@ -283,6 +283,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     }
     let _guard = crate::alone(root, out)?;
     let mut p = crate::load(root)?;
+    crate::with_referenced_fixtures(&mut p);
     let (name, variant) = choose_target(&p, module, how)?;
     let m = p.module(&name).ok_or("missing target")?;
     if m.kind == ModuleKind::JvmLibrary {
@@ -370,7 +371,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     // Build project helper APKs in their own variant engines so variant_of and desugaring stay isolated.
     let mut built_project_helpers: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (h, hv) in &project_helper_variants {
-        let hp = crate::load(root)?;
+        let mut hp = crate::load(root)?;
+        crate::with_referenced_fixtures(&mut hp);
         let he = Engine::open(hp, lock.clone(), hv.clone(), h, store.clone())?;
         let hm = he.module(h)?;
         if he.unsigned(hm) { return Err(format!("helper module {h} needs a signed variant")); }
@@ -385,7 +387,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     let mut target_apk: Option<PathBuf> = None;
     let mut target_app_id: Option<String> = None;
     if let Some((app_path, app_v, self_instrumenting)) = &tested_standalone {
-        let ap = crate::load(root)?;
+        let mut ap = crate::load(root)?;
+        crate::with_referenced_fixtures(&mut ap);
         let ae = Engine::open(ap, lock.clone(), app_v.clone(), app_path, store.clone())?;
         let app_mod = ae.module(app_path)?;
         if ae.unsigned(app_mod) { return Err(format!("tested app {app_path} needs a signed variant")); }

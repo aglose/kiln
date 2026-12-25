@@ -50,7 +50,7 @@ impl Engine {
         for m in all.iter().copied().filter(|m| self.changes(m)) { p.add(self, n(&m.path, "asm"), [n(&m.path, "kotlin"), n(&m.path, "javac"), n(&m.path, "hilt")].into_iter().chain(below(m, "kotlin").unwrap_or_default()), 0.2, 100, move || self.asm(m)); }
        
         for t in tests.iter().copied() {
-            let a = t.path.as_str(); let mut wait = vec![]; for k in ["kotlin", "javac", "asm", "hilt", "generate", "resources"] { wait.extend(below(t, k)?); }
+            let a = t.path.as_str(); let mut wait = vec![]; for k in ["kotlin", "javac", "asm", "hilt", "generate", "resources", "assets"] { wait.extend(below(t, k)?); }
             if self.sees_resources(t) {
                 p.add(self, n(a, "manifest"), below(t, "manifest")?, 0.3, 50, move || self.manifest(t)); wait.push(n(a, "manifest"));
                 if t.kind != ModuleKind::AndroidApplication { p.add(self, n(a, "link"), below(t, "resources")?.into_iter().chain([n(a, "manifest")]).chain(self.parts(t)?.1.iter().map(|l| n(l, "res"))), 0.5, 50, move || self.link(t)); wait.push(n(a, "link")); } else { wait.push(n(t.tests.as_ref().unwrap(), "link")); }
@@ -100,7 +100,7 @@ impl Engine {
     /// The folder with the file by which Robolectric finds the resources, the manifest and the assets.
     fn test_config(&self, t: &Module) -> Res<(PathBuf, String)> {
         let at = self.at(&t.path); let m = self.tested(t)?; let app = m.kind == ModuleKind::AndroidApplication; let of = if app { m } else { t }; let from = self.at(&of.path).join("linked.ap_"); let (all, dir) = (at.join("resources.ap_"), at.join("assets")); let layers = self.asset_layers(of)?;
-        let mut k = vec![self.hashes.of(&from)?.to_hex().to_string()]; for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } } let key = hash(k);
+        let mut k = vec![self.hashes.of(&from)?.to_hex().to_string()]; for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) || d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } } let key = hash(k);
         self.keyed(&format!("{} test resources", t.path), key.clone(), &[&all, &dir], || {
             remove(&dir)?; fs::create_dir_all(&dir).map_err(err(&dir))?; let l = Archive::open(&from).and_then(|a| a.entries.iter().map(|e| Ok((e.name.clone(), a.read(e)?))).collect::<kiln_android::Result<Vec<_>>>()); let mut l = android(l)?;
             for e in android(assets::merge(&layers, &[]))? { let b = android(match &e.source { apk::Source::Bytes(b) => Ok(b.clone()), x => x.read() })?; let f = dir.join(e.name.strip_prefix("assets/").unwrap_or(&e.name)); put(&f, &b)?; l.push((e.name.clone(), b)); }

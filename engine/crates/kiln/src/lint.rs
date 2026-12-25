@@ -7,6 +7,7 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBu
 pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out) -> Res {
     let _guard = crate::alone(root, out)?;
     let mut p = crate::load(root)?;
+    crate::with_referenced_fixtures(&mut p);
     let (name, variant) = crate::choose(&p, module, how)?;
     let mut how = how.clone();
     if !vital {
