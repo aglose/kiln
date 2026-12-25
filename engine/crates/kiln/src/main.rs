@@ -24,6 +24,7 @@ mod server;
 mod shape;
 mod solve;
 mod sqldelight;
+mod style;
 mod test;
 mod worker;
 use engine::Engine;
@@ -44,6 +45,11 @@ kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--arti
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       check the application's sources with Android SDK lint. --vital checks only fatal issues
       KILN_CMDLINE_TOOLS selects an installed SDK command-line tools version for lint (default: latest)
+kiln check-style [MODULE...] [--fix] [--steps] [--json] [--offline] [--locked]
+      check the Kotlin sources with ktlint and detekt, in every module that has a `ktlint` or `detekt` block. Modules without
+      problems and without changes are not checked again. --fix first lets ktlint correct what it can
+kiln format [MODULE...] [--steps] [--json] [--offline] [--locked]
+      let ktlint correct the Kotlin sources, and fail if it cannot correct everything
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
@@ -94,8 +100,9 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "vital" | "accept-gaps")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("vital") && plain.first() != Some(&"lint") { return Err("--vital is for kiln lint".into()); }
+    if opt.contains_key("fix") && plain.first() != Some(&"check-style") { return Err("--fix is for kiln check-style".into()); }
     let publishing = plain.first() == Some(&"publish");
     for o in ["group", "artifact", "version", "repo"] {
         if opt.contains_key(o) && !publishing { return Err(format!("--{o} is for kiln publish")); }
@@ -136,6 +143,8 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         }
         ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, opt.contains_key("assemble-only"), out),
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, pick_module(m)?.as_deref(), &how, opt.contains_key("vital"), out),
+        ["check-style", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: opt.contains_key("fix"), only_ktlint: false }, &how, out),
+        ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_ktlint: true }, &how, out),
         ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, pick_module(m)?.as_deref(), &how, held, out),
         ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),
         ["lock", ref m @ ..] if m.len() < 2 => lock_cmd(&root()?, pick_module(m)?.as_deref(), &how, out),

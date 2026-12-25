@@ -199,7 +199,7 @@ impl Engine {
     }
     /// Compiles the part of Kiln that runs in Java, once per machine and set of tools: against the very versions it will call.
     pub(crate) fn java_part(&self) -> Res<PathBuf> {
-        let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
+        let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).filter(|t| !crate::lock::for_sources(t)).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
         let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
         self.shared("worker", &key, |d| {
             let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;

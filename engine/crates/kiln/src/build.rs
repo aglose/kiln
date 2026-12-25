@@ -41,7 +41,7 @@ impl Engine {
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
         for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
         for m in self.needed(&roots)? { for k in ["compile", "processors", "apt", "kapt"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
-        for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")) { want.extend(self.lock.parts(t).map(String::as_str)); }
+        for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).filter(|t| !crate::lock::for_sources(t)) { want.extend(self.lock.parts(t).map(String::as_str)); }
         let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.lock().unwrap().insert(id); Ok(r)
     }
     /// Everything up to the class files of these modules, which come after those they use. `manifests`: the modules whose manifest somebody needs.

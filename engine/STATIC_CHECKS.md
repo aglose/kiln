@@ -1,4 +1,29 @@
-# Run format and static checks beside Kiln
+# Run format and static checks
+
+There are two ways. Kiln runs plain ktlint and detekt by itself. Everything else, such as Spotless, detekt with types and tasks of the project's own, runs in a Gradle job beside it.
+
+## ktlint and detekt without Gradle
+
+Give a module the tools in its `kiln.xdl`, or let `kiln import` do it:
+
+```
+ktlint { version "1.7.1" }
+detekt { version "1.23.8", config ["config/detekt.yml"], baseline "detekt-baseline.xml", buildUponDefaultConfig true }
+```
+
+Run `kiln lock` once and commit `kiln.lock`. Then:
+
+```sh
+kiln check-style --locked           # fails on every finding; add --json for a machine
+kiln check-style :app --fix         # ktlint corrects first, then both check
+kiln format                         # only ktlint
+```
+
+`--offline` works once the machine has the files. In CI, keep Kiln's store and `.kiln/check-style` between runs, and modules without changes are not checked again.
+
+Before you drop the Gradle job, run both on the same commit and compare the findings, then try a deliberate violation. If `kiln import` says "keep Gradle's ktlint" or "keep Gradle's detekt", it found something Kiln does not do: use the job below for it. [DESIGN.md](DESIGN.md#ktlint-and-detekt) has the details.
+
+## Everything else, beside Kiln
 
 Keep a separate required CI job for the project's Spotless, detekt and ktlint checks. It uses the app's Gradle wrapper, plugin versions, baselines, custom rule sets and source sets. It can run alongside the engine build, including when Kiln has no compilation work. Keep Gradle files and any prerequisite code generation available to that job.
 

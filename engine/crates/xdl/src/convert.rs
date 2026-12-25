@@ -94,6 +94,24 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
     list(m, "plugins").filter_map(Json::as_str).filter(|p| !known(p)).map(class).collect()
 }
 
+/// The plugins that run ktlint and detekt, and Kiln's word for each. The model says whether Kiln has words for all that they do.
+pub const STATIC_TOOLS: [(&str, &str); 3] = [
+    ("io.gitlab.arturbosch.detekt.DetektPlugin", "detekt"),
+    ("org.jlleitschuh.gradle.ktlint.KtlintPlugin", "ktlint"),
+    ("org.jlleitschuh.gradle.ktlint.KtlintBasePlugin", "ktlint"),
+];
+
+/// Why the build files cannot say what Gradle's ktlint or detekt does here. Empty: they can.
+pub fn static_tool_gaps(tool: &Json) -> Vec<String> {
+    let mut odd: Vec<String> = list(tool, "odd").filter_map(Json::as_str).map(Into::into).collect();
+    if !tool["odd"].is_array() {
+        odd.push("the model does not say what it does".into());
+    } else if odd.is_empty() && !text(tool, "version").is_some_and(|v| v.starts_with("1.")) {
+        odd.push(format!("Kiln cannot run its version {}", text(tool, "version").unwrap_or_default()));
+    }
+    odd
+}
+
 /// Features whose libraries follow from their block: the head of the rule, the block, the start of the library that
 /// shows that a module takes them, and how the libraries start that can be the feature's own.
 const BRINGS: [(&str, &str, &str, &str); 4] = [
@@ -588,6 +606,29 @@ impl Names<'_> {
         Ok(if options.is_empty() { lib } else { format!("{{ library {lib}, {} }}", options.join(", ")) })
     }
 
+    /// What stands in the block `ktlint` or `detekt`.
+    fn static_tool(&self, name: &str, tool: &Json) -> Vec<Fact> {
+        let version = text(tool, "version").unwrap_or_default();
+        let version = match self.catalog.version(name) {
+            Ok(v) if v == version => format!(":libs.versions.{name}"),
+            _ => quote(&version),
+        };
+        let mut f = vec![Fact::one(format!("{name}.version"), version)];
+        for key in ["ruleSets", "plugins"] {
+            f.extend(list(tool, key).filter_map(Json::as_str).map(|l| Fact::of(format!("{name}.{key}"), self.library(l))));
+        }
+        for key in ["config", "sources", "exclude"] {
+            f.extend(list(tool, key).filter_map(Json::as_str).map(|x| Fact::of(format!("{name}.{key}"), quote(x))));
+        }
+        f.extend(text(tool, "baseline").map(|b| Fact::one(format!("{name}.baseline"), quote(&b))));
+        for key in ["buildUponDefaultConfig", "allRules", "disableDefaultRuleSets"] {
+            if tool[key] == true {
+                f.push(Fact::one(format!("{name}.{key}"), "true"));
+            }
+        }
+        f
+    }
+
     fn relative<'p>(&self, path: &'p str) -> &'p str {
         path.strip_prefix(self.root).map_or(path, |p| p.trim_start_matches('/'))
     }
@@ -623,6 +664,8 @@ impl Names<'_> {
                     Some((_, name)) => {
                         features.insert(name);
                     }
+                    // Said below, with the reason.
+                    None if STATIC_TOOLS.iter().any(|t| t.0 == p.trim_end_matches("_Decorated")) && m["staticTools"].is_object() => {}
                     None => note(format!("Kiln has no word for the plugin {class}")),
                 }
             }
@@ -975,6 +1018,8 @@ impl Names<'_> {
                         Some(Ok(p)) if deps.iter().any(|d| d.path == p && d.value == value) => note(format!("{value} is twice in {c}; once is enough")),
                         Some(Ok(p)) => deps.push(Fact { library: lib, ..Fact::of(p, value) }),
                         Some(Err(e)) => return Err(format!("{path}: {e}")),
+                        // What ktlint and detekt consist of is no part of the module.
+                        None if ["ktlint", "detekt"].iter().any(|t| c.starts_with(t) && m["staticTools"][t].is_object()) => {}
                         None => note(format!("the configuration {c} is not known: {value}")),
                     }
                 }
@@ -999,6 +1044,19 @@ impl Names<'_> {
         let uses_ksp = list(m, "plugins").filter_map(Json::as_str).any(|p| p.ends_with("KspGradleSubplugin"));
         if uses_ksp && !deps.iter().any(|d| d.path.ends_with(".ksp")) {
             note("it applies KSP, but has no code generator; Kiln does not run it".into());
+        }
+        for name in ["ktlint", "detekt"] {
+            let tool = &m["staticTools"][name];
+            if !tool.is_object() {
+                continue;
+            }
+            let odd = static_tool_gaps(tool);
+            if odd.is_empty() {
+                features.insert(name);
+                late.extend(self.static_tool(name, tool));
+            } else {
+                note(format!("{name} stays with Gradle: {}", odd.join("; ")));
+            }
         }
         f.extend(features.iter().map(|x| Fact::one(*x, "{}")));
         f.extend(late);
@@ -1162,6 +1220,11 @@ fn takes(head: &str, path: &str) -> bool {
     s.scope(head).or_else(|| s.root(head)).is_some_and(|id| s.scopes[id].props.iter().any(|p| &*p.name == name))
 }
 
+/// A list of ktlint or detekt. Its order can mean something, as with settings that go over earlier ones, so only a whole one is shared.
+fn whole_list(f: &Fact) -> bool {
+    f.element && STATIC_TOOLS.iter().any(|t| f.path.strip_prefix(t.1).is_some_and(|p| p.starts_with('.')))
+}
+
 /// The defaults that are true for all they reach; their facts leave the modules.
 fn defaults(modules: &mut [Module]) -> Vec<Rule> {
     let which = |f: &dyn Fn(&Module) -> bool| -> BTreeSet<usize> { modules.iter().enumerate().filter(|m| f(m.1)).map(|m| m.0).collect() };
@@ -1182,6 +1245,27 @@ fn defaults(modules: &mut [Module]) -> Vec<Rule> {
         if !taken.is_empty() {
             rules.push(rule(head, Some(block), taken));
         }
+    }
+
+    // What all modules with a tool for the sources say about it.
+    for (head, block) in [("Ktlint", "ktlint"), ("Detekt", "detekt")] {
+        let with: BTreeSet<usize> = (0..modules.len()).filter(|&i| modules[i].facts.iter().any(|f| f.path == block && f.feature())).collect();
+        if with.len() < 2 {
+            continue;
+        }
+        let of = |m: &Module, path: &str| m.facts.iter().filter(|f| f.path == path).cloned().collect::<Vec<_>>();
+        let mut r = rule(head, Some(block), with);
+        let first = *r.modules.first().unwrap();
+        for path in distinct(modules[first].facts.iter().filter(|f| f.path.starts_with(&format!("{block}."))).map(|f| f.path.clone())) {
+            let said = of(&modules[first], &path);
+            if r.modules.iter().all(|&i| of(&modules[i], &path) == said) {
+                for &i in &r.modules {
+                    modules[i].facts.retain(|f| f.path != path);
+                }
+                r.facts.extend(said.into_iter().map(|f| Fact { path: path[block.len() + 1..].into(), ..f }));
+            }
+        }
+        rules.push(r);
     }
 
     // Values: what most have, from the general to the particular.
@@ -1209,7 +1293,7 @@ fn defaults(modules: &mut [Module]) -> Vec<Rule> {
     }
 
     // Elements of lists: each to the largest group of modules that all have it, again and again.
-    let elements = distinct(modules.iter().flat_map(|m| m.facts.iter().filter(|f| f.element).cloned()));
+    let elements = distinct(modules.iter().flat_map(|m| m.facts.iter().filter(|f| f.element && !whole_list(f)).cloned()));
     for e in elements {
         let relative = |r: &Rule| r.feature.as_ref().map_or(Some(e.path.clone()), |x| match e.path.strip_prefix(&format!("{x}.")) {
             Some(p) => Some(p.to_string()),
@@ -1274,7 +1358,9 @@ fn presets(modules: &mut [Module], rules: &mut Vec<Rule>) {
                 return None;
             }
             let own = |f: &&Fact| !matches!(f.path.as_str(), "namespace" | "applicationId") && !f.path.contains('!');
-            let shared: Vec<Fact> = first.facts.iter().filter(own).filter(|f| with.iter().all(|&i| modules[i].facts.contains(f))).cloned().collect();
+            let list = |m: &Module, path: &str| m.facts.iter().filter(|f| f.path == path).cloned().collect::<Vec<_>>();
+            let same = |f: &&Fact| with.iter().all(|&i| if whole_list(f) { list(&modules[i], &f.path) == list(first, &f.path) } else { modules[i].facts.contains(f) });
+            let shared: Vec<Fact> = first.facts.iter().filter(own).filter(same).cloned().collect();
             (shared.len() > 1).then(|| (c.clone(), with, shared))
         });
         let Some((name, with, facts)) = candidates.max_by_key(|c| (c.1.len() * c.2.len(), std::cmp::Reverse(c.0.clone()))) else { return };

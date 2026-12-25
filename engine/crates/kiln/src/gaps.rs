@@ -2,7 +2,7 @@
 //!
 //! Kiln does not have a word for everything Android's plugin can do. That is no harm as long as nobody finds out from a wrong app: `kiln import` lists every such place.
 use crate::{compile::constant, files, lock::Lock};
-use kiln_xdl::convert::NATIVE;
+use kiln_xdl::convert::{NATIVE, STATIC_TOOLS};
 use kiln_xdl::project::{Features, KeepRules, Module, ModuleKind, On, Project, Variant};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet}, path::Path};
@@ -59,7 +59,7 @@ fn versions_resolved(model: &Value) -> bool {
 
 // Conversion infers features from the short class name. Do not let a
 // same-named convention plugin stand in for a compiler integration.
-fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String> {
+fn unknown_plugins(model: &Value, advice: &mut Vec<String>) -> Vec<String> {
     let mut unknown = kiln_xdl::convert::unknown_plugins(model);
     for plugin in words(&model["plugins"]) {
         let Some((package, name)) = plugin.trim_end_matches("_Decorated").rsplit_once('.') else { continue };
@@ -67,7 +67,7 @@ fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String>
             if model["inactiveTools"][plugin] == hash {
                 if let Some(i) = unknown.iter().position(|u| u == name) {
                     unknown.remove(i);
-                    if !advice.contains(&note) { advice.push(note); }
+                    if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
                 }
             }
         }
@@ -86,7 +86,7 @@ fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String>
     unknown
 }
 
-fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
+fn root_plugins(model: &Value) -> (Vec<String>, Vec<String>) {
     let mut advice = vec![];
     let mut unknown = unknown_plugins(model, &mut advice);
     let tools = &model["rootTools"];
@@ -96,7 +96,7 @@ fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
             let name = class.rsplit('.').next().unwrap();
             if let Some(i) = unknown.iter().position(|u| u == name) {
                 unknown.remove(i);
-                advice.push(note);
+                advice.push(String::from(note));
             }
         }
     };
@@ -111,7 +111,20 @@ fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
     (unknown, advice)
 }
 
-pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'static str>) {
+/// Takes the plugins of ktlint and detekt out of the unknown ones where the build files say all that they do. Where they do not, says why.
+fn static_tools(x: &Value, path: &str, p: &Project, unknown: &mut Vec<String>, advice: &mut Vec<String>) {
+    let plugins = words(&x["plugins"]);
+    let mut asked = BTreeMap::new();
+    for (class, tool) in STATIC_TOOLS {
+        if !plugins.iter().any(|c| c.trim_end_matches("_Decorated") == class) { continue; }
+        let why = asked.entry(tool).or_insert_with(|| crate::style::as_gradle(p, p.module(path), tool, &x["staticTools"][tool]).err());
+        if why.is_none() { let name = class.rsplit('.').next().unwrap(); if let Some(i) = unknown.iter().position(|u| u == name) { unknown.remove(i); } }
+    }
+    let path = if path == ":" { "the root project" } else { path };
+    advice.extend(asked.into_iter().filter_map(|(tool, why)| Some(format!("{path}: keep Gradle's {tool}, since Kiln does not check the same: {}", why?))));
+}
+
+pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String>) {
     let mut out = vec![]; let root = model["root"].as_str().unwrap_or(""); let mut plugins: BTreeMap<String, Vec<&str>> = BTreeMap::new();
     for name in words(&model["unverifiedFilters"]) {
         out.push(format!("Kiln cannot verify the content filters of repository {name}"));
@@ -120,10 +133,11 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
         out.push(format!("Kiln cannot verify the layout of Ivy repository {name}"));
     }
     let mut jars = CompilerJars { lock, known: BTreeMap::new(), cache: files::Store::open().gradle };
-    let (unknown, mut advice) = root_plugins(model);
+    let (mut unknown, mut advice) = root_plugins(model);
+    let mut tools = vec![]; static_tools(model, ":", p, &mut unknown, &mut tools);
     // Android Test Orchestrator requires per-test orchestration that Kiln does not run yet.
     if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if l.group == "androidx.test" && l.name == "orchestrator"))) {
-        advice.push("androidTestUtil declares Android Test Orchestrator. Keep Gradle for Orchestrator-managed device tests.");
+        advice.push("androidTestUtil declares Android Test Orchestrator. Keep Gradle for Orchestrator-managed device tests.".into());
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
     let has_app = p.modules.iter().any(|m| m.kind == ModuleKind::AndroidApplication);
@@ -140,7 +154,9 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or("");
         if path != ":" {
-            for u in unknown_plugins(x, &mut advice) { plugins.entry(u).or_default().push(path); }
+            let mut unknown = unknown_plugins(x, &mut advice);
+            static_tools(x, path, p, &mut unknown, &mut tools);
+            for u in unknown { plugins.entry(u).or_default().push(path); }
         }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
         let mut l = vec![];
@@ -157,7 +173,7 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
             out.push(format!("Kiln follows version {plugin} of the Android plugin, and the project uses {v}"));
         }
     }
-    out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); (out, advice)
+    out.extend(plugins.into_iter().map(|(n, m)| format!("the plugin {n} ({}): Kiln does not know what it does", m.join(", ")))); advice.extend(crate::moving::together(&tools)); (out, advice)
 }
 fn words(v: &Value) -> Vec<&str> { v.as_array().into_iter().flatten().filter_map(Value::as_str).collect() }
 
@@ -848,12 +864,48 @@ mod tests {
     /// `top` is merged into the model itself, such as `{"userHome":"..."}`.
     fn gaps_full(change: &str, extra: &str, top: &str) -> Vec<String> {
         let d = std::env::temp_dir().join(format!("kiln-gaps-{}", crate::files::unique())); let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
-        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", &format!("androidApplication {{\n  {extra}\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}}\n")); w("shared/res/values/a.xml", "<resources/>");
+        w("sources/K.kt", ""); w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", &format!("androidApplication {{\n  {extra}\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}}\n")); w("shared/res/values/a.xml", "<resources/>");
         let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
         m["modules"][0]["effective"]["signing"]["file"] = kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap().into();
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
         merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); merge(&mut m, serde_json::from_str(&top.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
     }
+    #[test]
+    fn ktlint_and_detekt_are_known_only_where_kiln_checks_the_same() {
+        let ours = r#"ktlint { version "1.7.1", ruleSets ["a:rules:1"] }
+  detekt { version "1.23.8", plugins ["a:b:1"], config ["detekt.yml"], buildUponDefaultConfig true }"#;
+        let theirs = r#"{"plugins":["io.gitlab.arturbosch.detekt.DetektPlugin","org.jlleitschuh.gradle.ktlint.KtlintPlugin_Decorated","org.jlleitschuh.gradle.ktlint.KtlintBasePlugin"],
+            "staticTools":{"ktlint":{"odd":[],"version":"1.7.1","ruleSets":["a:rules:1"],"exclude":[],"files":["app/src/main/java/A.kt"]},
+            "detekt":{"odd":[],"version":"1.23.8","plugins":["a:b:1"],"config":["detekt.yml"],"exclude":[],"files":["app/src/main/java/A.kt"],"buildUponDefaultConfig":true}}}"#;
+        let of = |change: &str, extra: &str| gaps_with(change, extra).into_iter().filter(|g| g.starts_with("the plugin")).collect::<Vec<_>>();
+        let unknown = |names: &[&str]| names.iter().map(|n| format!("the plugin {n} (:app): Kiln does not know what it does")).collect::<Vec<_>>();
+        let (detekt, ktlint) = (unknown(&["DetektPlugin"]), unknown(&["KtlintBasePlugin", "KtlintPlugin"]));
+        // The files do not exist here, so Kiln reads none of them: that alone keeps both.
+        assert_eq!(of(theirs, ours), [&detekt[..], &ktlint].concat());
+        let theirs = theirs.replace(r#""app/src/main/java/A.kt""#, r#""sources/K.kt""#);
+        let ours = ours.replace("ktlint {", r#"ktlint { sources ["../sources"], scripts false,"#).replace("detekt {", r#"detekt { sources ["../sources"],"#);
+        assert_eq!(of(&theirs, &ours), Vec::<String>::new());
+        // Any difference keeps the plugin of that tool a gap, and only that one.
+        for (a, b, left) in [
+            ("1.7.1", "1.8.0", &ktlint), ("a:rules:1", "a:rules:2", &ktlint), (r#"{"odd":[],"version":"1.7.1""#, r#"{"odd":["it does not fail"],"version":"1.7.1""#, &ktlint),
+            (r#"{"odd":[],"version":"1.7.1""#, r#"{"version":"1.7.1""#, &ktlint), (r#""version":"1.7.1""#, r#""baseline":"b.xml","version":"1.7.1""#, &ktlint),
+            ("1.23.8", "1.23.7", &detekt), ("a:b:1", "a:b:2", &detekt), (r#""config":["detekt.yml"]"#, r#""config":[]"#, &detekt),
+            (r#""buildUponDefaultConfig":true"#, r#""buildUponDefaultConfig":false"#, &detekt), (r#""buildUponDefaultConfig":true"#, r#""buildUponDefaultConfig":true,"allRules":true"#, &detekt),
+            (r#"{"odd":[],"version":"1.23.8""#, r#"{"odd":["it has a task"],"version":"1.23.8""#, &detekt),
+            (r#""config":["detekt.yml"],"exclude":[]"#, r#""config":["detekt.yml"],"exclude":["x/**"]"#, &detekt),
+        ] {
+            assert!(theirs.contains(a), "{a}");
+            assert_eq!(of(&theirs.replacen(a, b, 1), &ours), *left, "{a} -> {b}");
+        }
+        assert_eq!(of(&theirs, ""), [&detekt[..], &ktlint].concat());
+        // The same name from somebody else is another plugin.
+        assert_eq!(of(&theirs.replace("io.gitlab.arturbosch.detekt.DetektPlugin", "other.DetektPlugin"), &ours), detekt);
+        // In the root project the plugin often only carries the version for the others.
+        let root = |files: &str| format!(r#"{{"plugins":["io.gitlab.arturbosch.detekt.DetektPlugin"],"staticTools":{{"detekt":{{"odd":[],"version":"1.23.8","files":[{files}]}}}}}}"#);
+        assert!(gaps_full("{}", "", &root("")).iter().all(|g| !g.contains("Detekt")));
+        assert!(gaps_full("{}", "", &root(r#""src/main/kotlin/A.kt""#)).contains(&"the plugin DetektPlugin (:): Kiln does not know what it does".to_string()));
+    }
+
     #[test]
     fn debug_credentials_and_file_must_both_agree() {
         let model = r#"{"android":{"standardDebugCredentials":true},"effective":{"signing":{"file":"ROOT/team/.android/debug.keystore","alias":"AndroidDebugKey"}}}"#;

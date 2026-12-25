@@ -1,10 +1,12 @@
 //! From the dependencies of a module to its class path, with Gradle's result: the same libraries, versions and order. The order is a trace of how Gradle walks the graph, so this walks the same way; what looks roundabout here is so on purpose. Names follow Gradle's `NodeState`, `EdgeState`, `ModuleResolveState`, `SelectorState`.
-use crate::{choose::{choose, Request}, model::*, version::{self, Ask}};
+use crate::{choose::{choose, Request}, model::*, repos::Repo, version::{self, Ask}};
 use std::{cmp::Ordering, collections::{BTreeSet, HashMap, VecDeque}, rc::Rc, sync::Arc};
 
 /// Where the graph gets what it needs to know.
 pub trait Source {
     fn component(&self, id: &Id, version: &str) -> Result<Arc<Component>, String>;
+    /// Whether this version was published. An error if that cannot be found out.
+    fn has(&self, id: &Id, version: &str) -> Result<bool, String> { self.component(id, version).map(|_| true) }
     /// The highest version that is accepted and not refused.
     fn newest(&self, id: &Id, ask: &Ask, refused: &dyn Fn(&str) -> bool) -> Result<String, String>;
     /// These will be asked for next.
@@ -40,10 +42,12 @@ impl Node { fn v(&self) -> &Variant { &self.what.variants[self.variant] } }
 #[derive(Debug, Default)]
 pub struct Rules { /// This version, whatever others ask for.
     pub force: HashMap<Id, Text>, /// Another library, or a module, in its place.
-    pub replace: HashMap<Id, (Id, Text)> }
+    pub replace: HashMap<Id, (Id, Text)>, /// Libraries that must have the same version as far as they were published in it: for each group of them the patterns that name them.
+    pub align: Vec<Vec<String>> }
 impl Rules { fn target(&self, d: &Dep) -> Id { let id = (d.group.clone(), d.name.clone()); self.replace.get(&id).map_or(id, |r| r.0.clone()) } }
 
-pub struct Graph<'a> { source: &'a dyn Source, request: &'a Request, rules: &'a Rules, modules: Vec<Module>, ids: HashMap<Id, usize>, comps: Vec<Comp>, nodes: Vec<Node>, edges: Vec<Edge>, selectors: Vec<Selector>, keys: HashMap<Key, usize>, queue: VecDeque<usize>, strict: bool, none: Rc<Filter>, nothing: Strict, pub steps: usize }
+pub struct Graph<'a> { source: &'a dyn Source, request: &'a Request, rules: &'a Rules, modules: Vec<Module>, ids: HashMap<Id, usize>, comps: Vec<Comp>, nodes: Vec<Node>, edges: Vec<Edge>, selectors: Vec<Selector>, keys: HashMap<Key, usize>, queue: VecDeque<usize>, strict: bool, none: Rc<Filter>, nothing: Strict, /// The versions that alignment asks for.
+    aligned: HashMap<Id, Text>, pub steps: usize }
 
 /// One thing on the class path.
 #[derive(Debug, Clone)]
@@ -58,9 +62,31 @@ pub struct File { pub name: Text, /// Relative to the folder of the version.
 
 impl<'a> Graph<'a> {
     /// `root` is what the class path asks for, in Gradle's order: by the name of the configuration, in each first dependencies, then constraints.
-    pub fn resolve(id: Id, root: Variant, source: &'a dyn Source, request: &'a Request, rules: &'a Rules) -> Result<Vec<Item>, Vec<String>> { let mut g = Graph::new(id, root, source, request, rules); g.run(); let bad = g.errors(); if bad.is_empty() { Ok(g.items()) } else { Err(bad) } }
+    pub fn resolve(id: Id, root: Variant, source: &'a dyn Source, request: &'a Request, rules: &'a Rules) -> Result<Vec<Item>, Vec<String>> {
+        let mut g = Graph::new(id, root, source, request, rules); g.run();
+        // Gradle aligns with a platform that exists only in the graph. Which version it has is known once its members are, so the walk goes on from there until nothing moves.
+        let mut top = vec![None; rules.align.len()]; let mut rounds = 0;
+        loop {
+            let (next, fits) = g.align(&mut top).map_err(|e| vec![e])?; if fits || next == g.aligned { break; }
+            rounds += 1; if rounds > 100 { return Err(vec!["the aligned libraries do not settle on one version".into()]); }
+            g.aligned = next; for m in 0..g.modules.len() { if g.aligned.contains_key(&g.modules[m].id) && !g.modules[m].selectors.is_empty() { g.modules[m].defer = false; g.update_selection(m); } } g.run();
+        }
+        let bad = g.errors(); if bad.is_empty() { Ok(g.items()) } else { Err(bad) }
+    }
+    /// What the members of each aligned group must have: the version that one of them is bound to, or else the highest that any had so far. And whether all have it already.
+    fn align(&self, top: &mut [Option<Text>]) -> Result<(HashMap<Id, Text>, bool), String> {
+        let (mut out, mut fits) = (HashMap::new(), true);
+        for (patterns, top) in self.rules.align.iter().zip(top) {
+            let members: Vec<(&Module, &Text)> = self.modules.iter().filter_map(|m| { let c = &self.comps[m.selected?]; (&*m.id.0 != PROJECT && !c.version.is_empty() && c.nodes.iter().any(|&n| self.selected(n)) && patterns.iter().any(|p| Repo::matches(p, &m.id, Some(&c.version)))).then_some((m, &c.version)) }).collect();
+            let bound = version::best(members.iter().filter(|(m, _)| m.selectors.iter().any(|&s| { let s = &self.selectors[s]; s.force || !s.want.strictly.is_empty() })).map(|x| &**x.1));
+            let Some(v) = bound.or_else(|| version::best(members.iter().map(|x| &**x.1).chain(top.as_deref()))).map(Text::from) else { continue };
+            for (m, own) in members { if *own == v || self.source.has(&m.id, &v)? { fits &= *own == v; out.insert(m.id.clone(), v.clone()); } }
+            *top = Some(v);
+        }
+        Ok((out, fits))
+    }
     fn new(id: Id, root: Variant, source: &'a dyn Source, request: &'a Request, rules: &'a Rules) -> Graph<'a> {
-        let nothing: Strict = Default::default(); let mut g = Graph { source, request, rules, modules: vec![], ids: HashMap::new(), comps: vec![], nodes: vec![], edges: vec![], selectors: vec![], keys: HashMap::new(), queue: VecDeque::new(), strict: false, none: Rc::new(Filter::default()), nothing, steps: 0 };
+        let nothing: Strict = Default::default(); let mut g = Graph { source, request, rules, modules: vec![], ids: HashMap::new(), comps: vec![], nodes: vec![], edges: vec![], selectors: vec![], keys: HashMap::new(), queue: VecDeque::new(), strict: false, none: Rc::new(Filter::default()), nothing, aligned: HashMap::new(), steps: 0 };
         let m = g.module(&id); let what = Arc::new(Component { variants: vec![root], from: usize::MAX }); let c = g.comp(m, &"local".into()); g.modules[m].selected = Some(c); let n = g.add_node(c, what, 0, true); g.more(n); g
     }
     fn module(&mut self, id: &Id) -> usize { if let Some(&m) = self.ids.get(id) { return m; } let m = self.modules.len(); self.modules.push(Module { id: id.clone(), selectors: vec![], forced: false, defer: false, versions: vec![], selected: None, hard: 0, waiting: vec![], unattached: vec![], changes: 0 }); self.ids.insert(id.clone(), m); m }
@@ -112,6 +138,7 @@ impl<'a> Graph<'a> {
             let mut c: Vec<Text> = vec![]; for (_, v) in &got { if let Ok(v) = v { if !c.contains(v) { c.push(v.clone()); } } } if c.len() > 1 { c.retain(|v| !v.is_empty()); }
             // If they differ but rank the same, the first one counts.
             c.reverse(); let v = version::best(c.iter().map(|v| &**v))?; v.into() };
+        let pick = match self.aligned.get(&self.modules[m].id) { Some(v) if !pick.is_empty() && !self.refuses(m, v) && !got.iter().any(|g| self.selectors[g.0].force) => v.clone(), _ => pick };
         let refused = self.refuses(m, &pick); let c = self.comp(m, &pick); if refused { self.comps[c].refused = true; } Some(c)
     }
     fn before(&self, a: usize, b: usize) -> Ordering { // Less: `a` comes first.
@@ -277,4 +304,79 @@ impl<'a> Graph<'a> {
 fn own_files(f: &Files, name: &str, version: &str) -> Vec<File> {
     let plain = |ext: &str, or_jar: bool, may_miss: bool| { let n: Text = format!("{name}-{version}.{ext}").into(); vec![File { url: n.clone(), name: n, kind: ext.into(), sha256: None, or_jar, may_miss }] };
     match f { Files::None => vec![], Files::Maybe => plain("jar", false, true), Files::Packaging(p) => plain(p, &**p != "jar", false), Files::Listed(l) => l.iter().map(|(n, u, s)| File { name: n.clone(), url: u.clone(), kind: u.rsplit('.').next().unwrap_or("").into(), sha256: s.clone(), or_jar: false, may_miss: false }).collect() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{choose::Use, metadata::{self, ComponentRule}};
+
+    /// Libraries by group:name:version with what they depend on, as `tests/static_tools.py` and the comparison with Gradle 9.3.1 have them.
+    struct Published { all: HashMap<String, Vec<&'static str>>, rules: Vec<ComponentRule>, /// Nobody can say whether these are there.
+        silent: Vec<&'static str> }
+    fn dep(c: &str) -> Dep { let p: Vec<&str> = c.split(':').collect(); let v = p.get(2).copied().unwrap_or(""); Dep { group: p[0].into(), name: p[1].into(), version: v.strip_suffix("!!").map_or(Want::of(v), |s| Want { strictly: s.into(), requires: s.into(), ..Default::default() }), ..Default::default() } }
+    impl Source for Published {
+        fn component(&self, id: &Id, v: &str) -> Result<Arc<Component>, String> {
+            let key = format!("{}:{}:{v}", id.0, id.1); let deps = self.all.get(&key).ok_or("not found")?;
+            let side = |name: &str, usage: &str| Variant { name: name.into(), attributes: vec![(USAGE.into(), usage.into())], capabilities: vec![], deps: deps.iter().map(|d| dep(d)).collect(), files: Files::Packaging("jar".into()), elsewhere: false, exclude: vec![] };
+            Ok(metadata::apply(&self.rules, id, v, Arc::new(Component { variants: vec![side("compile", "java-api"), side("runtime", "java-runtime")], from: 0 })))
+        }
+        fn has(&self, id: &Id, v: &str) -> Result<bool, String> { let key = format!("{}:{}:{v}", id.0, id.1); if self.silent.contains(&key.as_str()) { return Err(format!("{key}: no answer")); } Ok(self.all.contains_key(&key)) }
+        fn newest(&self, _: &Id, _: &Ask, _: &dyn Fn(&str) -> bool) -> Result<String, String> { Err("nothing here asks for a range".into()) }
+    }
+    fn published(rules: Vec<ComponentRule>) -> Published {
+        let all = [("f:core:1", vec![]), ("f:core:2", vec![]), ("f:core:3", vec![]), ("f:a:1", vec!["f:core:1"]), ("f:a:2", vec!["f:core:2", "z:new:1"]),
+            ("f:b:1", vec!["f:core:1"]), ("f:b:2", vec!["f:core:2", "z:bnew:1"]), ("f:b:3", vec!["f:core:3"]), ("f:solo:1", vec!["f:core:1"]),
+            ("z:new:1", vec![]), ("z:bnew:1", vec![]), ("z:extra:1", vec!["z:deep:1"]), ("z:deep:1", vec![]), ("z:bad:1", vec!["z:deep:1"]),
+            ("h:lib:1", vec!["z:bad:1", "z:new:1"]), ("h:up:1", vec!["f:a:2"]), ("h:legacy:1", vec![]), ("h:modern:1", vec![])];
+        Published { all: all.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), rules, silent: vec![] }
+    }
+    fn walk(from: &Published, want: Use, rules: &Rules, asks: &[&str]) -> Result<String, Vec<String>> {
+        let root = Variant { name: "root".into(), attributes: vec![], capabilities: vec![], deps: asks.iter().map(|d| dep(d)).collect(), files: Files::None, elsewhere: false, exclude: vec![] };
+        let l = Graph::resolve((PROJECT.into(), ":x".into()), root, from, &Request::jvm(want, 17), rules)?;
+        Ok(l[1..].iter().map(|i| format!("{}:{}:{}", i.id.0, i.id.1, i.version)).collect::<Vec<_>>().join(" "))
+    }
+
+    #[test]
+    fn aligns_as_gradles_virtual_platform_does() {
+        let family = || Rules { align: vec![vec!["f:*".into()]], ..Default::default() };
+        let go = |rules: &Rules, asks: &[&str]| walk(&published(vec![]), Use::Runtime, rules, asks).unwrap();
+        // What Gradle 9.3.1 prints for the same poms with `belongsTo("f:virtual:${id.version}")`. `solo` was never published in 2, so it stays.
+        assert_eq!(go(&family(), &["f:a:1", "f:b:2", "f:solo:1"]), "f:a:2 f:b:2 f:solo:1 f:core:2 z:bnew:1 z:new:1");
+        assert_eq!(go(&family(), &["f:b:1", "f:solo:1", "h:up:1"]), "f:b:2 f:solo:1 h:up:1 f:a:2 f:core:2 z:new:1 z:bnew:1");
+        // There is no a:3, and a:2 is not taken in its place.
+        assert_eq!(go(&family(), &["f:a:1", "f:b:3", "f:solo:1"]), "f:a:1 f:b:3 f:solo:1 f:core:3");
+        // One that is bound to a version binds the others, also downwards.
+        assert_eq!(go(&family(), &["f:a:1!!", "f:b:2"]), "f:a:1 f:b:1 f:core:1");
+        let mut forced = family(); forced.force.insert(("f".into(), "b".into()), "1".into());
+        assert_eq!(go(&forced, &["f:a:2", "f:b:2"]), "f:a:1 f:b:1 f:core:1");
+        assert_eq!(go(&family(), &["h:up:1", "z:extra:1", "f:solo:1", "f:b:1"]), "h:up:1 z:extra:1 f:solo:1 f:b:2 f:a:2 z:deep:1 f:core:2 z:new:1 z:bnew:1");
+        // Without the rule each has what it was asked for in.
+        assert_eq!(go(&Rules::default(), &["f:a:1", "f:b:2"]), "f:a:1 f:b:2 f:core:2 z:bnew:1");
+    }
+
+    #[test]
+    fn an_unanswered_question_about_a_version_is_not_a_no() {
+        let mut from = published(vec![]); from.silent.push("f:a:2");
+        let rules = Rules { align: vec![vec!["f:*".into()]], ..Default::default() };
+        assert_eq!(walk(&from, Use::Runtime, &rules, &["f:a:1", "f:b:2"]).unwrap_err(), ["f:a:2: no answer"]);
+    }
+
+    #[test]
+    fn follows_changed_metadata_as_gradle_does() {
+        let rule = |variants: &[&str], remove: &[&str]| ComponentRule { module: "h:lib".into(), variants: variants.iter().map(|v| v.to_string()).collect(), add: vec![dep("z:extra:1")], remove: remove.iter().map(|v| v.to_string()).collect(), capabilities: vec![] };
+        let both = published(vec![rule(&[], &["z:bad"])]);
+        for want in [Use::Runtime, Use::Compile] { assert_eq!(walk(&both, want, &Rules::default(), &["h:lib:1", "f:a:1"]).unwrap(), "h:lib:1 f:a:1 z:new:1 z:extra:1 f:core:1 z:deep:1"); }
+        let one = published(vec![rule(&["runtime"], &[])]);
+        assert_eq!(walk(&one, Use::Runtime, &Rules::default(), &["h:lib:1"]).unwrap(), "h:lib:1 z:bad:1 z:new:1 z:extra:1 z:deep:1");
+        assert_eq!(walk(&one, Use::Compile, &Rules::default(), &["h:lib:1"]).unwrap(), "h:lib:1 z:bad:1 z:new:1 z:deep:1");
+    }
+
+    #[test]
+    fn two_libraries_with_one_capability_are_refused() {
+        let from = published(vec![ComponentRule { module: "h:legacy".into(), capabilities: vec![("h".into(), "modern".into())], ..Default::default() }]);
+        assert_eq!(walk(&from, Use::Runtime, &Rules::default(), &["h:legacy:1"]).unwrap(), "h:legacy:1");
+        let e = walk(&from, Use::Runtime, &Rules::default(), &["h:legacy:1", "h:modern:1"]).unwrap_err();
+        assert!(e.iter().any(|e| e.contains("h:legacy:1 and h:modern:1 both contain h:modern")), "{e:?}");
+    }
 }

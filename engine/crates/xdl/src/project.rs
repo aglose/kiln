@@ -26,6 +26,8 @@ pub struct Project {
     pub force: Vec<Library>,
     /// Group and name, and what is taken in its place wherever it is asked for: a library with a version, or a module.
     pub replace: Vec<((String, String), On)>,
+    /// What libraries should have said about themselves, in order.
+    pub metadata_rules: Vec<MetadataRule>,
     pub default_variant: Option<String>,
     pub kotlin_version: String,
     pub ksp_version: Option<String>,
@@ -58,6 +60,20 @@ pub enum Address {
     MavenCentral,
     GradlePluginPortal,
     Url(String),
+}
+
+/// Group, group:name or group:name:version, with `*` for anything, and what changes for the libraries it fits.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MetadataRule {
+    pub module: String,
+    /// Empty: all.
+    pub variants: Vec<String>,
+    pub add: Vec<Library>,
+    /// `group` or `group:name`.
+    pub remove: Vec<String>,
+    pub capabilities: Vec<(String, String)>,
+    /// All libraries of the rules with this name have one version.
+    pub align: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -449,6 +465,44 @@ pub struct Features {
     pub baseline_profile: Option<BaselineProfile>,
     pub coverage: Option<Coverage>,
     pub roborazzi: bool,
+    pub ktlint: Option<Ktlint>,
+    pub detekt: Option<Detekt>,
+}
+
+/// Which files of a module a tool for its sources reads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Chosen {
+    /// Folders relative to the module's. None: those that are usual for the tool.
+    pub sources: Option<Vec<String>>,
+    /// Relative to each source folder. Empty: all.
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Ktlint {
+    pub version: String,
+    pub rule_sets: Vec<Library>,
+    /// Relative to the project's root.
+    pub editor_config: Option<String>,
+    /// Relative to the module's folder.
+    pub baseline: Option<String>,
+    pub scripts: bool,
+    pub files: Chosen,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Detekt {
+    pub version: String,
+    pub plugins: Vec<Library>,
+    /// Relative to the project's root.
+    pub config: Vec<String>,
+    /// Relative to the module's folder.
+    pub baseline: Option<String>,
+    pub build_upon_default: bool,
+    pub all_rules: bool,
+    pub disable_defaults: bool,
+    pub files: Chosen,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1104,6 +1158,7 @@ impl<'a> Evaluated<'a> {
             repositories: b.repositories(p),
             force: b.force(p),
             replace: b.replace(p),
+            metadata_rules: b.metadata_rules(p),
             default_variant: b.text(p, "defaultVariant"),
             kotlin_version: tools.and_then(|t| b.version(t, "kotlin")).unwrap_or_default(),
             ksp_version: tools.and_then(|t| b.version(t, "ksp")),
@@ -1317,6 +1372,54 @@ impl<'e, 'a> Build<'e, 'a> {
         all
     }
 
+    fn metadata_rules(&mut self, r: See<'e, 'a>) -> Vec<MetadataRule> {
+        let mut all = vec![];
+        for i in self.items(r, "metadataRules") {
+            let Val::Rec(x) = &i.val else { continue };
+            let x = See(x);
+            let module = self.text(x, "module").unwrap_or_default();
+            if parts_of(&module) > 3 || module.split(':').any(|p| p.is_empty() || p.contains(char::is_whitespace)) {
+                self.error(self.get(x, "module").map_or(i.at, |m| m.at), format!("\"{module}\" is not a library"), "write \"group\", \"group:name\" or \"group:name:version\", with * for anything");
+            }
+            let mut rule = MetadataRule { module, variants: self.texts(x, "variants"), align: self.text(x, "alignGroup"), ..Default::default() };
+            for (at, on) in self.notations_at(x, "addDependency") {
+                match on {
+                    On::Library(l) if l.version.is_some() => rule.add.push(l),
+                    _ => self.error(at, "a dependency that a library should have named needs its version", "write \"group:name:version\""),
+                }
+            }
+            for i in self.items(x, "removeDependency") {
+                let Some(t) = text_of(i) else { continue };
+                if parts_of(&t) > 2 || t.split(':').any(|p| p.is_empty() || p.contains(char::is_whitespace)) {
+                    self.error(i.at, format!("\"{t}\" is not a dependency to remove"), "write \"group:name\" or \"group\", without a version");
+                }
+                rule.remove.push(t);
+            }
+            for i in self.items(x, "addCapability") {
+                let Some(t) = text_of(i) else { continue };
+                match t.split(':').collect::<Vec<_>>()[..] {
+                    [g, n] if !g.is_empty() && !n.is_empty() && !t.contains([' ', '*']) => rule.capabilities.push((g.into(), n.into())),
+                    _ => self.error(i.at, format!("\"{t}\" is not a capability"), "write \"group:name\", without a version"),
+                }
+            }
+            if rule.align.as_deref() == Some("") {
+                self.error(i.at, "`alignGroup` needs a name", "rules with the same name get one version");
+            }
+            if rule.align.is_some() && parts_of(&rule.module) == 3 {
+                self.error(i.at, "`alignGroup` decides the version, so `module` cannot name one", "write \"group\" or \"group:name\"");
+            }
+            // A variant has no version of its own, only the whole library has.
+            if rule.align.is_some() && !rule.variants.is_empty() {
+                self.error(i.at, "`alignGroup` is for whole libraries, and `variants` names a part of them", "write two rules");
+            }
+            if rule.align.is_none() && rule.add.is_empty() && rule.remove.is_empty() && rule.capabilities.is_empty() {
+                self.error(i.at, "this rule changes nothing", "add `addDependency`, `removeDependency`, `addCapability` or `alignGroup`");
+            }
+            all.push(rule);
+        }
+        all
+    }
+
     fn repositories(&mut self, r: See<'e, 'a>) -> Vec<Repository> {
         let address = |i: &Item| match &i.val {
             Val::One(Value { kind: Kind::Sym(s), .. }) => Some(match &**s {
@@ -1437,6 +1540,37 @@ impl<'e, 'a> Build<'e, 'a> {
 
     fn notations(&mut self, r: See<'e, 'a>, name: &str) -> Vec<On> {
         self.items(r, name).into_iter().filter_map(|i| if let Val::One(v) = &i.val { Some((v, i.at)) } else { None }).flat_map(|(v, at)| self.notation(v, at)).collect()
+    }
+
+    /// Like `notations`, each with the place that names it.
+    fn notations_at(&mut self, r: See<'e, 'a>, name: &str) -> Vec<(Origin, On)> {
+        self.items(r, name).iter().filter_map(|i| if let Val::One(v) = &i.val { Some((v, i.at)) } else { None })
+            .flat_map(|(v, at)| self.notation(v, at).into_iter().map(move |on| (at, on)).collect::<Vec<_>>()).collect()
+    }
+
+    /// Libraries with a version, for a tool that has nothing to do with the versions of the project.
+    fn tool_libraries(&mut self, r: See<'e, 'a>, name: &str) -> Vec<Library> {
+        let mut all = vec![];
+        for (at, on) in self.notations_at(r, name) {
+            match on {
+                On::Library(l) if l.version.is_some() => all.push(l),
+                _ => self.error(at, format!("'{name}' takes libraries with their versions"), "write \"group:name:version\" or :libs.name"),
+            }
+        }
+        all
+    }
+
+    /// The version of a tool whose major versions Kiln knows how to run.
+    fn tool_version(&mut self, r: See<'e, 'a>, tool: &str) -> String {
+        let version = self.version(r, "version").unwrap_or_default();
+        if let Some(at) = self.get(r, "version").map(|i| i.at).filter(|_| !version.is_empty() && !(version.starts_with("1.") && version.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)))) {
+            self.error(at, format!("Kiln cannot run {tool} {version}"), format!("use a version 1.x of {tool}"));
+        }
+        version
+    }
+
+    fn chosen(&self, r: See<'e, 'a>) -> Chosen {
+        Chosen { sources: self.get(r, "sources").map(|_| self.texts(r, "sources")), include: self.texts(r, "include"), exclude: self.texts(r, "exclude") }
     }
 
     fn library(&mut self, r: See<'e, 'a>, name: &str) -> Option<Library> {
@@ -1565,7 +1699,8 @@ impl<'e, 'a> Build<'e, 'a> {
         for e in &rec.exts {
             let before = deps.len();
             let (x, via): (_, &'static str) = (See(e), &self.e.s.scopes[e.scope].block);
-            if self.flag(x, "addLibraries") {
+            // Tools for the sources bring no libraries.
+            if self.e.s.scopes[e.scope].props.iter().any(|p| &*p.name == "addLibraries") && self.flag(x, "addLibraries") {
                 self.all_dependencies(x, None, Some(via), &mut deps);
                 for (name, i) in self.map(x, "buildTypes") {
                     let Val::Rec(b) = &i.val else { continue };
@@ -2226,6 +2361,24 @@ impl<'e, 'a> Build<'e, 'a> {
             }),
             coverage: on("coverage").map(|x| Coverage { measured_in: self.texts(x, "measuredIn"), jacoco: self.version(x, "jacoco"), exclude: self.texts(x, "exclude") }),
             roborazzi: on("roborazzi").is_some(),
+            ktlint: on("ktlint").map(|x| Ktlint {
+                version: self.tool_version(x, "ktlint"),
+                rule_sets: self.tool_libraries(x, "ruleSets"),
+                editor_config: self.text(x, "editorConfig"),
+                baseline: self.text(x, "baseline"),
+                scripts: self.flag(x, "scripts"),
+                files: self.chosen(x),
+            }),
+            detekt: on("detekt").map(|x| Detekt {
+                version: self.tool_version(x, "detekt"),
+                plugins: self.tool_libraries(x, "plugins"),
+                config: self.texts(x, "config"),
+                baseline: self.text(x, "baseline"),
+                build_upon_default: self.flag(x, "buildUponDefaultConfig"),
+                all_rules: self.flag(x, "allRules"),
+                disable_defaults: self.flag(x, "disableDefaultRuleSets"),
+                files: self.chosen(x),
+            }),
         }
     }
 }
@@ -2235,6 +2388,10 @@ fn text_of(i: &Item) -> Option<String> {
         Val::One(Value { kind: Kind::Str(s) | Kind::Sym(s) | Kind::Ident(s), .. }) => Some(s.to_string()),
         _ => None,
     }
+}
+
+fn parts_of(notation: &str) -> usize {
+    notation.split(':').count()
 }
 
 fn keep_rules(i: &Item) -> Option<KeepRules> {

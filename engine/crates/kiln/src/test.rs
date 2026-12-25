@@ -269,7 +269,7 @@ impl Engine {
 
 /// Gradle Test includes and excludes match compiled files, relative to a
 /// classes root. A whole ** segment can consume zero or more directories.
-fn class_pattern(pattern: &str, path: &str) -> bool {
+pub(crate) fn class_pattern(pattern: &str, path: &str) -> bool {
     fn matches<T>(parts: &[T], values: &[T], star: impl Fn(&T) -> bool, same: impl Fn(&T, &T) -> bool) -> bool {
         let mut ok = vec![false; values.len() + 1];
         ok[0] = true;
