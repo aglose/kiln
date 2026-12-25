@@ -82,16 +82,15 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     }
     let mut jars = CompilerJars { lock, known: BTreeMap::new(), cache: files::Store::open().gradle };
     let (unknown, mut advice) = root_plugins(model);
-    // These dependencies are only installed by device-test. Keep their exact
-    // declarations and block that command until we can install them.
-    if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| !matches!(h, On::File(_)))) {
-        advice.push("androidTestUtil declares Maven or project helpers. Keep Gradle for device tests in those modules.");
+    // Android Test Orchestrator requires per-test orchestration that Kiln does not run yet.
+    if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if l.group == "androidx.test" && l.name == "orchestrator"))) {
+        advice.push("androidTestUtil declares Android Test Orchestrator. Keep Gradle for Orchestrator-managed device tests.");
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or(""); for u in unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
-        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); if m.kind != ModuleKind::AndroidTest { module(x, m, p, root, &mut l); } out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
+        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); module(x, m, p, root, &mut l); out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
         if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && m.kind == ModuleKind::AndroidApplication) {
             out.push(format!("Kiln follows version {plugin} of the Android plugin, and the project uses {v}"));
@@ -192,12 +191,14 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
     same("minSdk", number(&e["minSdk"]), Some(flavors.iter().find_map(|f| f.min_sdk).unwrap_or(k.min_sdk).to_string()));
-    if m.kind == ModuleKind::AndroidApplication {
+    if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) {
         same("targetSdk", number(&e["targetSdk"]), k.target_for(&v).map(|n| n.to_string()));
         if let Ok((id, code, ver)) = k.identity(&v, o) {
             same("applicationId", text(&e["applicationId"]), Some(id));
-            same("versionName", text(&e["versionName"]), ver);
-            same("versionCode", number(&e["versionCode"]), code.map(|n| n.to_string()));
+            if m.kind == ModuleKind::AndroidApplication {
+                same("versionName", text(&e["versionName"]), ver);
+                same("versionCode", number(&e["versionCode"]), code.map(|n| n.to_string()));
+            }
         } else { out.push("cannot read the application version".into()); }
         if let Some(f) = e["signing"]["file"].as_str() {
             let key = k.signing_for(&v).unwrap_or("debug"); let own = k.signing.iter().find(|s| s.name == key).and_then(|s| o.text(&s.store_file).ok()).map(|s| base.join(s));
@@ -347,7 +348,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
                     helpers.push(On::Module(module.into()));
                 } else {
                     let files = kiln_xdl::convert::device_helper_files(root, &m.dir, &d["files"])?;
-                    if m.kind != ModuleKind::AndroidApplication { return None; }
+                    if m.android.is_none() { return None; }
                     let project = p.root.canonicalize().ok()?;
                     for file in &files {
                         let resolved = project.join(&m.dir).join(file).canonicalize().ok()?;
@@ -370,7 +371,8 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         ("returnDefaultValues", &a["tests"]["defaults"], t.return_default_values), ("JUnit Platform", &run["platform"], t.junit_platform)] {
         check(name, g.as_bool().is_some_and(|v| v != ours));
     }
-    if m.kind == ModuleKind::AndroidApplication {
+    if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest)
+        || (m.kind == ModuleKind::AndroidLibrary && (x["deviceCompile"].is_array() || x["deviceRuntime"].is_array())) {
         let device = &a["tests"];
         for (flag, label) in [("runnerArguments", "testInstrumentationRunnerArguments"), ("customTestId", "testApplicationId"),
             ("customNamespace", "testNamespace"), ("flavorRunner", "flavor testInstrumentationRunner"), ("orchestrator", "Android Test Orchestrator")] {
@@ -381,6 +383,9 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         }
         check("animationsDisabled", device["noAnimations"].as_bool().is_some_and(|b| b != t.animations_disabled));
         check("testInstrumentationRunner", device["runner"].as_str().is_some_and(|r| r != t.runner.as_deref().unwrap_or("android.test.InstrumentationTestRunner")));
+        if m.kind == ModuleKind::AndroidLibrary {
+            check("testOptions.targetSdk", device["targetSdk"].as_i64().is_some_and(|v| Some(v) != t.target_sdk));
+        }
     }
     check("testFixtures", (x["testFixtures"] == true) != t.fixtures.as_ref().is_some_and(|f| f.enabled));
     check("testFixtures androidResources", (x["testFixturesResources"] == true) != t.fixtures.as_ref().is_some_and(|f| f.android_resources));
@@ -445,10 +450,10 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
     }
     let layers: Vec<_> = std::iter::once(a).chain(v.flavors.iter().filter_map(|n| find("flavors", n))).chain([b]).collect();
     let expected = |key: &str| layers.iter().flat_map(|l| words(&l[key])).map(|path| crate::files::plain(Path::new(path))).collect::<Vec<_>>();
-    if m.kind == ModuleKind::AndroidApplication {
-        if let Some(device) = e.get("device").filter(|d| d.is_object()) {
+    if let Some(device) = e.get("device").filter(|d| d.is_object()) {
+        if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest | ModuleKind::AndroidLibrary) {
             let t = k.device_for(v, &m.testing);
-            if device["testApplicationId"].as_str() != t.test_id.as_deref() { out.push("testApplicationId differs".into()); }
+            if m.kind != ModuleKind::AndroidTest && device["testApplicationId"].as_str() != t.test_id.as_deref() { out.push("testApplicationId differs".into()); }
             let default = "android.test.InstrumentationTestRunner";
             if device["runner"].as_str().unwrap_or(default) != t.runner.as_deref().unwrap_or(default) {
                 out.push("testInstrumentationRunner differs".into());
@@ -459,21 +464,25 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
                 gradle.is_none() || gradle != p.outside.text(source).ok().as_deref()
             }) { out.push("testInstrumentationRunnerArguments differ or cannot be verified".into()); }
         }
+    }
+    if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) {
         if let Some(signing) = e.get("signing") {
             if signing.is_null() != k.signing_for(v).is_none() {
                 out.push(if k.signing_for(v).is_none() { "Gradle signs this variant, Kiln leaves it unsigned" }
                     else { "Gradle leaves this variant unsigned, Kiln signs it" }.into());
             }
         }
-        if b.get("debugSymbolLevel").is_some() && b["debugSymbolLevel"].as_str() != bt.debug_symbol_level.as_deref() {
-            out.push(format!("debugSymbolLevel differs for {}", v.name));
+        if m.kind == ModuleKind::AndroidApplication {
+            if b.get("debugSymbolLevel").is_some() && b["debugSymbolLevel"].as_str() != bt.debug_symbol_level.as_deref() {
+                out.push(format!("debugSymbolLevel differs for {}", v.name));
+            }
+            let want = expected("keep");
+            let got: Vec<_> = k.rules_for(v).collect();
+            if got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
+                KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
+                KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
+            }) { out.push(format!("keepRules differ for {}", v.name)); }
         }
-        let want = expected("keep");
-        let got: Vec<_> = k.rules_for(v).collect();
-        if got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
-            KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
-            KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
-        }) { out.push(format!("keepRules differ for {}", v.name)); }
         let v1 = (21..24).contains(&k.min_for(v));
         for (i, flag) in e["signing"]["schemes"].as_array().into_iter().flatten().enumerate() {
             if flag.as_bool().is_some_and(|on| on != (i == 1 || (i == 0 && v1))) {
@@ -489,7 +498,7 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
             };
             if !mine.is_some_and(|n| n.eq_ignore_ascii_case(alias)) { out.push("signing key alias differs or cannot be read".into()); }
         }
-    } else if expected("consumerKeep").into_iter().ne(k.consumer_rules_for(v).map(|f| crate::files::plain(&base.join(f)))) {
+    } else if m.kind == ModuleKind::AndroidLibrary && expected("consumerKeep").into_iter().ne(k.consumer_rules_for(v).map(|f| crate::files::plain(&base.join(f)))) {
         out.push(format!("consumerKeepRules differ for {}", v.name));
     }
     let ours = k.res_values_for(v);
@@ -645,6 +654,57 @@ mod tests {
             let change = format!(r#"{{"declared":{{"androidTestUtil":[{dep}]}}}}"#);
             assert!(gaps(&change).iter().any(|g| g.contains("androidTestUtil")), "{dep}");
         }
+    }
+
+    #[test]
+    fn orchestrator_keeps_advisory_while_regular_maven_and_project_helpers_do_not() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-helpers-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n");
+        w("helper/kiln.xdl", "androidApplication {\n  applicationId \"a.helper\"\n  namespace \"a.helper\"\n}\n");
+        let check_advice = |helpers: &str| {
+            w("app/kiln.xdl", &format!("androidApplication {{\n  applicationId \"a.app\"\n  namespace \"a.app\"\n  testing {{ device {{ helpers [{helpers}] }} }}\n}}\n"));
+            let p = kiln_xdl::load(&d, &[]).unwrap();
+            let model = serde_json::json!({"root": d.to_str().unwrap(), "modules": []});
+            find(&model, &p, &Lock::default()).1
+        };
+        assert!(check_advice(r#""com.example:helper:1.0", :projects.helper"#).is_empty());
+        let adv = check_advice(r#""androidx.test:orchestrator:1.5.0""#);
+        assert_eq!(adv.len(), 1);
+        assert!(adv[0].starts_with("androidTestUtil"), "{adv:?}");
+        crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn standalone_android_test_module_gaps_are_checked() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-standalone-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  namespace \"a.app\"\n}\n");
+        w("bench/kiln.xdl", "androidTest {\n  app :projects.app\n  namespace \"a.bench\"\n  targetSdk 36\n  testing { device { runner \"androidx.test.runner.AndroidJUnitRunner\" } }\n}\n");
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let mut m = serde_json::json!({"root": d.to_str().unwrap(), "modules": [{
+            "path": ":bench", "kind": "androidTest", "dir": "bench", "variant": "debug", "plugins": [], "declared": {},
+            "android": {"namespace": "a.bench", "compileSdk": 36, "minSdk": 24, "targetSdk": 36, "desugar": false,
+                "targetProjectPath": ":app", "features": {}, "sourceSets": {},
+                "tests": {"runner": "androidx.test.runner.AndroidJUnitRunner"}},
+            "effective": {"applicationId": "a.bench", "minSdk": 24, "targetSdk": 36, "sets": ["main", "debug"],
+                "signing": {"file": "/home/u/.android/debug.keystore"},
+                "device": {"runner": "androidx.test.runner.AndroidJUnitRunner", "runnerArguments": {}}}
+        }]});
+        let baseline = find(&m, &p, &Lock::default()).0.join("\n");
+        for field in ["selfInstrumenting", "applicationId", "targetSdk", "targetProjectPath", "runner"] {
+            assert!(!baseline.contains(field), "unexpected {field} in {baseline}");
+        }
+        m["modules"][0]["android"]["selfInstrumenting"] = serde_json::json!(true);
+        assert!(find(&m, &p, &Lock::default()).0.iter().any(|g| g.contains("selfInstrumenting")));
+        m["modules"][0]["android"]["selfInstrumenting"] = serde_json::json!(false);
+        m["modules"][0]["effective"]["applicationId"] = serde_json::json!("a.other");
+        assert!(find(&m, &p, &Lock::default()).0.iter().any(|g| g.contains("applicationId")));
+        m["modules"][0]["effective"]["applicationId"] = serde_json::json!("a.bench");
+        m["modules"][0]["effective"]["targetSdk"] = serde_json::json!(35);
+        assert!(find(&m, &p, &Lock::default()).0.iter().any(|g| g.contains("targetSdk")));
+        crate::files::remove(&d).unwrap();
     }
     #[test] fn nothing_is_dropped_in_silence() {
         assert!(gaps("{}").is_empty(), "{:?}", gaps("{}"));

@@ -454,3 +454,89 @@ fn test_fixtures_and_junit_filters_survive_import() {
     let jvm = p.module(":jvm-fixtures").unwrap();
     assert!(jvm.testing.fixtures.as_ref().is_some_and(|f| f.enabled && !f.android_resources));
 }
+
+#[test]
+fn library_and_standalone_android_test_settings_survive_import() {
+    use kiln_xdl::project::{ModuleKind, On};
+    let mut data = model();
+    // Make :core:data the target application and :core:keys a helper application.
+    data["modules"][0]["kind"] = json!("androidApplication");
+    data["modules"][0]["android"]["applicationId"] = json!("org.example.app");
+    data["modules"][0]["android"]["versionCode"] = json!(1);
+    data["modules"][0]["android"]["resourcePrefix"] = Value::Null;
+    data["modules"][1]["kind"] = json!("androidApplication");
+    data["modules"][1]["android"]["applicationId"] = json!("org.example.helper");
+    data["modules"][1]["android"]["versionCode"] = json!(1);
+    data["modules"][1]["android"]["resourcePrefix"] = Value::Null;
+    // Configure :home (androidLibrary) with library device test settings and mixed helpers.
+    data["modules"][2]["android"]["tests"] = json!({
+        "targetSdk": 36, "testNamespace": "org.example.home.checks",
+        "testApplicationId": "org.example.home.custom.test", "runner": "androidx.test.runner.AndroidJUnitRunner",
+        "runnerArguments": {"mode": "library"}, "noAnimations": true
+    });
+    data["modules"][2]["android"]["flavors"][0]["testApplicationId"] = json!("org.example.home.demo.test");
+    data["modules"][2]["android"]["flavors"][0]["testRunner"] = json!("org.example.DemoRunner");
+    data["modules"][2]["declared"]["androidTestUtil"] = json!([
+        {"files": ["/p/home/fixtures/local.apk"]},
+        {"lib": "com.example:helper:1.0"},
+        {"module": ":core:keys"}
+    ]);
+    // Add a standalone com.android.test module using targetProjectPath (without testedApks) and selfInstrumenting.
+    data["modules"].as_array_mut().unwrap().push(json!({
+        "path": ":bench", "dir": "bench", "kind": "androidTest", "plugins": [],
+        "declared": {
+            "implementation": [{"lib": "androidx.test:runner:1.6.2"}],
+            "androidTestUtil": [{"lib": "com.example:helper:1.0"}, {"module": ":core:keys"}]
+        },
+        "android": {
+            "namespace": "org.example.bench", "applicationId": "org.example.bench.app",
+            "compileSdk": 37, "minSdk": 24, "targetSdk": 36, "buildTools": "36.0.0", "desugar": false,
+            "targetProjectPath": ":core:data", "selfInstrumenting": true,
+            "features": {}, "flavors": [
+                {"name": "demo", "dimension": "content"}, {"name": "prod", "dimension": "content"}
+            ],
+            "buildTypes": [
+                {"name": "debug", "debuggable": true, "minify": false, "coverage": false},
+                {"name": "release", "debuggable": false, "minify": false, "coverage": false}
+            ],
+            "tests": {"runner": "androidx.test.runner.AndroidJUnitRunner", "runnerArguments": {"suite": "bench"}, "noAnimations": true},
+            "packaging": {"excludes": [], "pickFirsts": [], "merges": []}
+        },
+        "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}}
+    }));
+
+    let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+
+    let home = p.module(":home").unwrap();
+    assert_eq!(home.kind, ModuleKind::AndroidLibrary);
+    assert_eq!(home.testing.target_sdk, Some(36));
+    assert_eq!(home.testing.test_namespace.as_deref(), Some("org.example.home.checks"));
+    assert!(home.testing.animations_disabled);
+    assert_eq!(home.testing.helpers.len(), 3);
+    assert!(matches!(&home.testing.helpers[0], On::File(f) if f == "fixtures/local.apk"));
+    assert!(matches!(&home.testing.helpers[1], On::Library(l) if l.to_string() == "com.example:helper:1.0"));
+    assert!(matches!(&home.testing.helpers[2], On::Module(m) if m == ":core:keys"));
+    let demo = home.variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
+    let dev = home.android.as_ref().unwrap().device_for(&demo, &home.testing);
+    assert_eq!(dev.test_id.as_deref(), Some("org.example.home.demo.test"));
+    assert_eq!(dev.runner.as_deref(), Some("org.example.DemoRunner"));
+    assert_eq!(p.outside.text(&dev.runner_arguments[0].1).unwrap(), "library");
+
+    let bench = p.module(":bench").unwrap();
+    assert_eq!(bench.kind, ModuleKind::AndroidTest);
+    let ba = bench.android.as_ref().unwrap();
+    assert_eq!(ba.tested_app.as_deref(), Some(":core:data"));
+    assert!(ba.self_instrumenting);
+    assert_eq!(ba.application_id.as_deref(), Some("org.example.bench.app"));
+    assert_eq!(bench.testing.runner.as_deref(), Some("androidx.test.runner.AndroidJUnitRunner"));
+    assert_eq!(p.outside.text(&bench.testing.runner_arguments[0].1).unwrap(), "bench");
+    assert_eq!(bench.testing.helpers.len(), 2);
+
+    let odd: Vec<_> = compare(&data, &p).into_iter()
+        .filter(|l| l.module == ":bench" && !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging") && l.what != "dependency")
+        .collect();
+    assert!(odd.is_empty(), "{odd:#?}");
+}

@@ -33,7 +33,7 @@ impl Engine {
     /// Gets what this machine does not have yet of the files that these applications or tests need. Gives how many and how large.
     pub fn fetch(&self, of: &[&Module], offline: bool) -> Res<(usize, u64)> {
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
-        for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
+        for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
         for m in self.needed(&roots)? { for k in ["compile", "processors"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
         for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")) { want.extend(self.lock.parts(t).map(String::as_str)); }
         let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.lock().unwrap().insert(id); Ok(r)
@@ -64,7 +64,9 @@ impl Engine {
     /// An error comes with the step that failed; `kiln` stands for what happens before the first one.
     pub fn build(&self, app: &str, bundle: bool) -> Result<Built, Vec<(String, String)>> { self.go(app, bundle).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] }) }
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
-        let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?; if app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
+        let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?;
+        if !matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
+        if bundle && app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is an androidTest module and cannot build an app bundle", app.path)); }
         let (used, libs) = self.parts(app)?; let mut roots = used.clone(); roots.push(app); let all = self.needed(&roots)?; let used: BTreeSet<&str> = used.iter().map(|m| m.path.as_str()).collect();
         let mut from: BTreeSet<&str> = libs.iter().copied().collect(); for m in &all { from.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); }
         let from: Vec<&str> = from.into_iter().collect(); kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;

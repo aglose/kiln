@@ -1785,6 +1785,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 a.consumer_keep_rules = self.texts(r, "consumerKeepRules");
             }
             _ => {
+                a.application_id = self.text(r, "applicationId");
                 a.tested_app = self.module_in(r, "app");
                 a.self_instrumenting = self.flag(r, "selfInstrumenting");
             }

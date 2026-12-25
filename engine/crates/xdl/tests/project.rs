@@ -491,3 +491,15 @@ fn generated_assets_parse_merge_and_validate() {
         assert!(e.contains(says), "{bad}: {e}");
     }
 }
+
+#[test]
+fn device_helpers_and_standalone_test_targets_must_be_other_applications() {
+    let helper_self = format!("{APP}\n").replace("  compose {}", "  testing { device { helpers [:projects.app] } }\n  compose {}");
+    assert!(errors(ROOT, &[("app", &helper_self)]).contains("cannot be its own device test helper"));
+    let helper_lib = format!("{APP}\n").replace("  compose {}", "  testing { device { helpers [:projects.core.data] } }\n  compose {}");
+    assert!(errors(ROOT, &[("app", &helper_lib)]).contains("device test helper :core:data must be an androidApplication"));
+    let test_lib = "androidTest {\n  app :projects.core.data\n  namespace \"org.example.bench\"\n}\n";
+    assert!(errors(ROOT, &[("feature/home", test_lib)]).contains("can only test an androidApplication"));
+    let test_self = "androidTest {\n  app :projects.feature.home\n  namespace \"org.example.bench\"\n}\n";
+    assert!(errors(ROOT, &[("feature/home", test_self)]).contains("cannot test itself"));
+}
