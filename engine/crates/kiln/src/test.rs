@@ -41,7 +41,7 @@ impl Engine {
         self.compile_steps(&mut p, &all, &wants_manifest)?;
         let below = |m: &'_ Module, k: &str| -> Res<Vec<String>> { Ok(self.parts(m)?.0.iter().map(|x| n(&x.path, k)).chain([n(&m.path, k)]).collect()) };
         for m in apps.iter().copied() {
-            let a = m.path.as_str(); p.add(self, n(a, "manifest"), below(m, "manifest")?, 0.5, 50, move || self.manifest(m));
+            let a = m.path.as_str(); p.add(self, n(a, "manifest"), below(m, "manifest")?.into_iter().chain(self.feature_modules(m)?.iter().map(|x| n(&x.path, "manifest"))), 0.5, 50, move || self.manifest(m));
             p.add(self, n(a, "link"), below(m, "resources")?.into_iter().chain([n(a, "manifest")]).chain(self.parts(m)?.1.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.link(m));
             if m.features.hilt.is_some() { p.add(self, n(a, "hilt"), below(m, "kotlin")?.into_iter().chain(below(m, "javac")?), 3.0, 600, move || self.hilt(m)); }
         }

@@ -131,6 +131,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         let tf_sets: Vec<String> = all.iter().enumerate().map(|(i, s)| if i == 0 { "testFixtures".into() } else { format!("testFixtures{}", kiln_xdl::project::upper(s)) }).collect();
         all.extend(tf_sets);
     }
+    if x["pack"]["instant"].is_string() { out.push("instant delivery of an asset pack is not supported".into()); }
     let sets = if m.android.is_some() { &a["sourceSets"] } else { &x["sourceSets"] };
     let mut odd = BTreeSet::new();
     for s in &all { for (kind, dirs) in sets[s.as_str()].as_object().into_iter().flatten() {
@@ -175,6 +176,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             out.push(format!("{name} differ for this variant"));
         }
     }
+    if m.is_feature() && x["deviceTests"] == true { out.push("tests on a device for a dynamic feature are not supported".into()); }
     if e["localeConfig"] == true { out.push("generateLocaleConfig is not supported".into()); }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
@@ -487,7 +489,17 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
             }) { out.push("testInstrumentationRunnerArguments differ or cannot be verified".into()); }
         }
     }
-    if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) {
+    let keep_differs = || {
+        let want = expected("keep");
+        let got: Vec<_> = k.rules_for(v).collect();
+        got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
+            KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
+            KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
+        })
+    };
+    if m.is_feature() {
+        if keep_differs() { out.push(format!("keepRules differ for {}", v.name)); }
+    } else if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) {
         if let Some(signing) = e.get("signing") {
             if signing.is_null() != k.signing_for(v).is_none() {
                 out.push(if k.signing_for(v).is_none() { "Gradle signs this variant, Kiln leaves it unsigned" }
@@ -498,12 +510,7 @@ fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path
             if b.get("debugSymbolLevel").is_some() && b["debugSymbolLevel"].as_str() != bt.debug_symbol_level.as_deref() {
                 out.push(format!("debugSymbolLevel differs for {}", v.name));
             }
-            let want = expected("keep");
-            let got: Vec<_> = k.rules_for(v).collect();
-            if got.len() != want.len() || got.iter().zip(&want).any(|(rule, path)| match rule {
-                KeepRules::File(f) => crate::files::plain(&base.join(f)) != *path,
-                KeepRules::Sdk(n) => !path.file_name().is_some_and(|f| f.to_string_lossy().starts_with(n)),
-            }) { out.push(format!("keepRules differ for {}", v.name)); }
+            if keep_differs() { out.push(format!("keepRules differ for {}", v.name)); }
         }
         let v1 = (21..24).contains(&k.min_for(v));
         for (i, flag) in e["signing"]["schemes"].as_array().into_iter().flatten().enumerate() {
@@ -787,6 +794,15 @@ mod tests {
         m["modules"][0]["effective"]["targetSdk"] = serde_json::json!(35);
         assert!(find(&m, &p, &Lock::default()).0.iter().any(|g| g.contains("targetSdk")));
         crate::files::remove(&d).unwrap();
+    }
+    #[test]
+    fn dynamic_features_and_asset_packs_must_be_the_same() {
+        let with = |more: &str| gaps(&format!(r#"{{"kind":"androidApplication","android":{{{more}}}}}"#)).join("\n");
+        let plain = with("");
+        assert!(!plain.contains("dynamicFeatures") && !plain.contains("assetPacks"), "{plain}");
+        assert!(with(r#""dynamicFeatures":[":maps"]"#).contains("dynamicFeatures"));
+        assert!(with(r#""assetPacks":[":levels"]"#).contains("assetPacks"));
+        assert!(gaps(r#"{"pack":{"instant":"on-demand"}}"#).join("").contains("instant delivery"));
     }
     #[test] fn nothing_is_dropped_in_silence() {
         assert!(gaps("{}").is_empty(), "{:?}", gaps("{}"));

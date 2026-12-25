@@ -51,6 +51,15 @@ public final class R8Tool implements Tools.Dexer {
             public Origin getOrigin() { return new PathOrigin(Path.of(startup)); }
             public void getStartupProfile(StartupProfileBuilder p) { p.addHumanReadableArtProfile(text(Path.of(startup)), x -> { }); }
         });
+        var splits = new ArrayList<Rest>(); var parts = new ArrayList<D8Tool.Output>();
+        for (var name : Tools.all(in, "split")) {
+            var at = reports.resolve("features").resolve(name); Files.createDirectories(at.resolve("dex")); var files = new D8Tool.Output(at.resolve("dex"), out); parts.add(files); var more = new Rest(at.resolve("java.jar")); splits.add(more); var mine = named(in, "splitIn", name); var data = named(in, "splitJava", name);
+            b.addFeatureSplit(f -> {
+                for (var p : mine) f.addProgramResourceProvider(Files.isDirectory(p) ? new Folder(p) : new ClassesOnly(ArchiveProgramResourceProvider.fromArchive(p)));
+                for (var p : data) f.addProgramResourceProvider(new Data(p));
+                return f.setProgramConsumer(new DexIndexedConsumer.ForwardingConsumer(files.indexed(0)) { @Override public DataResourceConsumer getDataResourceConsumer() { return more; } }).build();
+            });
+        }
         var res = Tools.opt(in, "res", null);
         if (res != null) {
             // As AGP does it: the resources come as a split without code, the files with rules for them with the application.
@@ -59,7 +68,8 @@ public final class R8Tool implements Tools.Dexer {
             b.setAndroidResourceProvider(() -> keep); b.setAndroidResourceConsumer((r, h) -> { });
             boolean both = Tools.opt(in, "optimizeRes", "true").equals("true"); b.setResourceShrinkerConfiguration(c -> { if (both) c.enableOptimizedShrinkingWithR8(); return c.setDebugConsumer(file(reports, "resources.txt")).build(); });
         }
-        try { D8Tool.go(say, "R8", () -> R8.run(b.build(), D8Tool.pool(in)), in); } finally { if (rest != null) rest.close(); }
+        try { D8Tool.go(say, "R8", () -> R8.run(b.build(), D8Tool.pool(in)), in); } finally { if (rest != null) rest.close(); for (var r : splits) r.close(); }
+        for (var f : parts) f.stale();
         dex.stale(); if (!Files.exists(reports.resolve("mapping.txt"))) Files.createFile(reports.resolve("mapping.txt")); return List.of();
     }
 
@@ -101,6 +111,19 @@ public final class R8Tool implements Tools.Dexer {
         }
     }
 
+    private static List<Path> named(Map<String, List<String>> in, String key, String name) { return Tools.all(in, key).stream().filter(x -> x.startsWith(name + "\t")).map(x -> Path.of(x.substring(name.length() + 1))).toList(); }
+    /** The classes in a folder, in the order of their names. */
+    private record Folder(Path at) implements ProgramResourceProvider {
+        public Collection<ProgramResource> getProgramResources() throws ResourceException {
+            try (var l = Files.walk(at)) {
+                var r = new ArrayList<ProgramResource>();
+                for (var f : (Iterable<Path>) l.filter(x -> Files.isRegularFile(x)).sorted()::iterator) {
+                    var n = at.relativize(f).toString().replace('\\', '/'); if (ClassFiles.isClass(n)) r.add(ProgramResource.fromBytes(new ArchiveEntryOrigin(n, new PathOrigin(at)), ProgramResource.Kind.CF, Files.readAllBytes(f), Set.of("L" + n.substring(0, n.length() - 6) + ";")));
+                }
+                return r;
+            } catch (IOException e) { throw new ResourceException(new PathOrigin(at), e); }
+        }
+    }
     private static StringConsumer file(Path dir, String name) { return new StringConsumer.FileConsumer(dir.resolve(name)); }
     private static TextInputStream text(Path f) { return new TextInputStream() { public InputStream getInputStream() { try { return Files.newInputStream(f); } catch (IOException e) { throw new UncheckedIOException("cannot read " + f, e); } } public Charset getCharset() { return StandardCharsets.UTF_8; } }; }
     /** The baseline profile names classes and methods, so it has to follow when they get other names. */

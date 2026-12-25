@@ -634,3 +634,41 @@ fn library_and_standalone_android_test_settings_survive_import() {
         .collect();
     assert!(odd.is_empty(), "{odd:#?}");
 }
+
+#[test]
+fn dynamic_features_and_asset_packs_survive_import() {
+    let mut app = library(":app", &[], &[("assetPackFiles", json!({"module": ":levels"})), ("releaseReverseMetadataValues", json!({"module": ":maps"}))], false);
+    let mut maps = library(":maps", &[], &[("implementation", json!({"module": ":app"}))], false);
+    app["kind"] = json!("androidApplication");
+    maps["kind"] = json!("dynamicFeature");
+    for m in [&mut app, &mut maps] {
+        m["android"].as_object_mut().unwrap().remove("resourcePrefix");
+    }
+    app["android"]["versionCode"] = json!(1);
+    app["android"]["applicationId"] = json!("org.example.app");
+    app["android"]["dynamicFeatures"] = json!([":maps"]);
+    app["android"]["assetPacks"] = json!([":levels", ":start"]);
+    maps["android"]["buildTypes"][1]["keep"] = json!(["/p/maps/maps.pro"]);
+    let pack = |name: &str, delivery: &str| json!({"path": format!(":{name}"), "dir": name, "kind": "assetPack", "plugins": ["com.android.build.gradle.internal.plugins.AssetPackPlugin", "com.android.build.gradle.AssetPackPlugin"], "pack": {"name": name, "delivery": delivery, "instant": null}});
+    let mut root = model();
+    root["modules"] = json!([app, maps, pack("levels", "on-demand"), pack("start", "install-time")]);
+    let catalog = Catalog::parse("libs", CATALOG).unwrap();
+    let made = convert(&root, &catalog).unwrap();
+    assert!(!made.notes.iter().any(|n| n.contains("is not known")), "{:?}", made.notes);
+    let file = |dir: &str| made.files.iter().find(|f| f.0 == format!("{dir}/kiln.xdl")).unwrap_or_else(|| panic!("{dir}")).1.as_str();
+    assert!(file("app").contains("dynamicFeatures [:projects.maps]") && file("app").contains("assetPacks [:projects.levels, :projects.start]"), "{}", file("app"));
+    assert!(file("maps").starts_with("dynamicFeature {") && file("maps").contains("maps.pro"), "{}", file("maps"));
+    assert_eq!(file("levels"), "assetPack {\n  packName \"levels\"\n  deliveryType \"on-demand\"\n}\n");
+
+    let files = made.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), made.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let lines = compare(&root, &p);
+    let differ = |l: &[kiln_xdl::compare::Line]| l.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).map(|l| (l.module.clone(), l.what.clone())).collect::<Vec<_>>();
+    assert_eq!(differ(&lines), []);
+    // The order of the features counts, and so does when a pack comes.
+    root["modules"][0]["android"]["dynamicFeatures"] = json!([":other", ":maps"]);
+    root["modules"][2]["pack"]["delivery"] = json!("fast-follow");
+    let wrong = differ(&compare(&root, &p));
+    assert!(wrong.contains(&(":app".into(), "dynamicFeatures".into())) && wrong.contains(&(":levels".into(), "deliveryType".into())), "{wrong:?}");
+}

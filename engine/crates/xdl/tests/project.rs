@@ -516,3 +516,68 @@ fn git_fields_and_debug_keys_must_be_unambiguous() {
   signing [debug: { storeFile "b", storePassword { env "S" }, keyAlias "x", keyPassword { env "K" } }]"#);
     assert!(errors(ROOT, &[("app", &app)]).contains("both define the debug key"));
 }
+
+const SPLIT_ROOT: &str = "project {\n  name \"split\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n";
+const SPLIT_APP: &str = "androidApplication {\n  applicationId \"a.b\"\n  dynamicFeatures [:projects.maps, :projects.camera]\n  assetPacks [:projects.levels]\n  namespace \"a.b\"\n}\n";
+const LEVELS: &str = "assetPack {\n  packName \"levels\"\n  deliveryType \"on-demand\"\n}\n";
+
+fn part(name: &str, more: &str) -> String {
+    format!("dynamicFeature {{\n  namespace \"a.b.{name}\"\n  {more}\n  dependencies {{ implementation [:projects.app] }}\n}}\n")
+}
+
+/// An app with two features, a pack and a library, with some files changed.
+fn split(change: &[(&str, &str)]) -> Result<Project, String> {
+    let (maps, camera) = (part("maps", "keepRules [\"maps.pro\"]"), part("camera", ""));
+    let mut files = vec![("app", SPLIT_APP), ("maps", maps.as_str()), ("camera", &camera), ("levels", LEVELS), ("lib", "androidLibrary { namespace \"a.lib\" }")];
+    for (dir, text) in change {
+        files.retain(|f| f.0 != *dir);
+        files.push((dir, text));
+    }
+    let say = |l: Vec<kiln_xdl::diag::Diag>| l.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+    let s = Sources::parse(Path::new("."), SPLIT_ROOT.into(), Some(CATALOG), files.into_iter().filter(|f| !f.1.is_empty()).map(|(d, t)| (d.into(), t.into())).collect()).map_err(say)?;
+    let p = Evaluated::new(&s).project().map_err(say);
+    p
+}
+
+#[test]
+fn an_app_has_dynamic_features_and_asset_packs() {
+    let p = split(&[]).unwrap();
+    let app = p.module(":app").unwrap();
+    let a = app.android.as_ref().unwrap();
+    assert_eq!((a.dynamic_features.as_slice(), a.asset_packs.as_slice()), (&[":maps".to_string(), ":camera".into()][..], &[":levels".to_string()][..]), "in the order of the file");
+    let maps = p.module(":maps").unwrap();
+    assert!(maps.is_feature() && !app.is_feature() && !maps.is_asset_pack() && maps.feature_name() == "maps");
+    let m = maps.android.as_ref().unwrap();
+    assert_eq!((m.min_sdk, m.keep_rules.as_slice()), (24, &[KeepRules::File("maps.pro".into())][..]));
+    let levels = p.module(":levels").unwrap();
+    assert!(levels.is_asset_pack() && levels.android.is_none() && levels.dependencies.is_empty());
+    assert_eq!(levels.features.asset_pack, Some(AssetPack { name: "levels".into(), delivery: "on-demand".into() }));
+    for time in ["install-time", "fast-follow"] {
+        assert_eq!(split(&[("levels", &LEVELS.replace("on-demand", time))]).unwrap().module(":levels").unwrap().features.asset_pack.as_ref().unwrap().delivery, time);
+    }
+    // A pack that no app has yet does no harm.
+    split(&[("app", &SPLIT_APP.replace("  assetPacks [:projects.levels]\n", ""))]).unwrap();
+}
+
+#[test]
+fn features_and_packs_must_fit_their_app() {
+    let bad = |change: &[(&str, &str)], words: &[&str]| {
+        let e = split(change).expect_err(words[0]);
+        for w in words { assert!(e.contains(w), "{w}: {e}"); }
+    };
+    bad(&[("levels", &LEVELS.replace("on-demand", "later"))], &["levels/kiln.xdl:3", "fast-follow"]);
+    bad(&[("levels", &LEVELS.replace("\"levels\"", "\"1-levels\""))], &["levels/kiln.xdl:2", "'1-levels' cannot be the name of an asset pack"]);
+    bad(&[("levels", "assetPack { packName \"levels\" }")], &["deliveryType"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.maps, ", ""))], &["maps/kiln.xdl", "no app has :maps in its `dynamicFeatures`"]);
+    bad(&[("app2", &SPLIT_APP.replace("assetPacks", "// "))], &[":maps is in the `dynamicFeatures` of more than one app"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.maps,", ":projects.maps, :projects.lib,"))], &[":lib is in `dynamicFeatures` of :app and is not a dynamicFeature"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.levels", ":projects.lib"))], &[":lib is in `assetPacks` of :app and is not an assetPack"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.maps,", ":projects.maps, :projects.maps,"))], &["twice"]);
+    bad(&[("maps", "dynamicFeature { namespace \"a.b.maps\" }")], &[":maps does not depend on its app :app", "implementation [:projects.app]"]);
+    bad(&[("maps", &part("maps", "minSdk 21"))], &[":maps has minSdk 21, and its app :app has 24"]);
+    bad(&[("maps", &part("maps", "").replace(":projects.app]", ":projects.app, :projects.camera]"))], &[":camera is a dynamic feature; Kiln does not support one that depends on another"]);
+    bad(&[("lib", "androidLibrary {\n  namespace \"a.lib\"\n  dependencies { api [:projects.camera] }\n}")], &["lib/kiln.xdl:3", ":camera is a dynamic feature; no module can depend on it"]);
+    bad(&[("lib", "androidLibrary {\n  namespace \"a.lib\"\n  dependencies { api [:projects.levels] }\n}")], &["lib/kiln.xdl:3", ":levels is an asset pack"]);
+    bad(&[("levels", &LEVELS.replace("\"levels\"", "\"maps\""))], &[":maps and :levels would both be 'maps' in the bundle of :app"]);
+    bad(&[("levels", &LEVELS.replace("\"levels\"", "\"base\""))], &["'base'"]);
+}

@@ -214,6 +214,12 @@ pub struct Android {
     pub version_name: Option<Given<String>>,
     // Of a library.
     pub resource_prefix: Option<String>,
+    /// Of an application: its `dynamicFeature` modules in the order of the file, which gives their resources their numbers.
+    pub dynamic_features: Vec<String>,
+    /// Of an application: its `assetPack` modules.
+    pub asset_packs: Vec<String>,
+    /// This is a `dynamicFeature`: put together like a library, and delivered in the bundle of the app that lists it.
+    pub is_feature: bool,
     pub consumer_keep_rules: Vec<String>,
     // Of a test module.
     pub tested_app: Option<String>,
@@ -366,6 +372,15 @@ pub struct Features {
     pub baseline_profile: Option<BaselineProfile>,
     pub coverage: Option<Coverage>,
     pub roborazzi: bool,
+    /// The module is an `assetPack`: it has assets and nothing to compile.
+    pub asset_pack: Option<AssetPack>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetPack {
+    pub name: String,
+    /// `install-time`, `fast-follow` or `on-demand`.
+    pub delivery: String,
 }
 
 /// Only versions with a matching set of tools and pinned AAPT2 binaries.
@@ -580,6 +595,20 @@ impl Module {
     pub fn variants(&self) -> Vec<Variant> {
         let Some(a) = &self.android else { return vec![Variant { name: String::new(), flavors: vec![], build_type: String::new() }] };
         a.variants()
+    }
+
+    /// A `dynamicFeature` itself, not its tests.
+    pub fn is_feature(&self) -> bool {
+        !self.is_synthetic() && self.android.as_ref().is_some_and(|a| a.is_feature)
+    }
+
+    pub fn is_asset_pack(&self) -> bool {
+        self.features.asset_pack.is_some()
+    }
+
+    /// The name of a feature in the bundle: the last part of its path, as Android's plugin has it.
+    pub fn feature_name(&self) -> &str {
+        self.path.rsplit(':').next().unwrap_or(&self.path)
     }
 
     pub fn is_synthetic(&self) -> bool {
@@ -1283,6 +1312,10 @@ impl<'e, 'a> Build<'e, 'a> {
         self.module_named(&text, at)
     }
 
+    fn modules_in(&mut self, r: See<'e, 'a>, name: &str) -> Vec<String> {
+        self.items(r, name).iter().filter_map(|i| self.module_named(&text_of(i)?, i.at)).collect()
+    }
+
     /// What a notation stands for; several things for a bundle.
     fn notation(&mut self, v: &Value, at: Origin) -> Vec<On> {
         match &v.kind {
@@ -1419,11 +1452,39 @@ impl<'e, 'a> Build<'e, 'a> {
         }
     }
 
+    fn asset_pack(&mut self, m: &ModuleSource, r: See<'e, 'a>, preset: Option<&str>) -> Module {
+        let pack = AssetPack { name: self.text(r, "packName").unwrap_or_default(), delivery: self.text(r, "deliveryType").unwrap_or_default() };
+        let good = |n: &str| n.starts_with(|c: char| c.is_ascii_alphabetic()) && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if let Some(i) = self.get(r, "packName").filter(|_| !good(&pack.name)) {
+            self.error(i.at, format!("'{}' cannot be the name of an asset pack", pack.name), "start with a letter, and use only letters, digits and '_'");
+        }
+        Module {
+            replace: vec![],
+            path: m.path.clone(),
+            dir: m.dir.clone(),
+            file: m.doc.file.clone(),
+            kind: ModuleKind::JvmLibrary,
+            tests: None,
+            fixtures_of: None,
+            preset: preset.map(Into::into),
+            java: 17,
+            kotlin: Kotlin::default(),
+            processor_options: vec![],
+            dependencies: vec![],
+            sources: vec![],
+            testing: Testing::default(),
+            lint: Lint::default(),
+            android: None,
+            features: Features { asset_pack: Some(pack), ..Features::default() },
+        }
+    }
+
     fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, kotlin: &str, plugin: AndroidPlugin) -> Module {
         let r = self.see(rec);
+        if &*self.e.s.scopes[rec.scope].block == "assetPack" { return self.asset_pack(m, r, preset); }
         let kind = match &*self.e.s.scopes[rec.scope].block {
             "androidApplication" => ModuleKind::AndroidApplication,
-            "androidLibrary" => ModuleKind::AndroidLibrary,
+            "androidLibrary" | "dynamicFeature" => ModuleKind::AndroidLibrary,
             "androidTest" => ModuleKind::AndroidTest,
             _ => ModuleKind::JvmLibrary,
         };
@@ -1800,6 +1861,12 @@ impl<'e, 'a> Build<'e, 'a> {
                 a.version_code = self.given(r, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None });
                 a.keep_rules = self.items(r, "keepRules").iter().filter_map(keep_rules).collect();
                 a.version_name = self.given_text(r, "versionName");
+                a.dynamic_features = self.modules_in(r, "dynamicFeatures");
+                a.asset_packs = self.modules_in(r, "assetPacks");
+            }
+            ModuleKind::AndroidLibrary if &*self.e.s.scopes[r.0.scope].block == "dynamicFeature" => {
+                a.is_feature = true;
+                a.keep_rules = self.items(r, "keepRules").iter().filter_map(keep_rules).collect();
             }
             ModuleKind::AndroidLibrary => {
                 a.resource_prefix = match self.one(r, "resourcePrefix") {
@@ -1976,6 +2043,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }),
             coverage: on("coverage").map(|x| Coverage { measured_in: self.texts(x, "measuredIn"), jacoco: self.version(x, "jacoco"), exclude: self.texts(x, "exclude") }),
             roborazzi: on("roborazzi").is_some(),
+            asset_pack: None,
         }
     }
 }

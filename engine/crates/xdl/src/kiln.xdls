@@ -608,8 +608,34 @@ root AndroidApplication with Android & Module {
     versionCode: Number = 1
     /// The version that people see.
     versionName: Text?
+    /// Modules that the store can deliver apart from the app, each a `dynamicFeature`.
+    /// Their place in this list gives their resources their numbers. They need `kiln build --bundle`.
+    dynamicFeatures: [Symbol]?
+    /// Assets that the store delivers beside the app, each an `assetPack`.
+    assetPacks: [Symbol]?
   }
 }
+
+/// A part of an app that the store can deliver by itself. The app names it in `dynamicFeatures`, and it depends on the app.
+/// Its manifest says when it is delivered. The ID, version, target and signature are those of the app.
+root DynamicFeature with Android & Module {
+  dynamicFeature {
+    /// Rules for R8 when it shrinks the app with its features.
+    keepRules: [KeepRules]?
+  }
+}
+
+/// Assets that the store delivers beside an app, from `src/main/assets`. The app names it in `assetPacks`.
+root AssetPack {
+  assetPack {
+    /// What the app calls it to find its assets: a letter, then letters, digits and `_`.
+    packName: String
+    /// When it gets to a device: with the app, right after it, or when the app asks.
+    deliveryType: Delivery
+  }
+}
+
+type Delivery = String where it in ["install-time", "fast-follow", "on-demand"]
 
 /// Code and resources that apps and other libraries use.
 root AndroidLibrary with Android & Module {
