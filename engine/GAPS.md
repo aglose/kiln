@@ -201,6 +201,8 @@ On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` 
 
 ## In which order
 
+See [ROADMAP.md](../ROADMAP.md) for the unified future work plan (combining these engine gaps, Buck2/Bazel-inspired execution and extensibility upgrades, companion-mode gaps, T-shirt sizing, and approximate LLM cost estimates).
+
 1. **CI reliability and coverage.** Keep clean and incremental results identical, make failures actionable, and extend DuckDuckGo coverage beyond two debug builds and six test modules. Verify reuse across trusted runs on larger projects.
 2. **Import correctness and unsupported build steps.** Close silent differences first. Cover generated assets, custom tasks, compiler plugins and the remaining build features in section 3.
 3. **Device tests, lint and static analysis.** Check larger apps, test dependencies, rule compatibility and cross-module results on CI.
