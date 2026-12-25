@@ -177,14 +177,33 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
     let mut checked_agp = false;
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or("");
+        let licensee = p.module(path).and_then(|m| crate::licensee::metadata(x, m, lock))
+            .is_some_and(|(key, rows)| lock.list(&key) == rows);
+        if licensee {
+            let note = "Licensee 1.14.1 validated the locked metadata at import. Reimport to change dependencies, license policy or variant.";
+            if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
+        }
         if path != ":" {
             let mut unknown = unknown_plugins(x, &mut advice);
+            if licensee {
+                if let Some(i) = unknown.iter().position(|s| s == "LicenseePlugin") { unknown.remove(i); }
+            }
             static_tools(x, path, p, &mut unknown, &mut tools);
             for u in unknown { plugins.entry(u).or_default().push(path); }
+        } else if licensee {
+            if let Some(mods) = plugins.get_mut("LicenseePlugin") {
+                mods.retain(|p| *p != ":");
+                if mods.is_empty() { plugins.remove("LicenseePlugin"); }
+            }
         }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
         let mut l = vec![];
+        if m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()) && !licensee {
+            l.push("Licensee asset metadata could not be verified".into());
+        }
+        let licensee_edges = licensee.then(|| crate::licensee::edges(path, x["variant"].as_str().unwrap()));
         for work in words(&x["extraWork"]) {
+            if licensee_edges.as_ref().is_some_and(|edges| edges.iter().any(|e| e == work)) { continue; }
             if !generators.contains(work) { l.push(format!("Kiln cannot verify Gradle's {work}")); }
         }
         settings(x, m, p, root, &mut jars, &mut l);

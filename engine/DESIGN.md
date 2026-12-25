@@ -328,6 +328,12 @@ An Android module can declare `sqlDelight { database "Catalog", packageName "ex.
 
 Import checks one database with the standard Android source folders, output directory, generator action, options and compiler JARs. It reports custom generators, database dependencies, flavored modules and other dialects as gaps.
 
+### Licensee assets
+
+For Licensee 1.14.1, `kiln import` can write `licenseeAsset "app/cash/licensee/artifacts.json"` on an Android application. It checks the plugin JAR, the report and copy actions, the destination and the connection to the selected variant's asset merger. It recognizes Licensee's own copy task and the reviewed single-file copy implementation in Element X.
+
+Licensee resolves and validates the POM metadata during import. This includes modules without a runtime file and respects the project's exclusions. Kiln keeps the normalized records in `kiln.lock` with the runtime graph fingerprint and report checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. Import runs neither Gradle task. A new variant, changed Gradle inputs or a lock refresh requires another import. Kiln does not run license policy checks independently.
+
 ### ABI split versions
 
 With `versionCode 100`, the following configuration gives the universal APK code 100, the arm64 APK code 102 and the x86_64 APK code 104.

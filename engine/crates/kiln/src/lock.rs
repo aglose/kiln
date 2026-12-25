@@ -336,6 +336,7 @@ fn declared(m: &Module) -> String {
     if let Some(a) = &m.android {
         if !a.dynamic_features.is_empty() { l.push(format!("features {:?}", a.dynamic_features)); }
         if m.is_feature() { l.push("feature".into()); }
+        if let Some(name) = &a.licensee_asset { l.push(format!("licensee {name}")); }
         l.push(format!("{:?} {:?} {:?} {:?} {}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>(), a.tested_app, a.self_instrumenting));
         for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); }
     } else { l.push(m.java.to_string()); }
