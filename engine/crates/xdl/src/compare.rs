@@ -247,6 +247,12 @@ impl Compare<'_> {
         // Gradle has nothing where nothing was said, and that is off.
         self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Kiln has no such second switch");
         self.line("BuildConfig", shown(&g["features"]["buildConfig"]).filter(|v| v == "true"), on(a.build_config.is_some()), "");
+        if self.m.kind == ModuleKind::AndroidTest {
+            self.line("selfInstrumenting", shown(&g["selfInstrumenting"]).filter(|v| v == "true"), on(a.self_instrumenting), "");
+            if let Some(target) = shown(&g["targetProjectPath"]) {
+                self.line("targetProjectPath", Some(target), a.tested_app.clone(), "");
+            }
+        }
 
         let theirs: Vec<Vec<Option<String>>> = g["flavors"].as_array().into_iter().flatten().map(|f| ["name", "dimension", "idSuffix", "nameSuffix"].iter().map(|k| shown(&f[*k])).collect()).collect();
         let text = |v: Vec<Option<String>>| v.into_iter().map(|x| x.unwrap_or("-".into())).collect::<Vec<_>>().join(" ");

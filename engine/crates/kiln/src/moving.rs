@@ -66,8 +66,11 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
     pending.lists.insert("import".into(), vec!["pending".into()]);
     let mut how = how.clone();
     for x in m["modules"].as_array().into_iter().flatten() {
-        if x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() {
-            if let Some(path) = x["path"].as_str() { how.instrument.insert((path.to_string(), v.clone())); }
+        if x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() || x["kind"] == "androidTest" {
+            if let Some(path) = x["path"].as_str() {
+                let mv = x["variant"].as_str().unwrap_or(&v).to_string();
+                how.instrument.insert((path.to_string(), mv));
+            }
         }
     }
     let mut l = write_lock(root, &mut p, &pending, apps.into_iter().collect(), &how, out)?; let (differences, advice) = gaps::find(m, &p, &l); let mut gaps = together(&differences); let (more, order) = l.against(m); gaps.extend(more);

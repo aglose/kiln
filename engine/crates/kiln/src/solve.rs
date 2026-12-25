@@ -56,7 +56,10 @@ fn side(name: &str, usage: &str, deps: Vec<Dep>) -> Side { let own = !usage.is_e
 const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::CompileOnly, Bucket::CompileOnlyApi];
 const RUNTIME: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::RuntimeOnly];
 /// Files a module names itself, as they stand in `kiln.lock`.
-fn own<'a>(m: &'a Module, v: &'a Variant, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a { m.dependencies_in(Scope::Main, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| if let On::File(f) = &d.on { Some(format!("./{}/{f}", m.dir)) } else { None }) }
+fn own_in<'a>(m: &'a Module, v: &'a Variant, scope: Scope, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a {
+    m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| if let On::File(f) = &d.on { Some(format!("./{}/{f}", m.dir)) } else { None })
+}
+fn own<'a>(m: &'a Module, v: &'a Variant, buckets: &'a [Bucket]) -> impl Iterator<Item = String> + 'a { own_in(m, v, Scope::Main, buckets) }
 
 pub fn repos(p: &Project) -> Vec<Repo> {
     if p.repositories.is_empty() { return vec![Repo::new("google", GOOGLE), Repo::new("mavenCentral", CENTRAL)]; }
@@ -84,12 +87,70 @@ struct Job<'a> { key: String, m: &'a Module, request: Request, root: Side, app: 
 pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<(String, String)>, repos: &Repos, store: &Store, threads: usize) -> Res<Lock> {
     let mut l = Lock::default(); let mut worlds: Vec<HashMap<Text, Arc<Component>>> = vec![]; let mut jobs: Vec<Job> = vec![]; let mut seen: HashSet<String> = HashSet::new(); let mut own_files: Vec<HashMap<String, Vec<String>>> = vec![];
     let mut test_jobs = vec![];
-    for (path, name) in apps {
+    let mut helper_checks: Vec<(String, String)> = vec![];
+    let mut app_runtimes: HashMap<(String, String), usize> = HashMap::new();
+    let mut standalone_targets: HashMap<(String, String), (String, String)> = HashMap::new();
+    let mut all_apps = apps.clone();
+    for (path, name) in devices {
+        let m = p.module(path).ok_or_else(|| format!("there is no module {path}"))?;
+        let v = m.variants().into_iter().find(|v| v.name == *name).ok_or_else(|| format!("{path} has no variant {name}"))?;
+        match m.kind {
+            ModuleKind::AndroidApplication => { all_apps.insert((path.clone(), name.clone())); }
+            ModuleKind::AndroidTest => {
+                let tested = m.android.as_ref().and_then(|a| a.tested_app.as_deref())
+                    .ok_or_else(|| format!("{path}: androidTest module needs `app`"))?;
+                let target = p.module(tested).ok_or_else(|| format!("{path}: tested app {tested} does not exist"))?;
+                if target.kind != ModuleKind::AndroidApplication {
+                    return Err(format!("{path}: tested app {tested} must be an androidApplication"));
+                }
+                let tv = crate::instrument::select_variant(p, path, &v, target)?;
+                if !m.android.as_ref().is_some_and(|a| a.self_instrumenting) {
+                    standalone_targets.insert((path.clone(), name.clone()), (tested.into(), tv.name.clone()));
+                }
+                all_apps.insert((tested.into(), tv.name));
+            }
+            ModuleKind::AndroidLibrary => {}
+            ModuleKind::JvmLibrary => return Err(format!("{path}: device tests need an Android module")),
+        }
+        for helper in &m.testing.helpers {
+            if let On::Module(h) = helper {
+                let hm = p.module(h).ok_or_else(|| format!("{path}: unknown device helper module {h}"))?;
+                if hm.kind != ModuleKind::AndroidApplication {
+                    return Err(format!("{path}: device helper module {h} must be an androidApplication"));
+                }
+                let hv = crate::instrument::select_variant(p, path, &v, hm)?;
+                all_apps.insert((h.clone(), hv.name));
+            }
+        }
+    }
+    let mut roots: Vec<(String, String)> = all_apps.iter().cloned().collect();
+    for (path, name) in devices {
+        if !all_apps.contains(&(path.clone(), name.clone())) {
+            roots.push((path.clone(), name.clone()));
+        }
+    }
+    let helper_deps = |m: &Module| -> Vec<Dep> {
+        m.testing.helpers.iter().filter_map(|h| match h {
+            On::Library(l) => {
+                let version = l.version.as_deref().unwrap_or("");
+                let version = match version.strip_suffix("!!") {
+                    Some(s) => Want { strictly: s.into(), requires: s.into(), ..Default::default() },
+                    None => Want::of(version),
+                };
+                Some(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version, ..Default::default() })
+            }
+            _ => None,
+        }).collect()
+    };
+    for (path, name) in &roots {
         let app = p.module(path).ok_or_else(|| format!("there is no module {path}"))?; let v = app.variants().into_iter().find(|v| v.name == *name).ok_or_else(|| format!("{path} has no variant {name}"))?;
         // Everything the application is made of, and what those modules only compile against.
         let device = devices.contains(&(path.clone(), name.clone()));
-        let mut todo: Vec<&Module> = p.modules.iter().filter(|m| m.tests.is_some()).chain([app]).collect(); let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
-        if device {
+        let mut todo: Vec<&Module> = if app.kind == ModuleKind::AndroidApplication {
+            p.modules.iter().filter(|m| m.tests.is_some()).chain([app]).collect()
+        } else { vec![app] };
+        let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
+        if device && matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidLibrary) {
             for d in app.dependencies_in(Scope::Device, &v) {
                 if let On::Module(n) = &d.on { todo.push(p.module(n).ok_or_else(|| format!("no device test dependency {n}"))?); }
             }
@@ -126,24 +187,71 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                 let manifests = m.android.as_ref().map(|_| id("manifests")); jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, if m.android.is_some() { Scope::Unit } else { Scope::Main }, RUNTIME, own_module("Runtime").into_iter().chain(parcelize(m, v, "Runtime")))), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
             }
             if m.path == *path {
-                let runtime = jobs.len();
-                let more = measured(m, v);
-                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, more.into_iter().chain(parcelize(m, v, "Runtime")))), app: w, first: own(m, v, RUNTIME).collect(), manifests: Some(id("manifests")), on: on(RUNTIME) });
-                if device {
+                if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) && seen.insert(id("runtime")) {
+                    let runtime = jobs.len();
+                    let more = measured(m, v);
+                    let job = Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, more.into_iter().chain(parcelize(m, v, "Runtime")))), app: w, first: own(m, v, RUNTIME).collect(), manifests: Some(id("manifests")), on: on(RUNTIME) };
+                    if let Some(target_key) = standalone_targets.get(&(m.path.clone(), v.name.clone())) {
+                        // Non-self-instrumenting standalone test modules share the target app's
+                        // ClassLoader at runtime and must align versions with the target app.
+                        let target_idx = app_runtimes[target_key];
+                        test_jobs.push((target_idx, job));
+                    } else {
+                        if m.kind == ModuleKind::AndroidApplication {
+                            app_runtimes.insert((m.path.clone(), v.name.clone()), runtime);
+                        }
+                        jobs.push(job);
+                    }
+                    if device && m.kind == ModuleKind::AndroidApplication {
+                        let test = format!("{path}@androidTest");
+                        for (kind, usage, buckets) in [("compile", Use::Compile, COMPILE), ("runtime", Use::Runtime, RUNTIME)] {
+                            // Tests compile against the target, but their runtime only
+                            // requests test dependencies, constrained by the target.
+                            let mut all = deps(p, m, v, Scope::Device, buckets, None);
+                            if kind == "compile" { all.extend(deps(p, m, v, Scope::Main, buckets, parcelize(m, v, "Compile"))); }
+                            let first = own_in(m, v, Scope::Device, buckets).collect();
+                            let manifests = (kind == "runtime").then(|| crate::lock::key("manifests", &test, &v.name));
+                            let job = Job { key: crate::lock::key(kind, &test, &v.name), m, request: request(usage),
+                                root: side("root", "", all), app: w, first, manifests,
+                                on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && buckets.contains(&d.bucket)).collect() };
+                            if kind == "runtime" { test_jobs.push((runtime, job)); } else { jobs.push(job); }
+                        }
+                    }
+                } else if device && m.kind == ModuleKind::AndroidLibrary {
                     let test = format!("{path}@androidTest");
-                    for (kind, usage, buckets) in [("compile", Use::Compile, COMPILE), ("runtime", Use::Runtime, RUNTIME)] {
-                        // Tests compile against the target, but their runtime only
-                        // requests test dependencies, constrained by the target.
-                        let mut all = deps(p, m, v, Scope::Device, buckets, None);
-                        if kind == "compile" { all.extend(deps(p, m, v, Scope::Main, buckets, None)); }
-                        let first = m.dependencies_in(Scope::Device, v).filter(|d| buckets.contains(&d.bucket)).filter_map(|d| {
-                            if let On::File(f) = &d.on { Some(format!("./{}/{f}", m.dir)) } else { None }
-                        }).collect();
+                    let lib_dep = |kind: &str| (format!("{}AndroidTest{kind}Classpath", v.name), Dep { group: PROJECT.into(), name: path.as_str().into(), version: Want::of("local"), ..Default::default() });
+                    for (kind, usage, buckets, label) in [("compile", Use::Compile, COMPILE, "Compile"), ("runtime", Use::Runtime, RUNTIME, "Runtime")] {
+                        let key = crate::lock::key(kind, &test, &v.name);
+                        if !seen.insert(key.clone()) { continue; }
+                        // Library device tests are self-instrumenting and reach the library's
+                        // runtime graph through the library project node, matching Gradle's order.
+                        let all = if kind == "runtime" {
+                            deps(p, m, v, Scope::Device, buckets, [lib_dep(label)])
+                        } else {
+                            let mut all = deps(p, m, v, Scope::Device, buckets, [lib_dep(label)]);
+                            all.extend(deps(p, m, v, Scope::Main, buckets, parcelize(m, v, label)));
+                            all
+                        };
+                        let mut first: Vec<String> = own_in(m, v, Scope::Device, buckets).collect();
+                        if kind == "compile" {
+                            for f in own_in(m, v, Scope::Main, buckets) {
+                                if !first.contains(&f) { first.push(f); }
+                            }
+                        }
                         let manifests = (kind == "runtime").then(|| crate::lock::key("manifests", &test, &v.name));
-                        let job = Job { key: crate::lock::key(kind, &test, &v.name), m, request: request(usage),
-                            root: side("root", "", all), app: w, first, manifests,
-                            on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && buckets.contains(&d.bucket)).collect() };
-                        if kind == "runtime" { test_jobs.push((runtime, job)); } else { jobs.push(job); }
+                        jobs.push(Job { key, m, request: request(usage), root: side("root", "", all), app: w, first, manifests,
+                            on: m.dependencies.iter().filter(|d| matches!(d.scope, Scope::Main | Scope::Device) && buckets.contains(&d.bucket)).collect() });
+                    }
+                }
+                if device {
+                    let hdeps = helper_deps(m);
+                    if !hdeps.is_empty() {
+                        let test = if m.kind == ModuleKind::AndroidTest { m.path.clone() } else { format!("{path}@androidTest") };
+                        let hkey = crate::lock::key("helpers", &test, &v.name);
+                        if seen.insert(hkey.clone()) {
+                            helper_checks.push((m.path.clone(), hkey.clone()));
+                            jobs.push(Job { key: hkey, m, request: Request::nothing(), root: side("root", "", hdeps), app: w, first: vec![], manifests: None, on: vec![] });
+                        }
                     }
                 }
                 if let Some(d) = m.android.as_ref().and_then(|a| a.desugaring.as_ref()) { if seen.insert(id("desugaring")) { let d = Dep { group: d.group.as_str().into(), name: d.name.as_str().into(), version: Want::of(d.version.as_deref().unwrap_or("")), ..Default::default() }; jobs.push(Job { key: id("desugaring"), m, request: Request::nothing(), root: side("root", "", vec![d]), app: w, first: vec![], manifests: None, on: vec![] }); } }
@@ -155,8 +263,12 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         .map(|m| (m.path.as_str(), rules(p, Some(m)))).collect();
     let done: Mutex<Vec<Option<Result<Vec<Item>, Vec<String>>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
     repos.run(16, || {
-        let resolve = |j: &Job| Graph::resolve((PROJECT.into(), j.m.tests.as_deref().unwrap_or(&j.m.path).into()),
-            j.root.clone(), &worlds[j.app], &j.request, scoped.get(j.m.path.as_str()).unwrap_or(&global));
+        let resolve = |j: &Job| {
+            let root_name = j.key.split(' ').nth(1).filter(|n| n.ends_with("@androidTest") && j.m.kind == ModuleKind::AndroidLibrary)
+                .unwrap_or_else(|| j.m.tests.as_deref().unwrap_or(&j.m.path));
+            Graph::resolve((PROJECT.into(), root_name.into()),
+                j.root.clone(), &worlds[j.app], &j.request, scoped.get(j.m.path.as_str()).unwrap_or(&global))
+        };
         net::spread((0..jobs.len()).rev().collect(), threads, |i, _| {
             let r = resolve(&jobs[i]);
             done.lock().unwrap()[i] = Some(r);
@@ -204,7 +316,32 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         }
         if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("runtime ") && j.m.tests.is_none() { l.lists.insert(j.key.clone(), list); }
     }
-    for (app, variant) in devices { crate::instrument::split(&mut l, app, variant)?; }
+    for (path, variant) in devices {
+        match p.module(path).map(|m| m.kind) {
+            Some(ModuleKind::AndroidApplication) => crate::instrument::split(&mut l, path, variant)?,
+            Some(ModuleKind::AndroidLibrary) => crate::instrument::prepare_library(&mut l, path, variant)?,
+            Some(ModuleKind::AndroidTest) => {
+                if let Some((app, app_v)) = standalone_targets.get(&(path.clone(), variant.clone())) {
+                    crate::instrument::split_standalone(&mut l, path, variant, app, app_v)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    for (owner, hkey) in helper_checks {
+        let resolved = l.list(&hkey);
+        if resolved.is_empty() {
+            return Err(format!("{owner}: testing.device.helpers did not resolve any .apk files"));
+        }
+        for coord in resolved {
+            let entries = l.libraries.get(coord).map(Vec::as_slice).unwrap_or(&[]);
+            if entries.is_empty() || !entries.iter().all(|e| e.file.ends_with(".apk")) {
+                let files: Vec<&str> = entries.iter().map(|e| e.file.as_str()).collect();
+                return Err(format!("{owner}: testing.device.helpers entry {coord} resolved to non-APK file(s): {}",
+                    if files.is_empty() { "none".into() } else { files.join(", ") }));
+            }
+        }
+    }
     // Bundle dependency metadata uses positions among the external runtime
     // artifacts. Flatten project modules and platforms, keeping actual edges.
     for (j, items) in jobs.iter().zip(&got) {
@@ -384,5 +521,63 @@ fn module_substitutions_override_only_the_owning_graph() {
     write("3");
     let changed = kiln_xdl::load(&root, &[]).unwrap();
     assert!(lock.stale(&changed).unwrap().contains(":local"));
+    crate::files::remove(&root).unwrap();
+}
+
+#[test]
+fn device_helper_apks_resolve_transitively_and_reject_non_apk_artifacts() {
+    let root = std::env::temp_dir().join(format!("kiln-helpers-{}", crate::files::unique()));
+    let w = |p: &str, b: &[u8]| crate::files::write(&root.join(p), b).unwrap();
+    let repo = root.join("repo");
+    // Transitive APK helper chain: top:1 -> base:1 (both <packaging>apk</packaging>).
+    w("repo/g/base/1/base-1.pom", b"<project><groupId>g</groupId><artifactId>base</artifactId><version>1</version><packaging>apk</packaging></project>");
+    w("repo/g/base/1/base-1.apk", b"fake-apk-base");
+    w("repo/g/top/1/top-1.pom", b"<project><groupId>g</groupId><artifactId>top</artifactId><version>1</version><packaging>apk</packaging><dependencies><dependency><groupId>g</groupId><artifactId>base</artifactId><version>1</version><type>apk</type></dependency></dependencies></project>");
+    w("repo/g/top/1/top-1.apk", b"fake-apk-top");
+    // Non-APK helper (JAR) and fallback-to-JAR helper.
+    w("repo/g/notapk/1/notapk-1.pom", b"<project><groupId>g</groupId><artifactId>notapk</artifactId><version>1</version><packaging>jar</packaging></project>");
+    w("repo/g/notapk/1/notapk-1.jar", b"fake-jar");
+    w("repo/g/missingapk/1/missingapk-1.pom", b"<project><groupId>g</groupId><artifactId>missingapk</artifactId><version>1</version><packaging>apk</packaging></project>");
+    w("repo/g/missingapk/1/missingapk-1.jar", b"fake-jar-fallback");
+
+    let write_proj = |helpers: &str| {
+        w("kiln.xdl", br#"project { name "h", tools { kotlin "2.3.0" }, defaults [Android { compileSdk 36, minSdk 24 }] }"#);
+        w("app/kiln.xdl", format!(r#"androidApplication {{
+  applicationId "a.app"
+  namespace "a.app"
+  testing {{ device {{ runner "r.R", helpers [{helpers}] }} }}
+}}
+"#).as_bytes());
+        w("helper/kiln.xdl", br#"androidApplication { applicationId "a.helper", namespace "a.helper" }"#);
+        kiln_xdl::load(&root, &[]).unwrap()
+    };
+
+    let p = write_proj(r#""g:top:1", :projects.helper"#);
+    let mut lock = Lock::default();
+    lock.note(&p);
+    assert_eq!(lock.stale(&p), None);
+    // Adding an On::File prebuilt helper does NOT invalidate kiln.lock.
+    let with_file = write_proj(r#"{ files ["local.apk"] }, "g:top:1", :projects.helper"#);
+    assert_eq!(lock.stale(&with_file), None);
+    // Changing a Maven or project helper DOES invalidate kiln.lock.
+    let changed_maven = write_proj(r#""g:base:1", :projects.helper"#);
+    assert!(lock.stale(&changed_maven).unwrap().contains(":app"));
+    let changed_mod = write_proj(r#""g:top:1""#);
+    assert!(lock.stale(&changed_mod).unwrap().contains(":app"));
+
+    // Resolve Maven APK helper graph directly against the local repo.
+    let source = Repos::new(vec![Repo::new("test", &format!("file://{}", repo.display()))],
+        Net::new(false, vec![]), &root.join("metadata"), None, HashMap::new());
+    let resolve_helper = |coord: &str| {
+        let mut parts = coord.split(':');
+        let dep = Dep { group: parts.next().unwrap().into(), name: parts.next().unwrap().into(), version: Want::of(parts.next().unwrap()), ..Default::default() };
+        let items = Graph::resolve((PROJECT.into(), ":app".into()), side("root", "", vec![dep]), &source, &Request::nothing(), &Rules::default()).unwrap();
+        let refs: Vec<&Item> = items.iter().filter(|i| !i.root && !i.files.is_empty()).collect();
+        let fetched = source.files(&refs, &root.join("files")).unwrap();
+        fetched.into_iter().flat_map(|v| v.into_iter().map(|(_, name, _)| name)).collect::<Vec<_>>()
+    };
+    assert_eq!(resolve_helper("g:top:1"), ["top-1.apk", "base-1.apk"]);
+    assert!(!resolve_helper("g:notapk:1").iter().all(|f| f.ends_with(".apk")));
+    assert!(!resolve_helper("g:missingapk:1").iter().all(|f| f.ends_with(".apk")));
     crate::files::remove(&root).unwrap();
 }

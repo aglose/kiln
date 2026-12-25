@@ -1,12 +1,29 @@
-//! An instrumented test is a second application. It compiles against the first,
-//! but Android loads the target's code from its own APK when the runner starts.
+//! Android instrumentation tests: application `src/androidTest`, self-instrumenting
+//! library `src/androidTest`, and standalone `com.android.test` modules, with local,
+//! Maven, and project helper APKs.
 use crate::{engine::{Engine, Res}, files, lock::{key, Lock}, server::Out, How};
-use kiln_xdl::project::{Bucket, Features, Module, ModuleKind, On, Scope};
-use std::{collections::BTreeSet, path::{Path, PathBuf}, process::Command, sync::Arc};
+use kiln_xdl::project::{Bucket, Features, Module, ModuleKind, On, Project, Scope, Variant};
+use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, process::Command, sync::Arc};
 
+/// Synthetic `@androidTest` module of an application or library.
 pub fn target(m: &Module) -> Option<&str> {
     if m.kind != ModuleKind::AndroidApplication { return None; }
     m.android.as_ref()?.tested_app.as_deref()
+}
+
+/// True for any instrumentation APK: synthetic `@androidTest` or standalone `androidTest`.
+pub fn is_instrumented(m: &Module) -> bool {
+    m.kind == ModuleKind::AndroidTest || target(m).is_some()
+}
+
+/// Package name targeted by `<instrumentation android:targetPackage="..."/>`.
+/// Self-instrumenting modules (library tests and standalone `selfInstrumenting`)
+/// target their own APK; other tests target their tested application's package.
+pub fn target_package(e: &Engine, m: &Module) -> Res<String> {
+    let a = e.a(m)?;
+    if a.self_instrumenting { return Ok(e.app_id(m)?.0); }
+    let tested = a.tested_app.as_deref().ok_or("instrumentation module has no tested app")?;
+    Ok(e.app_id(e.module(tested)?)?.0)
 }
 
 pub fn runner(m: &Module) -> Res<&str> {
@@ -35,11 +52,32 @@ fn shell_word(value: &str) -> Res<String> {
     Ok(format!("'{}'", value.replace('\'', "'\\''")))
 }
 
-fn tests(m: &Module, variant: &kiln_xdl::project::Variant) -> Res<Module> {
+/// Select the variant of a related Android module (tested app or project helper)
+/// corresponding to `owner`'s variant `owner_v`, refusing unresolved flavor gaps.
+pub fn select_variant(p: &Project, owner: &str, owner_v: &Variant, related: &Module) -> Res<Variant> {
+    let chosen = crate::compile::variant_of(p, owner, owner_v, related);
+    let available = related.variants();
+    if available.iter().any(|v| v.name == chosen.name) {
+        return Ok(chosen);
+    }
+    let names: Vec<&str> = available.iter().map(|v| v.name.as_str()).collect();
+    Err(format!("{owner}: cannot select variant {} of {} (available: {}). Set missingDimensions or buildTypes.fallbacks",
+        chosen.name, related.path, names.join(", ")))
+}
+
+fn tests(m: &Module, variant: &Variant) -> Res<Module> {
     let mut t = m.clone();
     t.path.push_str("@androidTest");
-    let a = t.android.as_mut().ok_or("device tests need an Android application")?;
+    let is_lib = m.kind == ModuleKind::AndroidLibrary;
+    t.kind = ModuleKind::AndroidApplication;
+    let a = t.android.as_mut().ok_or("device tests need an Android module")?;
     a.tested_app = Some(m.path.clone());
+    a.self_instrumenting = is_lib;
+    if is_lib {
+        // Libraries omit defaultConfig.targetSdk on modern AGP; fall back to
+        // testing.targetSdk, then compileSdk so Android 14+ accepts the APK.
+        a.target_sdk = m.testing.target_sdk.or(a.target_sdk).or(Some(a.compile_sdk));
+    }
     t.testing = a.device_for(variant, &m.testing);
     let namespace = t.testing.test_namespace.clone().unwrap_or_else(|| format!("{}.test", a.namespace));
     if namespace == a.namespace || !valid_name(&namespace) { return Err("invalid or conflicting test namespace".into()); }
@@ -52,29 +90,73 @@ fn tests(m: &Module, variant: &kiln_xdl::project::Variant) -> Res<Module> {
     Ok(t)
 }
 
-pub fn in_lock(lock: &Lock, app: &str, variant: &str) -> bool {
-    lock.list(&key("compile", &format!("{app}@androidTest"), variant)).first().is_some_and(|n| n == app)
+pub fn in_lock(p: &Project, lock: &Lock, module: &str, variant: &str) -> bool {
+    let Some(m) = p.module(module) else { return false };
+    let Some(v) = m.variants().into_iter().find(|v| v.name == variant) else { return false };
+    let test_path = match m.kind {
+        ModuleKind::AndroidApplication => {
+            if !lock.apps().contains(&(module.into(), variant.into())) { return false; }
+            let test = format!("{module}@androidTest");
+            if lock.list(&key("compile", &test, variant)).first().is_none_or(|n| n != module) { return false; }
+            test
+        }
+        ModuleKind::AndroidLibrary => {
+            let test = format!("{module}@androidTest");
+            if !lock.list(&key("compile", &test, variant)).iter().any(|n| n == module)
+                || !lock.list(&key("runtime", &test, variant)).iter().any(|n| n == module) {
+                return false;
+            }
+            test
+        }
+        ModuleKind::AndroidTest => {
+            let Some(tested) = m.android.as_ref().and_then(|a| a.tested_app.as_deref()) else { return false };
+            let Some(app) = p.module(tested) else { return false };
+            let Ok(app_v) = select_variant(p, module, &v, app) else { return false };
+            if !lock.apps().contains(&(tested.into(), app_v.name)) { return false; }
+            if !lock.lists.contains_key(&key("runtime", module, variant)) { return false; }
+            module.to_string()
+        }
+        ModuleKind::JvmLibrary => return false,
+    };
+    if m.testing.helpers.iter().any(|h| matches!(h, On::Library(_)))
+        && lock.list(&key("helpers", &test_path, variant)).is_empty() {
+        return false;
+    }
+    for helper in &m.testing.helpers {
+        if let On::Module(h) = helper {
+            let Some(hm) = p.module(h) else { return false };
+            let Ok(hv) = select_variant(p, module, &v, hm) else { return false };
+            if !lock.apps().contains(&(h.clone(), hv.name)) { return false; }
+        }
+    }
+    true
+}
+
+/// Device-test targets already present in `lock` that still exist in `p`.
+pub fn locked_targets(lock: &Lock, p: &Project) -> BTreeSet<(String, String)> {
+    let mut out = BTreeSet::new();
+    for k in lock.lists.keys() {
+        let parts: Vec<&str> = k.split(' ').collect();
+        if parts.len() != 3 { continue; }
+        if parts[0] == "compile" {
+            if let Some(base) = parts[1].strip_suffix("@androidTest") {
+                if p.module(base).is_some_and(|m| m.variants().iter().any(|v| v.name == parts[2])) {
+                    out.insert((base.into(), parts[2].into()));
+                }
+            }
+        } else if parts[0] == "runtime" && !parts[1].contains('@') {
+            if p.module(parts[1]).is_some_and(|m| m.kind == ModuleKind::AndroidTest && m.variants().iter().any(|v| v.name == parts[2])) {
+                out.insert((parts[1].into(), parts[2].into()));
+            }
+        }
+    }
+    out
 }
 
 /// Do not put a second copy of a target class, resource or manifest in the test APK.
 pub fn split(lock: &mut Lock, app: &str, variant: &str) -> Res {
     let test = format!("{app}@androidTest");
-    let runtime = lock.list(&key("runtime", app, variant));
-    let mut supplied = runtime.iter().cloned().collect::<BTreeSet<_>>();
-    supplied.insert(app.into());
-    let id = |n: &str| n.split_once(':').and_then(|(group, tail)| {
-        let (name, _) = tail.split_once(':')?;
-        Some(format!("{group}:{name}"))
-    });
-    let coordinates: BTreeSet<_> = runtime.iter().filter(|n| !n.starts_with([':', '.'])).filter_map(|n| id(n)).collect();
-    for n in lock.list(&key("runtime", &test, variant)) {
-        if !supplied.contains(n) && !n.starts_with([':', '.']) && id(n).is_some_and(|x| coordinates.contains(&x)) {
-            return Err(format!("{app}: device tests select {n} but the app packages another version. Align the dependencies"));
-        }
-    }
-    for kind in ["runtime", "manifests"] {
-        if let Some(list) = lock.lists.get_mut(&key(kind, &test, variant)) { list.retain(|n| !supplied.contains(n)); }
-    }
+    strip_target_runtime(lock, &test, variant, app, variant)?;
     let mut compile = vec![app.to_string()];
     let mut seen = BTreeSet::from([app.to_string()]);
     // The test compiler resolves the target dependencies together with the
@@ -87,21 +169,105 @@ pub fn split(lock: &mut Lock, app: &str, variant: &str) -> Res {
     Ok(())
 }
 
+/// Non-self-instrumenting standalone `com.android.test` modules share the target
+/// app's ClassLoader at runtime and must not package duplicate or conflicting copies.
+pub fn split_standalone(lock: &mut Lock, test: &str, test_variant: &str, app: &str, app_variant: &str) -> Res {
+    strip_target_runtime(lock, test, test_variant, app, app_variant)
+}
+
+fn strip_target_runtime(lock: &mut Lock, test: &str, test_variant: &str, app: &str, app_variant: &str) -> Res {
+    let runtime = lock.list(&key("runtime", app, app_variant));
+    let mut supplied = runtime.iter().cloned().collect::<BTreeSet<_>>();
+    supplied.insert(app.into());
+    let id = |n: &str| n.split_once(':').and_then(|(group, tail)| {
+        let (name, _) = tail.split_once(':')?;
+        Some(format!("{group}:{name}"))
+    });
+    let coordinates: BTreeSet<_> = runtime.iter().filter(|n| !n.starts_with([':', '.'])).filter_map(|n| id(n)).collect();
+    for n in lock.list(&key("runtime", test, test_variant)) {
+        if !supplied.contains(n) && !n.starts_with([':', '.']) && id(n).is_some_and(|x| coordinates.contains(&x)) {
+            return Err(format!("{test}: device tests select {n} but {app} packages another version. Align the dependencies"));
+        }
+    }
+    for kind in ["runtime", "manifests"] {
+        if let Some(list) = lock.lists.get_mut(&key(kind, test, test_variant)) { list.retain(|n| !supplied.contains(n)); }
+    }
+    Ok(())
+}
+
+/// Library instrumentation APKs are self-instrumenting and package the library itself
+/// alongside all of its runtime dependencies, manifests and resources.
+pub fn prepare_library(lock: &mut Lock, lib: &str, variant: &str) -> Res {
+    let test = format!("{lib}@androidTest");
+    for kind in ["compile", "runtime", "manifests"] {
+        let k = key(kind, &test, variant);
+        let existing = lock.list(&k);
+        if kind != "compile" && existing.iter().any(|n| n == lib) { continue; }
+        let mut items = vec![lib.to_string()];
+        let mut seen = BTreeSet::from([lib.to_string()]);
+        for n in existing {
+            if seen.insert(n.clone()) { items.push(n.clone()); }
+        }
+        lock.lists.insert(k, items);
+    }
+    Ok(())
+}
+
 // Inspect the whole list before changing the device. An install with -r could
 // otherwise silently replace the target, runner, or an earlier helper.
-fn check_helpers(aapt: &Path, helpers: &[PathBuf], app: &str, test: &str) -> Res {
+fn check_helpers(aapt: &Path, helpers: &[PathBuf], app: Option<&str>, test: &str) -> Res {
     let mut packages = BTreeSet::new();
     for apk in helpers {
         let result = Command::new(aapt).args(["dump", "packagename"]).arg(apk).output().map_err(files::err(aapt))?;
         let package = String::from_utf8_lossy(&result.stdout).trim().to_owned();
         if !result.status.success() || !valid_name(&package) {
-            return Err(format!("--helper-apk {}: cannot read APK package name: {}", apk.display(), String::from_utf8_lossy(&result.stderr).trim()));
+            return Err(format!("helper APK {}: cannot read APK package name: {}", apk.display(), String::from_utf8_lossy(&result.stderr).trim()));
         }
-        if package == app || package == test || !packages.insert(package.clone()) {
-            return Err(format!("--helper-apk {}: package {package} conflicts with the app, test APK or another helper", apk.display()));
+        if app.is_some_and(|a| package == a) || package == test || !packages.insert(package.clone()) {
+            return Err(format!("helper APK {}: package {package} conflicts with the app, test APK or another helper", apk.display()));
         }
     }
     Ok(())
+}
+
+fn choose_target(p: &Project, module: Option<&str>, how: &How) -> Res<(String, Variant)> {
+    let pick_variant = |path: String| -> Res<(String, Variant)> {
+        let m = p.module(&path).ok_or_else(|| format!("there is no module {path}"))?;
+        let all = m.variants();
+        let v = match how.variant.as_ref().or(p.default_variant.as_ref().filter(|d| all.iter().any(|v| v.name == **d))) {
+            Some(n) => all.iter().find(|v| v.name == *n)
+                .ok_or_else(|| format!("{path} has no variant {n}. There are: {}", all.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(", ")))?,
+            None => all.first().ok_or_else(|| format!("{path} has no variants"))?,
+        };
+        Ok((path, v.clone()))
+    };
+    if let Some(m) = module { return pick_variant(m.to_string()); }
+    let apps = crate::solve::apps(p);
+    let selected = match &apps[..] {
+        [x] => x.to_string(),
+        l if l.contains(&":app") => ":app".into(),
+        [] => {
+            let tests: Vec<&str> = p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidTest).map(|m| m.path.as_str()).collect();
+            let libs: Vec<&str> = p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidLibrary && m.tests.is_none()).map(|m| m.path.as_str()).collect();
+            match (&tests[..], &libs[..]) {
+                ([x], _) => (*x).to_string(),
+                ([], [x]) => (*x).to_string(),
+                ([], []) => return Err("this project has no Android module for device-test".into()),
+                _ => {
+                    let all: Vec<&str> = tests.into_iter().chain(libs).collect();
+                    return Err(format!("which module? There are: {}", all.join(", ")));
+                }
+            }
+        }
+        _ => return Err(format!("which application? There are: {}", apps.join(", "))),
+    };
+    pick_variant(selected)
+}
+
+fn build_apk(e: &Engine, path: &str) -> Res<PathBuf> {
+    e.build(path, false)
+        .map(|b| b.file)
+        .map_err(|failures| failures.into_iter().map(|(step, msg)| format!("{step}: {msg}")).collect::<Vec<_>>().join("\n"))
 }
 
 pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], assemble: bool, out: &Out) -> Res {
@@ -113,45 +279,149 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     }
     let _guard = crate::alone(root, out)?;
     let mut p = crate::load(root)?;
-    let (name, variant) = crate::choose(&p, module, how)?;
+    let (name, variant) = choose_target(&p, module, how)?;
     let m = p.module(&name).ok_or("missing target")?;
-    if m.kind != ModuleKind::AndroidApplication { return Err("device-test needs an application module".into()); }
-    let mut helpers = vec![];
-    for helper in &m.testing.helpers {
-        let On::File(file) = helper else {
-            return Err("device-test needs prebuilt androidTestUtil APK files. Use Gradle for project or Maven helpers and Orchestrator".into());
-        };
-        helpers.push(root.join(&m.dir).join(file));
+    if m.kind == ModuleKind::JvmLibrary {
+        return Err("device-test needs an Android application, library, or androidTest module".into());
     }
-    helpers.extend_from_slice(extra_helpers);
-    if !assemble {
-        for p in &mut helpers {
-            if p.extension().is_none_or(|s| s != "apk") || !p.is_file() {
-                return Err(format!("testing.device.helpers or --helper-apk needs an existing .apk file: {}", p.display()));
+    let kind = m.kind;
+    let declared_helpers = m.testing.helpers.clone();
+    let module_dir = m.dir.clone();
+
+    let mut tested_standalone: Option<(String, Variant, bool)> = None;
+    let test_mod = match kind {
+        ModuleKind::AndroidApplication | ModuleKind::AndroidLibrary => {
+            if m.dependencies_in(Scope::Device, &variant).any(|d| d.bucket == Bucket::Ksp) {
+                return Err("device-test cannot run device-test annotation processors".into());
             }
-            *p = std::path::absolute(&*p).map_err(files::err(p))?;
+            tests(m, &variant)?
+        }
+        ModuleKind::AndroidTest => {
+            let a = m.android.as_ref().ok_or("androidTest module needs Android configuration")?;
+            let app_path = a.tested_app.clone().ok_or("androidTest module needs `app :projects.<name>`")?;
+            let app_mod = p.module(&app_path).ok_or_else(|| format!("tested app {app_path} does not exist"))?;
+            if app_mod.kind != ModuleKind::AndroidApplication {
+                return Err(format!("tested app {app_path} must be an androidApplication"));
+            }
+            let app_v = select_variant(&p, &name, &variant, app_mod)?;
+            tested_standalone = Some((app_path, app_v, a.self_instrumenting));
+            let mut t = m.clone();
+            t.testing = a.device_for(&variant, &m.testing);
+            t
+        }
+        ModuleKind::JvmLibrary => unreachable!(),
+    };
+    runner(&test_mod)?;
+
+    // Validate project helper declarations early before locking or building.
+    let mut project_helper_variants: BTreeMap<String, Variant> = BTreeMap::new();
+    for helper in &declared_helpers {
+        if let On::Module(h) = helper {
+            if h == &name || tested_standalone.as_ref().is_some_and(|(a, _, _)| a == h) {
+                return Err(format!("helper module {h} conflicts with the target or test module"));
+            }
+            let hm = p.module(h).ok_or_else(|| format!("unknown helper module {h}"))?;
+            if hm.kind != ModuleKind::AndroidApplication {
+                return Err(format!("helper module {h} must be an androidApplication"));
+            }
+            let hv = select_variant(&p, &name, &variant, hm)?;
+            project_helper_variants.entry(h.clone()).or_insert(hv);
         }
     }
-    if m.dependencies_in(Scope::Device, &variant).any(|d| d.bucket == Bucket::Ksp) {
-        return Err("device-test cannot run device-test annotation processors".into());
+
+    // Validate prebuilt local helper files and command-line --helper-apk files when running on a device.
+    let mut local_file_helpers = vec![];
+    let mut cli_helpers = extra_helpers.to_vec();
+    if !assemble {
+        for helper in &declared_helpers {
+            if let On::File(file) = helper {
+                let path = root.join(&module_dir).join(file);
+                if path.extension().is_none_or(|s| s != "apk") || !path.is_file() {
+                    return Err(format!("testing.device.helpers or --helper-apk needs an existing .apk file: {}", path.display()));
+                }
+                local_file_helpers.push(std::path::absolute(&path).map_err(files::err(&path))?);
+            }
+        }
+        for path in &mut cli_helpers {
+            if path.extension().is_none_or(|s| s != "apk") || !path.is_file() {
+                return Err(format!("testing.device.helpers or --helper-apk needs an existing .apk file: {}", path.display()));
+            }
+            *path = std::path::absolute(&*path).map_err(files::err(path))?;
+        }
     }
-    let t = tests(m, &variant)?;
-    runner(&t)?;
-    let test = t.path.clone();
+
+    let test_path = test_mod.path.clone();
     let how = How { instrument: BTreeSet::from([(name.clone(), variant.name.clone())]), ..how.clone() };
     let lock = crate::locked(root, &mut p, &name, &variant.name, &how, out)?;
     let notes = crate::moving::warnings(&p, &lock, &variant.name)?;
-    if p.module(&test).is_some() { return Err(format!("module path {test} is reserved for device tests")); }
-    p.modules.push(t);
-    p.modules.sort_by(|x,y| x.path.cmp(&y.path));
-    let e = Engine::open(p, lock, variant, &name, Arc::new(files::Store::open()))?;
-    e.notes.lock().unwrap().extend(notes);
-    let (app, t) = (e.module(&name)?, e.module(&test)?);
-    if e.unsigned(app) { return Err("device-test needs a signed application variant".into()); }
-    if !e.debuggable(app) || e.minified(app)? || e.min_sdk(app) < 21 {
-        return Err("device-test needs an unminified, debuggable variant with minSdk 21 or newer".into());
+    let store = Arc::new(files::Store::open());
+    let mut all_warnings: BTreeSet<String> = notes.into_iter().collect();
+
+    // Build project helper APKs in their own variant engines so variant_of and desugaring stay isolated.
+    let mut built_project_helpers: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for (h, hv) in &project_helper_variants {
+        let hp = crate::load(root)?;
+        let he = Engine::open(hp, lock.clone(), hv.clone(), h, store.clone())?;
+        let hm = he.module(h)?;
+        if he.unsigned(hm) { return Err(format!("helper module {h} needs a signed variant")); }
+        if he.min_sdk(hm) < 21 { return Err(format!("helper module {h} needs minSdk 21 or newer")); }
+        he.fetch(&[hm], how.offline)?;
+        let built = build_apk(&he, h)?;
+        all_warnings.extend(he.notes.lock().unwrap().iter().cloned());
+        built_project_helpers.insert(h.clone(), built);
     }
-    let results = e.at(&test).join("results");
+
+    // Build the tested app APK for a standalone androidTest module.
+    let mut target_apk: Option<PathBuf> = None;
+    let mut target_app_id: Option<String> = None;
+    if let Some((app_path, app_v, self_instrumenting)) = &tested_standalone {
+        let ap = crate::load(root)?;
+        let ae = Engine::open(ap, lock.clone(), app_v.clone(), app_path, store.clone())?;
+        let app_mod = ae.module(app_path)?;
+        if ae.unsigned(app_mod) { return Err(format!("tested app {app_path} needs a signed variant")); }
+        if ae.min_sdk(app_mod) < 21 { return Err(format!("tested app {app_path} needs minSdk 21 or newer")); }
+        if !self_instrumenting && (!ae.debuggable(app_mod) || ae.minified(app_mod)?) {
+            return Err("device-test needs an unminified, debuggable tested app variant (or selfInstrumenting true)".into());
+        }
+        ae.fetch(&[app_mod], how.offline)?;
+        target_app_id = Some(ae.app_id(app_mod)?.0);
+        target_apk = Some(build_apk(&ae, app_path)?);
+        all_warnings.extend(ae.notes.lock().unwrap().iter().cloned());
+    }
+
+    // Prepare project modules for the main instrumentation engine.
+    match kind {
+        ModuleKind::AndroidApplication | ModuleKind::AndroidLibrary => {
+            if p.module(&test_path).is_some() { return Err(format!("module path {test_path} is reserved for device tests")); }
+            p.modules.push(test_mod);
+            p.modules.sort_by(|x, y| x.path.cmp(&y.path));
+        }
+        ModuleKind::AndroidTest => {
+            if let Some(slot) = p.modules.iter_mut().find(|x| x.path == name) {
+                slot.testing = test_mod.testing;
+            }
+        }
+        ModuleKind::JvmLibrary => unreachable!(),
+    }
+
+    let e = Engine::open(p, lock, variant, &name, store.clone())?;
+    e.notes.lock().unwrap().extend(all_warnings);
+    let t = e.module(&test_path)?;
+    if kind == ModuleKind::AndroidApplication {
+        let app = e.module(&name)?;
+        if e.unsigned(app) { return Err("device-test needs a signed application variant".into()); }
+        if !e.debuggable(app) || e.minified(app)? || e.min_sdk(app) < 21 {
+            return Err("device-test needs an unminified, debuggable variant with minSdk 21 or newer".into());
+        }
+        target_app_id = Some(e.app_id(app)?.0);
+    } else {
+        if e.unsigned(t) { return Err("device-test needs a signed test variant".into()); }
+        if !e.debuggable(t) || e.minified(t)? || e.min_sdk(t) < 21 {
+            return Err("device-test needs an unminified, debuggable variant with minSdk 21 or newer".into());
+        }
+    }
+
+    let results = e.at(&test_path).join("results");
     let xml = results.join("TEST-instrumentation.xml");
     let transcript = results.join("instrumentation.txt");
     if !assemble {
@@ -159,21 +429,75 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         files::remove(&transcript)?;
     }
     if e.written(t).is_empty() {
-        return Err(format!("{name}: no androidTest Java or Kotlin sources for {}", e.v.name));
+        return Err(if kind == ModuleKind::AndroidTest {
+            format!("{name}: no Java or Kotlin sources for {}", e.v.name)
+        } else {
+            format!("{name}: no androidTest Java or Kotlin sources for {}", e.v.name)
+        });
     }
     let test_id = e.app_id(t)?.0;
-    let runner = runner(t)?;
+    let runner_name = runner(t)?;
     if !valid_name(&test_id) { return Err("invalid test applicationId".into()); }
-    e.fetch(&[app,t], how.offline)?;
-    let build = |path: &str| e.build(path, false).map_err(|failures| failures.into_iter()
-        .map(|(step, msg)| format!("{step}: {msg}")).collect::<Vec<_>>().join("\n"));
-    let apk = build(&name)?.file;
-    let test_apk = build(&test)?.file;
-    let mut report = serde_json::json!({"ok":true, "apk":apk, "testApk":test_apk, "warnings": *e.notes.lock().unwrap()});
+    if target_app_id.as_deref() == Some(test_id.as_str()) {
+        return Err("the test APK must have its own applicationId".into());
+    }
+
+    if kind == ModuleKind::AndroidApplication {
+        let app = e.module(&name)?;
+        e.fetch(&[app, t], how.offline)?;
+        target_apk = Some(build_apk(&e, &name)?);
+    } else {
+        e.fetch(&[t], how.offline)?;
+    }
+    let test_apk = build_apk(&e, &test_path)?;
+
+    // Resolve Maven helper APK files from the lock after fetch has ensured they are on disk.
+    let mut maven_helper_apks = vec![];
+    for coord in e.lock.list(&key("helpers", &test_path, &e.v.name)) {
+        let files = e.lock.files(coord, &store)?;
+        if files.is_empty() || !files.iter().all(|f| f.extension().is_some_and(|ext| ext == "apk") && f.is_file()) {
+            return Err(format!("helper dependency {coord} did not resolve to an .apk file"));
+        }
+        maven_helper_apks.extend(files);
+    }
+
+    // Assemble final helper list in declared order (local files when running on a device,
+    // Maven APKs at the first library helper, project APKs), followed by --helper-apk.
+    let mut helpers = vec![];
+    let mut local_iter = local_file_helpers.into_iter();
+    let mut added_maven = false;
+    for helper in &declared_helpers {
+        match helper {
+            On::File(_) => {
+                if let Some(path) = local_iter.next() { helpers.push(path); }
+            }
+            On::Library(_) => {
+                if !added_maven {
+                    helpers.extend(maven_helper_apks.iter().cloned());
+                    added_maven = true;
+                }
+            }
+            On::Module(h) => {
+                if let Some(path) = built_project_helpers.get(h) { helpers.push(path.clone()); }
+            }
+            On::Platform(_) => {}
+        }
+    }
+    helpers.extend(cli_helpers);
+
+    if !helpers.is_empty() {
+        check_helpers(&e.aapt_file()?, &helpers, target_app_id.as_deref(), &test_id)?;
+    }
+
+    let mut report = serde_json::json!({"ok": true, "testApk": test_apk, "warnings": *e.notes.lock().unwrap()});
+    if let Some(apk) = &target_apk { report["apk"] = serde_json::json!(apk); }
+    if !helpers.is_empty() { report["helperApks"] = serde_json::json!(helpers); }
     if !how.json {
         for n in e.notes.lock().unwrap().iter() { out('o', &format!("warning: {n}")); }
-        out('o', &format!("{}\n{}", apk.display(), test_apk.display()));
+        if let Some(apk) = &target_apk { out('o', &apk.display().to_string()); }
+        out('o', &test_apk.display().to_string());
     }
+
     if !assemble {
         let mut extras = vec![];
         for (key, source) in &t.testing.runner_arguments {
@@ -183,21 +507,17 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         }
         let adb = e.sdk_root()?.join("platform-tools/adb");
         let adb = crate::device::Adb { path: if adb.is_file() { &adb } else { Path::new("adb") }, serial: how.device.as_deref() };
-        if !helpers.is_empty() {
-            check_helpers(&e.aapt_file()?, &helpers, &e.app_id(app)?.0, &test_id)?;
-            for helper in &helpers {
-                adb.install(helper, true).map_err(|err| format!("--helper-apk {}: {err}", helper.display()))?;
-            }
-            report["helperApks"] = serde_json::json!(helpers);
+        for helper in &helpers {
+            adb.install(helper, true).map_err(|err| format!("helper APK {}: {err}", helper.display()))?;
         }
-        adb.install(&apk, false)?;
+        if let Some(apk) = &target_apk { adb.install(apk, false)?; }
         adb.install(&test_apk, true)?;
         let mut args = vec!["shell", "am", "instrument", "-w", "-r"];
         if t.testing.animations_disabled { args.push("--no-window-animation"); }
         for (key, value) in &extras { args.extend(["-e", key, value]); }
         let selector = format!("'{}'", only.join(","));
         if !only.is_empty() { args.extend(["-e", "class", &selector]); }
-        let component = format!("'{test_id}/{runner}'");
+        let component = format!("'{test_id}/{runner_name}'");
         args.push(&component);
         let log = adb.run(&args, "instrument")?;
         files::put(&transcript, log.as_bytes())?;
@@ -214,8 +534,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         report["failures"] = serde_json::json!(cases.iter().filter(|c| matches!(c.status, -1 | -2))
             .map(|c| serde_json::json!({"class": c.class, "name": c.name, "trace": c.trace})).collect::<Vec<_>>());
         if !how.json {
-            for c in cases.iter().filter(|c| matches!(c.status,-1 | -2)) { out('e', &format!("{}#{}\n{}",c.class,c.name,c.trace)); }
-            out('o', &format!("{passed} passed, {failed} failed, {skipped} skipped\n{}",xml.display()));
+            for c in cases.iter().filter(|c| matches!(c.status, -1 | -2)) { out('e', &format!("{}#{}\n{}", c.class, c.name, c.trace)); }
+            out('o', &format!("{passed} passed, {failed} failed, {skipped} skipped\n{}", xml.display()));
         }
     }
     if how.json { out('o', &report.to_string()); }
@@ -274,12 +594,12 @@ fn parse(log: &str) -> Res<Vec<Case>> {
 }
 
 fn junit(cases: &[Case], failed: usize, skipped: usize) -> String {
-    let esc = |s: &str| s.chars().filter(|c| !c.is_control() || matches!(c,'\n'|'\t'|'\r')).collect::<String>()
-        .replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;");
+    let esc = |s: &str| s.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t' | '\r')).collect::<String>()
+        .replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
     let mut text = format!("<testsuite name=\"instrumentation\" tests=\"{}\" failures=\"{failed}\" skipped=\"{skipped}\">\n", cases.len());
     for c in cases {
-        text.push_str(&format!("  <testcase classname=\"{}\" name=\"{}\">",esc(&c.class),esc(&c.name)));
-        if matches!(c.status, -1 | -2) { text.push_str(&format!("<failure>{}</failure>",esc(&c.trace))); }
+        text.push_str(&format!("  <testcase classname=\"{}\" name=\"{}\">", esc(&c.class), esc(&c.name)));
+        if matches!(c.status, -1 | -2) { text.push_str(&format!("<failure>{}</failure>", esc(&c.trace))); }
         if matches!(c.status, -3 | -4) { text.push_str("<skipped/>"); }
         text.push_str("</testcase>\n");
     }
@@ -326,12 +646,40 @@ mod checks {
             lock.lists.insert(id(kind), vec![":lib".into(), "g:shared:1".into(), "g:test:1".into()]);
         }
         split(&mut lock, ":app", "demoDebug").unwrap();
-        assert!(in_lock(&lock, ":app", "demoDebug"));
-        assert!(!in_lock(&lock, ":app", "fullDebug"));
         assert_eq!(lock.list(&id("compile")), [":app", ":lib", "g:shared:1", "g:test:1"]);
         for kind in ["manifests", "runtime"] { assert_eq!(lock.list(&id(kind)), ["g:test:1"]); }
         lock.lists.insert(id("runtime"), vec!["g:shared:2".into()]);
         assert!(split(&mut lock, ":app", "demoDebug").is_err());
+    }
+
+    #[test]
+    fn standalone_split_strips_target_runtime_without_touching_compile() {
+        let mut lock = Lock::default();
+        lock.lists.insert(key("runtime", ":app", "demoDebug"), vec![":lib".into(), "g:shared:1".into()]);
+        lock.lists.insert(key("compile", ":bench", "debug"), vec![":app".into(), "g:runner:1".into()]);
+        for kind in ["runtime", "manifests"] {
+            lock.lists.insert(key(kind, ":bench", "debug"), vec![":lib".into(), "g:shared:1".into(), "g:runner:1".into()]);
+        }
+        split_standalone(&mut lock, ":bench", "debug", ":app", "demoDebug").unwrap();
+        assert_eq!(lock.list(&key("compile", ":bench", "debug")), [":app", "g:runner:1"]);
+        for kind in ["runtime", "manifests"] {
+            assert_eq!(lock.list(&key(kind, ":bench", "debug")), ["g:runner:1"]);
+        }
+        lock.lists.insert(key("runtime", ":bench", "debug"), vec!["g:shared:2".into()]);
+        assert!(split_standalone(&mut lock, ":bench", "debug", ":app", "demoDebug").is_err());
+    }
+
+    #[test]
+    fn library_device_tests_package_the_library_and_its_dependencies() {
+        let mut lock = Lock::default();
+        let id = |kind| key(kind, ":lib@androidTest", "debug");
+        lock.lists.insert(id("compile"), vec![":common".into(), "g:runner:1".into()]);
+        lock.lists.insert(id("runtime"), vec![":common".into(), "g:runner:1".into()]);
+        lock.lists.insert(id("manifests"), vec![":common".into(), "g:runner:1".into()]);
+        prepare_library(&mut lock, ":lib", "debug").unwrap();
+        for kind in ["compile", "runtime", "manifests"] {
+            assert_eq!(lock.list(&id(kind)), [":lib", ":common", "g:runner:1"]);
+        }
     }
 
     #[test]
@@ -345,5 +693,52 @@ mod checks {
     fn only_component_names_reach_the_device_shell() {
         assert!(valid_name("p.Suite$Nested"));
         for bad in ["", "a.b'", "a..b", "a/b", "a b", "a\nb", "a;echo"] { assert!(!valid_name(bad)); }
+    }
+
+    #[test]
+    fn lock_tracking_covers_app_library_standalone_and_helpers() {
+        let root = std::env::temp_dir().join(format!("kiln-inst-{}", files::unique()));
+        let w = |p: &str, t: &str| files::write(&root.join(p), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  namespace \"a.app\"\n  flavors [demo: { dimension :env }]\n  testing { device { runner \"r.R\", helpers [\"g:h:1\", :projects.helper] } }\n}\n");
+        w("helper/kiln.xdl", "androidApplication {\n  applicationId \"a.helper\"\n  namespace \"a.helper\"\n}\n");
+        w("lib/kiln.xdl", "androidLibrary {\n  namespace \"a.lib\"\n  testing { device { runner \"r.R\" } }\n}\n");
+        w("bench/kiln.xdl", "androidTest {\n  app :projects.app\n  namespace \"a.bench\"\n  missingDimensions [env: [:demo]]\n  testing { device { runner \"r.R\" } }\n}\n");
+        let p = kiln_xdl::load(&root, &[]).unwrap();
+
+        let mut lock = Lock::default();
+        assert!(!in_lock(&p, &lock, ":app", "demoDebug"));
+        lock.lists.insert(key("runtime", ":app", "demoDebug"), vec![]);
+        lock.lists.insert(key("compile", ":app@androidTest", "demoDebug"), vec![":app".into()]);
+        assert!(!in_lock(&p, &lock, ":app", "demoDebug")); // missing Maven helper + project helper
+        lock.lists.insert(key("helpers", ":app@androidTest", "demoDebug"), vec!["g:h:1".into()]);
+        assert!(!in_lock(&p, &lock, ":app", "demoDebug")); // missing project helper :helper debug
+        lock.lists.insert(key("runtime", ":helper", "debug"), vec![]);
+        assert!(in_lock(&p, &lock, ":app", "demoDebug"));
+
+        assert!(!in_lock(&p, &lock, ":lib", "debug"));
+        lock.lists.insert(key("compile", ":lib@androidTest", "debug"), vec![":lib".into()]);
+        assert!(!in_lock(&p, &lock, ":lib", "debug")); // missing runtime
+        lock.lists.insert(key("runtime", ":lib@androidTest", "debug"), vec![":lib".into()]);
+        assert!(in_lock(&p, &lock, ":lib", "debug"));
+
+        assert!(!in_lock(&p, &lock, ":bench", "debug"));
+        lock.lists.insert(key("runtime", ":bench", "debug"), vec!["g:runner:1".into()]);
+        assert!(in_lock(&p, &lock, ":bench", "debug"));
+
+        assert_eq!(locked_targets(&lock, &p), BTreeSet::from([
+            (":app".into(), "demoDebug".into()),
+            (":lib".into(), "debug".into()),
+            (":bench".into(), "debug".into()),
+        ]));
+
+        // Variant selection refuses unresolved flavor dimensions.
+        w("bench/kiln.xdl", "androidTest {\n  app :projects.app\n  namespace \"a.bench\"\n  testing { device { runner \"r.R\" } }\n}\n");
+        let bad_p = kiln_xdl::load(&root, &[]).unwrap();
+        let bench = bad_p.module(":bench").unwrap();
+        let err = select_variant(&bad_p, ":bench", &bench.variants()[0], bad_p.module(":app").unwrap()).unwrap_err();
+        assert!(err.contains("missingDimensions"), "{err}");
+
+        files::remove(&root).unwrap();
     }
 }

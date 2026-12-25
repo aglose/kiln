@@ -115,7 +115,7 @@ impl Engine {
         // What a feature made that the module no longer has must not be compiled any more.
         for f in list(&at.join("java"), &|_| true) { if Some(&f) != own.as_ref() { remove(&f)?; } }
         let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !self.has_ksp(m) { gone.push(("ksp", self.at(&m.path).join("ksp"))); }
-        if m.features.hilt.is_none() && (m.kind == ModuleKind::AndroidApplication || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
+        if m.features.hilt.is_none() && (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
             let roots = self.folders(m, "proto"); let files: Vec<PathBuf> = roots.iter().flat_map(|r| list(r, &|n| n.ends_with(".proto"))).collect(); let h = self.hashed(&files, |f| self.content(f))?; let (j, k) = (at.join("proto-java"), at.join("proto-kotlin"));
@@ -155,6 +155,11 @@ impl Engine {
             let id = m.testing.test_id.clone().unwrap_or_else(|| format!("{target}.test"));
             if id == target { return Err("the test APK must have its own applicationId".into()); }
             return Ok((id, None, None));
+        }
+        if m.kind == ModuleKind::AndroidTest {
+            let (mut id, code, name) = self.a(m)?.identity(&self.variant(m), &self.p.outside)?;
+            if let Some(explicit) = &m.testing.test_id { id = explicit.clone(); }
+            return Ok((id, code, name));
         }
         self.a(m)?.identity(&self.variant(m), &self.p.outside)
     }
@@ -224,7 +229,7 @@ impl Engine {
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
         if m.android.is_some() { a.push("-no-jdk".into()); } else { a.extend(["-jdk-home".into(), s(&self.java)]); }
         // The Android plugin adds these two by itself.
-        if m.kind == ModuleKind::AndroidApplication && m.tests.is_none() { a.push("-Xuse-inline-scopes-numbers".into()); }
+        if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) && m.tests.is_none() { a.push("-Xuse-inline-scopes-numbers".into()); }
         // Tests may use what is internal in their module.
         if let Some(t) = m.tests.as_deref().or_else(|| crate::instrument::target(m)) { a.push(format!("-Xfriend-paths={}", ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).join(","))); }
         if m.features.compose.is_some() { a.push("-Xallow-unstable-dependencies".into()); }
@@ -302,7 +307,7 @@ impl Engine {
     }
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
-    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac"]; if (m.kind == ModuleKind::AndroidApplication || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
+    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
 }
 
 /// A class path in order.
@@ -313,7 +318,7 @@ pub struct Path_ { pub jars: Vec<PathBuf>, /// Those from outside.
 
 /// Dagger's settings that the Hilt plugin makes.
 fn hilt_options(m: &Module) -> impl Iterator<Item = (&'static str, &'static str)> {
-    let app = m.kind == ModuleKind::AndroidApplication;
+    let app = matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest);
     [("dagger.fastInit", "enabled"), ("dagger.hilt.android.internal.disableAndroidSuperclassValidation", "true"), ("dagger.hilt.android.internal.projectType", if app { "APP" } else { "LIBRARY" }), ("dagger.hilt.internal.useAggregatingRootProcessor", "false")].into_iter()
 }
 /// `demo` and `debug` to `demoDebug`.

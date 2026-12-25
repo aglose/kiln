@@ -20,7 +20,7 @@ pub const FILE: &str = "kiln.lock";
 pub struct Entry { pub file: String, pub sum: String, /// The repository's name; empty if nobody knows it.
     pub from: String, /// Its address relative to the folder of the version, if that is not its name.
     pub at: Option<String> }
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Lock { pub libraries: BTreeMap<String, Vec<Entry>>, /// `runtime :app demoDebug` to the names of modules and libraries in order.
     pub lists: BTreeMap<String, Vec<String>> }
 /// The name of a list. A module without Android has no variant.
@@ -185,7 +185,13 @@ impl Lock {
                 let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || theirs.starts_with("test")).then_some(&none)) else { continue };
                 // Gradle resolves the test runtime with its target. Compare only
                 // what would remain after removing the target's exact components.
+                let standalone_target = (theirs == "runtime" && x["kind"] == "androidTest" && x["android"]["selfInstrumenting"] != true).then(|| {
+                    x["android"]["targetProjectPath"].as_str()
+                        .or_else(|| x["declared"]["testedApks"].as_array().and_then(|l| l.first()).and_then(|e| e["module"].as_str()))
+                        .and_then(|target| m["modules"].as_array()?.iter().find(|mod_| mod_["path"].as_str() == Some(target)))
+                }).flatten();
                 let supplied: HashSet<&str> = x["runtime"].as_array().filter(|_| theirs == "deviceRuntime")
+                    .or_else(|| standalone_target.and_then(|t| t["runtime"].as_array()))
                     .into_iter().flatten().filter_map(|e| e["module"].as_str().or(e["lib"].as_str())).collect();
                 let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
                 for (i, e) in a.iter().enumerate() {
@@ -223,7 +229,12 @@ fn declared(m: &Module) -> String {
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
     l.extend(m.dependencies.iter().enumerate().filter_map(|(i, d)| d.artifact.as_ref().map(|a| format!("artifact {i} {a:?}"))));
-    if let Some(a) = &m.android { l.push(format!("{:?} {:?} {:?}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>())); for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); } } else { l.push(m.java.to_string()); }
+    if let Some(a) = &m.android {
+        l.push(format!("{:?} {:?} {:?} {:?} {}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>(), a.tested_app, a.self_instrumenting));
+        for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); }
+    } else { l.push(m.java.to_string()); }
+    let locked_helpers: Vec<_> = m.testing.helpers.iter().filter(|h| !matches!(h, kiln_xdl::project::On::File(_))).collect();
+    if !locked_helpers.is_empty() { l.push(format!("helpers {locked_helpers:?}")); }
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
     let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
 }
@@ -264,6 +275,22 @@ mod tests {
         assert_eq!(gaps.len(), 2);
         assert!(gaps[0].contains(":app@androidTest") && gaps[0].contains(":other"));
         assert!(gaps[1].contains(":extra"));
+    }
+
+    #[test]
+    fn compares_standalone_android_test_runtime_against_target_app() {
+        let mut l = Lock::default();
+        l.lists.insert(key("runtime", ":app", "debug"), vec![":common".into()]);
+        l.lists.insert(key("runtime", ":bench", "debug"), vec![":runner".into()]);
+        let mut model = serde_json::json!({"modules":[
+            {"path":":app", "kind":"androidApplication", "variant":"debug", "compile":[], "runtime":[{"module":":common"}]},
+            {"path":":bench", "kind":"androidTest", "variant":"debug",
+             "android":{"targetProjectPath":":app", "selfInstrumenting":false},
+             "runtime":[{"module":":common"},{"module":":runner"}]}
+        ]});
+        assert_eq!(l.against(&model), (vec![], vec![]));
+        model["modules"][1]["android"]["selfInstrumenting"] = serde_json::json!(true);
+        assert_eq!(l.against(&model).0.len(), 1);
     }
 
     #[test] fn reads_what_it_writes() {

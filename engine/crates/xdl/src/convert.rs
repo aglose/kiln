@@ -622,7 +622,7 @@ impl Names<'_> {
 
         // Tests and lint.
         let t = &a["tests"];
-        if kind == "androidApplication" {
+        if matches!(kind.as_str(), "androidApplication" | "androidLibrary" | "androidTest") {
             f.extend(quoted(t, "testApplicationId").map(|v| Fact::one("testing.device.applicationId", v)));
             f.extend(quoted(t, "testNamespace").map(|v| Fact::one("testing.device.namespace", v)));
             text_map("testing.device.runnerArguments", &t["runnerArguments"], &mut f);
@@ -716,18 +716,23 @@ impl Names<'_> {
         for x in list(a, "flavors") {
             let name = text(x, "name").unwrap_or_default();
             let at = |p: &str| format!("flavors[{name}].{p}");
-            if kind == "androidApplication" {
+            if matches!(kind.as_str(), "androidApplication" | "androidLibrary" | "androidTest") {
                 text_map(&at("runnerArguments"), &x["runnerArguments"], &mut f);
-                for field in ["applicationId", "versionName", "testApplicationId", "testRunner"] {
+                for field in ["testApplicationId", "testRunner"] {
                     f.extend(quoted(x, field).map(|v| Fact::one(at(field), v)));
                 }
-                for field in ["versionCode", "targetSdk"] {
-                    f.extend(number(x, field).map(|v| Fact::one(at(field), v)));
-                }
+            }
+            if matches!(kind.as_str(), "androidApplication" | "androidTest") {
+                f.extend(quoted(x, "applicationId").map(|v| Fact::one(at("applicationId"), v)));
+                f.extend(number(x, "targetSdk").map(|v| Fact::one(at("targetSdk"), v)));
                 if let Some(s) = text(x, "signing") {
                     f.push(Fact::one(at("signing"), format!(":{s}")));
                     if s != "debug" { keys.insert(s); }
                 }
+            }
+            if kind == "androidApplication" {
+                f.extend(quoted(x, "versionName").map(|v| Fact::one(at("versionName"), v)));
+                f.extend(number(x, "versionCode").map(|v| Fact::one(at("versionCode"), v)));
             }
             f.extend(text(x, "dimension").map(|d| Fact::one(at("dimension"), format!(":{d}"))));
             f.extend(quoted(x, "idSuffix").map(|v| Fact::one(at("applicationIdSuffix"), v)));
@@ -754,8 +759,10 @@ impl Names<'_> {
             if kind == "androidApplication" {
                 f.extend(quoted(x, "debugSymbolLevel").map(|v| Fact::one(at("debugSymbolLevel"), v)));
             }
-            if x["debuggable"] != (name == "debug") {
-                f.push(Fact::one(at("debuggable"), x["debuggable"].to_string()));
+            if let Some(debuggable) = x["debuggable"].as_bool() {
+                if debuggable != (name == "debug") {
+                    f.push(Fact::one(at("debuggable"), debuggable.to_string()));
+                }
             }
             if x["minify"] == true {
                 f.push(Fact::one(at("minify"), "true"));
@@ -774,7 +781,7 @@ impl Names<'_> {
             if !fallbacks.is_empty() {
                 f.push(Fact::one(at("fallbacks"), format!("[{}]", fallbacks.join(", "))));
             }
-            if kind == "androidApplication" {
+            if matches!(kind.as_str(), "androidApplication" | "androidTest") {
                 if x["unsigned"] == true {
                     f.push(Fact::one(at("unsigned"), "true"));
                 }
@@ -813,8 +820,6 @@ impl Names<'_> {
                         let paths = files.iter().map(|p| quote(p)).collect::<Vec<_>>().join(", ");
                         f.push(Fact::of("testing.device.helpers", format!("{{ files [{paths}] }}")));
                     } else if !lib.is_empty() {
-                        // Keep unsupported dependencies visible. The import check reports
-                        // them and device-test refuses to run without those helpers.
                         f.push(Fact::of("testing.device.helpers", self.library(&lib)));
                     } else if let Some(module) = text(d, "module") {
                         if !self.dirs.contains_key(module.as_str()) { return Err(format!("{path}, androidTestUtil: no module {module}")); }
@@ -857,6 +862,14 @@ impl Names<'_> {
                         None => note(format!("the configuration {c} is not known: {value}")),
                     }
                 }
+            }
+        }
+
+        // Standalone androidTest modules may declare targetProjectPath without a testedApks configuration.
+        if kind == "androidTest" && !f.iter().any(|x| x.path == "app") {
+            if let Some(target) = text(a, "targetProjectPath") {
+                if !self.dirs.contains_key(target.as_str()) { return Err(format!("{path}, targetProjectPath: no module {target}")); }
+                f.push(Fact::one("app", format!(":projects{}", target.replace(':', "."))));
             }
         }
 

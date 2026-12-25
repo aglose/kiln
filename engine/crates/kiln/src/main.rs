@@ -37,8 +37,8 @@ kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
-      build the app and its src/androidTest APK. Install and run them on one device, or only build with --assemble-only
-      repeat --helper-apk to install signed helper APKs in order before the tests. They stay installed
+      build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
+      declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
 kiln test [MODULE...] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
       nothing new are not run again, unless --again says so. --only takes names such as FooTest, FooTest.saves or
@@ -137,8 +137,8 @@ fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps:
     // Who once asked for the libraries of tests keeps getting them.
     let plain = p.modules.iter().all(|m| m.tests.is_none()); if old.tests() { with_tests(p); }
     let t = std::time::Instant::now(); let store = files::Store::open(); let r = solve::open(p, &store, how.offline)?; let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let devices = apps.iter().filter(|pair| how.instrument.contains(*pair)
-        || instrument::in_lock(old, &pair.0, &pair.1)).cloned().collect();
+    let mut devices = instrument::locked_targets(old, p);
+    devices.extend(how.instrument.iter().cloned());
     let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } if plain { p.modules.retain(|m| m.tests.is_none()); }
     files::put(&root.join(lock::FILE), l.text().as_bytes())?; let (n, b) = r.requests(); if !how.json { out('o', &format!("wrote {} with {} libraries in {:.2} s ({n} requests, {:.1} MB)", lock::FILE, l.libraries.len(), t.elapsed().as_secs_f32(), b as f32 / 1e6)); } Ok(l)
 }
@@ -146,15 +146,19 @@ fn read_lock(root: &Path) -> Result<Option<Lock>, String> { let f = root.join(lo
 /// `kiln.lock` as it must be for these build files and this variant. Kiln finds the libraries itself when it is not so.
 fn locked(root: &Path, p: &mut kiln_xdl::project::Project, app: &str, v: &str, how: &How, out: &Out) -> Result<Lock, String> {
     let old = read_lock(root)?; moving::check(root, old.as_ref().unwrap_or(&Lock::default()))?; let me = (app.to_string(), v.to_string());
-    let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p) { Some(w) => w, None if !how.instrument.is_empty() && !instrument::in_lock(l, app, v) => {
+    let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p) { Some(w) => w, None if !how.instrument.is_empty() => {
+        if instrument::in_lock(p, l, app, v) { return Ok(old.unwrap()); }
         if how.locked { return Err("kiln.lock has no device tests for this variant. Run kiln device-test --assemble-only first".into()); }
         format!("it has no device tests for {app} {v}")
     }, None if l.apps().contains(&me) => return Ok(old.unwrap()), None => format!("it does not know {app} {v}") } };
     if how.locked { return Err(format!("{} does not fit the build files: {why}. With --locked Kiln leaves it as it is: run `kiln lock` and add the file to your change", lock::FILE)); }
-    if !how.json { out('o', &format!("{}: {why}; looking for the libraries", lock::FILE)); } let old = old.unwrap_or_default(); write_lock(root, p, &old, known(p, &old).into_iter().chain([me]).collect(), how, out)
+    if !how.json { out('o', &format!("{}: {why}; looking for the libraries", lock::FILE)); } let old = old.unwrap_or_default();
+    let mut all_apps = known(p, &old);
+    if p.module(app).is_some_and(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication) { all_apps.insert(me); }
+    write_lock(root, p, &old, all_apps, how, out)
 }
 /// The variants a lock was made for, without those that the build files do not have any more.
-fn known(p: &kiln_xdl::project::Project, l: &Lock) -> BTreeSet<(String, String)> { l.apps().into_iter().filter(|(a, v)| p.module(a).is_some_and(|m| m.variants().iter().any(|x| x.name == *v))).collect() }
+fn known(p: &kiln_xdl::project::Project, l: &Lock) -> BTreeSet<(String, String)> { l.apps().into_iter().filter(|(a, v)| p.module(a).is_some_and(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidApplication && m.variants().iter().any(|x| x.name == *v))).collect() }
 /// The application and the variant that a command is about.
 fn choose(p: &kiln_xdl::project::Project, module: Option<&str>, how: &How) -> Result<(String, kiln_xdl::project::Variant), String> {
     let all = solve::apps(p); let app = match (module, &all[..]) { (Some(m), _) => m.to_string(), (None, [x]) => x.to_string(), (None, l) if l.contains(&":app") => ":app".into(), (None, []) => return Err("this project has no application".into()), _ => return Err(format!("which application? There are: {}", all.join(", "))) }; let m = p.module(&app).ok_or_else(|| format!("there is no module {app}"))?;

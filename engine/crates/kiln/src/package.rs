@@ -38,7 +38,7 @@ impl Engine {
     }
     /// The licences of all libraries, for the screen that shows them to people.
     fn licences(&self, m: &Module, to: &Path) -> Res {
-        let list = self.lock.list(&crate::lock::key("licences", &m.path, &self.v.name)); if list.is_empty() { return Err(format!("{} does not have the licences of the libraries: run `kiln lock`", crate::lock::FILE)); }
+        let list = self.lock.list(&crate::lock::key("licences", &m.path, &self.variant(m).name)); if list.is_empty() { return Err(format!("{} does not have the licences of the libraries: run `kiln lock`", crate::lock::FILE)); }
         let raw = to.join("raw"); self.keyed(&format!("{} licences", m.path), hash(list), &[&raw], || {
             let mut all = generated::Licences::default();
             for l in list {
@@ -53,7 +53,7 @@ impl Engine {
     /// Checks and compiles the resources of a module, and writes its class R as others compile against it.
     pub fn resources(&self, m: &Module) -> Res {
         let step = format!("{} resources", m.path); let at = self.at(&m.path); let a = self.a(m)?; let mut dirs = self.folders(m, "res"); dirs.extend(self.generated_res(m)?); let (jar, txt) = (at.join("R.jar"), at.join("R.txt"));
-        let crunch = self.variant(self.module(&self.app)?).build_type != "debug"; // As in Gradle: it goes by the name.
+        let crunch = self.v.build_type != "debug"; // As in Gradle: it goes by the name.
         let sets: Vec<Vec<ResFile>> = dirs.iter().map(|d| android(list_res(d))).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
         let mut r = Rec { key: hash([a.namespace.clone(), self.tool_sum("aapt2"), crunch.to_string()].into_iter().chain(dirs.iter().map(|d| s(d)))), files, ..Default::default() }; let old = self.rec(&step).filter(|o| o.key == r.key && jar.is_file());
         if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
@@ -79,10 +79,10 @@ impl Engine {
 
     pub fn manifest(&self, m: &Module) -> Res {
         if let Some(t) = &m.tests { return self.test_manifest(m, self.module(t)?); }
-        let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src"); let app = m.kind == ModuleKind::AndroidApplication; let (id, code, name) = self.app_id(m)?; let mut files = vec![src.join("main/AndroidManifest.xml")];
-        let test = crate::instrument::target(m);
-        if let Some(target) = test {
-            let package = self.app_id(self.module(target)?)?.0;
+        let a = self.a(m)?; let out = self.at(&m.path).join("AndroidManifest.xml"); let src = self.p.root.join(&m.dir).join("src"); let app = matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest); let (id, code, name) = self.app_id(m)?; let mut files = vec![src.join("main/AndroidManifest.xml")];
+        let instrumented = crate::instrument::is_instrumented(m);
+        if instrumented {
+            let package = crate::instrument::target_package(self, m)?;
             let runner = crate::instrument::runner(m)?;
             let main = self.at(&m.path).join("instrumentation.xml");
             put(&main, crate::instrument::manifest(&package, runner)?.as_bytes())?;
@@ -91,7 +91,7 @@ impl Engine {
         let mut q = Msg::step("manifest").with("kind", if app { "application" } else { "library" }).with("namespace", &a.namespace).with("package", if app { &id } else { &a.namespace }).with("main", s(&files[0])).with("out", s(&out)); 
         q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = a.target_for(&self.variant(m)) { q = q.with("targetSdk", t.to_string()); }
         for (n, x) in a.placeholders_for(&self.variant(m)) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
-        for x in self.sets(m).iter().skip(usize::from(test.is_none())).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
+        for x in self.sets(m).iter().skip(usize::from(!instrumented)).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
             q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(m).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
             for n in self.libs("manifests", m) { let f = if n.starts_with(':') { if self.module(n)?.android.is_none() { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
@@ -143,7 +143,7 @@ impl Engine {
         let mut l = vec![]; for n in self.libs("manifests", m).iter().rev() { if !n.starts_with(':') { l.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone())); } else { l.extend(self.folders(self.module(n)?, "assets")); } } l.extend(self.folders(m, "assets")); Ok(l)
     }
 
-    pub fn measured(&self, app: &Module) -> bool { crate::lock::agent(app, &self.v.build_type).is_some() }
+    pub fn measured(&self, app: &Module) -> bool { crate::lock::agent(app, &self.variant(app).build_type).is_some() }
     /// The common part of every request to D8.
     pub fn d8(&self, step: &str, app: &Module) -> Res<(Msg, String)> {
         let a = self.a(app)?; let min = self.min_sdk(app).to_string(); let debug = self.debuggable(app).to_string(); let sdk = self.sdk(a.compile_sdk)?; let k = hash([&min, &debug, &self.tool_sum("d8"), &self.hashes.of(&sdk.boot)?.to_hex().to_string(), &self.desugar_sum(a), &self.tool_sum("worker")]);
@@ -235,7 +235,7 @@ impl Engine {
         app.android.as_ref().is_some_and(|a| a.signing_for(&variant).is_none())
     }
     /// Where the finished application goes.
-    pub fn product(&self, app: &Module, store: bool) -> PathBuf { self.at(&app.path).join(format!("{}-{}{}.{}", app.path.rsplit(':').next().unwrap(), self.v.name, if self.unsigned(app) { "-unsigned" } else { "" }, if store { "aab" } else { "apk" })) }
+    pub fn product(&self, app: &Module, store: bool) -> PathBuf { self.at(&app.path).join(format!("{}-{}{}.{}", app.path.rsplit(':').next().unwrap(), self.variant(app).name, if self.unsigned(app) { "-unsigned" } else { "" }, if store { "aab" } else { "apk" })) }
     /// Puts everything together: as an APK for devices, or as a bundle for a store.
     pub fn pack(&self, app: &Module, bundle: bool) -> Res {
         let at = self.at(&app.path); let a = self.a(app)?; let (mods, libs) = self.parts(app)?; let out = self.product(app, bundle); let rj = at.join("R-all.jar"); let (debug, small) = (self.debuggable(app), self.minified(app)?); let ap = at.join(if bundle { if self.shrinks(app)? { "r8/resources.pb" } else { "bundle.ap_" } } else if debug && !small { "linked.ap_" } else { "small.ap_" });

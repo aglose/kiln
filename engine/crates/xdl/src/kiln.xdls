@@ -237,7 +237,7 @@ record DeviceTests {
   runner: String?
   /// Switches the animations of the system off while they run.
   animationsDisabled: Bool = false
-  /// Prebuilt APKs relative to this module. Library and project references still require Gradle.
+  /// Helper APKs installed before instrumentation: prebuilt files relative to this module, Maven APK coordinates, or application modules.
   helpers: [DeviceHelper]?
   /// Emulators that Kiln starts for the tests, by name.
   managedDevices: [String: ManagedDevice]?
@@ -561,6 +561,8 @@ type FromModulePath = Symbol where it in [:fromModulePath]
 /// Tests of an app in a module of their own, such as benchmarks.
 root AndroidTest with Android & Module {
   androidTest {
+    /// Optional application ID for the test APK; defaults to the namespace.
+    applicationId: String?
     /// The app that is tested.
     app: Symbol
     /// The tests run in a process of their own, and not in that of the app.
