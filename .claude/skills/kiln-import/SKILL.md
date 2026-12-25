@@ -13,6 +13,8 @@ You need: a project that its own Gradle builds on this machine, Kotlin 2.3 or ne
 3. **Move.** In the project: `kiln import` (`--variant demoDebug` for another variant than Gradle's default). It runs the project's Gradle once, writes the build files, finds every library by itself and compares each class path with Gradle's.
    - "Kiln takes the same as Gradle": go on.
    - A list of differences: each line says what Kiln would do otherwise. Fix it in the `kiln.xdl` files if the language has words for it, delete `kiln.lock`, and run `kiln import --model .kiln/gradle.json`, which does not start Gradle again.
+   - A class path that differs because of `dependencies.components` rules in Gradle: write them as `metadataRules` in the root `kiln.xdl`.
+   - "keep Gradle's ktlint" or "keep Gradle's detekt": Kiln would not check the same. Leave that check in Gradle, see `engine/STATIC_CHECKS.md`. Without such a line `kiln check-style` replaces it; compare the findings of both once.
    - Check section 0 of `engine/GAPS.md` for custom tasks, changes to compiled classes and other inputs the model may miss. Report what you find.
    - A refused import leaves the files editable and blocks building, testing and relocking. Reimport after fixes. Use a fresh Gradle model if its scripts or the variant changed.
    - What is left needs the person's decision. `--accept-gaps` goes on, and every build then names the differences. Do not accept them on your own.

@@ -100,7 +100,20 @@ replace [
 
 A module can also declare `replace`. Its entries override the root rules when resolving that module and its tests. They do not follow the module into another module’s graph. Import uses module rules when another graph still resolves the original library or selects a different replacement library. Different resolved versions alone can arise from version conflicts. Import reports conflicting replacement libraries within one module.
 
-Snapshot versions and component metadata rules remain unsupported.
+A library whose own metadata is wrong is corrected with `metadataRules` in the root file. They do what Gradle's `dependencies.components.withModule(...)` and `all(...)` do in the common cases:
+
+```
+metadataRules [
+  { module "com.company:bridge", addDependency ["com.company:core:2.1"], removeDependency ["com.company:junk"] },
+  { module "com.company:legacy", variants ["runtime"], removeDependency ["com.google.guava"] },
+  { module "org.old:logging", addCapability ["org.new:logging"] },
+  { module "com.fasterxml.jackson.*", alignGroup "jackson" },
+]
+```
+
+`module` is a group, a group with everything below it, one library, one version of it, or `*`. `variants` names the variants a rule is for: `compile` and `runtime` for a library with only a POM, otherwise those of its Gradle metadata. Libraries of rules with the same `alignGroup` get one version, the highest that one of them has, where they have it. `addCapability` says that a library contains another one, so having both is an error that `replace` can solve. The rules count wherever the library is used, also in tests and in the tools below, and a change to them makes a new `kiln.lock`. Import does not read these rules from Gradle's scripts: it names the class path that differs, and you write the rule. Rules that change attributes, files or the status of a version have no word.
+
+Snapshot versions remain unsupported.
 
 `kiln.lock` lists every file from outside with its checksum and its repository, and the class paths, one thing per line, so a review shows exactly what an update changed. Kiln writes it when the dependencies in the build files change, and only then. A new machine reads it and downloads all files at once without asking any repository what a library consists of. `kiln build --locked`, for CI, refuses to change it.
 
@@ -131,12 +144,13 @@ androidLibrary {
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `test`, `device-test`, `run` and `stop` exist. `why` is still planned. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run` and `stop` exist. `why` is still planned. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
 | `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
 | `kiln lint :app --variant demoRelease --vital` | Checks fatal lint issues. Leave out `--vital` for the full lint report. |
+| `kiln check-style --locked --offline` | Checks the Kotlin sources of every module that has a `ktlint` or `detekt` block. With `--fix`, or as `kiln format`, ktlint first corrects what it can |
 | `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
 | `kiln device-test :app --device SERIAL` | Builds and installs both APKs, runs instrumentation and writes JUnit XML. Use `--assemble-only` instead of `--device SERIAL` to build without adb |
 | `kiln run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
@@ -356,6 +370,21 @@ lint {
 Standalone lint checks the source manifest for version fields. Kiln supplies them during merging. For an application, Kiln reads the merged manifest and disables the SDK's `MissingVersion` check only when both `android:versionCode` and `android:versionName` are present and nonempty. Other manifest checks still read the source files.
 
 `checkReleaseBuilds` follows Gradle on import. For hand-written projects it defaults to false. When enabled, non-debuggable APK and bundle builds run fatal checks before packaging. `kiln lint --vital` runs them separately. These reports use the `lint-vital` folder. The SDK's lint version and model can differ from Gradle's. Compare findings before switching CI.
+
+## ktlint and detekt
+
+```
+ktlint { version "1.7.1", ruleSets ["io.nlopez.compose.rules:ktlint:0.4.27"], baseline "ktlint-baseline.xml" }
+detekt { version "1.23.8", config ["config/detekt.yml"], baseline "detekt-baseline.xml", buildUponDefaultConfig true }
+```
+
+`kiln check-style` runs the command line programs that the two projects publish. `kiln.lock` holds each with its rule sets and the checksum of every file, resolved the way Gradle does it, so a run needs neither Gradle nor a network. A build does not download them and does not depend on them. Values that all modules share go into `Ktlint { ... }` and `Detekt { ... }` in the `defaults`; a module turns a tool on with `ktlint {}` or `detekt {}`.
+
+Each module has one step per tool. Its inputs are the sources, the settings, the baseline, every `.editorconfig` beside or above the sources and the tool itself. A step without findings is not run again until one of them changes. One with findings runs each time and fails the command. A tool that breaks, a missing settings file and a module without the tool that was asked for are failures as well. ktlint checks modules with equal settings in one process, since its start costs more than most modules.
+
+ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. detekt runs without the types of the code, like Gradle's plain `detekt` task. Rules that need types belong to `detektMain` and stay with Gradle.
+
+Import takes over both plugins only if their tasks are as the plugins made them: it compares versions, rule sets, settings and the list of files. Tasks of the project's own, added actions, conditions, `ignoreFailures`, `autoCorrect`, filters in code and other differences are named, and the plugin stays an open difference. [STATIC_CHECKS.md](STATIC_CHECKS.md) tells how to run what Kiln has no word for beside it.
 
 ## Tests
 

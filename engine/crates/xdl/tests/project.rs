@@ -516,3 +516,63 @@ fn git_fields_and_debug_keys_must_be_unambiguous() {
   signing [debug: { storeFile "b", storePassword { env "S" }, keyAlias "x", keyPassword { env "K" } }]"#);
     assert!(errors(ROOT, &[("app", &app)]).contains("both define the debug key"));
 }
+
+#[test]
+fn metadata_rules_for_libraries() {
+    let with = |r: &str| ROOT.replace("  tools {", &format!("  metadataRules [{r}]\n  tools {{"));
+    let all = with(r#"{ module "com.old:lib", variants ["runtime"], addDependency [:libs.okhttp, "a:b:1"], removeDependency ["c:d", "e"], addCapability ["x:y"] }, { module "f.*", alignGroup "f" }"#);
+    let r = Evaluated::new(&sources_with(&all, &[]).unwrap()).project().unwrap().metadata_rules;
+    assert_eq!(r.len(), 2);
+    assert_eq!((r[0].module.as_str(), &r[0].variants[..], &r[0].remove[..]), ("com.old:lib", &["runtime".to_string()][..], &["c:d".to_string(), "e".into()][..]));
+    assert_eq!(r[0].add.iter().map(|l| l.to_string()).collect::<Vec<_>>(), ["com.squareup.okhttp3:okhttp:4.12.0", "a:b:1"]);
+    assert_eq!((&r[0].capabilities[..], &r[0].align), (&[("x".to_string(), "y".to_string())][..], &None));
+    assert_eq!((r[1].module.as_str(), r[1].align.as_deref()), ("f.*", Some("f")));
+    for (bad, says) in [
+        (r#"{ module "a:b" }"#, "changes nothing"),
+        (r#"{ module "a:b:1:x", removeDependency ["c"] }"#, "is not a library"),
+        (r#"{ module "a:b", addDependency ["c:d"] }"#, "needs its version"),
+        (r#"{ module "a:b", addDependency [:projects.core.data] }"#, "needs its version"),
+        (r#"{ module "a:b", removeDependency ["c:d:1"] }"#, "is not a dependency to remove"),
+        (r#"{ module "a:b", addCapability ["c:d:1"] }"#, "is not a capability"),
+        (r#"{ module "a:b:1", alignGroup "x" }"#, "cannot name one"),
+        (r#"{ module "a:b", variants ["runtime"], alignGroup "x" }"#, "for whole libraries"),
+        (r#"{ removeDependency ["c"] }"#, "module"),
+    ] {
+        let e = errors(&with(bad), &[]);
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}
+
+#[test]
+fn tools_for_the_sources() {
+    let model = |tools: &str| format!("jvmLibrary {{\n  java 17\n  {tools}\n}}\n");
+    // Values for all who use a tool stand in one place; a module turns it on.
+    let root = ROOT.replace("    // Every Android module.", r#"    Ktlint { version "1.7.1", ruleSets ["io.nlopez.compose.rules:ktlint:0.4.27"], editorConfig "config/.editorconfig" },
+    Detekt { version "1.23.8", config ["config/detekt.yml"], buildUponDefaultConfig true },
+    // Every Android module."#);
+    let text = model(r#"ktlint { baseline "ktlint.xml", exclude ["**/generated/**"] }
+  detekt { plugins ["io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8"], sources ["src/main/kotlin"], allRules true }"#);
+    let p = Evaluated::new(&sources_with(&root, &[("core/model-types", &text)]).unwrap()).project().unwrap();
+    let m = p.module(":core:model-types").unwrap();
+    let k = m.features.ktlint.as_ref().unwrap();
+    assert_eq!((k.version.as_str(), k.scripts, k.baseline.as_deref(), k.editor_config.as_deref()), ("1.7.1", true, Some("ktlint.xml"), Some("config/.editorconfig")));
+    assert_eq!(k.rule_sets.iter().map(|l| l.to_string()).collect::<Vec<_>>(), ["io.nlopez.compose.rules:ktlint:0.4.27"]);
+    assert_eq!(k.files, Chosen { sources: None, include: vec![], exclude: vec!["**/generated/**".into()] });
+    let d = m.features.detekt.as_ref().unwrap();
+    assert_eq!((d.version.as_str(), d.build_upon_default, d.all_rules, d.disable_defaults, &d.config[..]), ("1.23.8", true, true, false, &["config/detekt.yml".to_string()][..]));
+    assert_eq!((d.plugins.len(), &d.files.sources), (1, &Some(vec!["src/main/kotlin".to_string()])));
+    // Neither those who do not ask for them, nor the tests as a module of their own, have the tools. No library comes with them.
+    assert!(p.modules.iter().filter(|m| m.path != ":core:model-types").all(|m| m.features.ktlint.is_none() && m.features.detekt.is_none()));
+    assert!(m.unit_tests().features.ktlint.is_none() && m.test_fixtures().features.detekt.is_none());
+    assert!(!m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.group.contains("detekt") || l.group.contains("nlopez"))));
+    for (bad, says) in [
+        ("ktlint {}", "version"),
+        (r#"ktlint { version "0.50.0" }"#, "use a version 1.x of ktlint"),
+        (r#"detekt { version "2.0.0-alpha.1" }"#, "use a version 1.x of detekt"),
+        (r#"detekt { version "1.23.8", plugins [:projects.core.data] }"#, "libraries with their versions"),
+        (r#"ktlint { version "1.8.0", ruleSets ["a:b"] }"#, "libraries with their versions"),
+    ] {
+        let e = errors(ROOT, &[("core/model-types", &model(bad))]);
+        assert!(e.contains(says), "{bad}: {e}");
+    }
+}

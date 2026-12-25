@@ -634,3 +634,57 @@ fn library_and_standalone_android_test_settings_survive_import() {
         .collect();
     assert!(odd.is_empty(), "{odd:#?}");
 }
+
+#[test]
+fn ktlint_and_detekt_survive_import_unless_gradle_does_more() {
+    const DETEKT: &str = "io.gitlab.arturbosch.detekt.DetektPlugin";
+    const KTLINT: &str = "org.jlleitschuh.gradle.ktlint.KtlintPlugin";
+    let tools = json!({
+        "ktlint": {"odd": [], "version": "1.7.1", "ruleSets": ["io.nlopez.compose.rules:ktlint:0.4.27"], "exclude": ["**/generated/**"], "files": []},
+        "detekt": {"odd": [], "version": "1.23.8", "plugins": ["a:rules:1", "a:more:1"], "config": ["config/detekt.yml"], "exclude": [], "files": [],
+            "buildUponDefaultConfig": true, "allRules": false, "disableDefaultRuleSets": false},
+    });
+    let mut m = model();
+    for i in 1..4 {
+        let x = &mut m["modules"][i];
+        x["plugins"].as_array_mut().unwrap().extend([json!(DETEKT), json!(format!("{KTLINT}_Decorated"))]);
+        x["staticTools"] = tools.clone();
+        x["declared"]["detektPlugins"] = json!([{"lib": "a:rules:1"}, {"lib": "a:more:1"}]);
+        x["declared"]["ktlintRuleset"] = json!([{"lib": "io.nlopez.compose.rules:ktlint:0.4.27"}]);
+    }
+    m["modules"][1]["staticTools"]["ktlint"]["baseline"] = json!("ktlint-baseline.xml");
+    m["modules"][2]["staticTools"]["detekt"]["config"] = json!(["config/detekt.yml", "config/home.yml"]);
+    // Something of the project's own keeps the whole tool with Gradle, and says so.
+    m["modules"][3]["staticTools"]["ktlint"]["odd"] = json!(["it does not fail"]);
+    // Without its word on what the plugin does, the plugin is unknown.
+    m["modules"][4]["plugins"].as_array_mut().unwrap().push(json!(DETEKT));
+
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let about: Vec<_> = done.notes.iter().filter(|n| ["ktlint", "detekt"].iter().any(|t| n.to_lowercase().contains(t))).collect();
+    assert_eq!(about, [":search: ktlint stays with Gradle: it does not fail", ":settings: Kiln has no word for the plugin DetektPlugin"]);
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let root = &done.files.iter().find(|f| f.0 == "kiln.xdl").unwrap().1;
+    // What all agree on stands once.
+    assert_eq!((root.matches("Ktlint {").count(), root.matches("Detekt {").count(), root.matches("1.23.8").count()), (1, 1, 1), "{root}");
+    let s = Sources::parse(Path::new("."), root.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let libraries = |l: &[kiln_xdl::catalog::Library]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    for (path, baseline, config) in [
+        (":core:keys", Some("ktlint-baseline.xml"), &["config/detekt.yml"][..]),
+        (":home", None, &["config/detekt.yml", "config/home.yml"][..]),
+        (":search", None, &["config/detekt.yml"][..]),
+    ] {
+        let f = &p.module(path).unwrap().features;
+        let d = f.detekt.as_ref().unwrap();
+        assert_eq!((d.version.as_str(), libraries(&d.plugins), &d.config[..]), ("1.23.8", vec!["a:rules:1".to_string(), "a:more:1".into()], &config.iter().map(|c| c.to_string()).collect::<Vec<_>>()[..]), "{path}");
+        assert!(d.build_upon_default && !d.all_rules && !d.disable_defaults);
+        assert_eq!(f.ktlint.is_none(), path == ":search");
+        let Some(k) = &f.ktlint else { continue };
+        assert_eq!((k.version.as_str(), libraries(&k.rule_sets), k.baseline.as_deref()), ("1.7.1", vec!["io.nlopez.compose.rules:ktlint:0.4.27".to_string()], baseline));
+        assert_eq!(k.files.exclude, ["**/generated/**"]);
+    }
+    for path in [":core:data", ":settings"] {
+        let f = &p.module(path).unwrap().features;
+        assert!(f.detekt.is_none() && f.ktlint.is_none(), "{path}");
+    }
+}

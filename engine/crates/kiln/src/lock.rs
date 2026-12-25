@@ -10,7 +10,7 @@
 //! Kiln writes it when the build files ask for something else than before. Whoever has it needs to ask no repository what a library consists of.
 use crate::files::Store;
 use kiln_resolve::{graph::File, model::Id, repos::{Repos, ANYWHERE}};
-use kiln_xdl::project::{AndroidPlugin, Module, Project};
+use kiln_xdl::{catalog::Library, project::{AndroidPlugin, Detekt, Ktlint, Module, Project}};
 use serde_json::Value;
 use std::{collections::{BTreeMap, BTreeSet, HashSet}, fmt::Write, path::PathBuf, sync::Mutex};
 
@@ -25,6 +25,16 @@ pub struct Lock { pub libraries: BTreeMap<String, Vec<Entry>>, /// `runtime :app
     pub lists: BTreeMap<String, Vec<String>> }
 /// The name of a list. A module without Android has no variant.
 pub fn key(kind: &str, module: &str, variant: &str) -> String { format!("{kind} {module} {variant}").trim_end().to_string() }
+
+/// The tools that read only the sources. Their lists are named after what the build files ask for, so that modules may differ.
+/// Nothing that builds uses them: a build neither gets their files nor changes with them.
+pub fn for_sources(tool: &str) -> bool { tool.starts_with("ktlint-") || tool.starts_with("detekt-") }
+fn names(l: &[Library]) -> Vec<String> { l.iter().map(Library::to_string).collect() }
+/// Rules for ktlint are written against its own classes, so both are one class path.
+pub fn ktlint(k: &Ktlint) -> String { if k.rule_sets.is_empty() { format!("ktlint-{}", k.version) } else { format!("ktlint-{}-{}", k.version, short(&names(&k.rule_sets))) } }
+pub fn detekt(d: &Detekt) -> String { format!("detekt-{}", d.version) }
+/// detekt loads its plugins beside itself, and Gradle finds their class path apart from detekt's.
+pub fn detekt_plugins(d: &Detekt) -> Option<String> { (!d.plugins.is_empty()).then(|| format!("detekt-plugins-{}", short(&names(&d.plugins)))) }
 
 /// The version of the Android tools whose behaviour the steps follow; `{tools}` is how its own libraries count.
 fn versions(plugin: AndroidPlugin) -> [(&'static str, &'static str); 3] {
@@ -249,6 +259,7 @@ fn whole(p: &Project) -> String {
     let aapt2 = aapt2(p.android_plugin);
     let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
+    if !p.metadata_rules.is_empty() { inputs.push(format!("metadataRules {:?}", p.metadata_rules)); }
     if compose_mapping(p) { inputs.push(format!("compose-mapping {:?}", compose_mapping_parts(&p.kotlin_version))); }
     short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
@@ -265,6 +276,8 @@ fn declared(m: &Module) -> String {
     let locked_helpers: Vec<_> = m.testing.helpers.iter().filter(|h| !matches!(h, kiln_xdl::project::On::File(_))).collect();
     if !locked_helpers.is_empty() { l.push(format!("helpers {locked_helpers:?}")); }
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
+    if let Some(k) = &m.features.ktlint { l.push(ktlint(k)); }
+    if let Some(d) = &m.features.detekt { l.push(detekt(d)); l.extend(detekt_plugins(d)); }
     let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
 }
 

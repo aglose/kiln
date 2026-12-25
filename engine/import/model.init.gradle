@@ -468,9 +468,106 @@ def universalCode = { p, m ->
   code
 }
 
+// ktlint and detekt as their own plugins set them up, as far as Kiln has words for it. Everything else goes to `odd`: then Kiln
+// does not say that it does the same. The files are what Gradle's tasks read, so that the comparison need not trust the patterns.
+def staticTools = { p ->
+  def out = [:]
+  def plugin = { name -> p.plugins.find { it.class.name == name } }
+  def under = { dir, f -> def r = rel(dir, f); new File(r).absolute ? null : r }
+  def external = { name, odd ->
+    (p.configurations.findByName(name)?.allDependencies ?: []).collectMany { d ->
+      if (d instanceof org.gradle.api.artifacts.ExternalModuleDependency && d.group && d.version && d.transitive && !d.artifacts && !d.excludeRules &&
+          !d.versionConstraint.strictVersion && !d.versionConstraint.rejectedVersions && !d.requestedCapabilities) return ["$d.group:$d.name:$d.version" as String]
+      odd << ("its configuration $name has more than plain libraries: $d.name" as String); []
+    }
+  }
+  def filters = { t, odd ->
+    def set = null
+    for (def c = t.class; c != null && set == null; c = c.superclass) set = c.declaredFields.findAll { org.gradle.api.tasks.util.PatternFilterable.isAssignableFrom(it.type) }.findResult { f -> f.accessible = true; f.get(t) }
+    if (set == null || set.includeSpecs == null) odd << "its filters cannot be read"
+    else if (set.includeSpecs || set.excludeSpecs) odd << "a filter in code chooses its files"
+  }
+  def plain = { t, odd ->
+    if (!t.enabled) odd << ("$t.path is switched off" as String)
+    if (t.actions.size() != 1) odd << ("$t.path has actions of its own" as String)
+    if (t.onlyIf.specs.size() > 1) odd << ("$t.path runs only under a condition" as String)
+    if (t.dependsOn) odd << ("$t.path depends on other tasks" as String)
+  }
+  def read = { odd, Closure c -> try { c() } catch (Throwable t) { odd << ("its settings cannot be read: ${t.class.simpleName}" as String) } }
+  def checked = attempt { def c = p.tasks.getByName("check"); c.taskDependencies.getDependencies(c)*.name as Set }
+  def usual = ["**/*.kt", "**/*.kts"] as Set
+  def detekt = plugin("io.gitlab.arturbosch.detekt.DetektPlugin")
+  if (detekt != null) {
+    def odd = [], d = [odd: odd]; out.detekt = d
+    read(odd) {
+      def x = p.extensions.getByName("detekt"), t = p.tasks.getByName("detekt")
+      d.version = x.toolVersion
+      plain(t, odd); filters(t, odd)
+      if (checked != null && !checked.contains("detekt")) odd << "check does not run it"
+      if (t.ignoreFailures) odd << "it does not fail"
+      if (t.autoCorrect) odd << "it changes the sources"
+      if (!t.classpath.empty) odd << "it uses the types of the code"
+      if (attempt { t.languageVersion }) odd << "it sets languageVersion"
+      if (external("detekt", odd).any { it != "io.gitlab.arturbosch.detekt:detekt-cli:$x.toolVersion" }) odd << "it runs another program than detekt-cli"
+      p.tasks.withType(detekt.class.classLoader.loadClass("io.gitlab.arturbosch.detekt.Detekt")).findAll { it.name != "detekt" }.each {
+        if (checked?.contains(it.name)) odd << ("check also runs $it.path" as String)
+        else if (!it.description?.startsWith("EXPERIMENTAL")) odd << ("$it.path is a task of the project's own" as String)
+      }
+      d.config = t.config.files.collect { f -> if (!f.isFile() || !under(p.rootDir, f) || f.path.startsWith(p.layout.buildDirectory.get().asFile.path)) odd << ("its settings $f.name are not a file of the project" as String); under(p.rootDir, f) }
+      def baseline = t.baseline.orNull?.asFile
+      if (baseline != null && baseline.isFile()) { d.baseline = under(p.projectDir, baseline); if (d.baseline == null) odd << "its baseline is outside the module" }
+      d.buildUponDefaultConfig = t.buildUponDefaultConfig; d.allRules = t.allRules; d.disableDefaultRuleSets = t.disableDefaultRuleSets
+      d.plugins = external("detektPlugins", odd)
+      if (!t.includes.containsAll(usual)) odd << "it reads other files than Kotlin's"
+      d.exclude = (t.excludes - ["build/"]).toList().sort()
+      if (t.includes - usual) odd << "its patterns add to those for Kotlin"
+      def dirs = x.source.files as List
+      if (dirs*.path as Set != ["src/main/java", "src/test/java", "src/main/kotlin", "src/test/kotlin"].collect { p.file(it).path } as Set) {
+        d.sources = dirs.findAll { it.exists() }.collect { f -> def r = under(p.projectDir, f); if (r == null) odd << "it reads sources outside the module"; r ?: "." }
+      }
+      def files = t.source.files
+      def said = dirs.collectMany { f -> f.isFile() ? [f] : p.fileTree(f).matching { it.include(t.includes); it.exclude(t.excludes) }.files.toList() } as Set
+      if (files as Set != said) odd << "its task reads other files than its extension says"
+      d.files = files.collect { rel(p.rootDir, it) }.sort()
+    }
+  }
+  def ktlint = plugin("org.jlleitschuh.gradle.ktlint.KtlintPlugin")
+  if (ktlint != null) {
+    def odd = [], k = [odd: odd]; out.ktlint = k
+    read(odd) {
+      def x = p.extensions.getByName("ktlint"), of = { n -> p.tasks.withType(ktlint.class.classLoader.loadClass("org.jlleitschuh.gradle.ktlint.tasks." + n)) }
+      k.version = x.version.get()
+      if (x.android.get()) odd << "android is on"
+      if (x.enableExperimentalRules.get()) odd << "enableExperimentalRules is on"
+      if (x.ignoreFailures.get()) odd << "it does not fail"
+      if (x.additionalEditorconfig.get()) odd << "additionalEditorconfig says something"
+      // The usual rules come with ktlint itself.
+      k.ruleSets = external("ktlintRuleset", odd) - ["ktlint-cli", "ktlint-ruleset-standard"].collect { "com.pinterest.ktlint:$it:$k.version" as String }
+      def baseline = x.baseline.orNull?.asFile
+      if (baseline != null && baseline.isFile()) { k.baseline = under(p.projectDir, baseline); if (k.baseline == null) odd << "its baseline is outside the module" }
+      def tasks = of("KtLintCheckTask").toList()
+      if (!tasks) odd << "it has no tasks"
+      tasks.each { plain(it, odd); filters(it, odd) }
+      of("GenerateReportsTask").findAll { it.name.endsWith("Check") }.each {
+        // One condition is its own: that ktlint left a list of what it found.
+        if (!it.enabled || it.actions.size() != 1 || it.onlyIf.specs.size() > 2) odd << ("$it.path is not as the plugin made it" as String)
+        if (checked != null && !checked.contains(it.name)) odd << ("check does not run $it.path" as String)
+      }
+      def patterns = tasks.collect { [(it.includes - usual).sort(), it.excludes.toList().sort()] }.unique()
+      if (patterns.size() > 1) odd << "its tasks have different filters"
+      if (tasks.any { !it.includes.containsAll(usual) }) odd << "it reads other files than Kotlin's"
+      k.exclude = patterns ? patterns[0][1] : []
+      if (patterns.any { it[0] }) odd << "its patterns add to those for Kotlin"
+      k.files = tasks.collectMany { it.source.files.toList() }.unique().collect { rel(p.rootDir, it) }.sort()
+    }
+  }
+  out ?: null
+}
+
 def describe = { p ->
   def v = V
   def a = p.extensions.findByName("android"); def m = [path: p.path, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: rel(p.rootDir, p.projectDir), plugins: p.plugins.collect { it.class.name }.unique()]
+  def tools = staticTools(p); if (tools != null) m.staticTools = tools
   if (a == null && !p.extensions.findByName("java")) return m + [kind: "none"]
   def literals = attempt { kotlinStrings(p) } ?: []
   def constants = { fields -> filteredConstants(fields, literals) }
@@ -677,7 +774,8 @@ if (gradle.parent == null) {
   gradle.buildFinished { r ->
     standIns.each { f -> f.isDirectory() ? (f.list()?.length == 0 ? f.delete() : null) : f.delete() }
     if (r.failure) return
-    def mods = parts.listFiles().sort().collect { new groovy.json.JsonSlurper().parse(it) }.findAll { it.path != ":" }
+    def described = parts.listFiles().sort().collect { new groovy.json.JsonSlurper().parse(it) }
+    def mods = described.findAll { it.path != ":" }
     // If another graph keeps the original library, the substitution
     // cannot be a project-wide rule. Keep its observed owners.
     def moduleId = { id -> id.substring(0, id.lastIndexOf(":")) }
@@ -796,6 +894,6 @@ if (gradle.parent == null) {
         }
       }
     }
-    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, userHome: System.getProperty("user.home"), name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
+    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, userHome: System.getProperty("user.home"), name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, staticTools: described.find { it.path == ":" }?.staticTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
   }
 }
