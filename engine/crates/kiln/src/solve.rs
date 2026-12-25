@@ -212,6 +212,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
             if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_modules("Compile").into_iter().chain(parcelize(m, v, "Compile")))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
             if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
+            if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::AnnotationProcessor) && seen.insert(id("apt")) { jobs.push(Job { key: id("apt"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::AnnotationProcessor], None)), app: w, first: own(m, v, &[Bucket::AnnotationProcessor]).collect(), manifests: None, on: on(&[Bucket::AnnotationProcessor]) }); }
             if m.is_synthetic() && seen.insert(id("runtime")) {
                 let manifests = (m.tests.is_some() && m.android.is_some() || m.fixtures_android_resources()).then(|| id("manifests"));
                 let scope = if m.tests.is_some() && m.android.is_some() { Scope::Unit } else { Scope::Main };
@@ -247,6 +248,12 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                                 on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && buckets.contains(&d.bucket)).collect() };
                             if kind == "runtime" { test_jobs.push((runtime, job)); } else { jobs.push(job); }
                         }
+                        if m.dependencies_in(Scope::Device, v).any(|d| d.bucket == Bucket::AnnotationProcessor) {
+                            let key = crate::lock::key("apt", &test, &v.name);
+                            if seen.insert(key.clone()) {
+                                jobs.push(Job { key, m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Device, &[Bucket::AnnotationProcessor], None)), app: w, first: own_in(m, v, Scope::Device, &[Bucket::AnnotationProcessor]).collect(), manifests: None, on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && d.bucket == Bucket::AnnotationProcessor).collect() });
+                            }
+                        }
                     }
                 } else if device && m.kind == ModuleKind::AndroidLibrary {
                     let test = format!("{path}@androidTest");
@@ -272,6 +279,12 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                         let manifests = (kind == "runtime").then(|| crate::lock::key("manifests", &test, &v.name));
                         jobs.push(Job { key, m, request: request(usage), root: side("root", "", all), app: w, first, manifests,
                             on: m.dependencies.iter().filter(|d| matches!(d.scope, Scope::Main | Scope::Device) && buckets.contains(&d.bucket)).collect() });
+                    }
+                    if m.dependencies_in(Scope::Device, v).any(|d| d.bucket == Bucket::AnnotationProcessor) {
+                        let key = crate::lock::key("apt", &test, &v.name);
+                        if seen.insert(key.clone()) {
+                            jobs.push(Job { key, m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Device, &[Bucket::AnnotationProcessor], None)), app: w, first: own_in(m, v, Scope::Device, &[Bucket::AnnotationProcessor]).collect(), manifests: None, on: m.dependencies.iter().filter(|d| d.scope == Scope::Device && d.bucket == Bucket::AnnotationProcessor).collect() });
+                        }
                     }
                 }
                 if device {
@@ -665,5 +678,48 @@ fn device_helper_apks_resolve_transitively_and_reject_non_apk_artifacts() {
     assert_eq!(resolve_helper("g:top:1"), ["top-1.apk", "base-1.apk"]);
     assert!(!resolve_helper("g:notapk:1").iter().all(|f| f.ends_with(".apk")));
     assert!(!resolve_helper("g:missingapk:1").iter().all(|f| f.ends_with(".apk")));
+    crate::files::remove(&root).unwrap();
+}
+
+#[test]
+fn java_apt_and_test_apt_resolve_independently_and_invalidate_lock() {
+    let root = std::env::temp_dir().join(format!("kiln-apt-solve-{}", crate::files::unique()));
+    let w = |p: &str, b: &[u8]| crate::files::write(&root.join(p), b).unwrap();
+    w("kiln.xdl", br#"project { name "apt", tools { kotlin "2.3.0" } }"#);
+    w("proc/kiln.xdl", br#"jvmLibrary { java 17 }"#);
+    let write_lib = |main_apt: &str, test_apt: &str| {
+        w("lib/kiln.xdl", format!(r#"jvmLibrary {{
+  java 17
+  dependencies {{ annotationProcessor [{main_apt}] }}
+  testDependencies {{ unit {{ annotationProcessor [{test_apt}] }} }}
+}}
+"#).as_bytes());
+        kiln_xdl::load(&root, &[]).unwrap()
+    };
+
+    let p = write_lib(r#":projects.proc, "sample:main-apt:1", { files ["libs/local.jar"] }"#, r#""sample:test-apt:1""#);
+    let lib = p.module(":lib").unwrap();
+    let v = &lib.variants()[0];
+    let main_reqs = deps(&p, lib, v, Scope::Main, &[Bucket::AnnotationProcessor], None);
+    assert!(main_reqs.iter().any(|d| &*d.group == PROJECT && &*d.name == ":proc"));
+    assert!(main_reqs.iter().any(|d| &*d.group == "sample" && &*d.name == "main-apt"));
+    assert!(!main_reqs.iter().any(|d| &*d.name == "test-apt"));
+    let main_own: Vec<_> = own(lib, v, &[Bucket::AnnotationProcessor]).collect();
+    assert_eq!(main_own, ["./lib/libs/local.jar"]);
+
+    // Unit tests receive testAnnotationProcessor only and do not inherit main annotationProcessor.
+    let unit = lib.unit_tests();
+    let unit_reqs = deps(&p, &unit, &unit.variants()[0], Scope::Main, &[Bucket::AnnotationProcessor], None);
+    assert_eq!(unit_reqs.iter().map(|d| &*d.name).collect::<Vec<_>>(), ["test-apt"]);
+
+    // Lock invalidation triggers when main or test annotationProcessor changes.
+    let mut lock = Lock::default();
+    lock.note(&p);
+    assert_eq!(lock.stale(&p), None);
+    let changed_main = write_lib(r#":projects.proc, "sample:main-apt:2""#, r#""sample:test-apt:1""#);
+    assert!(lock.stale(&changed_main).unwrap().contains(":lib"));
+    let changed_test = write_lib(r#":projects.proc, "sample:main-apt:1", { files ["libs/local.jar"] }"#, r#""sample:test-apt:2""#);
+    assert!(lock.stale(&changed_test).unwrap().contains(":lib"));
+
     crate::files::remove(&root).unwrap();
 }

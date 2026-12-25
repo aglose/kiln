@@ -194,10 +194,10 @@ impl Lock {
             if x["kind"] == "androidApplication" && (!x["compile"].is_array() || !x["runtime"].is_array()) {
                 out.push(format!("{path}: Gradle did not supply both compile and runtime class paths for {v}. Check that the variant is enabled"));
             }
-            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("desugarLib", "desugaring"),
-                ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"),
-                ("testFixturesCompile", "compile"), ("testFixturesRuntime", "runtime"), ("testFixturesProcessors", "processors"),
-                ("deviceCompile", "compile"), ("deviceRuntime", "runtime")] {
+            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("apt", "apt"), ("desugarLib", "desugaring"),
+                ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"), ("testApt", "apt"),
+                ("testFixturesCompile", "compile"), ("testFixturesRuntime", "runtime"), ("testFixturesProcessors", "processors"), ("testFixturesApt", "apt"),
+                ("deviceCompile", "compile"), ("deviceRuntime", "runtime"), ("deviceApt", "apt")] {
                 let Some(a) = x[theirs].as_array() else { continue };
                 let device = theirs.starts_with("device");
                 let fixtures = theirs.starts_with("testFixtures");
@@ -205,7 +205,7 @@ impl Lock {
                 let test = if device { format!("{path}@androidTest") } else if fixtures { format!("{path}@testFixtures") } else { format!("{path}@test") };
                 let path = if device || fixtures || unit { &test } else { path };
                 let none = vec![];
-                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit).then_some(&none)) else { continue };
+                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit || ours == "apt").then_some(&none)) else { continue };
                 // Gradle resolves the test runtime with its target. Compare only
                 // what would remain after removing the target's exact components.
                 let standalone_target = (theirs == "runtime" && x["kind"] == "androidTest" && x["android"]["selfInstrumenting"] != true).then(|| {
@@ -398,5 +398,40 @@ mod tests {
         let (gaps, _) = l.against(&model);
         assert_eq!(gaps.len(), 1);
         assert!(gaps[0].contains(":lib@testFixtures") && gaps[0].contains("g:extra:1"), "{gaps:?}");
+    }
+
+    #[test]
+    fn compares_java_apt_classpaths_for_main_tests_fixtures_and_device() {
+        let mut l = Lock::default();
+        l.lists.insert(key("apt", ":app", "debug"), vec![":proc".into(), "g:apt-main:1".into()]);
+        l.lists.insert(key("apt", ":app@test", "debug"), vec!["g:apt-test:1".into()]);
+        l.lists.insert(key("apt", ":app@testFixtures", "debug"), vec!["g:apt-tf:1".into()]);
+        l.lists.insert(key("apt", ":app@androidTest", "debug"), vec!["g:apt-dev:1".into()]);
+        for (coord, file) in [
+            ("g:apt-main:1", "apt-main-1.jar"),
+            ("g:apt-test:1", "apt-test-1.jar"),
+            ("g:apt-tf:1", "apt-tf-1.jar"),
+            ("g:apt-dev:1", "apt-dev-1.jar"),
+        ] {
+            l.libraries.insert(coord.into(), vec![Entry { file: file.into(), sum: "00".into(), from: "".into(), at: None }]);
+        }
+        let mut model = serde_json::json!({"modules":[{
+            "path": ":app", "variant": "debug",
+            "apt": [{"module": ":proc"}, {"lib": "g:apt-main:1", "files": ["/c/apt-main-1.jar"]}],
+            "testApt": [{"lib": "g:apt-test:1", "files": ["/c/apt-test-1.jar"]}],
+            "testFixturesApt": [{"lib": "g:apt-tf:1", "files": ["/c/apt-tf-1.jar"]}],
+            "deviceApt": [{"lib": "g:apt-dev:1", "files": ["/c/apt-dev-1.jar"]}],
+        }]});
+        assert_eq!(l.against(&model), (vec![], vec![]));
+
+        // Missing main apt in lock is caught even when absent from lock.lists.
+        l.lists.remove(&key("apt", ":app", "debug"));
+        let (gaps, _) = l.against(&model);
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].contains(":app") && gaps[0].contains("g:apt-main:1"), "{gaps:?}");
+
+        // Empty apt in Gradle matches absent apt in lock.
+        model["modules"][0]["apt"] = serde_json::json!([]);
+        assert_eq!(l.against(&model), (vec![], vec![]));
     }
 }

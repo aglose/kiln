@@ -115,7 +115,10 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     let generated = base.join("build/generated");
     d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
         || d.starts_with(generated.join("data_binding_base_class_source_out")) && m.features.view_binding.is_some()
+        || d.starts_with(generated.join("aidl_source_output_dir")) && m.features.aidl
         || d.starts_with(generated.join("ksp")) && x["processors"].as_array().is_some_and(|l| !l.is_empty())
+        || (d.starts_with(generated.join("ap_generated_sources")) || d.starts_with(generated.join("sources/annotationProcessor")))
+            && m.dependencies.iter().any(|d| d.bucket == kiln_xdl::project::Bucket::AnnotationProcessor)
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
         || d.starts_with(generated.join("res/google-services")) && m.features.google_services
         || generated_asset_dir_covered(x, m, d)
@@ -165,8 +168,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     }
     let declared = |n: &dyn Fn(&str) -> bool| x["declared"].as_object().into_iter().flatten().any(|(c, l)| n(c) && l.as_array().is_some_and(|l| !l.is_empty()));
     if declared(&|c| c == "kapt" || c.starts_with("kapt")) { out.push("kapt is not supported; many generators have a version for KSP".into()); }
-    if declared(&|c| c == "annotationProcessor" || (c.ends_with("AnnotationProcessor") && !c.to_lowercase().contains("test"))) { out.push("annotation processors for Java are not supported".into()); }
-    let Some(k) = &m.android else { return }; for f in ["dataBinding", "aidl", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
+    let Some(k) = &m.android else { return }; for f in ["dataBinding", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     for (what, l) in [("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
     for (name, ours) in [("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
@@ -188,6 +190,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
         (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
     variant_settings(x, m, p, &v, &base, out);
     if (a["features"]["viewBinding"] == true) != m.features.view_binding.is_some() { out.push("viewBinding is on in only one of Gradle and the build files".into()); }
+    if (a["features"]["aidl"] == true) != m.features.aidl { out.push("aidl is on in only one of Gradle and the build files".into()); }
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
     same("minSdk", number(&e["minSdk"]), Some(flavors.iter().find_map(|f| f.min_sdk).unwrap_or(k.min_sdk).to_string()));
@@ -324,7 +327,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         for line in kiln_xdl::compare::settings(x, p, m) {
             if line.same() || !line.reason.is_empty() { continue; }
             // App identity and the selected build type are checked after combining flavors below.
-            if matches!(line.what.as_str(), "applicationId" | "versionCode" | "versionName" | "minSdk" | "targetSdk" | "build type" | "BuildConfig") { continue; }
+            if matches!(line.what.as_str(), "applicationId" | "versionCode" | "versionName" | "minSdk" | "targetSdk" | "build type" | "BuildConfig" | "aidl") { continue; }
             if line.what.starts_with("java ") && tasks["java"].is_null() { continue; }
             different.insert(line.what);
         }
@@ -335,7 +338,18 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         check(name, v.as_str().is_some_and(|v| v.trim_start_matches("1.") != m.java.to_string()));
     }
     check("Java release", !java["release"].is_null());
-    check("Java compiler arguments", words(&java["args"]).iter().any(|a| !(m.android.is_some() && *a == "-XDstringConcat=inline")));
+    let java_args = words(&java["args"]);
+    check("Java compiler arguments", java_args.iter().any(|a| !(m.android.is_some() && *a == "-XDstringConcat=inline") && !a.starts_with("-A")));
+    let java_opts: BTreeMap<&str, &str> = java_args.iter()
+        .filter_map(|a| a.strip_prefix("-A"))
+        .filter(|rest| !rest.is_empty())
+        .map(|rest| rest.split_once('=').unwrap_or((rest, "")))
+        .filter(|(k, _)| !(k.starts_with("dagger.") && m.features.hilt.is_some() || k.starts_with("room.") && m.features.room.is_some()))
+        .collect();
+    if !java_opts.is_empty() {
+        let ours: BTreeMap<&str, &str> = m.processor_options.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        check("Java annotation processor options", java_opts.iter().any(|(k, v)| ours.get(k) != Some(v)));
+    }
     if java["sameJdk"] == false {
         out.push(format!("Gradle uses a separate Java toolchain (JDK {}), Kiln uses JAVA_HOME", java["toolchain"]));
     }
@@ -866,5 +880,32 @@ mod tests {
         assert!(g.iter().any(|x| x.contains("Gradle adds a source or generated directory")), "{g:?}");
 
         crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn aidl_and_java_apt_are_verified_while_kapt_stays_blocked() {
+        // AIDL mismatch is reported; matching aidl {} and generated aidl_source_output_dir pass cleanly.
+        let aidl_model = r#"{"android":{"features":{"aidl":true}},"variantSources":{"java":["ROOT/app/build/generated/aidl_source_output_dir/debug/out"]}}"#;
+        let g = gaps(aidl_model);
+        assert!(g.iter().any(|x| x.contains("aidl is on in only one")), "{g:?}");
+        assert!(g.iter().any(|x| x.contains("aidl_source_output_dir")), "{g:?}");
+        assert!(gaps_with(aidl_model, "aidl {}").is_empty(), "{:?}", gaps_with(aidl_model, "aidl {}"));
+
+        // Java annotationProcessor and testAnnotationProcessor are not blocked, generated ap dirs are accepted,
+        // and -A options are checked without leaking private values.
+        let apt_model = r#"{"declared":{"annotationProcessor":[{"lib":"com.example:p:1"}],"testAnnotationProcessor":[{"lib":"com.example:tp:1"}]},"variantSources":{"java":["ROOT/app/build/generated/ap_generated_sources/debug/out"]},"tasks":{"java":{"args":["-XDstringConcat=inline","-Amy.opt=PRIVATE"]}}}"#;
+        let apt_xdl = r#"dependencies { annotationProcessor ["com.example:p:1"] } testDependencies { unit { annotationProcessor ["com.example:tp:1"] } }"#;
+        let g = gaps_with(apt_model, apt_xdl);
+        assert_eq!(g.len(), 1, "{g:?}");
+        assert!(g[0].contains("Java annotation processor options") && !g[0].contains("PRIVATE"), "{g:?}");
+        let apt_with_opts = format!(r#"{apt_xdl} processorOptions ["my.opt": "PRIVATE"]"#);
+        assert!(gaps_with(apt_model, &apt_with_opts).is_empty(), "{:?}", gaps_with(apt_model, &apt_with_opts));
+
+        // kapt (main and test) remains strictly blocked and named.
+        for cfg in ["kapt", "kaptDebug", "kaptTest"] {
+            let m = format!(r#"{{"declared":{{"{cfg}":[{{"lib":"com.example:k:1"}}]}}}}"#);
+            let g = gaps(&m);
+            assert!(g.iter().any(|x| x.contains("kapt is not supported")), "{cfg}: {g:?}");
+        }
     }
 }

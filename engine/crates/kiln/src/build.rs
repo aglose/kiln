@@ -22,7 +22,7 @@ impl Engine {
     /// The modules a module compiles against, directly or through others, each after those it uses.
     pub fn closure<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> { self.walk(of, &["compile"]) }
     /// Those, and the modules that generate code for them.
-    pub fn needed<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> { self.walk(of, &["compile", "processors"]) }
+    pub fn needed<'a>(&'a self, of: &[&'a Module]) -> Res<Vec<&'a Module>> { self.walk(of, &["compile", "processors", "apt"]) }
     fn walk<'a>(&'a self, of: &[&'a Module], by: &[&str]) -> Res<Vec<&'a Module>> {
         fn go<'a>(e: &'a Engine, by: &[&str], m: &'a Module, way: &mut Vec<&'a str>, out: &mut Vec<&'a Module>, seen: &mut BTreeSet<&'a str>) -> Res {
             if way.contains(&m.path.as_str()) { return Err(format!("these modules use each other: {} -> {}", way.join(" -> "), m.path)); } if !seen.insert(&m.path) { return Ok(()); }
@@ -34,7 +34,7 @@ impl Engine {
     pub fn fetch(&self, of: &[&Module], offline: bool) -> Res<(usize, u64)> {
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
         for app in of { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
-        for m in self.needed(&roots)? { for k in ["compile", "processors"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
+        for m in self.needed(&roots)? { for k in ["compile", "processors", "apt"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
         for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")) { want.extend(self.lock.parts(t).map(String::as_str)); }
         let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.lock().unwrap().insert(id); Ok(r)
     }
@@ -53,11 +53,17 @@ impl Engine {
                 p.add(self, n(a, "assets"), [], 0.05, 5, move || self.generated_assets(m));
             }
             if m.features.view_binding.is_some() && !m.is_synthetic() { let need: Vec<String> = [n(a, "generate"), n(a, "resources")].into_iter().chain(uses.iter().flat_map(|x| [n(x, "resources"), n(x, "binding")])).collect(); p.add(self, n(a, "binding"), need, 0.05, 5, move || self.binding(m)); wait.push(n(a, "binding")); }
+            if m.features.aidl && !m.is_synthetic() { p.add(self, n(a, "aidl"), [], 0.1, 20, move || self.aidl(m)); wait.push(n(a, "aidl")); }
             if m.features.native_code.is_some() && !m.is_synthetic() { p.add(self, n(a, "native"), [], 5.0, 400, move || self.native(m)); }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.
             if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
             wait.extend(self.class_path(m, "compile")?.libs.iter().map(|j| snaps[j].clone()));
-            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m)); p.add(self, n(a, "javac"), [n(a, "generate"), n(a, "ksp"), n(a, "kotlin")], 0.3, 150, move || self.javac(m));
+            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m));
+            let mut javac_wait = vec![n(a, "generate"), n(a, "aidl"), n(a, "ksp"), n(a, "kotlin")];
+            if self.has_apt(m) {
+                javac_wait.extend(self.libs("apt", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))));
+            }
+            p.add(self, n(a, "javac"), javac_wait, 0.3, 150, move || self.javac(m));
         }
         Ok(())
     }

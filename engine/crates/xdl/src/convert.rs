@@ -369,7 +369,7 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
         }
         ("ksp", rest.to_string())
     } else {
-        let bucket = ["compileOnlyApi", "api", "implementation", "compileOnly", "runtimeOnly"].into_iter().find(|b| {
+        let bucket = ["compileOnlyApi", "api", "implementation", "compileOnly", "runtimeOnly", "annotationProcessor"].into_iter().find(|b| {
             configuration == *b || configuration.strip_suffix(&upper(b)).is_some_and(|r| !r.is_empty())
         })?;
         let rest = &configuration[..configuration.len() - bucket.len()];
@@ -469,7 +469,7 @@ pub fn device_helper_files(root: &str, dir: &str, files: &Json) -> Option<Vec<St
 pub fn other_folders(root: &str, dir: &str, set: &str, kinds: &Json) -> Vec<(&'static str, String)> {
     let base = std::path::Path::new(root).join(dir);
     let mut out = vec![];
-    for (theirs, ours) in [("java", "kotlin"), ("kotlin", "kotlin"), ("resources", "resources"), ("assets", "assets"), ("res", "res"), ("jni", "jniLibs")] {
+    for (theirs, ours) in [("java", "kotlin"), ("kotlin", "kotlin"), ("resources", "resources"), ("assets", "assets"), ("res", "res"), ("jni", "jniLibs"), ("aidl", "aidl")] {
         for d in list(kinds, theirs).filter_map(Json::as_str).map(std::path::Path::new) {
             let usual = base.join("src").join(set);
             let known = if ours == "kotlin" { ["java", "kotlin"].iter().any(|k| d == usual.join(k)) } else { d == usual.join(ours) };
@@ -625,7 +625,7 @@ impl Names<'_> {
         }
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != path.rsplit(':').next()).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
-        for x in ["dataBinding", "aidl"] {
+        for x in ["dataBinding"] {
             if a["features"][x] == true {
                 note(format!("Kiln does not have the build feature {x} yet"));
             }
@@ -633,6 +633,9 @@ impl Names<'_> {
 
         if a["features"]["viewBinding"] == true {
             features.insert("viewBinding");
+        }
+        if a["features"]["aidl"] == true {
+            features.insert("aidl");
         }
         text_map("resValues", &a["resourceValues"], &mut f);
         placeholders("", &a["placeholders"], &mut f);
@@ -983,6 +986,20 @@ impl Names<'_> {
                 "room.generateKotlin" if v == "false" => f.push(Fact::one("room.generateKotlin", "false")),
                 n if n.starts_with("dagger.") && features.contains("hilt") || n.starts_with("room.") && features.contains("room") => {}
                 n => f.push(Fact::one(format!("processorOptions[{}]", quote(n)), quote(v))),
+            }
+        }
+        for arg in list(&m["tasks"]["java"], "args").filter_map(Json::as_str) {
+            let Some(rest) = arg.strip_prefix("-A") else { continue };
+            let (name, v) = rest.split_once('=').unwrap_or((rest, ""));
+            if name.is_empty()
+                || name.starts_with("dagger.") && features.contains("hilt")
+                || name.starts_with("room.") && features.contains("room")
+            {
+                continue;
+            }
+            let path = format!("processorOptions[{}]", quote(name));
+            if !f.iter().any(|x| x.path == path) {
+                f.push(Fact::one(path, quote(v)));
             }
         }
         if features.contains("protobuf") {

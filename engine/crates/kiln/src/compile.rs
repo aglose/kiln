@@ -116,7 +116,7 @@ impl Engine {
         }
         // What a feature made that the module no longer has must not be compiled any more.
         for f in list(&at.join("java"), &|_| true) { if Some(&f) != own.as_ref() { remove(&f)?; } }
-        let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !self.has_ksp(m) { gone.extend(["ksp", "ksp-previous", "ksp-saving"].map(|d| ("ksp", self.at(&m.path).join(d)))); }
+        let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !m.features.aidl { gone.push(("aidl", at.join("aidl"))); } if !self.has_ksp(m) { gone.extend(["ksp", "ksp-previous", "ksp-saving"].map(|d| ("ksp", self.at(&m.path).join(d)))); }
         if m.features.hilt.is_none() && (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
@@ -150,6 +150,67 @@ impl Engine {
             for (f, t) in made { let f = at.join(f); put(&f, t.as_bytes())?; keep.insert(f); } for f in list(&at, &|_| true) { if !keep.contains(&f) { remove(&f)?; } } Ok(vec![])
         })?; Ok(())
     }
+    /// Compiles `*.aidl` sources in `src/<set>/aidl` (and custom AIDL source dirs) into Java sources,
+    /// using own AIDL roots and exported AIDL headers from compile dependencies as `-I` include paths.
+    pub fn aidl(&self, m: &Module) -> Res {
+        let step = format!("{} aidl", m.path);
+        let at = self.at(&m.path).join("generated/aidl");
+        let a = m.android.as_ref().ok_or("no Android module")?;
+        let own_roots = self.folders(m, "aidl");
+        let collected = android(kiln_android::aidl::collect_sources(&own_roots))?;
+        if collected.is_empty() {
+            if at.exists() || self.rec(&step).is_some() {
+                self.forget(&step)?;
+                remove(&at)?;
+            }
+            return Ok(());
+        }
+        let sdk_root = self.sdk_root()?;
+        let aidl_bin = android(kiln_android::aidl::find_binary(&sdk_root, self.p.android_build_tools.as_deref(), a.compile_sdk))?;
+        let framework = self.sdk(a.compile_sdk)?.boot.parent().map(|d| d.join("framework.aidl")).filter(|f| f.is_file());
+        // Include roots ordered highest precedence first: own strongest-to-weakest, then compile deps.
+        let mut includes: Vec<PathBuf> = own_roots.iter().rev().cloned().collect();
+        let mut k = vec![s(&aidl_bin), self.content(&aidl_bin)?];
+        if let Some(fw) = &framework {
+            k.push(self.content(fw)?);
+        }
+        for (rel, path) in &collected {
+            k.push(rel.clone());
+            k.push(self.content(path)?);
+        }
+        for n in self.libs("compile", m) {
+            if n.starts_with(':') {
+                let dep = self.module(n)?;
+                if !dep.features.aidl || dep.is_synthetic() { continue; }
+                let dep_roots = self.folders(dep, "aidl");
+                if dep_roots.is_empty() { continue; }
+                for (rel, path) in android(kiln_android::aidl::collect_sources(&dep_roots))? {
+                    k.push(format!("{n}:{rel}"));
+                    k.push(self.content(&path)?);
+                }
+                includes.extend(dep_roots.into_iter().rev());
+            } else if let Some(aar) = &self.library(n)?.1 {
+                let aidl_dir = aar.dir.join("aidl");
+                if aidl_dir.is_dir() {
+                    k.push(format!("{n}:{}", self.sum(n)));
+                    includes.push(aidl_dir);
+                }
+            }
+        }
+        let sources: Vec<PathBuf> = collected.iter().map(|(_, p)| p.clone()).collect();
+        self.keyed(&step, hash(k), &[&at], || {
+            android(kiln_android::aidl::compile(&kiln_android::aidl::Request {
+                aidl: &aidl_bin,
+                framework: framework.as_deref(),
+                sources: &sources,
+                includes: &includes,
+                out: &at,
+            }))?;
+            fs::create_dir_all(&at).map_err(err(&at))?;
+            Ok(vec![])
+        })?;
+        Ok(())
+    }
     /// Application id, version code and version name of this variant.
     pub fn app_id(&self, m: &Module) -> Res<(String, Option<i64>, Option<String>)> {
         if let Some(app) = crate::instrument::target(m) {
@@ -167,18 +228,29 @@ impl Engine {
     }
 
     pub fn has_ksp(&self, m: &Module) -> bool { !self.libs("processors", m).is_empty() }
+    pub fn has_apt(&self, m: &Module) -> bool { !self.libs("apt", m).is_empty() }
     /// The files of the code generators of a module, and what stands for their content. A generator may be a module of the project.
-    fn processors(&self, m: &Module) -> Res<(Vec<PathBuf>, Vec<String>)> {
+    fn processor_classpath(&self, m: &Module, kind: &str) -> Res<(Vec<PathBuf>, Vec<String>)> {
         let (mut f, mut k) = (vec![], vec![]);
-        for n in self.libs("processors", m) {
-            if !n.starts_with(':') { k.push(self.sum(n)); f.extend(self.lock.files(n, &self.store)?); continue; }
+        for n in self.libs(kind, m) {
+            if !n.starts_with(':') {
+                k.push(self.sum(n));
+                if kind == "apt" || n.starts_with("./") {
+                    f.extend(self.library(n)?.0.iter().cloned());
+                } else {
+                    f.extend(self.lock.files(n, &self.store)?);
+                }
+                continue;
+            }
             let p = self.module(n)?; let at = self.at(n).join("ksp"); for d in self.class_folders(p).into_iter().chain(["classes", "resources"].map(|x| at.join(x)).into_iter().filter(|d| d.is_dir())).chain(self.folders(p, "resources")) { k.push(s(&d)); k.extend(self.hashes.tree(&d)?.into_iter().flat_map(|(a, b)| [a, b.to_hex().to_string()])); f.push(d); }
         }
         Ok((f, k))
     }
+    fn processors(&self, m: &Module) -> Res<(Vec<PathBuf>, Vec<String>)> { self.processor_classpath(m, "processors") }
+    fn apt_processors(&self, m: &Module) -> Res<(Vec<PathBuf>, Vec<String>)> { self.processor_classpath(m, "apt") }
     /// Android's plugin keeps the names of parameters for Room's generator, whether the feature `room` or a plain dependency brings it. Libraries that only share its name, such as `room-compiler-processing`, do not count.
     fn java_args(&self, m: &Module) -> Vec<String> {
-        let mut a = java_args(m); if m.android.is_some() && self.libs("processors", m).iter().any(|l| l.starts_with("androidx.room:room-compiler:")) { a.push("-parameters".into()); } a
+        let mut a = java_args(m); if m.android.is_some() && self.libs("processors", m).iter().chain(self.libs("apt", m)).any(|l| l.starts_with("androidx.room:room-compiler:")) { a.push("-parameters".into()); } a
     }
     /// Code generators. They run when what they can see changed, not when any line did.
     pub fn ksp(&self, m: &Module) -> Res {
@@ -187,7 +259,7 @@ impl Engine {
         let mut files = self.hashed(&src, |f| self.content(f))?;
         let version = self.p.kotlin_version.rsplit_once('.').map_or(self.p.kotlin_version.as_str(), |v| v.0); let dir = self.p.root.join(&m.dir); let mut q = Msg::step("ksp"); let mut schemas = None;
         for f in src.iter().filter(|f| f.extension().is_some_and(|e| e == "kt")) { q = q.with("source", s(f)); }
-        let roots: Vec<PathBuf> = ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).chain([g.join("java"), g.join("binding"), g.join("proto-java")].into_iter().filter(|d| d.is_dir())).collect();
+        let roots: Vec<PathBuf> = ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).chain([g.join("java"), g.join("binding"), g.join("aidl"), g.join("proto-java")].into_iter().filter(|d| d.is_dir())).collect();
         for r in roots.iter().filter(|r| src.iter().any(|f| f.starts_with(r))) { q = q.with("java-root", s(r)); }
         let mut o: Vec<(String, String)> = m.processor_options.clone();
         if let Some(r) = &m.features.room { o.push(("room.generateKotlin".into(), r.generate_kotlin.to_string())); if let Some(d) = &r.schema_directory { let (from, to) = (dir.join(d), at.join("schemas")); o.push(("room.internal.schemaInput".into(), s(&from))); o.push(("room.internal.schemaOutput".into(), s(&to))); schemas = Some((from, to)); } }
@@ -311,18 +383,37 @@ impl Engine {
     fn at_of(&self, id: &str) -> PathBuf { let (m, p) = id.split_once(' ').unwrap(); self.at(m).join(p) }
 
     pub fn javac(&self, m: &Module) -> Res {
-        let step = format!("{} javac", m.path); let at = self.at(&m.path); let out = at.join("javac"); let is_java = |f: &PathBuf| f.extension().is_some_and(|e| e == "java");
+        let step = format!("{} javac", m.path); let at = self.at(&m.path); let out = at.join("javac"); let apt_gen = at.join("apt-generated"); let is_java = |f: &PathBuf| f.extension().is_some_and(|e| e == "java");
         let hand: Vec<PathBuf> = self.written(m).into_iter().filter(is_java).collect(); let mut src = hand.clone(); for d in [at.join("generated"), at.join("ksp")] { src.extend(list(&d, &|n| n.ends_with(".java"))); }
-        if src.is_empty() { if self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
-        let mut c = self.class_path(m, "compile")?; let id = format!("{} kotlin", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join("kotlin")); c.saw.push((id, v)); }
-        let a = self.java_args(m); let mut r = Rec { key: hash(a.iter().cloned().chain([c.key.clone()])), files: self.hashed(&src, |f| self.content(f))?, saw: c.saw.clone(), ..Default::default() };
-        let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir()) {
-            if old.saw == r.saw { return Ok(()); }
-            let cs = self.changed_classes(&old.saw, &r.saw)?; let mut go = !hand.is_empty() && !cs.is_empty();
-            if !go && !cs.is_empty() { let (seen, own) = (r.saw.iter().map(|x| self.classes(&x.1)).collect::<Res<Vec<_>>>()?, self.own(m, &["javac"])?); let walk = reach::Classes::new(seen.iter().chain(&own).flat_map(|c| c.iter().map(|(n, c)| (n.as_str(), c.declared.as_slice())))); go = walk.reach(own.iter().flat_map(|c| c.values()).flat_map(|c| &c.mentioned).map(String::as_str), &cs); }
-            if !go { r.gives = old.gives; self.done(&step, r); return Ok(()); }
+        if src.is_empty() {
+            if apt_gen.exists() { remove(&apt_gen)?; }
+            if self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; }
+            return Ok(());
         }
-        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?; remove(&out)?; let mut q = Msg::step("javac").all("arg", a.iter().map(String::as_str)).with("out", s(&out)); for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
+        let mut c = self.class_path(m, "compile")?; let id = format!("{} kotlin", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join("kotlin")); c.saw.push((id, v)); }
+        let (apt, apt_sums) = self.apt_processors(m)?;
+        let mut a = self.java_args(m);
+        if !apt.is_empty() {
+            for (k, v) in &m.processor_options {
+                a.push(if v.is_empty() { format!("-A{k}") } else { format!("-A{k}={v}") });
+            }
+        }
+        let mut r = Rec { key: hash(a.iter().cloned().chain(apt_sums).chain([c.key.clone()])), files: self.hashed(&src, |f| self.content(f))?, saw: c.saw.clone(), ..Default::default() };
+        let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir() && (apt.is_empty() || apt_gen.is_dir())) {
+            if old.saw == r.saw { return Ok(()); }
+            if apt.is_empty() {
+                let cs = self.changed_classes(&old.saw, &r.saw)?; let mut go = !hand.is_empty() && !cs.is_empty();
+                if !go && !cs.is_empty() { let (seen, own) = (r.saw.iter().map(|x| self.classes(&x.1)).collect::<Res<Vec<_>>>()?, self.own(m, &["javac"])?); let walk = reach::Classes::new(seen.iter().chain(&own).flat_map(|c| c.iter().map(|(n, c)| (n.as_str(), c.declared.as_slice())))); go = walk.reach(own.iter().flat_map(|c| c.values()).flat_map(|c| &c.mentioned).map(String::as_str), &cs); }
+                if !go { r.gives = old.gives; self.done(&step, r); return Ok(()); }
+            }
+        }
+        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?;
+        let mut q = Msg::step("javac").all("arg", a.iter().map(String::as_str)).with("out", s(&out));
+        if !apt.is_empty() {
+            q = q.with("gen", s(&apt_gen));
+            for f in &apt { q = q.with("processor", s(f)); }
+        }
+        for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
         self.call(q)?; self.look(&step, &out, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
 
