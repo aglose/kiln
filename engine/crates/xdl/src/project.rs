@@ -1233,7 +1233,8 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             let module_directory = self.text(x, "moduleDirectory");
             if let Some(dir) = &module_directory {
-                let plain = dir.replace("[revision]", "version").replace("[module]", "module");
+                let plain = dir.replace("[revision]", "version").replace("[module]", "module")
+                    .replace("[organisation]", "group").replace("[organisationPath]", "group/path");
                 if !dir.contains("[revision]") || plain.split('/').any(|s| s.is_empty() || s == "." || s.contains("..")
                     || !s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))) {
                     self.error(i.at, "invalid moduleDirectory", "use a relative directory such as sdk-[revision]");

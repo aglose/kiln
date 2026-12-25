@@ -14,6 +14,36 @@ const FULLADLE: &str = "cec038896c0b27ed47885c7cc1fdde830985290f2ae41182fbd9f869
 const REFRESH_CORE: &str = "e9b3dab3f7558414588bf0f3cebd8dbf5446bcc1923af14d1a9aa5660de49cd9";
 const REFRESH_SETTINGS: &str = "a1a31c5781ef1665356730c4a4957ae04fc0b0e9576e250599ee3e481aa93262";
 
+// Match the complete implementation class and the bytes of its own JAR.
+// The importer withholds these hashes when the selected build uses a tool
+// or Kover could instrument the tests. Old models have no such evidence.
+fn separate_tool(class: &str) -> Option<(&'static str, &'static str)> {
+    Some(match class {
+        "dev.detekt.gradle.plugin.DetektBasePlugin" | "dev.detekt.gradle.plugin.DetektPlugin" =>
+            ("8bb0b04b5c8c7efaa65faeda1b989c3e7c3fc45c3f78c41b7896e8efc7eceabd",
+             "Detekt 2.0.0-alpha.8 runs separately. Keep Gradle for static analysis."),
+        "org.jlleitschuh.gradle.ktlint.KtlintBasePlugin" | "org.jlleitschuh.gradle.ktlint.KtlintPlugin" =>
+            ("a2d27728445a0605c772387d907494397951b3b4bc5bb6ad436361e9aea6ca79",
+             "ktlint-gradle 15.0.1 runs separately. Keep Gradle for style checks and formatting."),
+        "org.owasp.dependencycheck.gradle.DependencyCheckPlugin" =>
+            ("c752bf955698fa860301742be19e754a3d1f6dc0a69d70822f9de00773a6bc1f",
+             "Dependency-Check 13.0.0 runs separately. Keep Gradle for dependency audits."),
+        "com.savvasdalkitsis.module.deps.graph.ModuleDependencyGraphPlugin" =>
+            ("6c5981cc5d1d1cb10fe874884d15a267e105b73b35132b68f0bdb48f60d1cae4",
+             "Module Dependency Graph 0.12 runs separately. Keep Gradle for graph reports."),
+        "com.google.firebase.appdistribution.gradle.AppDistributionPlugin" =>
+            ("52e91e9d87cef96d9b75f6c440b1122a3ce0fe10a72c9bc61c0f5784c54cb8d8",
+             "Firebase App Distribution 5.3.1 runs separately. Keep Gradle for distribution."),
+        "kotlinx.kover.gradle.plugin.KoverGradlePlugin" =>
+            ("617753b30fab53058713a9cda39a021ac523abcb0daee9ca0980c74926d069f4",
+             "Kover 0.9.11 instrumentation was disabled at import. Keep Gradle for coverage."),
+        "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated" =>
+            ("eed2e98eb7114ed2117dbaeeed353358f9562c5ffefed4ca753c2bfeae1889c9",
+             "Gradle 9.9.4 supplies the Kotlin DSL accessors report separately."),
+        _ => return None,
+    })
+}
+
 // Gradle fills '_' during resolution. A missing declaration list or a
 // remaining placeholder means we cannot reproduce that part of the plugin.
 fn versions_resolved(model: &Value) -> bool {
@@ -29,10 +59,18 @@ fn versions_resolved(model: &Value) -> bool {
 
 // Conversion infers features from the short class name. Do not let a
 // same-named convention plugin stand in for a compiler integration.
-fn unknown_plugins(model: &Value) -> Vec<String> {
+fn unknown_plugins(model: &Value, advice: &mut Vec<&'static str>) -> Vec<String> {
     let mut unknown = kiln_xdl::convert::unknown_plugins(model);
     for plugin in words(&model["plugins"]) {
         let Some((package, name)) = plugin.trim_end_matches("_Decorated").rsplit_once('.') else { continue };
+        if let Some((hash, note)) = separate_tool(plugin) {
+            if model["inactiveTools"][plugin] == hash {
+                if let Some(i) = unknown.iter().position(|u| u == name) {
+                    unknown.remove(i);
+                    if !advice.contains(&note) { advice.push(note); }
+                }
+            }
+        }
         let expected = match name {
             "ComposeCompilerGradleSubplugin" => "org.jetbrains.kotlin.compose.compiler.gradle",
             "SerializationGradleSubplugin" => "org.jetbrains.kotlinx.serialization.gradle",
@@ -48,8 +86,8 @@ fn unknown_plugins(model: &Value) -> Vec<String> {
 }
 
 fn root_plugins(model: &Value) -> (Vec<String>, Vec<&'static str>) {
-    let mut unknown = unknown_plugins(model);
     let mut advice = vec![];
+    let mut unknown = unknown_plugins(model, &mut advice);
     let tools = &model["rootTools"];
     let plugins = words(&model["plugins"]);
     let mut recognize = |class: &str, note| {
@@ -88,7 +126,7 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
     for x in model["modules"].as_array().into_iter().flatten() {
-        let path = x["path"].as_str().unwrap_or(""); for u in unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
+        let path = x["path"].as_str().unwrap_or(""); for u in unknown_plugins(x, &mut advice) { plugins.entry(u).or_default().push(path); }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
         let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); module(x, m, p, root, &mut l); out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
@@ -625,6 +663,31 @@ mod tests {
         files::write(&support, &bytes(2)).unwrap();
         assert_eq!(jars.inspect(&support, "2.4.21"), None);
         files::remove(&dir).unwrap();
+    }
+
+    #[test]
+    fn separate_tools_need_evidence_for_each_class_and_project() {
+        let detekt = "dev.detekt.gradle.plugin.DetektPlugin";
+        let base = "dev.detekt.gradle.plugin.DetektBasePlugin";
+        let hash = separate_tool(detekt).unwrap().0;
+        let mut model = serde_json::json!({
+            "plugins": [detekt, base, "other.DetektPlugin"],
+            "inactiveTools": {(detekt): hash, (base): hash, "other.DetektPlugin": hash},
+        });
+        let mut advice = vec![];
+        assert_eq!(unknown_plugins(&model, &mut advice), ["DetektPlugin"]);
+        assert_eq!(advice.len(), 1);
+        model["inactiveTools"][base] = "another jar".into();
+        assert_eq!(unknown_plugins(&model, &mut advice), ["DetektBasePlugin", "DetektPlugin"]);
+        model["inactiveTools"] = Value::Null;
+        assert_eq!(unknown_plugins(&model, &mut advice), ["DetektPlugin", "DetektBasePlugin", "DetektPlugin"]);
+        assert_eq!(advice.len(), 1);
+        let class = "kotlinx.kover.gradle.plugin.KoverGradlePlugin";
+        let mut project = serde_json::json!({"plugins": [class], "inactiveTools": {(class): hash}});
+        assert_eq!(root_plugins(&project).0, ["KoverGradlePlugin"]);
+        project["inactiveTools"][class] = separate_tool(class).unwrap().0.into();
+        assert!(root_plugins(&project).0.is_empty());
+        assert!(root_plugins(&project).1[0].contains("instrumentation was disabled"));
     }
 
     #[test]

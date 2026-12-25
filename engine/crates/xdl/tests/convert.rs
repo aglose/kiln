@@ -355,7 +355,9 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
     m["repositories"] = json!([
         {"url":"https://repo.maven.apache.org/maven2/", "except":["a:b:*-nightly"]},
         {"url":"https://repo.example", "only":["a:b:1-nightly"], "moduleDirectory":"sdk-[revision]"},
-        {"url":"https://repo.other", "only":["a:c:2"], "moduleDirectory":"[module]/v[revision]"}
+        {"url":"https://repo.other", "only":["a:c:2"], "moduleDirectory":"[module]/v[revision]"},
+        {"url":"https://repo.group", "only":["a.b:c:2"], "moduleDirectory":"[organisation]/[module]/[revision]"},
+        {"url":"https://repo.path", "only":["a.b:c:3"], "moduleDirectory":"[organisationPath]/[module]/[revision]"}
     ]);
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
@@ -367,6 +369,8 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
     assert!(r[1].exclusive);
     assert_eq!(r[2].module_directory.as_deref(), Some("[module]/v[revision]"));
     assert!(r[2].exclusive);
+    assert_eq!(r[3].module_directory.as_deref(), Some("[organisation]/[module]/[revision]"));
+    assert_eq!(r[4].module_directory.as_deref(), Some("[organisationPath]/[module]/[revision]"));
 }
 
 #[test]

@@ -31,10 +31,11 @@ impl Repo {
         if let Some(dir) = &self.module_directory {
             let invalid = |s: &str| s.is_empty() || s == "." || s.contains("..") ||
                 !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b));
-            if [&*id.1, version, file].into_iter().any(invalid) {
-                return Err("invalid module, file or version in module directory".into());
+            if [&*id.0, &*id.1, version, file].into_iter().any(invalid) {
+                return Err("invalid group, module, file or version in module directory".into());
             }
-            let folder = dir.replace("[revision]", version).replace("[module]", &id.1);
+            let folder = dir.replace("[revision]", version).replace("[module]", &id.1)
+                .replace("[organisation]", &id.0).replace("[organisationPath]", &id.0.replace('.', "/"));
             if !dir.contains("[revision]") || folder.split('/').any(invalid) {
                 return Err("invalid module directory".into());
             }
@@ -241,7 +242,11 @@ mod tests {
         let id = ("a.b".into(), "sdk".into());
         assert_eq!(repo.artifact_url(&id, "1.2", "sdk-1.2.module").unwrap(),
                    "https://example.org/releases/sdk/sdk-1.2/sdk-1.2.module");
+        repo.module_directory = Some("[organisation]/[organisationPath]/[module]/[revision]".into());
+        assert_eq!(repo.artifact_url(&id, "1.2", "sdk-1.2.jar").unwrap(),
+                   "https://example.org/releases/a.b/a/b/sdk/1.2/sdk-1.2.jar");
         for bad in ["", ".", "..", "a/b", "%2f", "x?y", "[revision]"] {
+            assert!(repo.artifact_url(&(bad.into(), "sdk".into()), "2", "file").is_err());
             assert!(repo.artifact_url(&("g".into(), bad.into()), "2", "file").is_err());
             assert!(repo.artifact_url(&id, bad, "file").is_err());
             assert!(repo.artifact_url(&id, "2", bad).is_err());
