@@ -4,7 +4,7 @@
 
 use crate::error::{At, Error, Result};
 use crate::zip::Archive;
-use crate::{packaging, par_map, temp_beside};
+use crate::{own_pipes_only, packaging, par_map, temp_beside};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -35,7 +35,7 @@ struct Daemon {
 
 impl Daemon {
     fn start(exe: &Path) -> Result<Daemon> {
-        let mut child = Command::new(exe)
+        let mut child = own_pipes_only(&mut Command::new(exe))
             .arg("m")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
