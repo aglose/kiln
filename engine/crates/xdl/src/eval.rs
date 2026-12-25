@@ -475,6 +475,11 @@ pub fn check<'a>(s: &'a Schema, rules: &Rules<'a>, doc: &Document, kiln: bool, o
         let m = format!("multiple top-level bodies are not yet supported; found '{}' and '{}'", block.head_text(), more.head_text());
         out.push(doc.error(more.span.start, m, "a file describes one module"));
     }
+    check_block(s, rules, doc, block, kiln, out)
+}
+
+/// Judges one top-level block of `doc` against `s` and `rules`.
+pub fn check_block<'a>(s: &'a Schema, rules: &Rules<'a>, doc: &Document, block: &Block, kiln: bool, out: &mut Vec<Diag>) -> Option<(Id, Option<usize>)> {
     let head = block.head_text();
     let preset = rules.preset(&head);
     let root = match (s.root(&head), preset) {

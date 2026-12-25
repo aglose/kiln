@@ -16,17 +16,15 @@ VARIANT = "fdroidDebug"
 
 def diagnostics(messages):
     # Long plugin messages list every module that applied the same plugin.
-    plugins = """AppDistributionPlugin DependencyCheckPlugin DetektBasePlugin DetektPlugin
-        Io_element_androidCommonPlugin Io_element_androidComposeApplicationPlugin
+    plugins = """Io_element_androidCommonPlugin Io_element_androidComposeApplicationPlugin
         Io_element_androidComposeLibraryPlugin Io_element_androidLibraryPlugin
-        Io_element_androidRootPlugin Io_element_jvmLibraryPlugin KotlinScriptBasePlugin
-        KoverGradlePlugin KtlintBasePlugin KtlintPlugin LicenseePlugin
-        ModuleDependencyGraphPlugin PaparazziPlugin SqlDelightPlugin"""
+        Io_element_androidRootPlugin Io_element_jvmLibraryPlugin
+        LicenseePlugin PaparazziPlugin SqlDelightPlugin"""
     expected = set(plugins.split())
     expected.update({
         "- :app: Kiln cannot verify Gradle's task :app:copyFdroidDebugLicenseeReportToAssets wired to :app:mergeFdroidDebugAssets",
         "- :app: Kiln cannot verify Gradle's task :app:licenseeAndroidFdroidDebug wired to :app:copyFdroidDebugLicenseeReportToAssets",
-        "- :app: splits are not supported: abi",
+        "- :app: ABI splits use unsupported options: per-ABI versionCode",
     })
     for module, database in [("cachestore", "Cache"), ("push", "Push"), ("session-storage", "Session")]:
         path = f":libraries:{module}:impl"
@@ -64,6 +62,10 @@ def compare(root, messages):
     assert login["android"]["constantsInEffect"]["elementMobileLinkPath"]["value"] == '"/element/"'
     assert matrix["android"]["constantsInEffect"]["OAUTH_CLIENT_URI_PATH"]["value"] == '"apps/android"'
     app_xdl = (root / "app/kiln.xdl").read_text()
+    abi = app["android"]["splits"]["abi"]
+    assert abi["enable"] and abi["universalApk"]
+    assert abi["include"] == ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"]
+    assert app["effective"]["abiSplitUnsupported"] == ["per-ABI versionCode"]
     assert app["android"]["declaredVersionCode"] == 20261203
     assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 202612030
     assert "versionCode 202612030" in app_xdl
@@ -114,7 +116,7 @@ def compare(root, messages):
             raise AssertionError(f"{field} order differs from Gradle")
     if "last import did not pass" not in refused(root, "build", "--locked", "--offline")[0]:
         raise AssertionError("The import refusal did not block the build")
-    print("270 modules, 465 ordered runtime entries, 27 known diagnostics, build blocked")
+    print("270 modules, 465 ordered runtime entries, 18 known diagnostics, build blocked")
 
 
 def check(root):
@@ -125,7 +127,11 @@ def check(root):
     if ((root / ".kiln").exists() or (root / "kiln.xdl").exists() or (root / "kiln.lock").exists()
             or subprocess.check_output(["git", "status", "--porcelain"], cwd=root)):
         raise ValueError("Use a fresh disposable checkout")
-    compare(root, import_variant(root, VARIANT))
+    advice = []
+    compare(root, import_variant(root, VARIANT, advice))
+    assert sorted(note.split()[0] for note in advice) == [
+        "Dependency-Check", "Detekt", "Firebase", "Gradle", "Kover", "Module", "ktlint-gradle",
+    ], advice
 
 
 if __name__ == "__main__":

@@ -158,11 +158,12 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     let mut modules = vec![];
     let mut idle = BTreeSet::new();
     let known: BTreeMap<&str, &str> = all.iter().filter_map(|m| Some((m["path"].as_str()?, m["dir"].as_str()?))).collect();
+    let project_name = text(model, "name").unwrap_or_else(|| "app".into());
     for m in all {
         if text(m, "kind").is_none_or(|k| k == "none") {
             continue;
         }
-        let names = Names { catalog, dirs: &known, root: &root };
+        let names = Names { catalog, dirs: &known, root: &root, project_name: &project_name };
         modules.push(names.module(m, &mut notes, &mut idle)?);
     }
     // Which library stands where in Gradle, before anything is shared.
@@ -212,7 +213,7 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     let ruled: Vec<(&str, &str, bool)> = model["rules"].as_object().into_iter().flatten().map(|(k, r)| (k.as_str(), r["to"].as_str().unwrap_or(""), r["forced"] == true)).filter(|r| r.0 != "org.jacoco:org.jacoco.agent").collect();
     let same = |r: &(&str, &str, bool)| r.1.strip_prefix(r.0).is_some_and(|v| v.starts_with(':'));
     let force: Vec<String> = ruled.iter().filter(|r| same(r) && (r.2 || !ruled.iter().any(|o| o.1 == r.1 && !same(o)))).map(|r| quote(r.1)).collect();
-    let replace: Vec<String> = ruled.iter().filter(|r| !same(r) && !r.1.is_empty() && model["rules"][r.0]["scoped"] != true).map(|r| format!("{}: {}", quote(r.0), if r.1.starts_with(':') { format!(":projects{}", r.1.replace(':', ".")) } else { quote(r.1) })).collect();
+    let replace: Vec<String> = ruled.iter().filter(|r| !same(r) && !r.1.is_empty() && model["rules"][r.0]["scoped"] != true).map(|r| format!("{}: {}", quote(r.0), if r.1 == ":" { ":projects".to_string() } else if r.1.starts_with(':') { format!(":projects{}", r.1.replace(':', ".")) } else { quote(r.1) })).collect();
     if !force.is_empty() {
         project += &format!("force [{}]\n", force.join(", "));
     }
@@ -235,13 +236,13 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     if let Some(v) = build_tools.last() {
         tools.push(format!("androidBuildTools {}", quote(v)));
     }
-    if let Some(v) = all.iter().find(|m| m["kind"] == "androidApplication").and_then(|m| text(m, "agp")).filter(|v| v != crate::project::ANDROID_PLUGIN) {
+    if let Some(v) = all.iter().find(|m| m["kind"] == "androidApplication").or_else(|| all.iter().find(|m| m["agp"].is_string())).and_then(|m| text(m, "agp")).filter(|v| v != crate::project::ANDROID_PLUGIN) {
         // For unknown plugin versions preserve the builder but keep the import gap.
         let tool = if crate::project::AndroidPlugin::parse(&v).is_some() { "androidPlugin" } else { "androidBuilder" };
         tools.push(format!("{tool} {}", quote(&v)));
     }
     project += &format!("tools {{ {} }}\n", tools.join(", "));
-    let odd: Vec<_> = modules.iter().filter(|m| m.path[1..].replace(':', "/") != m.dir).collect();
+    let odd: Vec<_> = modules.iter().filter(|m| m.path != ":" && m.path[1..].replace(':', "/") != m.dir).collect();
     if !odd.is_empty() {
         let list: Vec<_> = odd.iter().map(|m| format!("{}: {}", quote(&m.path[1..].replace(':', ".")), quote(&m.dir))).collect();
         project += &format!("modules [{}]\n", list.join(", "));
@@ -271,7 +272,8 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     }
     project += "}\n";
     let tidy = |file: &str, text: &str| lay_out(file, text).map_err(|e: Diag| format!("{e}\nin the generated text:\n{text}"));
-    let mut files = vec![(FILE.to_string(), tidy(FILE, &project)?)];
+    let mut files = vec![];
+    let mut root_block: Option<String> = None;
     for (i, m) in modules.iter().enumerate() {
         let preset = rules[first_preset..].iter().find(|r| r.modules.contains(&i));
         let root = s.root(&m.kind).ok_or_else(|| format!("{}: the schema has no kind {}", m.path, m.kind))?;
@@ -285,9 +287,19 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
         facts.dedup();
         let order = arrange(&mut facts, &places[i], &|x| brought(&rules, i, m, x, false));
         let text = Tree::of(&facts)?.arranged(s, &Scoped::of(s, root), &shared, false, "", &order)?;
-        let file = format!("{}/{FILE}", m.dir);
-        files.push((file.clone(), tidy(&file, &format!("{} {text}\n", preset.map_or(&m.kind, |p| &p.head)))?));
+        let body = format!("{} {text}\n", preset.map_or(&m.kind, |p| &p.head));
+        if m.path == ":" {
+            root_block = Some(body);
+        } else {
+            let file = format!("{}/{FILE}", m.dir);
+            files.push((file.clone(), tidy(&file, &body)?));
+        }
     }
+    if let Some(body) = root_block {
+        project.push('\n');
+        project.push_str(&body);
+    }
+    files.insert(0, (FILE.to_string(), tidy(FILE, &project)?));
     if !idle.is_empty() {
         notes.push(format!("Kiln does not run {}: they check the project and do not build it", idle.into_iter().collect::<Vec<_>>().join(", ")));
     }
@@ -358,6 +370,7 @@ struct Names<'m> {
     /// The folder of each module.
     dirs: &'m BTreeMap<&'m str, &'m str>,
     root: &'m str,
+    project_name: &'m str,
 }
 
 /// `testDemoImplementation` as `flavors[demo].testDependencies.unit.implementation`. None for one that a plugin uses
@@ -369,7 +382,7 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
         }
         ("ksp", rest.to_string())
     } else {
-        let bucket = ["compileOnlyApi", "api", "implementation", "compileOnly", "runtimeOnly"].into_iter().find(|b| {
+        let bucket = ["compileOnlyApi", "api", "implementation", "compileOnly", "runtimeOnly", "annotationProcessor"].into_iter().find(|b| {
             configuration == *b || configuration.strip_suffix(&upper(b)).is_some_and(|r| !r.is_empty())
         })?;
         let rest = &configuration[..configuration.len() - bucket.len()];
@@ -467,9 +480,14 @@ pub fn device_helper_files(root: &str, dir: &str, files: &Json) -> Option<Vec<St
 
 /// Folders of a source set outside `src/<name>`, relative to the module. Folders in `build` are made by plugins.
 pub fn other_folders(root: &str, dir: &str, set: &str, kinds: &Json) -> Vec<(&'static str, String)> {
-    let base = std::path::Path::new(root).join(dir);
+    // A sibling included build is stored relative to the main project.
+    // Gradle reports absolute source paths with the parent steps removed.
+    let mut base = std::path::PathBuf::from(root);
+    for part in std::path::Path::new(dir).components() {
+        if part == std::path::Component::ParentDir { base.pop(); } else { base.push(part); }
+    }
     let mut out = vec![];
-    for (theirs, ours) in [("java", "kotlin"), ("kotlin", "kotlin"), ("resources", "resources"), ("assets", "assets"), ("res", "res"), ("jni", "jniLibs")] {
+    for (theirs, ours) in [("java", "kotlin"), ("kotlin", "kotlin"), ("resources", "resources"), ("assets", "assets"), ("res", "res"), ("jni", "jniLibs"), ("aidl", "aidl")] {
         for d in list(kinds, theirs).filter_map(Json::as_str).map(std::path::Path::new) {
             let usual = base.join("src").join(set);
             let known = if ours == "kotlin" { ["java", "kotlin"].iter().any(|k| d == usual.join(k)) } else { d == usual.join(ours) };
@@ -532,7 +550,7 @@ impl Names<'_> {
         let fixtures = d["testFixtures"] == true;
         if let Some(m) = text(d, "module") {
             if !self.dirs.contains_key(m.as_str()) { return Err(format!("no module {m}")); }
-            let name = format!(":projects{}", m.replace(':', "."));
+            let name = if m == ":" { ":projects".to_string() } else { format!(":projects{}", m.replace(':', ".")) };
             if fixtures {
                 let mut options = vec![];
                 if d["transitive"] == false { options.push("transitive false".to_string()); }
@@ -579,7 +597,8 @@ impl Names<'_> {
         let mut f: Vec<Fact> = vec![];
         for (key, value) in m["replacements"].as_object().into_iter().flatten() {
             if let Some(value) = value.as_str() {
-                f.push(Fact::one(format!("replace[{}]", quote(key)), quote(value)));
+                let target = if value.starts_with(':') { format!(":projects{}", value.replace(':', ".")) } else { quote(value) };
+                f.push(Fact::one(format!("replace[{}]", quote(key)), target));
             }
         }
         let mut note = |t: String| notes.push(format!("{path}: {t}"));
@@ -618,14 +637,18 @@ impl Names<'_> {
         one("minSdk", number(a, "minSdk"));
         one("targetSdk", number(a, "targetSdk"));
         let prefix = text(a, "resourcePrefix");
-        one("resourcePrefix", prefix.map(|p| if p == crate::project::prefix_from(&path) { ":fromModulePath".into() } else { quote(&p) }));
+        one("resourcePrefix", prefix.map(|p| if p == crate::project::prefix_from(if path == ":" { self.project_name } else { &path }) { ":fromModulePath".into() } else { quote(&p) }));
         let java = text(&m["tasks"]["java"], "target").or_else(|| text(k, "jvmTarget"));
         if let (Some(j), Some(t)) = (&java, text(k, "jvmTarget").filter(|t| Some(t) != java.as_ref())) {
             note(format!("Java is compiled for {j} and Kotlin for {t}; Kiln has one version for both"));
         }
-        one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != path.rsplit(':').next()).map(|n| quote(&n)));
+        if kind == "jvmLibrary" && !k.is_object() && m["tasks"]["java"].is_object() {
+            one("kotlin.addStdlib", Some("false".into()));
+        }
+        let default_module = if path == ":" { Some(self.project_name) } else { path.rsplit(':').next() };
+        one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != default_module).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
-        for x in ["dataBinding", "aidl"] {
+        for x in ["dataBinding"] {
             if a["features"][x] == true {
                 note(format!("Kiln does not have the build feature {x} yet"));
             }
@@ -633,6 +656,9 @@ impl Names<'_> {
 
         if a["features"]["viewBinding"] == true {
             features.insert("viewBinding");
+        }
+        if a["features"]["aidl"] == true {
+            features.insert("aidl");
         }
         text_map("resValues", &a["resourceValues"], &mut f);
         placeholders("", &a["placeholders"], &mut f);
@@ -706,7 +732,7 @@ impl Names<'_> {
         }
         let in_module = |p: &str| {
             let r = self.relative(p);
-            if r.starts_with('/') { return r.to_string(); }
+            if r.starts_with('/') || dir.is_empty() { return r.to_string(); }
             r.strip_prefix(&format!("{dir}/")).map_or_else(|| format!("{}{r}", "../".repeat(dir.split('/').count())), String::from)
         };
         let rules = |at: &str, x: &Json, f: &mut Vec<Fact>| {
@@ -894,7 +920,7 @@ impl Names<'_> {
                         f.push(Fact::of("testing.device.helpers", self.library(&lib)));
                     } else if let Some(module) = text(d, "module") {
                         if !self.dirs.contains_key(module.as_str()) { return Err(format!("{path}, androidTestUtil: no module {module}")); }
-                        f.push(Fact::of("testing.device.helpers", format!(":projects{}", module.replace(':', "."))));
+                        f.push(Fact::of("testing.device.helpers", if module == ":" { ":projects".into() } else { format!(":projects{}", module.replace(':', ".")) }));
                     } else {
                         note("androidTestUtil needs prebuilt APKs in the project".into());
                     }
@@ -944,7 +970,7 @@ impl Names<'_> {
         if kind == "androidTest" && !f.iter().any(|x| x.path == "app") {
             if let Some(target) = text(a, "targetProjectPath") {
                 if !self.dirs.contains_key(target.as_str()) { return Err(format!("{path}, targetProjectPath: no module {target}")); }
-                f.push(Fact::one("app", format!(":projects{}", target.replace(':', "."))));
+                f.push(Fact::one("app", if target == ":" { ":projects".into() } else { format!(":projects{}", target.replace(':', ".")) }));
             }
         }
 
@@ -987,6 +1013,20 @@ impl Names<'_> {
                 n => f.push(Fact::one(format!("processorOptions[{}]", quote(n)), quote(v))),
             }
         }
+        for arg in list(&m["tasks"]["java"], "args").filter_map(Json::as_str) {
+            let Some(rest) = arg.strip_prefix("-A") else { continue };
+            let (name, v) = rest.split_once('=').unwrap_or((rest, ""));
+            if name.is_empty()
+                || name.starts_with("dagger.") && features.contains("hilt")
+                || name.starts_with("room.") && features.contains("room")
+            {
+                continue;
+            }
+            let path = format!("processorOptions[{}]", quote(name));
+            if !f.iter().any(|x| x.path == path) {
+                f.push(Fact::one(path, quote(v)));
+            }
+        }
         if features.contains("protobuf") {
             match protoc {
                 Some(p) => f.push(Fact::one("protobuf.protoc", p)),
@@ -1020,6 +1060,28 @@ impl Names<'_> {
             f.extend(quoted(p, "ndk").map(|v| Fact::one("packaging.nativeLibraries.ndk", v)));
             for (name, path) in [("noCompress", "noCompress"), ("locales", "locales")] {
                 f.extend(list(p, name).filter_map(Json::as_str).map(|x| Fact::of(format!("packaging.{path}"), quote(x))));
+            }
+            if p["generateLocaleConfig"] == true || m["effective"]["localeConfig"] == true {
+                f.push(Fact::one("packaging.generateLocaleConfig", "true"));
+            }
+            let abi_split = &a["splits"]["abi"];
+            if abi_split["enable"] == true {
+                f.push(Fact::one("splits.abi.enable", "true"));
+                let mut abis: Vec<&str> = list(abi_split, "include").filter_map(Json::as_str).collect();
+                abis.sort();
+                abis.dedup();
+                if abis.is_empty() && abi_split["universalApk"] == true {
+                    for abi in crate::project::DEFAULT_SPLIT_ABIS {
+                        f.push(Fact::of("splits.abi.exclude", quote(abi)));
+                    }
+                } else if abis != crate::project::DEFAULT_SPLIT_ABIS {
+                    for abi in abis {
+                        f.push(Fact::of("splits.abi.include", quote(abi)));
+                    }
+                }
+                if abi_split["universalApk"] == true {
+                    f.push(Fact::one("splits.abi.universalApk", "true"));
+                }
             }
         }
         f.extend(list(p, "abiFilters").filter_map(Json::as_str).map(|abi| Fact::of("packaging.nativeLibraries.abiFilters", quote(abi))));
@@ -1325,5 +1387,46 @@ impl Tree {
                 if shared(path) { format!("{{ put [{entries}] }}") } else { format!("[{entries}]") }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compare::compare, project::{Evaluated, Sources}};
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn splits_abi_and_locale_config_round_trip_and_compare() {
+        let model = json!({
+            "root": "/p", "name": "demo", "variant": "debug", "repositories": [], "rules": {},
+            "modules": [{
+                "path": ":app", "dir": "app", "kind": "androidApplication", "plugins": [], "declared": {},
+                "versions": {"kotlin": "2.3.0"},
+                "android": {
+                    "namespace": "ex.app", "applicationId": "ex.app", "compileSdk": 36, "minSdk": 24, "targetSdk": 36,
+                    "versionCode": 1, "versionName": "1.0", "desugar": false, "features": {},
+                    "flavors": [], "buildTypes": [{"name": "debug", "debuggable": true, "minify": false, "coverage": false}],
+                    "packaging": {"excludes": [], "pickFirsts": [], "merges": [], "generateLocaleConfig": true},
+                    "splits": {"abi": {"enable": true, "include": ["arm64-v8a", "x86_64"], "universalApk": true}, "density": false}
+                },
+                "effective": {"splits": ["abi"], "localeConfig": true},
+                "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}}
+            }]
+        });
+        let done = convert(&model, &Catalog::default()).unwrap();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+        let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
+        let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+        let a = p.module(":app").unwrap().android.as_ref().unwrap();
+        assert!(a.packaging.generate_locale_config);
+        assert!(a.splits.abi.enable);
+        assert!(a.splits.abi.universal_apk);
+        assert_eq!(a.splits.abi.abis(), ["arm64-v8a", "x86_64"]);
+        let diffs: Vec<_> = compare(&model, &p).into_iter()
+            .filter(|l| matches!(l.what.as_str(), "generateLocaleConfig" | "splits abi enable" | "splits abi include" | "splits abi universalApk") && !l.same())
+            .collect();
+        assert!(diffs.is_empty(), "{diffs:#?}");
     }
 }

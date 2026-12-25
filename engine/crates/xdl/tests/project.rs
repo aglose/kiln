@@ -516,3 +516,73 @@ fn git_fields_and_debug_keys_must_be_unambiguous() {
   signing [debug: { storeFile "b", storePassword { env "S" }, keyAlias "x", keyPassword { env "K" } }]"#);
     assert!(errors(ROOT, &[("app", &app)]).contains("both define the debug key"));
 }
+
+#[test]
+fn root_module_and_publishing_metadata_evaluate_cleanly() {
+    let root_app = r#"project {
+  name "solo-app"
+  tools { kotlin "2.3.0" }
+  defaults [Module { java 17 }]
+}
+
+androidApplication {
+  applicationId "com.example.solo"
+  namespace "com.example.solo"
+  compileSdk 36
+  minSdk 24
+}
+"#;
+    let s = Sources::parse(Path::new("."), root_app.into(), None, vec![]).unwrap();
+    assert_eq!(s.find(":"), Some(0));
+    assert_eq!(s.find("."), Some(0));
+    let p = Evaluated::new(&s).project().unwrap();
+    assert_eq!(p.modules.len(), 1);
+    let m = p.module(":").unwrap();
+    assert_eq!(m.kind, ModuleKind::AndroidApplication);
+    assert_eq!(m.dir, "");
+    assert_eq!(m.java, 17);
+    assert_eq!(m.kotlin.module_name.as_deref(), Some("solo-app"));
+
+    // Root JVM library + submodule depending on root via `:projects` + publishing coordinates.
+    let root_lib = r#"project {
+  name "core-kit"
+  tools { kotlin "2.3.0" }
+  defaults [Module { publishing { group "com.example.kit", version "1.2.3" } }]
+}
+
+jvmLibrary {
+  java 17
+  publishing { artifact "core-root" }
+}
+"#;
+    let sub = "jvmLibrary {\n  java 17\n  dependencies { api [:projects] }\n}\n";
+    let s = Sources::parse(Path::new("."), root_lib.into(), None, vec![("extra".into(), sub.into())]).unwrap();
+    let p = Evaluated::new(&s).project().unwrap();
+    assert_eq!(p.modules.iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), [":", ":extra"]);
+    let pub_root = p.publishing(":").unwrap();
+    assert_eq!(pub_root.group.as_deref(), Some("com.example.kit"));
+    assert_eq!(pub_root.artifact.as_deref(), Some("core-root"));
+    assert_eq!(pub_root.version.as_deref(), Some("1.2.3"));
+    let pub_sub = p.publishing(":extra").unwrap();
+    assert_eq!(pub_sub.group.as_deref(), Some("com.example.kit"));
+    assert_eq!(pub_sub.artifact, None);
+    assert_eq!(pub_sub.version.as_deref(), Some("1.2.3"));
+    assert!(p.module(":extra").unwrap().dependencies.iter().any(|d| d.on == On::Module(":".into())));
+
+    // A third top-level block or duplicate project block in root kiln.xdl is rejected.
+    let too_many = format!("{root_app}\njvmLibrary {{}}\n");
+    let s = Sources::parse(Path::new("."), too_many, None, vec![]).unwrap();
+    let errs: String = Evaluated::new(&s).project().unwrap_err().iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(errs.contains("multiple top-level bodies"), "{errs}");
+
+    let dup_proj = "project { name \"a\", tools { kotlin \"2.3.0\" } }\nproject { name \"b\", tools { kotlin \"2.3.0\" } }\n";
+    let s = Sources::parse(Path::new("."), dup_proj.into(), None, vec![]).unwrap();
+    let errs: String = Evaluated::new(&s).project().unwrap_err().iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(errs.contains("a project stands in the folder at the top only"), "{errs}");
+
+    // Invalid publishing coordinates are rejected.
+    let bad_pub = "project { name \"bad\", tools { kotlin \"2.3.0\" } }\njvmLibrary { publishing { group \"bad..group\", version \"1/2\" } }\n";
+    let s = Sources::parse(Path::new("."), bad_pub.into(), None, vec![]).unwrap();
+    let errs: String = Evaluated::new(&s).project().unwrap_err().iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(errs.contains("invalid publishing group") && errs.contains("invalid publishing version"), "{errs}");
+}

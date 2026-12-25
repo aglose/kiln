@@ -335,6 +335,9 @@ const FOLDERS: &[&str] = &[
 pub fn list_res(res: &Path) -> Result<Vec<ResFile>> {
     let mut out = Vec::new();
     for (rel, path) in crate::walk(res, &packaging::is_ignored)? {
+        if crate::locale::is_resources_properties(&rel) {
+            continue;
+        }
         let mut parts = rel.split('/');
         let (folder, name) = match (parts.next(), parts.next(), parts.next()) {
             (Some(f), Some(n), None) => (f.to_string(), n.to_string()),
@@ -416,5 +419,20 @@ mod tests {
     fn missing_program_is_named() {
         let e = Aapt2::new(Path::new("/nonexistent/aapt2"), 1).run("c", &["x".into()]).unwrap_err();
         assert!(e.0.contains("/nonexistent/aapt2") && e.0.contains("cannot start"), "{e}");
+    }
+
+    #[test]
+    fn list_res_ignores_resources_properties_only() {
+        let dir = std::env::temp_dir().join(format!("kiln-aapt2-resprops-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("values")).unwrap();
+        std::fs::write(dir.join("values/strings.xml"), "<resources/>").unwrap();
+        std::fs::write(dir.join("resources.properties"), "unqualifiedResLocale=en-US\n").unwrap();
+        let files = list_res(&dir).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].folder, "values");
+        std::fs::write(dir.join("stray.txt"), "bad").unwrap();
+        assert!(list_res(&dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

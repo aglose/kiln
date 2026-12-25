@@ -83,11 +83,13 @@ impl Store {
     }
     /// The file with this checksum: in Kiln's store, or in Gradle's cache if there is one.
     pub fn has(&self, library: &str, e: &Entry) -> Option<PathBuf> {
-        let own = self.dir.join("files").join(&e.sum).join(&e.file); if own.is_file() { return Some(own); }
+        let snapshot = library.split([':', '#']).nth(2).is_some_and(|v| v.ends_with("-SNAPSHOT"));
+        let own = self.dir.join("files").join(&e.sum).join(&e.file);
+        if own.is_file() && (!snapshot || sha256(&own).is_ok_and(|sum| sum == e.sum)) { return Some(own); }
         self.in_gradle(library, |f| f == e.file).into_iter().find(|p| {
             // Checked once for each content; a mark in the store remembers it, so that a new process need not read everything again.
             let Ok(m) = fs::metadata(p) else { return false }; let s = stamp(&m); let mark = self.dir.join("checked").join(blake3::hash(format!("{} {} {} {} {}", p.display(), s.time, s.size, s.node, e.sum).as_bytes()).to_hex().as_str());
-            if *self.sums.lock().unwrap().get(p).unwrap_or(&false) || mark.exists() { return true; }
+            if mark.exists() || (!snapshot && *self.sums.lock().unwrap().get(p).unwrap_or(&false)) { return true; }
             sha256(p).is_ok_and(|x| x == e.sum) && { let _ = write(&mark, b""); self.sums.lock().unwrap().insert(p.clone(), true); true }
         })
     }
