@@ -15,6 +15,7 @@ pub mod mockable;
 pub mod native;
 pub mod packaging;
 mod pipes;
+pub mod prefab;
 pub mod rclass;
 pub mod sign;
 pub mod symbols;

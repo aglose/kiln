@@ -194,6 +194,33 @@ fn features_of_large_apps() {
     assert_eq!((c.ndk.as_str(), c.cmake_version.as_str(), &c.cpp_flags[..]), ("30.0.1", "3.22.1", &["-O2".to_string()][..]));
 }
 
+/// The other way to build C and C++, and the libraries for it that come in AARs.
+#[test]
+fn ndk_build_and_prefab() {
+    let mut m = model();
+    let x = &mut m["modules"][0];
+    x["android"]["features"] = json!({"prefab": true, "prefabPublishing": true});
+    x["effective"] = json!({"native": ["/p/core/data/src/main/jni/Android.mk"], "cmake": null, "ndkBuild": {"ndk": "30.0.1", "arguments": ["APP_STL=c++_shared", "-j2"], "cFlags": ["-DC=1"], "cppFlags": ["-O2"], "targets": ["one"], "abiFilters": ["x86"]}});
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    assert!(done.notes.iter().any(|n| format!("{n:?}").contains("prefabPublishing")), "{:?}", done.notes);
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let text = file("core/data/kiln.xdl");
+    assert!(text.contains("prefab {}") && text.contains("ndkBuild \"src/main/jni/Android.mk\"") && !text.contains("cmake"), "{text}");
+    let load = |text: &str| {
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), if f == "core/data/kiln.xdl" { text.to_string() } else { t.clone() })).collect();
+        let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+        Evaluated::new(&s).project().map_err(|e| e[0].to_string())
+    };
+    let p = load(text).unwrap();
+    let f = &p.module(":core:data").unwrap().features;
+    let c = f.native_code.as_ref().unwrap();
+    assert!(f.prefab && c.ndk_build.as_deref() == Some("src/main/jni/Android.mk") && c.ndk == "30.0.1");
+    assert_eq!([&c.arguments, &c.c_flags, &c.cpp_flags, &c.targets, &c.abis].map(|l| l.join(" ")), ["APP_STL=c++_shared -j2", "-DC=1", "-O2", "one", "x86"]);
+    // Gradle refuses two as well.
+    let e = load(&text.replace("ndkBuild", "cmake \"CMakeLists.txt\", ndkBuild")).unwrap_err();
+    assert!(e.contains("CMake or with ndk-build"), "{e}");
+}
+
 #[test]
 fn declarative_generated_assets_round_trip() {
     let mut m = model();

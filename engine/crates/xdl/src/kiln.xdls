@@ -713,18 +713,27 @@ extension ViewBinding with Feature for Android {
   }
 }
 
-/// C and C++, built by CMake with the Android NDK.
+/// C and C++ libraries that come in AARs, for the `nativeCode` of this module: `find_package(name REQUIRED CONFIG)` in CMake,
+/// `$(call import-module,prefab/name)` in an Android.mk.
+extension Prefab with Feature for Android {
+  prefab {
+  }
+}
+
+/// C and C++, built with the Android NDK by CMake or by `ndk-build`.
 extension NativeCode with Feature for Android {
   nativeCode {
     /// The file that tells CMake what to build.
     cmake: String = "CMakeLists.txt"
+    /// The file that tells `ndk-build` what to build, such as "src/main/jni/Android.mk". CMake is not used then.
+    ndkBuild: String?
     /// The version of the NDK, a folder in `ndk` of the Android SDK.
     ndk: String
     /// The version of CMake, a folder in `cmake` of the Android SDK.
     cmakeVersion: String = "3.22.1"
     /// The kinds of processors, such as "arm64-v8a". Without it, those that the NDK has by default.
     abis: [String]?
-    /// More arguments for CMake, such as "-DANDROID_STL=c++_shared".
+    /// More arguments for CMake, such as "-DANDROID_STL=c++_shared", or for `ndk-build`, such as "APP_STL=c++_shared".
     arguments: [String]?
     /// Flags for C.
     cFlags: [String]?
