@@ -4,7 +4,7 @@ use blake3::Hasher;
 use kiln_android::{aapt2::Aapt2, symbols::Table, zip::Archive};
 use kiln_xdl::project::{Project, Variant};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fmt::Write as _, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Instant};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Instant};
 
 pub type Res<T = ()> = Result<T, String>;
 
@@ -39,6 +39,8 @@ pub struct Engine {
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Kiln that make what is in the store.
     maker: String, /// The application being built.
     pub app: String, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
+    pub kotlin_history: Mutex<crate::kotlin_history::History>,
+    app_shapes: Mutex<HashMap<blake3::Hash, String>>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason, and warnings.
     pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<i64, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// For these applications or tests all files from outside were here.
@@ -86,16 +88,16 @@ impl Engine {
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
     pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
-        if lock.text() != self.lock.text() { self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
+        if lock.text() != self.lock.text() { *self.kotlin_history.get_mut().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
         self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
-        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { *self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
+        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { *self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; self.app_shapes.get_mut().unwrap().clear(); *self.kotlin_history.get_mut().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
         Ok(())
     }
 
@@ -111,7 +113,7 @@ impl Engine {
     pub fn forget(&self, step: &str) -> Res { self.begin(step)?; self.saved.lock().unwrap().steps.remove(step); Ok(()) }
     /// Files of the project that changed while the build was at work: what the steps made from them is not kept as known. Gives their names.
     pub fn drop_moved(&self) -> Vec<String> {
-        let moved: Vec<String> = self.hashes.moved().iter().map(|p| s(p)).collect(); if moved.is_empty() { return moved; } let ran = self.ran.lock().unwrap(); let mut g = self.saved.lock().unwrap();
+        let moved: Vec<String> = self.hashes.moved().iter().map(|p| s(p)).collect(); if moved.is_empty() { return moved; } *self.kotlin_history.lock().unwrap() = Default::default(); let ran = self.ran.lock().unwrap(); let mut g = self.saved.lock().unwrap();
         // Steps without a list of files read few and are quick, so all of those that ran go.
         g.steps.retain(|n, r| !ran.contains_key(n) || !(r.files.is_empty() || moved.iter().any(|m| r.files.contains_key(m)))); let root = s(&self.p.root); moved.iter().map(|m| m.strip_prefix(&root).unwrap_or(m).trim_start_matches('/').to_string()).collect()
     }
@@ -229,12 +231,40 @@ impl Engine {
     /// Looks at a class folder or jar after a step wrote it, and remembers its version. `None` if it is not there.
     pub fn look(&self, out: &str, path: &Path, kotlin: &Msg) -> Res<Option<Ver>> {
         if !path.exists() { self.saved.lock().unwrap().outs.remove(out); return Ok(None); }
-        let mut classes: Vec<Vec<u8>> = vec![];
-        let all = if path.is_dir() { let t = self.hashes.tree(path)?; hash(t.iter().flat_map(|(n, h)| [n.as_bytes().to_vec(), h.as_bytes().to_vec()])) } else { self.hashes.of(path)?.to_hex()[..32].to_string() };
+        let mut tree = vec![];
+        let all = if path.is_dir() {
+            for file in crate::files::list(path, &|_| true) {
+                tree.push((crate::files::below(&file, path), self.hashes.of(&file)?, file));
+            }
+            hash(tree.iter().flat_map(|(n, h, _)| [n.as_bytes(), h.as_bytes().as_slice()]))
+        } else { self.hashes.of(path)?.to_hex()[..32].to_string() };
         if let Some(v) = self.ver(out).filter(|v| v.all == all && Path::new(&v.snap).is_file() && self.dir.join("classes").join(&v.classes).is_file()) { return Ok(Some(v)); }
-        if path.is_dir() { for f in crate::files::list(path, &|n| n.ends_with(".class")) { classes.push(fs::read(&f).map_err(err(&f))?); } } else { let a = android(Archive::open(path))?; for e in a.entries.iter().filter(|e| e.name.ends_with(".class")) { classes.push(android(a.read(e))?); } }
         let mut text = String::new();
-        for b in &classes { let r = shape::refs(b)?; let _ = writeln!(text, "{}\t{}\t{}\t{}\t{}", r.name, shape::class(b)?.map_or("-".into(), |h| h.to_hex()[..16].to_string()), r.declared.join(","), r.mentioned.join(","), r.supers.join(",")); }
+        if path.is_dir() {
+            // A single source edit can leave thousands of Metro classes intact.
+            // Reuse their descriptions only by complete byte hash, in the same
+            // path order. Kotlin still snapshots the whole folder independently.
+            let keep = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
+                && out.strip_suffix(" kotlin") == Some(&self.app);
+            let mut old = if keep { std::mem::take(&mut *self.app_shapes.lock().unwrap()) } else { HashMap::new() };
+            let mut next = HashMap::new();
+            for (name, digest, file) in tree {
+                if !name.ends_with(".class") { continue; }
+                let line = if let Some(line) = old.remove(&digest) { line } else {
+                    let bytes = fs::read(&file).map_err(err(&file))?;
+                    if keep && blake3::hash(&bytes) != digest { return Err(format!("{} changed while reading classes", file.display())); }
+                    describe_class(&bytes)?
+                };
+                text.push_str(&line);
+                if keep && text.len() <= 16 << 20 { next.insert(digest, line); }
+            }
+            if keep { *self.app_shapes.lock().unwrap() = next; }
+        } else {
+            let a = android(Archive::open(path))?;
+            for e in a.entries.iter().filter(|e| e.name.ends_with(".class")) {
+                text.push_str(&describe_class(&android(a.read(e))?)?);
+            }
+        }
         let id = hash([&text]); let f = self.dir.join("classes").join(&id); if !f.is_file() { write(&f, text.as_bytes())?; }
         let mut m = Msg::step("snapshot"); m.0.extend(kotlin.0.iter().cloned()); let a = self.call(m.with("entry", s(path)).with("to", s(&self.dir.join("snapshots"))).with("members", "true"))?;
         let v = Ver { all, snap: a.msg.get("file").ok_or("the snapshot step gave no file")?.into(), classes: id }; self.saved.lock().unwrap().outs.insert(out.into(), v.clone()); Ok(Some(v))
@@ -284,6 +314,12 @@ impl Engine {
         for e in fs::read_dir(self.dir.join("classes")).into_iter().flatten().flatten() { if !cl.contains(e.file_name().to_string_lossy().as_ref()) { let _ = fs::remove_file(e.path()); } }
         self.classes.lock().unwrap().retain(|k, _| cl.contains(k.as_str()));
     }
+}
+
+fn describe_class(bytes: &[u8]) -> Res<String> {
+    let r = shape::refs(bytes)?;
+    let shape = shape::class(bytes)?.map_or("-".into(), |h| h.to_hex()[..16].to_string());
+    Ok(format!("{}\t{}\t{}\t{}\t{}\n", r.name, shape, r.declared.join(","), r.mentioned.join(","), r.supers.join(",")))
 }
 
 /// Megabytes of memory that this machine has.

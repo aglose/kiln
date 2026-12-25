@@ -9,6 +9,7 @@ mod gaps;
 mod files;
 mod lock;
 mod ksp;
+mod kotlin_history;
 mod lint;
 mod moving;
 mod symbols;
