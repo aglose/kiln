@@ -278,6 +278,7 @@ impl Compare<'_> {
         self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Kiln has no such second switch");
         self.line("BuildConfig", shown(&g["features"]["buildConfig"]).filter(|v| v == "true"), on(a.build_config.is_some()), "");
         self.line("aidl", shown(&g["features"]["aidl"]).filter(|v| v == "true"), on(self.m.features.aidl), "");
+        self.line("dataBinding", shown(&g["features"]["dataBinding"]).filter(|v| v == "true"), on(self.m.features.data_binding.is_some()), "");
         if self.m.kind == ModuleKind::AndroidTest {
             self.line("selfInstrumenting", shown(&g["selfInstrumenting"]).filter(|v| v == "true"), on(a.self_instrumenting), "");
             if let Some(target) = shown(&g["targetProjectPath"]) {

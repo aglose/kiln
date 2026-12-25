@@ -540,6 +540,7 @@ def describe = { p ->
       targetProjectPath: testMod ? attempt { a.targetProjectPath } : null,
       buildTools: attempt { a.buildToolsVersion }, resourcePrefix: attempt { a.resourcePrefix }, desugar: a.compileOptions.coreLibraryDesugaringEnabled,
       features: [compose: attempt { a.buildFeatures.compose }, buildConfig: attempt { a.buildFeatures.buildConfig }, resValues: attempt { a.buildFeatures.resValues }, viewBinding: attempt { a.buildFeatures.viewBinding }, dataBinding: attempt { a.buildFeatures.dataBinding }, aidl: attempt { a.buildFeatures.aidl }, renderScript: attempt { a.buildFeatures.renderScript }, prefab: attempt { a.buildFeatures.prefab }, mlModelBinding: attempt { a.buildFeatures.mlModelBinding }],
+      dataBindingForTests: attempt { a.dataBinding.enableForTests } == true,
       flavors: a.productFlavors.toList().sort { f -> (attempt { a.flavorDimensionList } ?: []).indexOf(f.dimension) }.collect { f -> [name: f.name, dimension: f.dimension,
         testApplicationId: attempt { f.testApplicationId }, testRunner: attempt { f.testInstrumentationRunner },
         runnerArguments: holders(attempt { f.testInstrumentationRunnerArguments }),
@@ -658,6 +659,8 @@ def describe = { p ->
       }
     }
     m.compile = classpath(p, "${v}CompileClasspath"); m.runtime = (app || testMod) ? classpath(p, "${v}RuntimeClasspath") : null
+    // The annotation processor of data binding reads what a library has at run time.
+    if (lib && attempt { a.buildFeatures.dataBinding } == true) m.bindingRuntime = classpath(p, "${v}RuntimeClasspath")
     // The order for the manifests, which is also that of resources, from strong to weak.
     // The tested app supplies some dependencies. Keep Gradle's complete
     // graphs here so import can also detect conflicts with the target.

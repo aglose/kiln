@@ -65,6 +65,13 @@ fn compose_mapping(p: &Project) -> bool {
         && p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.minify.is_some())))
 }
 
+/// Reads layouts for data binding as Android's plugin does. The annotation processor is not here: it is a dependency of the modules.
+const DATA_BINDING: &[&str] = &["androidx.databinding:databinding-compiler-common:{agp}", "androidx.databinding:databinding-common:{agp}", "com.android.databinding:baseLibrary:{agp}", "com.android.tools:annotations:{tools}", "com.google.code.gson:gson:2.11.0", "com.google.guava:guava:33.4.0-jre", "com.google.guava:failureaccess:1.0.2",
+    "com.googlecode.juniversalchardet:juniversalchardet:1.0.3", "com.squareup:javapoet:1.13.0", "commons-io:commons-io:2.16.1", "org.glassfish.jaxb:jaxb-runtime:2.3.2", "org.glassfish.jaxb:txw2:2.3.2", "com.sun.istack:istack-commons-runtime:3.0.8", "org.jvnet.staxex:stax-ex:1.8.1", "com.sun.xml.fastinfoset:FastInfoset:1.2.16", "jakarta.xml.bind:jakarta.xml.bind-api:2.3.2", "jakarta.activation:jakarta.activation-api:1.2.1",
+    "com.android.tools.build.jetifier:jetifier-core:1.0.0-beta10", "org.jetbrains.kotlin:kotlin-stdlib:2.2.10"];
+fn data_binding(p: &Project) -> bool { p.modules.iter().any(|m| m.features.data_binding.is_some()) }
+fn data_binding_parts(plugin: AndroidPlugin) -> Vec<String> { DATA_BINDING.iter().map(|n| versions(plugin).iter().fold(n.to_string(), |n, (k, v)| n.replace(k, v))).collect() }
+
 /// What the steps need besides the project's own libraries. `{kotlin}` and the like are replaced; a tool is only there if everything in its first line has a version.
 const TOOLS: &[(&str, &[&str])] = &[
     ("kotlin", &["org.jetbrains.kotlin:kotlin-build-tools-impl:{kotlin}", "org.jetbrains.kotlin:kotlin-compiler-embeddable:{kotlin}", "org.jetbrains.kotlin:kotlin-compiler-runner:{kotlin}", "org.jetbrains.kotlin:kotlin-daemon-client:{kotlin}", "org.jetbrains.kotlin:kotlin-daemon-embeddable:{kotlin}",
@@ -154,6 +161,7 @@ impl Lock {
         if users && compose_mapping(p) {
             want.push(("compose-mapping".into(), compose_mapping_parts(&p.kotlin_version)));
         }
+        if data_binding(p) { want.push(("databinding".into(), data_binding_parts(p.android_plugin))); }
         for (tool, parts) in TOOLS {
             if !has_android && matches!(*tool, "d8" | "manifest") { continue; }
             if *tool == "d8" {
@@ -215,7 +223,7 @@ impl Lock {
             if x["kind"] == "androidApplication" && (!x["compile"].is_array() || !x["runtime"].is_array()) {
                 out.push(format!("{path}: Gradle did not supply both compile and runtime class paths for {v}. Check that the variant is enabled"));
             }
-            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("processors", "processors"), ("apt", "apt"), ("desugarLib", "desugaring"),
+            for (theirs, ours) in [("compile", "compile"), ("runtime", "runtime"), ("bindingRuntime", "binding"), ("processors", "processors"), ("apt", "apt"), ("desugarLib", "desugaring"),
                 ("testCompile", "compile"), ("testRuntime", "runtime"), ("testProcessors", "processors"), ("testApt", "apt"),
                 ("testFixturesCompile", "compile"), ("testFixturesRuntime", "runtime"), ("testFixturesProcessors", "processors"), ("testFixturesApt", "apt"),
                 ("deviceCompile", "compile"), ("deviceRuntime", "runtime"), ("deviceApt", "apt")] {
@@ -289,6 +297,7 @@ fn whole(p: &Project) -> String {
     if !has_android { inputs.push("jvm-only".into()); }
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
     if compose_mapping(p) { inputs.push(format!("compose-mapping {:?}", compose_mapping_parts(&p.kotlin_version))); }
+    if data_binding(p) { inputs.push(format!("databinding {:?}", data_binding_parts(p.android_plugin))); }
     short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
@@ -305,7 +314,9 @@ fn declared(m: &Module) -> String {
     let locked_helpers: Vec<_> = m.testing.helpers.iter().filter(|h| !matches!(h, kiln_xdl::project::On::File(_))).collect();
     if !locked_helpers.is_empty() { l.push(format!("helpers {locked_helpers:?}")); }
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
-    let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc))); short(&l)
+    let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc)));
+    if f.data_binding.is_some() { l.push("dataBinding".into()); }
+    short(&l)
 }
 
 #[cfg(test)]
@@ -389,6 +400,24 @@ mod tests {
         let t = l.text(); assert!(t.contains("[runtime :app demoDebug prodDebug]"), "{t}"); let r = Lock::parse(&t).unwrap(); assert_eq!((r.text(), &r.lists, &r.libraries), (t, &l.lists, &l.libraries)); assert_eq!(r.apps().len(), 3); assert!(Lock::parse("nonsense here").unwrap_err().starts_with("kiln.lock:1: "));
     }
     #[test] fn tools_for_this_system() { let mut l = Lock::default(); l.lists.insert("tool aapt2".into(), ["linux", "osx"].map(|o| format!("a:b:1:{o}")).into()); l.lists.insert("tool y".into(), vec!["a:c:1".into()]); assert_eq!(l.parts("aapt2").count(), 1); assert_eq!(l.parts("y").count(), 1); }
+
+    #[test]
+    fn the_library_of_data_binding_is_a_tool_only_where_it_is_used() {
+        let d = std::env::temp_dir().join(format!("kiln-lock-binding-{}", crate::files::unique()));
+        let load = |feature: &str| {
+            crate::files::write(&d.join("kiln.xdl"), b"project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n").unwrap();
+            crate::files::write(&d.join("lib/kiln.xdl"), format!("androidLibrary {{\n  namespace \"a.lib\"\n  compileSdk 36\n  minSdk 24\n  {feature}\n}}\n").as_bytes()).unwrap();
+            kiln_xdl::load(&d, &[]).unwrap()
+        };
+        let (none, view, data) = (load(""), load("viewBinding {}"), load("dataBinding {}")); crate::files::remove(&d).unwrap();
+        assert!(!data_binding(&none) && !data_binding(&view) && data_binding(&data));
+        // A project without it keeps its lock.
+        assert_eq!(whole(&none), whole(&view)); assert_ne!(whole(&none), whole(&data));
+        let of = |p: &Project| declared(&p.modules.iter().find(|m| m.path == ":lib").unwrap().clone()); assert_ne!(of(&none), of(&data));
+        let parts = data_binding_parts(data.android_plugin);
+        assert_eq!(parts[0], format!("androidx.databinding:databinding-compiler-common:{}", data.android_plugin.version()));
+        assert!(parts.iter().all(|p| !p.contains('{') && p.split(':').count() == 3), "{parts:?}");
+    }
 
     #[test]
     fn compose_mapping_supports_library_only_compose_and_multiple_kotlin_versions() {

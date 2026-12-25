@@ -54,7 +54,7 @@ impl Engine {
     pub fn resources(&self, m: &Module) -> Res {
         let step = format!("{} resources", m.path); let at = self.at(&m.path); let a = self.a(m)?; let mut dirs = self.folders(m, "res"); dirs.extend(self.generated_res(m)?); let (jar, txt) = (at.join("R.jar"), at.join("R.txt"));
         let crunch = self.v.build_type != "debug"; // As in Gradle: it goes by the name.
-        let sets: Vec<Vec<ResFile>> = dirs.iter().map(|d| android(list_res(d))).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
+        let sets: Vec<Vec<ResFile>> = dirs.iter().enumerate().map(|(i, d)| { let mut l = android(list_res(d))?; self.use_stripped(m, i, &mut l); Ok(l) }).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
         let mut r = Rec { key: hash([a.namespace.clone(), self.tool_sum("aapt2"), crunch.to_string()].into_iter().chain(dirs.iter().map(|d| s(d)))), files, ..Default::default() }; let old = self.rec(&step).filter(|o| o.key == r.key && jar.is_file());
         if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
         let why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; let flat = at.join("res"); let mut parsed = vec![]; let mut jobs = vec![]; let mut want = BTreeSet::new();
@@ -63,7 +63,7 @@ impl Engine {
             for f in set { let out = to.join(f.flat_name()); let p = s(&f.path); if old.as_ref().is_none_or(|o| o.files.get(&p) != r.files.get(&p)) || !out.is_file() { jobs.push((f.clone(), to.clone())); } r.gives.push(s(&out)); want.insert(out); }
         }
         for f in list(&flat, &|_| true) { if !want.contains(&f) { remove(&f)?; } }
-        if !jobs.is_empty() { android(self.aapt()?.compile_all(&jobs, crunch))?; }
+        if !jobs.is_empty() { android(self.aapt()?.compile_all(&jobs, crunch)).map_err(|e| self.name_layouts(m, e))?; }
         let table = Table::of_files(&parsed); put(&txt, table.to_text().as_bytes())?; put(&jar, &android(rclass::compile_jar(&a.namespace, &table, false))?)?; self.tables.lock().unwrap().insert(m.path.clone(), Arc::new(table));
         self.look(&format!("{} R.jar", m.path), &jar, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
@@ -224,7 +224,7 @@ impl Engine {
         k.push(final_fields.to_string());
         let mut made: Vec<&Path> = vec![&ap, &txt, &jar]; made.extend(rules.as_deref());
         self.keyed(&step, hash(k), &made, || {
-            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None }; let done = android(self.aapt()?.link(&l))?; self.notes.lock().unwrap().extend(done.warnings);
+            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None }; let done = android(self.aapt()?.link(&l)).map_err(|e| mods.iter().fold(self.name_layouts(m, e), |e, x| self.name_layouts(x, e)))?; self.notes.lock().unwrap().extend(done.warnings);
             let all = android(Table::read(&txt))?; let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
             put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, final_fields))?)?; Ok(vec![])
         })?; Ok(())
@@ -582,7 +582,17 @@ impl Engine {
         let mut res_dirs = self.folders(m, "res");
         let gen_res = at.join("generated-res/resValues");
         if gen_res.is_dir() { res_dirs.push(gen_res); }
-        let res = collect_tree(&res_dirs, &mut k)?;
+        let mut res = BTreeMap::new();
+        for (i, d) in res_dirs.iter().enumerate() {
+            res.extend(collect_tree(&[d.clone()], &mut k)?);
+            // Android's plugin publishes layouts without data binding, and says beside them what was in there.
+            if self.data_binding(m).is_some() { res.extend(collect_tree(&[at.join("layouts/res").join(i.to_string())], &mut k)?); }
+        }
+        let (mut data_binding, mut data_binding_log) = (BTreeMap::new(), BTreeMap::new());
+        if self.data_binding(m).is_some() {
+            data_binding = collect_tree(&[at.join("binding-out")], &mut k)?;
+            data_binding_log = collect_tree(&[at.join("binding-log")], &mut k)?;
+        }
 
         let mut asset_dirs = self.folders(m, "assets");
         if let Some(gen_assets) = self.generated_asset_dir(m)? { asset_dirs.push(gen_assets); }
@@ -660,6 +670,8 @@ impl Engine {
                 baseline_prof,
                 metadata: Some(metadata.into_bytes()),
                 libs: BTreeMap::new(),
+                data_binding,
+                data_binding_log,
             };
             let bytes = android(kiln_android::aar::pack_aar(&spec))?;
             put(&out, &bytes)?;

@@ -755,6 +755,18 @@ extension ViewBinding with Feature for Android {
   }
 }
 
+/// Layouts with `<layout>`: variables, and expressions such as `@{user.name}`.
+extension DataBinding with Feature for Android {
+  dataBinding {
+    /// The version of the libraries and the annotation processor in `androidx.databinding`.
+    version: Version?
+    /// Add `databinding-runtime` and `databinding-adapters`, the binding adapters for Android's own views.
+    addDefaultAdapters: Bool = true
+    /// Add `databinding-ktx`, the parts for Kotlin.
+    addKtx: Bool = true
+  }
+}
+
 /// Android Interface Definition Language (`*.aidl` in `src/<set>/aidl`).
 extension Aidl with Feature for Android {
   aidl {

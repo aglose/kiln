@@ -419,6 +419,17 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
     Some(Err(format!("dependencies for '{configuration}' alone: Kiln has them per flavor or per build type")))
 }
 
+/// Which of the libraries that Android's plugin adds for data binding this is, if it is one.
+fn binding_part<'a>(kind: &str, configuration: &str, library: &'a str) -> Option<&'a str> {
+    let part = library.strip_prefix("androidx.databinding:")?.split(':').next()?;
+    let ours = match part {
+        "databinding-common" | "databinding-runtime" | "databinding-adapters" | "databinding-ktx" => configuration == "api",
+        "databinding-compiler" => configuration == "annotationProcessor" || kind == "androidLibrary" && matches!(configuration, "androidTestAnnotationProcessor" | "testAnnotationProcessor"),
+        _ => false,
+    };
+    ours.then_some(part)
+}
+
 /// Configurations that belong to Gradle or a plugin, not to the build file.
 pub(crate) fn internal(configuration: &str) -> bool {
     let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools", "dokka", "sortDependencies"];
@@ -648,14 +659,11 @@ impl Names<'_> {
         let default_module = if path == ":" { Some(self.project_name) } else { path.rsplit(':').next() };
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != default_module).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
-        for x in ["dataBinding"] {
-            if a["features"][x] == true {
-                note(format!("Kiln does not have the build feature {x} yet"));
-            }
-        }
-
         if a["features"]["viewBinding"] == true {
             features.insert("viewBinding");
+        }
+        if a["features"]["dataBinding"] == true {
+            features.insert("dataBinding");
         }
         if a["features"]["aidl"] == true {
             features.insert("aidl");
@@ -945,6 +953,12 @@ impl Names<'_> {
                     if v != crate::project::ANDROID_PLUGIN {
                         late.push(Fact::one("viewBinding.version", quote(v)));
                     }
+                } else if let Some(part) = binding_part(&kind, c, &lib).filter(|_| features.contains("dataBinding")) {
+                    let v = lib.rsplit(':').next().unwrap_or_default();
+                    // The compiler has the version of the setting. The other libraries can only have the same one.
+                    if part == "databinding-compiler" && v != crate::project::ANDROID_PLUGIN && !late.iter().any(|f| f.path == "dataBinding.version") {
+                        late.push(Fact::one("dataBinding.version", quote(v)));
+                    }
                 } else if lib == format!("org.jetbrains.kotlin:kotlin-stdlib:{kotlin}") && c == "api" {
                     // Its Gradle plugin adds it, and so does Kiln.
                 } else if m["testFixtures"] == true && d["module"].as_str() == Some(path.as_str())
@@ -971,6 +985,15 @@ impl Names<'_> {
             if let Some(target) = text(a, "targetProjectPath") {
                 if !self.dirs.contains_key(target.as_str()) { return Err(format!("{path}, targetProjectPath: no module {target}")); }
                 f.push(Fact::one("app", if target == ":" { ":projects".into() } else { format!(":projects{}", target.replace(':', ".")) }));
+            }
+        }
+
+        if features.contains("dataBinding") {
+            let has = |part: &str| list(&m["declared"], "api").any(|d| text(d, "lib").is_some_and(|l| l.starts_with(&format!("androidx.databinding:{part}:"))));
+            for (part, setting) in [("databinding-adapters", "addDefaultAdapters"), ("databinding-ktx", "addKtx")] {
+                if !has(part) {
+                    late.push(Fact::one(format!("dataBinding.{setting}"), "false"));
+                }
             }
         }
 

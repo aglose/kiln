@@ -197,6 +197,10 @@ pub struct AarSpec {
     pub baseline_prof: Option<Vec<u8>>,
     pub metadata: Option<Vec<u8>>,
     pub libs: BTreeMap<String, Vec<u8>>,
+    /// What a library with data binding tells those who use it, for the annotation processor.
+    pub data_binding: BTreeMap<String, Vec<u8>>,
+    /// Its layouts that have a class.
+    pub data_binding_log: BTreeMap<String, Vec<u8>>,
 }
 
 /// Packages a deterministic Android library `.aar` archive that round-trips cleanly through [`unpack`].
@@ -226,6 +230,8 @@ pub fn pack_aar(spec: &AarSpec) -> Result<Vec<u8>> {
         ("jni/", &spec.jni),
         ("aidl/", &spec.aidl),
         ("libs/", &spec.libs),
+        ("data-binding/", &spec.data_binding),
+        ("data-binding-base-class-log/", &spec.data_binding_log),
     ] {
         for (rel, data) in map {
             entries.insert(format!("{prefix}{rel}"), data.clone());
@@ -260,6 +266,9 @@ mod tests {
         spec.jni.insert("arm64-v8a/libnative.so".into(), b"ELF".to_vec());
         spec.aidl.insert("com/example/ISvc.aidl".into(), b"interface ISvc {}".to_vec());
 
+        spec.data_binding.insert("com.example.lib-br.bin".into(), b"numbers".to_vec());
+        spec.data_binding_log.insert("com.example.lib-binding_classes.json".into(), b"classes".to_vec());
+
         let aar1 = pack_aar(&spec).unwrap();
         let aar2 = pack_aar(&spec).unwrap();
         assert_eq!(aar1, aar2);
@@ -269,6 +278,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let aar_path = dir.join("lib-1.0.0.aar");
         std::fs::write(&aar_path, &aar1).unwrap();
+        let zip = Archive::open(&aar_path).unwrap();
+        assert_eq!(zip.read_name("data-binding/com.example.lib-br.bin").unwrap().unwrap(), b"numbers");
+        assert_eq!(zip.read_name("data-binding-base-class-log/com.example.lib-binding_classes.json").unwrap().unwrap(), b"classes");
         let unpacked = unpack(&aar_path, &dir.join("unpacked")).unwrap();
         assert_eq!(unpacked.package, "com.example.lib");
         assert_eq!(unpacked.jars.len(), 1);

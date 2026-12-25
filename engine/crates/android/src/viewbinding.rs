@@ -11,7 +11,7 @@ const TOOLS: &str = "http://schemas.android.com/tools";
 
 /// Where the classes of layouts and the ids come from that this module does not have itself.
 pub trait Others {
-    /// The package of the module or library that has a binding class for this layout.
+    /// The full name of the binding class that another module or a library has for this layout.
     fn layout(&self, name: &str) -> Result<Option<String>>;
     /// The package whose class R has this id, if it is not the module's own.
     fn id(&self, name: &str) -> Result<Option<String>>;
@@ -67,6 +67,11 @@ fn qualify(name: &str) -> String {
         n if n.contains('.') => n.into(),
         n => format!("android.widget.{n}"),
     }
+}
+
+/// The class for a layout of the module with this namespace.
+pub fn full_name(namespace: &str, layout: &str) -> String {
+    format!("{namespace}.databinding.{}", class_name(layout))
 }
 
 /// `activity_main` as `ActivityMainBinding`.
@@ -195,9 +200,9 @@ fn read(path: &Path, folder: &str, own: &HashSet<&str>, package: &str, others: &
                 return Err(Error::line(path, line(n), "<include> cannot have tools:viewBindingType"));
             }
             let layout = n.attribute("layout").and_then(|l| l.strip_prefix("@layout/")).ok_or_else(|| Error::line(path, line(n), "<include> needs layout=\"@layout/name\""))?;
-            let from = if own.contains(layout) { Some(package.to_string()) } else { others.layout(layout)? };
-            if let Some(p) = from {
-                (binder, of) = (true, format!("{p}.databinding.{}", class_name(layout)));
+            let from = if own.contains(layout) { Some(full_name(package, layout)) } else { others.layout(layout)? };
+            if let Some(c) = from {
+                (binder, of) = (true, c);
             }
         }
         targets.push(Target { id: id.into(), class: of, binder, line: line(n) });
@@ -631,7 +636,7 @@ mod tests {
     struct None_;
     impl Others for None_ {
         fn layout(&self, name: &str) -> Result<Option<String>> {
-            Ok((name == "bar").then(|| "a.lib".to_string()))
+            Ok((name == "bar").then(|| "a.lib.databinding.BarBinding".to_string()).or_else(|| (name == "own_name").then(|| "a.other.Custom".to_string())))
         }
         fn id(&self, _: &str) -> Result<Option<String>> {
             Ok(None)
@@ -649,8 +654,8 @@ mod tests {
             p
         };
         const N: &str = "xmlns:android=\"http://schemas.android.com/apk/res/android\" xmlns:tools=\"http://schemas.android.com/tools\"";
-        let both = file("layout", "row_item.xml", &format!("<LinearLayout {N}><TextView android:id=\"@+id/user_name\"/><include android:id=\"@+id/top\" layout=\"@layout/bar\"/><Button android:id=\"@+id/ok\"/></LinearLayout>"));
-        let land = file("layout-land", "row_item.xml", &format!("<LinearLayout {N}><TextView android:id=\"@+id/user_name\"/><include android:id=\"@+id/top\" layout=\"@layout/bar\"/></LinearLayout>"));
+        let both = file("layout", "row_item.xml", &format!("<LinearLayout {N}><TextView android:id=\"@+id/user_name\"/><include android:id=\"@+id/top\" layout=\"@layout/bar\"/><include android:id=\"@+id/own\" layout=\"@layout/own_name\"/><Button android:id=\"@+id/ok\"/></LinearLayout>"));
+        let land = file("layout-land", "row_item.xml", &format!("<LinearLayout {N}><TextView android:id=\"@+id/user_name\"/><include android:id=\"@+id/top\" layout=\"@layout/bar\"/><include android:id=\"@+id/own\" layout=\"@layout/own_name\"/></LinearLayout>"));
         let no = file("layout", "none.xml", &format!("<View {N} tools:viewBindingIgnore=\"true\"/>"));
         let made = generate("a.b", &[("layout", &both), ("layout-land", &land), ("layout", &no)], &None_).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
@@ -659,6 +664,8 @@ mod tests {
         assert!(path.ends_with("a/b/databinding/RowItemBinding.java"), "{path}");
         assert!(text.contains("public final TextView userName;"), "{text}");
         assert!(text.contains("import a.lib.databinding.BarBinding;") && text.contains("public final BarBinding top;"), "{text}");
+        // With `<data class="...">` the class has a name and a package of its own.
+        assert!(text.contains("import a.other.Custom;") && text.contains("public final Custom own;"), "{text}");
         // The button is missing in one of the two.
         assert!(text.contains("@Nullable\n  public final Button ok;"), "{text}");
     }
