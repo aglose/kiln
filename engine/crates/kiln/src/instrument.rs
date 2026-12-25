@@ -32,6 +32,10 @@ pub fn runner(m: &Module) -> Res<&str> {
     Ok(name)
 }
 
+fn is_orchestrator(l: &kiln_xdl::catalog::Library) -> bool {
+    l.group == "androidx.test" && l.name == "orchestrator"
+}
+
 fn valid_name(name: &str) -> bool {
     name.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')))
 }
@@ -313,19 +317,25 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     };
     runner(&test_mod)?;
 
-    // Validate project helper declarations early before locking or building.
+    // Validate project helper declarations and refuse Android Test Orchestrator before locking or building.
     let mut project_helper_variants: BTreeMap<String, Variant> = BTreeMap::new();
     for helper in &declared_helpers {
-        if let On::Module(h) = helper {
-            if h == &name || tested_standalone.as_ref().is_some_and(|(a, _, _)| a == h) {
-                return Err(format!("helper module {h} conflicts with the target or test module"));
+        match helper {
+            On::Library(l) if is_orchestrator(l) => {
+                return Err("device-test does not support Android Test Orchestrator (androidx.test:orchestrator). Use Gradle for Orchestrator-managed device tests".into());
             }
-            let hm = p.module(h).ok_or_else(|| format!("unknown helper module {h}"))?;
-            if hm.kind != ModuleKind::AndroidApplication {
-                return Err(format!("helper module {h} must be an androidApplication"));
+            On::Module(h) => {
+                if h == &name || tested_standalone.as_ref().is_some_and(|(a, _, _)| a == h) {
+                    return Err(format!("helper module {h} conflicts with the target or test module"));
+                }
+                let hm = p.module(h).ok_or_else(|| format!("unknown helper module {h}"))?;
+                if hm.kind != ModuleKind::AndroidApplication {
+                    return Err(format!("helper module {h} must be an androidApplication"));
+                }
+                let hv = select_variant(&p, &name, &variant, hm)?;
+                project_helper_variants.entry(h.clone()).or_insert(hv);
             }
-            let hv = select_variant(&p, &name, &variant, hm)?;
-            project_helper_variants.entry(h.clone()).or_insert(hv);
+            _ => {}
         }
     }
 
@@ -454,6 +464,9 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     // Resolve Maven helper APK files from the lock after fetch has ensured they are on disk.
     let mut maven_helper_apks = vec![];
     for coord in e.lock.list(&key("helpers", &test_path, &e.v.name)) {
+        if coord.starts_with("androidx.test:orchestrator:") {
+            return Err("device-test does not support Android Test Orchestrator (androidx.test:orchestrator). Use Gradle for Orchestrator-managed device tests".into());
+        }
         let files = e.lock.files(coord, &store)?;
         if files.is_empty() || !files.iter().all(|f| f.extension().is_some_and(|ext| ext == "apk") && f.is_file()) {
             return Err(format!("helper dependency {coord} did not resolve to an .apk file"));
@@ -693,6 +706,14 @@ mod checks {
     fn only_component_names_reach_the_device_shell() {
         assert!(valid_name("p.Suite$Nested"));
         for bad in ["", "a.b'", "a..b", "a/b", "a b", "a\nb", "a;echo"] { assert!(!valid_name(bad)); }
+    }
+
+    #[test]
+    fn orchestrator_helper_is_identified_separately_from_regular_maven_helpers() {
+        let orch = kiln_xdl::catalog::Library::parse("androidx.test:orchestrator:1.5.0").unwrap();
+        let services = kiln_xdl::catalog::Library::parse("androidx.test.services:test-services:1.5.0").unwrap();
+        assert!(is_orchestrator(&orch));
+        assert!(!is_orchestrator(&services));
     }
 
     #[test]

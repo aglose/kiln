@@ -188,6 +188,12 @@ class HelperCheckTest {
         app_xdl = proj / "app/kiln.xdl"
         base_app_xdl = app_xdl.read_text()
 
+        # Android Test Orchestrator must remain refused so tests cannot silently run without isolation.
+        app_xdl.write_text(base_app_xdl.replace("androidApplication {", """androidApplication {
+  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["androidx.test:orchestrator:1.5.0"] } }
+  testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
+        reject_in("Android Test Orchestrator", ":app", "--assemble-only")
+
         # Non-APK Maven helper must be rejected strictly.
         app_xdl.write_text(base_app_xdl.replace("androidApplication {", """androidApplication {
   testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["kiln.fixture:not-apk:1.0"] } }
