@@ -90,7 +90,7 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<&'stat
     for x in model["modules"].as_array().into_iter().flatten() {
         let path = x["path"].as_str().unwrap_or(""); for u in unknown_plugins(x) { plugins.entry(u).or_default().push(path); }
         let Some(m) = p.module(path) else { if x["kind"] != "none" { out.push(format!("{path}: module is missing from the build files")); } continue };
-        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); module(x, m, p, root, &mut l); out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
+        let mut l = vec![]; settings(x, m, p, root, &mut jars, &mut l); module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l); out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
         if let Some(v) = x["agp"].as_str().filter(|v| *v != plugin && m.kind == ModuleKind::AndroidApplication) {
             out.push(format!("Kiln follows version {plugin} of the Android plugin, and the project uses {v}"));
@@ -121,7 +121,8 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
         || generated_asset_dir_covered(x, m, d)
 }
 
-fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
+/// `user_home` is the Java `user.home` that Gradle reported. It may differ from `$HOME`.
+fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Path>, out: &mut Vec<String>) {
     let (a, e) = (&x["android"], &x["effective"]);
     // Folders with sources in places Kiln does not look at.
     let base = Path::new(root).join(&m.dir);
@@ -208,7 +209,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
                 Some(s) => o.text(&s.store_file).ok().map(|s| files::plain(&base.join(s))).as_deref() == Some(actual.as_path()),
                 None if key == Some("debug") => match &k.debug_keystore {
                     Some(file) if a["standardDebugCredentials"] == true => files::plain(&base.join(file)) == actual,
-                    None if a["standardDebugCredentials"] != false => kiln_android::sign::is_default_debug_keystore(&actual),
+                    None if a["standardDebugCredentials"] != false => kiln_android::sign::is_default_debug_keystore(&actual, user_home),
                     _ => false,
                 },
                 None => false,
@@ -662,13 +663,16 @@ mod tests {
     /// A small application as Gradle and the build file have it, with one thing changed in Gradle at a time.
     fn gaps(change: &str) -> Vec<String> { gaps_with(change, "") }
 
-    fn gaps_with(change: &str, extra: &str) -> Vec<String> {
+    fn gaps_with(change: &str, extra: &str) -> Vec<String> { gaps_full(change, extra, "{}") }
+
+    /// `top` is merged into the model itself, such as `{"userHome":"..."}`.
+    fn gaps_full(change: &str, extra: &str, top: &str) -> Vec<String> {
         let d = std::env::temp_dir().join(format!("kiln-gaps-{}", crate::files::unique())); let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
         w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n"); w("app/kiln.xdl", &format!("androidApplication {{\n  {extra}\n  applicationId \"a.b\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.b\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}}\n")); w("shared/res/values/a.xml", "<resources/>");
         let mut m: Value = serde_json::from_str(r#"{"modules":[{"path":":app","variant":"debug","agp":"9.3.2","plugins":[],"declared":{},"android":{"features":{},"sourceSets":{}},"effective":{"applicationId":"a.b","versionCode":1,"versionName":"1","minSdk":24,"sets":["main","debug"],"signing":{}}}]}"#).unwrap(); m["root"] = d.to_str().unwrap().into();
         m["modules"][0]["effective"]["signing"]["file"] = kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap().into();
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
-        merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
+        merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); merge(&mut m, serde_json::from_str(&top.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
     }
     #[test]
     fn debug_credentials_and_file_must_both_agree() {
@@ -692,6 +696,27 @@ mod tests {
                 assert!(gaps(&xdg_model.replace("true", "false"))[0].contains("signs with"));
             }
         }
+    }
+
+    #[test]
+    fn java_user_home_debug_keystore_matches_when_home_differs() {
+        // duckduckgo_release.py points HOME at an empty folder, while Java's user.home (and so
+        // `${user.home}/.android/debug.keystore` in a build script) stays the real home.
+        let has_override = ["ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR"]
+            .iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+        if has_override { return; }
+        let user_home = std::env::temp_dir().join(format!("kiln-user-home-{}", crate::files::unique()));
+        let file = user_home.join(".android/debug.keystore");
+        let model = format!(r#"{{"android":{{"standardDebugCredentials":true}},"effective":{{"signing":{{"file":"{}","alias":"AndroidDebugKey"}}}}}}"#, file.display());
+        let top = format!(r#"{{"userHome":"{}"}}"#, user_home.display());
+        assert!(gaps_full(&model, "", &top).is_empty(), "{:?}", gaps_full(&model, "", &top));
+        // Without the reported user.home, or with nonstandard credentials, it is still a gap.
+        assert!(gaps(&model)[0].contains("signs with"));
+        assert!(gaps_full(&model.replace("true", "false"), "", &top)[0].contains("signs with"));
+        // A keystore inside the project never counts as the default, even when user.home is the project.
+        let local = r#"{"android":{"standardDebugCredentials":true},"effective":{"signing":{"file":"ROOT/app/debug.keystore","alias":"AndroidDebugKey"}}}"#;
+        assert!(gaps_full(local, "", &top)[0].contains("signs with"));
+        assert!(gaps_full(local, "", r#"{"userHome":"ROOT"}"#)[0].contains("signs with"));
     }
     #[test]
     fn unreadable_build_config_inputs_never_match_an_empty_string() {

@@ -299,7 +299,7 @@ fn default_debug_keystore_with(env: impl Fn(&str) -> Option<PathBuf>) -> Result<
     Ok(home.join(".android/debug.keystore"))
 }
 
-fn default_debug_keystores_with(env: impl Fn(&str) -> Option<PathBuf>) -> Vec<PathBuf> {
+fn default_debug_keystores_with(env: impl Fn(&str) -> Option<PathBuf>, user_home: Option<&Path>) -> Vec<PathBuf> {
     if let Some(dir) = env("ANDROID_USER_HOME") {
         return vec![dir.join("debug.keystore")];
     }
@@ -309,6 +309,11 @@ fn default_debug_keystores_with(env: impl Fn(&str) -> Option<PathBuf>) -> Vec<Pa
     let mut out = vec![];
     if let Some(xdg) = env("XDG_CONFIG_HOME") {
         out.push(xdg.join(".android/debug.keystore"));
+    }
+    // AGP consults Java's `user.home` before `$HOME`. On Linux `user.home` comes from the
+    // password database, so it can differ from `$HOME` when a script changes the latter.
+    if let Some(home) = user_home.filter(|h| h.is_absolute()) {
+        out.push(home.join(".android/debug.keystore"));
     }
     if let Some(home) = env("HOME") {
         out.push(home.join(".config/.android/debug.keystore"));
@@ -324,15 +329,16 @@ pub fn default_debug_keystore() -> Result<PathBuf> {
 }
 
 /// Whether `path` is one of Android's standard user-level default debug keystore locations
-/// (including AGP's XDG fallback `$XDG_CONFIG_HOME/.android/debug.keystore` and `$HOME/.config/.android/debug.keystore`).
+/// (including AGP's XDG fallback `$XDG_CONFIG_HOME/.android/debug.keystore`, `$HOME/.config/.android/debug.keystore`,
+/// and `<user_home>/.android/debug.keystore` for the Java `user.home` that Gradle reported).
 /// Never matches a project-local keystore.
-pub fn is_default_debug_keystore(path: &Path) -> bool {
-    is_default_debug_keystore_with(path, |n| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from))
+pub fn is_default_debug_keystore(path: &Path, user_home: Option<&Path>) -> bool {
+    is_default_debug_keystore_with(path, |n| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from), user_home)
 }
 
-fn is_default_debug_keystore_with(path: &Path, env: impl Fn(&str) -> Option<PathBuf>) -> bool {
+fn is_default_debug_keystore_with(path: &Path, env: impl Fn(&str) -> Option<PathBuf>, user_home: Option<&Path>) -> bool {
     let target = clean_path(path);
-    default_debug_keystores_with(env).into_iter().any(|c| clean_path(&c) == target)
+    default_debug_keystores_with(env, user_home).into_iter().any(|c| clean_path(&c) == target)
 }
 
 /// Opens the debug keystore and creates it when it is missing, like Android's build: password `android`,
@@ -439,10 +445,21 @@ mod tests {
         // while is_default_debug_keystore recognizes both $HOME/.android and $HOME/.config/.android.
         let basic = env_map(&[("HOME", home.clone()), ("XDG_CONFIG_HOME", xdg.clone())]);
         assert_eq!(default_debug_keystore_with(&basic).unwrap(), home.join(".android/debug.keystore"));
-        assert!(is_default_debug_keystore_with(&home.join(".android/debug.keystore"), &basic));
-        assert!(is_default_debug_keystore_with(&home.join(".config/.android/debug.keystore"), &basic));
-        assert!(!is_default_debug_keystore_with(&root.join("project/team/.android/debug.keystore"), &basic));
-        assert!(!is_default_debug_keystore_with(&root.join("project/app/debug.keystore"), &basic));
+        assert!(is_default_debug_keystore_with(&home.join(".android/debug.keystore"), &basic, None));
+        assert!(is_default_debug_keystore_with(&home.join(".config/.android/debug.keystore"), &basic, None));
+        assert!(!is_default_debug_keystore_with(&root.join("project/team/.android/debug.keystore"), &basic, None));
+        assert!(!is_default_debug_keystore_with(&root.join("project/app/debug.keystore"), &basic, None));
+
+        // A script may point HOME at an empty folder while Java's user.home (from the password
+        // database) stays the real home. Gradle then signs with <user.home>/.android/debug.keystore.
+        let empty = root.join("tmp/empty");
+        let moved = env_map(&[("HOME", empty.clone()), ("XDG_CONFIG_HOME", xdg.clone())]);
+        let real = home.join(".android/debug.keystore");
+        assert!(!is_default_debug_keystore_with(&real, &moved, None));
+        assert!(is_default_debug_keystore_with(&real, &moved, Some(&home)));
+        assert!(!is_default_debug_keystore_with(&root.join("project/app/debug.keystore"), &moved, Some(&home)));
+        assert!(!is_default_debug_keystore_with(&home.join("project/.android/debug.keystore"), &moved, Some(&home)));
+        assert!(!is_default_debug_keystore_with(&real, &moved, Some(Path::new("relative/home"))));
 
         // When $XDG_CONFIG_HOME/.android/avd contains a regular file (as on GitHub Actions Ubuntu runners),
         // default_debug_keystore matches AGP's AbstractAndroidLocations and selects $XDG_CONFIG_HOME/.android/debug.keystore.
@@ -453,7 +470,7 @@ mod tests {
 
         // Custom XDG_CONFIG_HOME outside $HOME is also recognized.
         let custom = env_map(&[("HOME", home.clone()), ("XDG_CONFIG_HOME", custom_xdg.clone())]);
-        assert!(is_default_debug_keystore_with(&custom_xdg.join(".android/debug.keystore"), &custom));
+        assert!(is_default_debug_keystore_with(&custom_xdg.join(".android/debug.keystore"), &custom, None));
         let ks = custom_xdg.join(".android/debug.keystore");
         std::fs::create_dir_all(ks.parent().unwrap()).unwrap();
         std::fs::write(&ks, b"").unwrap();
@@ -463,8 +480,10 @@ mod tests {
         let override_dir = root.join("explicit-android");
         let explicit = env_map(&[("HOME", home.clone()), ("XDG_CONFIG_HOME", xdg.clone()), ("ANDROID_USER_HOME", override_dir.clone())]);
         assert_eq!(default_debug_keystore_with(&explicit).unwrap(), override_dir.join("debug.keystore"));
-        assert!(is_default_debug_keystore_with(&override_dir.join("debug.keystore"), &explicit));
-        assert!(!is_default_debug_keystore_with(&home.join(".config/.android/debug.keystore"), &explicit));
+        assert!(is_default_debug_keystore_with(&override_dir.join("debug.keystore"), &explicit, Some(&home)));
+        assert!(!is_default_debug_keystore_with(&home.join(".config/.android/debug.keystore"), &explicit, None));
+        // An explicit override also wins over the reported user.home, as in AGP.
+        assert!(!is_default_debug_keystore_with(&home.join(".android/debug.keystore"), &explicit, Some(&home)));
 
         let _ = std::fs::remove_dir_all(&root);
     }
