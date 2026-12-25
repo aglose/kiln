@@ -1,7 +1,7 @@
 //! From sources to class files: generated sources, KSP, Kotlin, Java, and Hilt's component.
-use crate::{engine::{android, hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove, stamp_of}, reach, shape, worker::Msg};
+use crate::{engine::{android, hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove}, ksp, reach, worker::Msg};
 use kiln_android::{generated, symbols::Table, viewbinding};
-use kiln_xdl::project::{upper, Metro, Bucket, ConstantValue, Module, ModuleKind, On, Project, Scope, Variant};
+use kiln_xdl::project::{upper, Metro, ConstantValue, Module, ModuleKind, Project, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, time::Instant};
 
 /// Marker classes of Hilt. A change of one of them can add to the component or take away from it.
@@ -114,7 +114,7 @@ impl Engine {
         }
         // What a feature made that the module no longer has must not be compiled any more.
         for f in list(&at.join("java"), &|_| true) { if Some(&f) != own.as_ref() { remove(&f)?; } }
-        let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !self.has_ksp(m) { gone.push(("ksp", self.at(&m.path).join("ksp"))); }
+        let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !self.has_ksp(m) { gone.extend(["ksp", "ksp-previous", "ksp-saving"].map(|d| ("ksp", self.at(&m.path).join(d)))); }
         if m.features.hilt.is_none() && (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
@@ -182,8 +182,7 @@ impl Engine {
     pub fn ksp(&self, m: &Module) -> Res {
         let step = format!("{} ksp", m.path); let at = self.at(&m.path); let out = at.join("ksp"); let g = at.join("generated");
         let c = self.class_path(m, "compile")?; let mut src = self.written(m); src.extend(list(&g, &|n| n.ends_with(".kt") || n.ends_with(".java")));
-        // Of a Kotlin file only what a generator can see; of Java everything.
-        let mut files = self.hashed(&src, |f| if f.extension().is_some_and(|e| e == "kt") { if let Some(t) = stamp_of(f) { self.hashes.touch(f, t); } Ok(shape::kotlin(&fs::read(f).map_err(err(f))?).to_hex()[..32].to_string()) } else { self.content(f) })?;
+        let mut files = self.hashed(&src, |f| self.content(f))?;
         let version = self.p.kotlin_version.rsplit_once('.').map_or(self.p.kotlin_version.as_str(), |v| v.0); let dir = self.p.root.join(&m.dir); let mut q = Msg::step("ksp"); let mut schemas = None;
         for f in src.iter().filter(|f| f.extension().is_some_and(|e| e == "kt")) { q = q.with("source", s(f)); }
         let roots: Vec<PathBuf> = ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).chain([g.join("java"), g.join("binding"), g.join("proto-java")].into_iter().filter(|d| d.is_dir())).collect();
@@ -196,29 +195,66 @@ impl Engine {
         for (a, b) in &o { q = q.with("option", format!("{a}={b}")); }
         if m.android.is_none() { q = q.with("jdk", s(&self.java)); }
         q = q.with("out", s(&out)).with("cache", s(&at.join("ksp-cache"))).with("project", s(&dir)).with("module", &name(m)).with("language", version).with("api", version).with("jvm-target", jvm(m)).with("incremental", "false");
-        let (processors, sums) = self.processors(m)?; let mark = hash(&sums); let key = hash(q.0.iter().filter(|x| x.0 != "source").map(|x| format!("{}={}", x.0, x.1)).chain(sums).chain([c.key.clone(), self.tool_sum("worker")]));
+        let (processors, sums) = self.processors(m)?;
+        for f in &c.jars { q = q.with("lib", s(f)); }
+        for f in &processors { q = q.with("processor", s(f)); }
+        q = q.with("processor-mark", hash(&sums));
+        let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).chain([c.key.clone(), self.tool_sum("worker")]));
         let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
-        let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir()) {
-            if old.saw == r.saw { return Ok(()); }
-            let v = self.variant(m); // Kiln knows how Room and Hilt walk; for any other generator every change below may matter.
-            let known = m.dependencies_in(Scope::Main, &v).filter(|d| d.bucket == Bucket::Ksp).all(|d| matches!(&d.on, On::Library(l) if ["com.google.dagger", "androidx.hilt", "androidx.room", "org.jetbrains.kotlin"].contains(&l.group.as_str())));
-            let names = self.names(&m.path); let diff = self.changed_names(&old.saw, &r.saw, &self.kotlin_tools()?)?; let ns = diff.get().unwrap().as_ref().map_err(String::clone)?; // These generators do not care which numbers and names a class R has, unless the module names one of them; then `names` says so.
-            let but = |l: &[(String, Ver)]| l.iter().filter(|x| !known || !x.0.ends_with(" R.jar")).cloned().collect::<Vec<_>>(); let cs = self.changed_classes(&but(&old.saw), &but(&r.saw))?;
-            let mut go = if known { names.any(ns) } else { !ns.is_empty() || !cs.is_empty() };
-            if !go && !cs.is_empty() {
-                let seen: Vec<_> = r.saw.iter().map(|x| self.classes(&x.1)).collect::<Res<_>>()?; let own = self.own(m, &["kotlin", "javac"])?;
-                let walk = reach::Classes::new(seen.iter().chain(&own).flat_map(|c| c.iter().map(|(n, c)| (n.as_str(), c.declared.as_slice()))));
-                go = walk.reach(seen.iter().flat_map(|c| c.keys()).filter(|c| names.has(reach::class(c))).chain(own.iter().flat_map(|c| c.keys())).map(String::as_str), &cs);
+        let dirs: &[&str] = if schemas.is_some() { &["ksp", "schemas"] } else { &["ksp"] };
+        let last = self.rec(&step);
+        let mut valid = None;
+        if let Some(old) = last.as_ref().filter(|o| o.key == r.key) {
+            if self.ksp_intact(&at, dirs, old)? {
+                let state = old.ksp.as_ref().unwrap();
+                if old.saw == r.saw { valid = Some(old); }
+                if state.same_sources(old, &r)? && (valid.is_some() || (state.known() && !self.ksp_reached(m, old, &r)?)) {
+                    if valid.is_none() || old.files != r.files {
+                        let mut state = state.clone();
+                        if valid.is_none() { state.forget_previous(); }
+                        r.ksp = Some(state);
+                        self.done(&step, r);
+                    }
+                    return Ok(());
+                }
             }
-            if !go { r.gives = old.gives; self.done(&step, r); return Ok(()); }
         }
-        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?; remove(&out)?; for f in &c.jars { q = q.with("lib", s(f)); } for f in &processors { q = q.with("processor", s(f)); } q = q.with("processor-mark", &mark);
-        if let Some((_, to)) = &schemas { remove(to)?; fs::create_dir_all(to).map_err(err(to))?; }
-        self.call(q)?; fs::create_dir_all(&out).map_err(err(&out))?;
+        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r);
+        let t = Instant::now();
+        self.forget(&step)?;
+        let restored = self.rotate_ksp(&at, dirs, valid, &mut r)?;
+        let known = if restored {
+            valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::known)
+        } else {
+            if let Some((_, to)) = &schemas { fs::create_dir_all(to).map_err(err(to))?; }
+            let answer = self.call(q)?;
+            fs::create_dir_all(&out).map_err(err(&out))?;
+            !self.libs("processors", m).iter().any(|n| n.starts_with(':'))
+                && ksp::known(&answer.msg.list("provider").collect::<Vec<_>>())
+        };
         // Room's schemas are part of the project: people commit them.
         if let Some((from, to)) = &schemas { for f in json(to) { let t = from.join(below(&f, to)); if put(&t, &fs::read(&f).map_err(err(&f))?)? { self.hashes.mine(&t); r.files.insert(s(&t), self.content(&t)?); } } }
-        self.done(&step, r); self.worked(&step, t, why); Ok(())
+        self.finish_ksp(&at, dirs, &mut r, known)?;
+        self.done(&step, r);
+        if restored { self.worked(&step, t, "restored previous KSP outputs"); }
+        else { self.worked(&step, t, why); }
+        Ok(())
     }
+
+    // Room and Hilt walk declaration types. They only care about R when the module names it.
+    fn ksp_reached(&self, m: &Module, old: &Rec, r: &Rec) -> Res<bool> {
+        let names = self.names(&m.path);
+        let diff = self.changed_names(&old.saw, &r.saw, &self.kotlin_tools()?)?;
+        if names.any(diff.get().unwrap().as_ref().map_err(String::clone)?) { return Ok(true); }
+        let but = |l: &[(String, Ver)]| l.iter().filter(|x| !x.0.ends_with(" R.jar")).cloned().collect::<Vec<_>>();
+        let cs = self.changed_classes(&but(&old.saw), &but(&r.saw))?;
+        if cs.is_empty() { return Ok(false); }
+        let seen: Vec<_> = r.saw.iter().map(|x| self.classes(&x.1)).collect::<Res<_>>()?;
+        let own = self.own(m, &["kotlin", "javac"])?;
+        let walk = reach::Classes::new(seen.iter().chain(&own).flat_map(|c| c.iter().map(|(n, c)| (n.as_str(), c.declared.as_slice()))));
+        Ok(walk.reach(seen.iter().flat_map(|c| c.keys()).filter(|c| names.has(reach::class(c))).chain(own.iter().flat_map(|c| c.keys())).map(String::as_str), &cs))
+    }
+
     pub fn own(&self, m: &Module, parts: &[&str]) -> Res<Vec<std::sync::Arc<crate::engine::Classes>>> { parts.iter().filter_map(|p| self.ver(&format!("{} {p}", m.path))).map(|v| self.classes(&v)).collect() }
 
     pub fn kotlin(&self, m: &Module) -> Res {
@@ -249,7 +285,7 @@ impl Engine {
         q.0.retain(|x| x.0 != "plugin"); let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
         let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).cloned().chain([c.key.clone(), self.tool_sum("kotlin")]));
         let snaps: Vec<String> = c.jars.iter().map(|j| match c.saw.iter().position(|x| self.at_of(&x.0) == *j) { Some(i) => Ok(c.saw[i].1.snap.clone()), None => self.library_snapshot(j).map(|p| s(&p)) }).collect::<Res<_>>()?;
-        let mut r = Rec { key, files, saw: c.saw.clone(), compiled: snaps, gives: vec![] }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        let mut r = Rec { key, files, saw: c.saw.clone(), compiled: snaps, ..Default::default() }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
         let (mut modified, mut removed) = (vec![], vec![]);
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
