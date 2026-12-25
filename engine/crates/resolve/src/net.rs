@@ -28,7 +28,7 @@ impl Net {
     }
     /// The content, or None if the server says that there is no such file. Anything else is an error: a repository that does not answer must not look like one without the library.
     pub fn get(&self, url: &str) -> Result<Option<Vec<u8>>, Failure> {
-        if let Some(p) = url.strip_prefix("file://") { return match fs::read(p) { Ok(b) => Ok(Some(b)), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(Failure::Down(format!("{p}: {e}"))) }; }
+        if let Some(p) = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:").filter(|p| p.starts_with('/') && !p.starts_with("//"))) { return match fs::read(p) { Ok(b) => Ok(Some(b)), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(Failure::Down(format!("{p}: {e}"))) }; }
         if self.offline { return Err(Failure::Down(format!("{url} is needed, and this build may not use the network"))); }
         let host = url.split('/').nth(2).unwrap_or("").to_string(); let mut last = String::new();
         for round in 0..6u32 {
@@ -90,5 +90,5 @@ mod tests {
         let mut n = Net::new(false, vec![Access { under: format!("http://127.0.0.1:{pa}/m2/"), header: ("Private-Token".into(), "secret".into()) }]); n.agent = Agent::config_builder().http_status_as_error(false).proxy(None).build().into();
         assert_eq!(n.get(&format!("http://127.0.0.1:{pa}/m2/x")).unwrap().unwrap(), b"hi"); assert!(first.join().unwrap().contains("private-token: secret")); let s = second.join().unwrap(); assert!(s.contains("get /there") && !s.contains("secret"), "{s}");
     }
-    #[test] fn a_missing_file_is_not_an_error() { let n = Net::new(true, vec![]); assert_eq!(n.get("file:///no/such/file").unwrap(), None); assert!(n.get("https://example.invalid/x").is_err()); }
+    #[test] fn a_missing_file_is_not_an_error() { let n = Net::new(true, vec![]); assert_eq!(n.get("file:///no/such/file").unwrap(), None); assert_eq!(n.get("file:/no/such/file").unwrap(), None); assert!(n.get("https://example.invalid/x").is_err()); }
 }

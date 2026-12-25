@@ -743,9 +743,11 @@ if (gradle.parent == null) {
   // scripts of selected ones. Track their Gradle inputs without importing them.
   def includedDirs = new java.util.concurrent.ConcurrentSkipListSet()
   def includedRoots = java.util.concurrent.ConcurrentHashMap.newKeySet()
+  def projectsByPath = new java.util.concurrent.ConcurrentHashMap()
   // The init script also runs in each included build. Register its tasks
   // against the same variant and model, but schedule only selected projects.
   gradle.ext.kilnRegister = { p ->
+    projectsByPath[p.buildTreePath] = p
     ["com.android.application", "com.android.library", "com.android.test"].each { id ->
       p.pluginManager.withPlugin(id) {
         def components = p.extensions.findByName("androidComponents")
@@ -847,9 +849,12 @@ if (gradle.parent == null) {
         patterns
       }.unique().sort()
     }
+    def normalizeRepoUrl = { uri ->
+      (uri?.scheme == "file" && !uri.authority ? attempt { new File(uri).toPath().toUri().toString() } : null) ?: uri.toString()
+    }
     def repos = { l ->
       (l ?: []).findAll { it instanceof org.gradle.api.artifacts.repositories.MavenArtifactRepository }.collect { repo ->
-        def url = repo.url.scheme == "file" ? new File(repo.url).toPath().toUri().toString() : repo.url.toString()
+        def url = normalizeRepoUrl(repo.url)
         def item = [url: url, login: attempt { repo.configuredCredentials.isPresent() } == true]
         def descriptor = attempt { repo.repositoryDescriptorCopy }
         if (descriptor != null) {
@@ -890,7 +895,7 @@ if (gradle.parent == null) {
             !(attempt { repo.configuredCredentials.isPresent() })) {
           // In m2-compatible layouts Gradle turns the dots in the group into slashes.
           if (maven) folder = folder.replace("[organisation]", "[organisationPath]")
-          def item = [url: uri.toString(), moduleDirectory: folder, only: coordinates.toList()]
+          def item = [url: normalizeRepoUrl(uri), moduleDirectory: folder, only: coordinates.toList()]
           if (!all.contains(item)) all << item
         } else unsupported << repo.name
       }
@@ -922,12 +927,31 @@ if (gradle.parent == null) {
     def inactiveTools = { p ->
       def hashes = [:]
       // Gradle's Kotlin DSL base plugin just registers an accessors report.
+      // Verify the class came from Gradle's own distribution JAR, never a user plugin.
       attempt {
-        def type = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"
-        def plugin = p.plugins.find { it.class.name == type }
-        if (plugin && p.tasks.names.contains("kotlinDslAccessorsReport") && !names.contains("kotlinDslAccessorsReport") &&
-            !checkedTaskTypes.any { it.startsWith("org.gradle.kotlin.dsl.accessors.tasks.") }) {
-          hashes[type] = jarHash(plugin)
+        def dslJar = new File(gradle.gradleHomeDir, "lib/plugins/gradle-kotlin-dsl-provider-plugins-${gradle.gradleVersion}.jar").canonicalFile
+        def reportInactive = !names.contains("kotlinDslAccessorsReport") &&
+            !checkedTaskTypes.any { it.startsWith("org.gradle.kotlin.dsl.accessors.tasks.") }
+        def isGradleDslPlugin = { plugin ->
+          def jar = new File(plugin.class.protectionDomain.codeSource.location.toURI()).canonicalFile
+          jar == dslJar && jar.isFile()
+        }
+        if (reportInactive) {
+          ["org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin",
+           "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"].each { type ->
+            def plugin = p.plugins.find { it.class.name == type }
+            if (plugin && p.tasks.names.contains("kotlinDslAccessorsReport") && isGradleDslPlugin(plugin)) {
+              hashes[type] = jarHash(plugin)
+            }
+          }
+          // Gradle 8.x also applies KotlinScriptRootPlugin to the root project (warning only).
+          ["org.gradle.kotlin.dsl.provider.plugins.KotlinScriptRootPlugin",
+           "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptRootPlugin_Decorated"].each { type ->
+            def plugin = p.plugins.find { it.class.name == type }
+            if (plugin && isGradleDslPlugin(plugin)) {
+              hashes[type] = jarHash(plugin)
+            }
+          }
         }
       }
       tools.each { id, pkg, task, pattern -> attempt {
@@ -944,9 +968,8 @@ if (gradle.parent == null) {
       } }
       hashes
     }
-    def projects = root.allprojects.collectEntries { [(it.path): it] }
     mods.each { m ->
-      def proj = projects[m.path]
+      def proj = projectsByPath[m.path]
       if (proj != null) {
         def hashes = inactiveTools(proj)
         if (hashes) m.inactiveTools = hashes

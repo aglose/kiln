@@ -150,6 +150,17 @@ struct Rule {
     facts: Vec<Fact>,
 }
 
+/// Normalize Gradle's single-slash `file:/<abs>` URIs to `file:///<abs>`,
+/// preserving `file:///...`, `file://host/...`, and non-file schemes.
+pub fn normalize_file_uri(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("file:/") {
+        if !rest.starts_with('/') {
+            return format!("file:///{rest}");
+        }
+    }
+    url.to_string()
+}
+
 /// `catalog` turns libraries into their names; without one they stay "group:name:version".
 pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     let mut notes = vec![];
@@ -185,7 +196,7 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
         project += &format!("defaultVariant {}\n", quote(&v));
     }
     let list: Vec<String> = model["repositories"].as_array().into_iter().flatten().filter_map(|r| {
-        let url = text(r, "url")?;
+        let url = normalize_file_uri(&text(r, "url")?);
         if let Some(directory) = text(r, "moduleDirectory") {
             let only = list(r, "only").filter_map(Json::as_str).map(quote).collect::<Vec<_>>();
             if only.is_empty() { return None; }
@@ -1428,5 +1439,49 @@ mod tests {
             .filter(|l| matches!(l.what.as_str(), "generateLocaleConfig" | "splits abi enable" | "splits abi include" | "splits abi universalApk") && !l.same())
             .collect();
         assert!(diffs.is_empty(), "{diffs:#?}");
+    }
+
+    #[test]
+    fn file_repository_uris_normalize_single_slash_and_preserve_authority_and_triple_slash() {
+        assert_eq!(normalize_file_uri("file:/tmp/m2"), "file:///tmp/m2");
+        assert_eq!(normalize_file_uri("file:/tmp/m2/"), "file:///tmp/m2/");
+        assert_eq!(normalize_file_uri("file:/"), "file:///");
+        assert_eq!(normalize_file_uri("file:///tmp/m2"), "file:///tmp/m2");
+        assert_eq!(normalize_file_uri("file://host/share/m2"), "file://host/share/m2");
+        assert_eq!(normalize_file_uri("file://localhost/tmp/m2"), "file://localhost/tmp/m2");
+        assert_eq!(normalize_file_uri("https://repo.example/m2"), "https://repo.example/m2");
+        assert_eq!(normalize_file_uri("file:relative/m2"), "file:relative/m2");
+
+        let model = json!({
+            "root": "/p", "name": "demo", "variant": "", "rules": {},
+            "repositories": [
+                {"url": "file:/tmp/local-maven"},
+                {"url": "file:/tmp/local-ivy", "moduleDirectory": "sdk-[revision]", "only": ["a:b:1"]},
+                {"url": "file:///already/normalized"},
+                {"url": "file://fileserver/maven/repo"},
+                {"url": "https://repo.maven.apache.org/maven2"}
+            ],
+            "modules": [{
+                "path": ":lib", "dir": "lib", "kind": "jvmLibrary", "plugins": [], "declared": {},
+                "versions": {"kotlin": "2.3.0"},
+                "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}}
+            }]
+        });
+        let done = convert(&model, &Catalog::default()).unwrap();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+        let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
+        let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+        let urls: Vec<_> = p.repositories.iter().map(|r| match &r.at {
+            crate::project::Address::Url(u) => u.as_str(),
+            crate::project::Address::MavenCentral => ":mavenCentral",
+            _ => "other",
+        }).collect();
+        assert_eq!(urls, [
+            "file:///tmp/local-maven",
+            "file:///tmp/local-ivy",
+            "file:///already/normalized",
+            "file://fileserver/maven/repo",
+            ":mavenCentral",
+        ]);
     }
 }
