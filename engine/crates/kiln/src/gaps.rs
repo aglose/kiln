@@ -732,7 +732,7 @@ mod tests {
                 "targetProjectPath": ":app", "features": {}, "sourceSets": {},
                 "tests": {"runner": "androidx.test.runner.AndroidJUnitRunner"}},
             "effective": {"applicationId": "a.bench", "minSdk": 24, "targetSdk": 36, "sets": ["main", "debug"],
-                "signing": {"file": "/home/u/.android/debug.keystore"},
+                "signing": {"file": kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap()},
                 "device": {"runner": "androidx.test.runner.AndroidJUnitRunner", "runnerArguments": {}}}
         }]});
         let baseline = find(&m, &p, &Lock::default()).0.join("\n");
@@ -830,7 +830,7 @@ mod tests {
                     "extraWork": extra_work,
                     "android": {"features": {}, "sourceSets": {"main": {"assets": [dest.to_str().unwrap()]}}},
                     "variantSources": {"assets": [dest.to_str().unwrap()]},
-                    "effective": {"applicationId": "a.b", "versionCode": 1, "versionName": "1", "minSdk": 24, "sets": ["main", "debug"], "signing": {"file": "/home/u/.android/debug.keystore"}}
+                    "effective": {"applicationId": "a.b", "versionCode": 1, "versionName": "1", "minSdk": 24, "sets": ["main", "debug"], "signing": {"file": kiln_android::sign::default_debug_keystore().unwrap().to_str().unwrap()}}
                 }]
             });
             if include_verified {
