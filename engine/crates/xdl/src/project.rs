@@ -458,6 +458,7 @@ pub struct Features {
     pub parcelize: bool,
     /// The version of its library.
     pub view_binding: Option<String>,
+    pub data_binding: Option<DataBinding>,
     pub aidl: bool,
     pub metro: Option<Metro>,
     pub native_code: Option<NativeCode>,
@@ -547,6 +548,14 @@ pub struct Compose {
     pub stability_files: Vec<String>,
     pub metrics: Given<bool>,
     pub reports: Given<bool>,
+}
+
+/// Android's plugin adds its libraries and its annotation processor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DataBinding {
+    pub version: String,
+    pub default_adapters: bool,
+    pub ktx: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -787,7 +796,8 @@ impl Module {
             Scope::Device | Scope::Fixtures => false,
         });
         // Of the features only those that change how code is compiled.
-        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(), ..Default::default() };
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(),
+            data_binding: self.features.data_binding.clone().filter(|_| self.kind == ModuleKind::AndroidLibrary && self.testing.include_android_resources), ..Default::default() };
         if let Some(a) = &mut m.android {
             a.namespace.push_str(".test");
             a.build_config = None;
@@ -1787,6 +1797,9 @@ impl<'e, 'a> Build<'e, 'a> {
             deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
         }
         let features = self.features(rec, types.as_deref(), plugin);
+        if let Some(x) = rec.ext(self.e.s, "dataBinding").filter(|_| kind == ModuleKind::AndroidTest) {
+            self.error(x.at, "a module that only has tests cannot have data binding: it is for applications and libraries", "remove `dataBinding`");
+        }
         let mut bring = |via: &'static str, bucket, group: &str, name: &str, version: &str, at: &'e Rec<'a>| {
             let mut from = self.at(at.at);
             from.order = order(at.at);
@@ -1799,8 +1812,33 @@ impl<'e, 'a> Build<'e, 'a> {
         if let (Some(v), Some(x)) = (&features.view_binding, rec.ext(self.e.s, "viewBinding")) {
             bring("viewBinding", Bucket::Api, "androidx.databinding", "viewbinding", v, x);
         }
+        if let (Some(b), Some(x)) = (&features.data_binding, rec.ext(self.e.s, "dataBinding")) {
+            let group = "androidx.databinding";
+            bring("dataBinding", Bucket::Api, group, "databinding-common", &b.version, x);
+            bring("dataBinding", Bucket::AnnotationProcessor, group, "databinding-compiler", &b.version, x);
+            if b.default_adapters {
+                for name in ["databinding-runtime", "databinding-adapters"] {
+                    bring("dataBinding", Bucket::Api, group, name, &b.version, x);
+                }
+            }
+            if b.ktx {
+                bring("dataBinding", Bucket::Api, group, "databinding-ktx", &b.version, x);
+            }
+        }
         if let (Some(m), Some(x)) = (&features.metro, rec.ext(self.e.s, "metro")) {
             bring("metro", Bucket::Implementation, "dev.zacsweers.metro", "runtime", &m.version, x);
+        }
+        // The APK with a library's tests runs its bindings, and so do tests on this computer that have resources: there, too, the annotation processor makes what is missing.
+        if let (Some(b), Some(x), ModuleKind::AndroidLibrary) = (&features.data_binding, rec.ext(self.e.s, "dataBinding"), kind) {
+            let resources = self.rec(r, "testing").and_then(|t| self.rec(t, "unit")).is_some_and(|u| self.flag(u, "includeAndroidResources"));
+            let mut from = self.at(x.at);
+            from.order = order(x.at);
+            for scope in [Scope::Device, Scope::Unit].into_iter().filter(|s| self.flag(See(x), "addLibraries") && (*s == Scope::Device || resources)) {
+                let on = On::Library(Library { group: "androidx.databinding".into(), name: "databinding-compiler".into(), version: Some(b.version.clone()) });
+                if !deps.iter().any(|d| d.only.is_none() && !d.test_fixtures && (d.scope, d.bucket, &d.on) == (scope, Bucket::AnnotationProcessor, &on)) {
+                    deps.push(Dependency { scope, bucket: Bucket::AnnotationProcessor, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from: from.clone(), via: Some("dataBinding") });
+                }
+            }
         }
         if kind == ModuleKind::JvmLibrary {
             let item = ["testing", "testDependencies"].into_iter().find_map(|p| self.rec(r, p).and_then(|t| self.get(t, "device")));
@@ -1869,6 +1907,11 @@ impl<'e, 'a> Build<'e, 'a> {
         if kind == ModuleKind::JvmLibrary && testing.fixtures.as_ref().is_some_and(|f| f.android_resources) {
             if let Some(i) = self.rec(r, "testing").and_then(|t| self.rec(t, "fixtures")).and_then(|f| self.get(f, "androidResources")) {
                 self.error(i.at, format!("{} has no Android, so testFixtures cannot have androidResources", m.path), "remove `androidResources` or make it an androidLibrary");
+            }
+        }
+        if features.data_binding.is_some() && testing.fixtures.as_ref().is_some_and(|f| f.android_resources) {
+            if let Some(i) = self.rec(r, "testing").and_then(|t| self.rec(t, "fixtures")).and_then(|f| self.get(f, "androidResources")) {
+                self.error(i.at, format!("{} has data binding, and Kiln does not have it for test fixtures with Android resources", m.path), "remove `androidResources`, or move the layouts of the fixtures to a library");
             }
         }
         (Module {
@@ -2398,6 +2441,11 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin_serialization: on("kotlinSerialization").is_some(),
             parcelize: on("parcelize").is_some(),
             view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| plugin.version().into())),
+            data_binding: on("dataBinding").map(|x| DataBinding {
+                version: self.version(x, "version").unwrap_or_else(|| plugin.version().into()),
+                default_adapters: self.flag(x, "addDefaultAdapters"),
+                ktx: self.flag(x, "addKtx"),
+            }),
             aidl: on("aidl").is_some(),
             native_code: on("nativeCode").map(|x| NativeCode {
                 cmake: self.text(x, "cmake").unwrap_or_default(),

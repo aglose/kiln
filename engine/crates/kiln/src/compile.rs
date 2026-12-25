@@ -1,5 +1,5 @@
 //! From sources to class files: generated sources, KSP, Kotlin, Java, and Hilt's component.
-use crate::{engine::{android, hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove}, ksp, reach, worker::Msg};
+use crate::{databinding, engine::{android, hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove}, ksp, reach, worker::Msg};
 use kiln_android::{generated, symbols::Table, viewbinding};
 use kiln_xdl::project::{upper, Metro, Constant, ConstantValue, GitField, Module, ModuleKind, Project, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, time::Instant};
@@ -83,7 +83,7 @@ impl Engine {
         if let Some(a) = &m.android { let sdk = self.sdk(a.compile_sdk)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
         own(&mut c, m, &["R.jar"]);
         for n in self.libs(kind, m) {
-            k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac", "kapt/classes"]); continue; }
+            k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac", "kapt/classes"]); if m.tests.as_ref() == Some(n) { own(&mut c, self.module(n)?, &["binding-classes"]); } continue; }
             k.push(self.sum(n)); let l = self.library(n)?; let r = self.library_r(n, &l)?; for f in l.0.iter().chain(&r) { c.libs.push(f.clone()); c.jars.push(f.clone()); }
         }
         c.key = hash(k); Ok(c)
@@ -102,7 +102,7 @@ impl Engine {
 
     /// What needs no compiler: BuildConfig and the classes of protobuf.
     pub fn generate(&self, m: &Module) -> Res {
-        let at = self.at(&m.path).join("generated"); let v = self.variant(m); let mut own = None;
+        let at = self.at(&m.path).join("generated"); let v = self.variant(m); let mut own = BTreeSet::new();
         if let Some((a, c)) = m.android.as_ref().and_then(|a| Some((a, a.build_config.as_ref()?))) {
             let mut fields: BTreeMap<&str, (&str, String)> = BTreeMap::new();
             let flavors: Vec<_> = v.flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)).collect(); let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(a.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.build_config));
@@ -112,11 +112,12 @@ impl Engine {
             let list: Vec<_> = fields.iter().map(|(n, (t, v))| generated::Field { java_type: t, name: n, value: v, comment: None }).collect(); let base = self.base_of(m); let (id, code, name) = self.app_id(base.unwrap_or(m))?;
             let of = if base.is_some() { generated::BuildConfigOf::App { application_id: &id, version_code: None, version_name: None } } else if m.kind == ModuleKind::AndroidApplication { generated::BuildConfigOf::App { application_id: &id, version_code: code.map(|c| c as i32), version_name: name.as_deref() } } else { generated::BuildConfigOf::Library };
             let fl: Vec<(&str, &str)> = flavors.iter().map(|f| (f.dimension.as_str(), f.name.as_str())).collect(); let t = generated::build_config(&a.namespace, &of, self.debuggable(m), &v.build_type, &fl, &list).map_err(|e| e.to_string())?;
-            let f = at.join("java").join(a.namespace.replace('.', "/")).join("BuildConfig.java"); put(&f, t.as_bytes())?; own = Some(f);
+            let f = at.join("java").join(a.namespace.replace('.', "/")).join("BuildConfig.java"); put(&f, t.as_bytes())?; own.insert(f);
         }
+        if let Some((f, t)) = self.trigger(m) { let f = at.join("java").join(f); put(&f, t.as_bytes())?; own.insert(f); }
         // What a feature made that the module no longer has must not be compiled any more.
-        for f in list(&at.join("java"), &|_| true) { if Some(&f) != own.as_ref() { remove(&f)?; } }
-        let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if m.features.view_binding.is_none() { gone.push(("binding", at.join("binding"))); } if !m.features.aidl { gone.push(("aidl", at.join("aidl"))); } if !self.has_ksp(m) { gone.extend(["ksp", "ksp-previous", "ksp-saving"].map(|d| ("ksp", self.at(&m.path).join(d)))); }
+        for f in list(&at.join("java"), &|_| true) { if !own.contains(&f) { remove(&f)?; } }
+        let mut gone = vec![]; if m.features.protobuf.is_none() { gone.extend([("proto", at.join("proto-java")), ("proto", at.join("proto-kotlin"))]); } if self.data_binding(m).is_none() { gone.extend(["layouts", "binding-old"].map(|d| ("layouts", self.at(&m.path).join(d)))); if m.features.view_binding.is_none() { gone.extend([at.join("binding"), self.at(&m.path).join("binding-log")].map(|d| ("binding", d))); } } if !m.features.aidl { gone.push(("aidl", at.join("aidl"))); } if !self.has_ksp(m) { gone.extend(["ksp", "ksp-previous", "ksp-saving"].map(|d| ("ksp", self.at(&m.path).join(d)))); }
         if m.features.hilt.is_none() && (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) { gone.extend(["hilt", "hilt-source", "hilt-generated"].map(|d| ("hilt", self.at(&m.path).join(d)))); }
         if !self.has_kapt(m) && (self.at(&m.path).join("kapt").exists() || self.ver(&format!("{} kapt/classes", m.path)).is_some()) {
             self.forget(&format!("{} kapt", m.path))?;
@@ -148,12 +149,16 @@ impl Engine {
     }
     /// Classes for the layouts. The list of layouts with one is for those who include a layout of this module.
     pub fn binding(&self, m: &Module) -> Res {
-        let at = self.at(&m.path).join("generated/binding"); let ns = &m.android.as_ref().ok_or("no Android module")?.namespace; let l = self.layouts(m); let files: Vec<PathBuf> = l.iter().map(|x| x.1.clone()).collect(); let h = self.hashed(&files, |f| self.content(f))?;
+        if self.data_binding(m).is_some() { return self.binding_classes(m); }
+        let at = self.at(&m.path).join("generated/binding"); let log = self.at(&m.path).join("binding-log"); let logs = self.class_logs(m)?; let ns = &m.android.as_ref().ok_or("no Android module")?.namespace; let l = self.layouts(m); let files: Vec<PathBuf> = l.iter().map(|x| x.1.clone()).collect(); let h = self.hashed(&files, |f| self.content(f))?;
         let near: Vec<&String> = self.libs("compile", m).iter().collect(); let mut k = vec![ns.clone(), format!("{:?}", l.iter().map(|x| &x.0).collect::<Vec<_>>())]; k.extend(h.into_iter().flat_map(|(a, b)| [a, b]));
-        for n in &near { k.push(n.to_string()); if n.starts_with(':') { k.push(self.ver(&format!("{n} R.jar")).map_or(String::new(), |v| format!("{v:?}"))); let f = self.at(n).join("generated/binding/layouts"); if f.is_file() { k.push(self.content(&f)?); } } }
-        self.keyed(&format!("{} binding", m.path), hash(k), &[&at], || {
-            let of: Vec<(&str, &Path)> = l.iter().map(|(d, f)| (d.as_str(), f.as_path())).collect(); let mut names = BTreeSet::new(); for (_, f) in &of { if android(viewbinding::wanted(f))? { names.insert(f.file_stem().unwrap().to_string_lossy().into_owned()); } }
-            let made = android(viewbinding::generate(ns, &of, &Near { e: self, m, near: &near }))?; let mut keep: BTreeSet<PathBuf> = [at.join("layouts")].into(); put(&at.join("layouts"), names.into_iter().collect::<Vec<_>>().join("\n").as_bytes())?;
+        for n in &near { k.push(n.to_string()); if n.starts_with(':') { k.push(self.ver(&format!("{n} R.jar")).map_or(String::new(), |v| format!("{v:?}"))); } }
+        for f in &logs { k.push(s(f.file_name().unwrap().as_ref())); k.push(self.content(f)?); }
+        self.keyed(&format!("{} binding", m.path), hash(k), &[&at, &log], || {
+            let mut others = databinding::Log::new(); for f in &logs { others.extend(databinding::read_log(&fs::read(f).map_err(err(f))?).ok_or_else(|| format!("{}: this is not a list of layouts", f.display()))?); }
+            let of: Vec<(&str, &Path)> = l.iter().map(|(d, f)| (d.as_str(), f.as_path())).collect(); let mut names = databinding::Log::new(); for (_, f) in &of { if android(viewbinding::wanted(f))? { let n = f.file_stem().unwrap().to_string_lossy().into_owned(); names.insert(n.clone(), databinding::view_only(&viewbinding::full_name(ns, &n))); } }
+            let made = android(viewbinding::generate(ns, &of, &Near { e: self, m, near: &near, layouts: &others }))?; let mut keep = BTreeSet::new(); others.extend(names);
+            remove(&log)?; put(&log.join(format!("{ns}{}", databinding::LOG)), &databinding::write_log(&others))?; fs::create_dir_all(&at).map_err(err(&at))?;
             for (f, t) in made { let f = at.join(f); put(&f, t.as_bytes())?; keep.insert(f); } for f in list(&at, &|_| true) { if !keep.contains(&f) { remove(&f)?; } } Ok(vec![])
         })?; Ok(())
     }
@@ -499,6 +504,7 @@ impl Engine {
 
     pub fn javac(&self, m: &Module) -> Res {
         let step = format!("{} javac", m.path); let at = self.at(&m.path); let out = at.join("javac"); let apt_gen = at.join("apt-generated"); let is_java = |f: &PathBuf| f.extension().is_some_and(|e| e == "java");
+        let binding = self.binding_processor(m)?;
         let hand: Vec<PathBuf> = self.written(m).into_iter().filter(is_java).collect(); let mut src = hand.clone(); for d in [at.join("generated"), at.join("ksp"), at.join("kapt/java"), at.join("kapt/kotlin")] { src.extend(list(&d, &|n| n.ends_with(".java"))); }
         if src.is_empty() {
             if apt_gen.exists() { remove(&apt_gen)?; }
@@ -514,8 +520,8 @@ impl Engine {
                 a.push(if v.is_empty() { format!("-A{k}") } else { format!("-A{k}={v}") });
             }
         }
-        let mut r = Rec { key: hash(a.iter().cloned().chain(apt_sums).chain([c.key.clone()])), files: self.hashed(&src, |f| self.content(f))?, saw: c.saw.clone(), ..Default::default() };
-        let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir() && (apt.is_empty() || apt_gen.is_dir())) {
+        a.extend(binding.args); let mut r = Rec { key: hash(a.iter().cloned().chain(apt_sums).chain(binding.key).chain([c.key.clone()])), files: self.hashed(&src, |f| self.content(f))?, saw: c.saw.clone(), ..Default::default() };
+        let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir() && !binding.gone && (apt.is_empty() || apt_gen.is_dir())) {
             if old.saw == r.saw { return Ok(()); }
             if apt.is_empty() {
                 let cs = self.changed_classes(&old.saw, &r.saw)?; let mut go = !hand.is_empty() && !cs.is_empty();
@@ -523,14 +529,14 @@ impl Engine {
                 if !go { r.gives = old.gives; self.done(&step, r); return Ok(()); }
             }
         }
-        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?;
+        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?; self.before_binding(m)?;
         let mut q = Msg::step("javac").all("arg", a.iter().map(String::as_str)).with("out", s(&out));
         if !apt.is_empty() {
             q = q.with("gen", s(&apt_gen));
             for f in &apt { q = q.with("processor", s(f)); }
         }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
-        self.call(q)?; self.look(&step, &out, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+        self.call(q)?; self.hide_binding(m, &out)?; let tools = self.kotlin_tools()?; self.look(&step, &out, &tools)?; self.look(&format!("{} binding-classes", m.path), &at.join("binding-classes"), &tools)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
 
     /// The component of an application: Hilt collects its marker classes from everywhere, and Dagger writes the code that puts everything together.
@@ -628,20 +634,9 @@ pub fn constant(p: &Project, m: &Module, v: &Variant, field: &Constant) -> Res<S
 pub fn java_text(t: &str) -> String { let mut o = String::from('"'); for c in t.chars() { match c { '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"), '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"), c => o.push(c) } } o.push('"'); o }
 
 /// What the layouts of a module take from the modules and libraries it is compiled against.
-struct Near<'a> { e: &'a Engine, m: &'a Module, near: &'a [&'a String] }
+struct Near<'a> { e: &'a Engine, m: &'a Module, near: &'a [&'a String], layouts: &'a databinding::Log }
 impl viewbinding::Others for Near<'_> {
-    fn layout(&self, name: &str) -> kiln_android::Result<Option<String>> {
-        let mut l: Vec<String> = vec![]; let no = kiln_android::Error::new;
-        for n in self.near {
-            if n.starts_with(':') { let Some(a) = &self.e.module(n).map_err(no)?.android else { continue }; if std::fs::read_to_string(self.e.at(n).join("generated/binding/layouts")).is_ok_and(|t| t.lines().any(|x| x == name)) { l.push(a.namespace.clone()); } }
-            else if let (Ok(true), Ok(files)) = (self.e.library(n).map(|x| x.1.is_some()), self.e.lock.files(n, &self.e.store)) {
-                // A library says in a small file which of its layouts have a class.
-                for f in files { let z = kiln_android::zip::Archive::open(&f)?; for e in z.entries.iter().filter(|e| e.name.starts_with("data-binding/") && e.name.ends_with("-binding_classes.json")) { if let Some(p) = z.read_name(&e.name)?.and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()).and_then(|j| Some(j["mappings"][name]["module_package"].as_str()?.to_string())) { l.push(p); } } }
-            }
-        }
-        // Of several the plugin takes the last by the name of the package.
-        l.sort(); Ok(l.pop())
-    }
+    fn layout(&self, name: &str) -> kiln_android::Result<Option<String>> { Ok(self.layouts.get(name).and_then(|c| c["qualified_name"].as_str()).map(String::from)) }
     fn id(&self, name: &str) -> kiln_android::Result<Option<String>> {
         let no = kiln_android::Error::new; let has = |t: &Table| t.values.get(&kiln_android::symbols::Type::Id).is_some_and(|v| v.contains_key(name)); if has(&*self.e.table(self.m).map_err(no)?) { return Ok(None); }
         for n in self.near {

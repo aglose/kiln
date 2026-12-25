@@ -283,7 +283,8 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     let generated = base.join("build/generated");
     d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
-        || d.starts_with(generated.join("data_binding_base_class_source_out")) && m.features.view_binding.is_some()
+        || d.starts_with(generated.join("data_binding_base_class_source_out")) && (m.features.view_binding.is_some() || m.features.data_binding.is_some())
+        || d.starts_with(generated.join("data_binding_trigger")) && m.features.data_binding.is_some()
         || d.starts_with(generated.join("aidl_source_output_dir")) && m.features.aidl
         || ["source/kapt", "source/kaptKotlin"].iter().any(|dir| d.starts_with(generated.join(dir)))
             && x["kaptOptions"].is_object()
@@ -345,8 +346,9 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         out.push("unsupported dependency artifact selection".into());
     }
     let declared = |n: &dyn Fn(&str) -> bool| x["declared"].as_object().into_iter().flatten().any(|(c, l)| n(c) && l.as_array().is_some_and(|l| !l.is_empty()));
-    if declared(&|c| c.starts_with("kapt")) || x["kaptOptions"].is_object() ||
-        words(&x["plugins"]).iter().any(|n| n.ends_with(".Kapt3GradleSubplugin") || n.ends_with(".AndroidKaptPlugin")) {
+    let has_kapt = declared(&|c| c.starts_with("kapt")) || x["kaptOptions"].is_object() ||
+        words(&x["plugins"]).iter().any(|n| n.ends_with(".Kapt3GradleSubplugin") || n.ends_with(".AndroidKaptPlugin"));
+    if has_kapt {
         let opts = &x["kaptOptions"];
         if !opts["arguments"].is_object() || !opts["correctErrorTypes"].is_boolean() || !opts["useBuildCache"].is_boolean()
             || !x["kapt"].is_array() || (x["testCompile"].is_array() && !x["testKapt"].is_array()) {
@@ -361,7 +363,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             out.push("kapt changes how Gradle runs annotationProcessor dependencies".into());
         }
     }
-    let Some(k) = &m.android else { return }; for f in ["dataBinding", "renderScript", "prefabPublishing", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
+    let Some(k) = &m.android else { return }; for f in ["renderScript", "prefabPublishing", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     let abi_split_modeled = a["splits"]["abi"].is_object();
     let unsupported_splits: Vec<&str> = words(&e["splits"]).into_iter().filter(|s| !(*s == "abi" && abi_split_modeled)).collect();
@@ -429,7 +431,13 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             if c["ndk"] != n.ndk.as_str() || place(Path::new(words(&e["native"])[0])) != place(&base.join(n.ndk_build.as_ref().unwrap_or(&n.cmake))) || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push(format!("{tool} gets other settings from Gradle than nativeCode says")); } }
         (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
     variant_settings(x, m, p, &v, &base, out);
-    for (n, ours) in [("viewBinding", m.features.view_binding.is_some()), ("aidl", m.features.aidl), ("prefab", m.features.prefab)] { if (a["features"][n] == true) != ours { out.push(format!("{n} is on in only one of Gradle and the build files")); } }
+    for (n, ours) in [("viewBinding", m.features.view_binding.is_some()), ("dataBinding", m.features.data_binding.is_some()), ("aidl", m.features.aidl), ("prefab", m.features.prefab)] { if (a["features"][n] == true) != ours { out.push(format!("{n} is on in only one of Gradle and the build files")); } }
+    if a["features"]["dataBinding"] == true {
+        if a["dataBindingForTests"] == true && m.kind == ModuleKind::AndroidApplication { out.push("dataBinding.enableForTests is not supported: tests of an application cannot have layouts with data binding".into()); }
+        if x["testFixturesResources"] == true { out.push("test fixtures with Android resources are not supported together with dataBinding".into()); }
+        if has_kapt { out.push("dataBinding together with kapt is not supported".into()); }
+        if m.is_feature() { out.push("dataBinding in a dynamic feature is not supported".into()); }
+    }
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
     same("minSdk", number(&e["minSdk"]), Some(flavors.iter().find_map(|f| f.min_sdk).unwrap_or(k.min_sdk).to_string()));
@@ -1174,10 +1182,35 @@ mod tests {
         assert!(with(r#""assetPacks":[":levels"]"#).contains("assetPacks"));
         assert!(gaps(r#"{"pack":{"instant":"on-demand"}}"#).join("").contains("instant delivery"));
     }
+    #[test]
+    fn data_binding_is_supported_except_for_some_tests() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-binding-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n");
+        w("lib/kiln.xdl", "androidLibrary {\n  namespace \"a.lib\"\n  dataBinding {}\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  namespace \"a.app\"\n  dataBinding {}\n}\n");
+        let p = kiln_xdl::load(&d, &[]).unwrap(); let root = d.to_str().unwrap();
+        let module = |name: &str, kind: &str| serde_json::json!({
+            "path": format!(":{name}"), "kind": kind, "dir": name, "variant": "debug", "plugins": [], "declared": {},
+            "android": {"namespace": format!("a.{name}"), "features": {"dataBinding": true}, "sourceSets": {}},
+            "variantSources": {"java": [format!("{root}/{name}/build/generated/data_binding_base_class_source_out/debug/out"), format!("{root}/{name}/build/generated/data_binding_trigger/debug")]},
+            "effective": {"sets": ["main", "debug"]},
+        });
+        let mut m = serde_json::json!({"root": root, "modules": [module("lib", "androidLibrary"), module("app", "androidApplication")]});
+        let about = |m: &Value| find(m, &p, &Lock::default()).0.into_iter().filter(|g| g.contains("ata_binding") || g.contains("dataBinding")).collect::<Vec<_>>();
+        assert!(about(&m).is_empty(), "{:?}", about(&m));
+        // For a library AGP always has it in tests, for an application only with this setting.
+        for i in 0..2 { m["modules"][i]["android"]["dataBindingForTests"] = serde_json::json!(true); }
+        assert!(about(&m).len() == 1 && about(&m)[0].contains("enableForTests"), "{:?}", about(&m));
+        m["modules"][1]["android"]["dataBindingForTests"] = serde_json::json!(false);
+        m["modules"][0]["testFixturesResources"] = serde_json::json!(true);
+        assert!(about(&m).len() == 1 && about(&m)[0].contains("test fixtures"), "{:?}", about(&m));
+        crate::files::remove(&d).unwrap();
+    }
     #[test] fn nothing_is_dropped_in_silence() {
         assert!(gaps("{}").is_empty(), "{:?}", gaps("{}"));
         for (change, word) in [(r#"{"effective":{"applicationId":"a.pro"}}"#, "applicationId"), (r#"{"effective":{"versionName":"9"}}"#, "versionName"), (r#"{"effective":{"minSdk":28}}"#, "minSdk"), (r#"{"effective":{"signing":{"file":"/x/team.jks"}}}"#, "signs"), (r#"{"effective":{"native":["/x/CMakeLists.txt"]}}"#, "CMake"), (r#"{"effective":{"abiFilters":["arm64-v8a"]}}"#, "abiFilters"),
-            (r#"{"effective":{"noCompress":["onnx"]}}"#, "noCompress"), (r#"{"effective":{"parts":[":maps"]}}"#, "delivers separately are not supported: :maps"), (r#"{"effective":{"placeholders":["key"]}}"#, "placeholders"), (r#"{"effective":{"resValues":["key"]}}"#, "resValues"), (r#"{"android":{"features":{"viewBinding":true}}}"#, "viewBinding"), (r#"{"android":{"features":{"buildConfig":true}}}"#, "BuildConfig"), (r#"{"android":{"sourceSets":{"main":{"res":["ROOT/shared/res"]}}}}"#, "shared/res"),
+            (r#"{"effective":{"noCompress":["onnx"]}}"#, "noCompress"), (r#"{"effective":{"parts":[":maps"]}}"#, "delivers separately are not supported: :maps"), (r#"{"effective":{"placeholders":["key"]}}"#, "placeholders"), (r#"{"effective":{"resValues":["key"]}}"#, "resValues"), (r#"{"android":{"features":{"viewBinding":true}}}"#, "viewBinding"), (r#"{"android":{"features":{"dataBinding":true}}}"#, "dataBinding is on in only one"), (r#"{"android":{"features":{"buildConfig":true}}}"#, "BuildConfig"), (r#"{"android":{"sourceSets":{"main":{"res":["ROOT/shared/res"]}}}}"#, "shared/res"),
             (r#"{"plugins":["com.acme.MagicPlugin_Decorated"]}"#, "MagicPlugin"), (r#"{"declared":{"kapt":[{"lib":"a:b:1"}]}}"#, "kapt"), (r#"{"agp":"8.0.0"}"#, "8.0.0")] { let g = gaps(change); assert!(g.len() == 1 && g[0].contains(word), "{change}: {g:?}"); }
     }
     #[test]

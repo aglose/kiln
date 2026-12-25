@@ -114,7 +114,7 @@ impl Engine {
     fn test_class_path(&self, t: &Module) -> Res<(Vec<PathBuf>, Vec<String>)> {
         let (mut cp, mut k) = (vec![], vec![]); let resources = self.sees_resources(t); if resources { let (d, h) = self.test_config(t)?; cp.push(d); k.push(h); }
         let own = |m: &Module, k: &mut Vec<String>| -> Res<Vec<PathBuf>> {
-            let mut l = vec![]; if self.changes(m) { l.push(self.at(&m.path).join("asm")); } l.extend(self.class_folders(m)); l.extend([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())); l.extend(self.folders(m, "resources")); if m.features.protobuf.is_some() { l.extend(self.folders(m, "proto")); }
+            let mut l = vec![]; if self.changes(m) { l.push(self.at(&m.path).join("asm")); } l.extend(self.class_folders(m)); if t.tests.as_ref() == Some(&m.path) { l.extend(Some(self.at(&m.path).join("binding-classes")).filter(|d| d.is_dir())); } l.extend([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())); l.extend(self.folders(m, "resources")); if m.features.protobuf.is_some() { l.extend(self.folders(m, "proto")); }
             for d in &l { k.push(s(d)); k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } Ok(l)
         };
         cp.extend(own(t, &mut k)?);

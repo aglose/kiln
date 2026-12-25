@@ -724,6 +724,60 @@ fn aidl_and_java_annotation_processors_round_trip() {
 }
 
 #[test]
+fn data_binding_round_trips_without_the_libraries_that_androids_plugin_adds() {
+    use kiln_xdl::project::{Bucket, DataBinding, On, Scope, ANDROID_PLUGIN};
+    let mut data = model();
+    let binding = |name: &str, v: &str| json!({"lib": format!("androidx.databinding:{name}:{v}")});
+    let lib = &mut data["modules"][0];
+    lib["android"]["features"] = json!({"dataBinding": true, "viewBinding": true});
+    lib["android"]["tests"]["resources"] = json!(true);
+    let api = lib["declared"]["api"].as_array_mut().unwrap();
+    api.push(binding("viewbinding", ANDROID_PLUGIN));
+    // Without databinding-ktx, as `dataBinding { addKtx = false }` leaves it.
+    api.extend(["databinding-common", "databinding-runtime", "databinding-adapters"].map(|n| binding(n, "9.1.0")));
+    lib["declared"]["annotationProcessor"] = json!([binding("databinding-compiler", "9.1.0"), {"lib": "com.example:main-apt:1.0"}]);
+    for c in ["testAnnotationProcessor", "androidTestAnnotationProcessor"] {
+        lib["declared"][c] = json!([binding("databinding-compiler", "9.1.0")]);
+    }
+
+    let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let text = file("core/data/kiln.xdl");
+    for part in ["viewBinding {}", "dataBinding { version \"9.1.0\", addKtx false }", "annotationProcessor [\"com.example:main-apt:1.0\"]"] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    assert!(!text.contains("androidx.databinding"), "{text}");
+    assert!(!done.notes.iter().any(|n| n.contains("databinding") || n.contains("dataBinding")), "{:?}", done.notes);
+
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let odd: Vec<_> = compare(&data, &p).into_iter().filter(|l| l.module == ":core:data" && !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
+    assert!(odd.is_empty(), "{odd:#?}\n{text}");
+
+    let m = p.module(":core:data").unwrap();
+    assert_eq!(m.features.data_binding, Some(DataBinding { version: "9.1.0".into(), default_adapters: true, ktx: false }));
+    let of = |m: &kiln_xdl::project::Module, scope, bucket| m.dependencies.iter().filter(|d| (d.scope, d.bucket) == (scope, bucket)).filter_map(|d| match &d.on {
+        On::Library(l) if l.group == "androidx.databinding" => Some(format!("{}:{}", l.name, l.version.as_deref().unwrap())), _ => None,
+    }).collect::<Vec<_>>();
+    // Gradle's order, which decides which of two libraries with the same class counts.
+    assert_eq!(of(m, Scope::Main, Bucket::Api), [format!("viewbinding:{ANDROID_PLUGIN}").as_str(), "databinding-common:9.1.0", "databinding-runtime:9.1.0", "databinding-adapters:9.1.0"]);
+    for scope in [Scope::Main, Scope::Device, Scope::Unit] {
+        assert_eq!(of(m, scope, Bucket::AnnotationProcessor), ["databinding-compiler:9.1.0"], "{scope:?}");
+    }
+    // Tests on this computer have it because they have resources.
+    let unit = m.unit_tests();
+    assert!(unit.features.data_binding.is_some() && of(&unit, Scope::Unit, Bucket::AnnotationProcessor).len() == 1);
+    let mut plain = m.clone();
+    plain.testing.include_android_resources = false;
+    assert!(plain.unit_tests().features.data_binding.is_none());
+
+    // One side alone is told.
+    data["modules"][0]["android"]["features"]["dataBinding"] = json!(false);
+    assert!(compare(&data, &p).iter().any(|l| l.module == ":core:data" && l.what == "dataBinding" && !l.same()));
+}
+
+#[test]
 fn root_module_and_library_only_models_round_trip() {
     let root_model = json!({
         "name": "single-lib",

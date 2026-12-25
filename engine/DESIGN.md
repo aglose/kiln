@@ -154,6 +154,7 @@ androidLibrary {
 ```
 
 - `viewBinding` writes the same classes as Android's plugin; the version is that of the small library they need.
+- `dataBinding` uses the library and the annotation processor of Android's plugin, and brings the dependencies that the plugin adds. `addKtx false` and `addDefaultAdapters false` leave out the optional ones. As in Gradle without kapt, only Java can hold `@BindingAdapter` and `@Bindable`, and Kotlin does not see the class `BR`.
 - `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. With `ndkBuild "src/main/jni/Android.mk"` it runs the NDK's `ndk-build` instead. A module uses one of the two. The module keeps the libraries as they were made; the app strips them when it knows the NDK.
 - `prefab {}` offers the C++ libraries in the module's AARs to `nativeCode`: to CMake for `find_package`, to `ndk-build` for `$(call import-module,prefab/<name>)`. Kiln picks the library that fits the processor, the lowest Android version, the NDK and the C++ library, and says why when none does. It does not make AARs with C++ libraries for others (`prefabPublishing`).
 - `resValues` declares generated Android resources by type and name. A build type wins over a flavor, and the highest-priority flavor wins over the module default. Only the winning values are read. The importer checks them against Gradle's generation task. It reports unverified keys without printing their values.

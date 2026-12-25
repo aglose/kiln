@@ -311,6 +311,8 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                     });
                 }
             }
+            // Data binding reads what a library has at run time, too: the numbers of properties, and which class R has a resource.
+            if m.features.data_binding.is_some() && m.kind == ModuleKind::AndroidLibrary && !m.is_synthetic() && !m.is_feature() && seen.insert(id("binding")) { jobs.push(Job { key: id("binding"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, parcelize(m, v, "Runtime"))), app: w, first: own(m, v, RUNTIME).collect(), manifests: None, on: on(RUNTIME) }); }
             if m.is_synthetic() && seen.insert(id("runtime")) {
                 let manifests = (m.tests.is_some() && m.android.is_some() || m.fixtures_android_resources()).then(|| id("manifests"));
                 let scope = if m.tests.is_some() && m.android.is_some() { Scope::Unit } else { Scope::Main };
@@ -469,7 +471,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     for (j, items) in jobs.iter().zip(&got) {
         let (mut list, mut man, mut seen) = (j.first.clone(), vec![], HashSet::new()); let mut add = |n: String, aar: bool| if seen.insert(n.clone()) { if aar { man.push(n.clone()); } list.push(n); };
         for i in items { if i.root || i.files.is_empty() { continue; }
-            if &*i.id.0 == PROJECT { let n = i.id.1.to_string(); let a = p.module(&n).is_some_and(|m| m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources())); add(n.clone(), a); if j.manifests.is_some() { for f in own_files[j.app].get(&n).into_iter().flatten() { add(f.clone(), f.ends_with(".aar")); } } continue; }
+            if &*i.id.0 == PROJECT { let n = i.id.1.to_string(); let a = p.module(&n).is_some_and(|m| m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources())); add(n.clone(), a); if j.manifests.is_some() || j.key.starts_with("binding ") { for f in own_files[j.app].get(&n).into_iter().flatten() { add(f.clone(), f.ends_with(".aar")); } } continue; }
             if let Some(k) = names.get(&(name(i), i.files.clone())) { add(k.clone(), l.libraries[k].iter().any(|e| e.file.ends_with(".aar"))); }
         }
         if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("runtime ") && !j.m.is_synthetic() { l.lists.insert(j.key.clone(), list); }

@@ -1,6 +1,7 @@
 mod build;
 mod cmake;
 mod compile;
+mod databinding;
 mod device;
 mod instrument;
 mod edit;
