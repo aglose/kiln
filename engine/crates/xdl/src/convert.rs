@@ -458,7 +458,7 @@ fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
     }
 }
 
-/// Lists that CMake gets, in the model and in the build file.
+/// Lists that CMake or `ndk-build` gets, in the model and in the build file.
 pub const NATIVE: [(&str, &str); 5] = [("arguments", "arguments"), ("cFlags", "cFlags"), ("cppFlags", "cppFlags"), ("targets", "targets"), ("abiFilters", "abis")];
 
 /// Only import prebuilt helper APKs that travel with the project. A generated
@@ -648,14 +648,16 @@ impl Names<'_> {
         let default_module = if path == ":" { Some(self.project_name) } else { path.rsplit(':').next() };
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != default_module).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
-        for x in ["dataBinding"] {
+        for x in ["dataBinding", "prefabPublishing"] {
             if a["features"][x] == true {
                 note(format!("Kiln does not have the build feature {x} yet"));
             }
         }
 
-        if a["features"]["viewBinding"] == true {
-            features.insert("viewBinding");
+        for x in ["viewBinding", "prefab"] {
+            if a["features"][x] == true {
+                features.insert(x);
+            }
         }
         if a["features"]["aidl"] == true {
             features.insert("aidl");
@@ -750,11 +752,15 @@ impl Names<'_> {
 
         // Settings of features, which come after the features themselves.
         let mut late: Vec<Fact> = vec![];
-        let c = &m["effective"]["cmake"];
+        // A module has only one of them.
+        let (c, tool, usual) = match &m["effective"]["cmake"] {
+            c if c.is_object() => (c, "cmake", "CMakeLists.txt"),
+            _ => (&m["effective"]["ndkBuild"], "ndkBuild", ""),
+        };
         if let Some(file) = m["effective"]["native"][0].as_str().filter(|_| c.is_object()) {
             features.insert("nativeCode");
             let file = in_module(file);
-            late.extend((file != "CMakeLists.txt").then(|| Fact::one("nativeCode.cmake", quote(&file))));
+            late.extend((file != usual).then(|| Fact::one(format!("nativeCode.{tool}"), quote(&file))));
             late.extend(text(c, "ndk").map(|v| Fact::one("nativeCode.ndk", quote(&v))));
             late.extend(text(c, "version").filter(|v| v != "3.22.1").map(|v| Fact::one("nativeCode.cmakeVersion", quote(&v))));
             for (theirs, ours) in NATIVE {

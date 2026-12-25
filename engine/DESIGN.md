@@ -141,7 +141,8 @@ androidLibrary {
 ```
 
 - `viewBinding` writes the same classes as Android's plugin; the version is that of the small library they need.
-- `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. The libraries are packed as CMake made them; Kiln does not strip them.
+- `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. With `ndkBuild "src/main/jni/Android.mk"` it runs the NDK's `ndk-build` instead. A module uses one of the two. The module keeps the libraries as they were made; the app strips them when it knows the NDK.
+- `prefab {}` offers the C++ libraries in the module's AARs to `nativeCode`: to CMake for `find_package`, to `ndk-build` for `$(call import-module,prefab/<name>)`. Kiln picks the library that fits the processor, the lowest Android version, the NDK and the C++ library, and says why when none does. It does not make AARs with C++ libraries for others (`prefabPublishing`).
 - `resValues` declares generated Android resources by type and name. A build type wins over a flavor, and the highest-priority flavor wins over the module default. Only the winning values are read. The importer checks them against Gradle's generation task. It reports unverified keys without printing their values.
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.

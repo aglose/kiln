@@ -25,7 +25,7 @@ pub struct Aar {
     pub metadata: Option<PathBuf>,
 }
 
-/// What Kiln uses. The rest (lint checks, annotations, prefab headers, sources) is left out.
+/// What Kiln uses. The rest (lint checks, annotations, sources) is left out; [`crate::prefab`] unpacks its own part.
 fn wanted(name: &str) -> bool {
     matches!(name, "AndroidManifest.xml" | "classes.jar" | "R.txt" | "public.txt" | "proguard.txt" | "baseline-prof.txt")
         || name == "META-INF/com/android/build/gradle/aar-metadata.properties"
@@ -34,7 +34,7 @@ fn wanted(name: &str) -> bool {
 }
 
 /// A path that stays below the folder it is unpacked into, on every system.
-fn check_path(aar: &Path, e: &Entry) -> Result<()> {
+pub(crate) fn check_path(aar: &Path, e: &Entry) -> Result<()> {
     let name = e.name.strip_suffix('/').unwrap_or(&e.name);
     let bad = name.is_empty() || name.contains(['\\', '\0', ':']) || name.split('/').any(|p| matches!(p, "" | "." | ".."));
     if bad {

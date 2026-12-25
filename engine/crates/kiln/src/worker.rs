@@ -31,7 +31,7 @@ pub struct Worker { log: std::path::PathBuf, child: Mutex<Child>, input: Mutex<C
 impl Worker {
     pub fn start(java: &Path, options: &[String], class_path: &str, log: &Path) -> io::Result<Worker> {
         // Options from the environment would change what the compilers do without anyone seeing it.
-        let mut child = Command::new(java).args(options).args(["-cp", class_path, "kiln.Worker"]).env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS").env_remove("CLASSPATH")
+        let mut child = kiln_android::own_pipes_only(&mut Command::new(java)).args(options).args(["-cp", class_path, "kiln.Worker"]).env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS").env_remove("CLASSPATH")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(std::fs::File::create(log)?).spawn()?;
         let input = Mutex::new(child.stdin.take().unwrap()); let out = child.stdout.take().unwrap(); let waiting: Waiting = Default::default(); let w = waiting.clone();
         std::thread::spawn(move || {

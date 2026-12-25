@@ -256,7 +256,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     }
     let declared = |n: &dyn Fn(&str) -> bool| x["declared"].as_object().into_iter().flatten().any(|(c, l)| n(c) && l.as_array().is_some_and(|l| !l.is_empty()));
     if declared(&|c| c == "kapt" || c.starts_with("kapt")) { out.push("kapt is not supported; many generators have a version for KSP".into()); }
-    let Some(k) = &m.android else { return }; for f in ["dataBinding", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
+    let Some(k) = &m.android else { return }; for f in ["dataBinding", "renderScript", "prefabPublishing", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     let abi_split_modeled = a["splits"]["abi"].is_object();
     let unsupported_splits: Vec<&str> = words(&e["splits"]).into_iter().filter(|s| !(*s == "abi" && abi_split_modeled)).collect();
@@ -315,11 +315,12 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     let flavors: Vec<_> = v.flavors.iter().filter_map(|n| k.flavors.iter().find(|f| &f.name == n)).collect(); let o = &p.outside;
     let bt = k.build_types.iter().find(|b| b.name == v.build_type);
     match (&m.features.native_code, e["native"].as_array().is_some_and(|l| !l.is_empty())) {
-        (Some(n), true) => { let c = &e["cmake"]; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; if c["ndk"] != n.ndk.as_str() || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push("CMake gets other settings from Gradle than nativeCode says".into()); } }
+        (Some(n), true) => { let (c, tool) = if n.ndk_build.is_some() { (&e["ndkBuild"], "ndk-build") } else { (&e["cmake"], "CMake") }; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; // Both take a folder for the file with the usual name in it.
+            let place = |f: &Path| { let f = files::plain(f); if ["CMakeLists.txt", "Android.mk"].iter().any(|u| f.ends_with(u)) { f.parent().unwrap().to_path_buf() } else { f } };
+            if c["ndk"] != n.ndk.as_str() || place(Path::new(words(&e["native"])[0])) != place(&base.join(n.ndk_build.as_ref().unwrap_or(&n.cmake))) || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push(format!("{tool} gets other settings from Gradle than nativeCode says")); } }
         (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
     variant_settings(x, m, p, &v, &base, out);
-    if (a["features"]["viewBinding"] == true) != m.features.view_binding.is_some() { out.push("viewBinding is on in only one of Gradle and the build files".into()); }
-    if (a["features"]["aidl"] == true) != m.features.aidl { out.push("aidl is on in only one of Gradle and the build files".into()); }
+    for (n, ours) in [("viewBinding", m.features.view_binding.is_some()), ("aidl", m.features.aidl), ("prefab", m.features.prefab)] { if (a["features"][n] == true) != ours { out.push(format!("{n} is on in only one of Gradle and the build files")); } }
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
     let (text, number) = (|v: &Value| v.as_str().map(String::from), |v: &Value| v.as_i64().map(|n| n.to_string()));
     same("minSdk", number(&e["minSdk"]), Some(flavors.iter().find_map(|f| f.min_sdk).unwrap_or(k.min_sdk).to_string()));
@@ -917,6 +918,21 @@ mod tests {
         for (change, word) in [(r#"{"effective":{"applicationId":"a.pro"}}"#, "applicationId"), (r#"{"effective":{"versionName":"9"}}"#, "versionName"), (r#"{"effective":{"minSdk":28}}"#, "minSdk"), (r#"{"effective":{"signing":{"file":"/x/team.jks"}}}"#, "signs"), (r#"{"effective":{"native":["/x/CMakeLists.txt"]}}"#, "CMake"), (r#"{"effective":{"abiFilters":["arm64-v8a"]}}"#, "abiFilters"),
             (r#"{"effective":{"noCompress":["onnx"]}}"#, "noCompress"), (r#"{"effective":{"parts":[":maps"]}}"#, "delivers separately are not supported: :maps"), (r#"{"effective":{"placeholders":["key"]}}"#, "placeholders"), (r#"{"effective":{"resValues":["key"]}}"#, "resValues"), (r#"{"android":{"features":{"viewBinding":true}}}"#, "viewBinding"), (r#"{"android":{"features":{"buildConfig":true}}}"#, "BuildConfig"), (r#"{"android":{"sourceSets":{"main":{"res":["ROOT/shared/res"]}}}}"#, "shared/res"),
             (r#"{"plugins":["com.acme.MagicPlugin_Decorated"]}"#, "MagicPlugin"), (r#"{"declared":{"kapt":[{"lib":"a:b:1"}]}}"#, "kapt"), (r#"{"agp":"8.0.0"}"#, "8.0.0")] { let g = gaps(change); assert!(g.len() == 1 && g[0].contains(word), "{change}: {g:?}"); }
+    }
+    #[test]
+    fn native_builds_are_compared_with_their_own_tool() {
+        let model = |tool: &str, file: &str, more: &str| format!(r#"{{"effective":{{"native":["ROOT/app/{file}"],"{tool}":{{"ndk":"30.0.1","arguments":["A=1"],"cFlags":[],"cppFlags":[],"targets":[],"abiFilters":["x86"]{more}}}}}}}"#);
+        let ndk = r#"nativeCode { ndkBuild "jni/Android.mk", ndk "30.0.1", arguments ["A=1"], abis ["x86"] }"#;
+        let cmake = r#"nativeCode { cmake "cpp", ndk "30.0.1", arguments ["A=1"], abis ["x86"] }"#;
+        let (ours, theirs) = (model("ndkBuild", "jni/Android.mk", ""), model("cmake", "cpp/CMakeLists.txt", r#","version":"3.22.1""#));
+        assert!(gaps_with(&ours, ndk).is_empty(), "{:?}", gaps_with(&ours, ndk)); assert!(gaps_with(&theirs, cmake).is_empty(), "{:?}", gaps_with(&theirs, cmake));
+        // Another tool, file, flag or version of the NDK, and models from before Kiln knew ndk-build.
+        for (m, x, tool) in [(&theirs, ndk, "ndk-build"), (&ours, cmake, "CMake"), (&ours.replace("jni/", "other/"), ndk, "ndk-build"), (&ours.replace("A=1", "A=2"), ndk, "ndk-build"), (&ours.replace("30.0.1", "29.0.1"), ndk, "ndk-build"), (&r#"{"effective":{"native":["ROOT/app/jni/Android.mk"]}}"#.to_string(), ndk, "ndk-build"), (&theirs.replace("3.22.1", "4.0"), cmake, "CMake")] {
+            let g = gaps_with(m, x); assert!(g.len() == 1 && g[0].starts_with(&format!(":app: {tool} gets other settings")), "{m}: {g:?}");
+        }
+        assert!(gaps(&ours)[0].contains("only one of Gradle"));
+        let on = r#"{"android":{"features":{"prefab":true}}}"#; assert!(gaps_with(on, "prefab {}").is_empty()); assert_eq!(gaps(on), [":app: prefab is on in only one of Gradle and the build files"]); assert_eq!(gaps_with("{}", "prefab {}"), gaps(on));
+        assert_eq!(gaps(r#"{"android":{"features":{"prefabPublishing":true}}}"#), [":app: the build feature prefabPublishing is not supported"]);
     }
     #[test]
     fn compare_settings_without_printing_their_values() {

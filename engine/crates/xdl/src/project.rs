@@ -118,6 +118,8 @@ pub type Folders = Vec<(&'static str, String)>;
 #[derive(Clone, Debug, PartialEq)]
 pub struct NativeCode {
     pub cmake: String,
+    /// The makefile, if `ndk-build` is used and not CMake.
+    pub ndk_build: Option<String>,
     pub ndk: String,
     pub cmake_version: String,
     pub abis: Vec<String>,
@@ -421,6 +423,8 @@ pub struct Features {
     pub aidl: bool,
     pub metro: Option<Metro>,
     pub native_code: Option<NativeCode>,
+    /// Native code may use the C and C++ libraries in AARs.
+    pub prefab: bool,
     pub protobuf: Option<Protobuf>,
     pub google_services: bool,
     pub firebase_performance: bool,
@@ -2112,6 +2116,11 @@ impl<'e, 'a> Build<'e, 'a> {
                 }
             }
         }
+        if let Some(x) = on("nativeCode").filter(|x| self.get(*x, "ndkBuild").is_some()) {
+            if let Some(i) = self.get(x, "cmake").filter(|i| i.at.by == By::File) {
+                self.error(i.at, "a module builds its native code with CMake or with ndk-build, not with both", "remove `cmake` or `ndkBuild`");
+            }
+        }
         Features {
             compose: on("compose").map(|x| Compose {
                 stability_files: self.texts(x, "stabilityFiles"),
@@ -2127,6 +2136,7 @@ impl<'e, 'a> Build<'e, 'a> {
             aidl: on("aidl").is_some(),
             native_code: on("nativeCode").map(|x| NativeCode {
                 cmake: self.text(x, "cmake").unwrap_or_default(),
+                ndk_build: self.text(x, "ndkBuild"),
                 ndk: self.text(x, "ndk").unwrap_or_default(),
                 cmake_version: self.text(x, "cmakeVersion").unwrap_or_default(),
                 abis: self.texts(x, "abis"),
@@ -2135,6 +2145,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 cpp_flags: self.texts(x, "cppFlags"),
                 targets: self.texts(x, "targets"),
             }),
+            prefab: on("prefab").is_some(),
             metro: on("metro").map(|x| Metro { version: self.version(x, "version").unwrap_or_default(), options: self.map(x, "options").filter_map(|(k, i)| Some((k, text_of(i)?))).collect() }),
             protobuf: on("protobuf").and_then(|x| Some(Protobuf { protoc: self.library(x, "protoc")?, lite: self.flag(x, "lite"), kotlin: self.flag(x, "kotlin") })),
             google_services: on("googleServices").is_some(),

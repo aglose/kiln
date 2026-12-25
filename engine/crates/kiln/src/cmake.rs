@@ -1,12 +1,13 @@
-//! C and C++, built by CMake and Ninja as the Android plugin calls them.
-use crate::{engine::{hash, s, Engine, Res}, files::{err, list, plain, remove}};
+//! C and C++, built by CMake and Ninja as the Android plugin calls them, or by `ndk-build`, see [`crate::ndkbuild`].
+use crate::{engine::{hash, s, Engine, Res}, files::{err, list, plain, put, remove}, ndkbuild, prefab::{explain, major, Found}};
+use kiln_android::prefab::Want;
 use kiln_xdl::project::Module;
 use std::{collections::BTreeSet, path::{Path, PathBuf}, process::Command};
 
 impl Engine {
     /// Where the libraries of a module are, in a folder for each kind of processor.
     pub fn native_libs(&self, m: &Module) -> PathBuf { self.at(&m.path).join("native/libs") }
-    /// What CMake and Ninja may read of the module itself: everything but what others compile.
+    /// What CMake and Ninja, or make, may read of the module itself: everything but what others compile.
     fn native_sources(&self, m: &Module) -> Vec<PathBuf> {
         let dir = self.p.root.join(&m.dir); let mut l = vec![];
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
@@ -17,38 +18,76 @@ impl Engine {
     }
     pub fn native(&self, m: &Module) -> Res {
         let c = m.features.native_code.as_ref().ok_or("no native code")?; let sdk = self.sdk_root()?; let (ndk, tools) = (sdk.join("ndk").join(&c.ndk), sdk.join("cmake").join(&c.cmake_version).join("bin"));
-        for (d, what) in [(&ndk, format!("ndk;{}", c.ndk)), (&tools, format!("cmake;{}", c.cmake_version))] { if !d.is_dir() { return Err(format!("{} builds native code and needs {}, which is not there. Install it with: sdkmanager \"{what}\"", m.path, d.display())); } }
+        for (d, what) in [(&ndk, format!("ndk;{}", c.ndk)), (&tools, format!("cmake;{}", c.cmake_version))].into_iter().take(if c.ndk_build.is_some() { 1 } else { 2 }) { if !d.is_dir() { return Err(format!("{} builds native code and needs {}, which is not there. Install it with: sdkmanager \"{what}\"", m.path, d.display())); } }
         let at = self.at(&m.path).join("native"); let out = self.native_libs(m); let known: serde_json::Value = serde_json::from_slice(&std::fs::read(ndk.join("meta/abis.json")).map_err(err(&ndk))?).map_err(|e| format!("{}: {e}", ndk.display()))?;
         let abis: Vec<&String> = known.as_object().into_iter().flatten().filter(|(n, a)| if c.abis.is_empty() { a["default"] == true && a["deprecated"] != true } else { c.abis.contains(n) }).map(|x| x.0).collect();
         if let Some(a) = c.abis.iter().find(|a| !abis.contains(a)) { return Err(format!("{}: the NDK {} does not know the processor {a}", m.path, c.ndk)); }
         // What was read outside the module, as the last build saw it.
         let step = format!("{} native", m.path); let mut files = self.native_sources(m); files.extend(self.rec(&step).into_iter().flat_map(|r| r.gives).map(PathBuf::from));
-        let kind = if self.debuggable(m) { "Debug" } else { "RelWithDebInfo" }; let head = [format!("{c:?} {abis:?} {kind} {}", self.min_sdk(m)), s(&ndk), s(&tools)];
+        let kind = if self.debuggable(m) { "Debug" } else { "RelWithDebInfo" }; let prefab = self.prefab(m)?;
+        let mut head = vec![format!("{c:?} {abis:?} {kind} {}", self.min_sdk(m)), s(&ndk), s(&tools)]; head.extend(prefab.key.iter().cloned()); if c.ndk_build.is_some() { head.push(ndkbuild::module_path()); }
         let key = |files: &[PathBuf]| -> Res<String> { let mut k = head.to_vec(); for f in files { k.push(s(f)); if f.is_file() { k.push(self.hashes.of(f)?.to_hex().to_string()); } } Ok(hash(k)) };
         let k = key(&files)?; if self.rec(&step).is_some_and(|r| r.key == k) && out.is_dir() { return Ok(()); }
         let why = if self.rec(&step).is_some() { "something it reads changed" } else { "first time" }; self.forget(&step)?; let now = std::time::Instant::now();
         // What is not built any more must not stay.
-        for d in std::fs::read_dir(&out).into_iter().flatten().flatten() { if !abis.iter().any(|a| d.file_name() == a.as_str()) { remove(&d.path())?; } }
-        let jobs = self.threads.div_ceil(abis.len().max(1)).max(1); let read = kiln_android::par_map(&abis, abis.len().max(1), |abi| self.for_one(m, abi, &known[abi.as_str()], kind, &ndk, &tools, jobs, &at.join(abi), &out.join(abi)).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
-        let own: BTreeSet<PathBuf> = self.native_sources(m).into_iter().collect(); let outside: BTreeSet<PathBuf> = read.into_iter().flatten().filter(|f| !own.contains(f) && !f.starts_with(&sdk) && !f.starts_with(&at)).collect();
+        for d in std::fs::read_dir(&out).into_iter().flatten().flatten() { if !abis.iter().any(|a| d.file_name() == a.as_str()) { remove(&d.path())?; } } if prefab.packages.is_empty() { remove(&at.join("prefab"))?; }
+        let jobs = self.threads.div_ceil(abis.len().max(1)).max(1);
+        let mut sums = std::collections::BTreeMap::new(); if c.ndk_build.is_some() { for f in self.native_sources(m).iter().filter(|f| f.is_file()) { sums.insert(s(f), self.hashes.of(f)?.to_hex().to_string()); } }
+        let read = kiln_android::par_map(&abis, abis.len().max(1), |abi| match &c.ndk_build {
+            Some(file) => self.ndk_build(&ndkbuild::Job { m, file, ndk: &ndk, prefab: &prefab, jobs, own: &sums }, abi, &known[abi.as_str()], &at.join(abi), &out.join(abi)),
+            None => self.for_one(m, abi, &known[abi.as_str()], kind, &ndk, &tools, jobs, &prefab, &at.join(abi), &out.join(abi)),
+        }.map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
+        let own: BTreeSet<PathBuf> = self.native_sources(m).into_iter().collect(); let outside: BTreeSet<PathBuf> = read.into_iter().flatten().filter(|f| !own.contains(f) && !f.starts_with(&sdk) && !f.starts_with(&at) && !f.starts_with(self.store.dir.join("prefab"))).collect();
         let files: Vec<PathBuf> = own.into_iter().chain(outside.iter().cloned()).collect(); self.done(&step, crate::engine::Rec { key: key(&files)?, gives: outside.iter().map(|f| s(f)).collect(), ..Default::default() }); self.worked(&step, now, why); Ok(())
     }
     /// Builds for one kind of processor and says what was read.
     #[allow(clippy::too_many_arguments)]
-    fn for_one(&self, m: &Module, abi: &str, about: &serde_json::Value, kind: &str, ndk: &Path, tools: &Path, jobs: usize, at: &Path, out: &Path) -> Res<Vec<PathBuf>> {
+    fn for_one(&self, m: &Module, abi: &str, about: &serde_json::Value, kind: &str, ndk: &Path, tools: &Path, jobs: usize, prefab: &Found, at: &Path, out: &Path) -> Res<Vec<PathBuf>> {
         let c = m.features.native_code.as_ref().unwrap(); let ninja = tools.join("ninja"); let file = plain(&self.p.root.join(&m.dir).join(&c.cmake)); let from = if file.is_dir() { file.as_path() } else { file.parent().unwrap() };
         let api = self.min_sdk(m).max(about["min_os_version"].as_i64().unwrap_or(21)); let mut a: Vec<String> = vec![format!("-H{}", from.display()), "-DCMAKE_SYSTEM_NAME=Android".into(), "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON".into(), format!("-DCMAKE_SYSTEM_VERSION={api}"), format!("-DANDROID_PLATFORM=android-{api}"), format!("-DANDROID_ABI={abi}"), format!("-DCMAKE_ANDROID_ARCH_ABI={abi}"),
             format!("-DANDROID_NDK={}", ndk.display()), format!("-DCMAKE_ANDROID_NDK={}", ndk.display()), format!("-DCMAKE_TOOLCHAIN_FILE={}", ndk.join("build/cmake/android.toolchain.cmake").display()), format!("-DCMAKE_MAKE_PROGRAM={}", ninja.display())];
         for (n, l) in [("C", &c.c_flags), ("CXX", &c.cpp_flags)] { if !l.is_empty() { a.push(format!("-DCMAKE_{n}_FLAGS={}", l.join(" "))); } }
-        for n in ["LIBRARY", "RUNTIME"] { a.push(format!("-DCMAKE_{n}_OUTPUT_DIRECTORY={}", out.display())); } a.extend([format!("-DCMAKE_BUILD_TYPE={kind}"), format!("-B{}", at.display()), "-GNinja".into()]); a.extend(c.arguments.iter().cloned());
-        let run = |program: PathBuf, a: &[String]| -> Res<String> { let o = Command::new(&program).args(a).output().map_err(|e| format!("cannot start {}: {e}", program.display()))?; let said = String::from_utf8_lossy(&o.stdout).into_owned(); if o.status.success() { Ok(said) } else { Err(format!("{abi}:\n{}{}", said, String::from_utf8_lossy(&o.stderr))) } };
+        for n in ["LIBRARY", "RUNTIME"] { a.push(format!("-DCMAKE_{n}_OUTPUT_DIRECTORY={}", out.display())); } a.push(format!("-DCMAKE_BUILD_TYPE={kind}"));
+        let stl = c.arguments.iter().rev().find_map(|x| x.strip_prefix("-DANDROID_STL")?.trim_start_matches(":STRING").strip_prefix('=')).unwrap_or("c++_static"); let packages = at.parent().unwrap().join("prefab").join(abi).join("prefab");
+        let (made, sum) = self.prefab_files(m, prefab, &Want { abi, api, stl, ndk: major(&c.ndk) }, false, &packages)?; if !made.files.is_empty() { a.push(format!("-DCMAKE_FIND_ROOT_PATH={}", packages.display())); }
+        a.extend([format!("-B{}", at.display()), "-GNinja".into()]); a.extend(c.arguments.iter().cloned());
+        let run = |program: PathBuf, a: &[String]| -> Res<String> { let o = Command::new(&program).args(a).output().map_err(|e| format!("cannot start {}: {e}", program.display()))?; let said = String::from_utf8_lossy(&o.stdout).into_owned(); if o.status.success() { Ok(said) } else { Err(explain(&made)(format!("{abi}:\n{}{}", said, String::from_utf8_lossy(&o.stderr)))) } };
         // Ninja calls CMake again by itself when one of its files changed; other settings need a fresh start.
-        let mark = at.join("kiln-settings"); let now = a.join("\n"); if std::fs::read_to_string(&mark).ok().as_ref() != Some(&now) || !at.join("build.ninja").is_file() { remove(at)?; remove(out)?; run(tools.join("cmake"), &a)?; std::fs::write(&mark, &now).map_err(err(&mark))?; }
+        let mark = at.join("kiln-settings"); let now = format!("{}\n{sum}", a.join("\n")); if std::fs::read_to_string(&mark).ok().as_ref() != Some(&now) || !at.join("build.ninja").is_file() { remove(at)?; remove(out)?; run(tools.join("cmake"), &a)?; std::fs::write(&mark, &now).map_err(err(&mark))?; }
         let d = s(at); let mut b = vec!["-C".to_string(), d.clone(), format!("-j{jobs}")]; b.extend(c.targets.iter().cloned()); run(ninja.clone(), &b)?; std::fs::create_dir_all(out).map_err(err(out))?;
-        if c.arguments.iter().any(|x| x == "-DANDROID_STL=c++_shared") { let host = std::fs::read_dir(ndk.join("toolchains/llvm/prebuilt")).map_err(err(ndk))?.flatten().next().ok_or("the NDK has no compiler")?.path(); let f = host.join("sysroot/usr/lib").join(about["triple"].as_str().unwrap_or("")).join("libc++_shared.so"); std::fs::copy(&f, out.join("libc++_shared.so")).map_err(err(&f))?; }
+        // The library of a target that is gone or has a new name now. Ninja knows what it once made.
+        run(ninja.clone(), &["-C".into(), d.clone(), "-t".into(), "cleandead".into()])?;
+        // Shared libraries that ours need go into the app with them.
+        let mark = at.join("kiln-prefab"); let linked = linked(&std::fs::read_to_string(at.join("build.ninja")).map_err(err(at))?, &made.shared, at); let names: Vec<String> = linked.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        for n in std::fs::read_to_string(&mark).unwrap_or_default().lines().filter(|n| !names.iter().any(|x| x == n)) { remove(&out.join(n))?; }
+        for (f, n) in linked.iter().zip(&names) { put(&out.join(n), &std::fs::read(f).map_err(err(f))?)?; } put(&mark, names.join("\n").as_bytes())?;
+        if stl == "c++_shared" { let host = std::fs::read_dir(ndk.join("toolchains/llvm/prebuilt")).map_err(err(ndk))?.flatten().next().ok_or("the NDK has no compiler")?.path(); let f = host.join("sysroot/usr/lib").join(about["triple"].as_str().unwrap_or("")).join("libc++_shared.so"); std::fs::copy(&f, out.join("libc++_shared.so")).map_err(err(&f))?; }
         // Headers, and what CMake itself read.
         let mut read: BTreeSet<PathBuf> = run(ninja, &["-C".into(), d, "-t".into(), "deps".into()])?.lines().filter_map(|l| l.strip_prefix("    ")).map(|l| plain(&at.join(l))).collect();
         for l in std::fs::read_to_string(at.join("CMakeFiles/Makefile.cmake")).or_else(|_| std::fs::read_to_string(at.join("build.ninja"))).map_err(err(at))?.lines().filter(|l| l.contains("RERUN_CMAKE")) { read.extend(l.split_whitespace().filter(|w| w.starts_with('/')).map(|w| plain(Path::new(w)))); }
         Ok(read.into_iter().filter(|f| f.is_file()).collect())
+    }
+}
+
+/// Which of these libraries go into something that Ninja built: `build <outputs>: <rule> <inputs>`, with `$` before a space, a colon and itself.
+fn linked<'a>(ninja: &str, libraries: &'a [PathBuf], at: &Path) -> Vec<&'a PathBuf> {
+    let mut used = BTreeSet::new();
+    for l in ninja.lines().filter_map(|l| l.strip_prefix("build ")) {
+        let (mut words, mut word, mut inputs, mut chars) = (vec![], String::new(), None, l.chars());
+        while let Some(c) = chars.next() { match c { '$' => word.extend(chars.next()), ':' if inputs.is_none() => { words.push(std::mem::take(&mut word)); inputs = Some(words.len()); } ' ' => words.push(std::mem::take(&mut word)), c => word.push(c) } } words.push(word);
+        let Some(n) = inputs else { continue }; if words[..n].iter().any(|o| !o.is_empty() && at.join(o).is_file()) { used.extend(words[n..].iter().map(PathBuf::from)); }
+    }
+    libraries.iter().filter(|f| used.contains(*f)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_libraries_of_what_was_built_are_linked() {
+        let d = std::env::temp_dir().join(format!("kiln-cmake-{}", crate::files::unique())); crate::files::write(&d.join("libours.so"), b"x").unwrap();
+        let all: Vec<PathBuf> = ["/my store/liba.so", "/s/libb.so", "/s/libc.so"].iter().map(PathBuf::from).collect();
+        let ninja = "rule X\nbuild libours.so: LINK a.o | /my$ store/liba.so || order\n  LINK_LIBRARIES = /s/libc.so\nbuild libnot.so: LINK b.o | /s/libb.so\n";
+        assert_eq!(linked(ninja, &all, &d), [&all[0]]); remove(&d).unwrap();
     }
 }
