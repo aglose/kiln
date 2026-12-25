@@ -203,16 +203,17 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
         if let Some(f) = e["signing"]["file"].as_str() {
             let key = k.signing_for(&v);
             let explicit = k.signing.iter().find(|s| Some(s.name.as_str()) == key);
-            let own = match explicit {
-                Some(s) => o.text(&s.store_file).ok().map(|s| base.join(s)),
+            let actual = files::plain(Path::new(f));
+            let matches = match explicit {
+                Some(s) => o.text(&s.store_file).ok().map(|s| files::plain(&base.join(s))).as_deref() == Some(actual.as_path()),
                 None if key == Some("debug") => match &k.debug_keystore {
-                    Some(file) if a["standardDebugCredentials"] == true => Some(base.join(file)),
-                    None if a["standardDebugCredentials"] != false => kiln_android::sign::default_debug_keystore().ok(),
-                    _ => None,
+                    Some(file) if a["standardDebugCredentials"] == true => files::plain(&base.join(file)) == actual,
+                    None if a["standardDebugCredentials"] != false => kiln_android::sign::is_default_debug_keystore(&actual),
+                    _ => false,
                 },
-                None => None,
+                None => false,
             };
-            if own.as_deref().map(files::plain).as_deref() != Some(Path::new(f)) {
+            if !matches {
                 out.push(format!("Gradle signs with {}, and the build files do not", f.strip_prefix(root).unwrap_or(f)));
             }
         }
@@ -678,6 +679,19 @@ mod tests {
         assert!(gaps_with(&model.replace("true", "false"), key)[0].contains("signs with"));
         assert!(gaps_with(&model.replace("true", "null"), key)[0].contains("signs with"));
         assert!(gaps_with(&model.replace("AndroidDebugKey", "other"), key)[0].contains("alias"));
+
+        // AGP's XDG default debug keystore ($HOME/.config/.android/debug.keystore) matches without
+        // requiring `debugKeystore` in XDL, while standardDebugCredentials=false is still rejected.
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            let has_override = ["ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR"]
+                .iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+            if !has_override {
+                let xdg = Path::new(&home).join(".config/.android/debug.keystore");
+                let xdg_model = format!(r#"{{"android":{{"standardDebugCredentials":true}},"effective":{{"signing":{{"file":"{}","alias":"AndroidDebugKey"}}}}}}"#, xdg.display());
+                assert!(gaps(&xdg_model).is_empty(), "{:?}", gaps(&xdg_model));
+                assert!(gaps(&xdg_model.replace("true", "false"))[0].contains("signs with"));
+            }
+        }
     }
     #[test]
     fn unreadable_build_config_inputs_never_match_an_empty_string() {

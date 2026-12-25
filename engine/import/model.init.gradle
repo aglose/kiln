@@ -548,10 +548,16 @@ def describe = { p ->
       }
       def key = a.signingConfigs.findByName("debug")
       m.android.standardDebugCredentials = standard(key)
+      def debugFiles = [] as Set
       def debugFile = attempt { key?.storeFile?.toPath()?.toAbsolutePath()?.normalize() }
+      if (debugFile != null) debugFiles << debugFile
+      if (!["ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR"].any { System.getenv(it) }) {
+        def homeDebug = attempt { new File(System.getProperty("user.home"), ".android/debug.keystore").toPath().toAbsolutePath().normalize() }
+        if (homeDebug != null) debugFiles << homeDebug
+      }
       def aliases = a.signingConfigs.findAll { sc ->
-        sc.name != "debug" && standard(sc) && debugFile != null &&
-          attempt { sc.storeFile?.toPath()?.toAbsolutePath()?.normalize() } == debugFile
+        sc.name != "debug" && standard(sc) &&
+          debugFiles.contains(attempt { sc.storeFile?.toPath()?.toAbsolutePath()?.normalize() })
       }.collect { it.name }.sort()
       if (aliases) m.android.standardDebugAliases = aliases
     }
