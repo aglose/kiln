@@ -499,6 +499,82 @@ def universalCode = { p, m ->
   code
 }
 
+// The per-task configuration is the actual processor graph, including inherited
+// main dependencies for tests. Reading only "kapt" loses scoped declarations.
+def kaptModel = { p, m, v, tests ->
+  def ext = p.extensions.findByName("kapt")
+  if (ext == null) return
+  def unsupported = [] as Set
+  def options = attempt {
+    def args = ext.'additionalArguments$kotlin_gradle_plugin_common'
+    if (args.containsKey("kapt.kotlin.generated")) unsupported << "kapt.kotlin.generated"
+    if (ext.javacOptions) unsupported << "javacOptions"
+    if (ext.includeCompileClasspath == true || p.findProperty("kapt.include.compile.classpath") == "true")
+      unsupported << "includeCompileClasspath"
+    if (ext.detectMemoryLeaks != "default") unsupported << "detectMemoryLeaks"
+    if ((p.findProperty("kapt.classloaders.cache.size") ?: "0").toString() != "0")
+      unsupported << "processor classloader cache"
+    if (!ext.useLightAnalysis) unsupported << "useLightAnalysis"
+    ["keepJavacAnnotationProcessors", "strictMode", "stripMetadata", "dumpDefaultParameterValues",
+     "mapDiagnosticLocations", "showProcessorStats", "generateStubs"].each { flag ->
+      if (ext."$flag") unsupported << flag
+    }
+    if (p.findProperty("kapt.use.k2") == "false") unsupported << "kapt.use.k2"
+    [arguments: args, correctErrorTypes: ext.correctErrorTypes, useBuildCache: ext.useBuildCache]
+  }
+  if (options == null) unsupported << "unreadable extension"
+  // AGP's built-in Kotlin integration feeds its annotation processor path to
+  // kapt instead of javac. Its unit-test path is independent of the main path.
+  def builtIn = p.plugins.hasPlugin("com.android.legacy-kapt")
+  def inspect = { prefix ->
+    def name = "kapt${cap(prefix)}Kotlin".toString()
+    def cfg = builtIn ? "${prefix}AnnotationProcessorClasspath".toString() : "kaptClasspath_${name}".toString()
+    def verified = attempt {
+      def t = p.tasks.getByName(name)
+      if (t.kaptClasspath.files.toList() != p.configurations.getByName(cfg).files.toList()) unsupported << "processor path"
+      // On the JVM, older defaults also discover processors on the compile
+      // path. Kiln executes only those on the locked processor path.
+      if (t.includeCompileClasspath) {
+        def service = "META-INF/services/javax.annotation.processing.Processor"
+        def found = t.classpath.files.any { f ->
+          if (f.isDirectory()) return new File(f, service).isFile()
+          if (!f.isFile() || !f.name.endsWith(".jar")) return false
+          new java.util.zip.ZipFile(f).withCloseable { zip -> zip.getEntry(service) != null }
+        }
+        if (found) unsupported << "compile classpath discovery"
+      }
+      def extra = t.annotationProcessorOptionsProviders.get().any { provider ->
+        !builtIn || provider.class.name != "com.android.build.gradle.tasks.CommandLineArgumentProviderAdapter" || provider.asArguments()
+      }
+      if (t.annotationProcessorFqNames.get() || extra ||
+          t.annotationProcessorOptionProviders || t.kaptProcessJvmArgs.get()) unsupported << "processor overrides"
+      if (t.javacOptions.get() != ["--source": m.tasks.java.source]) unsupported << "javacOptions"
+      def actual = [:]
+      t.kaptPluginOptions.get().each { group ->
+        group.allOptions().each { id, entries ->
+          if (id != "org.jetbrains.kotlin.kapt3") unsupported << "plugin options"
+          entries.each { entry ->
+            if (entry.key != "kapt.kotlin.generated") actual[entry.key] = entry.value
+          }
+        }
+      }
+      if (actual != options.arguments) unsupported << "task arguments"
+      true
+    }
+    if (!verified) unsupported << "unreadable task"
+    classpath(p, cfg, "jar")
+  }
+  m.kapt = inspect(v)
+  if (tests) m.testKapt = inspect(v ? "${v}UnitTest" : "test")
+  if (builtIn) {
+    m.apt = []
+    if (tests) m.testApt = []
+    m.separateTestKapt = true
+  }
+  m.kaptOptions = options
+  m.unsupportedKapt = unsupported.toList().sort()
+}
+
 def describe = { p ->
   def v = V
   def a = p.extensions.findByName("android"); def m = [path: p.buildTreePath, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: gradle.rootProject.rootDir.toPath().relativize(p.projectDir.toPath()).toString(), plugins: p.plugins.collect { it.class.name }.unique()]
@@ -714,6 +790,7 @@ def describe = { p ->
     if (a) m.testManifests = classpath(p, "${u}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
   }
   m.tasks = tasksOf(p, v)
+  kaptModel(p, m, a ? v : "", m.testCompile != null)
   m.extraWork = workByModule.getOrDefault(p.buildTreePath, ["unverified task wiring for ${p.buildTreePath}".toString()])
   def assetCopies = verifiedAssetCopies[p.buildTreePath]?.values()?.toList()?.sort { it.name }
   if (assetCopies) m.generatedAssets = assetCopies
@@ -771,7 +848,7 @@ if (gradle.parent == null) {
           if (gradle.includedBuilds) {
             def names = [v, v ? v + "UnitTest" : "test", v ? v + "TestFixtures" : "testFixtures", v + "AndroidTest"].collectMany { prefix ->
               ["CompileClasspath", "RuntimeClasspath"].collect { prefix ? prefix + it : it.uncapitalize() } +
-                ["ksp${cap(prefix)}KotlinProcessorClasspath".toString()]
+                ["ksp${cap(prefix)}KotlinProcessorClasspath".toString(), "kaptClasspath_kapt${cap(prefix)}Kotlin".toString()]
             }
             def selected = [:]
             names.each { name ->

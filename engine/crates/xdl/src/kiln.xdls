@@ -180,6 +180,8 @@ record Dependencies {
   runtimeOnly: [Dependency]?
   /// Code generators that KSP runs.
   ksp: [Dependency]?
+  /// Java annotation processors run on Kotlin stubs and Java sources. Unit tests inherit main processors.
+  kapt: [Dependency]?
   /// Code generators that `javac` runs (Java annotation processors).
   annotationProcessor: [Dependency]?
 }
@@ -227,6 +229,8 @@ record Fixtures {
 record UnitTests {
   /// Run only processors from testDependencies.unit.ksp for unit tests.
   separateKsp: Bool = false
+  /// Use only testDependencies.unit.kapt, as Android's built-in kapt does.
+  separateKapt: Bool = false
   /// Select android or standard-jvm for a group:name already on the unit test path.
   jvmEnvironments: [String: String]?
   /// Ant patterns relative to the compiled test classes directory.
@@ -340,7 +344,18 @@ record Sources {
   aidl: [String]?
 }
 
+record Kapt {
+  /// Processor arguments without the -A prefix. Kiln supplies kapt.kotlin.generated.
+  arguments: [String: String]?
+  /// Preserve references to types that processors will generate in Kotlin's Java stubs.
+  correctErrorTypes: Bool = false
+  /// Permit reuse of an intact run when all processor inputs are unchanged.
+  useBuildCache: Bool = true
+}
+
 record Kotlin {
+  /// Settings for processors declared in the kapt dependency bucket.
+  kapt: Kapt?
   /// Add the Kotlin standard library when the module does not declare it.
   addStdlib: Bool = true
   /// Name used in Kotlin metadata and internal JVM member names.

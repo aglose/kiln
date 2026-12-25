@@ -9,6 +9,7 @@ use crate::eval::{check, check_block, By, Item, Merge, Origin, Rec, Rules, Val};
 use crate::outside::{plain, Given, Outside, Source, SourceKind};
 use crate::schema::Schema;
 use crate::syntax::{parse, Document, Kind, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -129,10 +130,22 @@ pub struct NativeCode {
 
 #[derive(Clone, Debug, Default)]
 pub struct Kotlin {
+    pub kapt: Option<Kapt>,
     pub module_name: Option<String>,
     pub opt_in: Vec<String>,
     pub arguments: Vec<String>,
     pub warnings_as_errors: Option<Given<bool>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kapt {
+    pub arguments: BTreeMap<String, String>,
+    pub correct_error_types: bool,
+    pub use_build_cache: bool,
+}
+
+impl Default for Kapt {
+    fn default() -> Self { Self { arguments: BTreeMap::new(), correct_error_types: false, use_build_cache: true } }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -159,6 +172,7 @@ pub struct Fixtures {
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
     pub separate_ksp: bool,
+    pub separate_kapt: bool,
     pub jvm_environments: Vec<(String, String)>,
     pub include_classes: Vec<String>,
     pub exclude_classes: Vec<String>,
@@ -526,16 +540,18 @@ pub enum Bucket {
     CompileOnlyApi,
     RuntimeOnly,
     Ksp,
+    Kapt,
     AnnotationProcessor,
 }
 
-const BUCKETS: [(&str, Bucket); 7] = [
+const BUCKETS: [(&str, Bucket); 8] = [
     ("api", Bucket::Api),
     ("implementation", Bucket::Implementation),
     ("compileOnly", Bucket::CompileOnly),
     ("compileOnlyApi", Bucket::CompileOnlyApi),
     ("runtimeOnly", Bucket::RuntimeOnly),
     ("ksp", Bucket::Ksp),
+    ("kapt", Bucket::Kapt),
     ("annotationProcessor", Bucket::AnnotationProcessor),
 ];
 
@@ -599,7 +615,7 @@ impl Dependency {
             Scope::Fixtures => "testFixtures",
         };
         let only = self.only.as_deref().unwrap_or("");
-        let parts = if self.bucket == Bucket::Ksp { ["ksp", scope, only] } else { [scope, only, bucket] };
+        let parts = if matches!(self.bucket, Bucket::Ksp | Bucket::Kapt) { [bucket, scope, only] } else { [scope, only, bucket] };
         let mut out = String::new();
         for p in parts.into_iter().filter(|p| !p.is_empty()) {
             if out.is_empty() { out.push_str(p) } else { out.push_str(&upper(p)) }
@@ -655,6 +671,7 @@ impl Module {
         // KSP can give tests their own processor path.
         m.dependencies.retain(|d| match d.scope {
             Scope::Main => matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly)
+                || d.bucket == Bucket::Kapt && !self.testing.separate_kapt
                 || d.bucket == Bucket::Ksp && !self.testing.separate_ksp,
             Scope::Unit => true,
             Scope::Device | Scope::Fixtures => false,
@@ -1416,6 +1433,10 @@ impl<'e, 'a> Build<'e, 'a> {
         let Some(d) = self.rec(r, prop) else { return };
         for (name, bucket) in BUCKETS {
             for i in self.items(d, name) {
+                if bucket == Bucket::Kapt && matches!(scope, Scope::Device | Scope::Fixtures) {
+                    self.error(i.at, "kapt is supported for main and unit test sources only", "use dependencies or testDependencies.unit");
+                    continue;
+                }
                 let mut add = |b: &mut Self, on: On, test_fixtures: bool, exclude: Vec<(String, Option<String>)>, transitive, artifact: Option<Artifact>| {
                     let new = Dependency { scope, bucket, only: only.map(Into::into), on, test_fixtures, exclude, transitive, artifact, from: b.at(i.at), via };
                     // A feature and the module may name the same thing; it counts once.
@@ -1565,11 +1586,23 @@ impl<'e, 'a> Build<'e, 'a> {
             }
         }
         let mut kotlin = self.rec(r, "kotlin").map_or_else(Kotlin::default, |k| Kotlin {
+            kapt: self.rec(k, "kapt").map(|a| Kapt {
+                arguments: self.map(a, "arguments").filter_map(|(key, item)| Some((key, text_of(item)?))).collect(),
+                correct_error_types: self.flag(a, "correctErrorTypes"),
+                use_build_cache: self.flag(a, "useBuildCache"),
+            }),
             module_name: self.text(k, "moduleName"),
             opt_in: self.texts(k, "optIn"),
             arguments: self.texts(k, "compilerArguments"),
             warnings_as_errors: self.switch(k, "warningsAsErrors"),
         });
+        if let Some(a) = self.rec(r, "kotlin").and_then(|k| self.rec(k, "kapt")) {
+            for (key, item) in self.map(a, "arguments").collect::<Vec<_>>() {
+                if key.is_empty() || key.contains('=') || key == "kapt.kotlin.generated" {
+                    self.error(item.at, "invalid or reserved kapt argument", "use an annotation processor option name without -A or =");
+                }
+            }
+        }
         if m.path == ":" && kotlin.module_name.is_none() {
             kotlin.module_name = Some(if project_name.is_empty() { "root".into() } else { project_name.into() });
         }
@@ -1641,6 +1674,7 @@ impl<'e, 'a> Build<'e, 'a> {
         let Some(r) = self.rec(r, "testing") else { return t };
         t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
+            t.separate_kapt = self.flag(u, "separateKapt");
             t.separate_ksp = self.flag(u, "separateKsp");
             for (key, item) in self.map(u, "jvmEnvironments") {
                 let Some(value) = text_of(item) else { continue };

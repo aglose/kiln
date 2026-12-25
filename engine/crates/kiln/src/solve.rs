@@ -254,7 +254,15 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
             if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_modules("Compile").into_iter().chain(parcelize(m, v, "Compile")))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
             if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
-            if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::AnnotationProcessor) && seen.insert(id("apt")) { jobs.push(Job { key: id("apt"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::AnnotationProcessor], None)), app: w, first: own(m, v, &[Bucket::AnnotationProcessor]).collect(), manifests: None, on: on(&[Bucket::AnnotationProcessor]) }); }
+            for (kind, bucket) in [("apt", Bucket::AnnotationProcessor), ("kapt", Bucket::Kapt)] {
+                if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == bucket) && seen.insert(id(kind)) {
+                    jobs.push(Job {
+                        key: id(kind), m, request: Request::nothing(),
+                        root: side("root", "", deps(p, m, v, Scope::Main, &[bucket], None)),
+                        app: w, first: own(m, v, &[bucket]).collect(), manifests: None, on: on(&[bucket]),
+                    });
+                }
+            }
             if m.is_synthetic() && seen.insert(id("runtime")) {
                 let manifests = (m.tests.is_some() && m.android.is_some() || m.fixtures_android_resources()).then(|| id("manifests"));
                 let scope = if m.tests.is_some() && m.android.is_some() { Scope::Unit } else { Scope::Main };

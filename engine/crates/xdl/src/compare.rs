@@ -173,6 +173,15 @@ impl Compare<'_> {
         if let (true, Some(a)) = (g.is_object(), k) {
             self.android(g, a);
         }
+        if t["kaptOptions"].is_object() || m.kotlin.kapt.is_some() {
+            let opts = &t["kaptOptions"];
+            let ours = m.kotlin.kapt.clone().unwrap_or_default();
+            self.line("kapt correctErrorTypes", shown(&opts["correctErrorTypes"]), Some(ours.correct_error_types.to_string()), "");
+            self.line("kapt useBuildCache", shown(&opts["useBuildCache"]), Some(ours.use_build_cache.to_string()), "");
+            // Values may contain secrets. Compare the entire map but only report whether it matches.
+            let same = opts["arguments"] == serde_json::json!(ours.arguments);
+            self.line("kapt arguments", Some("configured".into()), Some(if same { "configured" } else { "different" }.into()), "");
+        }
         let tasks = &t["tasks"];
         let k = &tasks["kotlin"];
         if k.is_object() {

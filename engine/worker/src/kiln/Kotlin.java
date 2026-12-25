@@ -42,6 +42,34 @@ final class Kotlin {
         }
         if (names != null) { var all = new HashSet<String>(in.all("source")); names.save(Path.of(in.one("names")), in.m.containsKey("ic") && in.one("changes").equals("known"), all); }
     }
+    /** Generate stubs with the project's compiler. Process them once together with
+     * Java sources, using a fresh processor loader and a separate class output. */
+    static void kapt(Msg in, Msg out, Log log) throws Exception {
+        var root = Path.of(in.one("kapt-dir"));
+        var stubs = Files.createDirectories(root.resolve("stubs"));
+        var java = Files.createDirectories(root.resolve("java"));
+        var kotlin = Files.createDirectories(root.resolve("kotlin"));
+        var classes = Files.createDirectories(root.resolve("classes"));
+        var apt = new Msg().put("out", classes.toString()).put("gen", java.toString());
+        for (var key : List.of("processor", "lib")) for (var f : in.all(key)) apt.put(key, f);
+        for (var arg : in.all("javac-arg")) apt.put("arg", arg);
+        apt.put("arg", "-proc:only").put("arg", "-Akapt.kotlin.generated=" + kotlin);
+        for (var option : in.all("option")) apt.put("arg", "-A" + option);
+        for (var f : in.all("source")) if (f.endsWith(".java")) apt.put("source", f);
+        if (in.all("source").stream().anyMatch(f -> f.endsWith(".kt"))) {
+            var prefix = "org.jetbrains.kotlin.kapt3:";
+            for (var opt : List.of("aptMode=stubs", "stubs=" + stubs, "sources=" + java, "classes=" + classes,
+                    "includeCompileClasspath=false", "correctErrorTypes=" + in.one("correct-errors"))) {
+                in.put("plugin-option", prefix + opt);
+            }
+            for (var f : in.all("processor")) in.put("plugin-option", prefix + "apclasspath=" + f);
+            compile(in.put("out", root.resolve("scratch").toString()), out, log);
+            try (var files = Files.walk(stubs)) {
+                files.filter(f -> f.toString().endsWith(".java")).sorted().forEach(f -> apt.put("source", f.toString()));
+            }
+        }
+        if (!apt.all("source").isEmpty()) Javac.run(apt, out, log);
+    }
     /** What others can see of a jar or class folder: the folder `to` receives Kotlin's own description of it as `file`, `abi` is a hash of it. */
     static void snapshot(Msg in, Msg out, Log log) throws Exception {
         var kt = chain(in); var op = Calls.snapshot(kt, in);

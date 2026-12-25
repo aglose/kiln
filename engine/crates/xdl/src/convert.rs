@@ -40,7 +40,7 @@ pub(crate) const PLUGIN_ARGUMENTS: [&str; 2] = ["-Xuse-inline-scopes-numbers", "
 const COMPILER: [&str; 4] = ["kotlin.", "java", "compose.", "processorOptions"];
 
 /// The end of a plugin's class name, and Kiln's word for it. An empty word: it has no part in building the app.
-const PLUGINS: [(&str, &str); 30] = [
+const PLUGINS: [(&str, &str); 31] = [
     ("ComposeCompilerGradleSubplugin", "compose"),
     ("HiltGradlePlugin", "hilt"),
     ("RoomGradlePlugin", "room"),
@@ -58,6 +58,7 @@ const PLUGINS: [(&str, &str); 30] = [
     ("BaselineProfileAppTargetPlugin", ""),
     ("BaselineProfileWrapperPlugin", ""),
     ("KspGradleSubplugin", ""),
+    ("Kapt3GradleSubplugin", ""),
     ("BuildMetricsPlugin", ""),
     ("KotlinBaseApiPlugin", ""),
     ("KotlinPluginWrapper", ""),
@@ -85,6 +86,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
                 | "LifecycleBasePlugin" | "BasePlugin" | "JvmEcosystemPlugin" | "ReportingBasePlugin" | "JvmToolchainsPlugin"
                 | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin" | "JavaTestFixturesPlugin");
         }
+        if p == "com.android.build.gradle.AndroidKaptPlugin" { return true; }
         if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin") { return true; }
         PLUGINS.iter().any(|x| x.0 == name)
     };
@@ -376,11 +378,12 @@ struct Names<'m> {
 /// `testDemoImplementation` as `flavors[demo].testDependencies.unit.implementation`. None for one that a plugin uses
 /// for itself.
 fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Result<String, String>> {
-    let (bucket, rest) = if let Some(rest) = configuration.strip_prefix("ksp") {
+    let (bucket, rest) = if let Some(prefix) = ["ksp", "kapt"].into_iter().find(|p| configuration.starts_with(p)) {
+        let rest = &configuration[prefix.len()..];
         if !rest.is_empty() && !rest.starts_with(|c: char| c.is_uppercase()) || rest.starts_with("Plugin") {
             return None;
         }
-        ("ksp", rest.to_string())
+        (prefix, rest.to_string())
     } else {
         let bucket = ["compileOnlyApi", "api", "implementation", "compileOnly", "runtimeOnly", "annotationProcessor"].into_iter().find(|b| {
             configuration == *b || configuration.strip_suffix(&upper(b)).is_some_and(|r| !r.is_empty())
@@ -421,7 +424,7 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
 
 /// Configurations that belong to Gradle or a plugin, not to the build file.
 pub(crate) fn internal(configuration: &str) -> bool {
-    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools", "dokka", "sortDependencies"];
+    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "kotlinKaptWorkerDependencies", "kaptClasspath_", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools", "dokka", "sortDependencies"];
     starts.iter().any(|s| configuration.starts_with(s)) || configuration.ends_with("Classpath") || configuration.ends_with("ClasspathForLint") || configuration.contains("CompilerPlugin")
 }
 
@@ -696,6 +699,7 @@ impl Names<'_> {
                 f.push(Fact::one(format!("testing.unit.jvmEnvironments[{}]", quote(key)), quote(value)));
             }
         }
+        if m["separateTestKapt"] == true { f.push(Fact::one("testing.unit.separateKapt", "true")); }
         if m["separateTestKsp"] == true { f.push(Fact::one("testing.unit.separateKsp", "true")); }
         for field in ["includeClasses", "excludeClasses", "includeTests", "excludeTests", "includeTags", "excludeTags", "includeCategories", "excludeCategories"] {
             f.extend(list(run, field).filter_map(Json::as_str).map(|x| Fact::of(format!("testing.unit.{field}"), quote(x))));
@@ -926,7 +930,10 @@ impl Names<'_> {
                     }
                     continue;
                 }
-                let value = self.dependency(d).map_err(|e| format!("{path}, {c}: {e}"))?;
+                let value = if c.starts_with("kapt") && d["files"].is_array() {
+                    let files = list(d, "files").filter_map(Json::as_str).map(|f| quote(&in_module(f))).collect::<Vec<_>>();
+                    format!("{{ files [{}] }}", files.join(", "))
+                } else { self.dependency(d).map_err(|e| format!("{path}, {c}: {e}"))? };
                 let to_module = |name: &str| (c == name).then(|| value.clone());
                 if let Some(v) = to_module("coreLibraryDesugaring") {
                     f.push(Fact::one("desugaring", v));
@@ -999,6 +1006,18 @@ impl Names<'_> {
             }
             if let Some((n, v)) = o.strip_prefix(Metro::PLUGIN).and_then(|o| o.strip_prefix(':')?.split_once('=')).filter(|(n, v)| !Metro::usual(n, v)) {
                 f.push(Fact::one(format!("metro.options[{}]", quote(n)), quote(v)));
+            }
+        }
+        if let Some(opts) = m["kaptOptions"].as_object() {
+            for key in ["correctErrorTypes", "useBuildCache"] {
+                if let Some(v) = opts.get(key).and_then(Json::as_bool) {
+                    f.push(Fact::one(format!("kotlin.kapt.{key}"), v.to_string()));
+                }
+            }
+            for (name, value) in m["kaptOptions"]["arguments"].as_object().into_iter().flatten() {
+                if let Some(v) = value.as_str() {
+                    f.push(Fact::one(format!("kotlin.kapt.arguments[{}]", quote(name)), quote(v)));
+                }
             }
         }
         for (name, v) in m["tasks"]["ksp"]["options"].as_object().into_iter().flatten() {
