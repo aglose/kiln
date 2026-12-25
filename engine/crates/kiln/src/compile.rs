@@ -1,7 +1,7 @@
 //! From sources to class files: generated sources, KSP, Kotlin, Java, and Hilt's component.
 use crate::{engine::{android, hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove, stamp_of}, reach, shape, worker::Msg};
 use kiln_android::{generated, symbols::Table, viewbinding};
-use kiln_xdl::project::{upper, Metro, Bucket, ConstantValue, Module, ModuleKind, On, Project, Scope, Variant};
+use kiln_xdl::project::{upper, Metro, Bucket, Constant, ConstantValue, GitField, Module, ModuleKind, On, Project, Scope, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, time::Instant};
 
 /// Marker classes of Hilt. A change of one of them can add to the component or take away from it.
@@ -106,7 +106,9 @@ impl Engine {
         if let Some((a, c)) = m.android.as_ref().and_then(|a| Some((a, a.build_config.as_ref()?))) {
             let mut fields: BTreeMap<&str, (&str, String)> = BTreeMap::new();
             let flavors: Vec<_> = v.flavors.iter().filter_map(|n| a.flavors.iter().find(|f| &f.name == n)).collect(); let more = flavors.iter().rev().flat_map(|f| &f.build_config).chain(a.build_types.iter().filter(|b| b.name == v.build_type).flat_map(|b| &b.build_config));
-            for x in c.iter().chain(more) { let v = match &x.value { ConstantValue::Java(j) => j.clone(), ConstantValue::Plain(g) => { let t = self.p.outside.text(g)?; if x.java_type == "String" { java_text(&t) } else { t } } }; fields.insert(&x.name, (&x.java_type, v)); }
+            for x in c.iter().chain(more) {
+                fields.insert(&x.name, (&x.java_type, constant(&self.p, x)?));
+            }
             let list: Vec<_> = fields.iter().map(|(n, (t, v))| generated::Field { java_type: t, name: n, value: v, comment: None }).collect(); let (id, code, name) = self.app_id(m)?;
             let of = if m.kind == ModuleKind::AndroidApplication { generated::BuildConfigOf::App { application_id: &id, version_code: code.map(|c| c as i32), version_name: name.as_deref() } } else { generated::BuildConfigOf::Library };
             let fl: Vec<(&str, &str)> = flavors.iter().map(|f| (f.dimension.as_str(), f.name.as_str())).collect(); let t = generated::build_config(&a.namespace, &of, self.debuggable(m), &v.build_type, &fl, &list).map_err(|e| e.to_string())?;
@@ -325,6 +327,34 @@ fn java_args(m: &Module) -> Vec<String> {
     let v = m.java.to_string(); let mut a: Vec<String> = ["-source", &v, "-target", &v, "-encoding", "UTF-8", "-g", "-nowarn"].iter().map(|x| x.to_string()).collect();
     if m.android.is_some() { a.push("-XDstringConcat=inline".into()); } a
 }
+/// Compare exactly the Java expression that generation will use. Git values
+/// are read again on each build, even if no source file changed.
+pub fn constant(p: &Project, field: &Constant) -> Res<String> {
+    match &field.value {
+        ConstantValue::Java(j) => Ok(j.clone()),
+        ConstantValue::Plain(g) => {
+            let t = p.outside.text(g)?;
+            Ok(if field.java_type == "String" { java_text(&t) } else { t })
+        }
+        ConstantValue::Git(git) => {
+            let mut command = std::process::Command::new("git");
+            command.current_dir(&p.root).arg("rev-parse");
+            match git {
+                GitField::Branch => { command.arg("--abbrev-ref"); }
+                GitField::Revision(Some(n)) => { command.arg(format!("--short={n}")); }
+                GitField::Revision(None) => {}
+            }
+            let failed = || format!("cannot read Git HEAD for BuildConfig field {}", field.name);
+            let output = command.arg("HEAD").output().map_err(|_| failed())?;
+            let value = std::str::from_utf8(&output.stdout).map_err(|_| failed())?.trim();
+            if !output.status.success() || !output.stderr.is_empty() || value.is_empty() || value.contains(['\r', '\n']) {
+                return Err(failed());
+            }
+            Ok(java_text(value))
+        }
+    }
+}
+
 /// A text as Java writes it.
 pub fn java_text(t: &str) -> String { let mut o = String::from('"'); for c in t.chars() { match c { '"' => o.push_str("\\\""), '\\' => o.push_str("\\\\"), '\n' => o.push_str("\\n"), '\r' => o.push_str("\\r"), '\t' => o.push_str("\\t"), c => o.push(c) } } o.push('"'); o }
 

@@ -189,6 +189,7 @@ pub struct Android {
     pub missing_dimensions: Vec<(String, Vec<String>)>,
     pub packaging: Packaging,
     pub signing: Vec<SigningKey>,
+    pub debug_keystore: Option<String>,
     pub bundle: Bundle,
     // Of an app.
     pub keep_rules: Vec<KeepRules>,
@@ -220,6 +221,13 @@ pub enum ConstantValue {
     Plain(Given<String>),
     /// An expression in Java.
     Java(String),
+    Git(GitField),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GitField {
+    Branch,
+    Revision(Option<u8>),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1156,7 +1164,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             let module_directory = self.text(x, "moduleDirectory");
             if let Some(dir) = &module_directory {
-                let plain = dir.replace("[revision]", "version");
+                let plain = dir.replace("[revision]", "version").replace("[module]", "module");
                 if !dir.contains("[revision]") || plain.split('/').any(|s| s.is_empty() || s == "." || s.contains("..")
                     || !s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))) {
                     self.error(i.at, "invalid moduleDirectory", "use a relative directory such as sdk-[revision]");
@@ -1507,6 +1515,19 @@ impl<'e, 'a> Build<'e, 'a> {
                 Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "JavaConstant" => {
                     (self.text(See(rec), "type").unwrap_or_default(), ConstantValue::Java(self.text(See(rec), "value").unwrap_or_default()))
                 }
+                Val::Rec(rec) if &*self.e.s.scopes[rec.scope].name == "GitConstant" => {
+                    let short = self.int(See(rec), "short");
+                    let field = match (self.text(See(rec), "git").as_deref(), short) {
+                        (Some("branch"), None) => GitField::Branch,
+                        (Some("revision"), None) => GitField::Revision(None),
+                        (Some("revision"), Some(n @ 4..=40)) => GitField::Revision(Some(n as u8)),
+                        _ => {
+                            self.error(i.at, "short requires a Git revision and a length from 4 to 40", "");
+                            continue;
+                        }
+                    };
+                    ("String".into(), ConstantValue::Git(field))
+                }
                 Val::Rec(rec) => {
                     let Some(source) = self.source(i) else { continue };
                     // The type follows from what stands in for a missing value; without that it is text.
@@ -1627,6 +1648,10 @@ impl<'e, 'a> Build<'e, 'a> {
         }
         match kind {
             ModuleKind::AndroidApplication => {
+                a.debug_keystore = self.text(r, "debugKeystore");
+                if a.debug_keystore.is_some() && a.signing.iter().any(|k| k.name == "debug") {
+                    self.error(r.0.at, "debugKeystore and signing both define the debug key", "choose one");
+                }
                 a.application_id = self.text(r, "applicationId");
                 a.version_code = self.given(r, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None });
                 a.keep_rules = self.items(r, "keepRules").iter().filter_map(keep_rules).collect();

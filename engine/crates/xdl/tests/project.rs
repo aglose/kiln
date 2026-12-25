@@ -445,3 +445,16 @@ fn one_flavor_cannot_supply_metro_to_every_variant() {
     let demo = m.variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
     assert!(m.dependencies_in(Scope::Main, &demo).any(|d| d.via == Some("metro")));
 }
+
+#[test]
+fn git_fields_and_debug_keys_must_be_unambiguous() {
+    for invalid in ["git :branch, short 8", "git :revision, short 3", "git :revision, short 41"] {
+        let app = APP.replace("LIMIT: 5", &format!("REF: {{ {invalid} }}"));
+        assert!(errors(ROOT, &[("app", &app)]).contains("short requires"));
+    }
+    let app = APP.replace("LIMIT: 5", "REF: { git :tag }");
+    assert!(!errors(ROOT, &[("app", &app)]).is_empty());
+    let app = APP.replace("versionCode 3", r#"debugKeystore "a"
+  signing [debug: { storeFile "b", storePassword { env "S" }, keyAlias "x", keyPassword { env "K" } }]"#);
+    assert!(errors(ROOT, &[("app", &app)]).contains("both define the debug key"));
+}

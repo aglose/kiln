@@ -27,8 +27,6 @@ def diagnostics(messages):
         "- :app: Kiln cannot verify Gradle's task :app:copyFdroidDebugLicenseeReportToAssets wired to :app:mergeFdroidDebugAssets",
         "- :app: Kiln cannot verify Gradle's task :app:licenseeAndroidFdroidDebug wired to :app:copyFdroidDebugLicenseeReportToAssets",
         "- :app: splits are not supported: abi",
-        "- :app: Gradle signs with /app/signature/debug.keystore, and the build files do not",
-        "- :app: these fields of BuildConfig are not the same in Gradle and in the build files: GIT_BRANCH_NAME, GIT_REVISION",
     })
     for module, database in [("cachestore", "Cache"), ("push", "Push"), ("session-storage", "Session")]:
         path = f":libraries:{module}:impl"
@@ -72,9 +70,18 @@ def compare(root, messages):
     assert '"string/app_name": "Element X dbg"' in app_xdl
     assert '"string/login_redirect_scheme": "io.element.android.debug"' in app_xdl
     assert 'OAUTH_CLIENT_URI_PATH: "apps/android"' in (root / "libraries/matrix/api/kiln.xdl").read_text()
-    for field in ("GIT_REVISION", "GIT_BRANCH_NAME"):
-        assert app["android"]["constantsInEffect"][field]["value"] is None
-        assert f'{field}: {{ localProperty "{field}" }}' in app_xdl
+    assert app["android"]["standardDebugCredentials"] is True
+    assert app["effective"]["signing"]["file"] == str(root / "app/signature/debug.keystore")
+    assert app["effective"]["signing"]["alias"] == "androiddebugkey"
+    assert 'debugKeystore "signature/debug.keystore"' in app_xdl
+    revision = subprocess.check_output(["git", "rev-parse", "--short=8", "HEAD"], cwd=root, text=True).strip()
+    for field, kind, value in [("GIT_REVISION", "revision", revision), ("GIT_BRANCH_NAME", "branch", "HEAD")]:
+        provider = app["android"]["constantsInEffect"][field]
+        assert provider["value"] is None and provider["git"] == kind
+        assert app["effective"]["buildConfigFields"][field] == ["String", f'"{value}"']
+    assert app["android"]["constantsInEffect"]["GIT_REVISION"]["short"] == 8
+    assert "GIT_REVISION: { git :revision, short 8 }" in app_xdl
+    assert "GIT_BRANCH_NAME: { git :branch }" in app_xdl
     lock = (root / "kiln.lock").read_text()
     if app["agp"] != "9.5.3" or 'androidPlugin "9.5.3"' not in (root / "kiln.xdl").read_text():
         raise AssertionError("Element X did not import the 9.5.3 Android plugin profile")
@@ -107,7 +114,7 @@ def compare(root, messages):
             raise AssertionError(f"{field} order differs from Gradle")
     if "last import did not pass" not in refused(root, "build", "--locked", "--offline")[0]:
         raise AssertionError("The import refusal did not block the build")
-    print("270 modules, 465 ordered runtime entries, 29 known diagnostics, build blocked")
+    print("270 modules, 465 ordered runtime entries, 27 known diagnostics, build blocked")
 
 
 def check(root):

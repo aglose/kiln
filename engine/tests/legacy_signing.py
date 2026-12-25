@@ -1,4 +1,5 @@
 """Verify APK signature selection and replacement with the Android SDK."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -113,3 +114,52 @@ with tempfile.TemporaryDirectory() as folder:
         cwd=root, text=True, env=env))
     for field in ("apk", "testApk"):
         verify(Path(result[field]), 21)
+
+    # A project debug key must sign with the same certificate after a clean
+    # build. Missing stores must not be generated or fall back to ~/.android.
+    store = module / "project debug.jks"
+    keytool = Path(os.environ["JAVA_HOME"]) / "bin/keytool"
+    key = ["-alias", "androiddebugkey", "-keystore", store, "-storepass", "android"]
+    subprocess.run([keytool, "-genkeypair", *key, "-storetype", "JKS", "-keyalg", "RSA",
+                    "-keypass", "android", "-dname", "CN=Team", "-validity", "30"], check=True)
+    cert = hashlib.sha256(subprocess.check_output([keytool, "-exportcert", *key])).hexdigest()
+    config.write_text(original.replace("targetSdk", '''debugKeystore "project debug.jks"
+  buildConfig [REF: { git :branch }, SHA: { git :revision, short 8 }, FULL: { git :revision }]
+  targetSdk'''))
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+    def commit():
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.org",
+            "commit", "--no-gpg-sign", "--allow-empty", "-m", "build input")
+
+    git("init", "-q", "-b", "fixture")
+    assert "cannot read Git HEAD" in str(build("debug", success=False))
+    commit()
+
+    def check_git(*options):
+        path = Path(build("debug", *options)["apk"])
+        info = subprocess.check_output([tools / "apksigner", "verify", "--print-certs", path], text=True)
+        assert f"certificate SHA-256 digest: {cert}" in info, info
+        generated, = (path.parent / "generated").rglob("BuildConfig.java")
+        text = generated.read_text()
+        for field, args in [("REF", ["--abbrev-ref"]), ("SHA", ["--short=8"]), ("FULL", [])]:
+            assert f'{field} = "{git("rev-parse", *args, "HEAD")}";' in text, text
+        return path.read_bytes()
+
+    first = check_git()
+    assert not build("debug", *flags)["steps"]
+    git("checkout", "-q", "-b", "topic/test")
+    changed = check_git(*flags)
+    assert first != changed
+    commit()
+    second = check_git(*flags)
+    assert second != changed
+    git("checkout", "-q", "--detach")
+    detached = check_git(*flags)
+    assert detached != second
+    shutil.rmtree(root / ".kiln")
+    assert check_git(*flags) == detached
+    store.unlink()
+    assert store.name in str(build("debug", *flags, success=False)) and not store.exists()
