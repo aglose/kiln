@@ -52,10 +52,30 @@ impl Engine {
     /// The files with the rules of the baseline profile, the libraries' first, and those of the startup profile.
     fn profile_rules(&self, app: &Module) -> Res<(Vec<PathBuf>, Vec<PathBuf>)> {
         let (mut l, mut start) = (vec![], vec![]);
-        for n in self.libs("runtime", app) { let f = if n.starts_with(':') { let m = self.module(n)?; if m.android.is_none() { continue; } self.p.root.join(&m.dir).join("src/main/baseline-prof.txt") } else { match &self.library(n)?.1 { Some(a) => a.dir.join("baseline-prof.txt"), None => continue } }; if f.is_file() { l.push(f); } }
-        // The plugin that records profiles leaves them in `generated`.
-        let made = app.features.baseline_profile.as_ref(); let mut dirs = self.folders(app, "baselineProfiles"); if made.is_some() { dirs.extend(self.folders(app, "generated/baselineProfiles")); }
-        for f in dirs.iter().flat_map(|d| list(d, &|_| true)) { if f.file_name().is_some_and(|n| n == "startup-prof.txt") { if made.is_some_and(|b| b.dex_layout_optimization) { start.push(f.clone()); } } l.push(f); }
+        for n in self.libs("runtime", app) {
+            if n.starts_with(':') {
+                let m = self.module(n)?;
+                if m.android.is_none() { continue; }
+                let legacy = self.p.root.join(&m.dir).join("src/main/baseline-prof.txt");
+                if legacy.is_file() { l.push(legacy); }
+                // AGP prepares one baseline profile from all of the library's
+                // selected source sets, including any startup rules.
+                for d in self.folders(m, "baselineProfiles") { l.extend(list(&d, &|_| true)); }
+            } else if let Some(a) = &self.library(n)?.1 {
+                let f = a.dir.join("baseline-prof.txt");
+                if f.is_file() { l.push(f); }
+            }
+        }
+        // The application's startup-prof.txt controls R8's dex layout.
+        // It is separate from the rules installed on the device.
+        let made = app.features.baseline_profile.as_ref();
+        let mut dirs = self.folders(app, "baselineProfiles");
+        if made.is_some() { dirs.extend(self.folders(app, "generated/baselineProfiles")); }
+        for f in dirs.iter().flat_map(|d| list(d, &|_| true)) {
+            if f.file_name().is_some_and(|n| n == "startup-prof.txt") {
+                if made.is_none_or(|b| b.dex_layout_optimization) { start.push(f); }
+            } else { l.push(f); }
+        }
         let f = self.p.root.join(&app.dir).join("src/main/baseline-prof.txt"); if f.is_file() { l.push(f); } Ok((l, start))
     }
     fn sums(&self, files: &[PathBuf]) -> Res<String> { files.iter().map(|f| Ok(self.hashes.of(f)?.to_hex().to_string())).collect::<Res<Vec<_>>>().map(hash) }
