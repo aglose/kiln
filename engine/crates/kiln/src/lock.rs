@@ -47,16 +47,22 @@ fn aapt2(plugin: AndroidPlugin) -> (&'static str, [(&'static str, &'static str);
 const PROTOC: [&str; 4] = ["linux-x86_64", "linux-aarch_64", "osx-x86_64", "osx-aarch_64"];
 /// The version of JaCoCo that comes with the Android tools.
 const JACOCO: &str = "0.8.14";
-// The Compose compiler plugin supplies a separate mapping generator. Only
-// enable the version whose mapping format has been compared with Gradle.
-const COMPOSE_MAPPING: &[&str] = &[
-    "org.jetbrains.kotlin:compose-group-mapping:2.4.21",
-    "org.jetbrains.kotlin:kotlin-stdlib:2.2.21",
-    "org.ow2.asm:asm:9.9.1", "org.ow2.asm:asm-tree:9.9.1",
-];
+// The Compose compiler plugin supplies a separate mapping generator starting in Kotlin 2.3.
+const COMPOSE_MAPPING_ASM: &str = "9.9.1";
+pub(crate) fn compose_mapping_artifact(kotlin: &str) -> String {
+    format!("org.jetbrains.kotlin:compose-group-mapping:{kotlin}")
+}
+fn compose_mapping_parts(kotlin: &str) -> Vec<String> {
+    vec![
+        compose_mapping_artifact(kotlin),
+        format!("org.jetbrains.kotlin:kotlin-stdlib:{kotlin}"),
+        format!("org.ow2.asm:asm:{COMPOSE_MAPPING_ASM}"),
+        format!("org.ow2.asm:asm-tree:{COMPOSE_MAPPING_ASM}"),
+    ]
+}
 fn compose_mapping(p: &Project) -> bool {
-    p.kotlin_version == "2.4.21" && p.modules.iter().any(|m| m.features.compose.is_some()
-        && m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.minify.is_some())))
+    p.modules.iter().any(|m| m.features.compose.is_some())
+        && p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.minify.is_some())))
 }
 
 /// What the steps need besides the project's own libraries. `{kotlin}` and the like are replaced; a tool is only there if everything in its first line has a version.
@@ -126,8 +132,9 @@ impl Lock {
         for (a, t) in self.apps() { if let Some(x) = p.module(&a).and_then(|m| agent(m, &m.variants().into_iter().find(|x| x.name == t)?.build_type)) { v.retain(|x| x.0 != "{jacoco}"); v.push(("{jacoco}", x)); } }
         let users = self.apps().iter().any(|(a, t)| p.module(a).is_some_and(|m| for_users(m, t))); if users { v.push(("{release}", p.android_plugin.version().into())); }
         let mut want: Vec<(String, Vec<String>)> = vec![];
+        let cm_artifact = compose_mapping_artifact(&p.kotlin_version);
         if users && compose_mapping(p) {
-            want.push(("compose-mapping".into(), COMPOSE_MAPPING.iter().map(|s| s.to_string()).collect()));
+            want.push(("compose-mapping".into(), compose_mapping_parts(&p.kotlin_version)));
         }
         for (tool, parts) in TOOLS {
             if *tool == "d8" {
@@ -143,10 +150,18 @@ impl Lock {
         let new: BTreeSet<&String> = want.iter().flat_map(|w| &w.1).filter(|n| !self.libraries.contains_key(n.split('@').next().unwrap())).collect(); let got = Mutex::new(vec![]);
         kiln_resolve::net::spread(new.into_iter().collect(), 24, |n, _| {
             let (name, ext) = n.split_once('@').unwrap_or((n, "jar")); let q: Vec<&str> = name.split(':').collect(); let file = q.get(3).map_or(format!("{}-{}.{ext}", q[1], q[2]), |c| format!("{}-{}-{c}.{ext}", q[1], q[2])); let id: Id = (q[0].into(), q[1].into());
-            let f = File { name: file.as_str().into(), url: file.as_str().into(), kind: ext.into(), sha256: None, or_jar: false, may_miss: ext == "exe" };
+            let f = File { name: file.as_str().into(), url: file.as_str().into(), kind: ext.into(), sha256: None, or_jar: false, may_miss: ext == "exe" || name == cm_artifact };
             got.lock().unwrap().push(repos.fetch(&id, q[2], ANYWHERE, &f, &store.dir.join("files")).map(|k| k.map(|k| (name.to_string(), Entry { file: k.name, sum: k.sum, from: k.repo.map_or(String::new(), |r| repos.list[r].name.clone()), at: None }))));
         });
-        for g in got.into_inner().unwrap() { if let Some((n, e)) = g? { self.libraries.insert(n, vec![e]); } }
+        let mut fetched = BTreeMap::new();
+        for g in got.into_inner().unwrap() { if let Some((n, e)) = g? { fetched.insert(n, e); } }
+        // Omit the optional Compose mapping tool when a Kotlin compiler version does not ship it,
+        // without leaving unused ASM entries behind in kiln.lock.
+        if !self.libraries.contains_key(&cm_artifact) && !fetched.contains_key(&cm_artifact) {
+            want.retain(|(t, _)| t != "compose-mapping");
+        }
+        let needed: BTreeSet<&str> = want.iter().flat_map(|(_, l)| l.iter().map(|n| n.split('@').next().unwrap())).collect();
+        for (n, e) in fetched { if needed.contains(n.as_str()) { self.libraries.insert(n, vec![e]); } }
         for (t, l) in want { let l: Vec<String> = l.into_iter().map(|n| n.split('@').next().unwrap().to_string()).filter(|n| self.libraries.contains_key(n)).collect(); if l.is_empty() { return Err(format!("no repository has {t}")); } self.lists.insert(format!("tool {t}"), l); }
         let (version, binaries) = aapt2(p.android_plugin);
         let mut l = vec![]; for (o, sum) in binaries { let n = format!("com.android.tools.build:aapt2:{}:{o}", version); self.libraries.insert(n.clone(), vec![Entry { file: format!("aapt2-{}-{o}.jar", version), sum: sum.into(), from: repos.list.iter().find(|r| r.url == kiln_resolve::repos::GOOGLE).map_or(String::new(), |r| r.name.clone()), at: None }]); l.push(n); } self.lists.insert("tool aapt2".into(), l);
@@ -215,7 +230,7 @@ fn whole(p: &Project) -> String {
     let aapt2 = aapt2(p.android_plugin);
     let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
-    if compose_mapping(p) { inputs.push(format!("compose-mapping {COMPOSE_MAPPING:?}")); }
+    if compose_mapping(p) { inputs.push(format!("compose-mapping {:?}", compose_mapping_parts(&p.kotlin_version))); }
     short(&inputs) }
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
@@ -272,4 +287,53 @@ mod tests {
         let t = l.text(); assert!(t.contains("[runtime :app demoDebug prodDebug]"), "{t}"); let r = Lock::parse(&t).unwrap(); assert_eq!((r.text(), &r.lists, &r.libraries), (t, &l.lists, &l.libraries)); assert_eq!(r.apps().len(), 3); assert!(Lock::parse("nonsense here").unwrap_err().starts_with("kiln.lock:1: "));
     }
     #[test] fn tools_for_this_system() { let mut l = Lock::default(); l.lists.insert("tool aapt2".into(), ["linux", "osx"].map(|o| format!("a:b:1:{o}")).into()); l.lists.insert("tool y".into(), vec!["a:c:1".into()]); assert_eq!(l.parts("aapt2").count(), 1); assert_eq!(l.parts("y").count(), 1); }
+
+    #[test]
+    fn compose_mapping_supports_library_only_compose_and_multiple_kotlin_versions() {
+        use kiln_xdl::{outside::Given, project::{Android, BuildType, Compose, Features, ModuleKind}};
+        let module = |path: &str, kind: ModuleKind, compose: bool, minify: bool| Module {
+            replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
+            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, preset: None,
+            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            sources: vec![], testing: Default::default(), lint: Default::default(),
+            android: (kind != ModuleKind::JvmLibrary).then(|| Android {
+                build_types: vec![BuildType {
+                    name: "release".into(), debuggable: false,
+                    minify: minify.then(|| Given::Here(true)), ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            features: Features {
+                compose: compose.then(|| Compose {
+                    stability_files: vec![], metrics: Given::Here(false), reports: Given::Here(false),
+                }),
+                ..Default::default()
+            },
+        };
+        let mut p = Project {
+            kotlin_version: "2.3.0".into(),
+            modules: vec![
+                module(":app", ModuleKind::AndroidApplication, false, true),
+                module(":ui", ModuleKind::AndroidLibrary, true, false),
+            ],
+            ..Default::default()
+        };
+        assert!(compose_mapping(&p));
+        assert_eq!(compose_mapping_parts(&p.kotlin_version)[0], "org.jetbrains.kotlin:compose-group-mapping:2.3.0");
+        assert_eq!(compose_mapping_parts(&p.kotlin_version)[1], "org.jetbrains.kotlin:kotlin-stdlib:2.3.0");
+        let w230 = whole(&p);
+        p.kotlin_version = "2.4.21".into();
+        assert!(compose_mapping(&p));
+        assert_ne!(w230, whole(&p));
+        p.modules[1].features.compose = None;
+        assert!(!compose_mapping(&p));
+        assert_ne!(whole(&p), {
+            p.modules[1].features.compose = Some(Compose {
+                stability_files: vec![], metrics: Given::Here(false), reports: Given::Here(false),
+            });
+            whole(&p)
+        });
+        p.modules[0].android.as_mut().unwrap().build_types[0].minify = None;
+        assert!(!compose_mapping(&p));
+    }
 }

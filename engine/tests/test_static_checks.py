@@ -85,6 +85,42 @@ BUILD SUCCESSFUL""")
                 self.assertIn("usage", result.stderr)
                 self.assertFalse((self.root / "arguments.json").exists())
 
+    def test_nested_modules_and_duplicate_required_paths(self):
+        self.wrapper("""> Task :feature:settings:detekt\r
+> Task :core:ui:ktlintMainSourceSetCheck FROM-CACHE   \r
+> Task :feature:settings:detekt UP-TO-DATE\r
+""")
+        result = self.check(":feature:settings:detekt", ":feature:settings:detekt",
+                            ":core:ui:ktlintMainSourceSetCheck", "--", "check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_prefix_similar_tasks_neither_satisfy_nor_poison_required_tasks(self):
+        self.wrapper("""> Task :app:detekt
+> Task :app:detektMain SKIPPED
+> Task :app:spotlessCheckFull
+""")
+        result = self.check(":app:detekt", ":app:spotlessCheck", "--", "check")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn(":app:detekt was", result.stderr)
+        self.assertIn(":app:spotlessCheck was missing", result.stderr)
+
+    def test_failed_outcome_is_rejected_even_if_wrapper_exits_zero(self):
+        self.wrapper("> Task :app:detekt FAILED\n> Task :lib:ktlintCheck UP-TO-DATE\n> Task :lib:ktlintCheck NO-SOURCE")
+        result = self.check(":app:detekt", ":lib:ktlintCheck")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(":app:detekt was FAILED", result.stderr)
+        self.assertIn(":lib:ktlintCheck was NO-SOURCE", result.stderr)
+
+    def test_non_utf8_gradle_output_does_not_crash(self):
+        script = self.root / "gradlew"
+        script.write_text("""#!/usr/bin/env python3
+import sys
+sys.stdout.buffer.write(b"noise \\xff\\xfe line\\n> Task :app:detekt\\n")
+""")
+        script.chmod(0o755)
+        result = self.check(":app:detekt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
