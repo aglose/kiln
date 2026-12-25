@@ -121,8 +121,22 @@ impl Engine {
         let (mut q, k) = self.d8("dex-merge", app)?; let mut k = vec![k]; for d in &from { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         self.keyed(&format!("{} one dex", app.path), hash(k), &[&out, &at.join("d8.json")], || { for d in &from { q = q.with("in", s(d)).with("globals", s(d)); } self.call(q.with("out", s(&out)).with("about", s(&at.join("d8.json"))).with("threads", self.threads.to_string())).map(|_| vec![]) })?; Ok(())
     }
+    /// Whether the application or any reachable runtime library module enables Compose.
+    pub fn has_compose(&self, app: &Module) -> bool {
+        app.features.compose.is_some()
+            || self.parts(app).is_ok_and(|(mods, _)| mods.iter().any(|m| m.features.compose.is_some()))
+    }
     pub fn compose_mapping_enabled(&self, app: &Module) -> bool {
-        app.features.compose.is_some() && self.lock.parts("compose-mapping").next().is_some()
+        self.has_compose(app) && self.lock.parts("compose-mapping").next().is_some()
+    }
+    /// Clear diagnostic when a minified Compose build cannot emit stack-trace metadata.
+    pub fn compose_mapping_diagnostic(&self, app: &Module) -> Option<String> {
+        if !self.has_compose(app) || self.compose_mapping_enabled(app) { return None; }
+        let artifact = crate::lock::compose_mapping_artifact(&self.p.kotlin_version);
+        Some(format!(
+            "{}: mapping.txt lacks Compose stack trace metadata (Kotlin {} does not ship {artifact} in the configured repositories)",
+            app.path, self.p.kotlin_version
+        ))
     }
 
     /// Merge Compose group names into the complete R8/L8 map. Never append
@@ -147,10 +161,11 @@ impl Engine {
 
     /// Java's newer library classes for older Android versions: those that the application uses.
     pub fn used_desugaring(&self, app: &Module) -> Res {
-        let at = self.at(&app.path); let names = at.join(if self.compose_mapping_enabled(app) { "mapping-base.txt" } else { "mapping.txt" });
+        let at = self.at(&app.path); let enabled = self.compose_mapping_enabled(app); let names = at.join(if enabled { "mapping-base.txt" } else { "mapping.txt" });
+        if !enabled { remove(&at.join("mapping-base.txt"))?; }
         let (out, profile) = (at.join("dex-library"), at.join("profile-library.txt")); let a = self.a(app)?; let small = self.minified(app)?; let map = at.join("r8/mapping.txt");
         let Some(config) = self.desugar_config(a)? else { remove(&out)?; remove(&profile)?; if small { fs::copy(&map, &names).map_err(err(&names))?; } return Ok(()) };
-        let dex = at.join(if small { "r8/dex" } else { "dex-all" }); let sdk = self.sdk(a.compile_sdk)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string(), self.compose_mapping_enabled(app).to_string()]; k.extend(self.hashes.tree(&dex)?.into_iter().map(|f| f.1.to_hex().to_string())); if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
+        let dex = at.join(if small { "r8/dex" } else { "dex-all" }); let sdk = self.sdk(a.compile_sdk)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string(), enabled.to_string()]; k.extend(self.hashes.tree(&dex)?.into_iter().map(|f| f.1.to_hex().to_string())); if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
         let (rules, _) = self.profile_rules(app)?; k.push(self.sums(&rules)?); let made: Vec<&Path> = if small { vec![&out, &names] } else { vec![&out] };
         self.keyed(&format!("{} library dex", app.path), hash(k), &made, || {
             remove(&profile)?; let (mut c, _) = self.d8("l8-classes", app)?;
@@ -240,5 +255,77 @@ mod tests {
     }
     #[test] fn libraries_set_nothing_for_all() {
         let t = "-keep class a.B { *; }\n -dontobfuscate # no\n-repackageclasses\n-repackageclasses x\n-dontwarn a.**\n"; assert_eq!(no_globals(t), "-keep class a.B { *; }\n# left out:  -dontobfuscate # no\n# left out: -repackageclasses\n-repackageclasses x\n-dontwarn a.**\n"); assert_eq!(no_globals("-keep class c"), "-keep class c");
+    }
+
+    #[test]
+    fn compose_mapping_detects_reachable_libraries_and_reports_missing_tool() {
+        use crate::{files::Store, lock::{key, Lock}};
+        use kiln_xdl::{outside::Given, project::{Android, BuildType, Compose, Features, ModuleKind, Project, Variant}};
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(crate::files::unique());
+        fs::create_dir_all(&root).unwrap();
+        let make_module = |path: &str, kind: ModuleKind, compose: bool| Module {
+            replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
+            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, preset: None,
+            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            sources: vec![], testing: Default::default(), lint: Default::default(),
+            android: (kind != ModuleKind::JvmLibrary).then(|| Android {
+                build_types: vec![BuildType { name: "release".into(), debuggable: false, minify: Some(Given::Here(true)), ..Default::default() }],
+                ..Default::default()
+            }),
+            features: Features {
+                compose: compose.then(|| Compose {
+                    stability_files: vec![], metrics: Given::Here(false), reports: Given::Here(false),
+                }),
+                ..Default::default()
+            },
+        };
+        let open = |kotlin: &str, runtime: Vec<&str>, has_tool: bool, modules: Vec<Module>| {
+            let mut mods = modules;
+            mods.sort_by(|a, b| a.path.cmp(&b.path));
+            let p = Project { root: root.clone(), kotlin_version: kotlin.into(), modules: mods, ..Default::default() };
+            let mut lock = Lock::default();
+            lock.lists.insert(key("runtime", ":app", "release"), runtime.into_iter().map(Into::into).collect());
+            if has_tool {
+                lock.lists.insert("tool compose-mapping".into(), vec![format!("org.jetbrains.kotlin:compose-group-mapping:{kotlin}")]);
+            }
+            let v = Variant { name: "release".into(), flavors: vec![], build_type: "release".into() };
+            Engine::open(p, lock, v, ":app", Arc::new(Store::open())).unwrap()
+        };
+
+        // Library-only Compose (reachable transitively through :feature -> :ui) enables mapping.
+        let e = open("2.3.0", vec![":feature", ":ui"], true, vec![
+            make_module(":app", ModuleKind::AndroidApplication, false),
+            make_module(":feature", ModuleKind::AndroidLibrary, false),
+            make_module(":ui", ModuleKind::AndroidLibrary, true),
+        ]);
+        let app = e.module(":app").unwrap();
+        assert!(e.has_compose(app));
+        assert!(e.compose_mapping_enabled(app));
+        assert_eq!(e.compose_mapping_diagnostic(app), None);
+
+        // When a Kotlin compiler version does not ship compose-group-mapping, emit a clear diagnostic.
+        let e = open("2.3.0-dev", vec![":ui"], false, vec![
+            make_module(":app", ModuleKind::AndroidApplication, false),
+            make_module(":ui", ModuleKind::AndroidLibrary, true),
+        ]);
+        let app = e.module(":app").unwrap();
+        assert!(e.has_compose(app));
+        assert!(!e.compose_mapping_enabled(app));
+        let diag = e.compose_mapping_diagnostic(app).unwrap();
+        assert!(diag.contains("Kotlin 2.3.0-dev") && diag.contains("org.jetbrains.kotlin:compose-group-mapping:2.3.0-dev"), "{diag}");
+
+        // An unreachable Compose library does not trigger mapping or diagnostics.
+        let e = open("2.3.0-dev", vec![":plain"], false, vec![
+            make_module(":app", ModuleKind::AndroidApplication, false),
+            make_module(":plain", ModuleKind::AndroidLibrary, false),
+            make_module(":unused-ui", ModuleKind::AndroidLibrary, true),
+        ]);
+        let app = e.module(":app").unwrap();
+        assert!(!e.has_compose(app));
+        assert!(!e.compose_mapping_enabled(app));
+        assert_eq!(e.compose_mapping_diagnostic(app), None);
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

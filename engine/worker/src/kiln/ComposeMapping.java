@@ -1,7 +1,7 @@
 package kiln;
 
-import androidx.compose.compiler.mapping.ErrorReporter;
 import java.io.*;
+import java.lang.reflect.*;
 import java.nio.file.*;
 import java.security.*;
 import java.util.*;
@@ -17,10 +17,37 @@ public final class ComposeMapping implements Tools.Run {
         var target = Path.of(Tools.one(in, "out"));
         if (Files.exists(target) && Files.isSameFile(source, target)) throw new Tools.No("Compose mapping needs a separate output file");
 
-        var mapping = new androidx.compose.compiler.mapping.ComposeMapping(new ErrorReporter() {
-            public void reportAnalysisError(Throwable e) { log.accept("w", "Compose stack trace analysis: " + e); }
-            public void reportClassReadError(String name, Throwable e) { log.accept("i", "Failed to read class " + name + ": " + e); }
+        // Kotlin 2.3.0-2.3.10 exposed append(byte[]) and ErrorReporter.reportError(Throwable);
+        // Kotlin 2.3.20+ switched to append(String, byte[]) and split ErrorReporter callbacks.
+        var loader = ComposeMapping.class.getClassLoader();
+        var mappingClass = loader.loadClass("androidx.compose.compiler.mapping.ComposeMapping");
+        var reporterClass = loader.loadClass("androidx.compose.compiler.mapping.ErrorReporter");
+        var reporter = Proxy.newProxyInstance(loader, new Class<?>[] { reporterClass }, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "reportAnalysisError", "reportError" -> log.accept("w", "Compose stack trace analysis: " + args[0]);
+                case "reportClassReadError" -> log.accept("i", "Failed to read class " + args[0] + ": " + args[1]);
+                case "toString" -> { return "KilnComposeErrorReporter"; }
+                case "hashCode" -> { return System.identityHashCode(proxy); }
+                case "equals" -> { return proxy == args[0]; }
+            }
+            return null;
         });
+        Object mapping;
+        Method appendNamed = null;
+        Method appendBytes = null;
+        Method writeProguardMapping;
+        try {
+            mapping = mappingClass.getConstructor(reporterClass).newInstance(reporter);
+            try {
+                appendNamed = mappingClass.getMethod("append", String.class, byte[].class);
+            } catch (NoSuchMethodException ignored) {
+                appendBytes = mappingClass.getMethod("append", byte[].class);
+            }
+            writeProguardMapping = mappingClass.getMethod("writeProguardMapping", Appendable.class);
+        } catch (ReflectiveOperationException e) {
+            throw new Tools.No("Unsupported compose-group-mapping API: " + e.getMessage());
+        }
+
         // ProduceMappingFileTask uses all runtime classes. Preserve the order
         // of the inputs and JAR entries, and stabilize loose class traversal.
         for (var input : Tools.all(in, "in")) {
@@ -28,7 +55,7 @@ public final class ComposeMapping implements Tools.Run {
             if (Files.isDirectory(path)) {
                 try (var files = Files.walk(path)) {
                     for (var file : files.filter(f -> f.toString().endsWith(".class") && Files.isRegularFile(f)).sorted().toList()) {
-                        mapping.append(file.getFileName().toString(), Files.readAllBytes(file));
+                        append(mapping, appendNamed, appendBytes, file.getFileName().toString(), Files.readAllBytes(file));
                     }
                 }
             } else {
@@ -36,15 +63,31 @@ public final class ComposeMapping implements Tools.Run {
                     for (var entries = zip.entries(); entries.hasMoreElements();) {
                         var entry = entries.nextElement();
                         if (entry.getName().endsWith(".class")) try (var bytes = zip.getInputStream(entry)) {
-                            mapping.append(entry.getName(), bytes.readAllBytes());
+                            append(mapping, appendNamed, appendBytes, entry.getName(), bytes.readAllBytes());
                         }
                     }
                 }
             }
         }
         var compose = new StringBuilder();
-        mapping.writeProguardMapping(compose);
+        invoke(writeProguardMapping, mapping, compose);
         merge(source, target, compose);
+    }
+
+    private static void append(Object mapping, Method named, Method bytesOnly, String name, byte[] bytes) throws Exception {
+        if (named != null) invoke(named, mapping, name, bytes);
+        else invoke(bytesOnly, mapping, bytes);
+    }
+
+    private static void invoke(Method method, Object target, Object... args) throws Exception {
+        try {
+            method.invoke(target, args);
+        } catch (InvocationTargetException e) {
+            var cause = e.getCause();
+            if (cause instanceof Exception x) throw x;
+            if (cause instanceof Error x) throw x;
+            throw e;
+        }
     }
 
     private static final String HASH = "# pg_map_hash: SHA-256 ";
