@@ -107,7 +107,13 @@ impl Compare<'_> {
                 if self.m.features.metro.is_some() && metro_runtime(c, d["lib"].as_str().unwrap_or("")) {
                     continue;
                 }
+                if t["testFixtures"] == true && d["module"].as_str() == Some(self.m.path.as_str())
+                    && (c == "testFixturesApi" && d["testFixtures"] != true
+                        || matches!(c.as_str(), "testImplementation" | "androidTestImplementation") && d["testFixtures"] == true) {
+                    continue;
+                }
                 let on = d["module"].as_str().or(d["lib"].as_str()).map_or_else(|| d.to_string(), String::from);
+                let on = if d["testFixtures"] == true { format!("testFixtures({on})") } else { on };
                 let bom = if d["bom"] == true { "BOM " } else { "" };
                 let mut exclude = texts(&d["exclude"]);
                 exclude.sort();
@@ -123,6 +129,7 @@ impl Compare<'_> {
                 On::Platform(l) => format!("BOM {l}"),
                 On::File(f) => f.clone(),
             };
+            let on = if d.test_fixtures { format!("testFixtures({on})") } else { on };
             let mut exclude: Vec<_> = d.exclude.iter().map(|(g, n)| n.as_ref().map_or(g.clone(), |n| format!("{g}:{n}"))).collect();
             exclude.sort();
             let exclude = if exclude.is_empty() { String::new() } else { format!(" without {}", exclude.join(", ")) };

@@ -83,7 +83,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         if p.starts_with("org.gradle.") {
             return matches!(name.as_str(), "HelpTasksPlugin" | "SoftwareReportingTasksPlugin" | "BuildInitPlugin" | "WrapperPlugin"
                 | "LifecycleBasePlugin" | "BasePlugin" | "JvmEcosystemPlugin" | "ReportingBasePlugin" | "JvmToolchainsPlugin"
-                | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin");
+                | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin" | "JavaTestFixturesPlugin");
         }
         if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin") { return true; }
         PLUGINS.iter().any(|x| x.0 == name)
@@ -381,6 +381,10 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
     };
     let (scope, only) = if let Some(r) = rest.strip_prefix("AndroidTest") {
         ("testDependencies.device", r)
+    } else if let Some(r) = rest.strip_prefix("TestFixtures") {
+        ("testDependencies.fixtures", r)
+    } else if let Some(r) = rest.strip_suffix("TestFixtures") {
+        ("testDependencies.fixtures", r)
     } else if let Some(r) = rest.strip_prefix("Test") {
         ("testDependencies.unit", r)
     } else {
@@ -512,9 +516,19 @@ impl Names<'_> {
     }
 
     fn dependency(&self, d: &Json) -> Result<String, String> {
+        let fixtures = d["testFixtures"] == true;
         if let Some(m) = text(d, "module") {
             if !self.dirs.contains_key(m.as_str()) { return Err(format!("no module {m}")); }
             let name = format!(":projects{}", m.replace(':', "."));
+            if fixtures {
+                let mut options = vec![];
+                if d["transitive"] == false { options.push("transitive false".to_string()); }
+                else {
+                    let exclude: Vec<_> = list(d, "exclude").filter_map(Json::as_str).map(quote).collect();
+                    if !exclude.is_empty() { options.push(format!("exclude [{}]", exclude.join(", "))); }
+                }
+                return Ok(if options.is_empty() { format!("{{ testFixtures {name} }}") } else { format!("{{ testFixtures {name}, {} }}", options.join(", ")) });
+            }
             return Ok(if d["transitive"] == false { format!("{{ library {name}, transitive false }}") } else { name });
         }
         if d.get("files").is_some() {
@@ -530,6 +544,9 @@ impl Names<'_> {
         let mut options = vec![];
         if !transitive { options.push("transitive false".to_string()); }
         else if !exclude.is_empty() { options.push(format!("exclude [{}]", exclude.join(", "))); }
+        if fixtures {
+            return Ok(if options.is_empty() { format!("{{ testFixtures {lib} }}") } else { format!("{{ testFixtures {lib}, {} }}", options.join(", ")) });
+        }
         for key in ["artifactType", "classifier"] {
             if let Some(value) = text(d, key) { options.push(format!("{key} {}", quote(&value))); }
         }
@@ -641,8 +658,14 @@ impl Names<'_> {
             }
         }
         if m["separateTestKsp"] == true { f.push(Fact::one("testing.unit.separateKsp", "true")); }
-        for field in ["includeClasses", "excludeClasses"] {
+        for field in ["includeClasses", "excludeClasses", "includeTests", "excludeTests", "includeTags", "excludeTags", "includeCategories", "excludeCategories"] {
             f.extend(list(run, field).filter_map(Json::as_str).map(|x| Fact::of(format!("testing.unit.{field}"), quote(x))));
+        }
+        if m["testFixtures"] == true {
+            f.push(Fact::one("testing.fixtures", "{}"));
+            if m["testFixturesResources"] == true {
+                f.push(Fact::one("testing.fixtures.androidResources", "true"));
+            }
         }
         if let Some(n) = run["forkEvery"].as_u64().filter(|n| *n > 0) { f.push(Fact::one("testing.unit.forkEvery", n.to_string())); }
         if run["platform"] == true { f.push(Fact::one("testing.unit.junitPlatform", "true")); }
@@ -867,6 +890,10 @@ impl Names<'_> {
                     }
                 } else if lib == format!("org.jetbrains.kotlin:kotlin-stdlib:{kotlin}") && c == "api" {
                     // Its Gradle plugin adds it, and so does Kiln.
+                } else if m["testFixtures"] == true && d["module"].as_str() == Some(path.as_str())
+                    && (c == "testFixturesApi" && d["testFixtures"] != true
+                        || matches!(c.as_str(), "testImplementation" | "androidTestImplementation") && d["testFixtures"] == true) {
+                    // Gradle's test-fixtures plugin wires main -> testFixtures and testFixtures -> tests implicitly.
                 } else {
                     if lib.starts_with("com.google.protobuf:") {
                         lite |= lib.contains("lite");

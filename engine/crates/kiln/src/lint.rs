@@ -498,7 +498,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let make = |path: &str, kind: ModuleKind, lint: Lint| Module {
             replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
-            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, preset: None,
+            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
             java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
             sources: vec![], testing: Default::default(), lint, android: None, features: Default::default(),
         };
@@ -579,12 +579,12 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let dep = |target: &str| Dependency {
             scope: Scope::Main, bucket: Bucket::Implementation, only: None,
-            on: On::Module(target.into()), exclude: vec![], transitive: true, artifact: None,
+            on: On::Module(target.into()), test_fixtures: false, exclude: vec![], transitive: true, artifact: None,
             from: Place { file: Arc::from("kiln.xdl"), line: 1, order: (0, 0) }, via: None,
         };
         let make = |path: &str, kind: ModuleKind, deps: Vec<Dependency>| Module {
             replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
-            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, preset: None,
+            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
             java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: deps,
             sources: vec![], testing: Default::default(), lint: Default::default(), android: None, features: Default::default(),
         };

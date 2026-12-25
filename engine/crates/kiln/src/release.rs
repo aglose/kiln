@@ -266,7 +266,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let make_module = |path: &str, kind: ModuleKind, compose: bool| Module {
             replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
-            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, preset: None,
+            file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
             java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
             sources: vec![], testing: Default::default(), lint: Default::default(),
             android: (kind != ModuleKind::JvmLibrary).then(|| Android {

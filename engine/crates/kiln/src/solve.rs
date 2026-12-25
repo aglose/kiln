@@ -19,10 +19,13 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
     let mut by: BTreeMap<String, (Vec<Dep>, Vec<Dep>)> = BTreeMap::new();
     for d in m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)) {
         // Metro's plugin adds its library to the variant, not to all of them.
-        let to = if d.via == Some("metro") && m.android.is_some() { format!("{}{}Implementation", v.name, if m.tests.is_some() { "UnitTest" } else { "" }) } else { d.configuration() };
+        let to = if d.via == Some("metro") && m.android.is_some() { format!("{}{}Implementation", v.name, if m.tests.is_some() { "UnitTest" } else if m.fixtures_of.is_some() { "TestFixtures" } else { "" }) } else { d.configuration() };
         let slot = by.entry(to).or_default(); let exclude: Vec<Id> = d.exclude.iter().map(|(g, n)| (g.as_str().into(), n.as_deref().unwrap_or("*").into())).collect();
         match &d.on {
-            On::Module(n) => slot.0.push(Dep { group: PROJECT.into(), name: n.as_str().into(), version: Want::of("local"), exclude, alone: !d.transitive, ..Default::default() }),
+            On::Module(n) => {
+                let target = if d.test_fixtures { format!("{n}@testFixtures") } else { n.clone() };
+                slot.0.push(Dep { group: PROJECT.into(), name: target.as_str().into(), version: Want::of("local"), exclude, alone: !d.transitive, ..Default::default() });
+            }
             On::Library(l) | On::Platform(l) => {
                 let bom = matches!(d.on, On::Platform(_)); let version = l.version.as_deref().unwrap_or(""); let version = match version.strip_suffix("!!") { Some(s) => Want { strictly: s.into(), requires: s.into(), ..Default::default() }, None => Want::of(version) };
                 // Kotlin's plugin gives its own libraries its version when nobody names one.
@@ -36,7 +39,8 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
                     name: l.name.as_str().into(), kind: a.extension.as_str().into(), extension: a.extension.as_str().into(),
                     classifier: a.classifier.as_deref().map(Into::into),
                 }).collect();
-                slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version, files, endorse: bom, attributes: if bom { vec![(CATEGORY.into(), "platform".into())] } else { vec![] }, exclude, alone: !d.transitive, ..Default::default() });
+                let capabilities = if d.test_fixtures { vec![(l.group.as_str().into(), format!("{}-test-fixtures", l.name).as_str().into())] } else { vec![] };
+                slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version, files, capabilities, endorse: bom, attributes: if bom { vec![(CATEGORY.into(), "platform".into())] } else { vec![] }, exclude, alone: !d.transitive, ..Default::default() });
             }
             On::File(_) => {}
         }
@@ -88,10 +92,13 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         let app = p.module(path).ok_or_else(|| format!("there is no module {path}"))?; let v = app.variants().into_iter().find(|v| v.name == *name).ok_or_else(|| format!("{path} has no variant {name}"))?;
         // Everything the application is made of, and what those modules only compile against.
         let device = devices.contains(&(path.clone(), name.clone()));
-        let mut todo: Vec<&Module> = p.modules.iter().filter(|m| m.tests.is_some()).chain([app]).collect(); let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
+        let mut todo: Vec<&Module> = p.modules.iter().filter(|m| m.is_synthetic()).chain([app]).collect(); let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
         if device {
             for d in app.dependencies_in(Scope::Device, &v) {
-                if let On::Module(n) = &d.on { todo.push(p.module(n).ok_or_else(|| format!("no device test dependency {n}"))?); }
+                if let On::Module(n) = &d.on {
+                    let target = if d.test_fixtures { format!("{n}@testFixtures") } else { n.clone() };
+                    todo.push(p.module(&target).ok_or_else(|| format!("no device test dependency {target}"))?);
+                }
             }
         }
         while let Some(m) = todo.pop() {
@@ -99,31 +106,55 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             for n in m.lint.checks.iter().filter_map(|c| if let On::Module(n) = c { Some(n) } else { None }).chain(&m.lint.publish) {
                 todo.push(p.module(n).ok_or_else(|| format!("{}: unknown lint module {n}", m.path))?);
             }
-            for d in m.dependencies_in(Scope::Main, &own) { if let On::Module(n) = &d.on { todo.push(p.module(n).ok_or_else(|| format!("{}:{}: there is no module {n}", d.from.file, d.from.line))?); } } todo.extend(m.tests.as_ref().and_then(|t| p.module(t))); used.insert(&m.path, (m, own));
+            for d in m.dependencies_in(Scope::Main, &own) {
+                if let On::Module(n) = &d.on {
+                    let target = if d.test_fixtures { format!("{n}@testFixtures") } else { n.clone() };
+                    todo.push(p.module(&target).ok_or_else(|| format!("{}:{}: there is no module {target}", d.from.file, d.from.line))?);
+                }
+            }
+            todo.extend(m.owner().and_then(|t| p.module(t)));
+            if let Some(t) = &m.tests { todo.extend(p.module(&format!("{t}@testFixtures"))); }
+            used.insert(&m.path, (m, own));
         }
         // An application that is measured carries the agent with it.
-        let measured = |m: &Module, v: &Variant| agent(m, &v.build_type).filter(|_| m.kind == ModuleKind::AndroidApplication).map(|x| (format!("{}RuntimeClasspath", v.name), Dep { group: "org.jacoco".into(), name: "org.jacoco.agent".into(), version: Want::of(&x), force: true, files: vec![Named { name: "org.jacoco.agent".into(), extension: "jar".into(), kind: "jar".into(), classifier: Some("runtime".into()) }], ..Default::default() }));
+        let measured = |m: &Module, v: &Variant| agent(m, &v.build_type).filter(|_| m.kind == ModuleKind::AndroidApplication && !m.is_synthetic()).map(|x| (format!("{}RuntimeClasspath", v.name), Dep { group: "org.jacoco".into(), name: "org.jacoco.agent".into(), version: Want::of(&x), force: true, files: vec![Named { name: "org.jacoco.agent".into(), extension: "jar".into(), kind: "jar".into(), classifier: Some("runtime".into()) }], ..Default::default() }));
         // Kotlin's plugin adds this to the class paths themselves. What a module has for others at run time is made of its class path for running, that for compiling is not.
-        let parcelize = |m: &Module, v: &Variant, kind: &str| m.features.parcelize.then(|| (format!("{}{}{kind}Classpath", v.name, if m.tests.is_some() { "UnitTest" } else { "" }), Dep { group: "org.jetbrains.kotlin".into(), name: "kotlin-parcelize-runtime".into(), version: Want::of(&p.kotlin_version), ..Default::default() }));
-        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api, Bucket::CompileOnlyApi], None)), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, measured(m, v).into_iter().chain(parcelize(m, v, "Runtime"))))] }))).collect());
+        let parcelize = |m: &Module, v: &Variant, kind: &str| m.features.parcelize.then(|| (format!("{}{}{kind}Classpath", v.name, if m.tests.is_some() { "UnitTest" } else if m.fixtures_of.is_some() { "TestFixtures" } else { "" }), Dep { group: "org.jetbrains.kotlin".into(), name: "kotlin-parcelize-runtime".into(), version: Want::of(&p.kotlin_version), ..Default::default() }));
+        let own_for_fixtures = |m: &Module| m.fixtures_of.as_ref().map(|t| ("testFixturesApi".to_string(), Dep { group: PROJECT.into(), name: t.as_str().into(), version: Want::of("local"), ..Default::default() }));
+        let w = worlds.len(); worlds.push(used.iter().map(|(n, (m, v))| (Text::from(*n), Arc::new(Component { from: usize::MAX, variants: vec![side("api", "java-api", deps(p, m, v, Scope::Main, &[Bucket::Api, Bucket::CompileOnlyApi], own_for_fixtures(m))), side("runtime", "java-runtime", deps(p, m, v, Scope::Main, RUNTIME, own_for_fixtures(m).into_iter().chain(measured(m, v)).chain(parcelize(m, v, "Runtime"))))] }))).collect());
         own_files.push(used.iter().map(|(n, (m, v))| (n.to_string(), own(m, v, RUNTIME).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect());
         for (m, v) in used.values() {
-            let id = |k: &str| crate::lock::key(k, &m.path, &v.name); let m: &Module = m; let on = |b: &[Bucket]| m.dependencies.iter().filter(|d| d.scope == Scope::Main && b.contains(&d.bucket)).collect::<Vec<_>>();
+            let id = |k: &str| crate::lock::key(k, &m.path, &v.name); let m: &Module = m; let on = |b: &[Bucket]| m.dependencies.iter().filter(|d| (d.scope == Scope::Main || m.is_synthetic()) && b.contains(&d.bucket)).collect::<Vec<_>>();
             let request = |u: Use| match &m.android { None => Request::jvm(u, m.java as u32), Some(a) => { let mut f: Vec<(String, String)> = a.dimensions().iter().zip(&v.flavors).map(|(d, f)| (d.to_string(), f.clone())).collect(); f.sort(); Request::android(u, &v.build_type, &f) } };
             // With Android the tests reach what the module needs at run time through the module, and only for compiling they have it for themselves, too.
-            // Tests see their module as a dependency that nobody writes down. With Android it is one of the class path itself, whose name counts for the order; else it comes first.
-            let own_module = |kind: &str| m.tests.as_ref().map(|t| (if m.android.is_some() { format!("{}UnitTest{kind}Classpath", v.name) } else { String::new() }, Dep { group: PROJECT.into(), name: t.as_str().into(), version: Want::of("local"), ..Default::default() }));
+            // Tests see their module (and its testFixtures, if present) as dependencies that nobody writes down.
+            let own_modules = |kind: &str| -> Vec<(String, Dep)> {
+                let mut extra = vec![];
+                if let Some(t) = &m.tests {
+                    let cfg = if m.android.is_some() { format!("{}UnitTest{kind}Classpath", v.name) } else { String::new() };
+                    let tf = format!("{t}@testFixtures");
+                    if p.module(&tf).is_some() {
+                        extra.push((cfg.clone(), Dep { group: PROJECT.into(), name: tf.as_str().into(), version: Want::of("local"), ..Default::default() }));
+                    }
+                    extra.push((cfg, Dep { group: PROJECT.into(), name: t.as_str().into(), version: Want::of("local"), ..Default::default() }));
+                } else if let Some(pair) = own_for_fixtures(m) {
+                    extra.push(pair);
+                }
+                extra
+            };
             let checks: Vec<_> = m.lint.checks.iter().filter_map(|c| match c {
                 On::Library(l) => Some(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(l.version.as_deref().unwrap_or("")), ..Default::default() }),
                 _ => None,
             }).collect();
-            if !checks.is_empty() && seen.insert(id("lint")) {
+            if !checks.is_empty() && !m.is_synthetic() && seen.insert(id("lint")) {
                 jobs.push(Job { key: id("lint"), m, request: Request::nothing(), root: side("root", "", checks), app: w, first: vec![], manifests: None, on: vec![] });
             }
-            if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_module("Compile").into_iter().chain(parcelize(m, v, "Compile")))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
+            if seen.insert(id("compile")) { jobs.push(Job { key: id("compile"), m, request: request(Use::Compile), root: side("root", "", deps(p, m, v, Scope::Main, COMPILE, own_modules("Compile").into_iter().chain(parcelize(m, v, "Compile")))), app: w, first: own(m, v, COMPILE).collect(), manifests: None, on: on(COMPILE) }); }
             if m.dependencies_in(Scope::Main, v).any(|d| d.bucket == Bucket::Ksp) && seen.insert(id("processors")) { jobs.push(Job { key: id("processors"), m, request: Request::nothing(), root: side("root", "", deps(p, m, v, Scope::Main, &[Bucket::Ksp], None)), app: w, first: vec![], manifests: None, on: on(&[Bucket::Ksp]) }); }
-            if m.tests.is_some() && seen.insert(id("runtime")) {
-                let manifests = m.android.as_ref().map(|_| id("manifests")); jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, if m.android.is_some() { Scope::Unit } else { Scope::Main }, RUNTIME, own_module("Runtime").into_iter().chain(parcelize(m, v, "Runtime")))), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
+            if m.is_synthetic() && seen.insert(id("runtime")) {
+                let manifests = (m.tests.is_some() && m.android.is_some() || m.fixtures_android_resources()).then(|| id("manifests"));
+                let scope = if m.tests.is_some() && m.android.is_some() { Scope::Unit } else { Scope::Main };
+                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, scope, RUNTIME, own_modules("Runtime").into_iter().chain(parcelize(m, v, "Runtime")))), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
             }
             if m.path == *path {
                 let runtime = jobs.len();
@@ -199,17 +230,17 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     for (j, items) in jobs.iter().zip(&got) {
         let (mut list, mut man, mut seen) = (j.first.clone(), vec![], HashSet::new()); let mut add = |n: String, aar: bool| if seen.insert(n.clone()) { if aar { man.push(n.clone()); } list.push(n); };
         for i in items { if i.root || i.files.is_empty() { continue; }
-            if &*i.id.0 == PROJECT { let n = i.id.1.to_string(); let a = p.module(&n).is_some_and(|m| m.android.is_some()); add(n.clone(), a); if j.manifests.is_some() { for f in own_files[j.app].get(&n).into_iter().flatten() { add(f.clone(), f.ends_with(".aar")); } } continue; }
+            if &*i.id.0 == PROJECT { let n = i.id.1.to_string(); let a = p.module(&n).is_some_and(|m| m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources())); add(n.clone(), a); if j.manifests.is_some() { for f in own_files[j.app].get(&n).into_iter().flatten() { add(f.clone(), f.ends_with(".aar")); } } continue; }
             if let Some(k) = names.get(&(name(i), i.files.clone())) { add(k.clone(), l.libraries[k].iter().any(|e| e.file.ends_with(".aar"))); }
         }
-        if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("runtime ") && j.m.tests.is_none() { l.lists.insert(j.key.clone(), list); }
+        if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("runtime ") && !j.m.is_synthetic() { l.lists.insert(j.key.clone(), list); }
     }
     for (app, variant) in devices { crate::instrument::split(&mut l, app, variant)?; }
     // Bundle dependency metadata uses positions among the external runtime
     // artifacts. Flatten project modules and platforms, keeping actual edges.
     for (j, items) in jobs.iter().zip(&got) {
         let Some(v) = j.key.strip_prefix(&format!("runtime {} ", j.m.path)) else { continue };
-        if j.m.tests.is_some() || j.m.kind != ModuleKind::AndroidApplication { continue; }
+        if j.m.is_synthetic() || j.m.kind != ModuleKind::AndroidApplication { continue; }
         let indexes: HashMap<_,_> = l.list(&j.key).iter().filter(|n| !n.starts_with([':', '.']))
             .enumerate().map(|(i, n)| (n, i)).collect();
         let positions: Vec<_> = items.iter().map(|item| {
@@ -268,7 +299,7 @@ fn rules(p: &Project, module: Option<&Module>) -> Rules {
     r
 }
 /// Which applications there are to choose from.
-pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication && m.tests.is_none()).map(|m| m.path.as_str()).collect() }
+pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
 
 /// Gets the files that this machine does not have yet; all of them at the same time, without reading what the repositories say about them.
 pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, store: &Store, offline: bool) -> Res<(usize, u64)> {
@@ -384,5 +415,60 @@ fn module_substitutions_override_only_the_owning_graph() {
     write("3");
     let changed = kiln_xdl::load(&root, &[]).unwrap();
     assert!(lock.stale(&changed).unwrap().contains(":local"));
+    crate::files::remove(&root).unwrap();
+}
+
+#[test]
+fn test_fixtures_wire_project_and_external_capabilities_and_invalidate_lock() {
+    let root = std::env::temp_dir().join(format!("kiln-fixtures-{}", crate::files::unique()));
+    crate::files::write(&root.join("kiln.xdl"), br#"project {
+  name "tf"
+  tools { kotlin "2.3.0" }
+}
+"#).unwrap();
+    crate::files::write(&root.join("lib/kiln.xdl"), br#"jvmLibrary {
+  java 17
+  testing { fixtures {} }
+  testDependencies {
+    fixtures {
+      api ["sample:tf-api:1"]
+      implementation ["sample:tf-impl:1"]
+    }
+  }
+}
+"#).unwrap();
+    crate::files::write(&root.join("consumer/kiln.xdl"), br#"jvmLibrary {
+  java 17
+  testDependencies {
+    unit {
+      implementation [
+        { testFixtures :projects.lib },
+        { testFixtures "sample:ext:1" },
+      ]
+    }
+  }
+}
+"#).unwrap();
+    let p = kiln_xdl::load(&root, &[]).unwrap();
+    let lib = p.module(":lib").unwrap();
+    let tf = lib.test_fixtures();
+    let consumer_tests = p.module(":consumer").unwrap().unit_tests();
+    let reqs = deps(&p, &consumer_tests, &consumer_tests.variants()[0], Scope::Main, COMPILE, None);
+    assert!(reqs.iter().any(|d| &*d.group == PROJECT && &*d.name == ":lib@testFixtures"));
+    let ext = reqs.iter().find(|d| &*d.group == "sample" && &*d.name == "ext").unwrap();
+    assert_eq!(ext.capabilities, [("sample".into(), "ext-test-fixtures".into())]);
+    let tf_api = deps(&p, &tf, &tf.variants()[0], Scope::Main, &[Bucket::Api, Bucket::CompileOnlyApi], None);
+    assert_eq!(tf_api.iter().filter(|d| &*d.group == "sample").map(|d| &*d.name).collect::<Vec<_>>(), ["tf-api"]);
+    let tf_rt = deps(&p, &tf, &tf.variants()[0], Scope::Main, RUNTIME, None);
+    assert_eq!(tf_rt.iter().filter(|d| &*d.group == "sample").map(|d| &*d.name).collect::<Vec<_>>(), ["tf-api", "tf-impl"]);
+    let mut lock = Lock::default();
+    lock.note(&p);
+    assert_eq!(lock.stale(&p), None);
+    crate::files::write(&root.join("lib/kiln.xdl"), br#"jvmLibrary {
+  java 17
+  testing { fixtures { enabled false } }
+}
+"#).unwrap();
+    assert!(kiln_xdl::load(&root, &[]).is_err(), "disabled testFixtures target must be rejected");
     crate::files::remove(&root).unwrap();
 }

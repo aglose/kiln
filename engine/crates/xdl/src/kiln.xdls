@@ -129,12 +129,22 @@ record FromEnvironment {
 type Notation = Symbol | String
 type DeviceHelper = Symbol | String | Files
 
-type Dependency = Symbol | String | Platform | Library | Files
+type Dependency = Symbol | String | Platform | TestFixtures | Library | Files
 
 /// A list of versions (a BOM) that the other dependencies follow.
 record Platform {
   /// The BOM.
   platform: Notation
+}
+
+/// The test fixtures (`src/testFixtures`) of a module or library.
+record TestFixtures {
+  /// The module or library whose test fixtures are used.
+  testFixtures: Notation
+  /// What it would bring along and must not: "group:name", or "group" for all of a group.
+  exclude: [String]?
+  /// `false` leaves out everything it depends on.
+  transitive: Bool = true
 }
 
 /// A dependency with more to say about it.
@@ -178,6 +188,8 @@ record TestDependencies {
   unit: Dependencies?
   /// For the tests on a device, in `src/androidTest`.
   device: Dependencies?
+  /// For the reusable test helpers in `src/testFixtures`.
+  fixtures: Dependencies?
 }
 
 /// What only one build type adds.
@@ -197,6 +209,16 @@ record Testing {
   unit: UnitTests?
   /// Tests on a device, in `src/androidTest`.
   device: DeviceTests?
+  /// Reusable test helpers in `src/testFixtures`.
+  fixtures: Fixtures?
+}
+
+/// Reusable test helpers in `src/testFixtures`.
+record Fixtures {
+  /// Enables `src/testFixtures` on this module.
+  enabled: Bool = true
+  /// Includes Android resources from `src/testFixtures/res`.
+  androidResources: Bool = false
 }
 
 /// Tests on this computer, in `src/test`.
@@ -209,6 +231,18 @@ record UnitTests {
   includeClasses: [String]?
   /// Exclude compiled class paths matching any of these Ant patterns, even when included.
   excludeClasses: [String]?
+  /// Gradle test name patterns to include, matching class or class.method names (`*` wildcards).
+  includeTests: [String]?
+  /// Gradle test name patterns to exclude, winning over `includeTests`.
+  excludeTests: [String]?
+  /// JUnit Platform `@Tag` names or tag expressions to include.
+  includeTags: [String]?
+  /// JUnit Platform `@Tag` names or tag expressions to exclude.
+  excludeTags: [String]?
+  /// JUnit 4 `@Category` class names to include.
+  includeCategories: [String]?
+  /// JUnit 4 `@Category` class names to exclude.
+  excludeCategories: [String]?
   /// Use the JUnit Platform launcher and engines on the test runtime class path.
   junitPlatform: Bool = false
   /// Start a new JVM after this many test classes. Zero runs the module together.

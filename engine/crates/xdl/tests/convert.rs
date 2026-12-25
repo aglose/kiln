@@ -365,3 +365,92 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
     assert_eq!(r[1].module_directory.as_deref(), Some("sdk-[revision]"));
     assert!(r[1].exclusive);
 }
+
+#[test]
+fn test_fixtures_and_junit_filters_survive_import() {
+    use kiln_xdl::project::{Bucket, On, Scope};
+    let mut m = model();
+    // :core:data enables Android testFixtures with androidResources and its own fixture deps
+    let data = &mut m["modules"][0];
+    data["testFixtures"] = json!(true);
+    data["testFixturesResources"] = json!(true);
+    data["declared"]["testFixturesApi"] = json!([
+        {"module": ":core:data"}, // Gradle's implicit self-dep
+        {"lib": "com.example:fixture-api:1.0"}
+    ]);
+    data["declared"]["testFixturesImplementation"] = json!([{"lib": "com.example:fixture-impl:1.0"}]);
+    data["declared"]["testImplementation"].as_array_mut().unwrap().push(json!({"module": ":core:data", "testFixtures": true}));
+    data["testRun"] = json!({
+        "platform": true,
+        "includeTests": ["*Fast*", "com.example.Unit*"],
+        "excludeTests": ["*Flaky*"],
+        "includeTags": ["fast", "smoke"],
+        "excludeTags": ["slow"],
+    });
+    // :home consumes testFixtures(:core:data) and an external library's testFixtures, with JUnit 4 categories
+    let home = &mut m["modules"][2];
+    home["declared"]["testImplementation"].as_array_mut().unwrap().extend([
+        json!({"module": ":core:data", "testFixtures": true}),
+        json!({"lib": "com.example:ext:2.0", "testFixtures": true, "exclude": ["org.hamcrest"]}),
+    ]);
+    home["testRun"] = json!({
+        "platform": false,
+        "includeTests": ["HomeTest.*"],
+        "excludeTests": ["HomeTest.ignored"],
+        "includeCategories": ["com.example.Fast"],
+        "excludeCategories": ["com.example.Slow"],
+    });
+    // Add a JVM module with java-test-fixtures plugin
+    m["modules"].as_array_mut().unwrap().push(json!({
+        "path": ":jvm-fixtures", "dir": "jvm-fixtures", "kind": "jvmLibrary",
+        "plugins": ["org.gradle.api.plugins.JavaLibraryPlugin", "org.gradle.api.plugins.JavaTestFixturesPlugin"],
+        "testFixtures": true,
+        "declared": {
+            "api": [{"lib": "org.jetbrains.kotlin:kotlin-stdlib:2.3.0"}],
+            "testFixturesApi": [{"module": ":jvm-fixtures"}, {"lib": "com.example:jvm-api:1.0"}],
+            "testFixturesImplementation": [{"lib": "com.example:jvm-impl:1.0"}],
+            "testImplementation": [{"module": ":jvm-fixtures", "testFixtures": true}],
+        },
+        "sourceSets": {"main": {}, "testFixtures": {}},
+        "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}},
+    }));
+
+    assert!(kiln_xdl::convert::unknown_plugins(&m["modules"][m["modules"].as_array().unwrap().len() - 1]).is_empty());
+
+    let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+
+    let lines = compare(&m, &p);
+    let unexplained: Vec<_> = lines.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
+    assert!(unexplained.is_empty(), "{unexplained:#?}");
+
+    let data = p.module(":core:data").unwrap();
+    let tf_cfg = data.testing.fixtures.as_ref().unwrap();
+    assert!(tf_cfg.enabled && tf_cfg.android_resources);
+    assert_eq!(data.testing.include_tests, ["*Fast*", "com.example.Unit*"]);
+    assert_eq!(data.testing.exclude_tests, ["*Flaky*"]);
+    assert_eq!(data.testing.include_tags, ["fast", "smoke"]);
+    assert_eq!(data.testing.exclude_tags, ["slow"]);
+    let tf_mod = data.test_fixtures();
+    assert_eq!(tf_mod.path, ":core:data@testFixtures");
+    assert_eq!(tf_mod.fixtures_of.as_deref(), Some(":core:data"));
+    assert_eq!(tf_mod.android.as_ref().unwrap().namespace, "org.example.core.data.testFixtures");
+    assert_eq!(tf_mod.dependencies.len(), 2);
+    assert!(tf_mod.dependencies.iter().any(|d| d.scope == Scope::Fixtures && d.bucket == Bucket::Api));
+    assert!(tf_mod.dependencies.iter().any(|d| d.scope == Scope::Fixtures && d.bucket == Bucket::Implementation));
+    // Scope::Fixtures deps must not leak directly onto unit_tests()
+    assert!(data.unit_tests().dependencies.iter().all(|d| d.scope != Scope::Fixtures));
+
+    let home = p.module(":home").unwrap();
+    assert_eq!(home.testing.include_tests, ["HomeTest.*"]);
+    assert_eq!(home.testing.exclude_tests, ["HomeTest.ignored"]);
+    assert_eq!(home.testing.include_categories, ["com.example.Fast"]);
+    assert_eq!(home.testing.exclude_categories, ["com.example.Slow"]);
+    assert!(home.dependencies.iter().any(|d| d.scope == Scope::Unit && d.test_fixtures && matches!(&d.on, On::Module(m) if m == ":core:data")));
+    assert!(home.dependencies.iter().any(|d| d.scope == Scope::Unit && d.test_fixtures && matches!(&d.on, On::Library(l) if l.name == "ext") && d.exclude == [("org.hamcrest".to_string(), None)]));
+
+    let jvm = p.module(":jvm-fixtures").unwrap();
+    assert!(jvm.testing.fixtures.as_ref().is_some_and(|f| f.enabled && !f.android_resources));
+}
