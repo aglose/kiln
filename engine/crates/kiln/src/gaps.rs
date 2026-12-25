@@ -37,11 +37,28 @@ fn separate_tool(class: &str) -> Option<(&'static str, &'static str)> {
         "kotlinx.kover.gradle.plugin.KoverGradlePlugin" =>
             ("617753b30fab53058713a9cda39a021ac523abcb0daee9ca0980c74926d069f4",
              "Kover 0.9.11 instrumentation was disabled at import. Keep Gradle for coverage."),
-        "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated" =>
-            ("eed2e98eb7114ed2117dbaeeed353358f9562c5ffefed4ca753c2bfeae1889c9",
-             "Gradle 9.9.4 supplies the Kotlin DSL accessors report separately."),
         _ => return None,
     })
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Gradle applies its built-in Kotlin DSL plugin to every project with a `.gradle.kts` script.
+// Its distribution JAR hash varies by Gradle release, so `model.init.gradle` verifies that the
+// class comes from `<gradleHomeDir>/lib/plugins/gradle-kotlin-dsl-provider-plugins-<ver>.jar`
+// and that `kotlinDslAccessorsReport` is not wired into the selected build before recording its
+// SHA-256 in `inactiveTools`.
+fn gradle_kotlin_dsl_plugin(class: &str) -> Option<&'static str> {
+    match class {
+        "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin"
+        | "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"
+        | "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptRootPlugin"
+        | "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptRootPlugin_Decorated" =>
+            Some("Gradle supplies the Kotlin DSL accessors report separately."),
+        _ => None,
+    }
 }
 
 // Gradle fills '_' during resolution. A missing declaration list or a
@@ -65,6 +82,13 @@ fn unknown_plugins(model: &Value, advice: &mut Vec<String>) -> Vec<String> {
         let Some((package, name)) = plugin.trim_end_matches("_Decorated").rsplit_once('.') else { continue };
         if let Some((hash, note)) = separate_tool(plugin) {
             if model["inactiveTools"][plugin] == hash {
+                if let Some(i) = unknown.iter().position(|u| u == name) {
+                    unknown.remove(i);
+                    if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
+                }
+            }
+        } else if let Some(note) = gradle_kotlin_dsl_plugin(plugin) {
+            if model["inactiveTools"][plugin].as_str().is_some_and(is_sha256) {
                 if let Some(i) = unknown.iter().position(|u| u == name) {
                     unknown.remove(i);
                     if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
@@ -830,6 +854,47 @@ mod tests {
         project["inactiveTools"][class] = separate_tool(class).unwrap().0.into();
         assert!(root_plugins(&project).0.is_empty());
         assert!(root_plugins(&project).1[0].contains("instrumentation was disabled"));
+    }
+
+    #[test]
+    fn gradle_kotlin_dsl_plugin_requires_verified_gradle_class_and_inactive_evidence() {
+        let base = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated";
+        let root_plugin = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptRootPlugin_Decorated";
+        // Accepts valid SHA-256 digests from any Gradle distribution (e.g. 9.9.4, 9.3.1, 8.14.2).
+        for hash in [
+            "eed2e98eb7114ed2117dbaeeed353358f9562c5ffefed4ca753c2bfeae1889c9",
+            "5c27653f9ea5065944f39c9e84be4b73bfd7d9d7253bb403150333f0435de389",
+            "10bda550b09cd69f8cba1b1f82ab340aa2743562d1b59a4642c84807de6f0cb0",
+        ] {
+            let model = serde_json::json!({
+                "plugins": [base, root_plugin],
+                "inactiveTools": {(base): hash, (root_plugin): hash},
+            });
+            let (unknown, advice) = root_plugins(&model);
+            assert!(unknown.is_empty(), "{hash}: {unknown:?}");
+            assert_eq!(advice, ["Gradle supplies the Kotlin DSL accessors report separately."]);
+        }
+        // Rejects missing or malformed evidence (e.g. when kotlinDslAccessorsReport is wired or model is old).
+        let no_evidence = serde_json::json!({"plugins": [base]});
+        assert_eq!(root_plugins(&no_evidence).0, ["KotlinScriptBasePlugin"]);
+        let bad_hash = serde_json::json!({"plugins": [base], "inactiveTools": {(base): "not-a-sha256"}});
+        assert_eq!(root_plugins(&bad_hash).0, ["KotlinScriptBasePlugin"]);
+
+        // Never accepts user or spoofed plugins with the same simple name or another package.
+        let valid_sha = "eed2e98eb7114ed2117dbaeeed353358f9562c5ffefed4ca753c2bfeae1889c9";
+        for spoof in [
+            "com.acme.KotlinScriptBasePlugin",
+            "com.acme.KotlinScriptBasePlugin_Decorated",
+            "org.gradle.kotlin.dsl.plugins.base.KotlinScriptBasePlugin",
+            "org.gradle.custom.KotlinScriptBasePlugin_Decorated",
+            "KotlinScriptBasePlugin",
+        ] {
+            let model = serde_json::json!({
+                "plugins": [spoof],
+                "inactiveTools": {(spoof): valid_sha},
+            });
+            assert_eq!(root_plugins(&model).0, ["KotlinScriptBasePlugin"], "{spoof}");
+        }
     }
 
     #[test]
