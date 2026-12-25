@@ -365,9 +365,16 @@ pub struct AbiSplits {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
     pub universal_apk: bool,
+    pub version_code_offsets: std::collections::BTreeMap<String, i32>,
 }
 
 impl AbiSplits {
+    /// Filters on a universal APK must not remove any split or add another ABI.
+    pub fn accepts_filters(&self, filters: &[String]) -> bool {
+        filters.is_empty() || (self.universal_apk &&
+            self.abis().iter().collect::<std::collections::BTreeSet<_>>() == filters.iter().collect())
+    }
+
     /// Resolved, sorted, deduplicated list of ABIs to build per-ABI APKs for.
     /// Empty when ABI splits are disabled.
     pub fn abis(&self) -> Vec<String> {
@@ -409,6 +416,7 @@ pub struct Features {
     pub metro: Option<Metro>,
     pub native_code: Option<NativeCode>,
     pub protobuf: Option<Protobuf>,
+    pub sql_delight: Option<SqlDelight>,
     pub google_services: bool,
     pub firebase_performance: bool,
     pub crashlytics: Option<Crashlytics>,
@@ -416,6 +424,13 @@ pub struct Features {
     pub baseline_profile: Option<BaselineProfile>,
     pub coverage: Option<Coverage>,
     pub roborazzi: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SqlDelight {
+    pub database: String,
+    pub package_name: String,
+    pub verify_migrations: bool,
 }
 
 /// Only versions with a matching set of tools and pinned AAPT2 binaries.
@@ -1933,13 +1948,25 @@ impl<'e, 'a> Build<'e, 'a> {
                                 }
                             }
                         }
-                        a.splits.abi = AbiSplits { enable, include, exclude, universal_apk };
+                        a.splits.abi = AbiSplits { enable, include, exclude, universal_apk, ..Default::default() };
+                        let targets = a.splits.abi.abis();
+                        for (name, item) in self.map(abi, "versionCodeOffsets") {
+                            if !targets.contains(&name) {
+                                self.error(item.at, format!("no enabled ABI split for '{name}'"), "name an ABI included by splits.abi");
+                            }
+                            if let Val::One(Value { kind: Kind::Int(offset), .. }) = &item.val {
+                                match i32::try_from(*offset) {
+                                    Ok(n) if n > 0 => { a.splits.abi.version_code_offsets.insert(name, n); }
+                                    _ => self.error(item.at, "invalid versionCode offset", "use a positive 32-bit integer"),
+                                }
+                            }
+                        }
                         if a.splits.abi.enable {
-                            if a.splits.abi.abis().is_empty() && !a.splits.abi.universal_apk {
+                            if targets.is_empty() && !a.splits.abi.universal_apk {
                                 self.error(abi.0.at, "splits.abi is enabled with no ABIs and universalApk false", "include at least one ABI or set `universalApk true`");
                             }
-                            if !a.packaging.abi_filters.is_empty() {
-                                self.error(abi.0.at, "splits.abi cannot be combined with packaging.nativeLibraries.abiFilters", "remove abiFilters or disable splits.abi");
+                            if !a.splits.abi.accepts_filters(&a.packaging.abi_filters) {
+                                self.error(abi.0.at, "splits.abi cannot be combined with packaging.nativeLibraries.abiFilters", "remove abiFilters or use the same ABIs with universalApk true");
                             }
                         }
                     }
@@ -2111,6 +2138,16 @@ impl<'e, 'a> Build<'e, 'a> {
                 targets: self.texts(x, "targets"),
             }),
             metro: on("metro").map(|x| Metro { version: self.version(x, "version").unwrap_or_default(), options: self.map(x, "options").filter_map(|(k, i)| Some((k, text_of(i)?))).collect() }),
+            sql_delight: on("sqlDelight").map(|x| {
+                let database = self.text(x, "database").unwrap_or_default();
+                let package_name = self.text(x, "packageName").unwrap_or_default();
+                let ident = |name: &str| !name.is_empty() && name.bytes().enumerate().all(|(i, c)|
+                    c == b'_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit());
+                if !ident(&database) || !package_name.split('.').all(ident) {
+                    self.error(x.0.at, "invalid SQLDelight database or packageName", "use a class name and a dot-separated package");
+                }
+                SqlDelight { database, package_name, verify_migrations: self.flag(x, "verifyMigrations") }
+            }),
             protobuf: on("protobuf").and_then(|x| Some(Protobuf { protoc: self.library(x, "protoc")?, lite: self.flag(x, "lite"), kotlin: self.flag(x, "kotlin") })),
             google_services: on("googleServices").is_some(),
             firebase_performance: on("firebasePerformance").is_some(),
@@ -2215,6 +2252,18 @@ mod tests {
         // Omitting include uses AGP's default 4 ABIs minus exclude.
         let p = eval(r#"splits { abi { enable true, exclude ["x86"] } }"#, "").unwrap();
         assert_eq!(p.module(":app").unwrap().android.as_ref().unwrap().splits.abi.abis(), ["arm64-v8a", "armeabi-v7a", "x86_64"]);
+
+        for extra in [
+            r#"enable false, versionCodeOffsets ["arm64-v8a": 1]"#,
+            r#"enable true, exclude ["x86"], versionCodeOffsets ["x86": 1]"#,
+            r#"enable true, versionCodeOffsets ["universal": 1]"#,
+            r#"enable true, versionCodeOffsets ["x86": 2147483648]"#,
+            r#"enable true, versionCodeOffsets ["x86": 0]"#,
+        ] {
+            assert!(eval(&format!("splits {{ abi {{ {extra} }} }}"), "").is_err(), "{extra}");
+        }
+        assert!(eval(r#"splits { abi { enable true, universalApk true } }
+            packaging { nativeLibraries { abiFilters ["arm64-v8a"] } }"#, "").unwrap_err().contains("cannot be combined"));
 
         // Disabled splits produce empty ABI list.
         let p = eval(r#"splits { abi { enable false, include ["arm64-v8a"] } }"#, "").unwrap();

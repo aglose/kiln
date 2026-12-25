@@ -79,6 +79,11 @@ def parse_locale_xmltree(aapt2, apk: Path, xml_file: str):
     return (default_match.group(1) if default_match else None, locales)
 
 
+def version_code(aapt2, apk):
+    text = subprocess.check_output([str(aapt2), "dump", "badging", str(apk)], text=True)
+    return int(re.search(r"versionCode='(\d+)'", text)[1])
+
+
 def check_apk_valid(tools: Path, apk: Path, signed: bool):
     if signed:
         subprocess.run([str(tools / "apksigner"), "verify", str(apk)], check=True, stdout=subprocess.DEVNULL)
@@ -137,6 +142,7 @@ def check_engine(kiln_bin: str):
       enable true
       include ["x86_64", "arm64-v8a"]
       universalApk true
+      versionCodeOffsets ["arm64-v8a": 2, "x86_64": 4]
     }
   }
   packaging {
@@ -163,6 +169,7 @@ def check_engine(kiln_bin: str):
         }
         for apk, abis in expected_abis.items():
             check_apk_valid(tools, apk, signed=True)
+            assert version_code(aapt2, apk) == {apk_arm64: 3, apk_x86_64: 5, apk_univ: 1}[apk]
             with ZipFile(apk) as z:
                 actual_libs = sorted(n for n in z.namelist() if n.startswith("lib/"))
                 actual_abis = sorted({n.split("/")[1] for n in actual_libs})
@@ -194,6 +201,21 @@ def check_engine(kiln_bin: str):
         warm = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
         assert not warm["steps"], warm["steps"]
         assert {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)} == baseline_hashes
+
+        # Changing one offset only repackages APKs. Unaffected files retain their bytes.
+        with_offsets = app_xdl.read_text()
+        app_xdl.write_text(with_offsets.replace('"arm64-v8a": 2', '"arm64-v8a": 8'))
+        changed = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        assert [s["step"] for s in changed["steps"]] == [":app apk"], changed["steps"]
+        assert version_code(aapt2, apk_arm64) == 9
+        assert all(sha256(p) == baseline_hashes[p.name] for p in (apk_univ, apk_x86_64))
+        clean = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline",
+                         env={"KILN_OUT": str(Path(directory) / "clean-offset")})
+        assert {p.name: sha256(p) for p in Path(clean["apk"]).parent.glob("*.apk")} == {
+            p.name: sha256(p) for p in out_dir.glob("*.apk")}
+        app_xdl.write_text(with_offsets)
+        kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        assert {p.name: sha256(p) for p in out_dir.glob("*.apk")} == baseline_hashes
 
         # 3. Edit an arm64-v8a native library -> matches clean build byte-for-byte across all 3 APKs.
         arm_so = root / "app/src/main/jniLibs/arm64-v8a/libapp.so"
@@ -273,6 +295,7 @@ def check_engine(kiln_bin: str):
       enable true
       include ["arm64-v8a", "x86_64"]
       universalApk true
+      versionCodeOffsets ["arm64-v8a": 2, "x86_64": 4]
     }
   }
   packaging {
@@ -290,6 +313,7 @@ def check_engine(kiln_bin: str):
         ]
         for apk in rel_dir.glob("*.apk"):
             check_apk_valid(tools, apk, signed=False)
+            assert version_code(aapt2, apk) == (3 if "arm64" in apk.name else 5 if "x86" in apk.name else 1)
             # Even with R8 shrinkResources + path shortening, AndroidManifest.xml retains android:localeConfig.
             m_tree = subprocess.check_output(
                 [str(aapt2), "dump", "xmltree", "--file", "AndroidManifest.xml", str(apk)],
@@ -301,6 +325,11 @@ def check_engine(kiln_bin: str):
             bundle_libs = sorted(n for n in z.namelist() if n.startswith("base/lib/"))
             assert sorted({n.split("/")[2] for n in bundle_libs}) == ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"], bundle_libs
             assert "base/res/xml/_generated_res_locale_config.xml" in z.namelist()
+
+        release_offsets = app_xdl.read_text()
+        app_xdl.write_text(release_offsets.replace('"arm64-v8a": 2', '"arm64-v8a": 7'))
+        bundle_again = kiln_run(kiln_bin, root, "build", "--variant", "release", "--bundle", "--once", "--locked", "--offline")
+        assert not bundle_again["steps"], bundle_again["steps"]
 
         # 8. Refusal checks: missing resources.properties, conflicting defaultLocale, duplicate manifest android:localeConfig.
         (root / "app/src/main/res/resources.properties").unlink()
@@ -407,8 +436,9 @@ android {
         applicationId "ex.app"
         minSdk 24
         targetSdk 36
-        versionCode 1
+        versionCode 1234
         versionName "1.0"
+        ndk { abiFilters "arm64-v8a", "x86_64" }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     androidResources { generateLocaleConfig = true }
@@ -419,6 +449,12 @@ android {
             include "arm64-v8a", "x86_64"
             universalApk = true
         }
+    }
+}
+androidComponents.onVariants(androidComponents.selector().all()) { v ->
+    v.outputs.each { o ->
+        def offsets = ["arm64-v8a": 2, "x86_64": 4]
+        o.versionCode.set(o.versionCode.get() * 10 + (o.filters.empty ? 0 : offsets[o.filters.first().identifier]))
     }
 }
 dependencies { implementation project(":lib") }
@@ -446,6 +482,7 @@ dependencies { implementation project(":lib") }
         assert imp.returncode == 0, f"kiln import failed:\nSTDOUT:\n{imp.stdout}\nSTDERR:\n{imp.stderr}"
         imported_app = (root / "app/kiln.xdl").read_text(encoding="utf-8")
         assert "generateLocaleConfig true" in imported_app, imported_app
+        assert "versionCodeOffsets" in imported_app and "versionCode 12340" in imported_app, imported_app
         assert "universalApk true" in imported_app and "arm64-v8a" in imported_app and "x86_64" in imported_app, imported_app
 
         # Build with Kiln from the imported project and compare against Gradle's APKs.
@@ -463,6 +500,8 @@ dependencies { implementation project(":lib") }
 
         for name in gradle_apks:
             g_apk, k_apk = gradle_dir / name, kiln_dir / name
+            expected = 12342 if "arm64" in name else 12344 if "x86" in name else 12340
+            assert version_code(aapt2, g_apk) == version_code(aapt2, k_apk) == expected, name
             with ZipFile(g_apk) as gz, ZipFile(k_apk) as kz:
                 g_libs = sorted(n for n in gz.namelist() if n.startswith("lib/"))
                 k_libs = sorted(n for n in kz.namelist() if n.startswith("lib/"))
@@ -475,11 +514,16 @@ dependencies { implementation project(":lib") }
                 assert k_def == g_def, (name, xml, k_def, g_def)
                 assert set(k_locs) == set(g_locs), (name, xml, k_locs, g_locs)
 
-        # Verify unsupported split/locale options (per-ABI versionCode + pseudoLocalesEnabled) are strictly refused on import.
+        # Verify unsupported split/locale options (variant-dependent offsets, versionName, pseudoLocalesEnabled) are strictly refused on import.
         w("app/build.gradle", app_gradle + """
 android.buildTypes.debug.pseudoLocalesEnabled = true
 androidComponents.onVariants(androidComponents.selector().all()) { v ->
-    v.outputs.each { o -> if (!o.filters.empty) o.versionCode.set(99) }
+    v.outputs.each { o ->
+        if (!o.filters.empty) {
+            if (v.name == "release") o.versionCode.set(12399)
+            o.versionName.set("custom")
+        }
+    }
 }
 """)
         bad_model = root / "bad-model.json"
@@ -499,7 +543,8 @@ androidComponents.onVariants(androidComponents.selector().all()) { v ->
         )
         combined = refused.stdout + "\n" + refused.stderr
         assert refused.returncode != 0, combined
-        assert "per-ABI versionCode" in combined and "pseudoLocalesEnabled" in combined, combined
+        assert "variant-dependent per-ABI versionCode" in combined, combined
+        assert "per-ABI versionName" in combined and "pseudoLocalesEnabled" in combined, combined
 
     print(f"Gradle {gradle_bin} parity + strict import checks passed")
 

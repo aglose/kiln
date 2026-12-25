@@ -673,8 +673,17 @@ impl Engine {
         let abis = a.abis_for(&self.variant(app));
         let abi_splits = !bundle && app.kind == ModuleKind::AndroidApplication && a.splits.abi.enable;
         let split_abis = if abi_splits { a.splits.abi.abis() } else { vec![] };
-        if abi_splits && !abis.is_empty() {
+        if abi_splits && !a.splits.abi.accepts_filters(&abis) {
             return Err(format!("{}: cannot combine splits.abi with abiFilters ({})", app.path, abis.join(", ")));
+        }
+        let mut split_codes = BTreeMap::new();
+        if abi_splits && !a.splits.abi.version_code_offsets.is_empty() {
+            let base = self.app_id(app)?.1.and_then(|n| i32::try_from(n).ok()).filter(|&n| n > 0)
+                .ok_or_else(|| format!("{}: ABI versionCodeOffsets require a positive 32-bit versionCode", app.path))?;
+            for (abi, offset) in &a.splits.abi.version_code_offsets {
+                let code = base.checked_add(*offset).ok_or_else(|| format!("{}: versionCode overflow for {abi}", app.path))?;
+                split_codes.insert(abi.as_str(), (base, code));
+            }
         }
         let apk_targets = if bundle { vec![] } else { self.apk_outputs(app)? };
         let (mods, libs) = self.parts(app)?; let out = self.product(app, bundle); let rj = at.join("R-all.jar"); let (debug, small) = (self.debuggable(app), self.minified(app)?); let ap = at.join(if bundle { if self.shrinks(app)? { "r8/resources.pb" } else { "bundle.ap_" } } else if debug && !small { "linked.ap_" } else { "small.ap_" });
@@ -687,6 +696,7 @@ impl Engine {
         for d in &layers { k.push(s(d)); if d.starts_with(&self.p.root) || d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } }
         for d in &dex { k.push(s(d)); if d.starts_with(&self.dir) { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } }
         k.push(format!("abis {abis:?} splits {split_abis:?} {}", abi_splits && a.splits.abi.universal_apk));
+        if !split_codes.is_empty() { k.push(format!("split codes {split_codes:?}")); }
         let symbols = self.native_symbols(app)?;
         k.push(symbols.key.clone());
         if !debug && small {
@@ -723,7 +733,7 @@ impl Engine {
             })?;
             let pk = &a.packaging; let nr = android(Rules::new(&pk.native_pick_first, &[], &pk.native_excludes))?;
             let merge_abis: &[String] = if abi_splits {
-                if a.splits.abi.universal_apk { &[] } else { &split_abis }
+                if a.splits.abi.universal_apk { &abis } else { &split_abis }
             } else {
                 &abis
             };
@@ -784,7 +794,16 @@ impl Engine {
                 let mut entries = base.clone();
                 match tag.as_deref() {
                     None | Some("universal") => entries.extend(n.entries.clone()),
-                    Some(abi) => entries.extend(native::filter_abi(&n.entries, abi)),
+                    Some(abi) => {
+                        if let Some(&(base_code, code)) = split_codes.get(abi) {
+                            let manifest = entries.iter_mut().find(|e| e.name == "AndroidManifest.xml")
+                                .ok_or("linked APK has no AndroidManifest.xml")?;
+                            let mut xml = android(manifest.source.read())?;
+                            android(apk::split_version_code(&mut xml, base_code, code))?;
+                            manifest.source = Source::Bytes(xml);
+                        }
+                        entries.extend(native::filter_abi(&n.entries, abi));
+                    }
                 }
                 let state = match tag {
                     Some(t) => at.join(format!("apk-state-{t}")),
