@@ -4,6 +4,7 @@
 
 pub mod aapt2;
 pub mod aar;
+pub mod aidl;
 pub mod apk;
 pub mod assets;
 pub mod bundle;

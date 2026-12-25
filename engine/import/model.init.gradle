@@ -538,7 +538,7 @@ def describe = { p ->
         abiFilters: attempt { a.defaultConfig.ndk.abiFilters.toList() },
         excludes: a.packagingOptions.resources.excludes, pickFirsts: a.packagingOptions.resources.pickFirsts, merges: a.packagingOptions.resources.merges, jniExcludes: attempt { a.packaging.jniLibs.excludes.toList() }, jniPickFirsts: attempt { a.packaging.jniLibs.pickFirsts.toList() }, keepDebugSymbols: attempt { a.packaging.jniLibs.keepDebugSymbols.toList() }, legacyJni: a.packagingOptions.jniLibs.useLegacyPackaging, legacyDex: a.packagingOptions.dex.useLegacyPackaging] },
       bundle: app ? [splitAbi: attempt { a.bundle.abi.enableSplit }, splitDensity: attempt { a.bundle.density.enableSplit }, splitLanguage: attempt { a.bundle.language.enableSplit }, archive: attempt { a.bundle.storeArchive.enable }, libraries: attempt { a.dependenciesInfo.includeInBundle }] : null,
-      sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
+      sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, aidl: attempt { s.aidl.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
     if (app) {
       // Store only whether the public Android debug credentials apply.
       def key = a.signingConfigs.findByName("debug")
@@ -557,7 +557,7 @@ def describe = { p ->
     }
     def sources = variantSources[p.path + ":" + v]
     if (sources != null) {
-      m.variantSources = ["java", "kotlin", "res", "resources", "assets", "jniLibs"].collectEntries { kind ->
+      m.variantSources = ["java", "kotlin", "res", "resources", "assets", "jniLibs", "aidl"].collectEntries { kind ->
         def dirs = attempt { sources."$kind"?.all?.get()?.flatten()?.collect { it.asFile.path } }
         [kind, dirs]
       }
@@ -569,6 +569,7 @@ def describe = { p ->
     if ((app || hasAndroidTest) && p.configurations.findByName("${v}AndroidTestCompileClasspath")) {
       m.deviceCompile = classpath(p, "${v}AndroidTestCompileClasspath")
       m.deviceRuntime = classpath(p, "${v}AndroidTestRuntimeClasspath")
+      m.deviceApt = classpath(p, "${v}AndroidTestAnnotationProcessorClasspath", "jar")
     }
     if (app || testMod) m.manifests = classpath(p, "${v}RuntimeClasspath", "android-manifest").findAll { it.rank != null }.sort { it.rank }.collect { it.module ?: it.lib }.unique()
     m.desugarLib = classpath(p, "coreLibraryDesugaring", "jar")
@@ -589,8 +590,11 @@ def describe = { p ->
     m.testFixturesRuntime = classpath(p, "${tfPrefix}RuntimeClasspath")
     def tfKsp = a ? "ksp${cap(v)}TestFixturesKotlinProcessorClasspath".toString() : "kspTestFixturesKotlinProcessorClasspath"
     m.testFixturesProcessors = classpath(p, tfKsp, "jar")
+    def tfApt = a ? "${v}TestFixturesAnnotationProcessorClasspath".toString() : "testFixturesAnnotationProcessor"
+    m.testFixturesApt = classpath(p, tfApt, "jar")
   }
   m.processors = classpath(p, "ksp${cap(v)}KotlinProcessorClasspath", "jar") ?: classpath(p, "kspKotlinProcessorClasspath", "jar")
+  m.apt = classpath(p, a ? "${v}AnnotationProcessorClasspath".toString() : "annotationProcessor", "jar")
   // Modules whose tests on this computer have sources.
   if (new File(p.projectDir, "src").listFiles()?.any { d -> def any = false; if (d.name ==~ /test([A-Z].*)?/ && d.name != "testFixtures") d.eachFileRecurse { any |= it.name ==~ /.*\.(kt|java)/ }; any }) {
     def u = a ? "${v}UnitTest" : "test"; def run = attempt { p.tasks.named(a ? "test${v.capitalize()}UnitTest" as String : "test", Test).get() }
@@ -606,6 +610,8 @@ def describe = { p ->
     m.testCompile = classpath(p, "${u}CompileClasspath"); m.testRuntime = classpath(p, "${u}RuntimeClasspath")
     def testKsp = a ? "ksp${cap(v)}UnitTestKotlinProcessorClasspath".toString() : "kspTestKotlinProcessorClasspath"
     m.testProcessors = classpath(p, testKsp, "jar")
+    def testApt = a ? "${v}UnitTestAnnotationProcessorClasspath".toString() : "testAnnotationProcessor"
+    m.testApt = classpath(p, testApt, "jar")
     def processorPath = p.configurations.findByName(testKsp)
     if (processorPath != null && p.configurations.findByName("ksp") != null) {
       m.separateTestKsp = !processorPath.hierarchy.any { it.name == "ksp" }

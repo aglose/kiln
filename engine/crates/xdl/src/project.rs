@@ -356,6 +356,7 @@ pub struct Features {
     pub parcelize: bool,
     /// The version of its library.
     pub view_binding: Option<String>,
+    pub aidl: bool,
     pub metro: Option<Metro>,
     pub native_code: Option<NativeCode>,
     pub protobuf: Option<Protobuf>,
@@ -476,15 +477,17 @@ pub enum Bucket {
     CompileOnlyApi,
     RuntimeOnly,
     Ksp,
+    AnnotationProcessor,
 }
 
-const BUCKETS: [(&str, Bucket); 6] = [
+const BUCKETS: [(&str, Bucket); 7] = [
     ("api", Bucket::Api),
     ("implementation", Bucket::Implementation),
     ("compileOnly", Bucket::CompileOnly),
     ("compileOnlyApi", Bucket::CompileOnlyApi),
     ("runtimeOnly", Bucket::RuntimeOnly),
     ("ksp", Bucket::Ksp),
+    ("annotationProcessor", Bucket::AnnotationProcessor),
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1520,7 +1523,7 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin,
             processor_options: self.map(r, "processorOptions").filter_map(|(k, v)| Some((k, text_of(v)?))).collect(),
             dependencies: deps,
-            sources: self.map(r, "sources").filter_map(|(k, i)| if let Val::Rec(x) = &i.val { Some((k, See(x))) } else { None }).map(|(k, x)| (k, ["kotlin", "resources", "assets", "res", "jniLibs"].into_iter().flat_map(|w| self.texts(x, w).into_iter().map(move |d| (w, d))).collect())).collect(),
+            sources: self.map(r, "sources").filter_map(|(k, i)| if let Val::Rec(x) = &i.val { Some((k, See(x))) } else { None }).map(|(k, x)| (k, ["kotlin", "resources", "assets", "res", "jniLibs", "aidl"].into_iter().flat_map(|w| self.texts(x, w).into_iter().map(move |d| (w, d))).collect())).collect(),
             testing,
             lint,
             android,
@@ -1951,6 +1954,7 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin_serialization: on("kotlinSerialization").is_some(),
             parcelize: on("parcelize").is_some(),
             view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| plugin.version().into())),
+            aidl: on("aidl").is_some(),
             native_code: on("nativeCode").map(|x| NativeCode {
                 cmake: self.text(x, "cmake").unwrap_or_default(),
                 ndk: self.text(x, "ndk").unwrap_or_default(),

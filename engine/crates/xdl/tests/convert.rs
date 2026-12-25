@@ -594,3 +594,60 @@ fn library_and_standalone_android_test_settings_survive_import() {
         .collect();
     assert!(odd.is_empty(), "{odd:#?}");
 }
+
+#[test]
+fn aidl_and_java_annotation_processors_round_trip() {
+    use kiln_xdl::project::{Bucket, On, Scope};
+    let mut data = model();
+    // :core:data enables AIDL with a custom AIDL folder and Java annotationProcessor + testAnnotationProcessor + -A options.
+    let lib = &mut data["modules"][0];
+    lib["android"]["features"]["aidl"] = json!(true);
+    lib["android"]["sourceSets"] = json!({
+        "main": {
+            "aidl": ["/p/core/data/src/main/aidl", "/p/core/data/extra-aidl"],
+        }
+    });
+    lib["declared"]["annotationProcessor"] = json!([{"lib": "com.example:main-apt:1.0"}]);
+    lib["declared"]["demoAnnotationProcessor"] = json!([{"lib": "com.example:demo-apt:1.0"}]);
+    lib["declared"]["testAnnotationProcessor"] = json!([{"lib": "com.example:test-apt:1.0"}]);
+    lib["declared"]["testFixturesAnnotationProcessor"] = json!([{"lib": "com.example:tf-apt:1.0"}]);
+    lib["declared"]["androidTestAnnotationProcessor"] = json!([{"lib": "com.example:dev-apt:1.0"}]);
+    lib["tasks"]["java"]["args"] = json!(["-XDstringConcat=inline", "-Amy.prefix=Hello", "-Amy.flag"]);
+
+    let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
+    let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
+    let text = file("core/data/kiln.xdl");
+    for part in [
+        "aidl {}",
+        "\"extra-aidl\"",
+        "annotationProcessor [\"com.example:main-apt:1.0\"]",
+        "\"com.example:demo-apt:1.0\"",
+        "\"com.example:test-apt:1.0\"",
+        "\"com.example:tf-apt:1.0\"",
+        "\"com.example:dev-apt:1.0\"",
+        "\"my.prefix\": \"Hello\"",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    assert!(!done.notes.iter().any(|n| n.contains("aidl") || n.contains("AnnotationProcessor") || n.contains("annotationProcessor")), "{:?}", done.notes);
+
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+    let odd: Vec<_> = compare(&data, &p)
+        .into_iter()
+        .filter(|l| l.module == ":core:data" && !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging"))
+        .collect();
+    assert!(odd.is_empty(), "{odd:#?}\n{text}");
+
+    let m = p.module(":core:data").unwrap();
+    assert!(m.features.aidl);
+    assert!(m.sources.iter().any(|(set, folders)| set == "main" && folders.iter().any(|(k, d)| *k == "aidl" && d == "extra-aidl")));
+    assert_eq!(m.processor_options, [("my.prefix".into(), "Hello".into()), ("my.flag".into(), "".into())]);
+    // Unit tests keep testAnnotationProcessor and do NOT inherit main annotationProcessor.
+    let unit = m.unit_tests();
+    let unit_apt: Vec<_> = unit.dependencies.iter().filter(|d| d.bucket == Bucket::AnnotationProcessor).collect();
+    assert_eq!(unit_apt.len(), 1);
+    assert_eq!(unit_apt[0].scope, Scope::Unit);
+    assert!(matches!(&unit_apt[0].on, On::Library(l) if l.name == "test-apt"));
+}
