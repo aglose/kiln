@@ -128,6 +128,7 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
             && m.dependencies.iter().any(|d| d.bucket == kiln_xdl::project::Bucket::AnnotationProcessor)
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
         || d.starts_with(generated.join("res/google-services")) && m.features.google_services
+        || d.starts_with(generated.join("res/localeConfig")) && m.android.as_ref().is_some_and(|a| a.packaging.generate_locale_config)
         || generated_asset_dir_covered(x, m, d)
 }
 
@@ -177,13 +178,54 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>)
     if declared(&|c| c == "kapt" || c.starts_with("kapt")) { out.push("kapt is not supported; many generators have a version for KSP".into()); }
     let Some(k) = &m.android else { return }; for f in ["dataBinding", "renderScript", "prefab", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
-    for (what, l) in [("splits", &e["splits"]), ("parts of an app that the store delivers separately", &e["parts"])] { let l = words(l); if !l.is_empty() { out.push(format!("{what} are not supported: {}", l.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", "))); } }
+    let abi_split_modeled = a["splits"]["abi"].is_object();
+    let unsupported_splits: Vec<&str> = words(&e["splits"]).into_iter().filter(|s| !(*s == "abi" && abi_split_modeled)).collect();
+    if !unsupported_splits.is_empty() {
+        out.push(format!("splits are not supported: {}", unsupported_splits.join(", ")));
+    }
+    let parts = words(&e["parts"]);
+    if !parts.is_empty() {
+        out.push(format!("parts of an app that the store delivers separately are not supported: {}", parts.iter().map(|x| x.strip_prefix(root).unwrap_or(x)).collect::<Vec<_>>().join(", ")));
+    }
+    if abi_split_modeled || k.splits.abi.enable {
+        let g_abi = &a["splits"]["abi"];
+        let g_on = g_abi["enable"] == true;
+        let g_abis: BTreeSet<&str> = if g_on { words(&g_abi["include"]).into_iter().collect() } else { BTreeSet::new() };
+        let k_abis_vec = k.splits.abi.abis();
+        let k_abis: BTreeSet<&str> = k_abis_vec.iter().map(String::as_str).collect();
+        let g_univ = g_on && g_abi["universalApk"] == true;
+        let k_univ = k.splits.abi.enable && k.splits.abi.universal_apk;
+        if g_on != k.splits.abi.enable || g_abis != k_abis || g_univ != k_univ {
+            out.push("ABI splits differ for this variant".into());
+        }
+        let unsupported_abi_opts = words(&e["abiSplitUnsupported"]);
+        if g_on && !unsupported_abi_opts.is_empty() {
+            out.push(format!("ABI splits use unsupported options: {}", unsupported_abi_opts.join(", ")));
+        }
+    }
     for (name, ours) in [("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
         if e[name].is_array() && words(&e[name]).into_iter().collect::<BTreeSet<_>>() != ours.iter().map(String::as_str).collect() {
             out.push(format!("{name} differ for this variant"));
         }
     }
-    if e["localeConfig"] == true { out.push("generateLocaleConfig is not supported".into()); }
+    let gradle_locale_config = e["localeConfig"] == true;
+    if gradle_locale_config != k.packaging.generate_locale_config {
+        out.push("generateLocaleConfig differs for this variant".into());
+    }
+    if gradle_locale_config {
+        if let Some(why) = e["localeConfigInvalid"].as_str() {
+            out.push(format!("generateLocaleConfig has invalid configuration: {why}"));
+        } else if let (Some(g_loc), Some(k_loc)) = (e["defaultLocale"].as_str(), k.packaging.default_locale.as_deref()) {
+            let g_norm = kiln_android::locale::validate_locale(g_loc).ok();
+            let k_norm = kiln_android::locale::validate_locale(k_loc).ok();
+            if g_norm.is_none() || g_norm != k_norm {
+                out.push("defaultLocale differs for this variant".into());
+            }
+        }
+    }
+    if e["pseudoLocales"] == true {
+        out.push("pseudoLocalesEnabled is not supported".into());
+    }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
     if e["abiFilters"].is_array() && words(&e["abiFilters"]).into_iter().collect::<BTreeSet<_>>()
@@ -334,7 +376,8 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         for line in kiln_xdl::compare::settings(x, p, m) {
             if line.same() || !line.reason.is_empty() { continue; }
             // App identity and the selected build type are checked after combining flavors below.
-            if matches!(line.what.as_str(), "applicationId" | "versionCode" | "versionName" | "minSdk" | "targetSdk" | "build type" | "BuildConfig" | "aidl") { continue; }
+            if matches!(line.what.as_str(), "applicationId" | "versionCode" | "versionName" | "minSdk" | "targetSdk" | "build type" | "BuildConfig" | "aidl"
+                | "generateLocaleConfig" | "splits abi enable" | "splits abi include" | "splits abi universalApk") { continue; }
             if line.what.starts_with("java ") && tasks["java"].is_null() { continue; }
             different.insert(line.what);
         }
@@ -826,6 +869,50 @@ mod tests {
             let r = gaps(change).join("\n");
             assert!(r.contains(name) && !r.contains("PRIVATE"), "{change}: {r}");
         }
+    }
+
+    #[test]
+    fn abi_splits_and_locale_config_gaps_are_checked_strictly() {
+        // Matching ABI splits + universalApk produces zero gaps.
+        let abi_model = r#"{"android":{"splits":{"abi":{"enable":true,"include":["arm64-v8a","x86_64"],"universalApk":true},"density":false}},"effective":{"splits":["abi"]}}"#;
+        let abi_xdl = r#"splits { abi { enable true, include ["arm64-v8a", "x86_64"], universalApk true } }"#;
+        assert!(gaps_with(abi_model, abi_xdl).is_empty(), "{:?}", gaps_with(abi_model, abi_xdl));
+
+        // Missing splits in XDL or mismatched ABI list or mismatched universalApk is reported.
+        assert!(gaps(abi_model).iter().any(|g| g.contains("ABI splits differ")));
+        let wrong_abi = r#"splits { abi { enable true, include ["arm64-v8a"], universalApk true } }"#;
+        assert!(gaps_with(abi_model, wrong_abi).iter().any(|g| g.contains("ABI splits differ")));
+        let no_univ = r#"splits { abi { enable true, include ["arm64-v8a", "x86_64"] } }"#;
+        assert!(gaps_with(abi_model, no_univ).iter().any(|g| g.contains("ABI splits differ")));
+
+        // Density splits and legacy unmodeled ABI splits remain strictly reported.
+        let density_model = r#"{"android":{"splits":{"abi":{"enable":false,"include":[],"universalApk":false},"density":true}},"effective":{"splits":["density"]}}"#;
+        assert!(gaps(density_model).iter().any(|g| g.contains("splits are not supported: density")));
+        let both_model = r#"{"android":{"splits":{"abi":{"enable":true,"include":["arm64-v8a"],"universalApk":false},"density":true}},"effective":{"splits":["abi","density"]}}"#;
+        let both_gaps = gaps_with(both_model, r#"splits { abi { enable true, include ["arm64-v8a"] } }"#);
+        assert!(both_gaps.iter().any(|g| g.contains("splits are not supported: density")), "{both_gaps:?}");
+        assert!(gaps(r#"{"effective":{"splits":["abi"]}}"#).iter().any(|g| g.contains("splits are not supported: abi")));
+
+        // Unsupported per-ABI versionCode overrides are reported rather than silently ignored.
+        let per_abi_vc = r#"{"android":{"splits":{"abi":{"enable":true,"include":["arm64-v8a"],"universalApk":true},"density":false}},"effective":{"splits":["abi"],"abiSplitUnsupported":["per-ABI versionCode"]}}"#;
+        assert!(gaps_with(per_abi_vc, r#"splits { abi { enable true, include ["arm64-v8a"], universalApk true } }"#)
+            .iter().any(|g| g.contains("per-ABI versionCode")));
+
+        // generateLocaleConfig matches cleanly when enabled on both sides and covers AGP's generated dir.
+        let loc_model = r#"{"android":{"packaging":{"generateLocaleConfig":true}},"variantSources":{"res":["ROOT/app/build/generated/res/localeConfig/debug"]},"effective":{"localeConfig":true,"defaultLocale":"en-US"}}"#;
+        assert!(gaps_with(loc_model, r#"packaging { generateLocaleConfig true }"#).is_empty());
+        assert!(gaps_with(loc_model, r#"packaging { generateLocaleConfig true, defaultLocale "en-US" }"#).is_empty());
+        assert!(gaps_with(loc_model, r#"packaging { generateLocaleConfig true, defaultLocale "fr" }"#)
+            .iter().any(|g| g.contains("defaultLocale differs")));
+        assert!(gaps(loc_model).iter().any(|g| g.contains("generateLocaleConfig differs")));
+
+        // Invalid resources.properties and pseudoLocalesEnabled are strictly refused.
+        let bad_loc = r#"{"android":{"packaging":{"generateLocaleConfig":true}},"effective":{"localeConfig":true,"localeConfigInvalid":"conflicting resources.properties"}}"#;
+        assert!(gaps_with(bad_loc, r#"packaging { generateLocaleConfig true }"#)
+            .iter().any(|g| g.contains("conflicting resources.properties")));
+        let pseudo = r#"{"android":{"packaging":{"generateLocaleConfig":true}},"effective":{"localeConfig":true,"pseudoLocales":true}}"#;
+        assert!(gaps_with(pseudo, r#"packaging { generateLocaleConfig true }"#)
+            .iter().any(|g| g.contains("pseudoLocalesEnabled")));
     }
 
     #[test]

@@ -310,6 +310,18 @@ impl Compare<'_> {
         self.sets("packaging merge", texts(&p["merges"]), more(&MERGES, &a.packaging.resource_merge), |_, _| "");
         self.line("compressed native libraries", shown(&p["legacyJni"]).filter(|v| v == "true"), on(a.packaging.compress_native), "");
         self.line("compressed dex files", shown(&p["legacyDex"]), a.packaging.compress_dex.map(|v| v.to_string()), "");
+        if self.m.kind == ModuleKind::AndroidApplication {
+            self.line("generateLocaleConfig", shown(&p["generateLocaleConfig"]).filter(|v| v == "true"), on(a.packaging.generate_locale_config), "");
+            if g["splits"]["abi"].is_object() || a.splits.abi.enable {
+                let g_abi = &g["splits"]["abi"];
+                let g_on = g_abi["enable"] == true;
+                self.line("splits abi enable", on(g_on), on(a.splits.abi.enable), "");
+                if g_on || a.splits.abi.enable {
+                    self.sets("splits abi include", if g_on { texts(&g_abi["include"]) } else { vec![] }, a.splits.abi.abis(), |_, _| "");
+                    self.line("splits abi universalApk", on(g_on && g_abi["universalApk"] == true), on(a.splits.abi.enable && a.splits.abi.universal_apk), "");
+                }
+            }
+        }
         let b = &a.bundle;
         for (n, v) in [("splitAbi", b.split_abi), ("splitDensity", b.split_density), ("splitLanguage", b.split_language), ("archive", b.archive), ("libraries", b.libraries)] {
             self.line(&format!("bundle {n}"), shown(&g["bundle"][n]).filter(|v| v == "false"), v.filter(|v| !v).map(|v| v.to_string()), "");

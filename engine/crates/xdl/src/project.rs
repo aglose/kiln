@@ -213,6 +213,7 @@ pub struct Android {
     /// Per dimension this module has not, the flavors to take from others.
     pub missing_dimensions: Vec<(String, Vec<String>)>,
     pub packaging: Packaging,
+    pub splits: Splits,
     pub signing: Vec<SigningKey>,
     pub debug_keystore: Option<String>,
     pub bundle: Bundle,
@@ -333,6 +334,8 @@ pub struct SigningKey {
 pub struct Packaging {
     pub no_compress: Vec<String>,
     pub locales: Vec<String>,
+    pub generate_locale_config: bool,
+    pub default_locale: Option<String>,
     pub abi_filters: Vec<String>,
     pub resource_excludes: Vec<String>,
     pub resource_pick_first: Vec<String>,
@@ -344,6 +347,43 @@ pub struct Packaging {
     pub compress_native: bool,
     /// Not said: compressed if the app runs on Android 8.1 or older.
     pub compress_dex: Option<bool>,
+}
+
+/// Default ABI split targets in AGP when `splits.abi.include` is omitted.
+pub const DEFAULT_SPLIT_ABIS: [&str; 4] = ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"];
+/// All Android ABI tags accepted by AGP's `AbiSplitOptions`.
+pub const ALLOWED_SPLIT_ABIS: [&str; 8] = ["arm64-v8a", "armeabi", "armeabi-v7a", "mips", "mips64", "riscv64", "x86", "x86_64"];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Splits {
+    pub abi: AbiSplits,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AbiSplits {
+    pub enable: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+    pub universal_apk: bool,
+}
+
+impl AbiSplits {
+    /// Resolved, sorted, deduplicated list of ABIs to build per-ABI APKs for.
+    /// Empty when ABI splits are disabled.
+    pub fn abis(&self) -> Vec<String> {
+        if !self.enable {
+            return vec![];
+        }
+        let base: Vec<String> = if self.include.is_empty() {
+            DEFAULT_SPLIT_ABIS.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            self.include.clone()
+        };
+        let mut out: Vec<String> = base.into_iter().filter(|a| !self.exclude.contains(a)).collect();
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 /// `None`: what is usual.
@@ -1814,6 +1854,20 @@ impl<'e, 'a> Build<'e, 'a> {
         if let Some(p) = self.rec(r, "packaging") {
             a.packaging.no_compress = self.texts(p, "noCompress");
             a.packaging.locales = self.texts(p, "locales");
+            a.packaging.generate_locale_config = self.flag(p, "generateLocaleConfig");
+            a.packaging.default_locale = self.text(p, "defaultLocale");
+            if kind != ModuleKind::AndroidApplication && (a.packaging.generate_locale_config || a.packaging.default_locale.is_some()) {
+                let at = self.get(p, "generateLocaleConfig").or_else(|| self.get(p, "defaultLocale")).map_or(p.0.at, |i| i.at);
+                self.error(at, "generateLocaleConfig is only supported on androidApplication", "move it to the application module");
+            }
+            if let Some(locale) = &a.packaging.default_locale {
+                let at = self.get(p, "defaultLocale").map_or(p.0.at, |i| i.at);
+                if !a.packaging.generate_locale_config {
+                    self.error(at, "defaultLocale requires generateLocaleConfig true", "set `generateLocaleConfig true` in packaging");
+                } else if !valid_bcp47_locale(locale) {
+                    self.error(at, format!("invalid defaultLocale '{locale}'"), "use a BCP-47 locale tag such as \"en-US\" or \"zh-Hans\"");
+                }
+            }
             if let Some(x) = self.rec(p, "resources") {
                 a.packaging.resource_excludes = self.texts(x, "exclude");
                 a.packaging.resource_pick_first = self.texts(x, "pickFirst");
@@ -1862,6 +1916,32 @@ impl<'e, 'a> Build<'e, 'a> {
                 a.debug_keystore = self.text(r, "debugKeystore");
                 if a.debug_keystore.is_some() && a.signing.iter().any(|k| k.name == "debug") {
                     self.error(r.0.at, "debugKeystore and signing both define the debug key", "choose one");
+                }
+                if let Some(s) = self.rec(r, "splits") {
+                    if let Some(abi) = self.rec(s, "abi") {
+                        let enable = self.flag(abi, "enable");
+                        let include = self.texts(abi, "include");
+                        let exclude = self.texts(abi, "exclude");
+                        let universal_apk = self.flag(abi, "universalApk");
+                        for (field, items) in [("include", self.items(abi, "include")), ("exclude", self.items(abi, "exclude"))] {
+                            for item in items {
+                                if let Some(val) = text_of(item) {
+                                    if !ALLOWED_SPLIT_ABIS.contains(&val.as_str()) {
+                                        self.error(item.at, format!("unknown ABI '{val}' in splits.abi.{field}"), "use Android ABI tags such as arm64-v8a, armeabi-v7a, x86 or x86_64");
+                                    }
+                                }
+                            }
+                        }
+                        a.splits.abi = AbiSplits { enable, include, exclude, universal_apk };
+                        if a.splits.abi.enable {
+                            if a.splits.abi.abis().is_empty() && !a.splits.abi.universal_apk {
+                                self.error(abi.0.at, "splits.abi is enabled with no ABIs and universalApk false", "include at least one ABI or set `universalApk true`");
+                            }
+                            if !a.packaging.abi_filters.is_empty() {
+                                self.error(abi.0.at, "splits.abi cannot be combined with packaging.nativeLibraries.abiFilters", "remove abiFilters or disable splits.abi");
+                            }
+                        }
+                    }
                 }
                 a.application_id = self.text(r, "applicationId");
                 a.version_code = self.given(r, "versionCode", |k| if let Kind::Int(i) = k { Some(*i) } else { None });
@@ -2072,4 +2152,79 @@ pub(crate) fn prefix_from(path: &str) -> String {
         }
     }
     words.join("_").to_lowercase() + "_"
+}
+
+/// Validates a BCP-47 locale tag (`language[-Script][-REGION]`) for `packaging.defaultLocale`.
+fn valid_bcp47_locale(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.is_ascii() || trimmed.contains(['_', '+']) {
+        return false;
+    }
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    let Some(lang) = parts.first() else { return false };
+    if !(2..=3).contains(&lang.len()) || !lang.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut idx = 1;
+    if let Some(p) = parts.get(idx) {
+        if p.len() == 4 && p.bytes().all(|b| b.is_ascii_alphabetic()) {
+            idx += 1;
+        }
+    }
+    if let Some(p) = parts.get(idx) {
+        let is_alpha2 = p.len() == 2 && p.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_digit3 = p.len() == 3 && p.bytes().all(|b| b.is_ascii_digit());
+        if is_alpha2 || is_digit3 {
+            idx += 1;
+        }
+    }
+    idx == parts.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval(app_extra: &str, lib_extra: &str) -> Result<Project, String> {
+        let root = "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n  defaults [Android { compileSdk 36, minSdk 24 }]\n}\n".to_string();
+        let app = format!("androidApplication {{\n  applicationId \"a.b\"\n  namespace \"a.b\"\n  {app_extra}\n}}\n");
+        let lib = format!("androidLibrary {{\n  namespace \"a.lib\"\n  {lib_extra}\n}}\n");
+        let s = Sources::parse(Path::new("."), root, None, vec![("app".into(), app), ("lib".into(), lib)])
+            .map_err(|e| e.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?;
+        Evaluated::new(&s).project().map_err(|e| e.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))
+    }
+
+    #[test]
+    fn abi_splits_and_locale_config_parse_and_validate() {
+        let p = eval(
+            r#"splits { abi { enable true, include ["x86_64", "arm64-v8a", "x86"], exclude ["x86"], universalApk true } }
+               packaging { generateLocaleConfig true, defaultLocale "en-US" }"#,
+            "",
+        ).unwrap();
+        let a = p.module(":app").unwrap().android.as_ref().unwrap();
+        assert!(a.splits.abi.enable);
+        assert!(a.splits.abi.universal_apk);
+        assert_eq!(a.splits.abi.abis(), ["arm64-v8a", "x86_64"]);
+        assert!(a.packaging.generate_locale_config);
+        assert_eq!(a.packaging.default_locale.as_deref(), Some("en-US"));
+
+        // Omitting include uses AGP's default 4 ABIs minus exclude.
+        let p = eval(r#"splits { abi { enable true, exclude ["x86"] } }"#, "").unwrap();
+        assert_eq!(p.module(":app").unwrap().android.as_ref().unwrap().splits.abi.abis(), ["arm64-v8a", "armeabi-v7a", "x86_64"]);
+
+        // Disabled splits produce empty ABI list.
+        let p = eval(r#"splits { abi { enable false, include ["arm64-v8a"] } }"#, "").unwrap();
+        assert!(p.module(":app").unwrap().android.as_ref().unwrap().splits.abi.abis().is_empty());
+
+        // Validation errors.
+        assert!(eval(r#"splits { abi { enable true, include ["bogus-abi"] } }"#, "").unwrap_err().contains("unknown ABI"));
+        assert!(eval(r#"splits { abi { enable true, exclude ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"] } }"#, "").unwrap_err().contains("no ABIs"));
+        assert!(eval(r#"splits { abi { enable true, include ["arm64-v8a"] } } packaging { nativeLibraries { abiFilters ["arm64-v8a"] } }"#, "").unwrap_err().contains("cannot be combined"));
+        assert!(eval(r#"packaging { defaultLocale "en-US" }"#, "").unwrap_err().contains("requires generateLocaleConfig"));
+        assert!(eval(r#"packaging { generateLocaleConfig true, defaultLocale "en_US" }"#, "").unwrap_err().contains("invalid defaultLocale"));
+        assert!(eval("", r#"packaging { generateLocaleConfig true }"#).unwrap_err().contains("only supported on androidApplication"));
+    }
 }

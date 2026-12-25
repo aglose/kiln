@@ -1050,6 +1050,28 @@ impl Names<'_> {
             for (name, path) in [("noCompress", "noCompress"), ("locales", "locales")] {
                 f.extend(list(p, name).filter_map(Json::as_str).map(|x| Fact::of(format!("packaging.{path}"), quote(x))));
             }
+            if p["generateLocaleConfig"] == true || m["effective"]["localeConfig"] == true {
+                f.push(Fact::one("packaging.generateLocaleConfig", "true"));
+            }
+            let abi_split = &a["splits"]["abi"];
+            if abi_split["enable"] == true {
+                f.push(Fact::one("splits.abi.enable", "true"));
+                let mut abis: Vec<&str> = list(abi_split, "include").filter_map(Json::as_str).collect();
+                abis.sort();
+                abis.dedup();
+                if abis.is_empty() && abi_split["universalApk"] == true {
+                    for abi in crate::project::DEFAULT_SPLIT_ABIS {
+                        f.push(Fact::of("splits.abi.exclude", quote(abi)));
+                    }
+                } else if abis != crate::project::DEFAULT_SPLIT_ABIS {
+                    for abi in abis {
+                        f.push(Fact::of("splits.abi.include", quote(abi)));
+                    }
+                }
+                if abi_split["universalApk"] == true {
+                    f.push(Fact::one("splits.abi.universalApk", "true"));
+                }
+            }
         }
         f.extend(list(p, "abiFilters").filter_map(Json::as_str).map(|abi| Fact::of("packaging.nativeLibraries.abiFilters", quote(abi))));
         for (key, to, own) in [("excludes", "exclude", &EXCLUDES[..]), ("pickFirsts", "pickFirst", &[]), ("merges", "merge", &MERGES)] {
@@ -1354,5 +1376,46 @@ impl Tree {
                 if shared(path) { format!("{{ put [{entries}] }}") } else { format!("[{entries}]") }
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compare::compare, project::{Evaluated, Sources}};
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn splits_abi_and_locale_config_round_trip_and_compare() {
+        let model = json!({
+            "root": "/p", "name": "demo", "variant": "debug", "repositories": [], "rules": {},
+            "modules": [{
+                "path": ":app", "dir": "app", "kind": "androidApplication", "plugins": [], "declared": {},
+                "versions": {"kotlin": "2.3.0"},
+                "android": {
+                    "namespace": "ex.app", "applicationId": "ex.app", "compileSdk": 36, "minSdk": 24, "targetSdk": 36,
+                    "versionCode": 1, "versionName": "1.0", "desugar": false, "features": {},
+                    "flavors": [], "buildTypes": [{"name": "debug", "debuggable": true, "minify": false, "coverage": false}],
+                    "packaging": {"excludes": [], "pickFirsts": [], "merges": [], "generateLocaleConfig": true},
+                    "splits": {"abi": {"enable": true, "include": ["arm64-v8a", "x86_64"], "universalApk": true}, "density": false}
+                },
+                "effective": {"splits": ["abi"], "localeConfig": true},
+                "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}}
+            }]
+        });
+        let done = convert(&model, &Catalog::default()).unwrap();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+        let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
+        let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
+        let a = p.module(":app").unwrap().android.as_ref().unwrap();
+        assert!(a.packaging.generate_locale_config);
+        assert!(a.splits.abi.enable);
+        assert!(a.splits.abi.universal_apk);
+        assert_eq!(a.splits.abi.abis(), ["arm64-v8a", "x86_64"]);
+        let diffs: Vec<_> = compare(&model, &p).into_iter()
+            .filter(|l| matches!(l.what.as_str(), "generateLocaleConfig" | "splits abi enable" | "splits abi include" | "splits abi universalApk") && !l.same())
+            .collect();
+        assert!(diffs.is_empty(), "{diffs:#?}");
     }
 }
