@@ -5,6 +5,7 @@ mod device;
 mod instrument;
 mod edit;
 mod engine;
+mod features;
 mod gaps;
 mod files;
 mod lock;

@@ -394,9 +394,37 @@ For non-debuggable APKs with a baseline profile, Kiln writes dex metadata beside
 
 - **Compared with Gradle's**: bundletool made the APKs for all devices from both bundles. For the shrunk test app all 237 APKs had the same contents, byte for byte. For Now in Android the classes were the same; what differed were line numbers inside XML files, the mark of the mapping in the dex files, and the note about git.
 - **Time**, for a clean Now in Android with nothing running, without `lintVital` (2 rounds): Gradle 193 and 189 s with 8 GB, Kiln with `--once` 144 and 141 s with 4.1 to 4.6 GB. Most of it is R8, which both use.
-- **How the store splits it** stands in the block `bundle`, for example `bundle { splitLanguage false }`; `kiln import` takes it over. Feature modules, asset packs and folders for some devices only are not supported, and Kiln says so.
+- **How the store splits it** stands in the block `bundle`, for example `bundle { splitLanguage false }`; `kiln import` takes it over. Folders for some devices only are not supported, and Kiln says so.
 - **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums and dependency edges from the lock. Older locks need `kiln lock` to record these edges. `bundle { libraries false }` leaves the list out.
 - Names of source files are not in it, not even where Gradle leaves them.
+
+### Dynamic features and asset packs
+
+A module can be a part of an app that the store delivers by itself. The app names both kinds, and only `kiln build --bundle` can build an app with dynamic features:
+
+```
+androidApplication {
+  dynamicFeatures [:projects.maps]
+  assetPacks [:projects.levels]
+}
+dynamicFeature {                  // maps/kiln.xdl; src/main/AndroidManifest.xml says when it is delivered
+  namespace "org.example.maps"
+  dependencies { implementation [:projects.app] }
+}
+assetPack {                       // levels/kiln.xdl; the files are in src/main/assets
+  packName "levels"
+  deliveryType "on-demand"        // or "install-time", "fast-follow"
+}
+```
+
+- **A feature** is compiled against its app and linked against the app's resources. It brings the classes, resources and files that its app does not have, by the name of a library and not by its version, as in Gradle. ID, version, target and signature are the app's. The app's manifest lists the components of all features.
+- **Numbers for resources** follow the order of `dynamicFeatures`: down from `0x7e`, or up from `0x80` when the app has `minSdk` 26 or more. Changing the order changes them.
+- **`minify`** stands in the app and shrinks the features with it, with their `keepRules`; R8 gives each feature its own dex files.
+- **An APK** cannot have dynamic features, so `kiln build` without `--bundle` stops and says so. Packs with `install-time` are put into an APK, which Gradle does not do; for the others there is a note.
+- **Compared with Gradle's** by `tests/features_assetpacks.py`: the same files, manifests and classes, and with R8 the same dex files, byte for byte.
+- **Not supported**, and refused with a message: a feature that depends on another feature, Hilt in a feature, and `shrinkResources` or `firebasePerformance` in an app with features. `kiln import` reports instant delivery of a pack and device tests of a feature.
+- **The baseline profile** covers only the dex files of the app itself.
+- **`kiln lint` does not look into features.** It can call a resource of the app unused that only a feature uses.
 
 ### Native symbols
 

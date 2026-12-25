@@ -87,7 +87,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
                 | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin" | "JavaTestFixturesPlugin");
         }
         if p == "com.android.build.gradle.AndroidKaptPlugin" { return true; }
-        if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin") { return true; }
+        if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin" | "DynamicFeaturePlugin" | "AssetPackPlugin") { return true; }
         if p == "app.cash.sqldelight.gradle.SqlDelightPlugin" && crate::sqldelight::model(m).is_some() { return true; }
         PLUGINS.iter().any(|x| x.0 == name)
     };
@@ -302,7 +302,7 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
         let given: BTreeSet<String> = rules.iter().filter(|r| applies(r, i, m)).flat_map(|r| r.facts.iter().map(move |f| full(r, f))).collect();
         let shared = |p: &str| given.iter().any(|g| g == p || g.strip_prefix(p).is_some_and(|r| r.starts_with('[')));
         let mut facts = m.facts.clone();
-        if !facts.iter().any(|f| f.path == "namespace") && m.kind.starts_with("android") {
+        if !facts.iter().any(|f| f.path == "namespace") && has_android(&m.kind) {
             notes.push(format!("{}: its namespace is not in the model; write it by hand", m.path));
         }
         facts.dedup();
@@ -443,8 +443,8 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
 
 /// Configurations that belong to Gradle or a plugin, not to the build file.
 pub(crate) fn internal(configuration: &str) -> bool {
-    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "kotlinKaptWorkerDependencies", "kaptClasspath_", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools", "dokka", "sortDependencies"];
-    starts.iter().any(|s| configuration.starts_with(s)) || configuration.ends_with("Classpath") || configuration.ends_with("ClasspathForLint") || configuration.contains("CompilerPlugin")
+    let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "kotlinKaptWorkerDependencies", "kaptClasspath_", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools", "dokka", "sortDependencies", "assetPackFiles", "assetPackManifest"];
+    starts.iter().any(|s| configuration.starts_with(s)) || configuration.ends_with("Classpath") || configuration.ends_with("ClasspathForLint") || configuration.ends_with("ReverseMetadataValues") || configuration.contains("CompilerPlugin")
 }
 
 /// Constants for `BuildConfig`, as `import/model.init.gradle` describes them.
@@ -637,6 +637,11 @@ impl Names<'_> {
         let path = text(m, "path").ok_or("a module has no path")?;
         let dir = text(m, "dir").ok_or("a module has no dir")?;
         let kind = text(m, "kind").unwrap_or_default();
+        if kind == "assetPack" {
+            let fact = |at: &str, key: &str| text(&m["pack"], key).map(|v| Fact::one(at, quote(&v))).ok_or_else(|| format!("{path}: Gradle does not say the {key} of the asset pack"));
+            let facts = vec![fact("packName", "name")?, fact("deliveryType", "delivery")?];
+            return Ok(Module { path, dir, kind, conventions: BTreeSet::new(), facts, unknown: &[] });
+        }
         let a = &m["android"];
         let k = &m["tasks"]["kotlin"];
         let mut f: Vec<Fact> = vec![];
@@ -672,6 +677,7 @@ impl Names<'_> {
         }
 
         // Settings.
+        let mut parts = vec![];
         let mut one = |name: &str, v: Option<String>| f.extend(v.map(|v| Fact::one(name, v)));
         let quoted = |o: &Json, key: &str| text(o, key).map(|t| quote(&t));
         let number = |o: &Json, key: &str| o.get(key).and_then(Json::as_i64).map(|n| n.to_string());
@@ -679,12 +685,19 @@ impl Names<'_> {
         if kind == "androidApplication" {
             one("versionCode", number(a, "versionCode"));
             one("versionName", quoted(a, "versionName"));
+            for name in ["dynamicFeatures", "assetPacks"] {
+                for module in list(a, name).filter_map(Json::as_str) {
+                    if !self.dirs.contains_key(module) { return Err(format!("{path}, {name}: no module {module}")); }
+                    parts.push(Fact::of(name, format!(":projects{}", module.replace(':', "."))));
+                }
+            }
         }
         one("namespace", quoted(a, "namespace"));
         one("compileSdk", number(a, "compileSdk"));
         one("minSdk", number(a, "minSdk"));
         one("targetSdk", number(a, "targetSdk"));
-        let prefix = text(a, "resourcePrefix");
+        // A feature has the same words for these, and no prefix.
+        let prefix = text(a, "resourcePrefix").filter(|_| kind != "dynamicFeature");
         one("resourcePrefix", prefix.map(|p| if p == crate::project::prefix_from(if path == ":" { self.project_name } else { &path }) { ":fromModulePath".into() } else { quote(&p) }));
         let java = text(&m["tasks"]["java"], "target").or_else(|| text(k, "jvmTarget"));
         if let (Some(j), Some(t)) = (&java, text(k, "jvmTarget").filter(|t| Some(t) != java.as_ref())) {
@@ -696,6 +709,7 @@ impl Names<'_> {
         let default_module = if path == ":" { Some(self.project_name) } else { path.rsplit(':').next() };
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != default_module).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
+        f.extend(parts);
         for x in ["dataBinding", "prefabPublishing"] {
             if a["features"][x] == true {
                 note(format!("Kiln does not have the build feature {x} yet"));
@@ -728,7 +742,7 @@ impl Names<'_> {
 
         // Tests and lint.
         let t = &a["tests"];
-        if matches!(kind.as_str(), "androidApplication" | "androidLibrary" | "androidTest") {
+        if matches!(kind.as_str(), "androidApplication" | "dynamicFeature" | "androidLibrary" | "androidTest") {
             f.extend(quoted(t, "testApplicationId").map(|v| Fact::one("testing.device.applicationId", v)));
             f.extend(quoted(t, "testNamespace").map(|v| Fact::one("testing.device.namespace", v)));
             text_map("testing.device.runnerArguments", &t["runnerArguments"], &mut f);
@@ -789,7 +803,7 @@ impl Names<'_> {
         let rules = |at: &str, x: &Json, f: &mut Vec<Fact>| {
             if kind == "androidLibrary" {
                 f.extend(list(x, "consumerKeep").filter_map(Json::as_str).map(|p| Fact::of(format!("{at}consumerKeepRules"), quote(&in_module(p)))));
-            } else if kind == "androidApplication" {
+            } else if matches!(kind.as_str(), "androidApplication" | "dynamicFeature") {
                 for p in list(x, "keep").filter_map(Json::as_str) {
                     let name = p.rsplit('/').next().unwrap_or(p);
                     f.push(Fact::of(format!("{at}keepRules"), if name.starts_with("proguard-android-optimize.txt") { ":androidOptimize".into() } else if name.starts_with("proguard-android.txt") { ":android".into() } else { quote(&in_module(p)) }));
@@ -857,7 +871,7 @@ impl Names<'_> {
         for x in list(a, "flavors") {
             let name = text(x, "name").unwrap_or_default();
             let at = |p: &str| format!("flavors[{name}].{p}");
-            if matches!(kind.as_str(), "androidApplication" | "androidLibrary" | "androidTest") {
+            if matches!(kind.as_str(), "androidApplication" | "dynamicFeature" | "androidLibrary" | "androidTest") {
                 text_map(&at("runnerArguments"), &x["runnerArguments"], &mut f);
                 for field in ["testApplicationId", "testRunner"] {
                     f.extend(quoted(x, field).map(|v| Fact::one(at(field), v)));
@@ -1213,6 +1227,10 @@ impl Names<'_> {
 
 // Sharing.
 
+fn has_android(kind: &str) -> bool {
+    kind.starts_with("android") || kind == "dynamicFeature"
+}
+
 /// Whether a rule with this head can set the path. The parts of a feature are only for modules that have it.
 fn takes(head: &str, path: &str) -> bool {
     let s = Schema::kiln();
@@ -1229,8 +1247,8 @@ fn whole_list(f: &Fact) -> bool {
 fn defaults(modules: &mut [Module]) -> Vec<Rule> {
     let which = |f: &dyn Fn(&Module) -> bool| -> BTreeSet<usize> { modules.iter().enumerate().filter(|m| f(m.1)).map(|m| m.0).collect() };
     let rule = |head: &str, feature: Option<&str>, modules| Rule { head: head.into(), on: None, feature: feature.map(Into::into), modules, facts: vec![] };
-    let mut rules = vec![rule("Module", None, which(&|_| true)), rule("Android", None, which(&|m| m.kind.starts_with("android")))];
-    for kind in ["androidApplication", "androidLibrary", "androidTest", "jvmLibrary"] {
+    let mut rules = vec![rule("Module", None, which(&|m| m.kind != "assetPack")), rule("Android", None, which(&|m| has_android(&m.kind)))];
+    for kind in ["androidApplication", "dynamicFeature", "androidLibrary", "androidTest", "jvmLibrary"] {
         rules.push(rule(kind, None, which(&|m| m.kind == kind)));
     }
     rules.retain(|r| r.modules.len() > 1);

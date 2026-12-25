@@ -161,6 +161,8 @@ impl Compare<'_> {
     fn settings(&mut self, t: &Json) {
         let m = self.m;
         let kind = match m.kind {
+            _ if m.is_asset_pack() => "assetPack",
+            _ if m.is_feature() => "dynamicFeature",
             ModuleKind::AndroidApplication => "androidApplication",
             ModuleKind::AndroidLibrary => "androidLibrary",
             ModuleKind::AndroidTest => "androidTest",
@@ -168,6 +170,11 @@ impl Compare<'_> {
         };
         self.line("kind", shown(&t["kind"]), Some(kind.into()), "");
         self.line("dir", shown(&t["dir"]), Some(m.dir.clone()), "");
+        if let Some(p) = &m.features.asset_pack {
+            self.line("packName", shown(&t["pack"]["name"]), Some(p.name.clone()), "");
+            self.line("deliveryType", shown(&t["pack"]["delivery"]), Some(p.delivery.clone()), "");
+            return;
+        }
         self.features(t);
         let (g, k) = (&t["android"], &m.android);
         if let (true, Some(a)) = (g.is_object(), k) {
@@ -282,6 +289,10 @@ impl Compare<'_> {
         self.line("build tools", shown(&g["buildTools"]), self.p.android_build_tools.clone(), "");
         self.line("resourcePrefix", shown(&g["resourcePrefix"]), a.resource_prefix.clone(), "");
         self.line("desugaring", shown(&g["desugar"]), Some(a.desugaring.is_some().to_string()), "");
+        // Their order counts: it gives the resources of a feature their numbers.
+        for (name, ours) in [("dynamicFeatures", &a.dynamic_features), ("assetPacks", &a.asset_packs)] {
+            self.line(name, Some(texts(&g[name]).join(" ")), Some(ours.join(" ")), "");
+        }
         let on = |b: bool| b.then(|| "true".to_string());
         // Gradle has nothing where nothing was said, and that is off.
         self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Kiln has no such second switch");

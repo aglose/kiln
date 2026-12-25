@@ -241,6 +241,8 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                 }
             }
         }
+        // Dynamic features belong to the application, although it does not depend on them.
+        for n in app.android.iter().flat_map(|a| &a.dynamic_features) { todo.push(p.module(n).ok_or_else(|| format!("{path}: there is no dynamic feature {n}"))?); }
         while let Some(m) = todo.pop() {
             if used.contains_key(m.path.as_str()) { continue; } let own = variant_of(p, path, &v, m);
             for n in m.lint.checks.iter().filter_map(|c| if let On::Module(n) = c { Some(n) } else { None }).chain(&m.lint.publish) {
@@ -316,6 +318,10 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                     .chain(m.tests.is_some().then(|| metro_in(m, v, "UnitTest")).flatten())
                     .chain(parcelize(m, v, "Runtime"));
                 jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, scope, RUNTIME, extra)), app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME) });
+            }
+            // All that a feature needs, with what its application has already. The build leaves that out, as Android's plugin does.
+            if m.is_feature() && m.path != *path && seen.insert(id("runtime")) {
+                jobs.push(Job { key: id("runtime"), m, request: request(Use::Runtime), root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, parcelize(m, v, "Runtime"))), app: w, first: own(m, v, RUNTIME).collect(), manifests: Some(id("manifests")), on: on(RUNTIME) });
             }
             if m.path == *path {
                 if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) && seen.insert(id("runtime")) {
@@ -498,7 +504,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     // artifacts. Flatten project modules and platforms, keeping actual edges.
     for (j, items) in jobs.iter().zip(&got) {
         let Some(v) = j.key.strip_prefix(&format!("runtime {} ", j.m.path)) else { continue };
-        if j.m.is_synthetic() || j.m.kind != ModuleKind::AndroidApplication { continue; }
+        if j.m.is_synthetic() || j.m.kind != ModuleKind::AndroidApplication && !j.m.is_feature() { continue; }
         let indexes: HashMap<_,_> = l.list(&j.key).iter().filter(|n| !n.starts_with([':', '.']))
             .enumerate().map(|(i, n)| (n, i)).collect();
         let positions: Vec<_> = items.iter().map(|item| {

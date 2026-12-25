@@ -334,6 +334,8 @@ fn declared(m: &Module) -> String {
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
     l.extend(m.dependencies.iter().enumerate().filter_map(|(i, d)| d.artifact.as_ref().map(|a| format!("artifact {i} {a:?}"))));
     if let Some(a) = &m.android {
+        if !a.dynamic_features.is_empty() { l.push(format!("features {:?}", a.dynamic_features)); }
+        if m.is_feature() { l.push("feature".into()); }
         l.push(format!("{:?} {:?} {:?} {:?} {}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>(), a.tested_app, a.self_instrumenting));
         for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); }
     } else { l.push(m.java.to_string()); }

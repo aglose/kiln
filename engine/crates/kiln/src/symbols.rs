@@ -16,13 +16,15 @@ pub struct Symbols {
 }
 
 impl Engine {
-    pub fn native_symbols(&self, app: &Module) -> Res<Symbols> {
-        let a = self.a(app)?;
+    pub fn native_symbols(&self, app: &Module) -> Res<Symbols> { self.native_symbols_of(app, app) }
+    /// The same for a part of the application, which has its own native code and rules for it.
+    pub fn native_symbols_of(&self, app: &Module, part: &Module) -> Res<Symbols> {
+        let a = self.a(part)?;
         let v = self.variant(app);
-        let level = a.build_types.iter().find(|b| b.name == v.build_type)
+        let level = self.a(app)?.build_types.iter().find(|b| b.name == v.build_type)
             .and_then(|b| b.debug_symbol_level.clone())
             .unwrap_or_else(|| if self.debuggable(app) { "NONE" } else { "SYMBOL_TABLE" }.into());
-        let version = a.packaging.ndk.clone().or_else(|| app.features.native_code.as_ref().map(|c| c.ndk.clone()));
+        let version = [part, app].iter().find_map(|m| m.android.as_ref().and_then(|a| a.packaging.ndk.clone()).or_else(|| m.features.native_code.as_ref().map(|c| c.ndk.clone())));
         let keep = a.packaging.keep_debug_symbols.iter().map(|p| android(Glob::new(p))).collect::<Res<_>>()?;
         let mut tools = None;
         let mut inputs = vec![format!("{version:?} {level}")];

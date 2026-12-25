@@ -20,6 +20,8 @@ import kiln.Worker.*;
  * resKeep    XML files that may say `tools:keep` (repeats)
  * lenient    true: a class that is kept keeps its constructor without parameters, android.r8.strictFullModeForKeepRules=false
  * compat     true: ProGuard's looser reading of rules, android.enableR8.fullMode=false        optimizeRes   false for android.r8.optimizedResourceShrinking=false
+ * split      the name of a dynamic feature (repeats); its dex files go to features/NAME/dex below `reports`, and its other files to features/NAME/java.jar
+ * splitIn    name, tab, a folder or jar with classes that only this feature has (repeats)        splitJava   name, tab, its jar with files that are no classes
  * out        folder for the dex files        reports   folder for mapping.txt, seeds.txt, usage.txt, configuration.txt, resources.txt, missing_rules.txt
  */
 final class Shrink {

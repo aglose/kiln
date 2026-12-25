@@ -109,8 +109,8 @@ impl Engine {
             for x in c.iter().chain(more) {
                 fields.insert(&x.name, (&x.java_type, constant(&self.p, m, &v, x)?));
             }
-            let list: Vec<_> = fields.iter().map(|(n, (t, v))| generated::Field { java_type: t, name: n, value: v, comment: None }).collect(); let (id, code, name) = self.app_id(m)?;
-            let of = if m.kind == ModuleKind::AndroidApplication { generated::BuildConfigOf::App { application_id: &id, version_code: code.map(|c| c as i32), version_name: name.as_deref() } } else { generated::BuildConfigOf::Library };
+            let list: Vec<_> = fields.iter().map(|(n, (t, v))| generated::Field { java_type: t, name: n, value: v, comment: None }).collect(); let base = self.base_of(m); let (id, code, name) = self.app_id(base.unwrap_or(m))?;
+            let of = if base.is_some() { generated::BuildConfigOf::App { application_id: &id, version_code: None, version_name: None } } else if m.kind == ModuleKind::AndroidApplication { generated::BuildConfigOf::App { application_id: &id, version_code: code.map(|c| c as i32), version_name: name.as_deref() } } else { generated::BuildConfigOf::Library };
             let fl: Vec<(&str, &str)> = flavors.iter().map(|f| (f.dimension.as_str(), f.name.as_str())).collect(); let t = generated::build_config(&a.namespace, &of, self.debuggable(m), &v.build_type, &fl, &list).map_err(|e| e.to_string())?;
             let f = at.join("java").join(a.namespace.replace('.', "/")).join("BuildConfig.java"); put(&f, t.as_bytes())?; own = Some(f);
         }
@@ -344,7 +344,7 @@ impl Engine {
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
         if m.android.is_some() { a.push("-no-jdk".into()); } else { a.extend(["-jdk-home".into(), s(&self.java)]); }
         // The Android plugin adds these two by itself.
-        if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) && !m.is_synthetic() { a.push("-Xuse-inline-scopes-numbers".into()); }
+        if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.is_feature()) && !m.is_synthetic() { a.push("-Xuse-inline-scopes-numbers".into()); }
         // Tests and testFixtures may use what is internal in their module.
         if let Some(t) = m.owner().or_else(|| crate::instrument::target(m)) {
             let mut friends: Vec<String> = ["kotlin", "javac"].map(|p| s(&self.at(t).join(p))).into();
