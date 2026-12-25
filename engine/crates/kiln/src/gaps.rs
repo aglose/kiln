@@ -138,11 +138,19 @@ fn root_plugins(model: &Value) -> (Vec<String>, Vec<String>) {
 /// Takes the plugins of ktlint and detekt out of the unknown ones where the build files say all that they do. Where they do not, says why.
 fn static_tools(x: &Value, path: &str, p: &Project, unknown: &mut Vec<String>, advice: &mut Vec<String>) {
     let plugins = words(&x["plugins"]);
+    let module = p.module(path);
     let mut asked = BTreeMap::new();
     for (class, tool) in STATIC_TOOLS {
         if !plugins.iter().any(|c| c.trim_end_matches("_Decorated") == class) { continue; }
-        let why = asked.entry(tool).or_insert_with(|| crate::style::as_gradle(p, p.module(path), tool, &x["staticTools"][tool]).err());
-        if why.is_none() { let name = class.rsplit('.').next().unwrap(); if let Some(i) = unknown.iter().position(|u| u == name) { unknown.remove(i); } }
+        let name = class.rsplit('.').next().unwrap();
+        let declared = module.is_some_and(|m| match tool {
+            "ktlint" => m.features.ktlint.is_some(),
+            "detekt" => m.features.detekt.is_some(),
+            _ => false,
+        });
+        if !declared && !unknown.iter().any(|u| u == name) { continue; }
+        let why = asked.entry(tool).or_insert_with(|| crate::style::as_gradle(p, module, tool, &x["staticTools"][tool]).err());
+        if why.is_none() { if let Some(i) = unknown.iter().position(|u| u == name) { unknown.remove(i); } }
     }
     let path = if path == ":" { "the root project" } else { path };
     advice.extend(asked.into_iter().filter_map(|(tool, why)| Some(format!("{path}: keep Gradle's {tool}, since Kiln does not check the same: {}", why?))));
@@ -995,6 +1003,52 @@ mod tests {
         let root = |files: &str| format!(r#"{{"plugins":["io.gitlab.arturbosch.detekt.DetektPlugin"],"staticTools":{{"detekt":{{"odd":[],"version":"1.23.8","files":[{files}]}}}}}}"#);
         assert!(gaps_full("{}", "", &root("")).iter().all(|g| !g.contains("Detekt")));
         assert!(gaps_full("{}", "", &root(r#""src/main/kotlin/A.kt""#)).contains(&"the plugin DetektPlugin (:): Kiln does not know what it does".to_string()));
+    }
+
+    #[test]
+    fn inactive_separate_ktlint_does_not_emit_duplicate_static_tool_advice() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-ktlint-sep-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.app\"\n  compileSdk 36\n  minSdk 24\n  java 17\n}\n");
+        w("base/kiln.xdl", "jvmLibrary {\n  java 17\n}\n");
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let hash = "a2d27728445a0605c772387d907494397951b3b4bc5bb6ad436361e9aea6ca79";
+        let ktlint_odd = serde_json::json!({"odd": ["android is on"], "version": "1.7.1", "files": []});
+        let model = serde_json::json!({
+            "root": d.to_str().unwrap(),
+            "plugins": ["org.jlleitschuh.gradle.ktlint.KtlintPlugin"],
+            "inactiveTools": {"org.jlleitschuh.gradle.ktlint.KtlintPlugin": hash},
+            "staticTools": {"ktlint": ktlint_odd},
+            "modules": [
+                {
+                    "path": ":app", "dir": "app", "variant": "debug",
+                    "plugins": ["org.jlleitschuh.gradle.ktlint.KtlintPlugin", "org.jlleitschuh.gradle.ktlint.KtlintBasePlugin"],
+                    "inactiveTools": {
+                        "org.jlleitschuh.gradle.ktlint.KtlintPlugin": hash,
+                        "org.jlleitschuh.gradle.ktlint.KtlintBasePlugin": hash
+                    },
+                    "staticTools": {"ktlint": ktlint_odd},
+                    "android": {"features": {}, "sourceSets": {}}
+                },
+                {
+                    "path": ":base", "dir": "base", "variant": "",
+                    "plugins": ["org.jlleitschuh.gradle.ktlint.KtlintBasePlugin"],
+                    "inactiveTools": {"org.jlleitschuh.gradle.ktlint.KtlintBasePlugin": hash},
+                    "sourceSets": {}
+                }
+            ]
+        });
+        let (gaps, advice) = find(&model, &p, &Lock::default());
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert_eq!(advice, ["ktlint-gradle 15.0.1 runs separately. Keep Gradle for style checks and formatting."]);
+
+        // If a module explicitly declares ktlint {} in XDL, static_tools still verifies it.
+        w("base/kiln.xdl", "jvmLibrary {\n  java 17\n  ktlint { version \"1.7.1\" }\n}\n");
+        let p_declared = kiln_xdl::load(&d, &[]).unwrap();
+        let (_, advice_declared) = find(&model, &p_declared, &Lock::default());
+        assert!(advice_declared.iter().any(|a| a.contains(":base: keep Gradle's ktlint")), "{advice_declared:?}");
+        crate::files::remove(&d).unwrap();
     }
 
     #[test]
