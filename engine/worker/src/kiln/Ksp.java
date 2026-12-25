@@ -21,6 +21,8 @@ final class Ksp implements Step {
         var opts = new LinkedHashMap<String, String>(); for (var s : in.all("option")) { int i = s.indexOf('='); opts.put(s.substring(0, i), s.substring(i + 1)); } b.setProcessorOptions(opts);
         b.setIncremental(in.on("incremental")); b.setModifiedSources(in.files("modified")); b.setRemovedSources(in.files("removed")); b.setChangedClasses(in.all("changed-class"));
         var providers = new ArrayList<SymbolProcessorProvider>(); for (var p : ServiceLoader.load(SymbolProcessorProvider.class, procs)) providers.add(p);
+        // The resolved path can include providers from transitive dependencies.
+        for (var p : providers) out.put("provider", p.getClass().getName());
         var fail = new boolean[1];
         var code = new KotlinSymbolProcessing(b.build(), providers, new KSPLogger() {
             String at(String m, KSNode n) { return n != null && n.getLocation() instanceof FileLocation f ? "file://" + f.getFilePath() + ":" + f.getLineNumber() + " " + m : m; }

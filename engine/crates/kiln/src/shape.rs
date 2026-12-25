@@ -3,7 +3,8 @@
 //! Both functions err on the side of "changed": what they do not understand counts in full.
 use blake3::{Hash, Hasher};
 
-/// A Kotlin file without the bodies of its functions. Only `{ … }` bodies are left out: their return type is written down or Unit, so nothing outside can see them.
+/// The declarations used by known processors. Block bodies have a written return
+/// type or Unit. Expression bodies must have a written type to qualify.
 /// A body that declares classes or uses annotations stays in, because some processors look for those.
 pub fn kotlin(src: &[u8]) -> Hash {
     let mut h = Hasher::new();
@@ -14,7 +15,7 @@ pub fn kotlin(src: &[u8]) -> Hash {
         if is_word(c) {
             let e = word(src, i);
             if &src[i..e] == b"fun" && (i == 0 || (src[i - 1] != b'.' && src[i - 1] != b'`')) {
-                if let Some((a, b)) = body(src, e) { h.update(&src[from..a]); h.update(b"{}"); from = b; i = b; continue; }
+                if let Some((a, b)) = body(src, e) { h.update(&src[from..a]); h.update(if src[a] == b'=' { b"=..." } else { b"{}" }); from = b; i = b; continue; }
             }
             i = e; continue;
         }
@@ -59,9 +60,45 @@ fn block(s: &[u8], i: usize) -> Option<usize> {
     }
     None
 }
-/// Where the `{ … }` body of the function starts and ends whose `fun` ends at `i`.
+/// A simple one-line expression. Stop at a declaration boundary, never across
+/// a comment, annotation, lambda, template, unbalanced call or local declaration.
+fn expression(s: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut i = start + 1;
+    let mut depth = 0usize;
+    let mut end = false;
+    while i < s.len() {
+        match s[i] {
+            b'\n' | b'\r' | b';' | b'}' => break,
+            b' ' | b'\t' => (),
+            b'(' => { depth += 1; end = false; }
+            b')' => { depth = depth.checked_sub(1)?; end = true; }
+            b',' if depth > 0 => end = false,
+            b'.' | b'+' | b'-' | b'*' | b'%' | b'!' | b'?' => end = false,
+            b'"' if !s[i..].starts_with(b"\"\"\"") => {
+                let e = skip(s, i)?;
+                if e <= i + 1 || s[e - 1] != b'"' || s[i..e].contains(&b'$') { return None; }
+                i = e;
+                end = true;
+                continue;
+            }
+            c if is_word(c) => {
+                let e = word(s, i);
+                if matches!(&s[i..e], b"object" | b"class" | b"interface" | b"fun" | b"val" | b"var" | b"typealias") { return None; }
+                i = e;
+                end = true;
+                continue;
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    (depth == 0 && end).then_some((start, i))
+}
+
+/// Where the body of the function starts and ends whose `fun` ends at `i`.
 fn body(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
     let mut params = false;
+    let mut typed = false;
     // The last character that means something, and whether a line has ended since.
     let (mut last, mut fresh) = (b' ', false);
     while i < s.len() {
@@ -71,10 +108,11 @@ fn body(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
         // A new line that does not go on with the type or the `where` part is the next declaration (`init { … }`, `@A constructor`), so this function has no body.
         let start = is_word(s[i]) || s[i] == b'@';
         if params && fresh && start && !matches!(last, b':' | b',' | b'.' | b'>' | b'<' | b'&') && &s[i..word(s, i)] != b"where" { return None; }
+        if params && last == b')' && s[i] == b':' { typed = true; }
         fresh = false; last = s[i];
         if let Some(e) = skip(s, i) { i = e; continue; }
         match s[i] {
-            b'(' => { i = block(s, i)?; params = true; }
+            b'(' => { i = block(s, i)?; params = true; last = b')'; }
             b'[' => i = block(s, i)?,
             b'{' if params => {
                 let e = block(s, i)?; let mut k = i;
@@ -86,6 +124,7 @@ fn body(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
                 }
                 return Some((i, e));
             }
+            b'=' if typed => return expression(s, i),
             b'=' | b'}' | b'{' | b';' => return None,
             // The next declaration has begun, so this function has no body.
             c if is_word(c) => { let e = word(s, i); if params && matches!(&s[i..e], b"fun" | b"val" | b"var" | b"class" | b"interface" | b"object") { return None; } last = s[e - 1]; i = e; }
@@ -227,6 +266,22 @@ mod tests {
         same("fun a() { list.forEach { return@forEach } }", "fun a() { }");
         same("fun <T> a(\n x: T,\n): Map<A,\n B>\n where T : X,\n T : Y\n{ 1 }", "fun <T> a(\n x: T,\n): Map<A,\n B>\n where T : X,\n T : Y\n{ 2 }");
         same("fun a() { val c = Foo::class }", "fun a() { }");
+    }
+    #[test] fn only_simple_expressions_with_written_return_types() {
+        same("fun a(): Int = 1", "fun a(): Int = other.number(2 + 3)");
+        same("class A { fun a(): String? = \"a\" }", "class A { fun a(): String? = null }");
+        differs("fun a() = 1", "fun a() = 2");
+        differs("fun a(x: Int) = 1", "fun a(x: Int) = 2");
+        differs("fun <T> a(x: T) where T : Number = 1", "fun <T> a(x: T) where T : Number = 2");
+        differs("fun a(): Int = 1", "fun a(): Long = 1");
+        differs("fun a(x: Int = 1): Int = x", "fun a(x: Int = 2): Int = x");
+        differs("fun a(): Int = 1; val x = 1", "fun a(): Int = 2; val x = 2");
+        differs("fun a(): Int = 1\n@A fun b() {}", "fun a(): Int = 2\n@B fun b() {}");
+        differs("fun a(): Int = @A x", "fun a(): Int = @B x");
+        differs("fun a(): Int = run { 1 }", "fun a(): Int = run { 2 }");
+        differs("fun a(): Int = f(1", "fun a(): Int = f(2");
+        differs("fun a(): String = \"$x\"", "fun a(): String = \"$y\"");
+        differs("fun a(): Int = 1", "fun a(): Int { return 1 }");
     }
     #[test] fn names_in_signatures() {
         let f = |t: &str| { let mut v = vec![]; super::names_in(t, &mut v); v };

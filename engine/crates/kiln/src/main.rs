@@ -8,6 +8,7 @@ mod engine;
 mod gaps;
 mod files;
 mod lock;
+mod ksp;
 mod lint;
 mod moving;
 mod symbols;

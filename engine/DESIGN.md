@@ -167,6 +167,18 @@ What Kiln cannot remove is the Kotlin compiler's own work.
 
 **Code generators** (KSP, Dagger, Hilt's component). They also see things nobody looks up by name: annotations, constructors, the types of members, one class after another. So Kiln hashes what is visible of each class, annotations included, and walks from the classes a module uses along their declarations. The generator runs if the walk meets a changed class, or a name made from one (`Repo_Factory`). For generators that Kiln does not know, any change below is reason enough.
 
+For KSP, Kiln records the providers the worker actually loaded. When every provider is recognized as declaration-based, a change inside a Kotlin block body or a simple single-line expression with a written return type can leave the generated files in place. Inferred expression types, annotations and Java files count in full. A project processor or an unknown provider can read the source text, so even a block edit runs it again. Kotlin still receives the complete source changes, including inline bodies, and runs Metro when configured.
+
+Kiln keeps one previous set of KSP outputs per module for undo. It checks the files against their saved hashes and only restores them when the full source and schema inputs, ordered class path, processors, tools and options match. A miss runs all processors in a fresh output directory. Partial results from a failed or interrupted run are discarded.
+
+To measure this on a generated Room and Metro app, put the release `kiln` on `PATH` and run these commands from `engine/` with JDK 21 and Android SDK 36. Use the first command on both binaries. The other two check the new step decisions, damaged outputs and a custom processor that reads source text. Each run compares generated sources, classes and the unsigned APK with clean builds.
+
+```sh
+python3 tests/ksp_edits.py --files 300 --rounds 3
+python3 tests/ksp_edits.py --files 6 --rounds 1 --check-steps
+python3 tests/ksp_edits.py --files 6 --custom
+```
+
 A snapshot file is named after its content, because Kotlin remembers such files by name.
 
 ## Measured

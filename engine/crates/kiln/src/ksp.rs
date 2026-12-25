@@ -1,0 +1,192 @@
+//! Reuse only complete KSP runs. A processor may read source text directly or
+//! aggregate the whole module, regardless of the dependencies it reports.
+use crate::{
+    engine::{hash, Engine, Rec, Res},
+    files::{err, remove},
+    shape,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, path::Path};
+
+#[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
+pub struct State {
+    /// Only for processors known to depend on declarations. Rec.files always
+    /// keeps the full inputs, including Java sources and Room schema files.
+    declarations: Option<BTreeMap<String, String>>,
+    output: String,
+    previous: Option<Previous>,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+struct Previous {
+    inputs: String,
+    output: String,
+}
+
+pub fn known(providers: &[&str]) -> bool {
+    !providers.is_empty()
+        && providers.iter().all(|p| {
+            matches!(
+                *p,
+                "androidx.room.RoomKspProcessor$Provider"
+                    | "dagger.internal.codegen.KspComponentProcessor$Provider"
+                    | "dagger.hilt.processor.internal.root.KspRootProcessor$Provider"
+            )
+        })
+}
+
+fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>> {
+    let mut result = BTreeMap::new();
+    for (file, digest) in &r.files {
+        let cached = old
+            .filter(|o| o.files.get(file) == Some(digest))
+            .and_then(|o| o.ksp.as_ref()?.declarations.as_ref()?.get(file));
+        let value = if let Some(h) = cached {
+            h.clone()
+        } else if file.ends_with(".kt") {
+            let bytes = fs::read(file).map_err(err(Path::new(file)))?;
+            if &blake3::hash(&bytes).to_hex()[..32] != digest {
+                return Err(format!("{file} changed while checking KSP inputs"));
+            }
+            shape::kotlin(&bytes).to_hex().to_string()
+        } else {
+            digest.clone()
+        };
+        result.insert(file.clone(), value);
+    }
+    Ok(result)
+}
+
+fn inputs(r: &Rec) -> String {
+    hash(r.files.iter().flat_map(|(path, content)| [path, content]))
+}
+
+impl Engine {
+    // Include generated Java, Kotlin, classes, resources and any exported schemas.
+    fn ksp_output(&self, at: &Path, dirs: &[&str]) -> Res<Option<String>> {
+        let mut hashes = Vec::new();
+        for name in dirs {
+            let dir = at.join(name);
+            if !dir.is_dir() {
+                return Ok(None);
+            }
+            for (path, h) in self.hashes.tree(&dir)? {
+                hashes.push(format!("{name}/{path}"));
+                hashes.push(h.to_hex().to_string());
+            }
+        }
+        Ok(Some(hash(hashes)))
+    }
+
+    pub fn ksp_intact(&self, at: &Path, dirs: &[&str], old: &Rec) -> Res<bool> {
+        Ok(
+            old.ksp.as_ref().map(|s| &s.output) == self.ksp_output(at, dirs)?.as_ref()
+                && old.ksp.is_some(),
+        )
+    }
+
+    /// After forget() has marked this step busy, keep at most one earlier
+    /// result beside the live one. Neither is trusted after an interrupted swap.
+    /// The caller checks the tool, processor, option and class path keys.
+    pub fn rotate_ksp(
+        &self,
+        at: &Path,
+        dirs: &[&str],
+        old: Option<&Rec>,
+        r: &mut Rec,
+    ) -> Res<bool> {
+        let previous = at.join("ksp-previous");
+        let saving = at.join("ksp-saving");
+        remove(&saving)?;
+        let cached = old.and_then(|o| o.ksp.as_ref()?.previous.as_ref());
+        let restore = match cached {
+            Some(p) if p.inputs == inputs(r) => {
+                self.ksp_output(&previous, dirs)?.as_ref() == Some(&p.output)
+            }
+            _ => false,
+        };
+        if let Some(o) = old {
+            fs::create_dir_all(&saving).map_err(err(&saving))?;
+            r.ksp.get_or_insert_with(State::default).previous = Some(Previous {
+                inputs: inputs(o),
+                output: o.ksp.as_ref().unwrap().output.clone(),
+            });
+        }
+        for name in dirs {
+            let live = at.join(name);
+            if old.is_some() {
+                fs::rename(&live, saving.join(name)).map_err(err(&live))?;
+            } else {
+                remove(&live)?;
+            }
+            if restore {
+                fs::rename(previous.join(name), &live).map_err(err(&live))?;
+            }
+        }
+        remove(&previous)?;
+        if old.is_some() {
+            fs::rename(&saving, &previous).map_err(err(&previous))?;
+        }
+        Ok(restore)
+    }
+
+    pub fn finish_ksp(&self, at: &Path, dirs: &[&str], r: &mut Rec, known: bool) -> Res {
+        let mut state = r.ksp.take().unwrap_or_default();
+        state.output = self.ksp_output(at, dirs)?.ok_or("KSP output is missing")?;
+        state.declarations = if known {
+            Some(declarations(r, None)?)
+        } else {
+            None
+        };
+        r.ksp = Some(state);
+        Ok(())
+    }
+}
+
+impl State {
+    pub fn known(&self) -> bool {
+        self.declarations.is_some()
+    }
+
+    pub fn same_sources(&self, old: &Rec, r: &Rec) -> Res<bool> {
+        if old.files == r.files {
+            return Ok(true);
+        }
+        match &self.declarations {
+            Some(before) => Ok(*before == declarations(r, Some(old))?),
+            None => Ok(false),
+        }
+    }
+
+    pub fn forget_previous(&mut self) {
+        self.previous = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_provider_must_be_known() {
+        let room = "androidx.room.RoomKspProcessor$Provider";
+        assert!(known(&[room]));
+        assert!(!known(&[]));
+        assert!(!known(&[room, "custom.SourceReader"]));
+        assert!(!known(&["androidx.room.NotRoom"]));
+    }
+
+    #[test]
+    fn unrecognized_processors_observe_even_block_edits() {
+        let old = Rec {
+            files: [("F.kt".into(), "old".into())].into(),
+            ..Default::default()
+        };
+        let mut new = old.clone();
+        new.files.insert("F.kt".into(), "new".into());
+        assert!(!State::default().same_sources(&old, &new).unwrap());
+        assert_ne!(inputs(&old), inputs(&new));
+        new.files = [("G.kt".into(), "old".into())].into();
+        assert_ne!(inputs(&old), inputs(&new));
+    }
+}

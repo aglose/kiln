@@ -15,7 +15,8 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub files: BTreeMap<String, String>, /// The versions of the class folders it saw, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub saw: Vec<(String, Ver)>, /// Kotlin: the snapshots at the last compile, which `saw` may be ahead of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled: Vec<String>, /// Whatever the step wants to tell those after it.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String> }
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
 /// One state of a class folder or class jar: hash of everything, Kotlin's snapshot, and the list of its classes.
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Debug)]
 pub struct Ver { pub all: String, pub snap: String, pub classes: String }
