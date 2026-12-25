@@ -867,4 +867,50 @@ mod tests {
 
         crate::files::remove(&d).unwrap();
     }
+
+    #[test]
+    fn standalone_android_test_release_with_standard_debug_key_matches_and_rejects_mismatched_alias() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-bench-{}", crate::files::unique()));
+        let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        w("app/kiln.xdl", "androidApplication {\n  applicationId \"a.app\"\n  versionCode 1\n  versionName \"1\"\n  namespace \"a.app\"\n  compileSdk 36\n  minSdk 24\n  java 11\n}\n");
+        w("bench/kiln.xdl", "androidTest {\n  app :projects.app\n  selfInstrumenting true\n  namespace \"a.bench\"\n  compileSdk 36\n  minSdk 26\n  targetSdk 36\n  java 11\n  buildTypes [release: { signing :debug }]\n}\n");
+        let p = kiln_xdl::load(&d, &[]).unwrap();
+        let debug_ks = kiln_android::sign::default_debug_keystore().unwrap();
+        let make_model = |alias: &str| serde_json::json!({
+            "root": d.to_str().unwrap(),
+            "modules": [{
+                "path": ":bench",
+                "dir": "bench",
+                "variant": "release",
+                "plugins": [],
+                "declared": {},
+                "android": {
+                    "namespace": "a.bench",
+                    "compileSdk": 36,
+                    "minSdk": 26,
+                    "targetSdk": 36,
+                    "desugar": false,
+                    "targetProjectPath": ":app",
+                    "selfInstrumenting": true,
+                    "standardDebugCredentials": true,
+                    "features": {},
+                    "sourceSets": {},
+                    "buildTypes": [{"name": "release", "debuggable": false, "minify": false, "signing": "debugKey"}]
+                },
+                "effective": {
+                    "applicationId": "a.bench",
+                    "minSdk": 26,
+                    "targetSdk": 36,
+                    "sets": ["main", "release"],
+                    "signing": {"file": debug_ks.to_str().unwrap(), "alias": alias}
+                }
+            }]
+        });
+        let ok = find(&make_model("androiddebugkey"), &p, &Lock::default()).0;
+        assert!(ok.is_empty(), "{ok:?}");
+        let bad = find(&make_model("releaseKey"), &p, &Lock::default()).0;
+        assert!(bad.iter().any(|x| x.contains("signing key alias differs or cannot be read")), "{bad:?}");
+        crate::files::remove(&d).unwrap();
+    }
 }
