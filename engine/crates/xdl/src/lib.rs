@@ -30,6 +30,6 @@ mod tests {
                 assert!(x.props.iter().all(|p| p.name != s.scopes[*e].block));
             }
         }
-        assert_eq!(s.roots().map(|r| &*r.block).collect::<Vec<_>>(), ["project", "androidApplication", "dynamicFeature", "assetPack", "androidLibrary", "androidTest", "jvmLibrary"]);
+        assert_eq!(s.roots().map(|r| &*r.block).collect::<Vec<_>>(), ["project", "androidApplication", "dynamicFeature", "assetPack", "androidLibrary", "androidTest", "jvmLibrary", "kmpLibrary"]);
     }
 }

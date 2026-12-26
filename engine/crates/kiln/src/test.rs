@@ -194,11 +194,11 @@ impl Engine {
             t.testing.include_tags, t.testing.exclude_tags,
             t.testing.include_categories, t.testing.exclude_categories));
         k.extend(o.iter().cloned()); k.extend([s(&self.java), hash([RUNNER, if platform { PLATFORM } else { JUNIT4 }])]); let key = hash(k); let secs = |r: &Rec| r.gives.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
-        if want.only.is_empty() && !want.again { if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) { return Ok(Outcome { module: m.path.clone(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml }); } }
+        if want.only.is_empty() && !want.again { if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) { return Ok(Outcome { module: m.project_path().to_owned(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml }); } }
         let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = if platform {
             ["kotlin", "javac"].iter().map(|d| at.join(d)).filter(|d| d.is_dir()).map(|d| s(&d)).collect()
         } else { self.test_classes(t)? }; remove(&xml)?; remove(&said)?; remove(&tmp)?; for d in [&xml, &tmp] { fs::create_dir_all(d).map_err(err(d))?; } let now = Instant::now();
-        if classes.is_empty() { return Ok(Outcome { module: m.path.clone(), cases: vec![], seconds: 0.0, same: false, xml }); }
+        if classes.is_empty() { return Ok(Outcome { module: m.project_path().to_owned(), cases: vec![], seconds: 0.0, same: false, xml }); }
         // Let the engine discover nested tests and suites as usual, but
         // filter candidate classes before discovery, including before batching.
         let mut skip = BTreeSet::new();
@@ -256,14 +256,14 @@ impl Engine {
             if !status.success() { break; }
         }
         remove(&tmp)?;
-        let Some(end) = end else { return Ok(Outcome { module: m.path.clone(), cases: vec![], seconds: now.elapsed().as_secs_f32(), same: false, xml }); };
+        let Some(end) = end else { return Ok(Outcome { module: m.project_path().to_owned(), cases: vec![], seconds: now.elapsed().as_secs_f32(), same: false, xml }); };
         let (mut cases, open) = read(&said).or_else(|e| if end.success() { Err(e) } else { Ok((vec![], None)) })?;
         if !end.success() || open.is_some() {
             let t = fs::read_to_string(&log).unwrap_or_default(); let l: Vec<&str> = t.lines().filter(|l| !l.starts_with("Picked up ")).collect(); let tail = l[l.len().saturating_sub(20)..].join("\n");
             if cases.is_empty() && open.is_none() { return Err(format!("the process for the tests did not start ({end}):\n{tail}")); } cases.push(Case { class: open.unwrap_or_else(|| m.path.clone()), name: "the process".into(), how: How::Failed, ms: 0, message: format!("the process that ran the tests ended in the middle ({end})"), trace: tail });
         }
         let seconds = now.elapsed().as_secs_f32(); let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() { self.done(&step, Rec { key, gives: vec![seconds.to_string()], ..Default::default() }); }
-        self.worked(&step, now, why); Ok(Outcome { module: m.path.clone(), cases, seconds, same: false, xml })
+        self.worked(&step, now, why); Ok(Outcome { module: m.project_path().to_owned(), cases, seconds, same: false, xml })
     }
 }
 

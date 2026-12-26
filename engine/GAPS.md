@@ -150,7 +150,7 @@ The [hosted profile on PR #32](https://github.com/aglose/kiln/actions/runs/51879
 | Signing an APK with `minSdk` below 21 | use `unsigned true` and sign externally |
 | APKs requiring ZIP64 | stops before producing an APK that Android cannot sign. JAR, AAR and bundle writers now support single-disk ZIP64. [Tests](crates/android/tests/zip64.rs) exercise 65,536 entries and synthetic large sizes and offsets. Real multi-gigabyte builds still need verification. |
 | Kotlin before 2.3 | stops before starting the compiler worker |
-| Kotlin Multiplatform | untested |
+| Kotlin Multiplatform (JS/Wasm, cinterop, CocoaPods, Compose Multiplatform resources, XCFramework, native KSP, publishing KMP metadata) | named (`kmpLibrary` supports `jvm`, `android`, `macosArm64`, `iosSimulatorArm64`, `iosArm64`, `linuxX64`, Gradle `.module` `.klib` resolution + SHA-256 locking, `expect`/`actual`, JVM/Android/macOS tests, Apple `.framework` builds, and 0-gap Gradle 9.9.4 KMP import in [KMP.md](KMP.md) / [kmp.py](tests/kmp.py)) |
 
 ## 4. Where the app differs from Gradle's
 

@@ -33,6 +33,9 @@ final class Kotlin {
     static void compile(Msg in, Msg out, Log log) throws Exception {
         var kt = chain(in); var dest = Path.of(in.one("out")); Files.createDirectories(dest);
         var args = new ArrayList<String>(in.all("arg"));
+        // K2 reports expect/actual classes as beta unless explicitly enabled.
+        if (args.contains("-Xmulti-platform") && !args.contains("-Xexpect-actual-classes"))
+            args.add("-Xexpect-actual-classes");
         args.add("-classpath"); args.add(String.join(java.io.File.pathSeparator, in.all("lib")));
         for (var p : in.all("plugin")) args.add("-Xplugin=" + p);
         for (var p : in.all("plugin-option")) { args.add("-P"); args.add("plugin:" + p); }

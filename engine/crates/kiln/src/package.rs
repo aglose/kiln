@@ -671,7 +671,7 @@ impl Engine {
 
     /// Where the finished library artifact (`.jar` or `.aar`) goes.
     pub fn library_product(&self, m: &Module) -> PathBuf {
-        let base = m.path.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or(&self.p.name);
+        let base = m.project_path().rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or(&self.p.name);
         match m.kind {
             ModuleKind::JvmLibrary => self.at(&m.path).join(format!("{base}.jar")),
             _ => {

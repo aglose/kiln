@@ -15,6 +15,10 @@ impl Request {
         let mut r = Request::of(&[(BUILD_TYPE, build_type)]); for (d, f) in flavors { r.attributes.push((format!("{FLAVOR}{d}").into(), f.as_str().into())); }
         r.attributes.extend(Request::of(&[(USAGE, usage(what)), (ENVIRONMENT, "android"), (CATEGORY, "library"), (PLATFORM, "androidJvm")]).attributes); r
     }
+    pub fn native(what: Use, target: &str) -> Request {
+        let usage = match what { Use::Compile => "kotlin-api", Use::Runtime => "kotlin-runtime" };
+        Request::of(&[(CATEGORY, "library"), (USAGE, usage), (PLATFORM, "native"), (NATIVE_TARGET, target)])
+    }
     pub fn jvm(what: Use, version: u32) -> Request { Request::of(&[(CATEGORY, "library"), (USAGE, usage(what)), (BUNDLING, "external"), (ENVIRONMENT, "standard-jvm"), (ELEMENTS, if what == Use::Compile { "classes" } else { "jar" }), (JVM, &version.to_string()), (PLATFORM, "jvm")]) }
 }
 fn usage(u: Use) -> &'static str { match u { Use::Compile => "java-api", Use::Runtime => "java-runtime" } }
@@ -26,7 +30,7 @@ struct Match<'a> { want: &'a [(Text, Text)], instead: &'a HashMap<(Text, Text), 
 impl Match<'_> {
     fn ok(&self, a: &Text, want: &Text, have: &Text) -> bool {
         want == have || match &**a {
-            USAGE => matches!((&**want, &**have), ("java-api", "java-runtime")), ELEMENTS => matches!(&**want, "classes" | "resources" | "classes+resources") && &**have == "jar", JVM => number(have) <= number(want), ENVIRONMENT => true,
+            USAGE => matches!((&**want, &**have), ("java-api", "java-runtime") | ("kotlin-runtime", "kotlin-api") | ("kotlin-api", "kotlin-runtime")), ELEMENTS => matches!(&**want, "classes" | "resources" | "classes+resources") && &**have == "jar", JVM => number(have) <= number(want), ENVIRONMENT => true,
             BUNDLING => matches!((&**want, &**have), ("external", "embedded" | "shadowed") | ("embedded", "shadowed")), PLATFORM => (&**want, &**have) == ("androidJvm", "jvm"),
             _ => self.instead.get(&(a.clone(), want.clone())).is_some_and(|l| l.contains(have)),
         }
@@ -64,7 +68,10 @@ pub fn choose(id: &Id, variants: &[Variant], request: &Request, extra: &[(Text, 
     let mut want = Cow::Borrowed(&request.attributes); for (k, v) in extra { let w = want.to_mut(); match w.iter_mut().find(|x| x.0 == *k) { Some(x) => x.1 = v.clone(), None => w.push((k.clone(), v.clone())) } }
     let able = |v: &Variant, strict: bool| if capabilities.is_empty() { v.capabilities.is_empty() || (v.capabilities.contains(id) && (!strict || v.capabilities.len() == 1)) }
         else { let own = std::slice::from_ref(id); let c = if v.capabilities.is_empty() { own } else { &v.capabilities[..] }; capabilities.iter().all(|w| c.contains(w)) && (!strict || c.len() == capabilities.len()) };
-    let all: Vec<&Variant> = variants.iter().collect(); let first: Vec<usize> = (0..all.len()).filter(|&i| able(all[i], false)).collect();
+    let all: Vec<&Variant> = variants.iter().collect(); // Unattributed tools and processors must keep the JVM candidate set.
+    let native = want.iter().any(|(a,v)| &**a == PLATFORM && &**v == "native");
+    let first: Vec<usize> = (0..all.len()).filter(|&i| able(all[i], false)
+        && (native || all[i].get(PLATFORM).map(AsRef::as_ref) != Some("native"))).collect();
     let m = Match { want: &want, instead: &request.instead }; let mut l = m.run(&all, &first);
     if l.len() > 1 { l.retain(|&i| able(all[i], true)); } if l.len() > 1 { l = m.run(&all, &l); }
     if let (true, Some(c)) = (l.len() > 1, classifier) { let end = format!("-{c}."); l.retain(|&i| matches!(&all[i].files, Files::Listed(f) if f.len() == 1 && f[0].1.contains(&end))); }
@@ -78,6 +85,19 @@ mod tests {
     use super::*;
     fn v(name: &str, a: &[(&str, &str)]) -> Variant { Variant { name: name.into(), attributes: Request::of(a).attributes, capabilities: vec![], deps: vec![], files: Files::None, elsewhere: false, exclude: vec![] } }
     fn pick(l: &[Variant], r: &Request) -> String { match choose(&("g".into(), "n".into()), l, r, &[], &[], None) { Ok(i) => l[i].name.to_string(), Err(e) => e } }
+    #[test] fn native_redirects_follow_the_target_and_keep_tools_on_the_jvm() {
+        let c = crate::module::parse(br#"{"variants":[
+          {"name":"ios","attributes":{"org.jetbrains.kotlin.platform.type":"native","org.jetbrains.kotlin.native.target":"ios_arm64","org.gradle.usage":"kotlin-api"},"available-at":{"group":"g","module":"n-iosarm64","version":"1"}},
+          {"name":"mac","attributes":{"org.jetbrains.kotlin.platform.type":"native","org.jetbrains.kotlin.native.target":"macos_arm64","org.gradle.usage":"kotlin-api"}},
+          {"name":"runtime","attributes":{"org.jetbrains.kotlin.platform.type":"native","org.jetbrains.kotlin.native.target":"macos_arm64","org.gradle.usage":"kotlin-runtime"}},
+          {"name":"tools","attributes":{"org.gradle.usage":"java-runtime"}}]}"#, 0).unwrap();
+        assert_eq!(pick(&c.variants, &Request::native(Use::Compile,"ios_arm64")), "ios");
+        assert_eq!(&*c.variants[0].deps[0].name, "n-iosarm64");
+        assert_eq!(pick(&c.variants, &Request::native(Use::Compile,"macos_arm64")), "mac");
+        assert_eq!(pick(&c.variants, &Request::native(Use::Runtime,"macos_arm64")), "runtime");
+        assert_eq!(pick(&c.variants, &Request::nothing()), "tools");
+        assert!(pick(&c.variants, &Request::native(Use::Compile,"linux_x64")).starts_with("nothing"));
+    }
     #[test] fn as_gradle_chooses() {
         let (compile, run) = (Request::android(Use::Compile, "debug", &[]), Request::android(Use::Runtime, "debug", &[])); let (jc, jr) = (Request::jvm(Use::Compile, 17), Request::jvm(Use::Runtime, 17)); let none = Request::nothing();
         // The kind of build that is only there for some.

@@ -32,7 +32,9 @@ fn dep(d: D, constraint: bool) -> Dep {
 }
 /// Only variants that a class path can take. Libraries for several platforms have dozens of others.
 fn wanted(a: &[(Text, Text)]) -> bool {
-    let ok = |k: &str, l: &[&str]| a.iter().find(|x| &*x.0 == k).is_none_or(|x| l.contains(&&*x.1)); ok(CATEGORY, &["library", "platform", "enforced-platform"]) && ok(PLATFORM, &["jvm", "androidJvm"]) && ok(USAGE, &["java-api", "java-runtime"])
+    let ok = |k: &str, l: &[&str]| a.iter().find(|x| &*x.0 == k).is_none_or(|x| l.contains(&&*x.1)); ok(CATEGORY, &["library", "platform", "enforced-platform"]) && if a.iter().any(|(k,v)| &**k == PLATFORM && &**v == "native") {
+        ok(USAGE, &["kotlin-api", "kotlin-runtime"])
+    } else { ok(PLATFORM, &["jvm", "androidJvm"]) && ok(USAGE, &["java-api", "java-runtime"]) }
 }
 pub fn parse(b: &[u8], from: usize) -> Result<Component, String> {
     let doc: Doc = serde_json::from_slice(b).map_err(|e| e.to_string())?; if doc.variants.is_empty() { return Err("no variants in it".into()); } let mut out = vec![];

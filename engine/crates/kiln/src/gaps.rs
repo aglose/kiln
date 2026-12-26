@@ -214,8 +214,12 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             if licensee_edges.as_ref().is_some_and(|edges| edges.iter().any(|e| e == work)) { continue; }
             if !generators.contains(work) { l.push(format!("Kiln cannot verify Gradle's {work}")); }
         }
-        settings(x, m, p, root, &mut jars, &mut l);
-        module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l);
+        if x["kind"] == "kmpLibrary" {
+            kmp(x, m, p, &mut l);
+        } else {
+            settings(x, m, p, root, &mut jars, &mut l);
+            module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l);
+        }
         out.extend(l.into_iter().map(|g| format!("{path}: {g}")));
         let plugin = p.android_plugin.version();
         let agp_owner = if has_app { m.kind == ModuleKind::AndroidApplication } else { m.android.is_some() && !checked_agp };
@@ -297,6 +301,44 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
 }
 
 /// `user_home` is the Java `user.home` that Gradle reported. It may differ from `$HOME`.
+fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
+    let model = &x["kmp"];
+    out.extend(words(&model["gaps"]).into_iter().map(|g| format!("unsupported {g}")));
+    let mut sets = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for module in p.modules.iter().filter(|n| !n.is_synthetic()) {
+        let Some(k) = module.kotlin.kmp.as_ref().filter(|k| k.project == m.path) else { continue };
+        let cfg = &model["targets"][k.target];
+        names.insert(k.target);
+        sets.extend(k.sets(false));
+        sets.extend(k.sets(true));
+        if !cfg.is_object() { out.push(format!("Gradle has no KMP target {}",k.target)); continue; }
+        if let Some(a) = &module.android {
+            if cfg["namespace"] != a.namespace || cfg["compileSdk"] != a.compile_sdk || cfg["minSdk"] != a.min_sdk {
+                out.push("KMP Android namespace or SDK differs".into());
+            }
+        }
+        if cfg["java"].as_i64().is_some_and(|v| v != module.java) { out.push(format!("{} JVM target differs",k.target)); }
+        let framework = cfg["framework"]["baseName"].as_str().map(|name| (name.to_owned(),cfg["framework"]["isStatic"] == true));
+        if k.framework != framework { out.push(format!("{} framework settings differ", k.target)); }
+    }
+    for name in model["targets"].as_object().into_iter().flat_map(|t| t.keys()) {
+        if !names.contains(name.as_str()) { out.push(format!("missing KMP target {name}")); }
+    }
+    if (x["serialization"] == true) != m.features.kotlin_serialization || (x["compose"] == true) != m.features.compose.is_some() {
+        out.push("KMP compiler plugins differ".into());
+    }
+    if x["versions"]["kotlin"] != p.kotlin_version { out.push("KMP Kotlin version differs".into()); }
+    for (name,cfg) in model["sourceSets"].as_object().into_iter().flatten() {
+        let usual = p.root.join(&m.dir).join("src").join(name).join("kotlin");
+        let used = ["api","implementation","compileOnly","runtimeOnly"].iter().any(|b| cfg[*b].is_array());
+        if !sets.contains(name) && (used || holds_files(&usual)) { out.push(format!("unsupported KMP source set {name}")); }
+        for dir in words(&cfg["dirs"]) {
+            if Path::new(dir) != usual && holds_files(Path::new(dir)) { out.push(format!("custom KMP source directory {dir}")); }
+        }
+    }
+}
+
 fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Path>, out: &mut Vec<String>) {
     let (a, e) = (&x["android"], &x["effective"]);
     // Folders with sources in places Kiln does not look at.
