@@ -307,6 +307,11 @@ python3 -u engine/tests/kotlinconf_edits.py "$ref" "$before/bin/kiln" "$after/bi
   --rounds 8 --out /tmp/edits.json
 ```
 
+**Historical experiment.** The measured update enabled two Kotlin backend
+threads. Kiln removed that override after [a separate Compose test](KMP.md#jvm-and-android-edits)
+found missing methods in successful compilations. These timings apply only
+to the binaries measured here.
+
 The [paired Android results](benchmarks/kotlinconf/android-shared-edits.json)
 compare `21b4348` with `e896e8f` on an M4 Pro with JBR 21.0.6, two Kiln
 threads and the default worker heap. These are eight new edits per binary
@@ -350,8 +355,8 @@ the history in isolation. The compiler JVM dominates server memory.
 
 The [paired app run](benchmarks/kotlinconf/android-shared-reuse.json)
 compared `6e6b86e` with `0f83886` on the same M4 Pro with JBR 21.0.6,
-two Kiln threads and the default heap. Both binaries already include
-the two-thread Kotlin backend. Each row summarizes eight fresh edits
+two Kiln threads and the default heap. Both binaries used the now-removed
+two-thread Kotlin backend. These timings predate the correctness fix. Each row summarizes eight fresh edits
 per binary, excluding initial and clean builds.
 
 | Metric | Baseline | Updated |

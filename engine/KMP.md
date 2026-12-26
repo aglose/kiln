@@ -172,13 +172,11 @@ KotlinConf shared library, still record Kotlin name lookups but skip the
 unused incremental compiler cache and its input snapshots. Kiln continues
 to snapshot the output for dependent modules.
 
-Large Compose libraries with verified Kotlin 2.5.0 tools and at least
-64 Kotlin files can use two JVM code generation threads in one full
-compilation. The compiler key includes this setting. `KILN_THREADS=1`,
-custom compiler arguments, unverified plugins and Compose reports or
-metrics keep the compiler's configured behavior. If the parallel compiler
-reports an internal error, Kiln discards partial output and retries once
-in serial. Source errors go straight to the caller.
+Kiln leaves the Kotlin backend thread count at the project's setting.
+In a mixed Compose library, Kotlin 2.5.0 with `-Xbackend-threads=2`
+occasionally produced a 67-byte `CommonKt.class` with no methods and
+reported success. A retry on compiler errors cannot catch this.
+`KILN_THREADS` still controls how many independent steps Kiln can run.
 
 Run the [edit checks](tests/kmp_leaf.py) with a JDK 21 installation
 and Android SDK 36. Benchmark mode warms the server with one edit, times
@@ -234,9 +232,10 @@ The [Compose fixture](tests/kmp_shared.py) edits a common composable called
 by 64 screens. It includes Metro, serialization and platform implementations
 of common declarations. The [JAR and AAR results](benchmarks/kmp-shared-compose.json)
 matched `21b4348` on the initial build, warmup and three fresh edits per
-target. Each timed archive also matched a fresh serial build. The test
-rebuilds the last edit with only the thread count changed to check that the
-parallel compiler setting affected the key. Other tests ran concurrently,
+target. Each timed archive also matched a fresh serial build. Later repeated
+runs exposed the missing methods described above. The test now checks the
+methods and metadata in every archive. It also verifies that changing only
+the Kiln thread budget leaves the compilation up to date. Other tests ran concurrently,
 so use this run to check output parity. See the [KotlinConf APK comparison](KOTLINCONF.md#compare-fresh-kotlin-edits)
 for alternating timings on an application.
 
