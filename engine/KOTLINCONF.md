@@ -1,6 +1,7 @@
 # KotlinConf migration and benchmarks
 
-[Build the five-module application](#build-the-application-with-kiln) or
+[Compare JVM edits across four tools](#jvm-library-comparison-across-four-build-systems),
+[build the five-module application](#build-the-application-with-kiln) or
 [compare its products with Gradle](#compare-the-application-with-gradle).
 The measurements immediately below cover only the core library.
 
@@ -91,6 +92,65 @@ work was running on this Mac. The one-minute load ranged from 5.87 to
 6.20, and the Kiln undo median varied by 136 ms across runs. Treat these
 as observations for this library on this machine. Whole-app and cold
 builds need separate measurements.
+
+## JVM library comparison across four build systems
+
+The [four-way runner](tests/kotlinconf_jvm.py) uses the four real Kotlin
+sources in `:core` from the same pinned KotlinConf commit. It builds only
+the JVM library. See the [Android comparison](#compare-the-application-with-gradle)
+for the separate full APK results with Kiln and Gradle.
+
+On 26 December 2026 the four tools produced **identical bytes for all 78
+class files** on the baseline and after every build, including generated
+serializers. The [96 measurements](benchmarks/kotlinconf/jvm-fourway.json)
+include commands, versions, the ordered input digests and one-minute load
+at each invocation. The table gives median wall time in milliseconds
+across eight rounds on the same M4 Pro with JBR 21.0.6.
+
+| Tool | Unchanged | Time zone edit | Undo | Edit range |
+|---|---:|---:|---:|---:|
+| Kiln | 10 | 406 | 379 | 366–796 |
+| Bazel 9.4.0 | 83 | 537 | 481 | 446–667 |
+| Buck2 2026-12-25 | 126 | 638 | 543 | 519–734 |
+| Gradle 9.9.1 | 601 | 777 | 743 | 692–910 |
+
+The tools rotated through all four starting positions twice. Each round
+used a new time zone. Kiln had the lowest median in each column of timings.
+The edit ranges overlap and one-minute machine load ranged from 7.14 to
+8.44 on 12 cores. The Android app below has a different result for Kotlin
+edits. Neither comparison measures a cold build or memory usage.
+
+**How to reproduce.** Use the Apple silicon environment above. First run
+the core library comparison to populate the dependency caches. Install
+Bazelisk and Buck2 on PATH or set `BAZEL` and `BUCK2` to their executable
+paths. The [Buck2 setup](tests/kotlinconf_fourway/buck.py) lists the
+one-time download commands if the gRPC transport is missing from the
+Gradle cache. The adapter verifies each transport JAR against its
+[checksum list](tests/kotlinconf_fourway/buck/transport.sha256).
+
+```sh
+python3 -u engine/tests/kotlinconf_jvm.py /tmp/kotlinconf-app \
+  --kiln engine/target/release/kiln --rounds 8 --out /tmp/kotlinconf-jvm.json
+```
+
+Each tool gets its own temporary project. Gradle runs the original KMP
+build with configuration reuse. Kiln uses the core XDL with Gradle's
+module name. Both run offline with shared build caches disabled. Each
+[custom Bazel](tests/kotlinconf_fourway/bazel.bzl) and
+[Buck2 rule](tests/kotlinconf_fourway/buck/rules.bzl) invokes a persistent
+Kotlin 2.5.0 compiler worker with the serialization plugin. Both consume
+the [same verified JARs](tests/kotlinconf_fourway/inputs.py) from Kiln's
+lock. These minimal rules cover one JVM target. They omit Android
+packaging, full KMP configuration and dependency resolution. Bazel may
+fetch its distribution and module metadata during setup.
+
+The clock covers the complete client command, including Buck2 exporting
+the JAR. Tool bootstrap, compilation of the worker adapters, edits and
+artifact checks happen outside the timer. All tools keep their local
+outputs and warm daemons. Undo can reuse prior work. The runner checks
+public signatures at baseline and compares the digest of the sorted class
+names and class bytes after each command. ZIP timestamps, manifests and
+Kotlin module metadata outside class files are excluded.
 
 ## Build the application with Kiln
 

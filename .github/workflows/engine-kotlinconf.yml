@@ -4,6 +4,8 @@ on:
     paths:
       - '.github/workflows/engine-kotlinconf.yml'
       - 'engine/tests/*kotlinconf*.py'
+      - 'engine/tests/kotlinconf_fourway/**'
+      - 'engine/benchmarks/kotlinconf/jvm-fourway.json'
       - 'engine/tests/headless.sh'
       - 'engine/tests/d8_metadata.py'
       - 'engine/tests/install_sdk.py'
@@ -38,7 +40,9 @@ jobs:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 21 }
       - name: Test the comparison and launch checks
-        run: python3 -m unittest discover -s engine/tests -p 'test_kotlinconf*.py'
+        run: |
+          python3 -m unittest discover -s engine/tests -p 'test_kotlinconf*.py'
+          python3 -m unittest discover -s engine/tests/kotlinconf_fourway
       - name: Prepare the Android SDK and Kiln
         run: |
           python3 engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.2' 'build-tools;36.0.0'

@@ -1,0 +1,12 @@
+load("//:rules.bzl", "kotlin_library", "platforms")
+
+platforms(name = "platforms")
+
+kotlin_library(
+    name = "core",
+    compiler = sorted(glob(["tools/compiler/*.jar"])),
+    deps = sorted(glob(["tools/deps/*.jar"])),
+    plugin = glob(["tools/plugin/*.jar"])[0],
+    srcs = sorted(glob(["src/**/*.kt"])),
+    transport = sorted(glob(["tools/worker/*.jar"])),
+)
