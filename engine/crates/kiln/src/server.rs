@@ -18,7 +18,7 @@ fn socket(root: &Path) -> Option<PathBuf> {
 /// The program and what of the environment has a say in a build.
 fn identity() -> String {
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-    let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| { let k = k.to_string_lossy(); k.starts_with("KILN_") || ["JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT", "GRADLE_USER_HOME", "HOME", "PATH", "SOURCE_DATE_EPOCH"].contains(&k.as_ref()) }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect(); env.sort();
+    let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| { let k = k.to_string_lossy(); k.starts_with("KILN_") || ["JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT", "GRADLE_USER_HOME", "HOME", "PATH", "SOURCE_DATE_EPOCH"].contains(&k.as_ref()) }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect(); env.sort(); env.extend(crate::cache::secrets().map(|(k, v)| format!("{k}={}", v.to_string_lossy())));
     hash([exe.to_string(), env.join("\n")])
 }
 fn user() -> u32 { fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).or_else(|_| fs::metadata(std::env::var_os("HOME").unwrap_or_default()).map(|m| std::os::unix::fs::MetadataExt::uid(&m))).unwrap_or(0) }
@@ -33,7 +33,7 @@ pub fn ask(root: &Path, args: &[String], start: bool) -> Res<Option<u8>> {
         Err(_) => {
             let dir = root.join(".kiln"); fs::create_dir_all(&dir).map_err(crate::files::err(&dir))?; let log = fs::File::create(dir.join("server.log")).map_err(|e| e.to_string())?; let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             // A group of its own: Ctrl-C in the terminal ends the command, not the server.
-            let mut c = Command::new(exe).arg("serve").current_dir(root).stdin(Stdio::null()).stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?)).stderr(log).process_group(0).spawn().map_err(|e| format!("cannot start Kiln's server: {e}"))?;
+            let mut c = Command::new(exe).arg("serve").envs(crate::cache::secrets()).current_dir(root).stdin(Stdio::null()).stdout(Stdio::from(log.try_clone().map_err(|e| e.to_string())?)).stderr(log).process_group(0).spawn().map_err(|e| format!("cannot start Kiln's server: {e}"))?;
             let t = Instant::now(); loop { if let Ok(s) = UnixStream::connect(&at) { break s; } if c.try_wait().is_ok_and(|x| x.is_some()) || t.elapsed() > Duration::from_secs(10) { return Ok(None); } std::thread::sleep(Duration::from_millis(5)); }
         }
     };

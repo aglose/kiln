@@ -9,6 +9,9 @@ import subprocess
 import tempfile
 import time
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,481 @@
+"""The action cache: reuse between workspaces, damage, eviction, a loopback HTTP server, and clean parity after edits."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from zipfile import ZipFile
+
+from aidl_apt import kiln_bin, kiln_env, sha256
+from kapt import write
+from steps import tool
+
+RESTORED = "restored from the action cache"
+FLAGS = ("--locked", "--offline")
+TOKEN = "hunter2-token"
+# What the fixture has of each kind of action.
+EXPECTED = {
+    ":core kotlin", ":core javac", ":core dex", ":ui resources", ":ui kotlin", ":ui javac", ":ui dex",
+    ":app resources", ":app kotlin", ":app dex", ":app step config",
+}
+
+
+def project(root):
+    wasm = tool(root)
+    write(root, "kiln.xdl", """project {
+  name "cached"
+  tools { kotlin "2.3.0", androidBuildTools "36.0.0" }
+  defaultVariant "debug"
+}""")
+    write(root, "core/kiln.xdl", "jvmLibrary { java 17 }")
+    write(root, "core/src/main/kotlin/Core.kt", """package sample.core
+class Core { fun number() = 7; inline fun twice(f: () -> Int) = f() + f() }
+@Deprecated("old") fun old() = 1
+fun uses() = old()
+""")
+    write(root, "core/src/main/java/sample/core/Plain.java",
+          "package sample.core; public class Plain { public static Runnable r() { return () -> System.out.println(new Core().number()); } }")
+    write(root, "ui/kiln.xdl", """androidLibrary {
+  namespace "sample.ui", compileSdk 36, minSdk 24, java 17
+  dependencies { api [:projects.core] }
+}""")
+    write(root, "ui/src/main/res/values/strings.xml", '<resources><string name="title">Title</string></resources>')
+    write(root, "ui/src/main/res/layout/row.xml", """<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+  android:id="@+id/row" android:text="@string/title" android:layout_width="1dp" android:layout_height="1dp"/>""")
+    write(root, "ui/src/main/kotlin/Ui.kt", """package sample.ui
+import sample.core.Core
+object Ui { fun title() = R.string.title + Core().twice { Core().number() } }
+""")
+    write(root, "ui/src/main/java/sample/ui/Row.java", "package sample.ui; public class Row { int id = R.id.row; }")
+    write(root, "app/kiln.xdl", """androidApplication {
+  namespace "sample.app", applicationId "sample.app", compileSdk 36, minSdk 24, targetSdk 36, java 17
+  versionCode 1, versionName "1"
+  dependencies { implementation [:projects.ui] }
+  steps [config: { tool "tool.wasm", sha256 "%s", attach "generatedAssets", cache true, args ["c"], inputs ["input"], outputs ["config"] }]
+}""" % sha256(wasm))
+    write(root, "app/input/config", "one")
+    write(root, "app/src/main/AndroidManifest.xml", '<manifest><application android:label="@string/title" '
+          'xmlns:android="http://schemas.android.com/apk/res/android"/></manifest>')
+    write(root, "app/src/main/res/values/strings.xml", '<resources><string name="app">App</string></resources>')
+    write(root, "app/src/main/kotlin/App.kt", "package sample.app\nfun title() = sample.ui.Ui.title() + R.string.app\n")
+    for left in ("tool.c", "step.o"):
+        (root / left).unlink()
+
+
+class Machine:
+    """A store and an environment. Only the downloaded files are shared, and nothing changes those."""
+
+    def __init__(self, folder, base, **env):
+        self.folder, self.store = folder, folder / "store"
+        folder.mkdir()
+        self.store.mkdir()
+        for part in base.iterdir() if base else []:
+            if part.name == "files":
+                (self.store / "files").symlink_to(part.resolve(), target_is_directory=True)
+            elif part.name != "actions":
+                shutil.copytree(part, self.store / part.name, symlinks=True)
+        self.env = {"KILN_STORE": str(self.store), **env}
+
+    def run(self, root, *args, ok=True, **env):
+        full = kiln_env({**self.env, **env})
+        done = subprocess.run([kiln_bin(), *args, "--json"], cwd=root, text=True, capture_output=True, env=full)
+        assert "hunter2" not in done.stdout + done.stderr, "a credential was printed"
+        report = json.loads(done.stdout)
+        assert (done.returncode == 0) == report["ok"] == ok, (args, report, done.stderr)
+        return report
+
+    def build(self, root, *flags, **env):
+        report = self.run(root, "build", "--once", *(flags or FLAGS), **env)
+        return report, sha256(report["apk"])
+
+    def library(self, root, *flags, **env):
+        """Only :core, which needs no Android: quick, for the many ways in which a server can fail."""
+        report = self.run(root, "build", ":core", "--once", *flags, **env)
+        return report, sha256(report["jar"])
+
+    def copy(self, source, name):
+        root = self.folder / name
+        shutil.copytree(source, root, ignore=shutil.ignore_patterns(".kiln"))
+        return root
+
+    def entries(self):
+        return sorted(p for p in (self.store / "actions/ac").glob("*/*"))
+
+    def blobs(self):
+        return sorted(p for p in (self.store / "actions/cas").glob("*/*"))
+
+
+def restored(report):
+    return {s["step"] for s in report["steps"] if s["why"] in (RESTORED, "restored verified generator outputs")}
+
+
+def warnings(report):
+    return "\n".join(w["message"] for w in report["warnings"])
+
+
+def outputs(root):
+    """Everything a build leaves except logs, records, and Kotlin's own caches, which name folders of the machine."""
+    at = root / ".kiln/debug"
+    skip = {"ic", "names", "snapshots", "classes", "state.json", "worker.log", "worker.pid", "apk-state"}
+    found = {}
+    for p in sorted(at.rglob("*")):
+        rel = p.relative_to(at)
+        inside = rel.parts[:1] if rel.parts[0] in skip else rel.parts[1:2]
+        if p.is_file() and not skip & set(inside):
+            found[str(rel)] = sha256(p)
+    return found
+
+
+def differ(a, b):
+    a, b = outputs(a), outputs(b)
+    return sorted(n for n in a.keys() | b.keys() if a.get(n) != b.get(n))
+
+
+def check_workspaces(work, base, source):
+    m = Machine(work / "local", base)
+    first = m.copy(source, "first")
+    cold, apk = m.build(first)
+    assert not restored(cold) and EXPECTED <= {s["step"] for s in cold["steps"]}, cold["steps"]
+    # The path of a workspace neither decides about reuse nor travels with the results.
+    for f in m.entries() + m.blobs():
+        assert str(m.folder).encode() not in f.read_bytes(), f
+    second = m.copy(source, "a much longer/second workspace")
+    warm, same = m.build(second)
+    assert restored(warm) == EXPECTED and same == apk, warm["steps"]
+    # A restored compile says what the real one said.
+    assert "old" in warnings(cold) and "old" in warnings(warm).replace(str(second), str(first)), (warnings(cold), warnings(warm))
+    assert str(first) not in json.dumps(warm)
+    clean = m.copy(source, "clean")
+    report, plain = m.build(clean, KILN_CACHE="off")
+    assert not restored(report) and plain == apk
+    assert not differ(second, clean) and not differ(first, clean), (differ(second, clean), differ(first, clean))
+    assert not m.build(second)[0]["steps"]
+    # Another variant of a compiler option is another action.
+    config = second / "core/kiln.xdl"
+    config.write_text("jvmLibrary { java 17, kotlin { compilerArguments [\"-Xno-param-assertions\"] } }")
+    changed, _ = m.build(second)
+    assert ":core kotlin" not in restored(changed) and any(s["step"] == ":core kotlin" for s in changed["steps"])
+    # An argument that may name a file switches the cache off for that step.
+    config.write_text("jvmLibrary { java 17, kotlin { compilerArguments [\"-Xdump-perf=perf.txt\"] } }")
+    count = m.run(second, "cache", "status")["kinds"]["kotlin"]["entries"]
+    m.build(second)
+    assert m.run(second, "cache", "status")["kinds"]["kotlin"]["entries"] == count
+    # A failing compile leaves nothing behind.
+    config.write_text("jvmLibrary { java 17 }")
+    bad = write(second, "core/src/main/kotlin/Core.kt", "package sample.core\nclass Core {")
+    before = m.entries()
+    m.run(second, "build", "--once", *FLAGS, ok=False)
+    assert m.entries() == before, bad
+    # aapt2's messages name the real file, also when the compiled file comes from the cache.
+    shutil.copy(source / "core/src/main/kotlin/Core.kt", bad)
+    layout = second / "ui/src/main/res/layout/row.xml"
+    layout.write_text(layout.read_text().replace("@string/title", "@string/missing"))
+    for root in (second, m.copy(second, "third")):
+        errors = json.dumps(m.run(root, "build", "--once", *FLAGS, ok=False)["failed"])
+        assert f"{root}/ui/src/main/res/layout/row.xml" in errors and "kiln-root" not in errors, errors
+
+
+def check_edits(work, base, source):
+    """Edits on top of restored outputs, in the process that stays, give what a clean build without a cache gives."""
+    m = Machine(work / "edits", base, CI="")
+    seed = m.copy(source, "seed")
+    _, original = m.build(seed)
+    root, clean = m.copy(source, "root"), m.copy(source, "clean")
+
+    def build():
+        report = m.run(root, "build", *FLAGS)
+        return report, sha256(report["apk"])
+
+    def compare(name, text, *, skips=()):
+        was = (root / name).read_text()
+        for r in (root, clean):
+            write(r, name, text(was))
+        report, apk = build()
+        shutil.rmtree(clean / ".kiln", ignore_errors=True)
+        plain, expected = m.build(clean, KILN_CACHE="off")
+        assert apk == expected and not restored(plain), name
+        assert not differ(root, clean), (name, differ(root, clean))
+        ran = {s["step"] for s in report["steps"]}
+        assert not ran & set(skips), report["steps"]
+        for r in (root, clean):
+            write(r, name, was)
+        _, undone = build()
+        assert undone == original, f"{name}: undo"
+
+    try:
+        report, apk = build()
+        assert restored(report) == EXPECTED and apk == original
+        # The names that the restored modules looked up came along: a new one does not reach them.
+        compare("core/src/main/kotlin/Core.kt", lambda t: t + "fun added() = 3\n", skips=[":ui kotlin", ":app kotlin"])
+        compare("core/src/main/kotlin/Core.kt", lambda t: t.replace("= 7", "= 8").replace("f() + f()", "f() * f()"))
+        compare("ui/src/main/res/values/strings.xml", lambda t: t.replace("Title", "Other"))
+        compare("app/input/config", lambda t: "two")
+    finally:
+        subprocess.run([kiln_bin(), "stop"], cwd=root, env=kiln_env(m.env), check=True)
+
+
+def check_damage(work, base, source):
+    m = Machine(work / "damage", base)
+    first = m.copy(source, "first")
+    _, apk = m.build(first)
+    keys = [p.name for p in m.entries()]
+    # Every blob, and one manifest: a flipped byte, a short file, a missing one.
+    for i, blob in enumerate(m.blobs()):
+        data = bytearray(blob.read_bytes())
+        if i % 3 == 0:
+            data[len(data) // 2] ^= 1
+            blob.write_bytes(data)
+        elif i % 3 == 1:
+            blob.write_bytes(data[:-1])
+        else:
+            blob.unlink()
+    m.entries()[0].write_bytes(b"{}")
+    second = m.copy(source, "second")
+    report, again = m.build(second)
+    assert again == apk and not restored(report), report["steps"]
+    assert warnings(report).count("removed a damaged action cache entry") == len(EXPECTED), warnings(report)
+    # They were replaced by good ones.
+    assert [p.name for p in m.entries()] == keys and all(sha256(b) == b.name for b in m.blobs())
+    report, again = m.build(m.copy(source, "third"))
+    assert restored(report) == EXPECTED and again == apk and "damaged" not in warnings(report)
+    # A cache that cannot be written costs time, not the build.
+    shutil.rmtree(m.store / "actions")
+    (m.store / "actions").write_text("in the way")
+    report, again = m.build(m.copy(source, "fourth"))
+    assert again == apk and "cannot write the action cache" in warnings(report)
+
+
+def check_eviction(work, base, source):
+    m = Machine(work / "eviction", base)
+    empty = m.run(work, "cache", "status")
+    assert (empty["entries"], empty["bytes"], empty["maxBytes"], empty["remote"]) == (0, 0, None, None)
+    assert m.run(work, "cache", "gc", "--max-bytes", "0")["entries"] == 0
+    first = m.copy(source, "first")
+    _, apk = m.build(first)
+    on_disk = lambda: sum(p.stat().st_size for p in m.entries() + m.blobs())
+    full = m.run(work, "cache", "status")
+    assert full["entries"] == len(EXPECTED) == len(m.entries()) and full["bytes"] == on_disk(), (full, on_disk())
+    assert {k: v["entries"] for k, v in full["kinds"].items()} == {"aapt2": 2, "dex": 3, "javac": 2, "kotlin": 3, "wasm": 1}
+    # The oldest goes first, whole entries only.
+    order = m.entries()
+    for age, p in enumerate(order):
+        os.utime(p, (1_000_000_000 + age,) * 2)
+    write(m.store, "actions/tmp/left-by-a-killed-build", "x")
+    none = m.run(work, "cache", "gc", "--max-bytes", str(full["bytes"]))
+    assert none["evicted"] == 0 and none["bytes"] == full["bytes"] and not list((m.store / "actions/tmp").iterdir())
+    some = m.run(work, "cache", "gc", "--max-bytes", str(full["bytes"] // 2))
+    assert 0 < some["evicted"] < len(order) and some["bytes"] == on_disk() <= full["bytes"] // 2
+    assert m.entries() == order[some["evicted"]:]
+    report, again = m.build(m.copy(source, "second"))
+    assert again == apk and len(restored(report)) == some["entries"], report["steps"]
+    # The limit of a build, and what is out of the question.
+    limit = full["bytes"] // 2
+    m.build(m.copy(source, "third"), KILN_CACHE_MAX_BYTES=str(limit))
+    assert on_disk() <= limit and m.run(work, "cache", "status", KILN_CACHE_MAX_BYTES=str(limit))["maxBytes"] == limit
+    assert m.run(work, "cache", "gc", KILN_CACHE_MAX_BYTES="0")["entries"] == 0 == on_disk()
+    for args, env, text in [(("gc", "--max-bytes", "1", "--max-mb", "1"), {}, "either"), (("gc", "--max-mb", "x"), {}, "whole number"),
+                            (("status", "--max-mb", "1"), {}, "is for kiln cache gc"), (("gc",), {"KILN_CACHE_MAX_BYTES": "1G"}, "number of bytes")]:
+        assert text in json.dumps(m.run(work, "cache", *args, ok=False, **env))
+
+
+@contextmanager
+def server(**behaves):
+    """A small cache. `behaves`: status for all requests, damage for the bytes it gives, seconds it takes."""
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def answer(self, status, body=b"", **headers):
+            self.send_response(status)
+            for k, v in headers.items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def refuse(self):
+            s.seen.append((self.command, self.path, self.headers.get("Authorization")))
+            time.sleep(s.behaves.get("seconds", 0))
+            status = s.behaves.get("status")
+            if status is None and s.behaves.get("auth") not in (None, self.headers.get("Authorization")):
+                status = 401
+            if status:
+                self.close_connection = True
+                # A server may repeat what it was sent; none of that may be printed.
+                self.answer(status, str(self.headers).encode(), Location=s.behaves.get("to", "/"), Connection="close")
+            return bool(status)
+
+        def do_GET(self):
+            if self.refuse():
+                return
+            data = s.data.get(self.path)
+            if data is None:
+                return self.answer(404)
+            self.answer(200, s.behaves["damage"](self.path, data) if "damage" in s.behaves else data)
+
+        def do_PUT(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            if not self.refuse():
+                s.data[self.path] = body
+                self.answer(201)
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as s:
+        s.daemon_threads, s.data, s.seen, s.behaves = True, {}, [], behaves
+        s.url = f"http://127.0.0.1:{s.server_port}/kiln"
+        threading.Thread(target=s.serve_forever, daemon=True).start()
+        yield s
+        s.shutdown()
+
+
+def check_remote(work, base, source):
+    count = len(EXPECTED)
+    with server(auth=f"Bearer {TOKEN}") as s, server() as other:
+        login = {"KILN_REMOTE_CACHE_URL": s.url + "/", "KILN_REMOTE_CACHE_TOKEN": TOKEN}
+        seed = Machine(work / "seed", base)
+        # Without the permission to write a build only asks.
+        _, apk = seed.build(seed.copy(source, "read only"), "--locked", **login)
+        assert not s.data and {m for m, _, _ in s.seen} == {"GET"} and len(s.seen) == count
+        shutil.rmtree(seed.store / "actions")
+        s.seen.clear()
+        report, same = seed.build(seed.copy(source, "writes"), "--locked", KILN_REMOTE_CACHE_WRITE="1", **login)
+        assert same == apk and not restored(report) and "remote" not in warnings(report)
+        assert sum(p.startswith("/kiln/ac/") for p in s.data) == count
+        assert all(sha256_of(v) == p.rsplit("/", 1)[1] for p, v in s.data.items() if "/cas/" in p)
+        assert {a for _, _, a in s.seen} == {f"Bearer {TOKEN}"}
+        good = dict(s.data)
+
+        # Another machine: nothing of its own, everything from the server.
+        fresh = Machine(work / "fresh", base)
+        s.seen.clear()
+        report, same = fresh.build(fresh.copy(source, "first"), "--locked", **login)
+        assert restored(report) == EXPECTED and same == apk, report["steps"]
+        assert {m for m, _, _ in s.seen} == {"GET"}
+        # Now it has them itself.
+        s.seen.clear()
+        report, same = fresh.build(fresh.copy(source, "second"), "--locked", **login)
+        assert restored(report) == EXPECTED and same == apk and not s.seen
+
+        _, jar = fresh.library(fresh.copy(source, "library"), "--locked", KILN_CACHE="off")
+        two = {":core kotlin", ":core javac"}
+
+        def case(name, *flags, hits=frozenset(), **env):
+            shutil.rmtree(fresh.store / "actions", ignore_errors=True)
+            s.seen.clear()
+            report, same = fresh.library(fresh.copy(source, name), "--locked", *flags, **{**login, **env})
+            assert same == jar and restored(report) == set(hits), (name, report["steps"])
+            return warnings(report)
+
+        # --offline does not even open a connection.
+        assert "remote" not in case("offline", "--offline", KILN_REMOTE_CACHE_WRITE="1") and not s.seen
+        assert "remote" not in case("off", KILN_CACHE="off") and not s.seen
+        # Nothing damaged is used, whichever part it is, and the build puts good data in its place.
+        flip = lambda _, d: d[:-1] + bytes([d[-1] ^ 1])
+        s.data = {p: d if "/ac/" in p else flip(p, d) for p, d in good.items()}
+        said = case("damaged bytes", KILN_REMOTE_CACHE_WRITE="1")
+        assert said.count("the remote action cache has damaged data") == 2, said
+        assert case("mended", hits=two) == case("undamaged", KILN_CACHE="off")
+        s.behaves["damage"] = lambda p, d: flip(p, d) if "/ac/" in p else d
+        assert case("damaged manifests").count("the remote action cache has damaged data") == 2
+        # A whole, correct entry of another action.
+        some = next(d for p, d in good.items() if "/ac/" in p and b"wasm" in d[:80])
+        s.behaves["damage"] = lambda p, d: some if "/ac/" in p else d
+        assert case("mixed up").count("damaged data") == 2
+        del s.behaves["damage"]
+
+        # A redirect would carry the token to somebody else.
+        s.behaves.update(status=302, to=other.url)
+        said = case("redirect", KILN_REMOTE_CACHE_WRITE="1")
+        assert "redirects are not followed" in said and said.count("remote action cache") == 1 and not other.seen
+        s.behaves.pop("to")
+        # A server in trouble is asked no more after the first steps noticed, and named once.
+        for status in (500, 503, 403):
+            s.behaves["status"] = status
+            said = case(f"HTTP {status}", KILN_REMOTE_CACHE_WRITE="1")
+            assert f"HTTP {status}" in said and said.count("remote action cache") == 1, said
+            assert not any(m == "PUT" for m, _, _ in s.seen)
+        del s.behaves["status"]
+        said = case("wrong token", KILN_REMOTE_CACHE_TOKEN="hunter2-wrong")
+        assert "refuses the credentials" in said
+        s.behaves["auth"] = "Basic bWU6aHVudGVyMg=="
+        s.data = good
+        case("basic", hits=two, KILN_REMOTE_CACHE_TOKEN="", KILN_REMOTE_CACHE_USER="me", KILN_REMOTE_CACHE_PASSWORD="hunter2")
+        s.behaves["seconds"] = 30
+        assert "did not answer in time" in case("slow")
+        del s.behaves["seconds"]
+        # What would send a login or a program in the clear is refused before anything is sent.
+        s.seen.clear()
+        for env, text in [({"KILN_REMOTE_CACHE_URL": "http://cache.example"}, "must use https"),
+                          ({"KILN_REMOTE_CACHE_URL": "https://me:hunter2@cache.example"}, "without credentials"),
+                          ({"KILN_REMOTE_CACHE_USER": "me"}, "set either"), ({"KILN_REMOTE_CACHE_WRITE": "maybe"}, "must be 1 or 0")]:
+            assert text in json.dumps(fresh.run(fresh.folder / "first", "build", "--once", "--locked", ok=False, **{**login, **env}))
+        info = fresh.run(work, "cache", "status", **login)["remote"]
+        assert info == {"host": "127.0.0.1", "write": False, "authenticated": True} and not s.seen
+
+
+def sha256_of(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def check_secrets(work, base, source):
+    """The process that stays gets the token, but no tool that it starts, and no build file."""
+    with server(auth=f"Bearer {TOKEN}") as s:
+        m = Machine(work / "secrets", base, CI="", KILN_REMOTE_CACHE_URL=s.url, KILN_REMOTE_CACHE_TOKEN=TOKEN, KILN_REMOTE_CACHE_WRITE="1")
+        root = m.copy(source, "root")
+        config = root / "app/kiln.xdl"
+        config.write_text(config.read_text().replace('versionName "1"', 'versionName "1"\n  buildConfig [T: { env "KILN_REMOTE_CACHE_TOKEN", otherwise "none" }]'))
+        try:
+            report = m.run(root, "build", "--locked")
+            assert len(s.data) and {a for _, _, a in s.seen} == {f"Bearer {TOKEN}"}, report
+            text = (root / ".kiln/debug/app/generated/java/sample/app/BuildConfig.java").read_text()
+            assert '"none"' in text, text
+            pid = (root / ".kiln/debug/worker.pid").read_text()
+            shown = subprocess.run(["ps", "eww", "-p", pid], text=True, capture_output=True).stdout
+            assert "kiln.Worker" in shown and "hunter2" not in shown
+        finally:
+            subprocess.run([kiln_bin(), "stop"], cwd=root, env=kiln_env(m.env), check=True)
+        assert ZipFile(report["apk"]).read("assets/config") == b"one"
+
+
+if __name__ == "__main__":
+    for name in [n for n in os.environ if n.startswith("KILN_") and n != "KILN_STORE"]:
+        del os.environ[name]
+    os.environ["CI"] = "1"
+    # Several builds run side by side.
+    os.environ.update(KILN_THREADS="4", KILN_HEAP="1g")
+    checks = [check_remote, check_edits, check_workspaces, check_eviction, check_damage, check_secrets]
+    # Names on the command line choose some of them.
+    checks = [c for c in checks if not sys.argv[1:] or c.__name__.removeprefix("check_") in sys.argv[1:]]
+    with tempfile.TemporaryDirectory() as folder:
+        work = Path(folder).resolve()
+        source = work / "source"
+        source.mkdir()
+        project(source)
+        # Converts the libraries once and writes the lock. The stores of the checks begin with that, never with actions.
+        downloads = Path(os.environ.pop("KILN_STORE", Path.home() / ".cache/kiln")) / "files"
+        base = Machine(work / "base", None)
+        if downloads.is_dir():
+            (base.store / "files").symlink_to(downloads.resolve(), target_is_directory=True)
+        base.build(source, "--once", KILN_CACHE="off")
+        base.library(source, KILN_CACHE="off")
+        assert not (base.store / "actions").exists()
+        shutil.rmtree(source / ".kiln")
+        with ThreadPoolExecutor(3) as pool:
+            running = {pool.submit(c, work, base.store, source): c.__name__ for c in checks}
+            for done in as_completed(running):
+                name = running[done].removeprefix("check_")
+                if done.exception():
+                    print(f"{name} FAILED", flush=True)
+                    pool.shutdown(wait=False, cancel_futures=True)
+                done.result()
+                print(f"{name} passed", flush=True)
+    print(f"{len(checks)} checks of the action cache passed.")

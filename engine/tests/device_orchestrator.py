@@ -9,6 +9,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def kiln(*args, success=True):
     result = subprocess.run(["kiln", *args, "--once", "--json"], cwd=root,

@@ -11,6 +11,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 ENGINE = Path(__file__).resolve().parents[1]
 AGP = "9.3.2"
 KOTLIN = "2.3.0"

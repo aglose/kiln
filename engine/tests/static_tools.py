@@ -11,6 +11,9 @@ import shutil
 import subprocess
 import tempfile
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 options = argparse.ArgumentParser(description=__doc__)
 options.add_argument("--gradle", help="also compare the metadata rules with this Gradle")
 options = options.parse_args()

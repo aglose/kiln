@@ -1,6 +1,7 @@
 //! Build-time WebAssembly tools. The guest has no WASI, filesystem, environment,
 //! clock or network. Paths are data. Only the host writes declared outputs.
 use crate::{
+    cache::Output,
     engine::{Engine, Rec, Res},
     files,
 };
@@ -231,58 +232,27 @@ impl Engine {
     fn cached_generator(
         &self,
         step: &BuildStep,
+        name: &str,
         rec: &Rec,
-        run: impl Fn() -> Res<Vec<Vec<u8>>>,
+        run: impl FnOnce() -> Res<Vec<Vec<u8>>>,
     ) -> Res<(Vec<Vec<u8>>, bool)> {
-        if !step.cache {
+        let Some(mut key) = self.action("wasm").filter(|_| step.cache) else {
             return run().map(|v| (v, false));
-        }
-        let key = digest(&serde_json::to_vec(&("wasm-v1", &rec.key, &rec.files)).unwrap());
-        let mut generated = None;
-        let cache = self.shared("generators", &key, |tmp| {
-            let files = run()?;
-            let mut sums = vec![];
-            for (i, data) in files.iter().enumerate() {
-                files::write(&tmp.join(i.to_string()), data)?;
-                sums.push(digest(data));
-            }
-            files::write(
-                &tmp.join("manifest"),
-                &serde_json::to_vec(&(&key, sums)).unwrap(),
-            )?;
-            generated = Some(files);
-            Ok(())
-        })?;
-        if let Some(result) = generated {
-            return Ok((result, false));
-        }
-        let restore = || -> Option<Vec<Vec<u8>>> {
-            let manifest = checked(&cache, "manifest").ok()?;
-            let (saved, sums): (String, Vec<String>) =
-                serde_json::from_slice(&read(&manifest, &mut (4 * MIB)).ok()?).ok()?;
-            if saved != key || sums.len() != step.outputs.len() {
-                return None;
-            }
-            let mut budget = MAX_OUTPUT;
-            sums.iter()
-                .enumerate()
-                .map(|(i, hash)| {
-                    let file = checked(&cache, &i.to_string()).ok()?;
-                    let data = read(&file, &mut budget).ok()?;
-                    (digest(&data) == *hash).then_some(data)
-                })
-                .collect()
         };
-        if let Some(data) = restore() {
-            return Ok((data, true));
-        }
-        // Leave a concurrently used store untouched. A bad entry must never
-        // supply even part of the result.
-        self.notes.lock().unwrap().insert(format!(
-            "ignored damaged generator cache entry for {}",
-            step.name
-        ));
-        run().map(|v| (v, false))
+        key.add("tool", [&step.sha256]);
+        key.add("args", &step.args);
+        key.add("outputs", &step.outputs);
+        key.add("inputs", rec.files.iter().flat_map(|(path, sum)| [path, sum]));
+        let (out, restored) = self.cached(
+            name,
+            &key.done(),
+            || {
+                let files = step.outputs.iter().cloned().zip(run()?).collect();
+                Ok(Output { files, ..Default::default() })
+            },
+            |out| out.files.iter().map(|f| &f.0).eq(&step.outputs),
+        )?;
+        Ok((out.files.into_iter().map(|f| f.1).collect(), restored))
     }
 
     pub fn step_dirs(&self, m: &Module, attach: &str) -> Vec<PathBuf> {
@@ -341,7 +311,7 @@ impl Engine {
                 return Ok(());
             }
         }
-        let (results, restored) = self.cached_generator(step, &rec, || {
+        let (results, restored) = self.cached_generator(step, &name, &rec, || {
             execute(&bytes, step, &inputs).map_err(|e| format!("{}: {e}", step.tool))
         })?;
         self.begin(&name)?;

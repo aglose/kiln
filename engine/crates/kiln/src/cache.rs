@@ -1,0 +1,1024 @@
+//! Results of whole steps, found again by what went into them: on this machine, and optionally on a server.
+//!
+//! An action is one execution of a step. Its key is the SHA-256 of everything that decides its output, with no folder
+//! of this machine in it. `ac/` holds one manifest per key, `cas/` the bytes, named by their SHA-256. A manifest starts
+//! with its own checksum and lists that of every file, so nothing damaged gets into `.kiln`: it is thrown away and the
+//! step runs. The cache may cost time, but it must never fail a build or change what one writes.
+//!
+//! See `engine/CACHE.md`.
+use crate::{
+    engine::{Engine, Res},
+    files::{self, err, remove, unique},
+    server::Out,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsString,
+    fs,
+    io::{self, Read},
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock,
+    },
+    time::{Duration, SystemTime},
+};
+use ureq::{
+    http::{HeaderValue, StatusCode, Uri},
+    tls::{RootCerts, TlsConfig},
+    Agent,
+};
+
+/// Part of every key. Changes when the same key would have to mean something else.
+const SCHEMA: &str = "kiln-action-1";
+const MAX_MANIFEST: u64 = 32 << 20;
+/// A larger result is not kept: it is held in memory while it is checked.
+const MAX_BLOB: u64 = 512 << 20;
+/// What a step says when it did not have to run.
+pub const RESTORED: &str = "restored from the action cache";
+
+fn digest(b: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(b))
+}
+fn is_digest(t: &str) -> bool {
+    t.len() == 64 && t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+// --- keys
+
+/// Collects what decides the output of an action. Every part is written with its length, so no two lists look alike.
+pub struct Key {
+    kind: &'static str,
+    hash: Sha256,
+}
+impl Key {
+    fn text(&mut self, t: &str) {
+        self.hash.update((t.len() as u64).to_le_bytes());
+        self.hash.update(t);
+    }
+    /// The order counts. Whoever adds things without an order sorts them first.
+    pub fn add<T: AsRef<str>>(&mut self, name: &str, values: impl IntoIterator<Item = T>) {
+        let values: Vec<T> = values.into_iter().collect();
+        self.text(name);
+        self.hash.update((values.len() as u64).to_le_bytes());
+        for v in &values {
+            self.text(v.as_ref());
+        }
+    }
+    pub fn done(self) -> Action {
+        Action { kind: self.kind, key: format!("{:x}", self.hash.finalize()) }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Action {
+    pub kind: &'static str,
+    pub key: String,
+}
+
+// --- one entry
+
+/// What a step left: files by their path below its folder, folders that must exist even when empty, and its warnings.
+#[derive(Default, Debug, PartialEq, Clone)]
+pub struct Output {
+    pub files: Vec<(String, Vec<u8>)>,
+    pub dirs: Vec<String>,
+    pub notes: Vec<String>,
+}
+#[derive(Serialize, Deserialize)]
+struct Manifest {
+    key: String,
+    /// Path, size and SHA-256, in the order of the bytes in the blob.
+    files: Vec<(String, u64, String)>,
+    #[serde(default)]
+    dirs: Vec<String>,
+    #[serde(default)]
+    notes: Vec<String>,
+}
+/// The second line of a manifest. `status` and `gc` read no further.
+#[derive(Debug, PartialEq)]
+struct Head {
+    kind: String,
+    blob: String,
+    size: u64,
+}
+
+/// Only names below a folder: a manifest must not be able to write anywhere else.
+fn plain(p: &str) -> bool {
+    !p.is_empty()
+        && !p.contains(['\0', '\\'])
+        && Path::new(p).components().all(|c| matches!(c, Component::Normal(_)))
+        && !p.split('/').any(|x| x.is_empty() || x == ".")
+}
+
+/// The manifest and the blob of a result.
+fn encode(action: &Action, out: &Output) -> Res<(Vec<u8>, Vec<u8>)> {
+    let mut blob = Vec::with_capacity(out.files.iter().map(|f| f.1.len()).sum());
+    let mut files = vec![];
+    for (path, data) in &out.files {
+        files.push((path.clone(), data.len() as u64, digest(data)));
+        blob.extend_from_slice(data);
+    }
+    let m = Manifest { key: action.key.clone(), files, dirs: out.dirs.clone(), notes: out.notes.clone() };
+    let mut body = format!("{} {} {}\n", action.kind, digest(&blob), blob.len()).into_bytes();
+    body.extend(serde_json::to_vec(&m).map_err(|e| e.to_string())?);
+    let mut all = format!("{}\n", digest(&body)).into_bytes();
+    all.extend(body);
+    Ok((all, blob))
+}
+fn head(line: &str) -> Option<Head> {
+    let [kind, blob, size] = line.split(' ').collect::<Vec<_>>()[..] else { return None };
+    let known = !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    (known && is_digest(blob)).then_some(())?;
+    Some(Head { kind: kind.into(), blob: blob.into(), size: size.parse().ok()? })
+}
+/// A manifest that is whole, belongs to this key and names only files that may be there.
+fn decode(bytes: &[u8], key: &str) -> Option<(Head, Manifest)> {
+    let (sum, body) = bytes.split_at_checked(65)?;
+    (sum[64] == b'\n' && sum[..64] == *digest(body).as_bytes()).then_some(())?;
+    let line = body.iter().position(|b| *b == b'\n')?;
+    let head = head(std::str::from_utf8(&body[..line]).ok()?)?;
+    let m: Manifest = serde_json::from_slice(&body[line + 1..]).ok()?;
+    let mut seen = BTreeSet::new();
+    let size = m.files.iter().try_fold(0u64, |n, f| n.checked_add(f.1))?;
+    let good = m.key == key
+        && size == head.size
+        && size <= MAX_BLOB
+        && m.dirs.iter().all(|d| plain(d))
+        && m.files.iter().all(|f| plain(&f.0) && is_digest(&f.2) && seen.insert(f.0.as_str()));
+    good.then_some((head, m))
+}
+/// The files of a result, if every one of them is what the manifest says.
+fn unpack(head: &Head, m: Manifest, blob: &[u8]) -> Option<Output> {
+    (blob.len() as u64 == head.size && digest(blob) == head.blob).then_some(())?;
+    let mut at = 0;
+    let mut files = Vec::with_capacity(m.files.len());
+    for (path, size, sum) in m.files {
+        let data = blob.get(at..at + size as usize)?;
+        (digest(data) == sum).then_some(())?;
+        at += size as usize;
+        files.push((path, data.to_vec()));
+    }
+    Some(Output { files, dirs: m.dirs, notes: m.notes })
+}
+
+// --- on this machine
+
+pub struct Cas {
+    dir: PathBuf,
+}
+enum Found {
+    Hit(Output),
+    Miss,
+    /// It was there and has been removed.
+    Damaged,
+}
+/// What `status` and `gc` know of one entry.
+struct Entry {
+    key: String,
+    size: u64,
+    used: SystemTime,
+    head: Head,
+}
+#[derive(Default)]
+struct Scan {
+    entries: Vec<Entry>,
+    blobs: BTreeMap<String, u64>,
+    /// Left by a process that died, blobs without a manifest, manifests that are no manifests.
+    rest: Vec<(PathBuf, u64)>,
+}
+impl Scan {
+    fn bytes(&self) -> u64 {
+        self.entries.iter().map(|e| e.size).sum::<u64>()
+            + self.blobs.values().sum::<u64>()
+            + self.rest.iter().map(|r| r.1).sum::<u64>()
+    }
+}
+#[derive(Default, Debug, PartialEq)]
+pub struct Trimmed {
+    pub before: u64,
+    pub after: u64,
+    pub evicted: usize,
+    pub entries: usize,
+}
+
+fn read_limited(p: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let mut b = vec![];
+    fs::File::open(p)?.take(limit + 1).read_to_end(&mut b)?;
+    if b.len() as u64 > limit {
+        return Err(io::Error::other("larger than a cache entry may be"));
+    }
+    Ok(b)
+}
+
+impl Cas {
+    pub fn new(store: &Path) -> Cas {
+        Cas { dir: store.join("actions") }
+    }
+    fn manifest(&self, key: &str) -> PathBuf {
+        self.dir.join("ac").join(&key[..2]).join(key)
+    }
+    fn blob(&self, sum: &str) -> PathBuf {
+        self.dir.join("cas").join(&sum[..2]).join(sum)
+    }
+    fn lock(&self) -> Res<fs::File> {
+        fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
+        let f = self.dir.join("lock");
+        fs::File::options().create(true).truncate(false).write(true).open(&f).map_err(err(&f))
+    }
+    /// Held while something is read or written, so that `gc`, which locks alone, never sees half of it.
+    fn shared(&self) -> Res<fs::File> {
+        let f = self.lock()?;
+        f.lock_shared().map_err(err(&self.dir))?;
+        Ok(f)
+    }
+    fn write(&self, to: &Path, data: &[u8]) -> Res {
+        let tmp = self.dir.join("tmp").join(unique());
+        for d in [tmp.parent(), to.parent()].into_iter().flatten() {
+            fs::create_dir_all(d).map_err(err(d))?;
+        }
+        fs::write(&tmp, data).and_then(|()| fs::rename(&tmp, to)).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            err(to)(e)
+        })
+    }
+    /// The bytes first: a manifest never names something that is not there.
+    fn put(&self, key: &str, manifest: &[u8], sum: &str, blob: &[u8]) -> Res {
+        let _lock = self.shared()?;
+        self.write(&self.blob(sum), blob)?;
+        self.write(&self.manifest(key), manifest)
+    }
+    /// The two files of an entry, both checked.
+    fn read(&self, key: &str) -> Result<(Vec<u8>, Vec<u8>, Output), Found> {
+        let _lock = self.shared().map_err(|_| Found::Miss)?;
+        let at = self.manifest(key);
+        let raw = match read_limited(&at, MAX_MANIFEST) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Found::Miss),
+            Err(_) => vec![],
+        };
+        let mut blob_at = None;
+        let whole = decode(&raw, key).and_then(|(head, m)| {
+            let from = blob_at.insert(self.blob(&head.blob));
+            let blob = read_limited(from, MAX_BLOB).ok()?;
+            let out = unpack(&head, m, &blob)?;
+            Some((blob, out))
+        });
+        let Some((blob, out)) = whole else {
+            for f in [Some(at), blob_at].into_iter().flatten() {
+                let _ = remove(&f);
+            }
+            return Err(Found::Damaged);
+        };
+        // Eviction goes by these times, because many file systems do not note when a file was read.
+        for f in [Some(at), blob_at].into_iter().flatten() {
+            let _ = fs::File::options().write(true).open(f).and_then(|f| f.set_modified(SystemTime::now()));
+        }
+        Ok((raw, blob, out))
+    }
+    fn get(&self, key: &str) -> Found {
+        self.read(key).map_or_else(|f| f, |r| Found::Hit(r.2))
+    }
+
+    fn scan(&self) -> Scan {
+        let mut scan = Scan::default();
+        let list = |d: &str| files::list_all(&self.dir.join(d)).into_iter().filter_map(|p| fs::symlink_metadata(&p).ok().map(|m| (p, m)));
+        let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        for (p, m) in list("ac") {
+            let key = name(&p);
+            let mut b = vec![];
+            let _ = fs::File::open(&p).and_then(|f| f.take(256).read_to_end(&mut b));
+            let line = b.get(65..).and_then(|b| b.split(|b| *b == b'\n').next()).and_then(|l| std::str::from_utf8(l).ok());
+            match line.and_then(head).filter(|_| is_digest(&key) && p == self.manifest(&key)) {
+                Some(head) => scan.entries.push(Entry { key, size: m.len(), used: m.modified().unwrap_or(SystemTime::UNIX_EPOCH), head }),
+                None => scan.rest.push((p, m.len())),
+            }
+        }
+        let wanted: BTreeSet<&str> = scan.entries.iter().map(|e| e.head.blob.as_str()).collect();
+        for (p, m) in list("cas") {
+            let sum = name(&p);
+            if wanted.contains(sum.as_str()) && p == self.blob(&sum) {
+                scan.blobs.insert(sum, m.len());
+            } else {
+                scan.rest.push((p, m.len()));
+            }
+        }
+        scan.rest.extend(list("tmp").map(|(p, m)| (p, m.len())));
+        // The least recently used first; the key only makes the order certain.
+        scan.entries.sort_by(|a, b| (a.used, &a.key).cmp(&(b.used, &b.key)));
+        scan
+    }
+    /// Removes what no entry needs and then, until the rest fits, what was not used for the longest time.
+    pub fn trim(&self, max: Option<u64>) -> Res<Trimmed> {
+        if !self.dir.is_dir() {
+            return Ok(Trimmed::default());
+        }
+        let lock = self.lock()?;
+        lock.lock().map_err(err(&self.dir))?;
+        let scan = self.scan();
+        let before = scan.bytes();
+        let mut now = before;
+        for (p, size) in &scan.rest {
+            remove(p)?;
+            now -= size;
+        }
+        let mut uses: HashMap<&str, usize> = HashMap::new();
+        for e in &scan.entries {
+            *uses.entry(&e.head.blob).or_default() += 1;
+        }
+        let mut evicted = 0;
+        for e in &scan.entries {
+            // An entry whose bytes are gone is no use to anybody.
+            let whole = scan.blobs.contains_key(&e.head.blob);
+            if whole && max.is_none_or(|m| now <= m) {
+                continue;
+            }
+            // The manifest first, for the same reason as in `put`.
+            remove(&self.manifest(&e.key))?;
+            now -= e.size;
+            evicted += 1;
+            let left = uses.get_mut(e.head.blob.as_str()).unwrap();
+            *left -= 1;
+            if *left == 0 && whole {
+                remove(&self.blob(&e.head.blob))?;
+                now -= scan.blobs[&e.head.blob];
+            }
+        }
+        Ok(Trimmed { before, after: now, evicted, entries: scan.entries.len() - evicted })
+    }
+}
+
+// --- on a server
+
+const SECRETS: [&str; 3] = ["KILN_REMOTE_CACHE_TOKEN", "KILN_REMOTE_CACHE_USER", "KILN_REMOTE_CACHE_PASSWORD"];
+static TAKEN: OnceLock<[Option<OsString>; 3]> = OnceLock::new();
+
+/// Takes the credentials out of the environment before anything else starts: no compiler, code generator or tool that
+/// Kiln runs inherits them, and no build file can read them.
+pub fn take_secrets() {
+    let _ = TAKEN.set(SECRETS.map(|n| std::env::var_os(n).filter(|v| !v.is_empty())));
+    for n in SECRETS {
+        // SAFETY: `main` calls this first, while there is only one thread.
+        unsafe { std::env::remove_var(n) };
+    }
+}
+/// For Kiln's own server, the only process that gets them.
+pub fn secrets() -> impl Iterator<Item = (&'static str, &'static OsString)> {
+    SECRETS.into_iter().zip(TAKEN.get().into_iter().flatten()).filter_map(|(n, v)| Some((n, v.as_ref()?)))
+}
+fn var(name: &str) -> Res<Option<String>> {
+    let v = match SECRETS.iter().position(|n| *n == name) {
+        Some(i) => TAKEN.get().map_or_else(|| std::env::var_os(name), |t| t[i].clone()),
+        None => std::env::var_os(name),
+    };
+    match v.filter(|v| !v.is_empty()).map(OsString::into_string) {
+        None => Ok(None),
+        Some(Ok(v)) if !v.chars().any(char::is_control) => Ok(Some(v)),
+        Some(_) => Err(format!("{name} must be one line of UTF-8")),
+    }
+}
+fn switch(name: &str) -> Res<bool> {
+    Ok(match var(name)?.as_deref() {
+        None | Some("0" | "false" | "off") => false,
+        Some("1" | "true" | "on") => true,
+        _ => return Err(format!("{name} must be 1 or 0")),
+    })
+}
+fn max_bytes() -> Res<Option<u64>> {
+    let name = "KILN_CACHE_MAX_BYTES";
+    var(name)?.map(|v| v.parse().map_err(|_| format!("{name} must be a number of bytes"))).transpose()
+}
+
+struct Remote {
+    url: String,
+    agent: Agent,
+    auth: Option<HeaderValue>,
+    write: bool,
+    /// Set after the first failure: a server that does not answer costs a build one timeout, not one per step.
+    down: AtomicBool,
+}
+/// Never quotes the address: somebody may have tried to put a password into it.
+fn address(raw: &str) -> Res<String> {
+    let invalid = "KILN_REMOTE_CACHE_URL must be an https address without credentials, query or fragment; put a login into KILN_REMOTE_CACHE_TOKEN, or into KILN_REMOTE_CACHE_USER and KILN_REMOTE_CACHE_PASSWORD";
+    if raw.contains(['@', '?', '#', '\\']) || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(invalid.into());
+    }
+    let uri: Uri = raw.parse().map_err(|_| invalid)?;
+    let authority = uri.authority().ok_or(invalid)?;
+    let host = authority.host();
+    if host.is_empty() || (authority.as_str() != host && authority.port_u16().is_none()) {
+        return Err(invalid.into());
+    }
+    let url = raw.trim_end_matches('/');
+    match uri.scheme_str() {
+        Some("https") => Ok(url.into()),
+        // Not left to the resolver, which may say something else.
+        Some("http") if host.eq_ignore_ascii_case("localhost") => Ok(url.replacen(host, "127.0.0.1", 1)),
+        Some("http") if host == "127.0.0.1" || host == "[::1]" => Ok(url.into()),
+        Some("http") => Err("KILN_REMOTE_CACHE_URL must use https; http is only for a server on this machine".into()),
+        _ => Err(invalid.into()),
+    }
+}
+fn login() -> Res<Option<HeaderValue>> {
+    let [token, user, password] = SECRETS.map(var);
+    let text = match (token?, user?, password?) {
+        (None, None, None) => return Ok(None),
+        (Some(t), None, None) if t.bytes().all(|b| b.is_ascii_graphic()) => format!("Bearer {t}"),
+        (Some(_), None, None) => return Err("KILN_REMOTE_CACHE_TOKEN must be ASCII without spaces".into()),
+        (None, Some(u), Some(_)) if u.contains(':') => return Err("KILN_REMOTE_CACHE_USER cannot contain ':'".into()),
+        (None, Some(u), Some(p)) => format!("Basic {}", kiln_resolve::net::base64(format!("{u}:{p}").as_bytes())),
+        _ => return Err("set either KILN_REMOTE_CACHE_TOKEN, or both KILN_REMOTE_CACHE_USER and KILN_REMOTE_CACHE_PASSWORD".into()),
+    };
+    let mut v = HeaderValue::from_str(&text).map_err(|_| "the credentials of the remote action cache are not valid in a header")?;
+    v.set_sensitive(true);
+    Ok(Some(v))
+}
+impl Remote {
+    fn open() -> Res<Option<Remote>> {
+        let Some(raw) = var("KILN_REMOTE_CACHE_URL")? else { return Ok(None) };
+        let url = address(&raw)?;
+        let (auth, write) = (login()?, switch("KILN_REMOTE_CACHE_WRITE")?);
+        // Redirects are never followed: they could carry the login, or the choice of what is downloaded, somewhere else.
+        let mut c = Agent::config_builder()
+            .tls_config(TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build())
+            .max_redirects(0)
+            .max_redirects_will_error(false)
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_recv_response(Some(Duration::from_secs(10)))
+            .timeout_recv_body(Some(Duration::from_secs(120)))
+            .timeout_send_body(Some(Duration::from_secs(120)))
+            .user_agent("kiln");
+        if url.starts_with("http://") {
+            // A proxy would take what is only allowed on this machine off it.
+            c = c.proxy(None);
+        }
+        Ok(Some(Remote { url, agent: c.build().into(), auth, write, down: AtomicBool::new(false) }))
+    }
+    /// What went wrong, without anything the server said: it might repeat the login.
+    fn reason(e: &ureq::Error) -> &'static str {
+        match e {
+            ureq::Error::Timeout(_) => "the server did not answer in time",
+            ureq::Error::HostNotFound => "its host was not found",
+            ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "the TLS connection failed",
+            _ => "the connection failed",
+        }
+    }
+    fn status(s: StatusCode) -> String {
+        match s.as_u16() {
+            401 | 403 => format!("HTTP {}, the server refuses the credentials", s.as_u16()),
+            n if s.is_redirection() => format!("HTTP {n}, redirects are not followed"),
+            n => format!("HTTP {n}"),
+        }
+    }
+    /// `None`: the server does not have it.
+    fn get(&self, what: &str, limit: u64) -> Res<Option<Vec<u8>>> {
+        let mut q = self.agent.get(format!("{}/{what}", self.url));
+        if let Some(a) = &self.auth {
+            q = q.header("Authorization", a.clone());
+        }
+        let mut r = q.call().map_err(|e| Self::reason(&e))?;
+        match r.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND | StatusCode::GONE => return Ok(None),
+            s => return Err(Self::status(s)),
+        }
+        let mut b = vec![];
+        r.body_mut().as_reader().take(limit + 1).read_to_end(&mut b).map_err(|_| "the answer broke off")?;
+        Ok(Some(b))
+    }
+    fn put(&self, what: &str, data: &[u8]) -> Res {
+        let mut q = self.agent.put(format!("{}/{what}", self.url)).header("Content-Type", "application/octet-stream");
+        if let Some(a) = &self.auth {
+            q = q.header("Authorization", a.clone());
+        }
+        let s = q.send(data).map_err(|e| Self::reason(&e))?.status();
+        if s.is_success() { Ok(()) } else { Err(Self::status(s)) }
+    }
+    /// Both parts of an entry as they came. Whether they are any good is for the caller to find out.
+    fn entry(&self, cas: &Cas, key: &str) -> Res<Option<(Vec<u8>, Vec<u8>)>> {
+        let Some(m) = self.get(&format!("ac/{key}"), MAX_MANIFEST)? else { return Ok(None) };
+        let Some((head, _)) = decode(&m, key) else { return Ok(Some((m, vec![]))) };
+        // Another action may have had the same result.
+        if let Ok(b) = read_limited(&cas.blob(&head.blob), head.size) {
+            if digest(&b) == head.blob {
+                return Ok(Some((m, b)));
+            }
+        }
+        Ok(self.get(&format!("cas/{}", head.blob), head.size)?.map(|b| (m, b)))
+    }
+}
+
+// --- one build
+
+/// The caches as the engine uses them.
+pub struct Actions {
+    pub cas: Cas,
+    /// Stands for this very program: whoever changes Kiln changes what its steps write.
+    program: String,
+    jdk: OnceLock<Option<String>>,
+    now: Mutex<Settings>,
+    /// Made here and not yet on the server.
+    pending: Mutex<BTreeSet<String>>,
+}
+/// Before a build has said whether it may use the network, everything is off.
+#[derive(Default, Clone)]
+struct Settings {
+    on: bool,
+    max: Option<u64>,
+    remote: Option<Arc<Remote>>,
+}
+impl Actions {
+    pub fn new(store: &Path, program: String) -> Actions {
+        Actions { cas: Cas::new(store), program, jdk: OnceLock::new(), now: Default::default(), pending: Default::default() }
+    }
+    /// A build begins. With `offline` the server is not even known to it.
+    pub fn begin(&self, offline: bool) -> Res {
+        let on = match var("KILN_CACHE")?.as_deref() {
+            None | Some("1" | "true" | "on") => true,
+            Some("0" | "false" | "off") => false,
+            _ => return Err("KILN_CACHE must be on or off".into()),
+        };
+        let remote = if on && !offline { Remote::open()?.map(Arc::new) } else { None };
+        self.pending.lock().unwrap().clear();
+        *self.now.lock().unwrap() = Settings { on, max: max_bytes()?, remote };
+        Ok(())
+    }
+    fn settings(&self) -> Settings {
+        self.now.lock().unwrap().clone()
+    }
+    fn server(&self) -> Option<Arc<Remote>> {
+        self.settings().remote.filter(|r| !r.down.load(Ordering::Relaxed))
+    }
+    /// What an earlier execution of this action left, here or on the server.
+    fn find(&self, step: &str, a: &Action, note: &dyn Fn(String)) -> Option<Output> {
+        match self.cas.get(&a.key) {
+            Found::Hit(o) => return Some(o),
+            Found::Miss => {}
+            Found::Damaged => note(format!("removed a damaged action cache entry of {step}")),
+        }
+        let r = self.server()?;
+        let (m, blob) = match r.entry(&self.cas, &a.key) {
+            Ok(x) => x?,
+            Err(e) => {
+                if !r.down.swap(true, Ordering::Relaxed) {
+                    note(format!("the remote action cache is not used in this build: {e}"));
+                }
+                return None;
+            }
+        };
+        let good = decode(&m, &a.key).and_then(|(head, list)| {
+            let sum = head.blob.clone();
+            Some((sum, unpack(&head, list, &blob)?))
+        });
+        let Some((sum, out)) = good else {
+            note(format!("the remote action cache has damaged data for {step}, which was not used"));
+            return None;
+        };
+        if let Err(e) = self.cas.put(&a.key, &m, &sum, &blob) {
+            note(format!("cannot write the action cache: {e}"));
+        }
+        Some(out)
+    }
+    fn save(&self, step: &str, a: &Action, out: &Output, note: &dyn Fn(String)) {
+        if out.files.iter().map(|f| f.1.len() as u64).sum::<u64>() > MAX_BLOB {
+            return;
+        }
+        let kept = encode(a, out).and_then(|(m, blob)| {
+            // Somebody else did the same at the same time. If the result is another one, neither may be reused.
+            if let Found::Hit(old) = self.cas.get(&a.key) {
+                if (&old.files, &old.dirs) != (&out.files, &out.dirs) {
+                    remove(&self.cas.manifest(&a.key))?;
+                    note(format!("{step} gave two different results for the same input, so the action cache does not keep it"));
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            self.cas.put(&a.key, &m, &digest(&blob), &blob).map(|()| true)
+        });
+        match kept {
+            Ok(true) if self.server().is_some_and(|r| r.write) => {
+                self.pending.lock().unwrap().insert(a.key.clone());
+            }
+            Ok(_) => {}
+            Err(e) => note(format!("cannot write the action cache: {e}")),
+        }
+    }
+    /// The steps are done: sends what is new to the server, then makes room.
+    pub fn finish(&self, threads: usize, note: &(dyn Fn(String) + Sync)) {
+        let keys: Vec<String> = std::mem::take(&mut *self.pending.lock().unwrap()).into_iter().collect();
+        if let Some(r) = self.server().filter(|r| r.write) {
+            let _ = kiln_android::par_map(&keys, threads.clamp(1, 8), |key| {
+                if r.down.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let Ok((m, blob, _)) = self.cas.read(key) else { return Ok(()) };
+                let sent = r.put(&format!("cas/{}", digest(&blob)), &blob).and_then(|()| r.put(&format!("ac/{key}"), &m));
+                if let Err(e) = sent {
+                    if !r.down.swap(true, Ordering::Relaxed) {
+                        note(format!("cannot write to the remote action cache: {e}"));
+                    }
+                }
+                Ok(())
+            });
+        }
+        if let Settings { on: true, max: Some(max), .. } = self.settings() {
+            if let Err(e) = self.cas.trim(Some(max)) {
+                note(format!("cannot trim the action cache: {e}"));
+            }
+        }
+    }
+}
+
+// --- the steps
+
+/// The file with the names that a Kotlin module looked up. It lists sources by their whole path.
+const NAMES: &str = "names";
+fn rename(b: &[u8], to: impl Fn(&str) -> Option<String>) -> Option<Vec<u8>> {
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let l = u16::from_be_bytes(b.get(i..i + 2)?.try_into().ok()?) as usize;
+        let name = to(std::str::from_utf8(b.get(i + 2..i + 2 + l)?).ok()?)?;
+        i += 2 + l;
+        let n = i32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?);
+        let end = i + 4 + 8 * n.max(0) as usize;
+        out.extend(u16::try_from(name.len()).ok()?.to_be_bytes());
+        out.extend(name.as_bytes());
+        out.extend(b.get(i..end)?);
+        i = end;
+    }
+    Some(out)
+}
+
+impl Engine {
+    fn note(&self, t: String) {
+        self.notes.lock().unwrap().insert(t);
+    }
+    /// The folders whose place says nothing, the innermost first, and what stands for them.
+    fn places(&self) -> Vec<(String, &'static str)> {
+        let mut l: Vec<(PathBuf, &str)> = vec![
+            (self.dir.clone(), "kiln-out:"),
+            (self.p.root.clone(), "kiln-root:"),
+            (self.store.dir.clone(), "kiln-store:"),
+            (self.store.gradle.clone(), "kiln-gradle:"),
+            (self.java.clone(), "kiln-java:"),
+        ];
+        l.sort_by_key(|x| std::cmp::Reverse(x.0.as_os_str().len()));
+        l.into_iter().map(|(p, n)| (p.to_string_lossy().into_owned(), n)).collect()
+    }
+    fn anywhere(&self, text: &str) -> String {
+        let mut t = text.to_string();
+        for (p, name) in self.places() {
+            if t == p {
+                return name.into();
+            }
+            t = t.replace(&format!("{p}/"), &format!("{name}/"));
+        }
+        t
+    }
+    /// The same text on every machine. `None`: it names a folder that Kiln cannot name in this way.
+    pub fn portable(&self, text: &str) -> Option<String> {
+        let t = self.anywhere(text);
+        let rest = ["kiln-out:/", "kiln-root:/", "kiln-store:/", "kiln-gradle:/", "kiln-java:/"].iter().fold(t.clone(), |t, n| t.replace(n, "."));
+        let foreign = rest.starts_with('/') || rest.as_bytes().windows(2).any(|w| w[1] == b'/' && matches!(w[0], b'=' | b':' | b',' | b';' | b' '));
+        (!foreign).then_some(t)
+    }
+    /// What aapt2 calls a resource file, so that its output does not say where the project is.
+    pub fn resource_name(&self, p: &Path) -> Option<String> {
+        self.portable(&p.to_string_lossy())
+    }
+    /// Turns the names of [`Engine::portable`] in a message back into files that somebody can open.
+    pub fn local(&self, mut text: String) -> String {
+        for (p, name) in self.places() {
+            text = text.replace(&format!("{name}/"), &format!("{p}/"));
+        }
+        text
+    }
+
+    /// An action of Kiln itself or of a program that Kiln starts. `None`: the cache is off.
+    pub fn action(&self, kind: &'static str) -> Option<Key> {
+        self.actions.settings().on.then_some(())?;
+        let mut k = Key { kind, hash: Sha256::new() };
+        k.add(SCHEMA, [kind, &self.actions.program, std::env::consts::OS, std::env::consts::ARCH]);
+        Some(k)
+    }
+    /// An action of the compilers, which also depend on the JDK they run in and whose classes they may see.
+    pub fn jvm_action(&self, kind: &'static str) -> Option<Key> {
+        let mut k = self.action(kind)?;
+        let jdk = self.actions.jdk.get_or_init(|| {
+            let parts = ["release", "lib/modules"].map(|f| self.hashes.of(&self.java.join(f)));
+            let [Ok(a), Ok(b)] = parts else { return None };
+            Some(format!("{} {}", a.to_hex(), b.to_hex()))
+        });
+        k.add("java", [jdk.as_deref()?, &std::env::var("KILN_JAVA_OPTIONS").unwrap_or_default()]);
+        Some(k)
+    }
+    /// Files in the order in which the compiler gets them, with the hash of each. `None`: one lies outside the project.
+    pub fn add_files<'a>(&self, k: &mut Key, name: &str, l: impl IntoIterator<Item = (&'a str, &'a str)>) -> Option<()> {
+        let mut all = vec![];
+        for (path, hash) in l {
+            all.extend([self.portable(path)?, hash.to_string()]);
+        }
+        k.add(name, all);
+        Some(())
+    }
+
+    /// Puts what an earlier execution wrote into `outs` below `at`. False: the step has to run.
+    pub fn recall(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str]) -> Res<bool> {
+        let Some(out) = a.and_then(|a| self.actions.find(step, a, &|n| self.note(n))) else { return Ok(false) };
+        let mine = |p: &str| outs.iter().any(|o| p.strip_prefix(o).is_some_and(|r| r.is_empty() || r.starts_with('/')));
+        if !out.files.iter().map(|f| &f.0).chain(&out.dirs).all(|p| mine(p)) {
+            return Ok(false);
+        }
+        for o in outs {
+            remove(&at.join(o))?;
+        }
+        let write = || -> Res {
+            for d in &out.dirs {
+                fs::create_dir_all(at.join(d)).map_err(err(at))?;
+            }
+            for (p, data) in &out.files {
+                let to = at.join(p);
+                let made = if p == NAMES { rename(data, |n| Some(self.local(n.into()))) } else { None };
+                fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
+                fs::write(&to, made.as_deref().unwrap_or(data)).map_err(err(&to))?;
+            }
+            Ok(())
+        };
+        if let Err(e) = write() {
+            self.note(format!("cannot restore {step} from the action cache: {e}"));
+            for o in outs {
+                remove(&at.join(o))?;
+            }
+            return Ok(false);
+        }
+        self.notes.lock().unwrap().extend(out.notes.into_iter().map(|n| self.local(n)));
+        Ok(true)
+    }
+    /// Keeps what a complete, successful execution left. `inputs`: files that somebody may have changed meanwhile, in
+    /// which case the result may belong to neither the old nor the new content.
+    pub fn keep<'a>(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str], inputs: impl IntoIterator<Item = &'a Path>, notes: impl IntoIterator<Item = String>) {
+        let Some(a) = a else { return };
+        let read = || -> Option<Output> {
+            let mut out = Output::default();
+            for o in outs {
+                let p = at.join(o);
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
+                let list = if m.is_dir() {
+                    out.dirs.push(o.to_string());
+                    files::list_all(&p)
+                } else {
+                    vec![p]
+                };
+                for f in list {
+                    fs::symlink_metadata(&f).ok()?.is_file().then_some(())?;
+                    let name = f.strip_prefix(at).ok()?.to_str()?.to_string();
+                    let mut data = fs::read(&f).ok()?;
+                    if name == NAMES {
+                        data = rename(&data, |n| self.portable(n))?;
+                    }
+                    plain(&name).then_some(())?;
+                    out.files.push((name, data));
+                }
+            }
+            out.notes.extend(notes.into_iter().map(|n| self.anywhere(&n)));
+            Some(out)
+        };
+        let Some(out) = read() else { return };
+        if inputs.into_iter().all(|p| self.hashes.still(p)) {
+            self.actions.save(step, a, &out, &|n| self.note(n));
+        }
+    }
+    /// The same for a result that never was a file. True if it was found.
+    pub fn cached(&self, step: &str, a: &Action, run: impl FnOnce() -> Res<Output>, good: impl Fn(&Output) -> bool) -> Res<(Output, bool)> {
+        if let Some(o) = self.actions.find(step, a, &|n| self.note(n)).filter(good) {
+            return Ok((o, true));
+        }
+        let o = run()?;
+        self.actions.save(step, a, &o, &|n| self.note(n));
+        Ok((o, false))
+    }
+    pub fn finish_actions(&self) {
+        self.actions.finish(self.threads, &|n| self.note(n));
+    }
+}
+
+// --- the command
+
+/// A flag of `kiln cache gc` in bytes.
+fn limit(bytes: Option<&String>, mb: Option<&String>) -> Res<Option<u64>> {
+    let n = |f: &str, v: &String| v.parse::<u64>().map_err(|_| format!("--{f} needs a whole number"));
+    match (bytes, mb) {
+        (Some(_), Some(_)) => Err("choose either --max-bytes or --max-mb".into()),
+        (Some(b), None) => n("max-bytes", b).map(Some),
+        (None, Some(m)) => n("max-mb", m)?.checked_mul(1 << 20).ok_or("--max-mb is too large".into()).map(Some),
+        (None, None) => max_bytes(),
+    }
+}
+fn megabytes(n: u64) -> String {
+    format!("{:.1} MB", n as f64 / 1e6)
+}
+pub fn status(json: bool, out: &Out) -> Res {
+    let cas = Cas::new(&files::Store::open().dir);
+    let scan = cas.scan();
+    let max = max_bytes()?;
+    let mut kinds: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for e in &scan.entries {
+        let k = kinds.entry(&e.head.kind).or_default();
+        k.0 += 1;
+        k.1 += e.size + e.head.size;
+    }
+    let seconds = |e: Option<&Entry>| e.and_then(|e| e.used.duration_since(SystemTime::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    // Only says what is set. A look at a cache is no reason to ask a server.
+    let remote = Remote::open()?;
+    let host = remote.as_ref().and_then(|r| r.url.parse::<Uri>().ok()).and_then(|u| u.host().map(String::from));
+    if json {
+        out('o', &format!("{:#}", serde_json::json!({
+            "ok": true, "directory": cas.dir, "entries": scan.entries.len(), "blobs": scan.blobs.len(), "bytes": scan.bytes(),
+            "unreferencedBytes": scan.rest.iter().map(|r| r.1).sum::<u64>(), "maxBytes": max,
+            "kinds": kinds.iter().map(|(k, (n, b))| (k.to_string(), serde_json::json!({ "entries": n, "bytes": b }))).collect::<serde_json::Map<_, _>>(),
+            "oldestUse": seconds(scan.entries.first()), "newestUse": seconds(scan.entries.last()),
+            "remote": remote.as_ref().map(|r| serde_json::json!({ "host": host, "write": r.write, "authenticated": r.auth.is_some() })),
+        })));
+        return Ok(());
+    }
+    let most = max.map_or("no limit".into(), |m| format!("at most {}", megabytes(m)));
+    out('o', &format!("{}: {} entries, {} ({most})", cas.dir.display(), scan.entries.len(), megabytes(scan.bytes())));
+    for (k, (n, b)) in kinds {
+        out('o', &format!("  {k:10} {n:6} entries  {}", megabytes(b)));
+    }
+    if let Some(r) = remote {
+        out('o', &format!("remote: {}, {}", host.unwrap_or_default(), if r.write { "read and write" } else { "read only" }));
+    }
+    Ok(())
+}
+pub fn gc(bytes: Option<&String>, mb: Option<&String>, json: bool, out: &Out) -> Res {
+    let max = limit(bytes, mb)?;
+    let t = Cas::new(&files::Store::open().dir).trim(max)?;
+    if json {
+        out('o', &format!("{:#}", serde_json::json!({
+            "ok": true, "maxBytes": max, "beforeBytes": t.before, "bytes": t.after, "freedBytes": t.before - t.after, "evicted": t.evicted, "entries": t.entries,
+        })));
+    } else {
+        out('o', &format!("removed {} entries, {}; {} entries, {} are left", t.evicted, megabytes(t.before - t.after), t.entries, megabytes(t.after)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cas() -> Cas {
+        Cas::new(&std::env::temp_dir().join(format!("kiln-cache-{}", unique())))
+    }
+    fn action(n: u8) -> Action {
+        Action { kind: "test2", key: digest(&[n]) }
+    }
+    fn output(text: &str) -> Output {
+        Output { files: vec![("a/b".into(), text.into()), ("a/c".into(), vec![])], dirs: vec!["a".into()], notes: vec!["w".into()] }
+    }
+    fn put(c: &Cas, n: u8, o: &Output) {
+        let (m, b) = encode(&action(n), o).unwrap();
+        c.put(&action(n).key, &m, &digest(&b), &b).unwrap();
+    }
+    fn used(c: &Cas, n: u8, seconds: u64) {
+        let f = fs::File::options().write(true).open(c.manifest(&action(n).key)).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+    }
+
+    #[test]
+    fn keys_do_not_run_together() {
+        let k = |l: &[(&str, &[&str])]| {
+            let mut k = Key { kind: "test2", hash: Sha256::new() };
+            l.iter().for_each(|(n, v)| k.add(n, *v));
+            k.done().key
+        };
+        let all = [k(&[("a", &["b", "c"])]), k(&[("a", &["bc"])]), k(&[("a", &["b"]), ("c", &[])]), k(&[("a", &["c", "b"])])];
+        assert_eq!(all.iter().collect::<BTreeSet<_>>().len(), 4);
+        assert_eq!(all[0], k(&[("a", &["b", "c"])]));
+    }
+
+    #[test]
+    fn returns_what_was_put_and_removes_what_is_damaged() {
+        let c = cas();
+        let key = action(1).key;
+        assert!(matches!(c.get(&key), Found::Miss));
+        let blob = c.blob(&digest(b"text"));
+        let damage: [&dyn Fn(); 5] = [
+            &|| fs::write(&blob, b"tex!").unwrap(),
+            &|| fs::write(&blob, b"").unwrap(),
+            &|| fs::remove_file(&blob).unwrap(),
+            &|| fs::write(c.manifest(&key), b"").unwrap(),
+            // One letter in a path: still a good manifest but for its checksum.
+            &|| { let f = c.manifest(&key); let t = fs::read_to_string(&f).unwrap(); fs::write(&f, t.replace("a/b", "a/x")).unwrap() },
+        ];
+        for d in damage {
+            put(&c, 1, &output("text"));
+            assert!(matches!(c.get(&key), Found::Hit(o) if o == output("text")));
+            d();
+            assert!(matches!(c.get(&key), Found::Damaged));
+            assert!(matches!(c.get(&key), Found::Miss) && !c.manifest(&key).exists());
+        }
+        // A good entry under the wrong key.
+        put(&c, 1, &output("text"));
+        fs::create_dir_all(c.manifest(&action(2).key).parent().unwrap()).unwrap();
+        fs::copy(c.manifest(&key), c.manifest(&action(2).key)).unwrap();
+        assert!(matches!(c.get(&action(2).key), Found::Damaged));
+        remove(&c.dir).unwrap();
+    }
+
+    #[test]
+    fn a_manifest_cannot_leave_its_folder() {
+        for p in ["../x", "/x", "a/../x", "a//b", "./a", "", "a\0", "a/"] {
+            let (m, _) = encode(&action(1), &Output { files: vec![(p.into(), vec![])], ..Default::default() }).unwrap();
+            assert!(decode(&m, &action(1).key).is_none(), "{p:?}");
+            let (m, _) = encode(&action(1), &Output { dirs: vec![p.into()], ..Default::default() }).unwrap();
+            assert!(decode(&m, &action(1).key).is_none(), "{p:?}");
+        }
+        let twice = Output { files: vec![("a".into(), vec![]), ("a".into(), vec![])], ..Default::default() };
+        assert!(decode(&encode(&action(1), &twice).unwrap().0, &action(1).key).is_none());
+    }
+
+    #[test]
+    fn the_least_recently_used_goes_first() {
+        let c = cas();
+        assert_eq!(c.trim(Some(0)).unwrap(), Trimmed::default());
+        // 1 and 3 have the same bytes.
+        for (n, t) in [(1, "same"), (2, "other"), (3, "same")] {
+            put(&c, n, &output(t));
+        }
+        for (n, s) in [(1, 30), (2, 10), (3, 20)] {
+            used(&c, n, s);
+        }
+        c.write(&c.dir.join("cas/00/orphan"), b"123").unwrap();
+        c.write(&c.dir.join("tmp/left"), b"4").unwrap();
+        let all = c.trim(None).unwrap();
+        assert_eq!((all.evicted, all.entries, all.before - all.after), (0, 3, 4));
+        let one = c.trim(Some(all.after - 1)).unwrap();
+        assert_eq!((one.evicted, one.entries), (1, 2));
+        assert!(matches!(c.get(&action(2).key), Found::Miss));
+        used(&c, 1, 30);
+        used(&c, 3, 20);
+        c.trim(Some(one.after - 1)).unwrap();
+        // The bytes stay as long as one entry needs them.
+        assert!(matches!(c.get(&action(3).key), Found::Miss) && matches!(c.get(&action(1).key), Found::Hit(_)));
+        assert_eq!(c.trim(Some(0)).unwrap().after, 0);
+        assert_eq!(c.scan().bytes(), 0);
+        remove(&c.dir).unwrap();
+    }
+
+    #[test]
+    fn a_use_makes_an_entry_young() {
+        let c = cas();
+        put(&c, 1, &output("1"));
+        put(&c, 2, &output("2"));
+        used(&c, 1, 10);
+        used(&c, 2, 20);
+        c.get(&action(1).key);
+        assert_eq!(c.scan().entries.last().unwrap().key, action(1).key);
+        remove(&c.dir).unwrap();
+    }
+
+    #[test]
+    fn two_results_for_one_input_are_not_kept() {
+        let c = cas();
+        let a = Actions::new(c.dir.parent().unwrap(), String::new());
+        let said = std::cell::RefCell::new(vec![]);
+        let note = |n: String| said.borrow_mut().push(n);
+        a.save("s", &action(1), &output("1"), &note);
+        a.save("s", &action(1), &output("1"), &note);
+        assert!(said.borrow().is_empty() && matches!(a.cas.get(&action(1).key), Found::Hit(_)));
+        a.save("s", &action(1), &output("2"), &note);
+        assert!(said.borrow()[0].contains("two different results") && matches!(a.cas.get(&action(1).key), Found::Miss));
+        remove(c.dir.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn addresses() {
+        assert_eq!(address("https://cache.example/kiln/").unwrap(), "https://cache.example/kiln");
+        assert_eq!(address("http://localhost:80/a").unwrap(), "http://127.0.0.1:80/a");
+        assert_eq!(address("http://127.0.0.1:80").unwrap(), "http://127.0.0.1:80");
+        assert!(address("http://cache.example").unwrap_err().contains("must use https"));
+        for bad in ["https://user:hunter2@h", "https://h?hunter2", "https://h#hunter2", "ftp://hunter2", "hunter2", "https://", "http://localhost.hunter2", "https://h:hunter2"] {
+            let e = address(bad).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+        }
+    }
+
+    #[test]
+    fn names_move_with_the_project() {
+        let mut b = vec![0, 4];
+        b.extend(b"/p/a");
+        b.extend(1i32.to_be_bytes());
+        b.extend(7u64.to_be_bytes());
+        b.extend([0, 4]);
+        b.extend(b"/p/b");
+        b.extend((-1i32).to_be_bytes());
+        let there = rename(&b, |n| Some(n.replace("/p/", "root:/"))).unwrap();
+        assert_ne!(there, b);
+        assert_eq!(rename(&there, |n| Some(n.replace("root:/", "/p/"))).unwrap(), b);
+        assert!(rename(&b[..b.len() - 1], |n| Some(n.into())).is_none());
+    }
+}

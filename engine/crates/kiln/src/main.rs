@@ -1,5 +1,6 @@
 mod bsp;
 mod build;
+mod cache;
 mod cmake;
 mod compile;
 mod databinding;
@@ -90,9 +91,14 @@ kiln import [--variant NAME] [--accept-gaps]
       compare everything with what Gradle does. Changes nothing of Gradle's. Fails when Kiln would build something else;
       with --accept-gaps it writes the differences into kiln.lock instead, and every build names them.
       --model FILE takes what an earlier run saw, such as .kiln/gradle.json, and does not start Gradle
+kiln cache status [--json]  what the action cache holds, and how much room it takes
+kiln cache gc [--max-bytes N | --max-mb N] [--json]
+      remove what was not used for the longest time until the rest fits (default: KILN_CACHE_MAX_BYTES, which also
+      makes every build do this). KILN_CACHE=off turns the cache off. KILN_REMOTE_CACHE_URL shares it: see engine/CACHE.md
 kiln stop                   end the process that keeps the compilers warm";
 
 fn main() -> ExitCode {
+    cache::take_secrets();
     let a: Vec<String> = std::env::args().skip(1).collect(); let out: Out = Arc::new(|k, t| if k == 'e' { eprintln!("{t}") } else { println!("{t}") });
     let here = |out: &Out| match run(&a, &mut None, out) { Ok(()) => 0, Err(e) => { if !e.is_empty() { out('e', &e); } 1 } };
     let code = match a.first().map(String::as_str) {
@@ -120,7 +126,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("gradle") && plain != ["check"] { return Err("--gradle is for kiln check".into()); }
     if opt.contains_key("model") && plain != ["check"] && plain != ["import"] { return Err("--model is for kiln check or import".into()); }
     if opt.contains_key("gradle") && opt.contains_key("model") { return Err("choose either --gradle or --model".into()); }
@@ -132,6 +138,9 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         if opt.contains_key(o) && !publishing { return Err(format!("--{o} is for kiln publish")); }
     }
     if opt.contains_key("output") && plain != ["bsp", "install"] { return Err("--output is for kiln bsp install".into()); }
+    for o in ["max-bytes", "max-mb"] {
+        if opt.contains_key(o) && plain != ["cache", "gc"] { return Err(format!("--{o} is for kiln cache gc")); }
+    }
     let instrument = plain.first() == Some(&"device-test");
     if opt.contains_key("orchestrator") && !instrument { return Err("--orchestrator is for device-test".into()); }
     if !helpers.is_empty() && (!instrument || opt.contains_key("assemble-only")) {
@@ -156,6 +165,8 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     };
     match plain[..] {
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
+        ["cache", "status"] => cache::status(how.json, out),
+        ["cache", "gc"] => cache::gc(opt.get("max-bytes"), opt.get("max-mb"), how.json, out),
         ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
         ["publish", ref m @ ..] if m.len() < 2 => {
             let args = publish::PublishArgs {

@@ -180,6 +180,7 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 | [`kiln bsp install`](BSP.md) | Writes `.bsp/kiln.json`, by which editors find `kiln bsp`, a Build Server Protocol server |
 | [`kiln publish :core:data`](PUBLISHING.md) | Publish a JAR or AAR, POM and checksums to a local directory or an authenticated Maven repository |
 | [`kiln why :core:data`](WHY.md) | Explain which steps ran or were skipped in the last build and show Kotlin lookup evidence when available |
+| [`kiln cache status`, `kiln cache gc`](CACHE.md) | Show and trim the results of earlier steps. An HTTP server can share them |
 | `kiln show :app` | Every value in effect and the line it comes from |
 | `kiln edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
 | `kiln check` | Check build files. A full comparison of Gradle and Kiln outputs remains planned. |
@@ -195,7 +196,7 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 5. **No dex merging in debug builds.** Android 7 and later load many dex files, so a library is converted once and put in the app as it is.
 6. **Longest chain first**, with a limit on memory as well as on cores.
 
-A cache of finished work comes last, and only for what can never change for a given input: the dex of a library, L8, global synthetics.
+A cache of finished work comes last: the dex of a library, L8, global synthetics, and the [results of complete steps](CACHE.md), which another checkout or machine can restore.
 
 What Kiln cannot remove is the Kotlin compiler's own work.
 
