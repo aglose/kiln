@@ -4,47 +4,6 @@ use kiln_android::{generated, symbols::Table, viewbinding};
 use kiln_xdl::project::{upper, Metro, Constant, ConstantValue, GitField, Module, ModuleKind, Project, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, time::Instant};
 
-const PARALLEL_BACKEND: &str = "-Xbackend-threads=2";
-
-/// Only for Kiln's automatic, whole-module code generation. On a compiler
-/// internal error try once in serial from an empty tree. A source diagnostic
-/// must reach the caller immediately, and user-supplied flags stay untouched.
-fn parallel_compile<T>(mut q: Msg, at: &Path, mut call: impl FnMut(Msg) -> Res<T>) -> Res<(T, bool)> {
-    match call(q.clone()) {
-        Err(error) if error.lines().any(|line| line == "Kotlin: COMPILER_INTERNAL_ERROR") => {
-            remove(&at.join("kotlin"))?;
-            remove(&at.join("names"))?;
-            q.0.retain(|(key, value)| key != "arg" || value != PARALLEL_BACKEND);
-            call(q).map(|a| (a, true)).map_err(|retry| format!("{error}\nSerial Kotlin retry failed\n{retry}"))
-        }
-        result => result.map(|a| (a, false)),
-    }
-}
-
-#[test]
-fn only_retry_an_internal_backend_error_and_discard_partial_outputs() {
-    let at = std::env::temp_dir().join(crate::files::unique());
-    let q = Msg::step("kotlin").with("arg", "-Xmulti-platform").with("arg", PARALLEL_BACKEND);
-    let mut calls = 0;
-    let ((), retried) = parallel_compile(q.clone(), &at, |request| {
-        calls += 1;
-        if calls == 1 {
-            assert_eq!(request.list("arg").last(), Some(PARALLEL_BACKEND));
-            put(&at.join("kotlin/Broken.class"), b"incomplete")?;
-            put(&at.join("names"), b"incomplete")?;
-            return Err("compiler failure\nKotlin: COMPILER_INTERNAL_ERROR".into());
-        }
-        assert!(request.list("arg").eq(["-Xmulti-platform"]));
-        assert!(!at.join("kotlin").exists() && !at.join("names").exists());
-        Ok(())
-    }).unwrap();
-    assert!(retried && calls == 2);
-    let result = parallel_compile(q, &at, |_| { calls += 1; Err::<(), _>("unresolved reference".into()) });
-    assert_eq!(result.unwrap_err(), "unresolved reference");
-    assert_eq!(calls, 3);
-    remove(&at).unwrap();
-}
-
 /// Marker classes of Hilt. A change of one of them can add to the component or take away from it.
 const HILT: [&str; 3] = ["hilt_aggregated_deps/", "dagger/hilt/internal/aggregatedroot/", "dagger/hilt/internal/processedrootsentinel/"];
 
@@ -583,15 +542,9 @@ impl Engine {
         }
         // Only enable this module's plugins, with options in declaration order.
         let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
-        // Large Compose targets rebuild all fragments together. Split only
-        // JVM code generation, keeping one frontend and one plugin invocation.
-        // Include the option in the compiler key and respect single-thread builds.
-        if self.threads >= 2 && !preload.is_empty()
-            && self.p.kotlin_version == "2.5.0" && m.features.compose.is_some() && self.standard_kmp(m)
-            && sources.iter().filter(|f| f.extension().is_some_and(|e| e == "kt")).nth(63).is_some()
-            && !po.iter().any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination=")) {
-            a.push(PARALLEL_BACKEND.into());
-        }
+        // Leave backend threading to the project. With Kotlin 2.5.0 and
+        // cross-file inline composables, -Xbackend-threads=2 can report success
+        // yet emit a file facade with no methods (see kmp_shared.py).
         let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).chain(&sums).cloned().chain([self.tool_sum("kotlin")]));
         q = q.with("step", step);
         for (key, values) in [("plugin", own), ("plugin-option", po), ("arg", a)] {
@@ -908,7 +861,7 @@ impl Engine {
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && (app || kmp)
             && !q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
-        let mut key = if remember {
+        let key = if remember {
             let request = crate::kotlin_history::key(&r, &q);
             // For IC the ordered snapshot paths already identify the jars.
             // A full compile still needs their bytes in the undo key.
@@ -936,18 +889,10 @@ impl Engine {
         } else if cached {
             why = crate::cache::RESTORED.into();
         } else {
-            let e = if kmp && !incremental && q.list("arg").any(|arg| arg == PARALLEL_BACKEND) {
-                parallel_compile(q, &at, |request| self.call(request))
-            } else { self.call(q).map(|a| (a, false)) };
+            let e = self.call(q);
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
-            let (a, retried) = e.map_err(|error| self.compile_error(m, error))?;
-            if retried {
-                self.notes.lock().unwrap().insert(format!("{step} succeeded in serial after a parallel Kotlin compiler error"));
-                // Do not publish a serial retry under a parallel cache key.
-                key = None;
-            } else {
-                self.keep(&step, action.as_ref(), &at, &["kotlin", "names"], src.iter().chain(&c.jars).map(PathBuf::as_path), a.notes.into_iter().map(|n| n.text));
-            }
+            let a = e.map_err(|error| self.compile_error(m, error))?;
+            self.keep(&step, action.as_ref(), &at, &["kotlin", "names"], src.iter().chain(&c.jars).map(PathBuf::as_path), a.notes.into_iter().map(|n| n.text));
         }
         self.new_names(&m.path);
         let tools = self.kotlin_tools()?;
