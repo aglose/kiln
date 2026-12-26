@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """End-to-end verification of library-only projects, root-module projects, and deterministic `kiln publish`."""
 import argparse
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
 import json
 import os
@@ -8,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+from threading import Thread
 import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
@@ -23,6 +26,8 @@ def default_kiln_bin():
 
 def make_env(extra=None):
     env = dict(os.environ)
+    for key in ("KILN_PUBLISH_USER", "KILN_PUBLISH_PASSWORD", "KILN_PUBLISH_TOKEN"):
+        env.pop(key, None)
     if not env.get("ANDROID_HOME") and not env.get("ANDROID_SDK_ROOT"):
         for candidate in (Path.home() / "Library/Android/sdk", Path.home() / "Android/Sdk"):
             if candidate.is_dir():
@@ -73,6 +78,97 @@ def verify_maven_sidecars(artifact_path, pom_path):
         md5_file = Path(f"{p}.md5")
         assert sha_file.read_text(encoding="utf-8").strip() == sha256(p), p
         assert md5_file.read_text(encoding="utf-8").strip() == md5(p), p
+
+
+def check_remote_publish(bin_path, proj, m2_repo):
+    """Only loopback receives PUTs. Compare all six files for each packaging with local publication."""
+    basic = {"KILN_PUBLISH_USER": "mock-user", "KILN_PUBLISH_PASSWORD": "mock:password"}
+    token = {"KILN_PUBLISH_TOKEN": "mock-bearer-token"}
+    encoded = base64.b64encode(b"mock-user:mock:password").decode()
+    requests = []
+
+    class Maven(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_PUT(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            requests.append((self.path, self.headers.get("Authorization"), body))
+            # Make accidental forwarding or reflection visible even on the same origin.
+            if self.path.startswith("/redirect/"):
+                self.send_response(307)
+                self.send_header("Location", "/other/mock-bearer-token")
+            elif self.path.startswith("/deny/"):
+                self.send_response(401, "mock:password")
+            elif self.path.startswith("/conflict/") and self.path.endswith(".sha256"):
+                self.send_response(409)
+            else:
+                self.send_response(201 if self.path.endswith((".aar", ".jar")) else 204)
+            self.end_headers()
+            if self.path.startswith("/deny/"):
+                self.wfile.write(b"mock:password")
+
+        def do_GET(self):
+            requests.append((self.path, self.headers.get("Authorization"), b""))
+            self.send_error(405)
+
+    def publish(path, credentials, *args, error=None, module=":core"):
+        requests.clear()
+        cmd = [bin_path, "publish", module, "--repo", origin + path, "--locked", "--json", *args]
+        # Even a configured HTTP proxy must not receive the local test credentials.
+        env = make_env(dict(credentials, CI="", KILN_LOG_REQUESTS="1", HTTP_PROXY=origin + "/proxy",
+                            http_proxy=origin + "/proxy", NO_PROXY="", no_proxy=""))
+        result = subprocess.run(cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
+        for secret in (*basic.values(), *token.values(), encoded):
+            assert secret not in result.stdout + result.stderr, "publishing credentials in output"
+        report = json.loads(result.stdout)
+        assert (result.returncode == 0) == report["ok"] == (error is None), report
+        if error is not None:
+            assert error in result.stdout, report
+        return report
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Maven) as server:
+        origin = f"http://127.0.0.1:{server.server_port}"
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for credentials, extra, reason in [
+                (token, ["--offline"], "--offline"),
+                ({}, [], "KILN_PUBLISH_TOKEN"),
+                ({"KILN_PUBLISH_USER": "mock-user"}, [], "KILN_PUBLISH_PASSWORD"),
+                ({**basic, **token}, [], "KILN_PUBLISH_TOKEN"),
+                ({"KILN_PUBLISH_TOKEN": "mock-bearer-token\ninjected"}, [], "single-line"),
+            ]:
+                publish("/repo", credentials, *extra, error=reason)
+                assert not requests
+
+            for module, artifact, packaging, credentials, expected, flags in [
+                (":core", "core-jvm", "jar", basic, "Basic " + encoded, []),
+                (":ui", "ui-android", "aar", token, "Bearer mock-bearer-token",
+                 ["--group", "com.example.kilnpub", "--artifact", "ui-android", "--version", "1.0.0"]),
+            ]:
+                report = publish("/repo/releases/", credentials, *flags, module=module)
+                base = f"/repo/releases/com/example/kilnpub/{artifact}/1.0.0/{artifact}-1.0.0"
+                assert report["repo"] == origin + "/repo/releases"
+                assert report["file"] == origin + base + "." + packaging
+                assert report["pom"] == origin + base + ".pom"
+                assert len(requests) == 6 and all(auth == expected for _, auth, _ in requests)
+                actual = {path: body for path, _, body in requests}
+                for ext in (packaging, "pom"):
+                    for suffix in ("", ".sha256", ".md5"):
+                        path = base + "." + ext + suffix
+                        assert actual[path] == (m2_repo / path[len("/repo/releases/"):]).read_bytes(), path
+
+            publish("/redirect", token, error="HTTP 307")
+            assert len(requests) == 1
+            publish("/deny", basic, error="HTTP 401")
+            assert len(requests) == 1
+            publish("/conflict", token, error="HTTP 409")
+            assert len(requests) == 2 and requests[-1][0].endswith(".jar.sha256")
+        finally:
+            server.shutdown()
+            thread.join()
+    print("  [ok] loopback Maven PUT: Basic, Bearer, JAR/AAR parity, offline, redaction, redirects and errors")
 
 
 def check_library_only_and_publish(bin_path, m2_repo, tmp_dir):
@@ -195,11 +291,7 @@ class UiBannerTest {
     tested = kiln(bin_path, proj, "test", "--once")
     assert tested["passed"] == 2 and tested["failed"] == 0, tested
 
-    # 6. `kiln publish` refuses remote repos
-    remote_err = kiln(bin_path, proj, "publish", ":core", "--repo", "https://maven.example/repo", "--once", ok=False)
-    assert "remote repository" in json.dumps(remote_err), remote_err
-
-    # 7. Publish JVM library (via XDL `publishing` block) and Android library (via CLI flags)
+    # 6. Publish JVM library (via XDL `publishing` block) and Android library (via CLI flags)
     pub_core = kiln(bin_path, proj, "publish", ":core", "--repo", str(m2_repo), "--once", "--locked", "--offline")
     assert pub_core["packaging"] == "jar"
     assert (pub_core["group"], pub_core["artifact"], pub_core["version"]) == ("com.example.kilnpub", "core-jvm", "1.0.0")
@@ -252,6 +344,9 @@ class UiBannerTest {
         for d in ui_tree.findall("m:dependencies/m:dependency", namespaces=ns)
     }
     assert deps[("com.example.kilnpub", "core-jvm")] == ("1.0.0", "compile"), deps
+
+    # 7. Upload to a private loopback endpoint and compare with the local publication.
+    check_remote_publish(bin_path, proj, m2_repo)
 
     # 8. Byte-for-byte reproducibility from a clean KILN_OUT into a second repo
     m2_repo_2 = tmp_dir / "m2-clean"
@@ -581,7 +676,7 @@ def main():
         check_library_only_and_publish(args.kiln, m2, tmp)
         check_root_projects(args.kiln, m2, tmp)
         check_consumer_project(args.kiln, m2, tmp)
-    print("All library-only, root-module, and local Maven publishing checks passed.")
+    print("All library-only, root-module, and Maven publishing checks passed.")
 
 
 if __name__ == "__main__":

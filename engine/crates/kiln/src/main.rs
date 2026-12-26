@@ -42,9 +42,10 @@ kiln build [MODULE | --module MODULE] [--variant NAME] [--bundle] [--steps] [--j
       When the dependencies changed, Kiln finds the libraries and writes kiln.lock; with --locked, for CI, it refuses instead.
       --offline uses only what is on this machine.
       KILN_STRICT_IMPORT=1 makes build, test, run, device-test, lint and publish reject stale imports and recorded gaps.
-kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--artifact ARTIFACT] [--version VERSION] [--repo DIR] [--steps] [--json] [--once] [--offline] [--locked]
-      package a JVM (.jar) or Android (.aar) library with POM, .sha256 and .md5 into a local Maven repository
-      (defaults to ~/.m2/repository; coordinates may also be set via XDL `publishing { group; artifact; version }`)
+kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--artifact ARTIFACT] [--version VERSION] [--repo DIR|URL] [--steps] [--json] [--once] [--offline] [--locked]
+      publish a JVM (.jar) or Android (.aar) library with POM, .sha256 and .md5 to Maven (default ~/.m2/repository).
+      Set coordinates in XDL `publishing { group; artifact; version }` or on the command line.
+      For HTTPS PUT, set KILN_PUBLISH_USER and KILN_PUBLISH_PASSWORD or KILN_PUBLISH_TOKEN in the environment.
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       check the application's sources with Android SDK lint. --vital checks only fatal issues
       KILN_CMDLINE_TOOLS selects an installed SDK command-line tools version for lint (default: latest)
@@ -81,6 +82,8 @@ fn main() -> ExitCode {
     let a: Vec<String> = std::env::args().skip(1).collect(); let out: Out = Arc::new(|k, t| if k == 'e' { eprintln!("{t}") } else { println!("{t}") });
     let here = |out: &Out| match run(&a, &mut None, out) { Ok(()) => 0, Err(e) => { if !e.is_empty() { out('e', &e); } 1 } };
     let code = match a.first().map(String::as_str) {
+        // Keep remote publishing credentials out of the long-lived build server.
+        Some("publish") if a.windows(2).any(|w| w[0] == "--repo" && publish::is_remote(&w[1])) => here(&out),
         Some(c @ ("build" | "run" | "test" | "publish" | "stop")) if !a.iter().any(|x| x == "--once") && (c == "stop" || std::env::var_os("CI").is_none_or(|v| v.is_empty())) => match root().and_then(|r| server::ask(&r, &a, c != "stop")) { Ok(Some(c)) => c, Ok(None) if c == "stop" => 0, Ok(None) => here(&out), Err(e) => { eprintln!("{e}"); 1 } },
         Some("serve") => match root().and_then(|r| server::serve(&r, |a, e, out| match run(a, e, out) { Ok(()) => 0, Err(x) => { if !x.is_empty() { out('e', &x); } 1 } })) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } },
         _ => here(&out),
