@@ -87,7 +87,7 @@ pub struct Engine {
     maker: String, /// The application being built.
     pub app: String, pub actions: crate::cache::Actions, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
-    app_shapes: Mutex<HashMap<blake3::Hash, String>>,
+    shapes: Mutex<ShapeCache>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason, and warnings.
     pub skipped: Mutex<BTreeMap<String, String>>,
@@ -136,7 +136,7 @@ impl Engine {
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, app: app.into(), actions, worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, app: app.into(), actions, worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -156,7 +156,7 @@ impl Engine {
         self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
-        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; self.app_shapes.get_mut().unwrap().clear(); *self.kotlin_history.get_mut().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
+        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; *self.shapes.get_mut().unwrap() = Default::default(); *self.kotlin_history.get_mut().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
         Ok(())
     }
 
@@ -344,24 +344,26 @@ impl Engine {
         if let Some(v) = self.ver(out).filter(|v| v.all == all && Path::new(&v.snap).is_file() && self.dir.join("classes").join(&v.classes).is_file()) { return Ok(Some(v)); }
         let mut text = String::new();
         if path.is_dir() {
-            // A single source edit can leave thousands of Metro classes intact.
-            // Reuse their descriptions only by complete byte hash, in the same
-            // path order. Kotlin still snapshots the whole folder independently.
-            let keep = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
-                && out.strip_suffix(" kotlin") == Some(&self.app);
-            let mut old = if keep { std::mem::take(&mut *self.app_shapes.lock().unwrap()) } else { HashMap::new() };
-            let mut next = HashMap::new();
+            // All shared targets compete for one slot. The full digest, not the
+            // module or path, decides whether a description can be reused.
+            let slot = out.strip_suffix(" kotlin").and_then(|module| {
+                if !crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) { return None; }
+                if module == self.app { return Some(ShapeSlot::App); }
+                self.p.module(module).filter(|m| !m.is_synthetic() && m.kotlin.kmp.is_some()).map(|_| ShapeSlot::Kmp)
+            });
+            let mut old = slot.map(|slot| self.shapes.lock().unwrap().take(slot)).unwrap_or_default();
+            let mut next = Descriptions::default();
             for (name, digest, file) in tree {
                 if !name.ends_with(".class") { continue; }
-                let line = if let Some(line) = old.remove(&digest) { line } else {
+                let line = if let Some(line) = old.lines.remove(&digest) { line.into_string() } else {
                     let bytes = fs::read(&file).map_err(err(&file))?;
-                    if keep && blake3::hash(&bytes) != digest { return Err(format!("{} changed while reading classes", file.display())); }
+                    if slot.is_some() && blake3::hash(&bytes) != digest { return Err(format!("{} changed while reading classes", file.display())); }
                     describe_class(&bytes)?
                 };
                 text.push_str(&line);
-                if keep && text.len() <= 16 << 20 { next.insert(digest, line); }
+                if let Some(slot) = slot { next.insert(slot, digest, line); }
             }
-            if keep { *self.app_shapes.lock().unwrap() = next; }
+            if let Some(slot) = slot { self.shapes.lock().unwrap().publish(slot, next); }
         } else {
             let a = android(Archive::open(path))?;
             for e in a.entries.iter().filter(|e| e.name.ends_with(".class")) {
@@ -438,6 +440,44 @@ impl Engine {
     }
 }
 
+const SHAPE_BUDGET: usize = 16 << 20;
+const KMP_SHAPE_BUDGET: usize = 2 << 20;
+
+#[derive(Clone, Copy)]
+enum ShapeSlot { App, Kmp }
+
+#[derive(Default)]
+struct Descriptions {
+    bytes: usize,
+    lines: HashMap<blake3::Hash, Box<str>>,
+}
+
+impl Descriptions {
+    fn insert(&mut self, slot: ShapeSlot, digest: blake3::Hash, line: String) {
+        let limit = match slot { ShapeSlot::App => SHAPE_BUDGET, ShapeSlot::Kmp => KMP_SHAPE_BUDGET };
+        // Include room for the digest, string and spare hash table capacity.
+        if self.bytes + line.len() + 128 > limit { return; }
+        self.bytes += line.len() + 128;
+        self.lines.insert(digest, line.into_boxed_str());
+    }
+}
+
+#[derive(Default)]
+struct ShapeCache { app: Descriptions, kmp: Descriptions }
+
+impl ShapeCache {
+    fn take(&mut self, slot: ShapeSlot) -> Descriptions {
+        std::mem::take(match slot { ShapeSlot::App => &mut self.app, ShapeSlot::Kmp => &mut self.kmp })
+    }
+
+    fn publish(&mut self, slot: ShapeSlot, next: Descriptions) {
+        match slot { ShapeSlot::App => self.app = next, ShapeSlot::Kmp => self.kmp = next }
+        // Concurrent indexes may finish in either order. Give the app priority
+        // and enforce the original budget when publishing under the lock.
+        if self.app.bytes + self.kmp.bytes > SHAPE_BUDGET { self.kmp = Descriptions::default(); }
+    }
+}
+
 fn describe_class(bytes: &[u8]) -> Res<String> {
     let r = shape::refs(bytes)?;
     let shape = shape::class(bytes)?.map_or("-".into(), |h| h.to_hex()[..16].to_string());
@@ -503,6 +543,40 @@ fn cgroup_memory(mut mb: u64, groups: &str, mounts: &str, read: impl Fn(&Path) -
 /// and other build processes, including on runners with a container limit.
 fn default_heap(modules: usize, memory_mb: u32) -> &'static str {
     if modules >= 200 && memory_mb >= 15 * 1024 { "6g" } else { "3g" }
+}
+
+#[test]
+fn shared_descriptions_reuse_only_exact_bytes_and_share_the_app_budget() {
+    use ShapeSlot::{App, Kmp};
+    let mut cache = ShapeCache::default();
+    let digest = blake3::hash(b"shared class");
+    let mut shared = Descriptions::default();
+    shared.insert(Kmp, digest, "original".into());
+    shared.insert(Kmp, blake3::hash(b"oversized"), "x".repeat(KMP_SHAPE_BUDGET));
+    assert_eq!(shared.lines.len(), 1);
+    cache.publish(Kmp, shared);
+    let mut app = Descriptions::default();
+    app.insert(App, digest, "original".into());
+    cache.publish(App, app);
+    let mut old = cache.take(Kmp);
+    assert!(old.lines.remove(&blake3::hash(b"edited class")).is_none());
+    assert_eq!(&*old.lines.remove(&digest).unwrap(), "original");
+    assert!(cache.app.lines.contains_key(&digest));
+
+    // A new shared library replaces the previous one. A large app can
+    // reclaim the whole budget, regardless of which index finishes first.
+    let other = blake3::hash(b"another library");
+    let mut shared = Descriptions::default();
+    shared.insert(Kmp, other, "other".into());
+    cache.publish(Kmp, shared);
+    assert!(!cache.kmp.lines.contains_key(&digest));
+    assert!(cache.kmp.lines.contains_key(&other));
+    cache.publish(App, Descriptions { bytes: SHAPE_BUDGET, ..Default::default() });
+    assert!(cache.kmp.lines.is_empty());
+    let mut shared = Descriptions::default();
+    shared.insert(Kmp, digest, "original".into());
+    cache.publish(Kmp, shared);
+    assert!(cache.kmp.lines.is_empty());
 }
 
 #[test]

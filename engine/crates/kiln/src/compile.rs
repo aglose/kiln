@@ -4,6 +4,47 @@ use kiln_android::{generated, symbols::Table, viewbinding};
 use kiln_xdl::project::{upper, Metro, Constant, ConstantValue, GitField, Module, ModuleKind, Project, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, time::Instant};
 
+const PARALLEL_BACKEND: &str = "-Xbackend-threads=2";
+
+/// Only for Kiln's automatic, whole-module code generation. On a compiler
+/// internal error try once in serial from an empty tree. A source diagnostic
+/// must reach the caller immediately, and user-supplied flags stay untouched.
+fn parallel_compile<T>(mut q: Msg, at: &Path, mut call: impl FnMut(Msg) -> Res<T>) -> Res<(T, bool)> {
+    match call(q.clone()) {
+        Err(error) if error.lines().any(|line| line == "Kotlin: COMPILER_INTERNAL_ERROR") => {
+            remove(&at.join("kotlin"))?;
+            remove(&at.join("names"))?;
+            q.0.retain(|(key, value)| key != "arg" || value != PARALLEL_BACKEND);
+            call(q).map(|a| (a, true)).map_err(|retry| format!("{error}\nSerial Kotlin retry failed\n{retry}"))
+        }
+        result => result.map(|a| (a, false)),
+    }
+}
+
+#[test]
+fn only_retry_an_internal_backend_error_and_discard_partial_outputs() {
+    let at = std::env::temp_dir().join(crate::files::unique());
+    let q = Msg::step("kotlin").with("arg", "-Xmulti-platform").with("arg", PARALLEL_BACKEND);
+    let mut calls = 0;
+    let ((), retried) = parallel_compile(q.clone(), &at, |request| {
+        calls += 1;
+        if calls == 1 {
+            assert_eq!(request.list("arg").last(), Some(PARALLEL_BACKEND));
+            put(&at.join("kotlin/Broken.class"), b"incomplete")?;
+            put(&at.join("names"), b"incomplete")?;
+            return Err("compiler failure\nKotlin: COMPILER_INTERNAL_ERROR".into());
+        }
+        assert!(request.list("arg").eq(["-Xmulti-platform"]));
+        assert!(!at.join("kotlin").exists() && !at.join("names").exists());
+        Ok(())
+    }).unwrap();
+    assert!(retried && calls == 2);
+    let result = parallel_compile(q, &at, |_| { calls += 1; Err::<(), _>("unresolved reference".into()) });
+    assert_eq!(result.unwrap_err(), "unresolved reference");
+    assert_eq!(calls, 3);
+    remove(&at).unwrap();
+}
+
 /// Marker classes of Hilt. A change of one of them can add to the component or take away from it.
 const HILT: [&str; 3] = ["hilt_aggregated_deps/", "dagger/hilt/internal/aggregatedroot/", "dagger/hilt/internal/processedrootsentinel/"];
 
@@ -514,7 +555,8 @@ impl Engine {
             a.push(format!("-Xfriend-paths={}", friends.join(",")));
         }
         if m.features.compose.is_some() { a.push("-Xallow-unstable-dependencies".into()); }
-        let mut q = self.kotlin_compiler(self.kotlin_preload(m, step))?;
+        let preload = self.kotlin_preload(m, step);
+        let mut q = self.kotlin_compiler(preload)?;
         let plugins = |t: &str| -> Res<Vec<String>> { Ok(self.tool(t)?.iter().map(|p| s(p)).collect()) }; let mut own = vec![]; let mut po = vec![];
         if let Some(x) = &m.features.compose { own.extend(plugins("compose")?); let p = "androidx.compose.compiler.plugins.kotlin:"; po.push(format!("{p}sourceInformation=true")); po.push(format!("{p}traceMarkersEnabled=true")); for f in &x.stability_files { let f = self.p.root.join(f); po.push(format!("{p}stabilityConfigurationPath={}", f.display()));}
             for (g, n) in [(&x.metrics, "metricsDestination"), (&x.reports, "reportsDestination")] { if self.p.outside.switch(g)? { po.push(format!("{p}{n}={}", at.join("compose").display())); } } }
@@ -541,6 +583,15 @@ impl Engine {
         }
         // Only enable this module's plugins, with options in declaration order.
         let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
+        // Large Compose targets rebuild all fragments together. Split only
+        // JVM code generation, keeping one frontend and one plugin invocation.
+        // Include the option in the compiler key and respect single-thread builds.
+        if self.threads >= 2 && !preload.is_empty()
+            && self.p.kotlin_version == "2.5.0" && m.features.compose.is_some() && self.standard_kmp(m)
+            && sources.iter().filter(|f| f.extension().is_some_and(|e| e == "kt")).nth(63).is_some()
+            && !po.iter().any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination=")) {
+            a.push(PARALLEL_BACKEND.into());
+        }
         let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).chain(&sums).cloned().chain([self.tool_sum("kotlin")]));
         q = q.with("step", step);
         for (key, values) in [("plugin", own), ("plugin-option", po), ("arg", a)] {
@@ -654,9 +705,20 @@ impl Engine {
         Ok(())
     }
 
-    /// Only let Kotlin reuse the IC graph for plain platform sources. Plugins
+    /// Production KMP libraries with known compiler inputs and plugins.
+    fn standard_kmp(&self, m: &Module) -> bool {
+        m.kotlin.kmp.is_some() && !m.is_synthetic()
+            && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary)
+            && m.steps.is_empty() && !self.has_ksp(m) && !self.has_kapt(m) && !self.has_apt(m)
+            && m.features.compiler_plugins.iter().all(|p| p.tests_only)
+            && m.features.metro.as_ref().is_none_or(|metro| metro.options.is_empty())
+            && m.kotlin.arguments.iter().all(|arg| matches!(arg.as_str(), "-Xexpect-actual-classes"
+                | "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"))
+    }
+
+    /// Only let Kotlin reuse the IC graph for plain Kotlin sources. Plugins
     /// and generators can inspect declarations outside Kotlin's lookup graph.
-    fn kmp_leaf_ic(&self, m: &Module) -> bool {
+    fn kmp_source_ic(&self, m: &Module) -> bool {
         let f = &m.features;
         self.p.kotlin_version == "2.5.0"
             && m.kotlin.kmp.as_ref().is_some_and(|k| matches!(k.target, "jvm" | "android"))
@@ -669,10 +731,19 @@ impl Engine {
 
     /// Fingerprint every source that must stay unchanged. An actual
     /// declaration disappearing matters just as much as a new one.
-    fn kmp_fixed_sources(&self, m: &Module, r: &Rec) -> Option<String> {
+    fn kmp_fixed_sources(&self, m: &Module, r: &Rec) -> Option<(String, &'static str)> {
         let target = m.kotlin.kmp.as_ref()?.target;
-        let leaf = self.p.root.join(&m.dir).join("src").join(format!("{target}Main")).join("kotlin");
-        let mut fixed = vec![];
+        let src = self.p.root.join(&m.dir).join("src");
+        let leaf = format!("{target}Main");
+        let common = src.join("commonMain/kotlin");
+        // Only the standard two-set invocation uses -Xcommon-sources alone.
+        // With even one platform source, a partial common compile can resolve
+        // a platform-only declaration from old classes that a clean build rejects.
+        let common_only = self.sets(m) == ["commonMain", leaf.as_str()]
+            && r.files.keys().all(|file| Path::new(file).starts_with(&common));
+        let editable = if common_only { common } else { src.join(leaf).join("kotlin") };
+        let kind = if common_only { "common-only" } else { "platform-only" };
+        let mut fixed: Vec<&str> = vec![kind];
         for (file, digest) in &r.files {
             if !file.ends_with(".kt") { return None; }
             let text = fs::read_to_string(file).ok()?;
@@ -680,11 +751,16 @@ impl Engine {
             // A local delegated interface can yield a different method order
             // when Kotlin sees a class file instead of its source.
             if text.contains("by") && !crate::shape::delegated_types(&text)?.is_empty() { return None; }
-            if !Path::new(file).starts_with(&leaf) || text.contains("actual") || text.contains("expect") {
-                fixed.extend([file, digest]);
+            // A JVM package override can put obsolete package parts in a
+            // different metadata bucket from the one Kotlin invalidates.
+            if text.contains("JvmPackageName") { return None; }
+            let paired = text.contains("actual") || text.contains("expect");
+            if common_only && paired { return None; }
+            if !Path::new(file).starts_with(&editable) || paired {
+                fixed.extend([file.as_str(), digest.as_str()]);
             }
         }
-        Some(hash(fixed))
+        Some((hash(fixed), kind))
     }
 
     /// A partial compile leaves unrelated classes and lookups in place. Check
@@ -757,17 +833,11 @@ impl Engine {
                 reason = Some(evidence);
             }
         }
-        let kmp = m.kotlin.kmp.is_some() && !m.is_synthetic()
-            && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary)
-            && m.steps.is_empty() && !self.has_ksp(m) && !self.has_kapt(m) && !self.has_apt(m)
-            && m.features.compiler_plugins.iter().all(|p| p.tests_only)
-            && m.features.metro.as_ref().is_none_or(|metro| metro.options.is_empty())
-            && m.kotlin.arguments.iter().all(|arg| matches!(arg.as_str(), "-Xexpect-actual-classes"
-                | "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"));
-        let leaf_ic = kmp && self.kmp_leaf_ic(m);
+        let kmp = self.standard_kmp(m);
+        let source_ic = kmp && self.kmp_source_ic(m);
         // On Kotlin 2.5 we can collect the same lookup evidence for a
         // whole KMP compilation without maintaining unused JVM IC caches.
-        let incremental = leaf_ic || !kmp || self.p.kotlin_version != "2.5.0";
+        let incremental = source_ic || !kmp || self.p.kotlin_version != "2.5.0";
         if incremental {
             // Only an actual compile needs the ordered snapshots. Avoid rebuilding
             // paths for every pair of jars and project outputs on a large class path.
@@ -791,17 +861,17 @@ impl Engine {
         // declarations. Keep it eligible even if partial compilation is unsafe.
         let can_restore = old.is_some();
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
-        // Only pass known changes for a platform-only edit to a compilation
-        // with the same file membership, snapshots and intact compiler state.
-        let fixed = if leaf_ic { self.kmp_fixed_sources(m, &r) } else { None };
+        // Only pass known changes for eligible sources with the same file
+        // membership, snapshots and intact compiler state.
+        let fixed = if source_ic { self.kmp_fixed_sources(m, &r) } else { None };
         let old = old.filter(|o| {
             if m.kotlin.kmp.is_none() { return true; }
             let why = reason.take().unwrap_or_else(|| self.why(Some(o), &r));
-            if let [sources, cache] = o.gives.as_slice() {
-                if fixed.as_ref() == Some(sources) && !modified.is_empty()
+            if let (Some((expected, kind)), [sources, cache]) = (&fixed, o.gives.as_slice()) {
+                if expected == sources && !modified.is_empty()
                     && o.files.keys().eq(r.files.keys()) && o.saw == r.saw && o.compiled == r.compiled
                     && self.kmp_ic_digest(&at).as_ref() == Some(cache) {
-                    reason = Some(format!("{why}, KMP platform-only changes"));
+                    reason = Some(format!("{why}, KMP {kind} changes"));
                     return true;
                 }
             }
@@ -838,7 +908,7 @@ impl Engine {
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && (app || kmp)
             && !q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
-        let key = if remember {
+        let mut key = if remember {
             let request = crate::kotlin_history::key(&r, &q);
             // For IC the ordered snapshot paths already identify the jars.
             // A full compile still needs their bytes in the undo key.
@@ -866,10 +936,18 @@ impl Engine {
         } else if cached {
             why = crate::cache::RESTORED.into();
         } else {
-            let e = self.call(q);
+            let e = if kmp && !incremental && q.list("arg").any(|arg| arg == PARALLEL_BACKEND) {
+                parallel_compile(q, &at, |request| self.call(request))
+            } else { self.call(q).map(|a| (a, false)) };
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
-            let a = e.map_err(|error| self.compile_error(m, error))?;
-            self.keep(&step, action.as_ref(), &at, &["kotlin", "names"], src.iter().chain(&c.jars).map(PathBuf::as_path), a.notes.into_iter().map(|n| n.text));
+            let (a, retried) = e.map_err(|error| self.compile_error(m, error))?;
+            if retried {
+                self.notes.lock().unwrap().insert(format!("{step} succeeded in serial after a parallel Kotlin compiler error"));
+                // Do not publish a serial retry under a parallel cache key.
+                key = None;
+            } else {
+                self.keep(&step, action.as_ref(), &at, &["kotlin", "names"], src.iter().chain(&c.jars).map(PathBuf::as_path), a.notes.into_iter().map(|n| n.text));
+            }
         }
         self.new_names(&m.path);
         let tools = self.kotlin_tools()?;
@@ -885,7 +963,7 @@ impl Engine {
         if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none())) {
             self.kotlin_history.lock().unwrap().remember(&at, key, incremental);
         }
-        if let Some(sources) = fixed {
+        if let Some((sources, _)) = fixed {
             if let Some(cache) = self.kmp_ic_digest(&at) { r.gives = vec![sources, cache]; }
         }
         self.done(&step, r); self.worked(&step, t, why); Ok(())

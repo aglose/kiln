@@ -1,0 +1,193 @@
+{
+  "files": 64,
+  "binaries": {
+    "baseline": "35555667b17d2db1048db7548145965fc4fe247783adc2cf64297a607cf3f3ec",
+    "candidate": "b7df0eba5ce0c387febdce3b537d9c4b4736fd4faf0125f40b76ef0f9da24ddb"
+  },
+  "runs": {
+    "jvm": {
+      "baseline": [
+        {
+          "phase": "initial",
+          "edit": 0,
+          "seconds": 3.93715695803985,
+          "kotlin_seconds": 3.904590368270874,
+          "why": "first time, or its settings or libraries changed",
+          "sha256": "42198804f8fc02db98daece966966e1a28c459268a45ae984bcff24c2e5d229a"
+        },
+        {
+          "phase": "warmup",
+          "edit": 1,
+          "seconds": 1.0526599580189213,
+          "kotlin_seconds": 1.0390886068344116,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "3e84c62a0dd240226e9c501d153ce55ac5c0ce57de03322a966dce8cd9289cbe"
+        },
+        {
+          "phase": "edit",
+          "edit": 2,
+          "seconds": 0.7715027909725904,
+          "kotlin_seconds": 0.7562141418457031,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "7ca036a7d9f49f528a1ebadf2580acfc573924aaacaebf5d3ea1e4181102ebb1",
+          "clean_sha256": "7ca036a7d9f49f528a1ebadf2580acfc573924aaacaebf5d3ea1e4181102ebb1"
+        },
+        {
+          "phase": "edit",
+          "edit": 3,
+          "seconds": 0.6245027920231223,
+          "kotlin_seconds": 0.613150954246521,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "88c17e11b41c4529a67d66d6a62f75cd26c70449165367a92b5e5ddca12ec54d",
+          "clean_sha256": "88c17e11b41c4529a67d66d6a62f75cd26c70449165367a92b5e5ddca12ec54d"
+        },
+        {
+          "phase": "edit",
+          "edit": 4,
+          "seconds": 0.503040042007342,
+          "kotlin_seconds": 0.4903513491153717,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "9334971db5b36b9e16da22822d805819ac672dce0b3c0c1556233a8e778c01a3",
+          "clean_sha256": "9334971db5b36b9e16da22822d805819ac672dce0b3c0c1556233a8e778c01a3"
+        }
+      ],
+      "candidate": [
+        {
+          "phase": "initial",
+          "edit": 0,
+          "seconds": 3.4058474589837715,
+          "kotlin_seconds": 3.375448703765869,
+          "why": "first time, or its settings or libraries changed",
+          "sha256": "42198804f8fc02db98daece966966e1a28c459268a45ae984bcff24c2e5d229a"
+        },
+        {
+          "phase": "warmup",
+          "edit": 1,
+          "seconds": 0.7508654999546707,
+          "kotlin_seconds": 0.7349268198013306,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "3e84c62a0dd240226e9c501d153ce55ac5c0ce57de03322a966dce8cd9289cbe"
+        },
+        {
+          "phase": "edit",
+          "edit": 2,
+          "seconds": 0.5666162079432979,
+          "kotlin_seconds": 0.5560814738273621,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "7ca036a7d9f49f528a1ebadf2580acfc573924aaacaebf5d3ea1e4181102ebb1",
+          "clean_sha256": "7ca036a7d9f49f528a1ebadf2580acfc573924aaacaebf5d3ea1e4181102ebb1"
+        },
+        {
+          "phase": "edit",
+          "edit": 3,
+          "seconds": 0.4707242089789361,
+          "kotlin_seconds": 0.4598873257637024,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "88c17e11b41c4529a67d66d6a62f75cd26c70449165367a92b5e5ddca12ec54d",
+          "clean_sha256": "88c17e11b41c4529a67d66d6a62f75cd26c70449165367a92b5e5ddca12ec54d"
+        },
+        {
+          "phase": "edit",
+          "edit": 4,
+          "seconds": 0.44176295795477927,
+          "kotlin_seconds": 0.4307251572608948,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "9334971db5b36b9e16da22822d805819ac672dce0b3c0c1556233a8e778c01a3",
+          "clean_sha256": "9334971db5b36b9e16da22822d805819ac672dce0b3c0c1556233a8e778c01a3"
+        }
+      ]
+    },
+    "android": {
+      "baseline": [
+        {
+          "phase": "initial",
+          "edit": 0,
+          "seconds": 3.5254252079175785,
+          "kotlin_seconds": 3.315833330154419,
+          "why": "first time, or its settings or libraries changed",
+          "sha256": "19e338207c5c5906d4e10c58c26782584219d3106414a019fc41961765e89143"
+        },
+        {
+          "phase": "warmup",
+          "edit": 1,
+          "seconds": 0.7760033750673756,
+          "kotlin_seconds": 0.7631610631942749,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "30b5d5d7d760f58126245b44d157c35e67e81920689c4dd2ddfee320663412d5"
+        },
+        {
+          "phase": "edit",
+          "edit": 2,
+          "seconds": 0.5976444999687374,
+          "kotlin_seconds": 0.5852905511856079,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "b514a2ac4e9b51971137ae87c2486de50453ac4ce5029be46b6323096b6da7ff",
+          "clean_sha256": "b514a2ac4e9b51971137ae87c2486de50453ac4ce5029be46b6323096b6da7ff"
+        },
+        {
+          "phase": "edit",
+          "edit": 3,
+          "seconds": 0.49656975001562387,
+          "kotlin_seconds": 0.4837656617164612,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "b49efb8423cdbe18845bdcf0de4e2fd9e1b60842ccdcd765454196f3ec77e553",
+          "clean_sha256": "b49efb8423cdbe18845bdcf0de4e2fd9e1b60842ccdcd765454196f3ec77e553"
+        },
+        {
+          "phase": "edit",
+          "edit": 4,
+          "seconds": 0.5931984588969499,
+          "kotlin_seconds": 0.5778986811637878,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "5a20907c2d0603256d9ff2dcba03b7220122c173cece8c5ca7f4065469923d0b",
+          "clean_sha256": "5a20907c2d0603256d9ff2dcba03b7220122c173cece8c5ca7f4065469923d0b"
+        }
+      ],
+      "candidate": [
+        {
+          "phase": "initial",
+          "edit": 0,
+          "seconds": 3.20059591694735,
+          "kotlin_seconds": 2.9962282180786133,
+          "why": "first time, or its settings or libraries changed",
+          "sha256": "19e338207c5c5906d4e10c58c26782584219d3106414a019fc41961765e89143"
+        },
+        {
+          "phase": "warmup",
+          "edit": 1,
+          "seconds": 0.8331010000547394,
+          "kotlin_seconds": 0.8199321031570435,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "30b5d5d7d760f58126245b44d157c35e67e81920689c4dd2ddfee320663412d5"
+        },
+        {
+          "phase": "edit",
+          "edit": 2,
+          "seconds": 0.6308294590562582,
+          "kotlin_seconds": 0.6166249513626099,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "b514a2ac4e9b51971137ae87c2486de50453ac4ce5029be46b6323096b6da7ff",
+          "clean_sha256": "b514a2ac4e9b51971137ae87c2486de50453ac4ce5029be46b6323096b6da7ff"
+        },
+        {
+          "phase": "edit",
+          "edit": 3,
+          "seconds": 0.5116691250586882,
+          "kotlin_seconds": 0.49920207262039185,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "b49efb8423cdbe18845bdcf0de4e2fd9e1b60842ccdcd765454196f3ec77e553",
+          "clean_sha256": "b49efb8423cdbe18845bdcf0de4e2fd9e1b60842ccdcd765454196f3ec77e553"
+        },
+        {
+          "phase": "edit",
+          "edit": 4,
+          "seconds": 0.4336290410719812,
+          "kotlin_seconds": 0.42026665806770325,
+          "why": "changed: Banner.kt, full compilation for Kotlin Multiplatform",
+          "sha256": "5a20907c2d0603256d9ff2dcba03b7220122c173cece8c5ca7f4065469923d0b",
+          "clean_sha256": "5a20907c2d0603256d9ff2dcba03b7220122c173cece8c5ca7f4065469923d0b"
+        }
+      ]
+    }
+  }
+}

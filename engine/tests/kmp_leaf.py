@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that plain platform edits compile just the changed KMP sources."""
+"""Verify that plain platform and common-only edits compile just the changed KMP sources."""
 import argparse
 import hashlib
 import os
@@ -13,36 +13,42 @@ import time
 from kmp import KILN, kiln, write
 
 
-def check(root, target, benchmark):
+def check(root, target, benchmark, common_only):
     write(root, "kiln.xdl", 'project { name "leaf", tools { kotlin "2.5.0" } }')
     # Cover both the two-set compiler arguments and explicit fragment DAGs.
-    config = 'jvm { java 21 }' if target == "jvm" else '''android { namespace "demo.leaf", compileSdk 36, minSdk 28 }
+    config = ('jvm { java 21 }' if target == "jvm" else
+              'android { namespace "demo.leaf", compileSdk 36, minSdk 28 }')
+    if target == "android" and not common_only:
+        config += '''
   customSourceSets [sharedMain: { dependsOn ["commonMain"] }]
   androidMain { dependsOn ["commonMain", "sharedMain"] }'''
     write(root, "lib/kiln.xdl", f"kmpLibrary {{\n  {config}\n}}")
     common = write(root, "lib/src/commonMain/kotlin/Common.kt",
+                   'package sample\nfun shared() = "shared"' if common_only else
                    'package sample\nexpect fun platform(): String\nfun shared() = platform()')
-    if target == "android":
+    if target == "android" and not common_only:
         common = write(root, "lib/src/sharedMain/kotlin/Shared.kt",
                        'package sample\nfun inherited() = shared()')
-    leaf = root / f"lib/src/{target}Main/kotlin"
-    actual = write(leaf, "Platform.kt", 'package sample\nactual fun platform() = "device"')
-    edit = write(leaf, "Edit.kt", 'package sample\nfun value() = shared() + "original"')
-    write(leaf, "Caller.kt", 'package sample\nfun caller() = value()')
-    write(leaf, "Control.kt", 'package sample\nclass Control')
+    platform = root / f"lib/src/{target}Main/kotlin/Platform.kt"
+    editable = common.parent if common_only else platform.parent
+    if not common_only:
+        write(platform.parent, platform.name, 'package sample\nactual fun platform() = "device"')
+    edit = write(editable, "Edit.kt", 'package sample\nfun value() = shared() + "original"')
+    write(editable, "Caller.kt", 'package sample\nfun caller() = value()')
+    write(editable, "Control.kt", 'package sample\nclass Control')
     if benchmark:
         for i in range(120):
-            write(leaf, f"Row{i}.kt", f'package sample\ndata class Row{i}(val id: Int, val text: String)')
+            write(editable, f"Row{i}.kt", f'package sample\ndata class Row{i}(val id: Int, val text: String)')
     subprocess.run([KILN, "lock"], cwd=root, check=True)
 
-    def build(mode=None, offline=True, ok=True, times=None):
+    def build(mode=None, offline=True, error=None, times=None):
         start = time.monotonic()
         result = kiln(root, "build", ":lib", "--target", target, "--locked",
-                      *(["--offline"] if offline else []), ok=ok)
+                      *(["--offline"] if offline else []), ok=error is None)
         if times is not None:
             times.append(time.monotonic() - start)
-        if not ok:
-            assert "actual" in str(result).lower(), result
+        if error:
+            assert error in str(result).lower(), result
             return
         step, = [s for s in result["steps"] if s["step"].endswith(" kotlin")]
         if mode is not None:
@@ -60,7 +66,7 @@ def check(root, target, benchmark):
         s = path.stat()
         return s.st_ino, s.st_mtime_ns
 
-    partial = "KMP platform-only changes"
+    partial = "KMP common-only changes" if common_only else "KMP platform-only changes"
     full = "full compilation for Kotlin Multiplatform"
     initial = build(offline=False)
     if benchmark:
@@ -99,12 +105,30 @@ def check(root, target, benchmark):
     assert abi != changed and stamp("CallerKt.class") != caller
     clean(abi)
 
+    if common_only:
+        # A file can stop contributing package parts without moving. Check
+        # the module metadata as well as the class inventory in the archive.
+        common.write_text('package other\nclass Moved')
+        moved = build(partial)
+        assert moved != abi
+        clean(moved)
+        # Adding even one platform source must fence off the previous common
+        # compilation. The common caller cannot see this class on a clean build.
+        write(platform.parent, platform.name, 'package sample\nfun leafOnly() = 1')
+        mixed = build(full)
+        assert mixed != moved
+        edit.write_text('package sample\nfun value() = leafOnly()')
+        build(error="leafonly")
+        edit.write_text('package sample\nfun value() = 43')
+        clean(build())
+        return
+
     common.write_text(common.read_text() + '\nfun added() = 9')
     shared = build(full)
     assert shared != abi
-    actual.write_text('package sample\nactual fun platform() = 3')
-    build(ok=False)
-    actual.write_text('package sample\nactual fun platform() = "repaired"')
+    platform.write_text('package sample\nactual fun platform() = 3')
+    build(error="actual")
+    platform.write_text('package sample\nactual fun platform() = "repaired"')
     repaired = build()
     assert repaired != shared
 
@@ -122,6 +146,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=["jvm", "android"])
     parser.add_argument("--benchmark", action="store_true", help="time six fresh edits alongside 120 classes")
+    parser.add_argument("--common-only", action="store_true", help="use only commonMain Kotlin files")
     args = parser.parse_args()
     os.environ["KILN_CACHE"] = "off"
     os.environ.pop("KILN_OUT", None)
@@ -130,6 +155,6 @@ if __name__ == "__main__":
         with TemporaryDirectory() as folder:
             root = Path(folder).resolve()
             try:
-                check(root, name, args.benchmark)
+                check(root, name, args.benchmark, args.common_only)
             finally:
                 subprocess.run([KILN, "stop"], cwd=root)
