@@ -8,15 +8,45 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
 
-/// A standalone `by` can introduce interface delegation. False positives
-/// (properties, comments or strings) cost one full module compile.
-pub fn may_delegate(output: &Path, sources: &[PathBuf]) -> Res<bool> {
-    for file in sources {
-        if file.starts_with(output) && file.extension().is_some_and(|ext| ext == "kt") {
-            let text = fs::read_to_string(file).map_err(err(file))?;
-            if text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "by") {
+/// A delegation to a class-path interface always sees a binary declaration.
+/// A local one can see source on a clean build and a class file on an edit.
+/// Do not infer ownership from a short name or stale cached class descriptions.
+pub fn may_delegate(output: &Path, old: &Rec, current: &Rec, classpath: &[PathBuf]) -> Res<bool> {
+    let mut targets = std::collections::BTreeSet::new();
+    for (name, digest) in &current.files {
+        let file = Path::new(name);
+        if !file.starts_with(output) || !name.ends_with(".kt") { continue; }
+        let text = fs::read_to_string(file).map_err(err(file))?;
+        if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return Ok(true); }
+        if !text.contains("by") { continue; }
+        let Some(types) = shape::delegated_types(&text) else { return Ok(true) };
+        if !types.is_empty() && old.files.get(name) != Some(digest) { return Ok(true); }
+        targets.extend(types);
+    }
+    if targets.is_empty() { return Ok(false); }
+    if old.saw != current.saw || !old.files.keys().eq(current.files.keys()) { return Ok(true); }
+    let dirs: Vec<_> = classpath.iter().filter(|d| d.is_dir()).collect();
+    for target in &targets {
+        let mut found = false;
+        for dir in &dirs {
+            let file = dir.join(format!("{target}.class"));
+            let bytes = match fs::read(&file) {
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Ok(true),
+            };
+            if found || !shape::refs(&bytes).is_ok_and(|r| r.name == *target && r.access & 0x0200 != 0) {
                 return Ok(true);
             }
+            found = true;
+        }
+        if !found { return Ok(true); }
+    }
+    for (file, digest) in &current.files {
+        let Ok(text) = fs::read_to_string(file) else { return Ok(true) };
+        if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest
+            || targets.iter().any(|path| shape::declares_type(&text, path.rsplit('/').next().unwrap())) {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -187,11 +217,20 @@ mod tests {
         let root = std::env::temp_dir().join(files::unique());
         let output = root.join("ksp");
         let generated = output.join("kotlin/Wrapper.kt");
-        let sources = [root.join("src/User.kt"), output.join("java/By.java"), generated.clone()];
-        files::write(&generated, b"class Nearby(val bytes: Int)").unwrap();
-        assert!(!may_delegate(&output, &sources).unwrap());
-        files::write(&generated, b"class Wrapper(x: Api) : Api\nby/* delegate */ x").unwrap();
-        assert!(may_delegate(&output, &sources).unwrap());
+        let mut inputs = Rec::default();
+        for file in [root.join("src/User.kt"), output.join("java/By.java"), generated.clone()] {
+            inputs.files.insert(crate::engine::s(&file), String::new());
+        }
+        let initial = b"class Nearby(val bytes: Int)";
+        files::write(&generated, initial).unwrap();
+        inputs.files.insert(crate::engine::s(&generated), blake3::hash(initial).to_hex()[..32].to_string());
+        assert!(!may_delegate(&output, &inputs, &inputs, &[]).unwrap());
+        files::write(&generated, b"class Changed").unwrap();
+        assert!(may_delegate(&output, &inputs, &inputs, &[]).unwrap());
+        let local = b"class Wrapper(x: Api) : Api\nby/* delegate */ x";
+        files::write(&generated, local).unwrap();
+        inputs.files.insert(crate::engine::s(&generated), blake3::hash(local).to_hex()[..32].to_string());
+        assert!(may_delegate(&output, &inputs, &inputs, &[]).unwrap());
         files::remove(&root).unwrap();
     }
 

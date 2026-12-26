@@ -52,12 +52,18 @@ impl Engine {
     /// Everything up to the class files of these modules, which come after those they use. `manifests`: the modules whose manifest somebody needs.
     pub fn compile_steps<'a>(&'a self, p: &mut Plan<'a>, all: &[&'a Module], manifests: &BTreeSet<&str>) -> Res {
         let n = |m: &str, k: &str| format!("{m} {k}"); let mut snaps: BTreeMap<PathBuf, String> = BTreeMap::new();
-        for m in all { let m: &Module = m; for j in self.class_path(m, "compile")?.libs { if !snaps.contains_key(&j) { let k = n(&j.to_string_lossy(), "snapshot"); let f = j.clone(); p.add(self, k.clone(), [], 0.3, 200, move || self.library_snapshot(&f).map(|_| ())); snaps.insert(j, k); } } }
+        for m in all { let m: &Module = m; for j in self.compiler_class_path(m)?.libs { if !snaps.contains_key(&j) { let k = n(&j.to_string_lossy(), "snapshot"); let f = j.clone(); p.add(self, k.clone(), [], 0.3, 200, move || self.library_snapshot(&f).map(|_| ())); snaps.insert(j, k); } } }
         for m in all.iter().copied() {
             let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
-            p.add(self, n(a, "generate"), [], 0.0, 0, move || self.generate(m));
+            let mut generators = vec![];
+            for s in crate::steps::active(m).filter(|s| s.attach != "apkCheck") {
+                let id = format!("{a} step {}", s.name);
+                p.add(self, id.clone(), [], 0.1, 640, move || self.declared_step(m, s, &[]));
+                generators.push(id);
+            }
+            p.add(self, n(a, "generate"), generators.clone(), 0.0, 0, move || self.generate(m));
             if m.android.is_some() && m.tests.is_none() && (m.fixtures_of.is_none() || m.fixtures_android_resources()) {
-                let mut need = vec![];
+                let mut need = generators;
                 if self.data_binding(m).is_some() { p.add(self, n(a, "layouts"), [n(a, "generate")], 0.05, 10, move || self.strip_layouts(m)); need.push(n(a, "layouts")); }
                 p.add(self, n(a, "resources"), need, 0.2, 20, move || self.resources(m));
                 if manifests.contains(a) { p.add(self, n(a, "manifest"), [], 0.1, 20, move || self.manifest(m)); }
@@ -81,7 +87,7 @@ impl Engine {
                 p.add(self, n(a, "kapt"), wait.iter().cloned().chain(make), 1.0, 450, move || self.kapt(m));
                 wait.push(n(a, "kapt"));
             }
-            wait.extend(self.class_path(m, "compile")?.libs.iter().map(|j| snaps[j].clone()));
+            wait.extend(self.compiler_class_path(m)?.libs.iter().map(|j| snaps[j].clone()));
             p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m));
             let mut javac_wait = vec![n(a, "generate"), n(a, "aidl"), n(a, "ksp"), n(a, "kotlin")];
             // The annotation processor of data binding reads what every module below left for it.
@@ -209,6 +215,14 @@ impl Engine {
         }
         if bundle && !self.shrinks(app)? { p.add(self, n(a, "bundle resources"), every("resources").into_iter().chain([n(a, "manifest"), n(a, "locale config")]).chain(libs.iter().map(|l| n(l, "res"))), 1.0, 50, move || self.bundle_resources(app)); }
         let before: Vec<String> = p.steps.iter().map(|s| s.name.clone()).collect(); p.add(self, n(a, if bundle { "bundle" } else { "apk" }), before, 0.5, 100, move || self.pack(app, bundle));
+        if !bundle {
+            for s in crate::steps::active(app).filter(|s| s.attach == "apkCheck") {
+                p.add(self, format!("{a} step {}", s.name), [n(a, "apk")], 0.1, 640, move || {
+                    let apks: Vec<_> = self.apk_outputs(app)?.into_iter().map(|(_, path)| path).collect();
+                    self.declared_step(app, s, &apks)
+                });
+            }
+        }
 
         let limits = Limits { at_once: self.threads, memory: 2600 }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();

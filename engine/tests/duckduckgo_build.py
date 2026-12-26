@@ -341,6 +341,17 @@ def prepare(source, root, variant, revision=REVISION):
     imported = kiln(root, variant, "import")
     assert imported["variant"] == variant and not imported["gaps"]
     compare_graph(root, variant)
+    # Check the saved migration without another Gradle invocation. Import
+    # reports order separately, while strict comparison fails on it too.
+    lock = (root / "kiln.lock").read_bytes()
+    check = subprocess.run(["kiln", "check", "--model", ".kiln/gradle.json", "--offline",
+                            "--variant", variant, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
+    report = json.loads(check.stdout)
+    assert check.returncode == int(bool(imported["order"])), check.stdout[:1800]
+    assert report["ok"] == (not imported["order"]) and report["variant"] == variant
+    assert report["gaps"] == [] and report["order"] == imported["order"], check.stdout[:1800]
+    assert (root / "kiln.lock").read_bytes() == lock
+    print(f"{variant} strict comparison found {len(report['order'])} class path order differences")
     xdl = (root / MODULE / "kiln.xdl").read_text()
     expected = '{ localProperty "CONFIG_PATCHES" }' if patches else '""'
     assert f"CONFIG_PATCHES: {expected}" in xdl

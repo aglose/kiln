@@ -167,9 +167,9 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
     let mut jars = CompilerJars { lock, known: BTreeMap::new(), cache: files::Store::open().gradle };
     let (mut unknown, mut advice) = root_plugins(model);
     let mut tools = vec![]; static_tools(model, ":", p, &mut unknown, &mut tools);
-    // Android Test Orchestrator requires per-test orchestration that Kiln does not run yet.
+    // A helper dependency alone says nothing about Gradle's execution mode.
     if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if l.group == "androidx.test" && l.name == "orchestrator"))) {
-        advice.push("androidTestUtil declares Android Test Orchestrator. Keep Gradle for Orchestrator-managed device tests.".into());
+        advice.push("androidTestUtil declares Android Test Orchestrator. To request isolation explicitly, use device-test --orchestrator with the supported application runner and helper versions.".into());
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
     let has_app = p.modules.iter().any(|m| m.kind == ModuleKind::AndroidApplication);
@@ -722,11 +722,13 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         ("returnDefaultValues", &a["tests"]["defaults"], t.return_default_values), ("JUnit Platform", &run["platform"], t.junit_platform)] {
         check(name, g.as_bool().is_some_and(|v| v != ours));
     }
+    // A command-line opt-in cannot preserve testOptions.execution in imported build files.
+    check("Android Test Orchestrator", a["tests"]["orchestrator"] == true);
     if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest)
         || (m.kind == ModuleKind::AndroidLibrary && (x["deviceCompile"].is_array() || x["deviceRuntime"].is_array())) {
         let device = &a["tests"];
         for (flag, label) in [("runnerArguments", "testInstrumentationRunnerArguments"), ("customTestId", "testApplicationId"),
-            ("customNamespace", "testNamespace"), ("flavorRunner", "flavor testInstrumentationRunner"), ("orchestrator", "Android Test Orchestrator")] {
+            ("customNamespace", "testNamespace"), ("flavorRunner", "flavor testInstrumentationRunner")] {
             check(label, device[flag] == true);
         }
         if let Some(ns) = device.get("testNamespace") {
@@ -1230,6 +1232,9 @@ mod tests {
         let adv = check_advice(r#""androidx.test:orchestrator:1.5.0""#);
         assert_eq!(adv.len(), 1);
         assert!(adv[0].starts_with("androidTestUtil"), "{adv:?}");
+        assert!(adv[0].contains("--orchestrator"));
+        assert!(gaps(r#"{"android":{"tests":{"orchestrator":true}}}"#)
+            .iter().any(|gap| gap.contains("Android Test Orchestrator")));
         crate::files::remove(&d).unwrap();
     }
 

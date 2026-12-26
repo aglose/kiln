@@ -1165,9 +1165,11 @@ impl Names<'_> {
                     f.push(Fact::one(format!("kotlin.kapt.{key}"), v.to_string()));
                 }
             }
-            for (name, value) in m["kaptOptions"]["arguments"].as_object().into_iter().flatten() {
-                if let Some(v) = value.as_str() {
-                    f.push(Fact::one(format!("kotlin.kapt.arguments[{}]", quote(name)), quote(v)));
+            for (field, values) in [("arguments", &m["kaptOptions"]["arguments"]), ("javacOptions", &m["tasks"]["kapt"]["javacOptions"])] {
+                for (name, value) in values.as_object().into_iter().flatten() {
+                    if let Some(v) = value.as_str() {
+                        f.push(Fact::one(format!("kotlin.kapt.{field}[{}]", quote(name)), quote(v)));
+                    }
                 }
             }
         }

@@ -622,6 +622,18 @@ fn metadata_rules_for_libraries() {
 }
 
 #[test]
+fn kapt_javac_options_are_only_diagnostic_limits() {
+    for (key, value) in [
+        ("-processorpath", "hidden.jar"), ("--source", "17"), ("-Xmaxerrs", "-1"),
+        ("-Xmaxwarns", "2147483648"), ("-Xmaxerrs", ""), ("-Xmaxerrs", "1 -proc:none"),
+    ] {
+        let text = format!(r#"jvmLibrary {{ kotlin {{ kapt {{ javacOptions ["{key}": "{value}"] }} }} }}"#);
+        let e = errors(ROOT, &[("core/model-types", &text)]);
+        assert!(e.contains("unsupported kapt javacOptions"), "{key}: {value}: {e}");
+    }
+}
+
+#[test]
 fn tools_for_the_sources() {
     let model = |tools: &str| format!("jvmLibrary {{\n  java 17\n  {tools}\n}}\n");
     // Values for all who use a tool stand in one place; a module turns it on.

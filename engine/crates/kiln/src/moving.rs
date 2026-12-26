@@ -63,12 +63,10 @@ fn included_dirs(model: &Value) -> Vec<String> {
     model["includedDirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect()
 }
 
-/// What Kiln would build against what Gradle did.
-fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()> {
-    let mut p = load(root)?; crate::with_tests(&mut p); let v = m["variant"].as_str().unwrap_or("").to_string();
-    let app_paths = solve::apps(&p);
+fn targets(p: &Project, v: &str) -> Res<Vec<(String, String)>> {
+    let app_paths = solve::apps(p);
     let targets: Vec<(String, String)> = if !app_paths.is_empty() {
-        let apps: Vec<(String, String)> = app_paths.into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.clone())).collect();
+        let apps: Vec<(String, String)> = app_paths.into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.to_string())).collect();
         if apps.is_empty() { return Err(format!("no application has the variant {v}")); }
         apps
     } else {
@@ -99,6 +97,99 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
         }
         chosen
     };
+    Ok(targets)
+}
+
+fn differences(m: &Value, p: &Project, l: &Lock, more: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let (differences, advice) = gaps::find(m, p, l);
+    let mut gaps = together(&differences);
+    gaps.extend(more);
+    for module in &p.modules {
+        if crate::steps::active(module).next().is_some() {
+            gaps.push(format!("{}: custom build steps have no Gradle equivalence check", module.path));
+        }
+    }
+    (gaps, advice)
+}
+
+/// Compare against the lock as committed. Never start an import, resolve a new
+/// lock, replace the saved model or approve a previously refused comparison.
+pub fn verify(root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()> {
+    let _guard = crate::alone(root, out)?;
+    let l = crate::read_lock(root)?.ok_or("kiln check needs an existing kiln.lock to compare with Gradle")?;
+    check(root, &l)?;
+    let mut p = load(root)?;
+    crate::with_tests(&mut p);
+    if let Some(why) = l.stale(&p) { return Err(format!("kiln.lock is stale: {why}")); }
+    let read = |file: &Path| -> Res<Value> {
+        serde_json::from_slice(&fs::read(file).map_err(files::err(file))?).map_err(|e| format!("{}: {e}", file.display()))
+    };
+    let m = if let Some(file) = model {
+        read(file)?
+    } else {
+        let dir = crate::engine::out_dir(root).join(format!("check-{}", files::unique()));
+        fs::create_dir(&dir).map_err(files::err(&dir))?;
+        let file = dir.join("gradle.json");
+        let result = ask_gradle(root, &file, how, out).and_then(|()| read(&file));
+        files::remove(&dir)?;
+        result?
+    };
+    let modules = m["modules"].as_array().filter(|a| !a.is_empty()).ok_or("missing Gradle modules")?;
+    let v = m["variant"].as_str().ok_or("missing Gradle variant")?;
+    let name = if v.is_empty() { "main" } else { v };
+    if let Some(requested) = &how.variant {
+        if requested != name { return Err(format!("Gradle model describes {name}, expected {requested}")); }
+    }
+    let dirs = included_dirs(&m);
+    let real = || p.modules.iter().filter(|x| !x.is_synthetic());
+    for module in real() {
+        if !modules.iter().any(|x| x["path"] == module.path && x["kind"] != "none") {
+            return Err(format!("{}: module is missing from the Gradle model", module.path));
+        }
+    }
+    if model.is_some() && m["gradleInputs"] != inputs(root, real().map(|x| x.dir.as_str()).chain(dirs.iter().map(String::as_str)))? {
+        return Err("saved model does not match the Gradle inputs. Run kiln check --gradle".into());
+    }
+    for (path, variant) in targets(&p, v)? {
+        let target = modules.iter().find(|x| x["path"] == path).ok_or_else(|| format!("missing Gradle target {path}"))?;
+        if target["variant"].as_str().unwrap_or("") != variant {
+            return Err(format!("{path}: Gradle target does not describe variant {variant}"));
+        }
+        for kind in ["compile", "runtime"] {
+            // The solver omits empty compile lists (e.g. a JDK-only processor)
+            // but always records runtime to identify the locked variant.
+            if kind == "compile" && target[kind].as_array().is_some_and(Vec::is_empty) { continue; }
+            if !l.lists.contains_key(&lock::key(kind, &path, &variant)) {
+                return Err(format!("kiln.lock has no {kind} class path for {path} {variant}"));
+            }
+        }
+    }
+    let (more, order) = l.against(&m);
+    let (gaps, advice) = differences(&m, &p, &l, more);
+    let ok = gaps.is_empty() && order.is_empty();
+    let mut messages = gaps.clone();
+    messages.extend(order.iter().map(|entry| format!("different class path order: {entry}")));
+    let message = format!("Kiln differs from Gradle for {name}:\n{}", list(&messages));
+    if how.json {
+        let mut report = serde_json::json!({"ok":ok, "variant":name, "gaps":gaps, "order":order, "advice":advice});
+        if !ok {
+            let errors = crate::Problem::all(root, &message).iter().map(crate::Problem::json).collect::<Vec<_>>();
+            report["errors"] = errors.into();
+        }
+        out('o', &report.to_string());
+        if !ok { return Err(String::new()); }
+    } else {
+        for note in &advice { out('o', note); }
+        if !ok { return Err(message); }
+        out('o', &format!("The build files and kiln.lock match the Gradle model for {name}"));
+    }
+    Ok(())
+}
+
+/// What Kiln would build against what Gradle did.
+fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()> {
+    let mut p = load(root)?; crate::with_tests(&mut p); let v = m["variant"].as_str().unwrap_or("").to_string();
+    let targets = targets(&p, &v)?;
     let mut pending = Lock::default();
     pending.lists.insert("import".into(), vec!["pending".into()]);
     let mut how = how.clone();
@@ -124,9 +215,7 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
         // Keep the inspected metadata available even if another gap blocks import.
         files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     }
-    let (differences, advice) = gaps::find(m, &p, &l);
-    let mut gaps = together(&differences);
-    gaps.extend(more);
+    let (gaps, advice) = differences(m, &p, &l, more);
     if !how.json { for note in &advice { out('o', note); } }
     if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }
@@ -222,6 +311,7 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
     if gradle == "unknown" { return gradle.into(); }
     let mut parts = vec![gradle.to_string()];
     for m in p.modules.iter().filter(|m| !m.is_synthetic() && crate::instrument::target(m).is_none()) {
+        for step in &m.steps { parts.push(format!("{} step {step:?}", m.path)); }
         // A relock can change a local plugin or a transitive tool JAR without
         // changing a Gradle file. Options are ordered and can repeat.
         for plugin in &m.features.compiler_plugins {

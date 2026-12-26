@@ -322,7 +322,7 @@ mod tests {
         let make_module = |path: &str, kind: ModuleKind, compose: bool| Module {
             replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
             file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
-            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            java: 17, kotlin: Default::default(), steps: vec![], processor_options: vec![], dependencies: vec![],
             sources: vec![], testing: Default::default(), lint: Default::default(),
             android: (kind != ModuleKind::JvmLibrary).then(|| Android {
                 build_types: vec![BuildType { name: "release".into(), debuggable: false, minify: Some(Given::Here(true)), ..Default::default() }],

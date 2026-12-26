@@ -93,6 +93,7 @@ pub enum ModuleKind {
 
 #[derive(Clone, Debug)]
 pub struct Module {
+    pub steps: Vec<BuildStep>,
     pub replace: Vec<((String, String), On)>,
     /// `:core:data`.
     pub path: String,
@@ -120,6 +121,18 @@ pub struct Module {
     pub lint: Lint,
     pub android: Option<Android>,
     pub features: Features,
+}
+
+#[derive(Clone, Debug)]
+pub struct BuildStep {
+    pub cache: bool,
+    pub name: String,
+    pub tool: String,
+    pub sha256: String,
+    pub attach: String,
+    pub inputs: Vec<String>,
+    pub args: Vec<String>,
+    pub outputs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -158,12 +171,13 @@ pub struct Kotlin {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Kapt {
     pub arguments: BTreeMap<String, String>,
+    pub javac_options: BTreeMap<String, String>,
     pub correct_error_types: bool,
     pub use_build_cache: bool,
 }
 
 impl Default for Kapt {
-    fn default() -> Self { Self { arguments: BTreeMap::new(), correct_error_types: false, use_build_cache: true } }
+    fn default() -> Self { Self { arguments: BTreeMap::new(), javac_options: BTreeMap::new(), correct_error_types: false, use_build_cache: true } }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -462,6 +476,7 @@ pub struct Features {
     pub aidl: bool,
     pub metro: Option<Metro>,
     pub compiler_plugins: Vec<CompilerPlugin>,
+    pub strict_deps: bool,
     pub native_code: Option<NativeCode>,
     /// Native code may use the C and C++ libraries in AARs.
     pub prefab: bool,
@@ -522,6 +537,8 @@ pub struct Ktlint {
 pub struct Detekt {
     pub version: String,
     pub plugins: Vec<Library>,
+    /// A separate analysis class path. Empty for plain detekt.
+    pub classpath: Vec<Library>,
     /// Relative to the project's root.
     pub config: Vec<String>,
     /// Relative to the module's folder.
@@ -1745,6 +1762,7 @@ impl<'e, 'a> Build<'e, 'a> {
             self.error(i.at, format!("'{}' cannot be the name of an asset pack", pack.name), "start with a letter, and use only letters, digits and '_'");
         }
         Module {
+            steps: vec![],
             replace: vec![],
             path: m.path.clone(),
             dir: m.dir.clone(),
@@ -1859,6 +1877,7 @@ impl<'e, 'a> Build<'e, 'a> {
         let mut kotlin = self.rec(r, "kotlin").map_or_else(Kotlin::default, |k| Kotlin {
             kapt: self.rec(k, "kapt").map(|a| Kapt {
                 arguments: self.map(a, "arguments").filter_map(|(key, item)| Some((key, text_of(item)?))).collect(),
+                javac_options: self.map(a, "javacOptions").filter_map(|(key, item)| Some((key, text_of(item)?))).collect(),
                 correct_error_types: self.flag(a, "correctErrorTypes"),
                 use_build_cache: self.flag(a, "useBuildCache"),
             }),
@@ -1868,6 +1887,12 @@ impl<'e, 'a> Build<'e, 'a> {
             warnings_as_errors: self.switch(k, "warningsAsErrors"),
         });
         if let Some(a) = self.rec(r, "kotlin").and_then(|k| self.rec(k, "kapt")) {
+            for (key, item) in self.map(a, "javacOptions").collect::<Vec<_>>() {
+                if !matches!(key.as_str(), "-Xmaxerrs" | "-Xmaxwarns") || !text_of(item).is_some_and(|v|
+                    v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<i32>().is_ok()) {
+                    self.error(item.at, "unsupported kapt javacOptions", "use -Xmaxerrs or -Xmaxwarns with a decimal count from 0 to 2147483647");
+                }
+            }
             for (key, item) in self.map(a, "arguments").collect::<Vec<_>>() {
                 if key.is_empty() || key.contains('=') || key == "kapt.kotlin.generated" {
                     self.error(item.at, "invalid or reserved kapt argument", "use an annotation processor option name without -A or =");
@@ -1925,6 +1950,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }
         }
         (Module {
+            steps: self.build_steps(r, kind),
             replace: self.replace(r),
             path: m.path.clone(),
             dir: m.dir.clone(),
@@ -1943,6 +1969,61 @@ impl<'e, 'a> Build<'e, 'a> {
             android,
             features,
         }, publishing)
+    }
+
+    fn build_steps(&mut self, r: See<'e, 'a>, kind: ModuleKind) -> Vec<BuildStep> {
+        let mut steps = vec![];
+        let mut seen = std::collections::BTreeSet::new();
+        let mut names = std::collections::BTreeSet::new();
+        for (name, i) in self.map(r, "steps") {
+            let Val::Rec(rec) = &i.val else { continue };
+            let x = See(rec);
+            let step = BuildStep {
+                cache: self.flag(x, "cache"),
+                name, tool: self.text(x, "tool").unwrap_or_default(),
+                sha256: self.text(x, "sha256").unwrap_or_default(),
+                attach: self.text(x, "attach").unwrap_or_default(),
+                inputs: self.texts(x, "inputs"), args: self.texts(x, "args"), outputs: self.texts(x, "outputs"),
+            };
+            let valid = |s: &str| !s.contains(['\\', '\0']) && s.split('/').all(|p| !matches!(p, "" | "." | ".." | ".kiln" | ".git"));
+            let mut bad = |msg: &str| self.error(i.at, format!("step '{}': {msg}", step.name), "");
+            if step.name.is_empty() || !step.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) || !names.insert(step.name.to_ascii_lowercase()) {
+                bad("use a unique name with letters, digits, hyphens or underscores");
+            }
+            if !valid(&step.tool) || step.inputs.iter().any(|p| !valid(p)) {
+                bad("tool and inputs must be module-relative paths without parent components");
+            }
+            if step.sha256.len() != 64 || !step.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                bad("pin the tool with 64 lowercase SHA-256 hex digits");
+            }
+            let attach = step.attach.as_str();
+            match attach {
+                "generatedSources" | "classes" => (),
+                "generatedAssets" | "generatedResources" if kind != ModuleKind::JvmLibrary => (),
+                "apkCheck" if kind == ModuleKind::AndroidApplication => (),
+                _ => bad("invalid attachment for this module, see generatedSources, generatedResources, generatedAssets, classes or apkCheck"),
+            }
+            if (attach == "apkCheck") != step.outputs.is_empty() {
+                bad("generators require outputs and apkCheck must have none");
+            }
+            if attach == "apkCheck" && step.cache {
+                bad("apkCheck cannot share results between builds");
+            }
+            for path in &step.outputs {
+                if !valid(path) || path.split('/').any(|p| p.starts_with('.')) ||
+                    !seen.insert((attach.to_owned(), path.to_lowercase())) {
+                    bad("use unique, non-hidden relative output files");
+                }
+                if attach == "generatedSources" && !path.ends_with(".kt") && !path.ends_with(".java") {
+                    bad("generatedSources outputs must be .kt or .java files");
+                }
+                if attach == "classes" && !path.ends_with(".class") {
+                    bad("classes outputs must be .class files");
+                }
+            }
+            steps.push(step);
+        }
+        steps
     }
 
     fn testing(&mut self, r: See<'e, 'a>) -> Testing {
@@ -2508,6 +2589,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }),
             prefab: on("prefab").is_some(),
             compiler_plugins: self.compiler_plugins(See(rec)),
+            strict_deps: self.flag(See(rec), "strictDeps"),
             metro: on("metro").map(|x| Metro { version: self.version(x, "version").unwrap_or_default(), options: self.map(x, "options").filter_map(|(k, i)| Some((k, text_of(i)?))).collect() }),
             sql_delight: on("sqlDelight").map(|x| {
                 let database = self.text(x, "database").unwrap_or_default();
@@ -2544,6 +2626,14 @@ impl<'e, 'a> Build<'e, 'a> {
             detekt: on("detekt").map(|x| Detekt {
                 version: self.tool_version(x, "detekt"),
                 plugins: self.tool_libraries(x, "plugins"),
+                classpath: {
+                    let before = self.errors.len();
+                    let libraries = self.tool_libraries(x, "classpath");
+                    if let Some(i) = self.get(x, "classpath").filter(|_| libraries.is_empty() && self.errors.len() == before) {
+                        self.error(i.at, "detekt classpath needs at least one library", "omit classpath to run without type resolution");
+                    }
+                    libraries
+                },
                 config: self.texts(x, "config"),
                 baseline: self.text(x, "baseline"),
                 build_upon_default: self.flag(x, "buildUponDefaultConfig"),

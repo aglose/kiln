@@ -259,6 +259,36 @@ def inspectAssetCopy = { t ->
   if ((includes + excludes).any { !(it instanceof String) || it.empty || it.contains("\0") || it.contains("\\") || it.contains("[") || it.contains("{") }) return null
   [name: t.name, dest: destPath.toString(), from: files, into: "", include: includes, exclude: excludes, flatten: false]
 }
+// Kotlin DSL, Java plugins and named actions use Gradle's TaskActionWrapper
+// even for doFirst/doLast. Its display name is user-controlled. Inspect the
+// delegate without running it and never include action names in diagnostics.
+def builtinAction = { t, wrapper ->
+  if (wrapper.class.name in ["org.gradle.api.internal.project.taskfactory.StandardTaskAction",
+                             "org.gradle.api.internal.project.taskfactory.IncrementalTaskAction"]) return true
+  if (wrapper.class.name != 'org.gradle.api.internal.AbstractTask$TaskActionWrapper') return false
+  def field = wrapper.class.getDeclaredField("action")
+  field.accessible = true
+  def action = field.get(wrapper).getClass()
+  def owner = null
+  switch (action.name) {
+    case 'com.android.build.gradle.tasks.KotlinCompileCreationAction$ensureConsistentJvmTargetWithJavaCompileTask$1':
+    case 'com.android.build.gradle.tasks.JavaCompileKt$recordAnnotationProcessors$1':
+    case 'com.android.build.gradle.tasks.JavaCompileUtils$checkDeprecatedSourceAndTargetAtExecutionTime$1':
+    case 'com.android.build.api.artifact.impl.InAndOutDirectoryOperationRequestImpl$Companion$initializeInput$1$1':
+      // The public facade is in gradle-api. The actions live alongside the
+      // implementation plugin in the Android Gradle Plugin's own JAR.
+      owner = t.project.plugins.find { plugin ->
+        plugin.class.name ==~ /com\.android\.build\.gradle\.internal\.plugins\.(App|Library|Test|DynamicFeature)Plugin/
+      }
+      break
+    case 'dev.zacsweers.metro.gradle.MetroGradleSubplugin$applyToCompilation$2$1':
+      owner = t.project.plugins.findPlugin("dev.zacsweers.metro")
+      break
+  }
+  // A same-named class in buildSrc or a script cannot stand in for the plugin.
+  def source = action.protectionDomain.codeSource?.location
+  owner != null && source != null && source == owner.class.protectionDomain.codeSource?.location
+}
 def extraWork = { p, v ->
   def variant = cap(v)
   def android = p.extensions.findByName("android") != null
@@ -276,9 +306,19 @@ def extraWork = { p, v ->
     checkedTaskTypes.add(t.class.name)
     if (!t.enabled) result << "disabled task ${t.path}".toString()
     if (t.name ==~ /transform.*ClassesWithAsm/ || t.class.name.contains(".AsmClassesTransform")) result << "bytecode instrumentation in ${t.path}".toString()
-    if (t.actions.any { a -> a.class.simpleName == "ClosureTaskAction" ||
-        (t.name ==~ /compile.*(JavaWithJavac|Java|Kotlin)/ && (attempt { a.displayName } ?: "").startsWith("Execute doLast")) })
+    if (t.actions.any { a -> attempt { builtinAction(t, a) } != true })
       result << "added actions on ${t.path}".toString()
+    def compiler = t.class.name.replace("_Decorated", "") in ["org.gradle.api.tasks.compile.JavaCompile", "org.jetbrains.kotlin.gradle.tasks.KotlinCompile"]
+    if (compiler) {
+      if (!t.actions.any { it.class.name in ["org.gradle.api.internal.project.taskfactory.StandardTaskAction",
+                                             "org.gradle.api.internal.project.taskfactory.IncrementalTaskAction"] })
+        result << "missing compiler action on ${t.path}".toString()
+    }
+    // Never execute user predicates. Gradle adds one enabled check.
+    if (compiler || t.name ==~ /(pre.*Build|merge.*(Assets|Resources)|dexBuilder.*|package.*|minify.*WithR8|jar)/) {
+      if (attempt { t.onlyIf.specs*.description } != ["Task is enabled"])
+        result << "custom execution condition on ${t.path}".toString()
+    }
     def before = attempt { t.taskDependencies.getDependencies(t) }
     def after = attempt { t.finalizedBy.getDependencies(t) }
     if (before == null || after == null) result << "unverified task wiring for ${t.path}".toString()
@@ -546,7 +586,14 @@ def kaptModel = { p, m, v, tests ->
   def options = attempt {
     def args = ext.'additionalArguments$kotlin_gradle_plugin_common'
     if (args.containsKey("kapt.kotlin.generated")) unsupported << "kapt.kotlin.generated"
-    if (ext.javacOptions) unsupported << "javacOptions"
+    // Only diagnostic limits can be forwarded without changing the locked
+    // processor path, source level, inputs or output directories.
+    def limits = ext.javacOptions
+    if (limits.every { k, value ->
+      k in ["-Xmaxerrs", "-Xmaxwarns"] && value ==~ /[0-9]+/ && value.isInteger()
+    }) {
+      m.tasks.kapt = [javacOptions: limits]
+    } else unsupported << "javacOptions"
     if (ext.includeCompileClasspath == true || p.findProperty("kapt.include.compile.classpath") == "true")
       unsupported << "includeCompileClasspath"
     if (ext.detectMemoryLeaks != "default") unsupported << "detectMemoryLeaks"
@@ -586,7 +633,9 @@ def kaptModel = { p, m, v, tests ->
       }
       if (t.annotationProcessorFqNames.get() || extra ||
           t.annotationProcessorOptionProviders || t.kaptProcessJvmArgs.get()) unsupported << "processor overrides"
-      if (t.javacOptions.get() != ["--source": m.tasks.java.source]) unsupported << "javacOptions"
+      // Main and unit tests share the module's options. Gradle supplies --source.
+      if (t.javacOptions.get() != (m.tasks.kapt?.javacOptions ?: [:]) + ["--source": m.tasks.java.source])
+        unsupported << "javacOptions"
       def actual = [:]
       t.kaptPluginOptions.get().each { group ->
         group.allOptions().each { id, entries ->

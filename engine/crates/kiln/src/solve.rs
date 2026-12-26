@@ -145,6 +145,7 @@ fn independent_tools(p: &Project) -> BTreeMap<String, (&Module, Vec<Dep>)> {
         if let Some(d) = &m.features.detekt {
             all.entry(crate::lock::detekt(d)).or_insert_with(|| (m, vec![own("io.gitlab.arturbosch.detekt", "detekt-cli", &d.version)]));
             if let Some(key) = crate::lock::detekt_plugins(d) { all.entry(key).or_insert_with(|| (m, d.plugins.iter().map(library).collect())); }
+            if let Some(key) = crate::lock::detekt_classpath(d) { all.entry(key).or_insert_with(|| (m, d.classpath.iter().map(library).collect())); }
         }
     }
     all
@@ -161,6 +162,32 @@ fn check_ktlint(m: &Module, items: &[Item]) -> Res {
 
 /// One class path that is wanted. Tests are a part of their module: for Gradle both are the same component, and the order depends on that.
 struct Job<'a> { key: String, m: &'a Module, request: Request, root: Side, app: usize, first: Vec<String>, manifests: Option<String>, on: Vec<&'a Dependency> }
+
+/// Follow the selected edges, after substitutions, exclusions and version selection.
+/// Projects and Gradle module metadata distinguish API exports from implementation
+/// dependencies. A Maven POM's compile scope makes no such distinction. Keep a
+/// fileless component transparent so an artifact reached by a redirect stays visible.
+fn strict_compile<'a>(items: &'a [Item], artifact: impl Fn(&'a Item) -> Option<&'a str>) -> Res<HashSet<String>> {
+    let root = items.iter().position(|i| i.root).ok_or("strictDeps requires a resolved compile graph")?;
+    let mut todo = items[root].deps.clone();
+    let mut seen = HashSet::new();
+    let mut keep = HashSet::new();
+    while let Some(index) = todo.pop() {
+        if !seen.insert(index) { continue; }
+        let item = &items[index];
+        if &*item.id.0 == PROJECT {
+            keep.insert(item.id.1.to_string());
+        } else if let Some(name) = artifact(item) {
+            keep.insert(name.to_string());
+            let side = &item.component.variants[item.variant];
+            if !matches!(side.files, Files::Listed(_)) || side.get(USAGE).map(|u| &**u) != Some("java-api") {
+                continue;
+            }
+        }
+        todo.extend(&item.deps);
+    }
+    Ok(keep)
+}
 
 /// `apps` are applications with the names of their variants.
 pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<(String, String)>, repos: &Repos, store: &Store, threads: usize) -> Res<Lock> {
@@ -476,6 +503,14 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         for i in items { if i.root || i.files.is_empty() { continue; }
             if &*i.id.0 == PROJECT { let n = i.id.1.to_string(); let a = p.module(&n).is_some_and(|m| m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources())); add(n.clone(), a); if j.manifests.is_some() || j.key.starts_with("binding ") { for f in own_files[j.app].get(&n).into_iter().flatten() { add(f.clone(), f.ends_with(".aar")); } } continue; }
             if let Some(k) = names.get(&(name(i), i.files.clone())) { add(k.clone(), l.libraries[k].iter().any(|e| e.file.ends_with(".aar"))); }
+        }
+        if let Some(target) = j.key.strip_prefix("compile ").filter(|target|
+            j.m.features.strict_deps && target.split(' ').next() == Some(j.m.path.as_str())) {
+            let keep = strict_compile(items, |item|
+                names.get(&(name(item), item.files.clone())).map(String::as_str))?;
+            // Filter after resolution to retain the original order, local files and classifiers.
+            let strict = list.iter().filter(|n| n.starts_with("./") || keep.contains(*n)).cloned().collect();
+            l.lists.insert(format!("strictCompile {target}"), strict);
         }
         if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("runtime ") && !j.m.is_synthetic() { l.lists.insert(j.key.clone(), list); }
     }
@@ -1009,6 +1044,48 @@ mod source_tool_tests {
         assert_eq!(lock.stale(&edge), None);
         assert!(lock.stale(&align).is_some());
         crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn strict_deps_is_local_to_main_and_invalidates_only_opted_in_locks() {
+        let d = folder();
+        let plain = project(&d, "", "");
+        let mut lock = Lock::default();
+        lock.note(&plain);
+        assert_eq!(lock.stale(&project(&d, "", "strictDeps false")), None);
+        let defaults = "defaults [Module { strictDeps true }]";
+        let strict = project(&d, defaults, "");
+        let m = strict.module(":m").unwrap();
+        assert!(m.features.strict_deps);
+        assert!(!m.unit_tests().features.strict_deps);
+        assert!(!m.test_fixtures().features.strict_deps);
+        assert!(lock.stale(&strict).unwrap().contains(":m"));
+        assert_eq!(lock.stale(&project(&d, defaults, "strictDeps false")), None);
+        lock.note(&strict);
+        assert!(lock.stale(&plain).unwrap().contains(":m"));
+        crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn strict_compile_follows_fileless_redirects_and_keeps_direct_pom_children() {
+        let item = |name: &str, files, deps| {
+            let mut variant = side("compile", "java-api", vec![]);
+            variant.files = files;
+            let component = Arc::new(Component { variants: vec![variant], from: 0 });
+            Item { id: ("fixture".into(), name.into()), version: "1".into(), component, variant: 0,
+                files: vec![], deps, through: true, root: name == "root" }
+        };
+        let pom = || Files::Packaging("jar".into());
+        let graph = [
+            item("root", Files::None, vec![1, 4]),
+            item("redirect", Files::None, vec![2]),
+            item("direct", pom(), vec![3, 4]),
+            item("transitive", pom(), vec![]),
+            item("also-direct", pom(), vec![]),
+        ];
+        let found = strict_compile(&graph, |i| (&*i.id.1 != "redirect").then_some(&*i.id.1)).unwrap();
+        assert_eq!(found, HashSet::from(["direct".into(), "also-direct".into()]));
+        assert!(strict_compile(&graph[1..], |_| None).is_err());
     }
 
     #[test]

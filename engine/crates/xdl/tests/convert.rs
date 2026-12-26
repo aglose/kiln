@@ -843,6 +843,7 @@ fn kapt_scopes_and_options_round_trip_without_disclosing_argument_values() {
         ("kaptTestDemoDebug", json!({"lib": "g:unitVariant:1"})),
     ], false);
     lib["kaptOptions"] = json!({"correctErrorTypes":true, "useBuildCache":false, "arguments":{"sample.key":"PRIVATE=x,y"}});
+    lib["tasks"]["kapt"] = json!({"javacOptions":{"-Xmaxerrs":"128", "-Xmaxwarns":"0"}});
     let mut model = json!({"name":"sample", "root":"/p", "variant":"demoDebug", "modules":[lib]});
     let done = convert(&model, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
@@ -866,9 +867,18 @@ fn kapt_scopes_and_options_round_trip_without_disclosing_argument_values() {
     let opts = m.kotlin.kapt.as_ref().unwrap();
     assert!(opts.correct_error_types && !opts.use_build_cache);
     assert_eq!(opts.arguments["sample.key"], "PRIVATE=x,y");
+    assert_eq!(opts.javac_options["-Xmaxerrs"], "128");
+    assert_eq!(m.unit_tests().kotlin.kapt.unwrap().javac_options["-Xmaxwarns"], "0");
     let differences = |model: &Value| compare(model, &p).into_iter()
         .filter(|l| !l.same() && l.what.starts_with("kapt")).collect::<Vec<_>>();
     assert!(differences(&model).is_empty());
+    for task in [json!({"javacOptions":{"-Xmaxerrs":"129", "-Xmaxwarns":"0"}}), json!({}), json!(null)] {
+        let mut other = model.clone();
+        other["modules"][0]["tasks"]["kapt"] = task;
+        let diff = differences(&other);
+        assert_eq!(diff.len(), 1);
+        assert_eq!(diff[0].what, "kapt javacOptions");
+    }
     model["modules"][0]["kaptOptions"]["arguments"]["sample.key"] = json!("PRIVATE!");
     let differences = differences(&model);
     assert_eq!(differences.len(), 1);

@@ -14,3 +14,4 @@ roxmltree = "0.21"
 blake3 = "1"
 sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "platform-verifier"] }
+wasmi = { version = "2.0.6", default-features = false, features = ["std", "stable", "deterministic", "validate", "portable-dispatch"] }
