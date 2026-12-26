@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Compare Compose Multiplatform 1.13 resource import with a live Gradle build."""
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+from kmp import KILN, kiln, write
+
+
+def resources(archive, prefix=""):
+    with ZipFile(archive) as package:
+        return {name.removeprefix(prefix): package.read(name) for name in package.namelist()
+                if name.startswith(prefix + "composeResources/") and not name.endswith("/")}
+
+
+def check(root):
+    gradle = os.environ.get("GRADLE") or next(
+        Path.home().glob(".gradle/wrapper/dists/gradle-9.9.4-bin/*/gradle-9.9.4/bin/gradle"), None)
+    assert gradle, "Set GRADLE to the Gradle 9.9.4 executable"
+    write(root, "gradlew", f'#!/bin/sh\nexec "{gradle}" "$@"\n').chmod(0o755)
+    write(root, "settings.gradle", """pluginManagement { repositories { mavenCentral(); google(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { mavenCentral(); google() } }
+rootProject.name = 'resource-fixture'
+include ':shared'
+""")
+    # Hot reload adds a separate plugin and a jvmDev compilation.
+    properties = write(root, "gradle.properties", "org.jetbrains.compose.hot.reload.disable=true\n")
+    script = write(root, "shared/build.gradle", """plugins {
+    id 'org.jetbrains.kotlin.multiplatform' version '2.5.0'
+    id 'org.jetbrains.kotlin.plugin.compose' version '2.5.0'
+    id 'org.jetbrains.compose' version '1.13.0'
+    id 'com.android.kotlin.multiplatform.library' version '9.3.2'
+}
+kotlin {
+    jvm()
+    android { namespace = 'sample.shared'; compileSdk = 36; minSdk = 24; androidResources.enable = true }
+    sourceSets.commonMain.dependencies {
+        api 'org.jetbrains.compose.runtime:runtime:1.13.0'
+        api 'org.jetbrains.compose.components:components-resources:1.13.0'
+    }
+}
+compose.resources {
+    packageOfResClass = 'sample.generated.resources'
+    nameOfResClass = 'UiRes'
+    publicResClass = true
+}
+""")
+    write(root, "shared/src/commonMain/composeResources/values/strings.xml",
+          '<resources><string name="hello">Hello!</string></resources>')
+    write(root, "shared/src/commonMain/composeResources/files/sample.txt", "payload")
+    source = write(root, "shared/src/commonMain/kotlin/Use.kt", """package sample
+import sample.generated.resources.*
+fun greeting() = UiRes.string.hello
+""")
+    # Populate the real generated source directories before strict import.
+    subprocess.run(["./gradlew", ":shared:jvmJar", ":shared:generateActualResourceCollectorsForAndroidMain",
+                    "--no-configuration-cache", "-q"], cwd=root, check=True)
+    expected = resources(next((root / "shared/build/libs").glob("*.jar")))
+    assert set(expected) == {"composeResources/sample.generated.resources/" + path
+                             for path in ("values/strings.commonMain.cvr", "files/sample.txt")}, expected
+    result = kiln(root, "import")
+    assert not result["gaps"], result
+    xdl = root / "shared/kiln.xdl"
+    original = xdl.read_text()
+    settings = [('packageOfResClass "sample.generated.resources"', 'packageOfResClass "other.resources"'),
+                ('nameOfResClass "UiRes"', 'nameOfResClass "Res"'),
+                ('publicResClass true', 'publicResClass false')]
+    assert "composeResources {" in original and all(a in original for a, _ in settings), original
+    model = root / ".kiln/gradle.json"
+    kiln(root, "check", "--model", str(model))
+    jar = kiln(root, "build", ":shared", "--target", "jvm", "--locked")["jar"]
+    aar = kiln(root, "build", ":shared", "--target", "android", "--locked")["aar"]
+    assert resources(jar) == resources(aar, "assets/") == expected
+    for old, new in settings:
+        xdl.write_text(original.replace(old, new))
+        error = kiln(root, "check", "--model", str(model), ok=False)
+        assert "Compose resource settings differ" in str(error), error
+    xdl.write_text(original)
+    data = json.loads(model.read_text())
+    shared = next(m for m in data["modules"] if m["path"] == ":shared")
+    shared["kmp"]["composeResources"]["plugin"] = "0" * 64
+    changed = write(root, "changed.json", json.dumps(data))
+    error = kiln(root, "check", "--model", str(changed), ok=False)
+    assert "plugin ComposePlugin" in str(error), error
+
+    gradle_text = script.read_text()
+    # Gradle's defaults must agree with leaving both optional XDL fields out.
+    script.write_text(gradle_text.replace("nameOfResClass = 'UiRes'", "").replace("publicResClass = true", ""))
+    xdl.write_text(original.replace(settings[1][0], "").replace(settings[2][0], ""))
+    source.write_text(source.read_text().replace("UiRes.string", "Res.string"))
+    result = kiln(root, "import", "--offline")
+    assert not result["gaps"], result
+    xdl.write_text(original)
+    source.write_text(source.read_text().replace("Res.string", "UiRes.string"))
+
+    def refused(text, reason):
+        script.write_text(text)
+        error = kiln(root, "import", "--offline", ok=False)
+        assert reason in str(error), error
+
+    extra = "build/generated/compose/resourceGenerator/kotlin/custom"
+    write(root, f"shared/{extra}/Other.kt", "class Other")
+    refused(gradle_text + f"kotlin.sourceSets.commonMain.kotlin.srcDir('{extra}')\n", "custom KMP source directory")
+    refused(gradle_text.replace("packageOfResClass = 'sample.generated.resources'", ""),
+            "explicit packageOfResClass")
+    refused(gradle_text + "compose.resources { generateResClass = never }\n", "Compose resource generation")
+    refused(gradle_text + "tasks.named('generateComposeResClass') { enabled = false }\n",
+            "Compose Multiplatform resource task settings")
+    refused(gradle_text + """def extra = tasks.register('extraInput') { doLast { throw new GradleException('must not run') } }
+tasks.named('generateResourceAccessorsForCommonMain') { dependsOn extra }
+""", "Compose Multiplatform resource task settings")
+    refused(gradle_text + "tasks.named('assembleJvmMainResources') { enabled = false }\n",
+            "Compose Multiplatform resource preparation or packaging")
+    refused(gradle_text + """compose.resources {
+    customDirectory('commonMain', providers.provider { layout.projectDirectory.dir('elsewhere') })
+}
+""", "Compose Multiplatform resource directories")
+    platform = write(root, "shared/src/jvmMain/composeResources/files/platform.txt", "more")
+    refused(gradle_text, "Compose Multiplatform resource directories")
+    platform.unlink()
+    platform.parent.rmdir()
+    platform.parent.parent.rmdir()
+    properties.write_text("")
+    refused(gradle_text, "plugin ComposeHotReloadPlugin")
+    print("Compose resource import, JVM and Android resource bytes, settings drift and unsupported inputs passed.")
+
+
+if __name__ == "__main__":
+    os.environ["KILN_CACHE"] = "off"
+    os.environ.pop("KILN_OUT", None)
+    with TemporaryDirectory(prefix="kiln-compose-import-") as tmp:
+        root = Path(tmp).resolve()
+        try:
+            check(root)
+        finally:
+            subprocess.run([KILN, "stop"], cwd=root)

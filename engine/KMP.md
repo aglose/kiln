@@ -133,7 +133,9 @@ links automatically. Use `--klib` to skip all framework links for this
 build. It leaves previously linked frameworks untouched. Only consume the
 outputs reported by the current command. `--framework` without a block requests a dynamic
 framework called `Shared`. Set `isStatic true` for an archive of Mach-O
-objects. A native compile can be reused when the sources, compiler,
+objects. Add `--variant debug` to a framework build to include Kotlin/Native
+debugger support in the link. The KLIB can be reused across these links.
+A native compile can be reused when the sources, compiler,
 arguments, dependency bytes and previous output still match. Tests execute
 again even when their executable is reused.
 
@@ -158,6 +160,54 @@ compatible distribution. Launcher overrides such as `JAVA_OPTS` or
 [worker fixture](tests/konan_worker.py) compares warm edits against a
 clean standalone compile and checks error recovery and shutdown.
 
+## Compose Multiplatform resources
+
+Use a single resource directory at `src/commonMain/composeResources` for
+a KMP library or `src/main/composeResources` for a JVM library. Add the
+Compose resource runtime to the library's dependencies. This example uses
+the format verified against Compose Multiplatform 1.13.0.
+
+```xdl
+kmpLibrary {
+  jvm { java 21 }
+  android { namespace "sample.ui", compileSdk 36, minSdk 28 }
+  iosSimulatorArm64 {}
+  compose {}
+  composeResources {
+    packageOfResClass "sample.generated.resources"
+    nameOfResClass "UiRes"
+    publicResClass true
+  }
+  commonMain {
+    api ["org.jetbrains.compose.components:components-resources:1.13.0"]
+    implementation ["org.jetbrains.compose.runtime:runtime:1.13.0"]
+  }
+}
+```
+
+The package is required. The resource class defaults to `Res` with
+internal visibility. Kiln generates Kotlin accessors and collectors for
+drawables, fonts, strings, arrays and plurals. Put raw files under
+`files/`. Language, region, light/dark and density qualifiers select
+alternatives. Unsupported names and duplicate variants fail the build.
+
+The JAR includes `composeResources/<package>/`. The AAR and consuming
+Android app use `assets/composeResources/<package>/`. Native builds report
+a `composeResources` directory alongside the KLIB or framework. Copy its
+contents into the app bundle. This directory includes project dependencies.
+Kiln does not collect external native libraries' resources or modify Xcode
+projects.
+
+The KMP Android target defaults to generating an Android R class for
+compatibility with existing Kiln builds. Set `androidResources false`
+inside `android {}` for libraries with no Android resources or R class.
+An import reads the Android plugin setting. Supplying Android res files
+with the switch off fails the build.
+
+Native builds apply the locked Metro compiler plugin and its options
+before Compose and serialization. Metro runs in a standalone compiler.
+The KLIB records the short module name and KDoc used in Objective-C headers.
+
 ## Gradle migration and limits
 
 Run `kiln import` in a working Gradle project. Kiln reads Kotlin Multiplatform
@@ -165,10 +215,13 @@ targets, named source sets, dependencies and Apple framework settings. It
 compares resolved JVM and Android compile and runtime classpaths and native
 KLIBs. Both Android library plugins are recognized. The live fixture uses
 `com.android.kotlin.multiplatform.library` with Gradle 9.9.4 and AGP 9.3.3. The hierarchy fixture also checks AGP 9.3.2.
-Use `kiln check --gradle` to repeat the comparison.
+Use `kiln check --gradle` to repeat the comparison. Compose resource
+import checks the 1.13.0 plugin, standard generation tasks, explicit
+package, visibility and resource class name. Custom task wiring, altered
+directories and hot reload still block import.
 
 Custom target names, JS, Wasm, project
-cinterop tasks, CocoaPods and Compose Multiplatform resources are outside
+cinterop tasks, CocoaPods and custom Compose resource directories are outside
 this build path. Import reports unsupported targets and integrations.
 Native KSP, device or simulator test execution, XCFramework assembly and
 publishing multiplatform metadata are outside the current scope.

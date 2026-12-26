@@ -3,6 +3,8 @@ mod build;
 mod cache;
 mod cmake;
 mod compile;
+mod compose;
+mod compose_resources;
 mod databinding;
 mod device;
 mod instrument;

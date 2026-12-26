@@ -316,6 +316,12 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
         if let Some(a) = m.android.as_ref().filter(|a| a.compile_sdk_minor.is_some()) {
             parts.push(serde_json::json!(["platform", m.path, a.platform()]).to_string());
         }
+        if m.android.as_ref().is_some_and(|a| !a.android_resources) {
+            parts.push(format!("{} no Android resources", m.path));
+        }
+        if let Some(c) = &m.features.compose_resources {
+            parts.push(serde_json::json!(["composeResources", m.path, c.package, c.class_name, c.public]).to_string());
+        }
         if let Some(k) = &m.kotlin.kmp {
             for test in [false, true] {
                 let sets = k.sets(test);
@@ -339,7 +345,7 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
             } else {
                 sums.extend(lock.list(&lock::local_plugin(m, &plugin.id)));
             }
-            parts.push(serde_json::json!(["compilerPlugin", m.path, plugin.id, plugin.options, sums]).to_string());
+            parts.push(serde_json::json!([if plugin.tests_only { "testCompilerPlugin" } else { "compilerPlugin" }, m.path, plugin.id, plugin.options, sums]).to_string());
         }
         let Some(a) = &m.android else { continue };
         // Cover overrides as well. A missing property in an inactive flavor

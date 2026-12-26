@@ -1,4 +1,10 @@
-# KotlinConf shared library benchmark
+# KotlinConf migration and benchmarks
+
+[Build the five-module application](#build-the-application-with-kiln) or
+[compare its products with Gradle](#compare-the-application-with-gradle).
+The measurements immediately below cover only the core library.
+
+## Core library benchmark
 
 [The runner](tests/kotlinconf_core.py) compares the local editing loop for
 [`:core` in JetBrains/kotlinconf-app](https://github.com/JetBrains/kotlinconf-app/tree/2e543d696f2916d1de652fd6df1772d370f7c65d/core).
@@ -86,17 +92,102 @@ work was running on this Mac. The one-minute load ranged from 5.87 to
 as observations for this library on this machine. Whole-app and cold
 builds need separate measurements.
 
-## Remaining work for the application
+## Build the application with Kiln
 
-The next module is `:app:ui-components`. It needs generated Compose resource
-accessors and platform resource packaging alongside its
-[shared source sets](KMP_HIERARCHY.md). Then `:app:shared` needs Metro,
-serialization, test-only power-assert and a static simulator framework.
-Check the generated Objective-C header and exported symbols against Gradle.
-The library measurements above skip that link entirely.
+The [migration script](tests/kotlinconf_migrate.py) takes the same pinned
+Git revision and writes a new project outside the clone. It uses handwritten
+XDL for `:core`, `:app:ui-components`, `:app:shared`, `:app:desktopApp` and
+`:app:androidApp`. It keeps the version catalog and two Native runtime
+settings. The new directory has no Gradle build scripts or wrapper. You can
+create and build it without running Gradle.
 
-Before timing the Android and desktop apps, compare APK manifests, resource
-tables, Compose assets and dex class inventories, including the generated
-AboutLibraries resource. Compare desktop class names and run the same
-shared tests. For both apps verify that the edit reaches the product and
-that Kiln matches its own clean build after editing and reverting.
+Use the tools and clone above, plus Android build tools 36.0.0. Choose a
+new destination with an existing parent directory.
+
+```sh
+export PATH="$PWD/engine/target/release:$PATH"
+python3 -u engine/tests/kotlinconf_migrate.py /tmp/kotlinconf-app /tmp/kotlinconf-kiln
+(
+  set -e
+  cd /tmp/kotlinconf-kiln
+  kiln lock
+  kiln build :app:androidApp --locked
+  kiln build :app:desktopApp --locked
+  kiln test :app:shared --target jvm --locked
+  kiln build :app:shared --target iosSimulatorArm64 --klib --locked
+  kiln build :app:shared --target iosSimulatorArm64 --framework --variant debug --locked
+)
+```
+
+Kiln generates the Compose accessors and processed resources from source.
+The migration supplies the empty 30-byte Android AboutLibraries index for
+this revision and rejects a different Gradle index when one is present.
+The full license list is a separate checked-in Compose asset. Supporting
+other revisions will require regenerating that Android index.
+
+## Compare the application with Gradle
+
+Use a separate clean reference clone at the pinned revision. These Gradle
+tasks write build outputs there. Each comparison creates its own temporary
+Kiln project. The [manual macOS job](../.github/workflows/engine-kmp-profile.yml)
+also runs the standalone migration and saves JSON reports.
+
+```sh
+export KILN="$PWD/engine/target/release/kiln"
+ref=/tmp/kotlinconf-app
+git -C "$ref" checkout --detach 2e543d696f2916d1de652fd6df1772d370f7c65d
+(
+  cd "$ref" && ./gradlew :app:ui-components:jvmJar :app:shared:jvmJar :app:shared:jvmTest \
+    :app:shared:linkDebugFrameworkIosSimulatorArm64 :app:androidApp:assembleDebug \
+    :app:desktopApp:jar --no-build-cache --max-workers=3
+)
+python3 -u engine/tests/kotlinconf_ui.py "$ref" --out /tmp/ui.json
+python3 -u engine/tests/kotlinconf_shared.py "$ref" --framework --out /tmp/shared.json
+python3 -u engine/tests/kotlinconf_tests.py "$ref"
+python3 -u engine/tests/kotlinconf_desktop.py "$ref" --out /tmp/desktop.json
+python3 -u engine/tests/kotlinconf_android.py "$ref" --out /tmp/android.json
+python3 -u engine/tests/kotlinconf_profile.py "$ref" --rounds 4 --out /tmp/profile.json
+```
+
+The [APK timing runner](tests/kotlinconf_profile.py) uses the dependencies
+cached by those comparisons. Each round alternates which tool goes first.
+It times unchanged builds, a shared Kotlin edit, a shared asset edit and
+each undo offline. It checks the string in DEX and the asset inside the APK
+after each build. Kiln must restore its original signed APK checksum.
+A single local smoke run under load exercised these checks. Use repeated
+runs on an idle machine before drawing conclusions about build speed.
+
+### Local application checks on 26 December 2026
+
+These reports came from successive development builds on Apple silicon.
+They describe the pinned Android debug and desktop artifacts and the
+shared libraries. The core timings above used an earlier binary.
+
+- [UI](benchmarks/kotlinconf/ui.json) matched 118 resources, 176 collector
+  entries and all 139 class names on each JVM and Android target. See
+  [the UI checks](KOTLINCONF_UI.md) for the translation edit and KLIB ABI.
+- [Shared](benchmarks/kotlinconf/shared.json) matched all 775 JVM and 790
+  Android class names. All except the 13 generated resource classes on
+  each target matched byte for byte. The generated public APIs matched.
+  The same ten JVM tests passed. The simulator KLIB ABI and all 272
+  staged resources matched. The [static arm64 debug framework](benchmarks/kotlinconf/framework.json) matched
+  Gradle's module map, 24,301-line Objective-C header and 30,819 exported
+  symbols, including 1,096 Objective-C symbols.
+- [Desktop](benchmarks/kotlinconf/desktop.json) matched JAR entry names,
+  public signatures, application bytecode and resources. Eight generated
+  resource classes differed internally. A title edit matched a clean
+  build. Undo restored the original Kiln JAR.
+- [Android](benchmarks/kotlinconf/android.json) matched all 2,278 KotlinConf
+  class names, decoded manifest and resource table, and 838 non-DEX
+  entries including compression, 272 Compose assets and eight native
+  libraries. The comparison ignores source line numbers in binary XML.
+  The unchanged build ran zero of 506 steps. A shared asset edit ran only
+  packaging and matched a clean signed APK. Undo restored its original hash.
+
+Gradle produced 29,090 classes in 17 DEX files and a 51,486,724-byte APK.
+Kiln produced 29,205 in 186 files and a 53,857,520-byte APK. The inventory
+differences were D8-generated helpers, seven unique to Gradle and 122 to
+Kiln. D8 also reported Kotlin metadata parsing and rewriting warnings.
+These structural checks leave runtime behavior unverified. Further work
+includes launching both applications, packaging an iOS app, release
+signing, JS and Wasm. The server and admin tools are outside the migration.

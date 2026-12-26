@@ -214,6 +214,9 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             if licensee_edges.as_ref().is_some_and(|edges| edges.iter().any(|e| e == work)) { continue; }
             if !generators.contains(work) { l.push(format!("Kiln cannot verify Gradle's {work}")); }
         }
+        if m.features.compiler_plugins.iter().any(|plugin| plugin.tests_only) {
+            l.push("Gradle test-only compiler plugin scope could not be verified".into());
+        }
         if x["kind"] == "kmpLibrary" {
             kmp(x, m, p, &mut l);
         } else {
@@ -325,6 +328,9 @@ fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
         }
         if !cfg.is_object() { out.push(format!("Gradle has no KMP target {}",k.target)); continue; }
         if let Some(a) = &module.android {
+            if cfg["androidResources"].as_bool().unwrap_or(true) != a.android_resources {
+                out.push("KMP Android resource setting differs".into());
+            }
             if cfg["namespace"] != a.namespace || cfg["compileSdk"] != a.compile_sdk || cfg["compileSdkMinor"].as_i64().unwrap_or(0) != a.compile_sdk_minor.unwrap_or(0) || cfg["minSdk"] != a.min_sdk {
                 out.push("KMP Android namespace or SDK differs".into());
             }
@@ -339,12 +345,28 @@ fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
     if (x["serialization"] == true) != m.features.kotlin_serialization || (x["compose"] == true) != m.features.compose.is_some() {
         out.push("KMP compiler plugins differ".into());
     }
+    let resources = kiln_xdl::convert::compose_resources(x);
+    let verified = resources.is_some() && resources == m.features.compose_resources;
+    if !verified && (!model["composeResources"].is_null() || m.features.compose_resources.is_some()) {
+        out.push("KMP Compose resource settings differ or could not be verified".into());
+    }
     if x["versions"]["kotlin"] != p.kotlin_version { out.push("KMP Kotlin version differs".into()); }
+    let generated = p.root.join(&m.dir).join("build/generated/compose/resourceGenerator/kotlin");
     for (name,cfg) in model["sourceSets"].as_object().into_iter().flatten() {
         let usual = p.root.join(&m.dir).join("src").join(name).join("kotlin");
         let used = ["api","implementation","compileOnly","runtimeOnly"].iter().any(|b| cfg[*b].is_array());
         if !sets.contains(name) && (used || holds_files(&usual)) { out.push(format!("unsupported KMP source set {name}")); }
         for dir in words(&cfg["dirs"]) {
+            // Cover only the outputs verified for this source set, never
+            // arbitrary Kotlin under build/generated or another set's output.
+            if verified {
+                let dir = Path::new(dir);
+                if name == "commonMain" && (dir == generated.join("commonResClass") || dir == generated.join("commonMainResourceAccessors")) {
+                    continue;
+                }
+                if (name == "commonMain" || name.strip_suffix("Main").is_some_and(|t| names.contains(t)))
+                    && dir == generated.join(format!("{name}ResourceCollectors")) { continue; }
+            }
             if Path::new(dir) != usual && holds_files(Path::new(dir)) { out.push(format!("custom KMP source directory {dir}")); }
         }
     }

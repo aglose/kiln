@@ -1,4 +1,4 @@
-name: KotlinConf shared library comparison
+name: KotlinConf Android, desktop and shared library comparison
 on:
   workflow_dispatch:
 permissions: { contents: read }
@@ -7,7 +7,7 @@ jobs:
   compare:
     name: Check JVM, Android and iOS Simulator outputs and record warm times
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -22,7 +22,7 @@ jobs:
       - uses: android-actions/setup-android@v3
       - name: Prepare Android and Kotlin/Native
         run: |
-          sdkmanager 'platforms;android-37.2' 'build-tools;36.0.0'
+          python3 engine/tests/install_sdk.py 'platforms;android-37.2' 'build-tools;36.0.0'
           curl -fsSL --retry 3 -o native.tar.gz https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-native-prebuilt/2.5.0/kotlin-native-prebuilt-2.5.0-macos-aarch64.tar.gz
           echo '70c5e9fd067b3f687ab9f176842b353972cbd675945cf2ed4a1f298c21112d19  native.tar.gz' | shasum -a 256 -c -
           mkdir -p "$HOME/.konan"
@@ -34,8 +34,41 @@ jobs:
           python3 -u engine/tests/konan_worker.py --version 2.5.0
           python3 -u engine/tests/kotlinconf_core.py kotlinconf --rounds 5 --out kotlinconf-core-kiln-first.json
           python3 -u engine/tests/kotlinconf_core.py kotlinconf --rounds 5 --gradle-first --offline --out kotlinconf-core-gradle-first.json
+      - name: Verify native Metro generation and compare KotlinConf UI edits with Gradle
+        run: |
+          export KILN="$PWD/engine/target/release/kiln"
+          python3 -u engine/tests/kmp_metro.py
+          python3 -u engine/tests/kotlinconf_ui.py kotlinconf --out kotlinconf-ui.json
+      - name: Build the pinned application references with Gradle
+        working-directory: kotlinconf
+        run: |
+          ./gradlew :app:ui-components:jvmJar :app:shared:jvmJar :app:shared:jvmTest \
+            :app:shared:linkDebugFrameworkIosSimulatorArm64 :app:androidApp:assembleDebug \
+            :app:desktopApp:jar --no-build-cache --max-workers=3
+      - name: Compare shared libraries, JVM tests and application products
+        run: |
+          export KILN="$PWD/engine/target/release/kiln" KILN_THREADS=2
+          python3 -u engine/tests/kotlinconf_shared.py kotlinconf --framework --out kotlinconf-shared.json
+          python3 -u engine/tests/kotlinconf_tests.py kotlinconf
+          python3 -u engine/tests/kotlinconf_desktop.py kotlinconf --out kotlinconf-desktop.json
+          python3 -u engine/tests/kotlinconf_android.py kotlinconf --out kotlinconf-android.json
+      - name: Build the standalone five-module migration with Kiln
+        run: |
+          export KILN="$PWD/engine/target/release/kiln" KILN_THREADS=2 KILN_CACHE=off
+          python3 -u engine/tests/kotlinconf_migrate.py kotlinconf "$RUNNER_TEMP/kotlinconf-kiln"
+          cd "$RUNNER_TEMP/kotlinconf-kiln"
+          "$KILN" lock
+          "$KILN" build :app:androidApp --locked
+          "$KILN" build :app:desktopApp --locked
+          "$KILN" test :app:shared --target jvm --locked
+          "$KILN" build :app:shared --target iosSimulatorArm64 --klib --locked
+      - name: Measure warm APK builds with alternating run order
+        run: |
+          export KILN="$PWD/engine/target/release/kiln"
+          python3 -u engine/tests/kotlinconf_profile.py kotlinconf --rounds 4 --out kotlinconf-profile.json
       - uses: actions/upload-artifact@v6
+        if: always()
         with:
-          name: kotlinconf-core
-          path: kotlinconf-core-*.json
+          name: kotlinconf-comparisons
+          path: kotlinconf-*.json
           if-no-files-found: error

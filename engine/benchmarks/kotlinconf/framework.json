@@ -1,0 +1,17 @@
+{
+  "revision": "2e543d696f2916d1de652fd6df1772d370f7c65d",
+  "kiln_sha256": "5d5e07e367dd52eeff324937e463895d90dfaa1dea766d1eafdda97d89de50c7",
+  "products": {
+    "iosSimulatorArm64": {
+      "abi_sha256": "0d506ae112eef8280ee8f69f772b2f30dfdba84ac1ba474704a682e9ea424943",
+      "resource_sha256": "c00cceb6b3cf13e6ddc183be9ca7966ffed78fd38bc2926f0b400e79aa840f68",
+      "framework": {
+        "header_sha256": "dae10b58a7d6b3df297ab40b536499f39552c5394e96b8285786882da577b534",
+        "objc_exports": 1096,
+        "exports": 30819,
+        "export_sha256": "a457eae50800aa588d3bddd844185eebf3539a05d937c9c856eccf0b2b282522"
+      },
+      "archive_sha256": "9b4fcd3aa70b800fc283197ebea50d792452f9903be3e4720591d535625fafb8"
+    }
+  }
+}

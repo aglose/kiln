@@ -1,10 +1,13 @@
 """Rate limiting can interrupt Gradle or Kiln's subsequent resolution."""
+import json
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import call, patch
 
 import import_ci
+from duckduckgo_build import kiln
 
 
 GRADLE = ["Gradle failed, and without it Kiln cannot see the project",
@@ -40,6 +43,30 @@ class ImportRetries(unittest.TestCase):
         self.pending()
         self.check([KILN, GAPS], [self.start, self.resume], [60])
         self.check([KILN] * 3, [self.start, self.resume, self.resume], [60, 120])
+
+    def test_strict_release_import_resumes_and_returns_the_actual_report(self):
+        self.pending()
+        report = {"ok": True, "variant": "fdroidRelease", "gaps": [], "order": []}
+        failed = {"ok": False, "errors": [{"message": KILN[0]}]}
+        attempts = [subprocess.CompletedProcess([], 1, json.dumps(failed)),
+                    subprocess.CompletedProcess([], 0, json.dumps(report))]
+        with patch("subprocess.run", side_effect=attempts) as run, patch("import_ci.time.sleep") as sleep:
+            self.assertEqual(kiln(self.root, "fdroidRelease", "import"), report)
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+            ["kiln", "import", "--variant", "fdroidRelease", "--json"],
+            ["kiln", "import", "--model", ".kiln/gradle.json", "--json"]])
+        sleep.assert_called_once_with(60)
+
+    def test_strict_import_exhaustion_and_non_import_failures_are_fatal(self):
+        self.pending()
+        for command, attempts in [("import", 3), ("build", 1)]:
+            failure = json.dumps({"ok": False, "errors": [{"message": KILN[0]}]})
+            with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, failure)) as run, \
+                    patch("import_ci.time.sleep") as sleep:
+                with self.assertRaisesRegex(RuntimeError, "429 Too Many Requests"):
+                    kiln(self.root, "fdroidRelease", command)
+                self.assertEqual(run.call_count, attempts)
+                self.assertEqual(sleep.call_count, attempts - 1)
 
     def test_only_resume_an_incomplete_import(self):
         self.check([KILN], [self.start], [])

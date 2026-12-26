@@ -137,6 +137,19 @@ impl Engine {
         let rel = module.trim_start_matches(':').replace(':', "/");
         if rel.is_empty() { self.dir.join("@root") } else { self.dir.join(rel) }
     }
+    /// The compiler, packaging and test classpath may request this in parallel.
+    pub fn compose_resources(&self, m: &kiln_xdl::project::Module) -> Res<Option<PathBuf>> {
+        if m.features.compose_resources.is_none() { return Ok(None); }
+        let cell = self.once.lock().unwrap().entry(format!("compose/{}", m.path)).or_default().clone();
+        cell.get_or_init(|| {
+            let at = self.at(&m.path);
+            let start = Instant::now();
+            if crate::compose::prepare(&self.p.root, m, &at, &self.hashes)? {
+                self.worked(&format!("{} composeResources", m.path), start, "Compose resources or outputs changed");
+            }
+            Ok(at.join("compose-generated/resources"))
+        }).clone().map(Some)
+    }
     /// Runs a step only if its key changed or `outs` are gone. True if it ran.
     pub fn keyed(&self, step: &str, key: String, outs: &[&Path], run: impl FnOnce() -> Res<Vec<String>>) -> Res<bool> {
         if self.rec(step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(false); }

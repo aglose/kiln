@@ -259,7 +259,8 @@ dependencies { implementation project(':shared') }
         shared.write_text(shared.read_text().replace("compileSdk = 36", "compileSdk { version = release(37) { minorApiLevel = 2 } }"))
     result = kiln(root, "import")
     assert not result["gaps"], result
-    assert "kmpLibrary" in (root / "shared/kiln.xdl").read_text()
+    config = (root / "shared/kiln.xdl").read_text()
+    assert "kmpLibrary" in config and "androidResources false" in config, config
     model = json.loads((root / ".kiln/gradle.json").read_text())
     assert model["gradle"] == "9.9.4"
     lock = (root / "kiln.lock").read_text()
@@ -275,6 +276,17 @@ dependencies { implementation project(':shared') }
         xdl.write_text(original)
     kiln(root, "build", ":app", "--locked")
     assert kiln(root, "build", ":app", "--locked", "--offline")["steps"] == []
+    with ZipFile(root / ".kiln/debug/app/R-all.jar") as classes:
+        assert "sample/shared/R.class" not in classes.namelist()
+    config_path = root / "shared/kiln.xdl"
+    config_path.write_text(config.replace("androidResources false", "androidResources true"))
+    kiln(root, "build", ":app", "--locked", "--offline")
+    with ZipFile(root / ".kiln/debug/app/R-all.jar") as classes:
+        assert "sample/shared/R.class" in classes.namelist()
+    config_path.write_text(config)
+    kiln(root, "build", ":app", "--locked", "--offline")
+    with ZipFile(root / ".kiln/debug/app/R-all.jar") as classes:
+        assert "sample/shared/R.class" not in classes.namelist()
     print("  Gradle 9.9.4 import matched and imported Android application built")
 
 

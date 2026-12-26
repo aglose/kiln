@@ -10,7 +10,7 @@ use crate::diag::Diag;
 use crate::edit::{element_type, rank, record, segments, Seg};
 use crate::eval::{literal, Scoped};
 use crate::format::lay_out;
-use crate::project::{upper, Kmp, Metro, FILE};
+use crate::project::{upper, ComposeResources, Kmp, Metro, FILE};
 use crate::schema::{Schema, Ty};
 use crate::syntax::{quote, Value};
 use serde_json::Value as Json;
@@ -90,6 +90,11 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         if p == "com.android.build.gradle.AndroidKaptPlugin" { return true; }
         if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin" | "DynamicFeaturePlugin" | "AssetPackPlugin" | "KotlinMultiplatformAndroidPlugin") { return true; }
         if p == "app.cash.sqldelight.gradle.SqlDelightPlugin" && crate::sqldelight::model(m).is_some() { return true; }
+        if p == COMPOSE_PLUGIN {
+            // Root plugins are listed on the build, with their settings on the root module.
+            let module = list(m, "modules").find(|x| x["path"] == ":").unwrap_or(m);
+            return compose_resources(module).is_some();
+        }
         // A generic compiler integration does not by itself prove its Gradle
         // wrapper has no other effects. Recognize these standard wrappers
         // only when the selected task reports the expected implementation.
@@ -358,6 +363,23 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
 
 fn text(o: &Json, key: &str) -> Option<String> {
     o.get(key)?.as_str().map(Into::into)
+}
+
+const COMPOSE_PLUGIN: &str = "org.jetbrains.compose.ComposePlugin";
+
+/// Only the reviewed 1.13.0 generator with verified task inputs. Other
+/// versions and older models retain the unknown plugin diagnostic.
+pub fn compose_resources(m: &Json) -> Option<ComposeResources> {
+    let r = &m["kmp"]["composeResources"];
+    if m["kind"] != "kmpLibrary" || r["plugin"] != "f949a82220be5efca5c591e1eec514a399246eeb0526ff91641bad966573f776"
+        || !list(m, "plugins").filter_map(Json::as_str).any(|p| p.trim_end_matches("_Decorated") == COMPOSE_PLUGIN) {
+        return None;
+    }
+    Some(ComposeResources {
+        package: text(r, "packageOfResClass").filter(|s| !s.is_empty())?,
+        class_name: text(r, "nameOfResClass").filter(|s| !s.is_empty())?,
+        public: r["publicResClass"].as_bool()?,
+    })
 }
 
 /// Source-set membership comes from Gradle's direct edges. Preserve diamonds
@@ -707,6 +729,9 @@ impl Names<'_> {
                     "android" => {
                         let namespace = text(cfg, "namespace").ok_or_else(|| format!("{path}: missing KMP Android namespace"))?;
                         facts.push(Fact::one("android.namespace", quote(&namespace)));
+                        if cfg["androidResources"] == false {
+                            facts.push(Fact::one("android.androidResources", "false"));
+                        }
                         if let Some(minor) = cfg["compileSdkMinor"].as_i64().filter(|v| *v != 0) {
                             facts.push(Fact::one("android.compileSdkMinor", minor.to_string()));
                         }
@@ -727,6 +752,11 @@ impl Names<'_> {
             }
             for feature in ["serialization","compose"] {
                 if m[feature] == true { facts.push(Fact::one(feature, "{}")); }
+            }
+            if let Some(res) = compose_resources(m) {
+                facts.push(Fact::one("composeResources.packageOfResClass", quote(&res.package)));
+                facts.push(Fact::one("composeResources.nameOfResClass", quote(&res.class_name)));
+                facts.push(Fact::one("composeResources.publicResClass", res.public.to_string()));
             }
             let parents = kmp_parents(k)?;
             let mut active = BTreeSet::new();

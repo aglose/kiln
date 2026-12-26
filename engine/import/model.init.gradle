@@ -967,6 +967,94 @@ def licensee = { p, v ->
    artifacts: new groovy.json.JsonSlurper().parseText(json)]
 }
 
+// Compose 1.13.0 can derive a package, skip generation, or read resources
+// from providers. Only model a fixed commonMain input and the standard tasks.
+def composeResources = { p, kmp ->
+  def dirs = p.file("src").listFiles()?.findAll { new File(it, "composeResources").isDirectory() }*.name
+  if (!p.plugins.hasPlugin("org.jetbrains.compose")) {
+    if (dirs) kmp.gaps << "Compose Multiplatform resources without org.jetbrains.compose"
+    return
+  }
+  def compose = p.extensions.getByName("compose")
+  def res = compose.extensions.getByName("resources")
+  if (dirs != ["commonMain"] || !res.'getCustomResourceDirectories$compose'().isEmpty()) {
+    kmp.gaps << "Compose Multiplatform resource directories (expected only src/commonMain/composeResources)"
+    return
+  }
+  if (!res.packageOfResClass?.trim() || !res.nameOfResClass?.trim()) {
+    kmp.gaps << "Compose Multiplatform resources without an explicit packageOfResClass and a class name"
+    return
+  }
+  def desktop = compose.extensions.getByName("desktop")
+  if (desktop.'get_isJvmApplicationInitialized$compose'() || desktop.'get_isNativeApplicationInitialized$compose'())
+    kmp.gaps << "Compose desktop application"
+  if (compose.kotlinCompilerPlugin.orNull || compose.kotlinCompilerPluginArgs.get())
+    kmp.gaps << "Compose custom compiler settings"
+  def common = kmp.sourceSets.commonMain
+  def runtime = "org.jetbrains.compose.components:components-resources:1.13.0"
+  if (res.generateResClass == res.never || ![common.api, common.implementation].flatten().any { it?.lib == runtime }) {
+    kmp.gaps << "Compose resource generation (requires components-resources:1.13.0 in commonMain and an enabled Res class)"
+    return
+  }
+  def standard = { t, type ->
+    def predicates = ["Task is enabled"]
+    if (type.startsWith("Generate")) predicates << "Task satisfies onlyIf spec"
+    t.class.name.replace("_Decorated", "") == "org.jetbrains.compose.resources.${type}Task" &&
+      t.enabled && t.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] &&
+      t.onlyIf.specs*.description == predicates && t.finalizedBy.getDependencies(t).empty &&
+      t.taskDependencies.getDependencies(t).every { dep ->
+        dep.project == p && dep.class.name.startsWith("org.jetbrains.compose.resources.")
+      }
+  }
+  def base = p.file("build/generated/compose/resourceGenerator")
+  def packaging = new File("composeResources", res.packageOfResClass)
+  def generator = { name, type, set, dir ->
+    def t = p.tasks.getByName(name)
+    def code = new File(base, "kotlin/" + dir)
+    standard(t, type) && t.packageName.get() == res.packageOfResClass &&
+      t.resClassName.get() == res.nameOfResClass && t.makeAccessorsPublic.get() == res.publicResClass &&
+      t.codeDir.get().asFile == code && kmp.sourceSets[set].dirs.contains(code.path)
+  }
+  def prepared = { set -> new File(base, "preparedResources/$set/composeResources") }
+  def preparation = { set ->
+    def input = p.file("src/$set/composeResources")
+    def xml = p.tasks.getByName("convertXmlValueResourcesFor" + cap(set))
+    def copy = p.tasks.getByName("copyNonXmlValueResourcesFor" + cap(set))
+    def prepare = p.tasks.getByName("prepareComposeResourcesTaskFor" + cap(set))
+    standard(xml, "XmlValuesConverter") && xml.fileSuffix.get() == set && standard(copy, "CopyNonXmlValueResources") &&
+      standard(prepare, "PrepareComposeResources") && prepare.outputDir.get().asFile == prepared(set) &&
+      [xml, copy].every { t -> t.originalResourcesDir.get().asFile == input &&
+        t.outputDir.get().asFile == prepared(set) && t.taskDependencies.getDependencies(t).empty }
+  }
+  def accessors = p.tasks.getByName("generateResourceAccessorsForCommonMain")
+  if (!generator("generateComposeResClass", "GenerateResClass", "commonMain", "commonResClass") ||
+      p.tasks.generateComposeResClass.packagingDir.get() != packaging ||
+      !generator(accessors.name, "GenerateResourceAccessors", "commonMain", "commonMainResourceAccessors") ||
+      accessors.packagingDir.get() != packaging || accessors.disableResourceContentHashGeneration.get() ||
+      accessors.resDir.get() != prepared("commonMain") || accessors.sourceSetName.get() != "commonMain" ||
+      !generator("generateExpectResourceCollectorsForCommonMain", "GenerateExpectResourceCollectors", "commonMain", "commonMainResourceCollectors")) {
+    kmp.gaps << "Compose Multiplatform resource task settings"
+    return
+  }
+  def sets = kmp.sourceSets.keySet().findAll { it.endsWith("Main") }
+  def inputs = sets.collect(prepared)
+  if (!sets.every(preparation) || !kmp.targets.keySet().every { target ->
+    def set = target + "Main"
+    def android = target == "android"
+    def t = p.tasks.getByName(android ? "copyAndroidMainComposeResourcesToAndroidAssets" : "assemble${cap(set)}Resources")
+    def sources = android ? t.from.get().files : t.resourceDirectories.files
+    def output = android ? p.file("build/generated/assets/" + t.name) : new File(base, "assembledResources/" + set)
+    standard(t, android ? "CopyResourcesToAndroidAssets" : "AssembleTargetResources") &&
+      sources.contains(prepared("commonMain")) && inputs.containsAll(sources) &&
+      t.relativeResourcePlacement.get() == packaging && t.outputDirectory.get().asFile == output &&
+      generator("generateActualResourceCollectorsFor" + cap(set), "GenerateActualResourceCollectors", set, set + "ResourceCollectors")
+  }) {
+    kmp.gaps << "Compose Multiplatform resource preparation or packaging"
+    return
+  }
+  kmp.composeResources = [packageOfResClass: res.packageOfResClass, nameOfResClass: res.nameOfResClass, publicResClass: res.publicResClass]
+}
+
 def describe = { p ->
   def v = V
   def a = p.extensions.findByName("android"); def m = [path: p.buildTreePath, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: gradle.rootProject.rootDir.toPath().relativize(p.projectDir.toPath()).toString(), plugins: p.plugins.collect { it.class.name }.unique()]
@@ -993,8 +1081,6 @@ def describe = { p ->
     m.serialization = p.plugins.hasPlugin("org.jetbrains.kotlin.plugin.serialization")
     m.compose = p.plugins.hasPlugin("org.jetbrains.kotlin.plugin.compose")
     if (p.plugins.hasPlugin("org.jetbrains.kotlin.native.cocoapods")) gaps << "KMP CocoaPods integration"
-    if (p.plugins.hasPlugin("org.jetbrains.compose") || p.file("src").listFiles()?.any { new File(it, "composeResources").isDirectory() })
-      gaps << "Compose Multiplatform resources"
     kotlin.targets.each { t ->
       def platform = t.platformType.toString(), name = t.name
       if (platform == "common") return
@@ -1021,6 +1107,8 @@ def describe = { p ->
         if (!legacy && !androidKmp) gaps << "unrecognized KMP Android plugin"
         cfg.namespace = legacy ? a.namespace : t.namespace
         cfg.compileSdk = legacy ? a.compileSdk : t.compileSdk
+        cfg.androidResources = legacy ? true : attempt { t.androidResources.enable }
+        if (cfg.androidResources == null) gaps << "unverified KMP Android resource setting"
         // The KMP target DSL exposes only the major API. Read the platform
         // Gradle actually put on its boot classpath, including e.g. 37.2.
         if (legacy) {
@@ -1049,6 +1137,7 @@ def describe = { p ->
       sets[set.name] = config
     }
     m.kmp = [targets: targets, sourceSets: sets, gaps: gaps]
+    if (!attempt { composeResources(p, m.kmp); true }) gaps << "unverified Compose Multiplatform resources"
     if (!targets) throw new GradleException("No supported KMP target in " + p.path + ": " + gaps.join(", "))
     return m
   }
@@ -1544,6 +1633,7 @@ if (gradle.parent == null) {
     mods.each { m ->
       def proj = projectsByPath[m.path]
       if (proj != null) {
+        if (m.kmp?.composeResources) m.kmp.composeResources.plugin = attempt { fingerprint(proj, "org.jetbrains.compose") }
         def hashes = inactiveTools(proj)
         if (hashes) m.inactiveTools = hashes
       }
