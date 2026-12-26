@@ -1,0 +1,969 @@
+{
+  "revision": "2e543d696f2916d1de652fd6df1772d370f7c65d",
+  "jdk": "openjdk version \"21.0.6\" 2025-01-21",
+  "platform": "macOS-26.1-arm64-arm-64bit",
+  "cpu_count": 12,
+  "kotlin": "2.5.0",
+  "gradle": "9.9.1",
+  "kiln_sha256": "cd4c615bc7172ef272d2c6f835acb5ab8e0e1f9f5e3eefac47ded5184c10f56a",
+  "buck2": "buck2 2026-12-25-4feec86538bed662b924799efbdfae371fe2d3cf",
+  "rounds": 8,
+  "samples": [
+    {
+      "tool": "kiln",
+      "round": 1,
+      "phase": "unchanged",
+      "seconds": 0.015920083,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.49072265625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 1,
+      "phase": "edit",
+      "seconds": 0.641188417,
+      "zone": "Europe/Amsterdam",
+      "load_1min": 7.49072265625,
+      "classes_sha256": "1e8e9a03a8e4fb0cdefed2b3ce56e0192f87292c0f2099bc4301c21372e9d116"
+    },
+    {
+      "tool": "kiln",
+      "round": 1,
+      "phase": "undo",
+      "seconds": 0.500864,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.49072265625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 1,
+      "phase": "unchanged",
+      "seconds": 0.623100417,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.49072265625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 1,
+      "phase": "edit",
+      "seconds": 0.90162275,
+      "zone": "Europe/Amsterdam",
+      "load_1min": 7.49072265625,
+      "classes_sha256": "1e8e9a03a8e4fb0cdefed2b3ce56e0192f87292c0f2099bc4301c21372e9d116"
+    },
+    {
+      "tool": "gradle",
+      "round": 1,
+      "phase": "undo",
+      "seconds": 0.672675417,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.49072265625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 1,
+      "phase": "unchanged",
+      "seconds": 0.134620792,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.49072265625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 1,
+      "phase": "edit",
+      "seconds": 0.653883459,
+      "zone": "Europe/Amsterdam",
+      "load_1min": 7.49072265625,
+      "classes_sha256": "1e8e9a03a8e4fb0cdefed2b3ce56e0192f87292c0f2099bc4301c21372e9d116"
+    },
+    {
+      "tool": "bazel",
+      "round": 1,
+      "phase": "undo",
+      "seconds": 0.562307542,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.2109375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 1,
+      "phase": "unchanged",
+      "seconds": 0.123656625,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.2109375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 1,
+      "phase": "edit",
+      "seconds": 0.734043916,
+      "zone": "Europe/Amsterdam",
+      "load_1min": 7.2109375,
+      "classes_sha256": "1e8e9a03a8e4fb0cdefed2b3ce56e0192f87292c0f2099bc4301c21372e9d116"
+    },
+    {
+      "tool": "buck2",
+      "round": 1,
+      "phase": "undo",
+      "seconds": 0.631028125,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.2109375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 2,
+      "phase": "unchanged",
+      "seconds": 0.522648667,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.2109375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 2,
+      "phase": "edit",
+      "seconds": 0.721499458,
+      "zone": "Europe/Andorra",
+      "load_1min": 7.2109375,
+      "classes_sha256": "acc731e7add9b6d87d0d32e903c615a00965b0f17ac1b83a0f013f850d2fde45"
+    },
+    {
+      "tool": "gradle",
+      "round": 2,
+      "phase": "undo",
+      "seconds": 0.711084833,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.2109375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 2,
+      "phase": "unchanged",
+      "seconds": 0.077157833,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.2109375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 2,
+      "phase": "edit",
+      "seconds": 0.544359958,
+      "zone": "Europe/Andorra",
+      "load_1min": 7.2109375,
+      "classes_sha256": "acc731e7add9b6d87d0d32e903c615a00965b0f17ac1b83a0f013f850d2fde45"
+    },
+    {
+      "tool": "bazel",
+      "round": 2,
+      "phase": "undo",
+      "seconds": 0.487279,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.2109375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 2,
+      "phase": "unchanged",
+      "seconds": 0.126635708,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 2,
+      "phase": "edit",
+      "seconds": 0.643505042,
+      "zone": "Europe/Andorra",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "acc731e7add9b6d87d0d32e903c615a00965b0f17ac1b83a0f013f850d2fde45"
+    },
+    {
+      "tool": "buck2",
+      "round": 2,
+      "phase": "undo",
+      "seconds": 0.549589916,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 2,
+      "phase": "unchanged",
+      "seconds": 0.010231833,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 2,
+      "phase": "edit",
+      "seconds": 0.796232417,
+      "zone": "Europe/Andorra",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "acc731e7add9b6d87d0d32e903c615a00965b0f17ac1b83a0f013f850d2fde45"
+    },
+    {
+      "tool": "kiln",
+      "round": 2,
+      "phase": "undo",
+      "seconds": 0.547327208,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 3,
+      "phase": "unchanged",
+      "seconds": 0.0645895,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 3,
+      "phase": "edit",
+      "seconds": 0.462148125,
+      "zone": "Europe/Astrakhan",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "0562b7acfd79e9e8393fc09a0460ce85ab6c84e751a35edea018fcbb625ab3e8"
+    },
+    {
+      "tool": "bazel",
+      "round": 3,
+      "phase": "undo",
+      "seconds": 0.474583958,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 3,
+      "phase": "unchanged",
+      "seconds": 0.118637125,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 3,
+      "phase": "edit",
+      "seconds": 0.537322709,
+      "zone": "Europe/Astrakhan",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "0562b7acfd79e9e8393fc09a0460ce85ab6c84e751a35edea018fcbb625ab3e8"
+    },
+    {
+      "tool": "buck2",
+      "round": 3,
+      "phase": "undo",
+      "seconds": 0.511499958,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.27392578125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 3,
+      "phase": "unchanged",
+      "seconds": 0.008610666,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 3,
+      "phase": "edit",
+      "seconds": 0.379785958,
+      "zone": "Europe/Astrakhan",
+      "load_1min": 7.251953125,
+      "classes_sha256": "0562b7acfd79e9e8393fc09a0460ce85ab6c84e751a35edea018fcbb625ab3e8"
+    },
+    {
+      "tool": "kiln",
+      "round": 3,
+      "phase": "undo",
+      "seconds": 0.366914875,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 3,
+      "phase": "unchanged",
+      "seconds": 0.540541084,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 3,
+      "phase": "edit",
+      "seconds": 0.744792791,
+      "zone": "Europe/Astrakhan",
+      "load_1min": 7.251953125,
+      "classes_sha256": "0562b7acfd79e9e8393fc09a0460ce85ab6c84e751a35edea018fcbb625ab3e8"
+    },
+    {
+      "tool": "gradle",
+      "round": 3,
+      "phase": "undo",
+      "seconds": 0.722996042,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 4,
+      "phase": "unchanged",
+      "seconds": 0.112972583,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 4,
+      "phase": "edit",
+      "seconds": 0.519269209,
+      "zone": "Europe/Athens",
+      "load_1min": 7.251953125,
+      "classes_sha256": "7840c7209a42ebc4d5603fe49b6eea0418af976087d254009cdf6ad6449c9885"
+    },
+    {
+      "tool": "buck2",
+      "round": 4,
+      "phase": "undo",
+      "seconds": 0.535954875,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 4,
+      "phase": "unchanged",
+      "seconds": 0.007878584,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 4,
+      "phase": "edit",
+      "seconds": 0.373919084,
+      "zone": "Europe/Athens",
+      "load_1min": 7.251953125,
+      "classes_sha256": "7840c7209a42ebc4d5603fe49b6eea0418af976087d254009cdf6ad6449c9885"
+    },
+    {
+      "tool": "kiln",
+      "round": 4,
+      "phase": "undo",
+      "seconds": 0.350208125,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 4,
+      "phase": "unchanged",
+      "seconds": 0.608136416,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.251953125,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 4,
+      "phase": "edit",
+      "seconds": 0.698266458,
+      "zone": "Europe/Athens",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "7840c7209a42ebc4d5603fe49b6eea0418af976087d254009cdf6ad6449c9885"
+    },
+    {
+      "tool": "gradle",
+      "round": 4,
+      "phase": "undo",
+      "seconds": 0.730858583,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 4,
+      "phase": "unchanged",
+      "seconds": 0.0739425,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 4,
+      "phase": "edit",
+      "seconds": 0.530620417,
+      "zone": "Europe/Athens",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "7840c7209a42ebc4d5603fe49b6eea0418af976087d254009cdf6ad6449c9885"
+    },
+    {
+      "tool": "bazel",
+      "round": 4,
+      "phase": "undo",
+      "seconds": 0.422169833,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 5,
+      "phase": "unchanged",
+      "seconds": 0.008316292,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 5,
+      "phase": "edit",
+      "seconds": 0.365785541,
+      "zone": "Europe/Belgrade",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "ea6e4f8f2f7690a61cd9907701b9824b61053531daf168cb3a5342f5a8f6f4c3"
+    },
+    {
+      "tool": "kiln",
+      "round": 5,
+      "phase": "undo",
+      "seconds": 0.391147125,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 5,
+      "phase": "unchanged",
+      "seconds": 0.542261791,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 5,
+      "phase": "edit",
+      "seconds": 0.69206975,
+      "zone": "Europe/Belgrade",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "ea6e4f8f2f7690a61cd9907701b9824b61053531daf168cb3a5342f5a8f6f4c3"
+    },
+    {
+      "tool": "gradle",
+      "round": 5,
+      "phase": "undo",
+      "seconds": 0.756047125,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.1513671875,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 5,
+      "phase": "unchanged",
+      "seconds": 0.0756075,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 5,
+      "phase": "edit",
+      "seconds": 0.482042333,
+      "zone": "Europe/Belgrade",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "ea6e4f8f2f7690a61cd9907701b9824b61053531daf168cb3a5342f5a8f6f4c3"
+    },
+    {
+      "tool": "bazel",
+      "round": 5,
+      "phase": "undo",
+      "seconds": 0.452155375,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 5,
+      "phase": "unchanged",
+      "seconds": 0.137634125,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 5,
+      "phase": "edit",
+      "seconds": 0.633467667,
+      "zone": "Europe/Belgrade",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "ea6e4f8f2f7690a61cd9907701b9824b61053531daf168cb3a5342f5a8f6f4c3"
+    },
+    {
+      "tool": "buck2",
+      "round": 5,
+      "phase": "undo",
+      "seconds": 0.499132625,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 6,
+      "phase": "unchanged",
+      "seconds": 0.594066875,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 6,
+      "phase": "edit",
+      "seconds": 0.890844291,
+      "zone": "Europe/Bratislava",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "b2a876909955ea14ed7fda710067c93cf6f7ed797ff1cddf51dffa9094627998"
+    },
+    {
+      "tool": "gradle",
+      "round": 6,
+      "phase": "undo",
+      "seconds": 0.799333583,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.13916015625,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 6,
+      "phase": "unchanged",
+      "seconds": 0.097767833,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 6,
+      "phase": "edit",
+      "seconds": 0.549111458,
+      "zone": "Europe/Bratislava",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b2a876909955ea14ed7fda710067c93cf6f7ed797ff1cddf51dffa9094627998"
+    },
+    {
+      "tool": "bazel",
+      "round": 6,
+      "phase": "undo",
+      "seconds": 0.374274334,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 6,
+      "phase": "unchanged",
+      "seconds": 0.146268042,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 6,
+      "phase": "edit",
+      "seconds": 0.6111855,
+      "zone": "Europe/Bratislava",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b2a876909955ea14ed7fda710067c93cf6f7ed797ff1cddf51dffa9094627998"
+    },
+    {
+      "tool": "buck2",
+      "round": 6,
+      "phase": "undo",
+      "seconds": 0.61377575,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 6,
+      "phase": "unchanged",
+      "seconds": 0.011437417,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 6,
+      "phase": "edit",
+      "seconds": 0.61052025,
+      "zone": "Europe/Bratislava",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b2a876909955ea14ed7fda710067c93cf6f7ed797ff1cddf51dffa9094627998"
+    },
+    {
+      "tool": "kiln",
+      "round": 6,
+      "phase": "undo",
+      "seconds": 0.49329425,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 7,
+      "phase": "unchanged",
+      "seconds": 0.088797125,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 7,
+      "phase": "edit",
+      "seconds": 0.445711375,
+      "zone": "Europe/Brussels",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "f4ded836a567d99a01f6f193cc0c80cd57432cbaee926a6a71cb23027168b042"
+    },
+    {
+      "tool": "bazel",
+      "round": 7,
+      "phase": "undo",
+      "seconds": 0.531297584,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 7,
+      "phase": "unchanged",
+      "seconds": 0.162936167,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 7,
+      "phase": "edit",
+      "seconds": 0.680648708,
+      "zone": "Europe/Brussels",
+      "load_1min": 7.6083984375,
+      "classes_sha256": "f4ded836a567d99a01f6f193cc0c80cd57432cbaee926a6a71cb23027168b042"
+    },
+    {
+      "tool": "buck2",
+      "round": 7,
+      "phase": "undo",
+      "seconds": 0.480491625,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 7,
+      "phase": "unchanged",
+      "seconds": 0.010513333,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 7,
+      "phase": "edit",
+      "seconds": 0.426161959,
+      "zone": "Europe/Brussels",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "f4ded836a567d99a01f6f193cc0c80cd57432cbaee926a6a71cb23027168b042"
+    },
+    {
+      "tool": "kiln",
+      "round": 7,
+      "phase": "undo",
+      "seconds": 0.327510542,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 7,
+      "phase": "unchanged",
+      "seconds": 0.741708542,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 7,
+      "phase": "edit",
+      "seconds": 0.909794125,
+      "zone": "Europe/Brussels",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "f4ded836a567d99a01f6f193cc0c80cd57432cbaee926a6a71cb23027168b042"
+    },
+    {
+      "tool": "gradle",
+      "round": 7,
+      "phase": "undo",
+      "seconds": 0.821360042,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 8,
+      "phase": "unchanged",
+      "seconds": 0.124497083,
+      "zone": "Europe/Berlin",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "buck2",
+      "round": 8,
+      "phase": "edit",
+      "seconds": 0.687826041,
+      "zone": "Europe/Bucharest",
+      "load_1min": 7.9599609375,
+      "classes_sha256": "6ab9f3cb56b934ad0164c30c2d3e04e9ac59ef57a93f21a5666406a7c1846c57"
+    },
+    {
+      "tool": "buck2",
+      "round": 8,
+      "phase": "undo",
+      "seconds": 0.57267875,
+      "zone": "Europe/Berlin",
+      "load_1min": 8.443359375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 8,
+      "phase": "unchanged",
+      "seconds": 0.008941125,
+      "zone": "Europe/Berlin",
+      "load_1min": 8.443359375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "kiln",
+      "round": 8,
+      "phase": "edit",
+      "seconds": 0.384969291,
+      "zone": "Europe/Bucharest",
+      "load_1min": 8.443359375,
+      "classes_sha256": "6ab9f3cb56b934ad0164c30c2d3e04e9ac59ef57a93f21a5666406a7c1846c57"
+    },
+    {
+      "tool": "kiln",
+      "round": 8,
+      "phase": "undo",
+      "seconds": 0.347913166,
+      "zone": "Europe/Berlin",
+      "load_1min": 8.443359375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 8,
+      "phase": "unchanged",
+      "seconds": 0.755022042,
+      "zone": "Europe/Berlin",
+      "load_1min": 8.443359375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "gradle",
+      "round": 8,
+      "phase": "edit",
+      "seconds": 0.808257958,
+      "zone": "Europe/Bucharest",
+      "load_1min": 8.443359375,
+      "classes_sha256": "6ab9f3cb56b934ad0164c30c2d3e04e9ac59ef57a93f21a5666406a7c1846c57"
+    },
+    {
+      "tool": "gradle",
+      "round": 8,
+      "phase": "undo",
+      "seconds": 0.805508125,
+      "zone": "Europe/Berlin",
+      "load_1min": 8.443359375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 8,
+      "phase": "unchanged",
+      "seconds": 0.140837209,
+      "zone": "Europe/Berlin",
+      "load_1min": 8.443359375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    },
+    {
+      "tool": "bazel",
+      "round": 8,
+      "phase": "edit",
+      "seconds": 0.666992667,
+      "zone": "Europe/Bucharest",
+      "load_1min": 8.443359375,
+      "classes_sha256": "6ab9f3cb56b934ad0164c30c2d3e04e9ac59ef57a93f21a5666406a7c1846c57"
+    },
+    {
+      "tool": "bazel",
+      "round": 8,
+      "phase": "undo",
+      "seconds": 0.558095709,
+      "zone": "Europe/Berlin",
+      "load_1min": 8.443359375,
+      "classes_sha256": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+    }
+  ],
+  "baseline": {
+    "kiln": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+    "gradle": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+    "bazel": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+    "buck2": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628"
+  },
+  "inputs": {
+    "tools/compiler/0000-kotlin-build-tools-impl-2.5.0.jar": "8cc03d8c0021b0794f5b8f4d383081bb9f9a8b0b9b7cdd5de9430a822de4317e",
+    "tools/compiler/0001-kotlin-compiler-embeddable-2.5.0.jar": "16f389272d6bfd2a02dde9b2f5b99048de8a55ffa03877accb45ec46fba15b81",
+    "tools/compiler/0002-kotlin-compiler-runner-2.5.0.jar": "03d19c51a40df983c363a19184c176c46159f85b38d80f6158bbaf6eb280e6fa",
+    "tools/compiler/0003-kotlin-daemon-client-2.5.0.jar": "08e9ecbf0a46fd02a8e6936d63ec07dead9603c516fbf3658a207e8626666e47",
+    "tools/compiler/0004-kotlin-daemon-embeddable-2.5.0.jar": "68e7b6065b9270e64143b73156898182f9c167c4922ad921d5c1791872a52f8d",
+    "tools/compiler/0005-kotlin-script-runtime-2.5.0.jar": "a990932c6a7e24c06da8138f1641366f3ccf6b767c79a703c893e4d198789e21",
+    "tools/compiler/0006-kotlin-stdlib-2.5.0.jar": "6163cdd7e635d01bf9f0329f9b4e7f67bb46454497c235e82d129fee470183a7",
+    "tools/compiler/0007-kotlin-reflect-2.5.0.jar": "ab765c9368e133d98b6de21f90c629248733b1a844147d0631321e4a79d8ca75",
+    "tools/compiler/0008-kotlin-build-tools-api-2.5.0.jar": "68077e48da6fe8ebcaf03371eb7e0b0103e75256e8a37f57b60fd8e48d3e6b7a",
+    "tools/compiler/0009-kotlin-tooling-core-2.5.0.jar": "4dc5ec54a924c0d66d6f918e67aa28a569275a64cdfdaab11061c9eb9bb16b67",
+    "tools/compiler/0010-kotlinx-coroutines-core-jvm-1.8.0.jar": "9860906a1937490bf5f3b06d2f0e10ef451e65b95b269f22daf68a3d1f5065c5",
+    "tools/compiler/0011-annotations-13.0.jar": "ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478",
+    "tools/plugin/0000-kotlin-serialization-compiler-plugin-embeddable-2.5.0.jar": "93b865bf4a2f4c33693a50eed3e5bdcae62adfdde6c7e39aa40624ce23340695",
+    "tools/deps/0000-kotlinx-serialization-core-jvm-1.12.0.jar": "bcfddcac76159058ba0953af05938c17111d238cd41be7191874656454d62f1a",
+    "tools/deps/0001-kotlinx-serialization-json-jvm-1.12.0.jar": "879eb73e46cb63253ab0fa7cca4448f5c96bca1a16ff377abcb71ebab60e0631",
+    "tools/deps/0002-kotlinx-datetime-jvm-0.8.0.jar": "ee44b51f8977c2f51d575299a4fc6782ab3700eba4cfc7fad548cced1543936a",
+    "tools/deps/0003-kotlin-stdlib-2.5.0.jar": "6163cdd7e635d01bf9f0329f9b4e7f67bb46454497c235e82d129fee470183a7",
+    "tools/deps/0004-annotations-13.0.jar": "ace2a10dc8e2d5fd34925ecac03e4988b2c0f851650c94b8cef49ba1bd111478"
+  },
+  "bazel": "9.4.0",
+  "commands": {
+    "kiln": [
+      "kiln",
+      "build",
+      ":core",
+      "--target",
+      "jvm",
+      "--locked",
+      "--offline"
+    ],
+    "gradle": [
+      "gradlew",
+      ":core:jvmJar",
+      "--offline",
+      "--no-build-cache",
+      "--configuration-cache",
+      "--max-workers=2"
+    ],
+    "bazel": [
+      "bazelisk",
+      "--ignore_all_rc_files",
+      "--output_base=$PROJECT/.bazel-base",
+      "--host_jvm_args=-XX:ActiveProcessorCount=2",
+      "build",
+      "--jobs=2",
+      "--strategy=KotlinCore=worker",
+      "--worker_max_instances=KotlinCore=1",
+      "//:core"
+    ],
+    "buck2": [
+      "buck2",
+      "build",
+      "//:core",
+      "--local-only",
+      "-j",
+      "2",
+      "--out",
+      "$PROJECT/core.jar"
+    ]
+  },
+  "public_api_sha256": "cf5a4cd195ce5eaf5c6c8a45aeb833bb9a1d1705d52123b21632a0a3f68cbb7e",
+  "class_count": 78,
+  "class_names_sha256": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+  "median_seconds": {
+    "kiln": {
+      "unchanged": 0.009586478999999998,
+      "edit": 0.405565625,
+      "undo": 0.379031
+    },
+    "gradle": {
+      "unchanged": 0.6011016455,
+      "edit": 0.7765253745,
+      "undo": 0.743452854
+    },
+    "bazel": {
+      "unchanged": 0.08297747899999999,
+      "edit": 0.5374901875,
+      "undo": 0.480931479
+    },
+    "buck2": {
+      "unchanged": 0.1255663955,
+      "edit": 0.6384863545,
+      "undo": 0.5427723955
+    }
+  }
+}

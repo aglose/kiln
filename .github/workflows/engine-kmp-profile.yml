@@ -42,7 +42,9 @@ jobs:
       - name: Build the pinned application references with Gradle
         working-directory: kotlinconf
         run: |
-          ./gradlew :app:ui-components:jvmJar :app:shared:jvmJar :app:shared:jvmTest \
+          python3 ../engine/tests/kotlinconf_about.py > "$RUNNER_TEMP/kotlinconf-about.gradle"
+          ./gradlew --no-configuration-cache --init-script "$RUNNER_TEMP/kotlinconf-about.gradle" \
+            :app:ui-components:jvmJar :app:shared:jvmJar :app:shared:jvmTest \
             :app:shared:linkDebugFrameworkIosSimulatorArm64 :app:androidApp:assembleDebug \
             :app:desktopApp:jar --no-build-cache --max-workers=3
       - name: Compare shared libraries, JVM tests and application products

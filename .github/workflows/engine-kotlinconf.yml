@@ -1,0 +1,73 @@
+name: KotlinConf Android comparison
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/engine-kotlinconf.yml'
+      - 'engine/tests/*kotlinconf*.py'
+      - 'engine/tests/kotlinconf_fourway/**'
+      - 'engine/benchmarks/kotlinconf/jvm-fourway.json'
+      - 'engine/tests/headless.sh'
+      - 'engine/tests/d8_metadata.py'
+      - 'engine/tests/install_sdk.py'
+      - 'engine/crates/kiln/src/compose*.rs'
+      - 'engine/crates/kiln/src/kmp.rs'
+      - 'engine/crates/kiln/src/package.rs'
+      - 'engine/worker/src/kiln/D8Tool.java'
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency:
+  group: engine-kotlinconf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Verify KotlinConf debug APKs and onboarding on Android 16
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SYSTEM_IMAGE: 'system-images;android-36;google_apis;x86_64'
+      KILN_HEAP: 4g
+      AVD_DEVICE: pixel_6
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v6
+        with:
+          repository: JetBrains/kotlinconf-app
+          ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
+          path: kotlinconf
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Test the comparison and launch checks
+        run: |
+          python3 -m unittest discover -s engine/tests -p 'test_kotlinconf*.py'
+          python3 -m unittest discover -s engine/tests/kotlinconf_fourway
+      - name: Prepare the Android SDK and Kiln
+        run: |
+          python3 engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.2' 'build-tools;36.0.0'
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+      - name: Verify debug diagnostics and the explicit Android builder override
+        run: |
+          export KILN="$PWD/engine/target/release/kiln"
+          python3 -u engine/tests/d8_metadata.py
+      - name: Build the pinned Gradle reference
+        working-directory: kotlinconf
+        run: |
+          python3 ../engine/tests/kotlinconf_about.py > "$RUNNER_TEMP/kotlinconf-about.gradle"
+          ./gradlew --no-configuration-cache --init-script "$RUNNER_TEMP/kotlinconf-about.gradle" \
+            :app:androidApp:assembleDebug --no-build-cache --no-daemon --max-workers=3
+      - name: Verify the signed APKs and compare incremental edits with a clean build
+        run: |
+          python3 -u engine/tests/kotlinconf_android.py kotlinconf \
+            --export-apk "$RUNNER_TEMP/kiln.apk" --out "$RUNNER_TEMP/kotlinconf-android.json"
+      - name: Exercise both fresh installs on one headless emulator
+        run: |
+          bash engine/tests/headless.sh python3 -u engine/tests/kotlinconf_launch.py \
+            kotlinconf/app/androidApp/build/outputs/apk/debug/androidApp-debug.apk "$RUNNER_TEMP/kiln.apk"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: kotlinconf-android
+          path: ${{ runner.temp }}/kotlinconf-android.json
+          if-no-files-found: warn

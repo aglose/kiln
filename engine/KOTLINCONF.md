@@ -1,6 +1,7 @@
 # KotlinConf migration and benchmarks
 
-[Build the five-module application](#build-the-application-with-kiln) or
+[Compare JVM edits across four tools](#jvm-library-comparison-across-four-build-systems),
+[build the five-module application](#build-the-application-with-kiln) or
 [compare its products with Gradle](#compare-the-application-with-gradle).
 The measurements immediately below cover only the core library.
 
@@ -92,6 +93,65 @@ work was running on this Mac. The one-minute load ranged from 5.87 to
 as observations for this library on this machine. Whole-app and cold
 builds need separate measurements.
 
+## JVM library comparison across four build systems
+
+The [four-way runner](tests/kotlinconf_jvm.py) uses the four real Kotlin
+sources in `:core` from the same pinned KotlinConf commit. It builds only
+the JVM library. See the [Android comparison](#compare-the-application-with-gradle)
+for the separate full APK results with Kiln and Gradle.
+
+On 26 December 2026 the four tools produced **identical bytes for all 78
+class files** on the baseline and after every build, including generated
+serializers. The [96 measurements](benchmarks/kotlinconf/jvm-fourway.json)
+include commands, versions, the ordered input digests and one-minute load
+at each invocation. The table gives median wall time in milliseconds
+across eight rounds on the same M4 Pro with JBR 21.0.6.
+
+| Tool | Unchanged | Time zone edit | Undo | Edit range |
+|---|---:|---:|---:|---:|
+| Kiln | 10 | 406 | 379 | 366–796 |
+| Bazel 9.4.0 | 83 | 537 | 481 | 446–667 |
+| Buck2 2026-12-25 | 126 | 638 | 543 | 519–734 |
+| Gradle 9.9.1 | 601 | 777 | 743 | 692–910 |
+
+The tools rotated through all four starting positions twice. Each round
+used a new time zone. Kiln had the lowest median in each column of timings.
+The edit ranges overlap and one-minute machine load ranged from 7.14 to
+8.44 on 12 cores. The Android app below has a different result for Kotlin
+edits. Neither comparison measures a cold build or memory usage.
+
+**How to reproduce.** Use the Apple silicon environment above. First run
+the core library comparison to populate the dependency caches. Install
+Bazelisk and Buck2 on PATH or set `BAZEL` and `BUCK2` to their executable
+paths. The [Buck2 setup](tests/kotlinconf_fourway/buck.py) lists the
+one-time download commands if the gRPC transport is missing from the
+Gradle cache. The adapter verifies each transport JAR against its
+[checksum list](tests/kotlinconf_fourway/buck/transport.sha256).
+
+```sh
+python3 -u engine/tests/kotlinconf_jvm.py /tmp/kotlinconf-app \
+  --kiln engine/target/release/kiln --rounds 8 --out /tmp/kotlinconf-jvm.json
+```
+
+Each tool gets its own temporary project. Gradle runs the original KMP
+build with configuration reuse. Kiln uses the core XDL with Gradle's
+module name. Both run offline with shared build caches disabled. Each
+[custom Bazel](tests/kotlinconf_fourway/bazel.bzl) and
+[Buck2 rule](tests/kotlinconf_fourway/buck/rules.bzl) invokes a persistent
+Kotlin 2.5.0 compiler worker with the serialization plugin. Both consume
+the [same verified JARs](tests/kotlinconf_fourway/inputs.py) from Kiln's
+lock. These minimal rules cover one JVM target. They omit Android
+packaging, full KMP configuration and dependency resolution. Bazel may
+fetch its distribution and module metadata during setup.
+
+The clock covers the complete client command, including Buck2 exporting
+the JAR. Tool bootstrap, compilation of the worker adapters, edits and
+artifact checks happen outside the timer. All tools keep their local
+outputs and warm daemons. Undo can reuse prior work. The runner checks
+public signatures at baseline and compares the digest of the sorted class
+names and class bytes after each command. ZIP timestamps, manifests and
+Kotlin module metadata outside class files are excluded.
+
 ## Build the application with Kiln
 
 The [migration script](tests/kotlinconf_migrate.py) takes the same pinned
@@ -120,10 +180,13 @@ python3 -u engine/tests/kotlinconf_migrate.py /tmp/kotlinconf-app /tmp/kotlincon
 ```
 
 Kiln generates the Compose accessors and processed resources from source.
-The migration supplies the empty 30-byte Android AboutLibraries index for
-this revision and rejects a different Gradle index when one is present.
-The full license list is a separate checked-in Compose asset. Supporting
-other revisions will require regenerating that Android index.
+The [AboutLibraries model](tests/kotlinconf_about.py) checks the pinned
+build inputs before deriving the Android resource. The plugin looks for
+the variant prefix `androidMain`, while the classpath names start with
+`androidCompile` and `androidRuntime`. No classpath qualifies, so the
+index contains zero libraries. CI checks the real Gradle task inputs.
+The full license list is a separate checked-in Compose asset. Migration
+stops on unreviewed configuration or a need for dependency collection.
 
 ## Compare the application with Gradle
 
@@ -154,8 +217,25 @@ cached by those comparisons. Each round alternates which tool goes first.
 It times unchanged builds, a shared Kotlin edit, a shared asset edit and
 each undo offline. It checks the string in DEX and the asset inside the APK
 after each build. Kiln must restore its original signed APK checksum.
-A single local smoke run under load exercised these checks. Use repeated
-runs on an idle machine before drawing conclusions about build speed.
+The [40 local measurements](benchmarks/kotlinconf/android-profile.json)
+used the release binary built for the resource migration, JBR 21, two
+Kiln threads and a two-worker Gradle limit. The following medians are
+milliseconds across four alternating rounds on 26 December 2026.
+
+| Warm Android debug APK | Kiln | Gradle |
+|---|---:|---:|
+| Unchanged | 51 | 749 |
+| Shared Kotlin edit | 3,626 | 2,691 |
+| Undo Kotlin edit | 2,912 | 1,934 |
+| Shared asset edit | 151 | 836 |
+| Undo asset edit | 145 | 746 |
+
+This Mac had background activity, with one-minute load from 6.10 to
+6.96 on 12 cores. Each cell has four observations. These numbers describe
+this particular machine and workload. A separate Kiln trace of a second
+shared string edit spent 3.095 seconds compiling the shared module,
+0.146 seconds on D8 and 0.076 seconds packaging. The Kotlin compiler
+currently processes the entire KMP module after a source change.
 
 ### Local application checks on 26 December 2026
 
@@ -187,7 +267,48 @@ shared libraries. The core timings above used an earlier binary.
 Gradle produced 29,090 classes in 17 DEX files and a 51,486,724-byte APK.
 Kiln produced 29,205 in 186 files and a 53,857,520-byte APK. The inventory
 differences were D8-generated helpers, seven unique to Gradle and 122 to
-Kiln. D8 also reported Kotlin metadata parsing and rewriting warnings.
-These structural checks leave runtime behavior unverified. Further work
-includes launching both applications, packaging an iOS app, release
-signing, JS and Wasm. The server and admin tools are outside the migration.
+Kiln.
+
+### Android 16 launch check
+
+Both signed debug APKs passed on a fresh headless Pixel 6 AVD on Apple
+silicon. The [Android CI job](../.github/workflows/engine-kotlinconf.yml)
+runs this on Linux x86_64. The [driver](tests/kotlinconf_launch.py) verifies
+both signatures and identities, installs one APK at a time, requests DEX
+verification and checks the resumed activity and Compose controls.
+Each fresh install displayed the privacy notice and reached notification
+setup after **Reject**. The driver removes each installation and refuses
+to replace existing app data. Use a disposable English API 36 AVD named
+`kiln`. With the reference APK built as above, export the verified APK to a new file first.
+
+```sh
+python3 -u engine/tests/kotlinconf_android.py "$ref" --export-apk /tmp/kotlinconf-debug.apk
+python3 -u engine/tests/kotlinconf_launch.py \
+  "$ref/app/androidApp/build/outputs/apk/debug/androidApp-debug.apk" \
+  /tmp/kotlinconf-debug.apk --device emulator-5554
+```
+
+This covers initial onboarding only. Desktop launch, a complete iOS app,
+release signing, JS and Wasm remain unverified. The server and admin tools
+are outside the migration.
+
+### Separate D8 compatibility experiment
+
+KotlinConf pins AGP 9.3.3. Its D8 9.3.28 supports Kotlin metadata through
+2.4.0 and warns when rewriting the app's Kotlin 2.5.0 metadata. Both
+timed builds keep the upstream tools. To try only the newer Android
+builder in another new directory, use the explicit override and relock.
+
+```sh
+python3 -u engine/tests/kotlinconf_migrate.py "$ref" /tmp/kotlinconf-builder --android-builder 9.5.3
+(
+  cd /tmp/kotlinconf-builder && kiln lock :app:androidApp --variant debug &&
+  kiln build :app:androidApp --locked --variant debug --json
+)
+```
+
+The opt-in build used D8 9.5.29 and produced no warnings. It passed the
+same structural checks with 186 DEX files. The signed APK was 53,848,068
+bytes. Only the original pinned APKs were tested on the emulator.
+The smaller [regression fixture](tests/d8_metadata.py) checks the version
+diagnostic, explicit override and clean offline APK reproducibility.
