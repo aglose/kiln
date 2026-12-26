@@ -17,7 +17,8 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled: Vec<String>, /// Whatever the step wants to tell those after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
-/// One state of a class folder or class jar: hash of everything, Kotlin's snapshot, and the list of its classes.
+/// One state of a class folder or class jar: hash of everything, Kotlin's snapshot,
+/// and the class index (empty for compile-only jars, which processors never see).
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Debug)]
 pub struct Ver { pub all: String, pub snap: String, pub classes: String }
 #[derive(Default, Serialize, Deserialize)]
@@ -68,7 +69,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     Ok(s)
 }
 /// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
-const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("Abi" "BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
 /// Common reporting and the two runners, compiled only against the chosen framework.
 pub const JUNIT4: &str = include_str!("../../../worker/src/kiln/run/JUnit4.java");
 pub const PLATFORM: &str = include_str!("../../../worker/src/kiln/run/Platform.java");
@@ -125,6 +126,7 @@ impl Engine {
         g.steps.retain(|n, r| !ran.contains_key(n) || !(r.files.is_empty() || moved.iter().any(|m| r.files.contains_key(m)))); let root = s(&self.p.root); moved.iter().map(|m| m.strip_prefix(&root).unwrap_or(m).trim_start_matches('/').to_string()).collect()
     }
     pub fn ver(&self, out: &str) -> Option<Ver> { self.saved.lock().unwrap().outs.get(out).cloned() }
+    pub fn invalidate_output(&self, out: &str) { self.saved.lock().unwrap().outs.remove(out); }
     pub fn took(&self, step: &str) -> Option<f32> { self.saved.lock().unwrap().took.get(step).copied() }
     /// Notes that a step really worked, for how long, and why.
     pub fn worked(&self, step: &str, since: Instant, why: impl Into<String>) { self.saved.lock().unwrap().took.insert(step.into(), since.elapsed().as_secs_f32()); self.ran.lock().unwrap().insert(step.into(), why.into()); }
@@ -252,6 +254,10 @@ impl Engine {
 
     /// Looks at a class folder or jar after a step wrote it, and remembers its version. `None` if it is not there.
     pub fn look(&self, out: &str, path: &Path, kotlin: &Msg) -> Res<Option<Ver>> {
+        self.index(out, path, kotlin, None)
+    }
+
+    pub fn index(&self, out: &str, path: &Path, kotlin: &Msg, snapshot: Option<String>) -> Res<Option<Ver>> {
         if !path.exists() { self.saved.lock().unwrap().outs.remove(out); return Ok(None); }
         let mut tree = vec![];
         let all = if path.is_dir() {
@@ -288,8 +294,27 @@ impl Engine {
             }
         }
         let id = hash([&text]); let f = self.dir.join("classes").join(&id); if !f.is_file() { write(&f, text.as_bytes())?; }
-        let mut m = Msg::step("snapshot"); m.0.extend(kotlin.0.iter().cloned()); let a = self.call(m.with("entry", s(path)).with("to", s(&self.dir.join("snapshots"))).with("members", "true"))?;
-        let v = Ver { all, snap: a.msg.get("file").ok_or("the snapshot step gave no file")?.into(), classes: id }; self.saved.lock().unwrap().outs.insert(out.into(), v.clone()); Ok(Some(v))
+        let snap = match snapshot { Some(s) => s, None => self.snapshot(path, kotlin)? };
+        let v = Ver { all, snap, classes: id };
+        self.saved.lock().unwrap().outs.insert(out.into(), v.clone());
+        Ok(Some(v))
+    }
+
+    /// Take Kotlin's authoritative snapshot once, on the original bytecode.
+    /// Stubbing never changes the lookup evidence for full-class consumers.
+    /// Only Kotlin sees this version, so the processor index can run later.
+    pub fn look_abi(&self, out: &str, jar: &Path, classes: &Path, kotlin: &Msg) -> Res {
+        let all = self.hashes.of(jar)?.to_hex()[..32].to_string();
+        let snap = self.snapshot(classes, kotlin)?;
+        self.saved.lock().unwrap().outs.insert(out.into(), Ver { all, snap, classes: String::new() });
+        Ok(())
+    }
+
+    fn snapshot(&self, path: &Path, kotlin: &Msg) -> Res<String> {
+        let mut m = Msg::step("snapshot");
+        m.0.extend(kotlin.0.iter().cloned());
+        let a = self.call(m.with("entry", s(path)).with("to", s(&self.dir.join("snapshots"))).with("members", "true"))?;
+        Ok(a.msg.get("file").ok_or("the snapshot step gave no file")?.into())
     }
     pub fn classes(&self, v: &Ver) -> Res<Arc<Classes>> {
         if let Some(c) = self.classes.lock().unwrap().get(&v.classes) { return Ok(c.clone()); }

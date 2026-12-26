@@ -53,8 +53,21 @@ impl Engine {
     pub fn compile_steps<'a>(&'a self, p: &mut Plan<'a>, all: &[&'a Module], manifests: &BTreeSet<&str>) -> Res {
         let n = |m: &str, k: &str| format!("{m} {k}"); let mut snaps: BTreeMap<PathBuf, String> = BTreeMap::new();
         for m in all { let m: &Module = m; for j in self.compiler_class_path(m)?.libs { if !snaps.contains_key(&j) { let k = n(&j.to_string_lossy(), "snapshot"); let f = j.clone(); p.add(self, k.clone(), [], 0.3, 200, move || self.library_snapshot(&f).map(|_| ())); snaps.insert(j, k); } } }
+        let mut producers = BTreeSet::new();
         for m in all.iter().copied() {
-            let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
+            let a = m.path.as_str();
+            let plain = self.plain_kotlin(m);
+            let emit = plain && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary);
+            let mut wait = vec![n(a, "generate"), n(a, "resources")];
+            let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect();
+            let mut full = vec![];
+            for x in &uses {
+                wait.extend([n(x, "resources"), n(x, "kotlin")]);
+                // Kotlin publishes the ABI before indexing full classes. Keep
+                // the full dependency barrier for javac, D8 and packaging.
+                if plain && producers.contains(x.as_str()) { full.push(n(x, "javac")); }
+                else { wait.push(n(x, "javac")); }
+            }
             let mut generators = vec![];
             for s in crate::steps::active(m).filter(|s| s.attach != "apkCheck") {
                 let id = format!("{a} step {}", s.name);
@@ -88,8 +101,14 @@ impl Engine {
                 wait.push(n(a, "kapt"));
             }
             wait.extend(self.compiler_class_path(m)?.libs.iter().map(|j| snaps[j].clone()));
-            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m));
+            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m, plain, emit));
             let mut javac_wait = vec![n(a, "generate"), n(a, "aidl"), n(a, "ksp"), n(a, "kotlin")];
+            javac_wait.extend(full);
+            if emit {
+                producers.insert(a);
+                p.add(self, n(a, "class index"), [n(a, "kotlin")], 0.05, 200, move || self.index_kotlin(m));
+                javac_wait.push(n(a, "class index"));
+            }
             // The annotation processor of data binding reads what every module below left for it.
             if self.data_binding(m).is_some() { javac_wait.push(n(a, "binding")); javac_wait.extend(uses.iter().chain(&near).flat_map(|x| ["resources", "javac"].map(|k| n(x, k)))); }
             if self.has_apt(m) {

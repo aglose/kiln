@@ -49,7 +49,11 @@ impl Hashes {
     pub fn of(&self, p: &Path) -> Result<Hash, String> {
         let m = fs::metadata(p).map_err(err(p))?; let s = stamp(&m); self.touch(p, s);
         if let Some((o, h)) = self.known.lock().unwrap().get(p) { if *o == s { return Ok(*h); } }
-        let h = blake3::hash(&fs::read(p).map_err(err(p))?);
+        // Large classpath entries (including compile jars) can be hashed
+        // concurrently. Avoid keeping an entire jar per scheduler slot.
+        let h = if m.len() > 1 << 20 {
+            blake3::Hasher::new().update_reader(fs::File::open(p).map_err(err(p))?).map_err(err(p))?.finalize()
+        } else { blake3::hash(&fs::read(p).map_err(err(p))?) };
         // A file changed twice within one tick of the clock would look unchanged, so a very young one is not remembered.
         let old = m.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|d| d > Duration::from_millis(30));
         if old { self.known.lock().unwrap().insert(p.into(), (s, h)); }

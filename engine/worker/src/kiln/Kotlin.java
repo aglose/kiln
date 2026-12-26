@@ -1,6 +1,8 @@
 package kiln;
 
+import java.net.URLClassLoader;
 import java.nio.file.*;
+import java.util.function.UnaryOperator;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jetbrains.kotlin.buildtools.api.*;
@@ -42,6 +44,33 @@ final class Kotlin {
         }
         if (names != null) { var all = new HashSet<String>(in.all("source")); names.save(Path.of(in.one("names")), in.m.containsKey("ic") && in.one("changes").equals("known"), all); }
     }
+    // Reuse the compiler's loaded metadata parser and shaded ASM. The worker
+    // itself deliberately has neither of them on its application class path.
+    private static final Map<ClassLoader, UnaryOperator<byte[]>> ABI = new ConcurrentHashMap<>();
+    @SuppressWarnings("unchecked")
+    private static UnaryOperator<byte[]> abiWriter(ClassLoader compiler) {
+        try {
+            var location = Kotlin.class.getProtectionDomain().getCodeSource().getLocation();
+            var loader = new URLClassLoader(new java.net.URL[] { location }, compiler);
+            return (UnaryOperator<byte[]>) loader.loadClass("kiln.Abi").getConstructor().newInstance();
+        } catch (ReflectiveOperationException e) { throw new IllegalStateException(e); }
+    }
+
+    /** Read the complete output, including unchanged files left by IC. Only
+     * one class at a time is in memory. Publish the sorted jar atomically. */
+    static void abi(Msg in, Msg out, Log log) throws Exception {
+        var strip = ABI.computeIfAbsent(chain(in).getClass().getClassLoader(), Kotlin::abiWriter);
+        var root = Path.of(in.one("entry"));
+        try (var jar = new ClassFiles.Jar(Path.of(in.one("out"))); var files = Files.walk(root)) {
+            for (var f : files.filter(Files::isRegularFile).sorted().toList()) {
+                var name = root.relativize(f).toString().replace(java.io.File.separatorChar, '/');
+                var bytes = Files.readAllBytes(f);
+                jar.put(name, name.endsWith(".class") ? strip.apply(bytes) : bytes);
+            }
+            jar.done();
+        }
+    }
+
     /** Generate stubs with the project's compiler. Process them once together with
      * Java sources, using a fresh processor loader and a separate class output. */
     static void kapt(Msg in, Msg out, Log log) throws Exception {

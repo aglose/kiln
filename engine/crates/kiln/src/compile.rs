@@ -87,14 +87,18 @@ impl Engine {
     /// Only Kotlin, Java and the snapshots they use see the opt-in subset.
     /// Code generators and Android tools still have the original resolved graph.
     pub fn compiler_class_path(&self, m: &Module) -> Res<Path_> {
-        if !m.features.strict_deps { return self.class_path(m, "compile"); }
+        self.compile_path(m, false)
+    }
+
+    fn compile_path(&self, m: &Module, abi: bool) -> Res<Path_> {
+        if !m.features.strict_deps { return self.path_with_abi(m, "compile", abi); }
         let key = crate::lock::key("strictCompile", &m.path, &self.variant(m).name);
         let strict = self.lock.lists.get(&key).ok_or_else(|| format!("kiln.lock lacks [{key}]. Run `kiln lock`"))?;
         let mut full = self.libs("compile", m).iter();
         if !strict.iter().all(|n| full.any(|f| f == n)) {
             return Err(format!("[{key}] must be an ordered subset of the compile classpath. Run `kiln lock`"));
         }
-        self.class_path(m, "strictCompile")
+        self.path_with_abi(m, "strictCompile", abi)
     }
 
     fn compile_error(&self, m: &Module, error: String) -> String {
@@ -109,6 +113,10 @@ impl Engine {
 
     /// The class path of a module: libraries as jars, with the hash that stands for them, and class folders of other modules with their versions.
     pub fn class_path(&self, m: &Module, kind: &str) -> Res<Path_> {
+        self.path_with_abi(m, kind, false)
+    }
+
+    fn path_with_abi(&self, m: &Module, kind: &str, abi: bool) -> Res<Path_> {
         let mut c = Path_ { jars: vec![], libs: vec![], saw: vec![], key: String::new() }; let mut k = vec![];
         let own = |c: &mut Path_, m: &Module, parts: &[&str]| { for part in parts { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { let f = self.at(&m.path).join(part); c.jars.push(f); c.saw.push((id, v)); } } };
         if let Some(a) = &m.android { let sdk = self.sdk(a.compile_sdk)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
@@ -121,7 +129,21 @@ impl Engine {
         custom(&mut c, m);
         if kind == "strictCompile" { k.push("strictCompile".into()); }
         for n in self.libs(kind, m) {
-            k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac", "kapt/classes"]); custom(&mut c, self.module(n)?); if m.tests.as_ref() == Some(n) { own(&mut c, self.module(n)?, &["binding-classes"]); } continue; }
+            k.push(n.clone());
+            if n.starts_with(':') {
+                let dep = self.module(n)?;
+                if abi && self.ver(&format!("{n} abi.jar")).is_some() {
+                    // Never consult a pending full class index, or last build's
+                    // javac output during a mixed-to-Kotlin transition.
+                    own(&mut c, dep, &["R.jar", "abi.jar"]);
+                    k.push("abi.jar".into());
+                } else {
+                    own(&mut c, dep, &["R.jar", "kotlin", "javac", "kapt/classes"]);
+                }
+                custom(&mut c, dep);
+                if m.tests.as_ref() == Some(n) { own(&mut c, dep, &["binding-classes"]); }
+                continue;
+            }
             k.push(self.sum(n)); let l = self.library(n)?; let r = self.library_r(n, &l)?; for f in l.0.iter().chain(&r) { c.libs.push(f.clone()); c.jars.push(f.clone()); }
         }
         c.key = hash(k); Ok(c)
@@ -514,19 +536,64 @@ impl Engine {
         }
     }
 
-    pub fn kotlin(&self, m: &Module) -> Res {
-        let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin"); let mut c = self.compiler_class_path(m)?;
+    /// Both ends of an early edge must be ordinary Kotlin compilations. Decide
+    /// once when wiring the plan, before any generated sources are written.
+    pub fn plain_kotlin(&self, m: &Module) -> bool {
+        let f = &m.features;
+        if m.is_synthetic() || m.is_feature() || crate::instrument::target(m).is_some()
+            || !matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary | ModuleKind::AndroidApplication)
+            || !m.kotlin.arguments.is_empty() || !m.steps.is_empty()
+            || self.has_ksp(m) || self.has_kapt(m) || self.has_apt(m)
+            || f.compose.is_some() || f.metro.is_some() || f.hilt.is_some() || f.room.is_some()
+            || f.parcelize || f.kotlin_serialization || !f.compiler_plugins.is_empty()
+            || f.view_binding.is_some() || self.data_binding(m).is_some() || f.aidl
+            || f.protobuf.is_some() || f.sql_delight.is_some()
+            || m.android.as_ref().is_some_and(|a| a.build_config.is_some()) { return false; }
+        let files = self.written(m);
+        !files.is_empty() && files.iter().all(|p| p.extension().is_some_and(|e| e == "kt"))
+    }
+
+    /// Full classes are indexed on the runtime branch of the plan. A failed or
+    /// interrupted index leaves the version absent, so a no-op compile retries it.
+    pub fn index_kotlin(&self, m: &Module) -> Res {
+        let id = format!("{} kotlin", m.path);
+        if self.ver(&id).is_none() {
+            let abi = self.ver(&format!("{} abi.jar", m.path)).ok_or_else(|| format!("{id} missing ABI snapshot"))?;
+            self.index(&id, &self.at(&m.path).join("kotlin"), &Msg::default(), Some(abi.snap))?
+                .ok_or_else(|| format!("{id} missing class output"))?;
+        }
+        Ok(())
+    }
+
+    pub fn kotlin(&self, m: &Module, plain: bool, emit: bool) -> Res {
+        let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin");
+        let abi = at.join("abi.jar");
+        let abi_id = format!("{} abi.jar", m.path);
+        if !emit && (abi.exists() || self.ver(&abi_id).is_some()) {
+            remove(&abi)?;
+            self.invalidate_output(&abi_id);
+        }
+        let mut c = self.compile_path(m, plain)?;
         self.kapt_classes(m, &mut c);
         let mut src = self.before_kapt(m);
         for d in ["kapt/java", "kapt/kotlin"] { src.extend(list(&at.join(d), &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
-        if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if self.ver(&format!("{} kotlin", m.path)).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
+        if plain && (src.is_empty() || src.iter().any(|f| !f.extension().is_some_and(|e| e == "kt"))) {
+            return Err(format!("{}: sources changed while planning Kotlin compilation, build again", m.path));
+        }
+        if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
         let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin")?;
-        let key = hash([compiler, c.key.clone()]);
-        let mut r = Rec { key, files, saw: c.saw, ..Default::default() }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        let key = hash([compiler, c.key.clone(), emit.to_string()]);
+        let intact = !emit || self.ver(&abi_id).is_some_and(|v| {
+            abi.is_file() && Path::new(&v.snap).is_file() && self.content(&abi).is_ok_and(|sum| sum == v.all)
+        });
+        let mut r = Rec { key, files, saw: c.saw, ..Default::default() };
+        let busy = at.join("compiling");
+        let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        let mut reason = (!intact && old.is_some()).then(|| "missing or damaged Kotlin ABI jar or snapshot".to_string());
+        let old = old.filter(|_| intact);
         // A third-party plugin can inspect other sources or class bodies without
         // reporting a lookup to Kotlin. Reuse only an entirely unchanged compile.
-        let mut reason = None;
         let old = old.filter(|o| {
             if m.features.compiler_plugins.is_empty() || (o.files == r.files && o.saw == r.saw) { return true; }
             reason = Some(format!("{}, full compilation for compiler plugins", self.why(Some(o), &r)));
@@ -536,7 +603,15 @@ impl Engine {
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
             if modified.is_empty() && removed.is_empty() {
-                if o.saw == r.saw { return Ok(()); }
+                if o.saw == r.saw {
+                    let ran = self.ran.lock().unwrap();
+                    if let Some(dep) = r.saw.iter().filter_map(|(id, _)| id.strip_suffix(" abi.jar"))
+                        .find(|dep| ran.contains_key(&format!("{dep} kotlin"))) {
+                        self.skipped.lock().unwrap().insert(step.clone(),
+                            format!("{dep} ABI jar unchanged, no changed Kotlin names"));
+                    }
+                    return Ok(());
+                }
                 let d = self.changed_names(&o.saw, &r.saw, &self.kotlin_tools()?)?; let ns = d.get().unwrap().as_ref().map_err(String::clone)?;
                 let names = self.names(&m.path);
                 let evidence = crate::why::kotlin(o, &r, &names, ns);
@@ -604,7 +679,14 @@ impl Engine {
             e.map_err(|error| self.compile_error(m, error))?;
         }
         self.new_names(&m.path);
-        self.look(&step, &out, &self.kotlin_tools()?)?;
+        let tools = self.kotlin_tools()?;
+        if emit {
+            self.invalidate_output(&step);
+            self.call(tools.clone().with("step", "abi").with("entry", s(&out)).with("out", s(&abi)))?;
+            self.look_abi(&abi_id, &abi, &out, &tools)?;
+        } else {
+            self.look(&step, &out, &tools)?;
+        }
         remove(&busy)?;
         if let Some(key) = key.filter(|_| !restored) {
             self.kotlin_history.lock().unwrap().remember(&at, key);
