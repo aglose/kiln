@@ -33,7 +33,7 @@ The [signing fixture](tests/legacy_signing.py) verifies v1 and v2 on API 21 and 
 
 ## Reuse across machines
 
-Set `KILN_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) shows a complete restore and save for the public example. It saves only after a successful main-branch build. Pull requests restore the exact key and build offline on a hit. A missing entry falls back to a locked build with downloads. If an entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
+Set `KILN_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful main-branch build. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
 
 - Separate stores by platform, architecture, JDK, toolchain and lockfile. Preserve the same SDK and CLI inputs for reproducible results.
 - Only share stores produced by trusted jobs. A store can contain executable code, proprietary dependencies or derived files. Use an isolated private cache when these cannot be read by everyone with access to the workflow. Do not share credentials, signing keys, Gradle state, the entire home directory or project-local `.kiln` outputs.

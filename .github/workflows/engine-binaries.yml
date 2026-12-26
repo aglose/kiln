@@ -190,6 +190,7 @@ jobs:
             ${{ runner.temp }}/kiln-store/synthetics
             ${{ runner.temp }}/kiln-store/resources
           key: kiln-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-${{ hashFiles('engine/example/kiln.lock', 'engine/worker/src/**', 'engine/Cargo.lock') }}
+          restore-keys: kiln-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-
       - name: Build the example with the extracted CLI, offline on a cache hit
         if: runner.os == 'Linux'
         working-directory: engine/example
@@ -200,7 +201,20 @@ jobs:
           KILN_STRICT_IMPORT: '1'
         run: |
           flags=(--locked --once)
-          if [[ "$CACHE_HIT" == true ]]; then flags+=(--offline); fi
+          if [[ "$CACHE_HIT" == true ]]; then
+            flags+=(--offline)
+          elif [[ "$CACHE_HIT" == false ]]; then
+            # Only reuse content-addressed downloads across different toolchains.
+            rm -rf -- "$KILN_STORE"/{dex,synthetics,resources}
+            shopt -s nullglob
+            files=("$KILN_STORE"/files/*/*)
+            if (( ${#files[@]} )); then
+              for file in "${files[@]}"; do
+                dir=${file%/*}
+                printf '%s  %s\n' "${dir##*/}" "$file"
+              done | shasum -a 256 --check --quiet
+            fi
+          fi
           "$KILN_CLI" build "${flags[@]}"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify .kiln/debug/app/app-debug.apk
       - uses: actions/cache/save@v5
