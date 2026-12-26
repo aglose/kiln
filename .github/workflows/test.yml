@@ -103,6 +103,8 @@ jobs:
         run: python3 -u engine/tests/data_binding.py --gradle "$GRADLE"
       - name: Verify ABI/density splits, pseudoLocalesEnabled and locale config
         run: python3 -u engine/tests/splits_locale.py --gradle "$GRADLE"
+      - name: Verify Kotlin Multiplatform resolution, JVM/Android builds, tests and Gradle import
+        run: python3 -u engine/tests/kmp.py
 
   engine:
     name: Engine

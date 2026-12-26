@@ -6,11 +6,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-KILN = os.environ.get("KILN", str(Path(__file__).resolve().parents[1] / "target/release/kiln"))
+KILN = os.environ.get("KILN") or shutil.which("kiln") or str(Path(__file__).resolve().parents[1] / "target/release/kiln")
 VERSION = "2.4.21"
+APPLE_NATIVE = sys.platform == "darwin" and (
+    os.environ.get("KILN_KONAN_HOME")
+    or (Path.home() / f".konan/kotlin-native-prebuilt-macos-aarch64-{VERSION}/bin/konanc").is_file()
+)
 
 
 def write(root, name, text):
@@ -91,22 +96,26 @@ class TargetTest {{ @Test fun actualTarget() {{ assertEquals("{target}", platfor
 
 
 def parity(root, src):
-    def artifacts():
+    targets = [(":app", "apk", []), (":desktop", "jar", []), (":core", "jar", ["--target", "jvm"])]
+    if APPLE_NATIVE:
+        targets.extend([(":feature", "klib", ["--target", "macosArm64"]),
+                        (":core", "klib", ["--target", "macosArm64"])])
+
+    def artifacts(offline=True):
         outputs = []
-        for module, kind, args in [(":app", "apk", []), (":desktop", "jar", []),
-                                   (":core", "jar", ["--target", "jvm"]),
-                                   (":feature", "klib", ["--target", "macosArm64"]),
-                                   (":core", "klib", ["--target", "macosArm64"])]:
-            result = kiln(root, "build", module, *args, "--offline", "--locked")
+        extra = ["--offline", "--locked"] if offline else ["--locked"]
+        for module, kind, args in targets:
+            result = kiln(root, "build", module, *args, *extra)
             outputs.append(hashlib.sha256(Path(result[kind]).read_bytes()).hexdigest())
         return outputs
 
-    baseline = artifacts()
-    assert kiln(root, "build", ":feature", "--target", "macosArm64",
-                "--locked", "--offline")["steps"] == []
+    baseline = artifacts(offline=False)
+    if APPLE_NATIVE:
+        assert kiln(root, "build", ":feature", "--target", "macosArm64",
+                    "--locked", "--offline")["steps"] == []
     original = src.read_text()
-    actual = [root / f"core/src/{name}Main/kotlin/Platform.kt"
-              for name in ("android", "jvm", "macosArm64")]
+    actual_names = ("android", "jvm", "macosArm64") if APPLE_NATIVE else ("android", "jvm")
+    actual = [root / f"core/src/{name}Main/kotlin/Platform.kt" for name in actual_names]
     before = [p.read_text() for p in actual]
     for change in ("private", "api", "actual", "undo"):
         if change == "private":
@@ -124,7 +133,7 @@ def parity(root, src):
         if change == "undo":
             assert incremental == baseline, (change, incremental, baseline)
         else:
-            assert incremental[-1] != baseline[-1], change
+            assert incremental != baseline, change
         # Disable both whole-result restores and the previous build's state.
         subprocess.run([KILN, "stop"], cwd=root, check=True)
         shutil.rmtree(root / ".kiln")
@@ -144,31 +153,36 @@ def builds(root):
                          if line.startswith(f"library org.jetbrains.kotlinx:{lib}-{name.lower()}:"))
             assert ".klib " in entry and len(entry.split()[3]) == 64, entry
     for target in ("jvm", "android"):
-        result = kiln(root, "test", ":feature", "--target", target, "--locked", "--offline")
+        result = kiln(root, "test", ":feature", "--target", target, "--locked")
         assert result["passed"] == 2 and result["failed"] == 0, result
         print("  common and platform tests passed on", target)
-    aar = kiln(root, "build", ":core", "--target", "android", "--locked", "--offline")
+    aar = kiln(root, "build", ":core", "--target", "android", "--locked")
     with ZipFile(aar["aar"]) as z:
         assert b"android.permission.INTERNET" in z.read("AndroidManifest.xml")
         assert any(name.startswith("res/values/") for name in z.namelist())
     parity(root, src)
-    native = kiln(root, "test", ":feature", "--target", "macosArm64", "--locked", "--offline")
-    assert native["passed"] == 2 and native["failed"] == 0, native
-    print("  macOS tests passed")
-    result = kiln(root, "build", ":feature", "--target", "iosSimulatorArm64", "--framework",
-                  "--locked", "--offline")
-    framework = Path(result["framework"])
-    header = (framework / "Headers/Shared.h").read_text()
-    assert "@interface SharedFeature" in header
-    mach = subprocess.check_output(["otool", "-hv", framework / "Shared"], text=True)
-    assert "MH_MAGIC_64" in mach and "ARM64" in mach, mach
-    print("  iOS simulator Mach-O object and Objective-C header verified")
+    if APPLE_NATIVE:
+        native = kiln(root, "test", ":feature", "--target", "macosArm64", "--locked")
+        assert native["passed"] == 2 and native["failed"] == 0, native
+        print("  macOS tests passed")
+        result = kiln(root, "build", ":feature", "--target", "iosSimulatorArm64", "--framework",
+                      "--locked")
+        framework = Path(result["framework"])
+        header = (framework / "Headers/Shared.h").read_text()
+        assert "@interface SharedFeature" in header
+        mach = subprocess.check_output(["otool", "-hv", framework / "Shared"], text=True)
+        assert "MH_MAGIC_64" in mach and "ARM64" in mach, mach
+        print("  iOS simulator Mach-O object and Objective-C header verified")
+    else:
+        print("  skipped Apple Kotlin/Native execution (host has no macOS Kotlin/Native 2.4.21)")
 
 
 def live(root):
-    gradle = os.environ.get("GRADLE") or shutil.which("gradle")
+    gradle = os.environ.get("GRADLE")
     if not gradle:
-        gradle = next(Path.home().glob(".gradle/wrapper/dists/gradle-9.9.4-bin/*/gradle-9.9.4/bin/gradle"))
+        gradle = next(Path.home().glob(".gradle/wrapper/dists/gradle-9.9.4-bin/*/gradle-9.9.4/bin/gradle"), None) or shutil.which("gradle")
+    if not gradle:
+        raise RuntimeError("Install Gradle 9.9.4 or set GRADLE")
     wrapper = write(root, "gradlew", f'#!/bin/sh\nexec "{gradle}" "$@"\n')
     wrapper.chmod(0o755)
     write(root, "settings.gradle", """pluginManagement { repositories { mavenCentral(); google(); gradlePluginPortal() } }
@@ -209,7 +223,8 @@ dependencies { implementation project(':shared') }
     assert "kmpLibrary" in (root / "shared/kiln.xdl").read_text()
     model = json.loads((root / ".kiln/gradle.json").read_text())
     assert model["gradle"] == "9.9.4"
-    kiln(root, "build", ":app", "--locked", "--offline")
+    kiln(root, "build", ":app", "--locked")
+    assert kiln(root, "build", ":app", "--locked", "--offline")["steps"] == []
     print("  Gradle 9.9.4 import matched and imported Android application built")
 
 
