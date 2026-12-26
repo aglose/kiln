@@ -1,0 +1,59 @@
+name: DuckDuckGo incremental profile
+on:
+  pull_request:
+    paths: ['engine/tests/*duckduckgo_profile.py', '.github/workflows/engine-profile.yml']
+  workflow_dispatch:
+  schedule:
+    - cron: '23 6 * * 1'
+permissions: { contents: read }
+concurrency:
+  group: engine-profile-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  profile:
+    name: Verify DuckDuckGo Kotlin edits against clean APKs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
+      GRADLE_OPTS: -Dorg.gradle.workers.max=4
+      KILN_THREADS: '3'
+      KILN_HEAP: 6g
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/checkout@v6
+        with:
+          repository: duckduckgo/Android
+          ref: ${{ env.DDG_REVISION }}
+          path: duckduckgo
+          persist-credentials: false
+      - name: Check profiling and parity assertions
+        run: python3 -m unittest discover -s engine/tests -p test_duckduckgo_profile.py
+      - name: Install the pinned toolchain
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' \
+            'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358' 'build-tools;36.0.0'
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+      - uses: actions/cache/restore@v5
+        with:
+          path: |
+            ${{ runner.temp }}/ddg-gradle/wrapper/dists
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/files-*
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/metadata-*
+          key: ddg-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}
+      - name: Profile the warm server and compare offline rebuilds
+        env:
+          GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
+          KILN_STORE: ${{ runner.temp }}/ddg-store
+        run: python3 -u engine/tests/duckduckgo_profile.py duckduckgo --report "$RUNNER_TEMP/profile.json"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: duckduckgo-profile
+          path: ${{ runner.temp }}/profile.json
+          if-no-files-found: error
+          retention-days: 30

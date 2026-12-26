@@ -124,6 +124,9 @@ def migrate(root, patches, targets=None):
                     ":privacy-config-internal:copyConfigPatches", *gradle_reference_args(targets)],
                    cwd=root, check=True)
     snapshot(root / MODULE, patches)
+    # versioning.gradle reads this file outside conventional Gradle directories.
+    with (root / "gradle/kiln-inputs.txt").open("x") as inputs:
+        inputs.write("app/version/version.properties\n")
     if patches:
         # The importer keeps dynamically computed strings out of XDL.
         with (root / "local.properties").open("x") as local:
@@ -170,10 +173,9 @@ def conversions(report):
                for s in report["steps"])
 
 
-def compare_dex(restored, before, after, required, initial_count, clean_count):
-    # Each shared D8 conversion creates one content-addressed directory. An
-    # empty dex store reveals exactly which keys this particular variant uses.
-    assert required and len(required) == clean_count, (len(required), clean_count)
+def compare_dex(restored, before, after, required, initial_count, *, cache_hit=False):
+    # Count distinct requests including cache hits, excluding unrelated entries.
+    assert required, "No library dex keys in build report"
     assert restored <= before, "Restored dex entries disappeared before the build"
     assert required <= after, f"Missing dex output keys: {sorted(required - after)[:10]}"
     generated = required - before
@@ -181,17 +183,19 @@ def compare_dex(restored, before, after, required, initial_count, clean_count):
     assert initial_count == len(generated), (initial_count, len(generated))
     from_cache = required & restored
     from_play = required & (before - restored)
-    print(f"External dex conversions for internalDebug: {clean_count} required, "
-          f"{len(from_cache)} reused from the restored CI cache, "
-          f"{len(from_play)} reused from playDebug, {initial_count} executed", flush=True)
+    summary = (f"External dex conversions for internalDebug: {len(required)} required, "
+               f"{len(from_cache)} reused from the restored CI cache, "
+               f"{len(from_play)} reused from playDebug, {initial_count} executed")
+    print(summary, flush=True)
+    if cache_hit and from_cache != required:
+        raise AssertionError("Exact CI cache hit did not supply all required internalDebug conversions")
     if restored and not from_cache:
         raise AssertionError("Restored dex cache supplied no internalDebug conversions")
+    return summary
 
 
-def compare_clean(root, variant, apk, edited, baseline):
-    restored, before, initial_count = baseline
+def compare_clean(root, variant, apk, edited, required):
     store = Path(os.environ["KILN_STORE"]).resolve()
-    after = dex_keys(store)
     # Keep import metadata, the original incremental tree and the signing
     # identity. Only downloaded artifacts are shared with the clean store.
     with tempfile.TemporaryDirectory(dir=root.parent) as workspace:
@@ -215,7 +219,8 @@ def compare_clean(root, variant, apk, edited, baseline):
                                  f"Entries with different size or CRC: {changed[:20]}")
         print(f"Edited {variant} APK matched a clean offline build byte for byte, SHA-256 {digest}",
               flush=True)
-        compare_dex(restored, before, after, dex_keys(fresh), initial_count, conversions(clean))
+        assert dex_keys(fresh) == required, "Clean build used different external dex keys"
+        assert conversions(clean) == len(required), "Clean conversion count differs from reported keys"
 
 
 def edit_patch(root, variant, apk, digest, baseline=None):
@@ -282,13 +287,25 @@ def build(root, variant, patches):
     snapshot = os.environ.get("DDG_RESTORED_DEX_KEYS") if patches else None
     if snapshot:
         restored = set(Path(snapshot).read_text().splitlines())
-        before = dex_keys(Path(os.environ["KILN_STORE"]))
+        store = Path(os.environ["KILN_STORE"])
+        before = dex_keys(store)
+        flags.append("--steps")
     cold = kiln(root, variant, "build", *flags)
     assert cold["signed"] and cold["steps"]
     apk = root / cold["apk"]
     verify_apk(apk, patches)
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
     misses = conversions(cold)
+    baseline = None
+    if snapshot:
+        required = set(cold["libraryDexKeys"])
+        summary = compare_dex(restored, before, dex_keys(store), required, misses,
+                              cache_hit=os.getenv("DDG_DEX_CACHE_HIT") == "true")
+        if path := os.getenv("GITHUB_STEP_SUMMARY"):
+            with open(path, "a") as output:
+                print(summary, file=output)
+        if os.getenv("COMPARE_CLEAN", "true") == "true":
+            baseline = required
     print(f"{variant} built in {cold['seconds']:.1f}s, {misses} external libraries dexed, "
           f"APK SHA-256 {digest}", flush=True)
     warm = kiln(root, variant, "build", *flags, "--offline")
@@ -301,7 +318,6 @@ def build(root, variant, patches):
         generated = root / ".kiln" / variant / "privacy-config-internal/generated/java" / path
         field = f'CONFIG_PATCHES = "{",".join(patches)}"'
         assert field in gradle.read_text() and field in generated.read_text()
-        baseline = (restored, before, misses) if snapshot else None
         edit_patch(root, variant, apk, digest, baseline)
     targets = test_modules(variant)
     if targets:
@@ -310,16 +326,16 @@ def build(root, variant, patches):
     return apk
 
 
-def checkout(source, root):
+def checkout(source, root, revision=REVISION):
     subprocess.run(["git", "clone", "--quiet", "--depth", "1", source.as_uri(), root], check=True)
-    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() != REVISION:
-        raise ValueError("Expected DuckDuckGo revision " + REVISION)
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() != revision:
+        raise ValueError("Expected DuckDuckGo revision " + revision)
     subprocess.run(["git", "submodule", "update", "--init", "--depth", "1"], cwd=root, check=True)
     os.environ.update(KILN_STRICT_IMPORT="1", ORG_GRADLE_PROJECT_useProprietaryFont="false")
 
 
-def prepare(source, root, variant):
-    checkout(source, root)
+def prepare(source, root, variant, revision=REVISION):
+    checkout(source, root, revision)
     patches = PATCHES if variant == "internalDebug" else {}
     migrate(root, patches, targets=test_modules(variant))
     imported = kiln(root, variant, "import")

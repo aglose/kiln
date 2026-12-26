@@ -63,13 +63,20 @@ public class Item{n} {{
 
 def build(root, label, *flags):
     start = time.monotonic()
-    result = subprocess.run(["kiln", "build", "--once", "--json", *flags],
+    result = subprocess.run(["kiln", "build", "--once", "--steps", "--json", *flags],
                             cwd=root, stdout=subprocess.PIPE, text=True)
     if result.returncode:
         raise RuntimeError(result.stdout[:4000])
     report = json.loads(result.stdout)
     steps = [s["step"] for s in report["steps"]]
     assert report["ok"] and not report["signed"]
+    # The seed starts empty and the transfer contains only this project's
+    # conversions. Even a no-op build should see the same library keys.
+    store = Path(os.environ["KILN_STORE"]) / "dex"
+    keys = sorted(p.name for p in store.iterdir() if p.is_dir())
+    assert keys and report["libraryDexKeys"] == keys
+    misses = sum(name.endswith(" dex") and not name.startswith(":") for name in steps)
+    print(f"{label} reused {len(keys) - misses}/{len(keys)} external dex conversions")
     apk = Path(report["apk"])
     digest = hashlib.sha256(apk.read_bytes()).hexdigest()
     print(f"{label}  {len(steps)} steps  {time.monotonic()-start:.1f}s  {digest}", flush=True)

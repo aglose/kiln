@@ -1,0 +1,38 @@
+# Profiling incremental builds on DuckDuckGo
+
+The [incremental profile workflow](../.github/workflows/engine-profile.yml) runs weekly, on demand and on pull requests that change the harness or workflow. It builds the pinned DuckDuckGo `playDebug` variant, then compares three separate Kotlin edits with clean rebuilds. Download the `duckduckgo-profile` artifact for the JSON report. The workflow checks correctness. Runner load can affect elapsed time, so it has no speed threshold.
+
+## Reproduce a run
+
+Use JDK 21, Python 3.10 or newer and the Android SDK in `ANDROID_HOME`. Install platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358. Run from the Kiln repository on Linux or macOS.
+
+```sh
+cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+export PATH="$PWD/engine/target/release:$PATH"
+export GRADLE_OPTS="-Dorg.gradle.workers.max=4"
+export KILN_THREADS=3 KILN_HEAP=6g
+work=$(mktemp -d)
+git init -q "$work/ddg"
+git -C "$work/ddg" fetch --depth 1 https://github.com/duckduckgo/Android.git ab60c8c98e1cb9a130389416463ecaf555cec655
+git -C "$work/ddg" checkout -q --detach FETCH_HEAD
+export KILN_STORE="$work/store" GRADLE_USER_HOME="$work/gradle"
+python3 -u engine/tests/duckduckgo_profile.py "$work/ddg" --report "$work/profile.json"
+```
+
+Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run. The harness clones the pinned checkout into a temporary folder and uses the [same strict migration](tests/duckduckgo_build.py) as the debug comparison. It replaces the imperative config patch task in that copy, disables the proprietary font and refuses any blocking import gap. The first build needs network access. Remove the temporary checkout and caches in `$work` once you have saved the report.
+
+## What the numbers mean
+
+- **Initial** uses fresh project outputs. **Unchanged** must run zero steps and return the identical signed APK. Both use the same dedicated Kiln server as the edits.
+- **Edit** changes one explicitly typed function body in `DividerAdapter`, `PdfPageContextResolver` or `ActivePlugin`. Its module must recompile and the APK must change. **Undo** restores the original bytes and must reproduce the initial APK before another file changes.
+- **Clean** repeats each edit offline with a fresh output tree and a new server after the warm sequence ends. The lock, signing identity and shared store remain the same. The incremental and clean APK SHA-256 digests must match for every edit.
+- **seconds** measures the CLI call, excluding import, server startup and APK hashing. **peak_rss_kib** samples the Kiln server and its descendants, including the compiler JVM, via `ps` every 250 ms. Sampling can miss short spikes and shared pages can be counted more than once. This is process memory, not live Java heap usage.
+- **compilers** lists Kotlin and KSP steps that ran and flags previous outputs restored by Kiln. Compare the steps with the initial build to see which were skipped. Kotlin timing includes Metro when enabled. It does not isolate Metro's IR work. Parallel step durations can overlap.
+
+For before and after comparisons, keep the checkout, module order, CLI arguments, toolchain, cache state and host resources the same. Use fresh reports and multiple runs for each Kiln binary. Compare the same edit in each report and check both hashes before drawing conclusions. The first build may include downloads and shared dex work.
+
+## Heap selection on Linux
+
+The profiling command pins `KILN_HEAP=6g` to keep runs comparable. Unset it to exercise automatic selection. At worker startup Kiln uses the smaller of physical RAM and the hard limits it can read for the current cgroup and its visible parents. This covers nested systemd scopes and CI jobs using cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`). An unlimited child can still inherit a lower parent limit.
+
+Kiln chooses a 6 GiB maximum heap for at least 200 production modules with at least 15 GiB available, and 3 GiB otherwise. This threshold remains a heuristic. The JVM and native tools need additional memory outside the heap. For a small container, set a lower `KILN_HEAP` explicitly. The override takes precedence over all detected limits.
