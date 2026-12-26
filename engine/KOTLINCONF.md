@@ -247,8 +247,15 @@ and reproduces the final edit from scratch on a second server. The
 [Android CI job](../.github/workflows/engine-kotlinconf.yml) adds
 `--clean-all` to repeat **every** edit from scratch. CI also verifies
 that the unchanged build leaves the saved state file untouched and that
-each undo restores the shared Kotlin outputs. It uploads timings and
-memory samples without enforcing a machine-specific time limit.
+each undo restores the shared Kotlin outputs. In addition to the signed
+APK, the job compares shared class files and normalized Kotlin lookup
+records on unchanged builds, undos and clean rebuilds. Reusing an old
+compilation for a fresh edit fails this check.
+
+The job summary shows the total edit time, shared Kotlin and DEX steps,
+APK packaging time and peak server tree RSS for each new edit. The median
+excludes warmup, undo and clean builds. The downloadable JSON also records
+those builds. CI enforces output equality without a timing threshold.
 
 After the Android comparison has populated the store, put the release
 binary to measure first on `PATH`. Use the same debug signing key and
@@ -292,7 +299,8 @@ Only the root path of generated lookup sources is normalized. A history
 hit fails the comparison. After both servers stop, a clean offline build
 of the final revision checks the same APK, classes and lookup records.
 Use a warm dependency store and the same signing key. Allow enough RAM
-for both workers.
+for both workers. Use `--threads N` to change the two-thread budget for both
+binaries together.
 
 ```sh
 python3 -u engine/tests/kotlinconf_edits.py "$ref" "$before/bin/kiln" "$after/bin/kiln" \
@@ -322,6 +330,44 @@ descriptions for unchanged output bytes. The comparison measures those
 changes together. All nine pairs including the initial build matched
 on signed APK bytes, shared classes and normalized lookups. The final
 clean build matched all three as well.
+
+### Reusing shared files across edits
+
+Kiln now records the common roots during source discovery. On the migrated
+`:app:shared` module, collecting 118 source paths and building the common
+source argument took 503–646 µs per pass, down from 724–1,043 µs.
+This isolated Rust measurement ran four batches of 100 passes in
+baseline, updated, updated, baseline order. The ordered paths and all
+12,293 bytes of the compiler argument matched.
+
+Undo history now shares unchanged file buffers between consecutive
+results. A separate Rust allocator probe replayed eight revisions of
+the same KotlinConf output tree, including 790 classes, module metadata
+and lookup records. Each revision changed one digit of the marker in
+`MapHandlerKt.class`. Live allocations retained after saving all eight
+results fell from 35,183,680 to 5,171,989 bytes (85.3%). This measures
+the history in isolation. The compiler JVM dominates server memory.
+
+The [paired app run](benchmarks/kotlinconf/android-shared-reuse.json)
+compared `6e6b86e` with `0f83886` on the same M4 Pro with JBR 21.0.6,
+two Kiln threads and the default heap. Both binaries already include
+the two-thread Kotlin backend. Each row summarizes eight fresh edits
+per binary, excluding initial and clean builds.
+
+| Metric | Baseline | Updated |
+|---|---:|---:|
+| Median edit to signed debug APK | 2,664.5 ms | 2,598.0 ms |
+| Median shared Kotlin step | 2,456.5 ms | 2,341.1 ms |
+| Median shared DEX step | 131.2 ms | 126.5 ms |
+| Median APK packaging step | 65.7 ms | 73.5 ms |
+| Highest sampled server tree RSS during edits | 2,480.9 MiB | 2,737.8 MiB |
+
+The updated build finished first in six pairs. Its median was 2.5% lower,
+but its slowest loss was 557 ms and peak sampled RSS rose 257 MiB.
+One-minute load averages ranged from 7.0 to 8.2. This run does not
+establish a consistent end-to-end speedup or a reduction in process
+memory. All pairs and the final clean rebuild matched on APK bytes,
+shared classes and normalized lookups.
 
 ### Local application checks on 26 December 2026
 
