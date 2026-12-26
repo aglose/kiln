@@ -26,6 +26,85 @@ pub fn kotlin(src: &[u8]) -> Hash {
 }
 fn is_word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 }
 fn word(s: &[u8], mut i: usize) -> usize { while i < s.len() && is_word(s[i]) { i += 1 } i }
+
+/// Recognize only unambiguous generated "val x: Type by lazy" properties
+/// and simple ": ImportedInterface by x" supertypes. Other forms require
+/// source compilation. Keep punctuation so expressions cannot join tokens.
+pub fn delegated_types(text: &str) -> Option<Vec<String>> {
+    let bytes = text.as_bytes();
+    let mut tokens = vec![];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() { i += 1; continue; }
+        if let Some(end) = skip(bytes, i) {
+            if bytes[i] != b'/' {
+                let literal = text.get(i..end)?;
+                if literal.contains("${") && literal.contains("by") { return None; }
+                tokens.push(literal);
+            }
+            i = end;
+        } else {
+            let end = if is_word(bytes[i]) { word(bytes, i) } else { i + 1 };
+            tokens.push(text.get(i..end)?);
+            i = end;
+        }
+    }
+    let mut delegated = Vec::new();
+    let identifier = |s: &str| !s.is_empty() && s.bytes().all(is_word);
+    for (i, &token) in tokens.iter().enumerate() {
+        if token != "by" { continue; }
+        let before = &tokens[..i];
+        if tokens.get(i + 1) == Some(&"lazy") {
+            if let Some(start) = before.iter().rposition(|&s| s == ":") {
+                if let [.., "val" | "var", name] = &before[..start] {
+                    if identifier(name) && before[start + 1..].iter().all(|s| identifier(s) || matches!(*s, "." | "<" | ">" | "," | "?")) {
+                        continue;
+                    }
+                }
+            }
+        }
+        let [.., ":", target] = before else { return None };
+        if !identifier(target) { return None; }
+        let mut path = None;
+        for (j, &item) in before.iter().enumerate() {
+            if item != "import" { continue; }
+            let mut end = j + 1;
+            while before.get(end + 1) == Some(&".") { end += 2; }
+            let last = before.get(end)?;
+            if before.get(end + 1) == Some(&"as") {
+                if before.get(end + 2) == Some(target) { return None; }
+                continue;
+            }
+            if last != target { continue; }
+            if path.is_some() || end == j + 1 { return None; }
+            let parts = before[j + 1..=end].iter().step_by(2).copied().collect::<Vec<_>>();
+            if !parts.iter().all(|part| identifier(part)) { return None; }
+            path = Some(parts.join("/"));
+        }
+        delegated.push(path?);
+    }
+    Some(delegated)
+}
+
+/// Catch local shadowing, including typealiases which leave no class file.
+/// Extra matches in comments or strings only disable this optimization.
+pub fn declares_type(text: &str, name: &str) -> bool {
+    if !text.contains(name) { return false; }
+    let b = text.as_bytes();
+    ["interface", "typealias", "class", "object"].iter().any(|&keyword| {
+        text.match_indices(keyword).any(|(start, _)| {
+            let mut i = start + keyword.len();
+            while i < b.len() {
+                if b[i].is_ascii_whitespace() { i += 1; }
+                else if b[i] == b'/' {
+                    if let Some(end) = skip(b, i) { i = end; } else { break; }
+                } else { break; }
+            }
+            if b.get(i) == Some(&b'`') { i += 1; }
+            b.get(i..word(b, i)) == Some(name.as_bytes())
+        })
+    })
+}
 /// The end of a comment, string or character at `i`; None if there is none there.
 fn skip(s: &[u8], i: usize) -> Option<usize> {
     let r = &s[i..];
@@ -258,6 +337,28 @@ impl<'a> R<'a> {
 #[cfg(test)]
 mod tests {
     use super::kotlin as k;
+    #[test]
+    fn only_simple_imported_delegates_and_typed_lazy_properties_are_classified() {
+        use super::delegated_types;
+        let generated = "import other.Api\nclass Wrapper(x: Api) : Api /* note */ by x {\n\
+            val cache: Map<String, Set<Int>> by lazy { emptyMap() } // sort by name\n}";
+        assert_eq!(delegated_types(generated).unwrap(), ["other/Api"]);
+        for source in [
+            "class Wrapper(x: Api): Api by x",
+            "import local.Api as Alias\nclass Wrapper(x: Alias) : Alias by x",
+            "import x.Api\nimport y.Api\nclass W(x: Api) : Api by x",
+            "class W(x: Api) : Foo, Api by x",
+            "class W(x: Api) : Api by lazy { x }",
+            "val x = object : Api by lazy { x }",
+            "class W(x: Api<String>) : Api<String> by x",
+            "val x = \"${object : Api by a}\"",
+        ] {
+            assert_eq!(delegated_types(source), None, "{source}");
+        }
+        assert!(super::declares_type("interface /* embedded */ `Api`", "Api"));
+        assert!(super::declares_type("typealias Api = Local", "Api"));
+        assert!(!super::declares_type("interface ApiProvider { fun get(): Api }", "Api"));
+    }
     fn same(a: &str, b: &str) { assert_eq!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
     fn differs(a: &str, b: &str) { assert_ne!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
     #[test] fn bodies_do_not_count() {

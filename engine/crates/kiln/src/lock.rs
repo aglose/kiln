@@ -42,6 +42,8 @@ pub fn ktlint(k: &Ktlint) -> String { if k.rule_sets.is_empty() { format!("ktlin
 pub fn detekt(d: &Detekt) -> String { format!("detekt-{}", d.version) }
 /// detekt loads its plugins beside itself, and Gradle finds their class path apart from detekt's.
 pub fn detekt_plugins(d: &Detekt) -> Option<String> { (!d.plugins.is_empty()).then(|| format!("detekt-plugins-{}", short(&names(&d.plugins)))) }
+/// Classes to analyze against, never loaded as rules or as part of the CLI.
+pub fn detekt_classpath(d: &Detekt) -> Option<String> { (!d.classpath.is_empty()).then(|| format!("detekt-classpath-{}", short(&names(&d.classpath)))) }
 
 /// The version of the Android tools whose behaviour the steps follow; `{tools}` is how its own libraries count.
 fn versions(plugin: AndroidPlugin) -> [(&'static str, &'static str); 3] {
@@ -380,6 +382,7 @@ fn declared(m: &Module) -> String {
     if let Some(f) = &m.testing.fixtures { l.push(format!("fixtures {} {}", f.enabled, f.android_resources)); }
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
     if m.testing.separate_kapt { l.push("separate kapt".into()); }
+    if m.features.strict_deps { l.push("strictDeps".into()); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
     l.extend(m.dependencies.iter().enumerate().filter_map(|(i, d)| d.artifact.as_ref().map(|a| format!("artifact {i} {a:?}"))));
     if let Some(a) = &m.android {
@@ -394,7 +397,7 @@ fn declared(m: &Module) -> String {
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
     if m.features.sql_delight.is_some() { l.push("sqldelight 2.4.1".into()); }
     if let Some(k) = &m.features.ktlint { l.push(ktlint(k)); }
-    if let Some(d) = &m.features.detekt { l.push(detekt(d)); l.extend(detekt_plugins(d)); }
+    if let Some(d) = &m.features.detekt { l.push(detekt(d)); l.extend(detekt_plugins(d)); l.extend(detekt_classpath(d)); }
     let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc)));
     for plugin in &f.compiler_plugins {
         l.push(format!("compiler plugin {} {:?} {:?}", plugin.id, plugin.dep, plugin.jar));
@@ -509,7 +512,7 @@ mod tests {
         let module = |path: &str, kind: ModuleKind, compose: bool, minify: bool| Module {
             replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
             file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
-            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            java: 17, kotlin: Default::default(), steps: vec![], processor_options: vec![], dependencies: vec![],
             sources: vec![], testing: Default::default(), lint: Default::default(),
             android: (kind != ModuleKind::JvmLibrary).then(|| Android {
                 build_types: vec![BuildType {
@@ -616,7 +619,7 @@ mod tests {
             replace: vec![], path: ":greeting".into(), dir: "greeting".into(),
             file: "greeting/kiln.xdl".into(), kind: ModuleKind::AndroidLibrary,
             tests: None, fixtures_of: None, preset: None, java: 17,
-            kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            kotlin: Default::default(), steps: vec![], processor_options: vec![], dependencies: vec![],
             sources: vec![], testing: Default::default(), lint: Default::default(),
             android: Some(Android { namespace: "kiln.example.greeting".into(), ..Default::default() }),
             features: Default::default(),

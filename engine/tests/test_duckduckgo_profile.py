@@ -85,7 +85,7 @@ class Profile(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "trailer"):
             profile.require_same_apk(first, self.apk(entries, signature=b"initial", comment=b"comment"))
 
-    def simulate(self, wrong=None):
+    def simulate(self, wrong=None, fallback=False):
         outputs = []
 
         @contextmanager
@@ -101,7 +101,8 @@ class Profile(unittest.TestCase):
             digest = "wrong" if wrong == label else ",".join(active) or "base"
             compiled = self.files if label == "initial" else active
             return dict(label=label, sha256=digest, ran=int(label != "unchanged"), _layout=({}, None), _steps=[],
-                        compilers={f":{m} kotlin": {} for m in compiled})
+                        compilers={f":{m} kotlin": {"delegation_fallback": fallback or m == "duckchat-impl"}
+                                   for m in compiled})
 
         with patch.object(profile, "server", server), patch.object(profile, "measure", measure):
             result = profile.profile(self.root, list(self.files))
@@ -111,6 +112,10 @@ class Profile(unittest.TestCase):
 
     def test_edits_are_isolated_and_clean_builds_get_fresh_output_trees(self):
         self.simulate()
+
+    def test_rejects_unnecessary_app_fallback(self):
+        with self.assertRaisesRegex(AssertionError, "external delegates"):
+            self.simulate(fallback=True)
 
     def test_rejects_noop_undo_and_clean_mismatches(self):
         for wrong in ("unchanged", "undo app", "clean duckchat-impl"):

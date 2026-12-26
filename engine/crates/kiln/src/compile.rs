@@ -40,7 +40,15 @@ impl Engine {
     pub fn min_sdk(&self, m: &Module) -> i64 { m.android.as_ref().map_or(0, |a| a.min_for(&self.variant(m))) }
     /// Folders of one kind in the source sets of a module, the weakest first.
     pub fn folders(&self, m: &Module, kind: &str) -> Vec<PathBuf> {
-        self.folders_in(m, kind, self.sets(m))
+        let mut dirs = self.folders_in(m, kind, self.sets(m));
+        let attach = match kind {
+            "java" => "generatedSources",
+            "res" => "generatedResources",
+            "assets" => "generatedAssets",
+            _ => return dirs,
+        };
+        dirs.extend(self.step_dirs(m, attach));
+        dirs
     }
     fn folders_in(&self, m: &Module, kind: &str, sets: Vec<String>) -> Vec<PathBuf> {
         let dir = self.p.root.join(&m.dir);
@@ -76,14 +84,44 @@ impl Engine {
     /// Kotlin's compiler and its plugins: always the same list, so that there is one compiler in memory and not one per kind of module.
     pub fn kotlin_tools(&self) -> Res<Msg> { let mut m = Msg::default(); for f in self.tool("kotlin")? { m = m.with("compiler", s(&f)); } for t in ["compose", "serialization", "parcelize", "metro"] { for f in self.lock.tool(t, &self.store)? { m = m.with("plugin", s(&f)); } } Ok(m) }
 
+    /// Only Kotlin, Java and the snapshots they use see the opt-in subset.
+    /// Code generators and Android tools still have the original resolved graph.
+    pub fn compiler_class_path(&self, m: &Module) -> Res<Path_> {
+        if !m.features.strict_deps { return self.class_path(m, "compile"); }
+        let key = crate::lock::key("strictCompile", &m.path, &self.variant(m).name);
+        let strict = self.lock.lists.get(&key).ok_or_else(|| format!("kiln.lock lacks [{key}]. Run `kiln lock`"))?;
+        let mut full = self.libs("compile", m).iter();
+        if !strict.iter().all(|n| full.any(|f| f == n)) {
+            return Err(format!("[{key}] must be an ordered subset of the compile classpath. Run `kiln lock`"));
+        }
+        self.class_path(m, "strictCompile")
+    }
+
+    fn compile_error(&self, m: &Module, error: String) -> String {
+        if !m.features.strict_deps { return error; }
+        let visible: BTreeSet<_> = self.libs("strictCompile", m).iter().collect();
+        let hidden: Vec<_> = self.libs("compile", m).iter().filter(|n| !visible.contains(n)).map(String::as_str).collect();
+        if hidden.is_empty() { return error; }
+        let sample = hidden[..hidden.len().min(8)].join(", ");
+        let more = if hidden.len() > 8 { format!(" and {} more", hidden.len() - 8) } else { String::new() };
+        format!("{error}\n{}: strictDeps omitted {sample}{more}. If a class is missing, add its library to dependencies.implementation in {}. Compare [compile] with [strictCompile] in kiln.lock.", m.path, m.file)
+    }
+
     /// The class path of a module: libraries as jars, with the hash that stands for them, and class folders of other modules with their versions.
     pub fn class_path(&self, m: &Module, kind: &str) -> Res<Path_> {
         let mut c = Path_ { jars: vec![], libs: vec![], saw: vec![], key: String::new() }; let mut k = vec![];
         let own = |c: &mut Path_, m: &Module, parts: &[&str]| { for part in parts { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { let f = self.at(&m.path).join(part); c.jars.push(f); c.saw.push((id, v)); } } };
         if let Some(a) = &m.android { let sdk = self.sdk(a.compile_sdk)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
+        let custom = |c: &mut Path_, module: &Module| {
+            for s in crate::steps::active(module).filter(|s| s.attach == "classes") {
+                own(c, module, &[&format!("steps/{}", s.name)]);
+            }
+        };
         own(&mut c, m, &["R.jar"]);
+        custom(&mut c, m);
+        if kind == "strictCompile" { k.push("strictCompile".into()); }
         for n in self.libs(kind, m) {
-            k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac", "kapt/classes"]); if m.tests.as_ref() == Some(n) { own(&mut c, self.module(n)?, &["binding-classes"]); } continue; }
+            k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac", "kapt/classes"]); custom(&mut c, self.module(n)?); if m.tests.as_ref() == Some(n) { own(&mut c, self.module(n)?, &["binding-classes"]); } continue; }
             k.push(self.sum(n)); let l = self.library(n)?; let r = self.library_r(n, &l)?; for f in l.0.iter().chain(&r) { c.libs.push(f.clone()); c.jars.push(f.clone()); }
         }
         c.key = hash(k); Ok(c)
@@ -436,6 +474,9 @@ impl Engine {
         let mut q = tools.with("kapt-dir", s(&out)).with("correct-errors", options.correct_error_types.to_string());
         for f in self.tool("kapt")? { q = q.with("plugin", s(&f)); }
         for arg in self.java_args(m) { q = q.with("javac-arg", arg); }
+        for (key, value) in options.javac_options {
+            q = q.with("javac-arg", key).with("javac-arg", value);
+        }
         for (key, value) in options.arguments { q = q.with("option", format!("{key}={value}")); }
         for f in processors { q = q.with("processor", s(&f)); }
         for f in c.jars { q = q.with("lib", s(&f)); }
@@ -474,7 +515,7 @@ impl Engine {
     }
 
     pub fn kotlin(&self, m: &Module) -> Res {
-        let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin"); let mut c = self.class_path(m, "compile")?;
+        let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin"); let mut c = self.compiler_class_path(m)?;
         self.kapt_classes(m, &mut c);
         let mut src = self.before_kapt(m);
         for d in ["kapt/java", "kapt/kotlin"] { src.extend(list(&at.join(d), &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
@@ -510,12 +551,12 @@ impl Engine {
         // interface comes from a previous class file instead of source. In
         // DuckDuckGo this changes 16 KSP wrappers after an unrelated edit.
         // Keep no-op and lookup skips above. Once a compile is necessary,
-        // compile the whole module if a generated file could use delegation.
+        // compile the whole module if generated delegation could target local source.
         // Restoring a verified whole result never mixes source and binary
         // declarations. Keep it eligible even if partial compilation is unsafe.
         let can_restore = old.is_some();
         let old = match old {
-            Some(o) if ksp::may_delegate(&at.join("ksp"), &src)? => {
+            Some(o) if ksp::may_delegate(&at.join("ksp"), &o, &r, &c.jars)? => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
                 modified.clear();
@@ -560,7 +601,7 @@ impl Engine {
         } else {
             let e = self.call(q);
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
-            e?;
+            e.map_err(|error| self.compile_error(m, error))?;
         }
         self.new_names(&m.path);
         self.look(&step, &out, &self.kotlin_tools()?)?;
@@ -581,7 +622,7 @@ impl Engine {
             if self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; }
             return Ok(());
         }
-        let mut c = self.class_path(m, "compile")?; let id = format!("{} kotlin", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join("kotlin")); c.saw.push((id, v)); }
+        let mut c = self.compiler_class_path(m)?; let id = format!("{} kotlin", m.path); if let Some(v) = self.ver(&id) { c.jars.push(at.join("kotlin")); c.saw.push((id, v)); }
         self.kapt_classes(m, &mut c);
         let (apt, apt_sums) = self.apt_processors(m)?;
         let mut a = self.java_args(m);
@@ -612,7 +653,7 @@ impl Engine {
             for f in &apt { q = q.with("processor", s(f)); }
         }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
-        self.call(q)?; self.hide_binding(m, &out)?; let tools = self.kotlin_tools()?; self.look(&step, &out, &tools)?; self.look(&format!("{} binding-classes", m.path), &at.join("binding-classes"), &tools)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+        self.call(q).map_err(|error| self.compile_error(m, error))?; self.hide_binding(m, &out)?; let tools = self.kotlin_tools()?; self.look(&step, &out, &tools)?; self.look(&format!("{} binding-classes", m.path), &at.join("binding-classes"), &tools)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
 
     /// The component of an application: Hilt collects its marker classes from everywhere, and Dagger writes the code that puts everything together.
@@ -641,7 +682,7 @@ impl Engine {
     }
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
-    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac", "kapt/classes"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).filter(|d| d.is_dir()).collect() }
+    pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac", "kapt/classes"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).chain(self.step_dirs(m, "classes")).filter(|d| d.is_dir()).collect() }
 }
 
 /// A class path in order.

@@ -188,6 +188,10 @@ impl Compare<'_> {
             // Values may contain secrets. Compare the entire map but only report whether it matches.
             let same = opts["arguments"] == serde_json::json!(ours.arguments);
             self.line("kapt arguments", Some("configured".into()), Some(if same { "configured" } else { "different" }.into()), "");
+            // Older models only accepted Gradle's implicit --source.
+            let same = t["tasks"].get("kapt").map_or(ours.javac_options.is_empty(),
+                |task| task["javacOptions"] == serde_json::json!(ours.javac_options));
+            self.line("kapt javacOptions", Some("configured".into()), Some(if same { "configured" } else { "different" }.into()), "");
         }
         let tasks = &t["tasks"];
         let k = &tasks["kotlin"];

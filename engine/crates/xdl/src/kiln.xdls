@@ -316,6 +316,8 @@ record ManagedDevice {
 
 /// Everything Kiln compiles.
 trait Module {
+  /// Sandboxed build-time generators and APK checks, keyed by step name.
+  steps: [String: BuildStep]?
   /// Substitutions while resolving this module and its tests, including transitive requests.
   replace: [String: Notation]?
   /// The Java version that the code may use and that the class files are for.
@@ -324,6 +326,8 @@ trait Module {
   kotlin: Kotlin?
   /// Additional Kotlin compiler plugins, in order. Only use trusted plugins. They run inside the compiler.
   compilerPlugins: [CompilerPlugin]?
+  /// Only direct dependencies and explicit API exports on this module's Kotlin and Java compile classpath.
+  strictDeps: Bool = false
   /// Options for the code generators in `ksp` and `annotationProcessor`, such as `["room.incremental": "true"]`. Features set their own.
   processorOptions: [String: String]?
   /// What the code uses.
@@ -338,6 +342,24 @@ trait Module {
   lint: Lint?
   /// Coordinates for publishing this library to a local Maven repository (`kiln publish`).
   publishing: Publishing?
+}
+
+/// A pinned WebAssembly tool with no ambient filesystem or network access.
+record BuildStep {
+  /// Module-relative path to a WebAssembly module exporting run().
+  tool: String
+  /// SHA-256 digest of the tool in lowercase hexadecimal.
+  sha256: String
+  /// One of generatedSources, generatedResources, generatedAssets, classes or apkCheck.
+  attach: String
+  /// Share verified generated outputs across workspaces using the same trusted Kiln store.
+  cache: Bool = false
+  /// Input files or directories relative to this module. Links are rejected.
+  inputs: [String]?
+  /// Ordered UTF-8 strings given to the tool without shell expansion.
+  args: [String]?
+  /// Relative files the tool emits in its own directory. Empty for apkCheck.
+  outputs: [String]?
 }
 
 /// A Kotlin compiler plugin, from exactly one of `dep` and `jar`.
@@ -381,6 +403,8 @@ record Sources {
 record Kapt {
   /// Processor arguments without the -A prefix. Kiln supplies kapt.kotlin.generated.
   arguments: [String: String]?
+  /// Diagnostic limits for kapt's javac only. Use -Xmaxerrs or -Xmaxwarns with a decimal count.
+  javacOptions: [String: String]?
   /// Preserve references to types that processors will generate in Kotlin's Java stubs.
   correctErrorTypes: Bool = false
   /// Permit reuse of an intact run when all processor inputs are unchanged.
@@ -1006,13 +1030,15 @@ extension Ktlint for Module {
   }
 }
 
-/// Looks for likely mistakes in Kotlin with detekt (`kiln check-style`), without the types of the code.
+/// Looks for likely mistakes in Kotlin with detekt (`kiln check-style`).
 extension Detekt for Module {
   detekt {
     /// The version of detekt, 1.x.
     version: Version
     /// Libraries with more rules, such as "io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8".
     plugins: [Notation]?
+    /// Resolve types against these versioned JVM libraries and their dependencies. Omit for plain detekt.
+    classpath: [Notation]?
     /// Its settings: YAML files in the project's folder. Of several the later ones win.
     config: [String]?
     /// A list of what is known and does not count, in this module's folder.

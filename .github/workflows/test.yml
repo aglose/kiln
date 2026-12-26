@@ -42,9 +42,9 @@ jobs:
           PATH="$PWD/engine/target/debug:$PATH" python3 engine/tests/lint_compare.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
 
   engine-integration:
-    name: Compiler plugins, rebuild explanations and Maven publishing
+    name: Build steps, compiler isolation, analysis and publishing
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -58,6 +58,14 @@ jobs:
           echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
       - name: Compare Gradle plugin inputs, class files and edited APKs
         run: python3 -u engine/tests/compiler_plugins.py
+      - name: Verify sandboxed generators, APK checks and clean output parity
+        run: python3 -u engine/tests/steps.py
+      - name: Check strict compile visibility and full runtime parity
+        run: python3 -u engine/tests/strict_deps.py
+      - name: Verify locked detekt type resolution
+        run: python3 -u engine/tests/detekt_types.py
+      - name: Compare kapt options and generated code with Gradle
+        run: python3 -u engine/tests/kapt.py
       - name: Compare KSP-generated Kotlin delegates after edit, undo and clean builds
         run: env -u CI python3 -u engine/tests/ksp_edits.py --files 6 --custom
       - name: Explain Kotlin lookup hits, skips and failed builds

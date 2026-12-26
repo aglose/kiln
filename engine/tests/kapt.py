@@ -180,6 +180,10 @@ def check_build(root):
     baseline = outputs(root / ".kiln")
     config = root / "lib/kiln.xdl"
     originals = {p: p.read_text() for p in [main, test, proc, config, stale]}
+    config.write_text(originals[config].replace("correctErrorTypes true",
+                                               'correctErrorTypes true, javacOptions ["-Xmaxerrs": "128"]'))
+    assert compare_clean("clean-limits") == initial
+    config.write_text(originals[config])
     main.write_text(originals[main].replace('"main"', '"changed"'))
     test.write_text(originals[test].replace(":main", ":changed").replace('"unit"', '"newunit"').replace(":unit", ":newunit"))
     stale.unlink()
@@ -199,7 +203,7 @@ def check_build(root):
 
 
 def check_import(root, gradle):
-    sources(root)
+    _, _, proc = sources(root)
     write(root, "settings.gradle.kts", '''pluginManagement { repositories { mavenCentral(); gradlePluginPortal() } }
 dependencyResolutionManagement { repositories { mavenCentral() } }
 rootProject.name = "kapt-import"
@@ -214,6 +218,10 @@ include(":lib", ":processor", ":testproc")
 kapt {
     correctErrorTypes = true
     useBuildCache = false
+    javacOptions {
+        option("-Xmaxerrs", "1")
+        option("-Xmaxwarns", "3")
+    }
     arguments { arg("test.greeting", "x=y,z") }
 }
 dependencies {
@@ -223,18 +231,47 @@ dependencies {
 }
 ''')
     env = kiln_env({"PATH": str(gradle.parent) + os.pathsep + os.environ["PATH"]})
-    subprocess.run([str(gradle), ":lib:test", "-q", "--no-configuration-cache"],
-                   cwd=root, env=env, check=True)
+    gradle_test = [str(gradle), ":lib:test", "-q", "--no-configuration-cache"]
+    subprocess.run(gradle_test, cwd=root, env=env, check=True)
     result = subprocess.run([kiln_bin(), "import"], cwd=root, text=True, capture_output=True, env=env)
     assert result.returncode == 0 and "versions, files and order" in result.stdout, (result.stdout, result.stderr)
     model = root / ".kiln/gradle.json"
-    assert json.loads(model.read_text())["gradle"] == "9.9.4"
+    snapshot = json.loads(model.read_text())
+    assert snapshot["gradle"] == "9.9.4"
+    assert kiln(root, "check", "--model", str(model), "--offline")["variant"] == "main"
+    lib = next(m for m in snapshot["modules"] if m["path"] == ":lib")
+    assert lib["tasks"]["kapt"]["javacOptions"] == {"-Xmaxerrs": "1", "-Xmaxwarns": "3"}
     assert "[gaps]" not in (root / "kiln.lock").read_text()
     assert kiln(root, "test", ":lib", "--once", "--locked")["passed"] == 1
-    with (root / "lib/build.gradle.kts").open("a") as file:
-        file.write('kapt { javacOptions { option("-Xmaxerrs", "128") } }\n')
-    bad = subprocess.run([kiln_bin(), "import"], cwd=root, text=True, capture_output=True, env=env)
-    assert bad.returncode != 0 and "javacOptions" in bad.stderr, (bad.stdout, bad.stderr)
+
+    # Both compilers must stop reporting processor errors at the imported limit.
+    proc.write_text(proc.read_text().replace("String name = type", """
+                for (int i = 1; i <= 3; i++)
+                    processingEnv.getMessager().printMessage(javax.tools.Diagnostic.Kind.ERROR, "kapt-error-" + i);
+                String name = type"""))
+    failed = subprocess.run(gradle_test, cwd=root, env=env, text=True, capture_output=True)
+    diagnostics = failed.stdout + failed.stderr
+    assert failed.returncode and "kapt-error-1" in diagnostics and "kapt-error-2" not in diagnostics, diagnostics
+    broken = kiln(root, "test", ":lib", "--once", "--locked", ok=False)["broken"]
+    assert [e["message"] for b in broken if b["step"] == ":lib kapt" for e in b["errors"]] == ["kapt-error-1"], broken
+
+    lib["tasks"]["kapt"]["javacOptions"]["-Xmaxerrs"] = "2"
+    changed = write(root, "changed.json", json.dumps(snapshot))
+    mismatch = subprocess.run([kiln_bin(), "import", "--model", changed], cwd=root, text=True, capture_output=True, env=env)
+    assert mismatch.returncode and "kapt javacOptions" in mismatch.stderr, (mismatch.stdout, mismatch.stderr)
+    script = root / "lib/build.gradle.kts"
+    original = script.read_text()
+    for override in [
+        '''gradle.projectsEvaluated {
+    val t = tasks.getByName("kaptTestKotlin") as org.jetbrains.kotlin.gradle.internal.KaptWithoutKotlincTask
+    t.javacOptions.put("-Xmaxerrs", "2")
+}''',
+        'kapt { javacOptions { option("-processorpath", "unlocked.jar") } }',
+    ]:
+        script.write_text(original + override + "\n")
+        bad = subprocess.run([kiln_bin(), "import"], cwd=root, text=True, capture_output=True, env=env)
+        assert bad.returncode and "custom javacOptions" in bad.stderr, (bad.stdout, bad.stderr)
+    assert "unlocked.jar" not in model.read_text()
     print("Gradle 9.9.4 kotlin(kapt) import and JVM tests passed", flush=True)
 
 

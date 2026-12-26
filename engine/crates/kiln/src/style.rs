@@ -26,9 +26,18 @@ enum Tool<'a> { Ktlint(&'a Ktlint), Detekt(&'a Detekt) }
 impl Tool<'_> {
     fn name(&self) -> &'static str { match self { Tool::Ktlint(_) => "ktlint", Tool::Detekt(_) => "detekt" } }
     fn lists(&self) -> Vec<String> {
-        match self { Tool::Ktlint(k) => vec![lock::ktlint(k)], Tool::Detekt(d) => std::iter::once(lock::detekt(d)).chain(lock::detekt_plugins(d)).collect() }
+        match self {
+            Tool::Ktlint(k) => vec![lock::ktlint(k)],
+            Tool::Detekt(d) => std::iter::once(lock::detekt(d)).chain(lock::detekt_plugins(d)).chain(lock::detekt_classpath(d)).collect(),
+        }
     }
-    fn settings(&self) -> String { match self { Tool::Ktlint(k) => format!("{k:?}"), Tool::Detekt(d) => format!("{d:?}") } }
+    fn settings(&self, m: &Module) -> String {
+        match self {
+            Tool::Ktlint(k) => format!("{k:?}"),
+            Tool::Detekt(d) if !d.classpath.is_empty() => format!("{d:?} jvm-target {}", m.java),
+            Tool::Detekt(d) => format!("{d:?}"),
+        }
+    }
 }
 
 /// One tool on one module, with everything it reads.
@@ -184,12 +193,13 @@ fn task<'a>(e: &Engine, m: &'a Module, tool: Tool<'a>) -> Res<Task<'a>> {
         Tool::Detekt(d) => {
             for f in &d.config { setting("config", &e.p.root, f)?; }
             if let Some(f) = &d.baseline { setting("baseline", &dir, f)?; }
+            if !d.classpath.is_empty() { settings.push(e.java.join("release")); }
             sources(&e.p, m, &d.files, tool.name(), &DETEKT_SOURCES.map(String::from))?
         }
     };
     // ktlint takes its rules from these files, and so do rules of ktlint within detekt.
     if matches!(tool, Tool::Ktlint(_)) || matches!(tool, Tool::Detekt(d) if !d.plugins.is_empty()) { settings.extend(editor_configs(&sources)); }
-    let mut rec = Rec { key: hash([VERSION.to_string(), tool.settings()].into_iter().chain(tool.lists().iter().map(|l| e.tool_sum(l)))), ..Default::default() };
+    let mut rec = Rec { key: hash([VERSION.to_string(), tool.settings(m)].into_iter().chain(tool.lists().iter().map(|l| e.tool_sum(l)))), ..Default::default() };
     for f in sources.iter().chain(&settings) { rec.files.insert(s(f), e.hashes.of(f)?.to_hex().to_string()); }
     let sources: BTreeSet<PathBuf> = sources.into_iter().collect();
     Ok(Task { m, tool, step: format!("{} {}", m.path, tool.name()), sources: sources.into_iter().collect(), rec })
@@ -333,6 +343,25 @@ impl Engine {
         by_module(tasks, found)
     }
 
+    /// detekt can finish successfully with missing types. Check every locked input before giving it the class path.
+    fn detekt_classpath(&self, key: &str) -> Res<String> {
+        let mut jars = vec![];
+        for name in self.lock.parts(key) {
+            let entries = self.lock.libraries.get(name).filter(|l| !l.is_empty())
+                .ok_or_else(|| format!("{} lists no files for detekt classpath entry {name}", lock::FILE))?;
+            for entry in entries {
+                let file = self.store.find(name, entry)?;
+                if !entry.file.ends_with(".jar") { return Err(format!("detekt classpath needs JVM JARs, got {}", entry.file)); }
+                if files::sha256(&file)? != entry.sum { return Err(format!("detekt classpath: {} differs from the checksum in {}", file.display(), lock::FILE)); }
+                kiln_android::zip::Archive::open(&file).map_err(|e| format!("detekt classpath: {e}"))?;
+                jars.push(file);
+            }
+        }
+        if jars.is_empty() { return Err(format!("{} has no JARs for detekt classpath {key}: run `kiln lock`", lock::FILE)); }
+        std::env::join_paths(&jars).map_err(|e| format!("detekt classpath: {e}"))?
+            .into_string().map_err(|_| "detekt classpath needs UTF-8 paths".into())
+    }
+
     fn detekt(&self, d: &Detekt, t: &Task) -> Said {
         let at = self.at(&t.m.path).join("detekt");
         let report = at.join("report.xml");
@@ -343,6 +372,10 @@ impl Engine {
         if !d.config.is_empty() { args.extend(["--config".into(), join(d.config.iter().map(|f| files::plain(&self.p.root.join(f))).collect())?]); }
         if let Some(f) = &d.baseline { args.extend(["--baseline".into(), s(&files::plain(&self.p.root.join(&t.m.dir).join(f)))]); }
         if let Some(l) = lock::detekt_plugins(d) { args.extend(["--plugins".into(), join(self.tool(&l)?)?]); }
+        if let Some(key) = lock::detekt_classpath(d) {
+            let target = if t.m.java == 8 { "1.8".into() } else { t.m.java.to_string() };
+            args.extend(["--classpath".into(), self.detekt_classpath(&key)?, "--jdk-home".into(), s(&self.java), "--jvm-target".into(), target]);
+        }
         for (on, flag) in [(d.build_upon_default, "--build-upon-default-config"), (d.all_rules, "--all-rules"), (d.disable_defaults, "--disable-default-rulesets")] { if on { args.push(flag.into()); } }
         let o = self.java_tool(&at, "io.gitlab.arturbosch.detekt.cli.Main", &self.tool(&lock::detekt(d))?, &args)?.current_dir(&self.p.root).output().map_err(|e| format!("cannot run Java: {e}"))?;
         let bad = |why: &str| format!("detekt did not work ({}){why}:\n{}", o.status, last(&o));
@@ -359,6 +392,9 @@ impl Engine {
 pub fn as_gradle(p: &Project, m: Option<&Module>, name: &str, theirs: &serde_json::Value) -> Res {
     let odd = kiln_xdl::convert::static_tool_gaps(theirs);
     if !odd.is_empty() { return Err(odd.join("; ")); }
+    if name == "detekt" && (m.and_then(|m| m.features.detekt.as_ref()).is_some_and(|d| !d.classpath.is_empty()) || !theirs["classpath"].is_null()) {
+        return Err("Kiln cannot compare the detekt classpath with Gradle's".into());
+    }
     let list = |key: &str| -> Vec<String> { theirs[key].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
     let files: BTreeSet<String> = list("files").into_iter().collect();
     // A plugin that reads nothing does nothing. It often stands in the root project only to pass its version on.
@@ -498,6 +534,38 @@ mod tests {
     fn folder() -> PathBuf { std::env::temp_dir().join(format!("kiln-style-{}", files::unique())) }
     fn task<'a>(m: &'a Module, tool: Tool<'a>, sources: &[&str]) -> Task<'a> {
         Task { m, tool, step: format!("{} {}", m.path, tool.name()), sources: sources.iter().map(PathBuf::from).collect(), rec: Rec::default() }
+    }
+
+    #[test]
+    fn detekt_types_have_an_ordered_classpath_separate_from_rules_and_gradle() {
+        let root = folder();
+        let p = project(&root, &[
+            ("plain", r#"detekt { version "1.23.8" }"#),
+            ("typed", r#"detekt { version "1.23.8", plugins ["a:rules:1"], classpath ["a:lib:1", "a:other:2"] }"#),
+            ("reverse", r#"detekt { version "1.23.8", classpath ["a:other:2", "a:lib:1"] }"#),
+        ]);
+        let detekt = |name| p.module(name).unwrap().features.detekt.as_ref().unwrap();
+        let (plain, typed) = (detekt(":plain"), detekt(":typed"));
+        assert_eq!(Tool::Detekt(plain).lists(), ["detekt-1.23.8"]);
+        let key = lock::detekt_classpath(typed).unwrap();
+        assert!(lock::for_sources(&key));
+        assert_ne!(lock::detekt_classpath(detekt(":reverse")).unwrap(), key);
+        assert_eq!(Tool::Detekt(typed).lists(), [lock::detekt(plain), lock::detekt_plugins(typed).unwrap(), key]);
+        let m = p.module(":typed").unwrap();
+        let mut other = m.clone();
+        other.java = 8;
+        assert_ne!(Tool::Detekt(typed).settings(m), Tool::Detekt(typed).settings(&other));
+        let mut model = serde_json::json!({"odd": [], "version": "1.23.8", "files": []});
+        assert!(as_gradle(&p, Some(m), "detekt", &model).unwrap_err().contains("classpath"));
+        assert!(as_gradle(&p, p.module(":plain"), "detekt", &model).is_ok());
+        model["classpath"] = serde_json::json!(["a:lib:1"]);
+        assert!(as_gradle(&p, p.module(":plain"), "detekt", &model).is_err());
+        for invalid in ["[]", "[:projects.plain]", r#"["a:lib"]"#] {
+            let text = format!("jvmLibrary {{ detekt {{ version \"1.23.8\", classpath {invalid} }} }}\n");
+            files::write(&root.join("typed/kiln.xdl"), text.as_bytes()).unwrap();
+            assert!(kiln_xdl::load(&root, &[]).is_err(), "{invalid}");
+        }
+        files::remove(&root).unwrap();
     }
 
     #[test]

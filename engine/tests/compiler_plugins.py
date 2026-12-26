@@ -62,6 +62,30 @@ class End: Child("ok") { fun number() = 1 }
     lock = (root / "kiln.lock").read_text()
     assert len(jars) == 2 and all(sha256(jar) in lock for jar in jars)
 
+    # Checking a committed migration must never rewrite or approve it.
+    saved = model.read_bytes()
+    assert kiln(root, "check", "--gradle", "--offline", env=env)["variant"] == "debug"
+    verify = ("check", "--model", str(model), "--offline")
+    assert kiln(root, *verify)["variant"] == "debug"
+    kiln(root, *verify, "--variant", "release", ok=False)
+    kiln(root, *verify, "--gradle", ok=False)
+    kiln(root, *verify, "--accept-gaps", ok=False)
+    (root / "kiln.lock").write_text(lock.replace("[compile :app debug]", "[compile :app other]"))
+    assert "no compile class path" in str(kiln(root, *verify, ok=False))
+    (root / "kiln.lock").write_text(lock)
+    script = root / "app/build.gradle"
+    original = script.read_text()
+    script.write_text(original + "\n// changed\n")
+    assert "Gradle inputs" in str(kiln(root, *verify, ok=False))
+    script.write_text(original)
+    task["pluginOptions"].reverse()
+    drift = write(root, "drift.json", json.dumps(data))
+    assert "Kotlin compiler plugin options" in str(kiln(root, "check", "--model", str(drift), ok=False))
+    task["pluginOptions"].reverse()
+    assert (root / "kiln.lock").read_text() == lock and config.read_text() == text
+    assert model.read_bytes() == saved and not (root / ".kiln/import-pending").exists()
+    assert not list((root / ".kiln").glob("check-*"))
+
     flags = ("build", "--once", "--locked", "--offline")
     initial = sha256(root / kiln(root, "build", "--once", "--locked")["apk"])
     gradle_classes = root / "app/build/intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes/sample/app"

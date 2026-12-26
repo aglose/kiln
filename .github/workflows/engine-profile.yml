@@ -1,7 +1,12 @@
 name: DuckDuckGo incremental profile
 on:
   pull_request:
-    paths: ['engine/tests/*duckduckgo_profile.py', '.github/workflows/engine-profile.yml']
+    paths:
+      - 'engine/tests/*duckduckgo_profile.py'
+      - 'engine/crates/kiln/src/ksp.rs'
+      - 'engine/crates/kiln/src/shape.rs'
+      - 'engine/crates/kiln/src/compile.rs'
+      - '.github/workflows/engine-profile.yml'
   workflow_dispatch:
   schedule:
     - cron: '23 6 * * 1'

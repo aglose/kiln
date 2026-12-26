@@ -27,6 +27,7 @@ mod server;
 mod shape;
 mod solve;
 mod sqldelight;
+mod steps;
 mod style;
 mod test;
 mod worker;
@@ -57,8 +58,9 @@ kiln format [MODULE...] [--steps] [--json] [--offline] [--locked]
       let ktlint correct the Kotlin sources, and fail if it cannot correct everything
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
-kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
+kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
       build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
+      --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator:1.5.0 helper and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
 kiln test [MODULE...] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
@@ -69,6 +71,8 @@ kiln lock [MODULE | --module MODULE] [--variant NAME] [--offline]
 kiln why MODULE [--variant NAME] [--json]
       explain work or skipped steps for a module in the last successful build
 kiln check                  read all build files and report every error
+kiln check (--gradle | --model FILE) [--variant NAME] [--offline] [--json]
+      compare the build files and existing lock with a fresh Gradle model or a saved import, including class path order
 kiln show [MODULE] [--json] the values in effect and where each comes from
 kiln edit MODULE [--dry-run] [--expect HASH] OPERATIONS
       change a build file by operations, a JSON list such as [{\"op\":\"add\",\"path\":\"dependencies.implementation\",\"value\":\":libs.junit\"}].
@@ -109,7 +113,11 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+    if opt.contains_key("gradle") && plain != ["check"] { return Err("--gradle is for kiln check".into()); }
+    if opt.contains_key("model") && plain != ["check"] && plain != ["import"] { return Err("--model is for kiln check or import".into()); }
+    if opt.contains_key("gradle") && opt.contains_key("model") { return Err("choose either --gradle or --model".into()); }
+    if opt.contains_key("accept-gaps") && plain != ["import"] { return Err("--accept-gaps is for kiln import".into()); }
     if opt.contains_key("vital") && plain.first() != Some(&"lint") { return Err("--vital is for kiln lint".into()); }
     if opt.contains_key("fix") && plain.first() != Some(&"check-style") { return Err("--fix is for kiln check-style".into()); }
     let publishing = plain.first() == Some(&"publish");
@@ -117,6 +125,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         if opt.contains_key(o) && !publishing { return Err(format!("--{o} is for kiln publish")); }
     }
     let instrument = plain.first() == Some(&"device-test");
+    if opt.contains_key("orchestrator") && !instrument { return Err("--orchestrator is for device-test".into()); }
     if !helpers.is_empty() && (!instrument || opt.contains_key("assemble-only")) {
         return Err("--helper-apk is for device-test without --assemble-only".into());
     }
@@ -150,7 +159,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             };
             publish::run(&root()?, &args, &how, held, out)
         }
-        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, opt.contains_key("assemble-only"), out),
+        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, opt.contains_key("assemble-only"), opt.contains_key("orchestrator"), out),
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, pick_module(m)?.as_deref(), &how, opt.contains_key("vital"), out),
         ["check-style", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: opt.contains_key("fix"), only_ktlint: false }, &how, out),
         ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_ktlint: true }, &how, out),
@@ -161,6 +170,8 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             let module = pick_module(m)?.ok_or("kiln why needs a module, such as :app")?;
             why::run(&root()?, &module, how.variant.as_deref(), how.json, out)
         }
+        ["check"] if opt.contains_key("gradle") || opt.contains_key("model") =>
+            moving::verify(&root()?, opt.get("model").map(Path::new), &how, out),
         ["check"] => edit::check(&root()?, opt.contains_key("json"), out),
         ["show", ref m @ ..] if m.len() < 2 => edit::show(&root()?, pick_module(m)?.as_deref(), opt.contains_key("json"), out),
         ["fmt", ref f @ ..] if !f.is_empty() => edit::fmt(f, opt.contains_key("check")),

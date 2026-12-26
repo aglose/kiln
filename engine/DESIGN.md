@@ -182,7 +182,7 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 | `kiln edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
 | `kiln check` | Check build files. A full comparison of Gradle and Kiln outputs remains planned. |
 
-A step Kiln does not know is a small declared program: inputs, outputs, command, and one of a closed list of places where it attaches (generated sources, resources, manifest, classes, assets, a check of the APK).
+[Declared build steps](STEPS.md) run a pinned WebAssembly tool on explicitly named inputs. They generate sources, resources, classes or assets, or check APKs after packaging. [Strict compile classpaths](STRICT_DEPS.md) are optional per module.
 
 ## Where the speed comes from
 
@@ -474,7 +474,7 @@ detekt { version "1.23.8", config ["config/detekt.yml"], baseline "detekt-baseli
 
 Each module has one step per tool. Its inputs are the sources, the settings, the baseline, every `.editorconfig` beside or above the sources and the tool itself. A step without findings is not run again until one of them changes. One with findings runs each time and fails the command. A tool that breaks, a missing settings file and a module without the tool that was asked for are failures as well. ktlint checks modules with equal settings in one process, since its start costs more than most modules.
 
-ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. detekt runs without the types of the code, like Gradle's plain `detekt` task. Rules that need types belong to `detektMain` and stay with Gradle.
+ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. By default detekt runs without types. [Explicit locked JVM classpaths](STATIC_CHECKS.md) enable type resolution. Gradle still supplies automatic variant and project classpaths.
 
 Import takes over both plugins only if their tasks are as the plugins made them: it compares versions, rule sets, settings and the list of files. Tasks of the project's own, added actions, conditions, `ignoreFailures`, `autoCorrect`, filters in code and other differences are named, and the plugin stays an open difference. [STATIC_CHECKS.md](STATIC_CHECKS.md) tells how to run what Kiln has no word for beside it.
 
@@ -526,13 +526,17 @@ kiln device-test :app --device emulator-5554 --locked \
 
 Kiln imports prebuilt APKs declared with Gradle's `androidTestUtil(files("fixtures/accounts.apk"))` when the files are in the project. In the application module the equivalent is `testing { device { helpers [{ files ["fixtures/accounts.apk"] }] } }`. These paths start in the module directory. Kiln installs declared helpers first, then command-line helpers in order. It checks that each package ID is distinct from the app, the runner APK and every other helper. An installation failure stops the run. Kiln leaves installed packages on the device, including helpers installed before a failure. Use a disposable emulator for a clean device on each run.
 
-Helpers are separate inputs. They are neither bundled into the app nor pinned by `kiln.lock`. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Keep Gradle for Maven or project helper dependencies, generated helpers and Android Test Orchestrator.
+File helpers are separate inputs. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Kiln also supports Maven and project helpers. [Android Test Orchestrator](ORCHESTRATOR.md) requires an explicit flag and pinned Maven helpers.
 
 Use a debuggable, unminified application with minSdk 21 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, run test annotation processors or support standalone test modules.
 
 ## Moving over
 
 `kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. What could not be carried over is a list with a reason for each. Then Kiln evaluates the files and compares every class path of the imported variant with Gradle's, and a part of the settings; [GAPS.md](GAPS.md) says which it does not compare.
+
+Import follows the selected build tasks' prerequisites and finalizers. It inspects added actions without running them, including named `doFirst` and `doLast` actions from Kotlin scripts. It checks the implementation class and plugin origin of actions added by AGP and Metro. An unrecognized action, a removed compiler action, a custom execution condition on a compiler or packaging task, or an ASM instrumentation task blocks strict import. Diagnostics give the task path and omit user-supplied labels. A convention plugin can still change behavior inside a standard task, so grouping its settings into a preset does not clear its plugin diagnostic.
+
+Run [the task inspection fixture](tests/import_work.py) with `python3 engine/tests/import_work.py /path/to/gradle-9.9.4` from the repository root. It uses an Android project with Groovy and Kotlin scripts. The added actions, predicates and bytecode visitor fail if Gradle tries to execute them during import.
 
 Keep Gradle for [static checks](STATIC_CHECKS.md), coverage, dependency audits, graph reports and Firebase App Distribution. Import gives an advisory for reviewed versions of these tools and Gradle's Kotlin DSL accessors report when their tasks are outside the inspected build graph. It checks the plugin class and JAR checksum in each project. Kover also needs instrumentation explicitly disabled. Missing evidence, a changed JAR or a task wired into the inspected graph keeps the plugin diagnostic blocking.
 

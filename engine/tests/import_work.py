@@ -83,7 +83,15 @@ buildscript {
         helper = root / "app/fixtures/local helper.apk"
         write(helper, "Model only. Do not install.")
         write(root / "app/build.gradle", """\
+import com.android.build.api.instrumentation.*
+import org.objectweb.asm.ClassVisitor
 plugins { id "com.android.application" }
+abstract class HiddenVisitor implements AsmClassVisitorFactory<InstrumentationParameters.None> {
+    boolean isInstrumentable(ClassData data) { throw new GradleException("visitor executed during import") }
+    ClassVisitor createClassVisitor(ClassContext context, ClassVisitor next) {
+        throw new GradleException("visitor executed during import")
+    }
+}
 androidComponents.beforeVariants(androidComponents.selector().withBuildType("disabled")) { it.enable = false }
 android {
     signingConfigs.debug {
@@ -113,6 +121,9 @@ android {
     }
 }
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    if (project.hasProperty("differentRelease") && variant.name == "debug") {
+        variant.instrumentation.transformClassesWith(HiddenVisitor, InstrumentationScope.PROJECT) {}
+    }
     variant.outputs.each { output ->
         def different = project.hasProperty("differentRelease") && variant.name == "release"
         output.versionCode.set(output.filters.isEmpty() ? (different ? 39 : 37) : 42)
@@ -140,8 +151,25 @@ tasks.configureEach { task ->
         write(root / "strings/src/main/AndroidManifest.xml", "<manifest/>")
         write(root / "strings/build.gradle.kts", """\
 plugins { id("com.android.library") }
+tasks.matching { it.name == "compileReleaseKotlin" }.configureEach {
+    doFirst("private-release-action") { error("wrong variant") }
+}
 if (project.hasProperty("differentRelease")) {
     tasks.matching { it.name == "preDebugBuild" }.configureEach { dependsOn("kotlinDslAccessorsReport") }
+    tasks.configureEach {
+        when (name) {
+            "compileDebugKotlin" -> {
+                doFirst("private-first-action") { error("compiler action ran") }
+                onlyIf("private-condition") { error("predicate ran") }
+            }
+            "compileDebugJavaWithJavac" -> actions.clear()
+            "mergeDebugResources" -> {
+                onlyIf { error("resource predicate ran") }
+                doLast { error("resource action ran") }
+            }
+            "preDebugBuild" -> doLast("private-last-action") { error("extra action ran") }
+        }
+    }
 }
 android {
     namespace = "org.example.strings"
@@ -195,6 +223,7 @@ tasks.register("unrelated") { doLast guard }
         strings = modules[":strings"]
         report_plugin = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"
         assert strings["inactiveTools"][report_plugin]
+        assert not strings["extraWork"], strings["extraWork"]
         assert strings["android"]["placeholders"]["publicRoute"]["value"] == '"org.example.debug"'
         assert strings["effective"]["placeholderValues"]["privateRoute"]["value"] is None
         assert strings["effective"]["resourceValues"]["string/label"]["value"] == '"org.example preview"'
@@ -204,6 +233,8 @@ tasks.register("unrelated") { doLast guard }
         jars = modules[":app"]["tasks"]["kotlin"]["pluginJars"]
         assert plugin.resolve() in [Path(jar).resolve() for jar in jars], jars
         work = modules[":app"]["extraWork"]
+        assert not any(s.startswith(("added actions on :app:", "missing compiler action", "custom execution condition",
+                                     "bytecode instrumentation")) for s in work), work
         assert "task :tools:rewrite wired to :tools:stage" in work, work
         assert "task :tools:checkClasses wired to :tools:finish" in work, work
         assert not any("releaseOnly" in s or "unrelated" in s for s in work), work
@@ -217,7 +248,19 @@ tasks.register("unrelated") { doLast guard }
         assert report_plugin in strings["plugins"] and report_plugin not in strings.get("inactiveTools", {})
         assert any("task :strings:kotlinDslAccessorsReport wired to :strings:preDebugBuild" in s
                    for s in strings["extraWork"]), strings["extraWork"]
+        assert {
+            "added actions on :strings:compileDebugKotlin",
+            "custom execution condition on :strings:compileDebugKotlin",
+            "missing compiler action on :strings:compileDebugJavaWithJavac",
+            "added actions on :strings:mergeDebugResources",
+            "custom execution condition on :strings:mergeDebugResources",
+            "added actions on :strings:preDebugBuild",
+        } <= set(strings["extraWork"]), strings["extraWork"]
+        assert not any("Release" in item for item in strings["extraWork"])
+        for private in ("private-first-action", "private-condition", "private-last-action", "private-release-action"):
+            assert private not in model.read_text()
         app = next(mod for mod in mixed["modules"] if mod["path"] == ":app")
+        assert "bytecode instrumentation in :app:transformDebugClassesWithAsm" in app["extraWork"], app["extraWork"]
         assert app["android"]["standardDebugCredentials"] is False
         assert "private-password-fixture" not in model.read_text()
         assert app["effective"]["versionCode"] == 37 and app["android"]["versionCode"] == 1

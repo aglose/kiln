@@ -537,7 +537,7 @@ mod tests {
         let make = |kind: ModuleKind, disable: Vec<String>| Module {
             replace: vec![], path: ":m".into(), dir: "m".into(), file: "m/kiln.xdl".into(),
             kind, tests: None, fixtures_of: None, preset: None, java: 17, kotlin: Default::default(),
-            processor_options: vec![], dependencies: vec![], sources: vec![], testing: Default::default(),
+            steps: vec![], processor_options: vec![], dependencies: vec![], sources: vec![], testing: Default::default(),
             lint: Lint { disable, ..Default::default() }, android: None, features: Default::default(),
         };
         let lib = make(ModuleKind::AndroidLibrary, vec!["HardcodedText".into()]);
@@ -566,7 +566,7 @@ mod tests {
         let make = |path: &str, kind: ModuleKind, lint: Lint| Module {
             replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
             file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
-            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: vec![],
+            java: 17, kotlin: Default::default(), steps: vec![], processor_options: vec![], dependencies: vec![],
             sources: vec![], testing: Default::default(), lint, android: None, features: Default::default(),
         };
 
@@ -652,7 +652,7 @@ mod tests {
         let make = |path: &str, kind: ModuleKind, deps: Vec<Dependency>| Module {
             replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
             file: format!("{}/kiln.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
-            java: 17, kotlin: Default::default(), processor_options: vec![], dependencies: deps,
+            java: 17, kotlin: Default::default(), steps: vec![], processor_options: vec![], dependencies: deps,
             sources: vec![], testing: Default::default(), lint: Default::default(), android: None, features: Default::default(),
         };
         let mut modules = vec![

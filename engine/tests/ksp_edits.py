@@ -76,6 +76,9 @@ def build(root, label, *flags):
     if label == "custom block":
         assert any(s["step"] == ":app kotlin" and "generated Kotlin delegation" in s["why"]
                    for s in report["steps"]), report["steps"]
+    if label == "external block":
+        assert any(s["step"] == ":app kotlin" and "full compilation" not in s["why"]
+                   and "restored" not in s["why"] for s in report["steps"]), report["steps"]
     if label == "custom undo" and not os.getenv("CI"):
         assert any(s["step"] == ":app kotlin" and s["why"] == "restored previous Kotlin outputs"
                    for s in report["steps"]), report["steps"]
@@ -142,6 +145,25 @@ class Provider : SymbolProcessorProvider {
     write(source, data(1, block=2))
     shutil.rmtree(root / ".kiln/debug")
     assert build(root, "custom clean", *flags)[2] == edited
+
+    # A wrapper whose only delegate is an imported dependency always sees the
+    # binary form of that interface. The generated wrapper itself stays fixed.
+    api = source.parent / "Api.kt"
+    write(root / "api/kiln.xdl", "jvmLibrary {}\n")
+    write(root / "api/src/main/kotlin/Api.kt", api.read_text().replace("edits.app", "edits.api"))
+    api.unlink()
+    write(config, config.read_text().replace("implementation [", "implementation [:projects.api, "))
+    processor = provider / "src/main/kotlin/Provider.kt"
+    write(processor, processor.read_text().replace(
+        "package edits.app; const val generated = $value; class Wrapper(x: Api) : Api by x",
+        "package edits.app\\nimport edits.api.Api\\nclass Wrapper(x: Api) : Api by x { "
+        "val cache: List<Int> by lazy { emptyList() } }"))
+    build(root, "external delegate")
+    write(source, data(1, block=3))
+    _, steps, edited = build(root, "external block", *flags)
+    assert ":app ksp" in steps
+    shutil.rmtree(root / ".kiln/debug")
+    assert build(root, "external clean", *flags)[2] == edited
 
 
 def run(root, args):

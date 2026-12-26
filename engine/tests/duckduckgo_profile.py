@@ -183,7 +183,8 @@ def measure(root, session, label, *, offline=True):
     apk = root / data["apk"]
     if not apk.resolve().is_relative_to(Path(env["KILN_OUT"]).resolve()):
         raise RuntimeError(f"{label} built outside the expected output directory")
-    steps = {s["step"]: {"seconds": s["seconds"], "restored": s["why"].startswith("restored previous ")}
+    steps = {s["step"]: {"seconds": s["seconds"], "restored": s["why"].startswith("restored previous "),
+                         "delegation_fallback": "full compilation for generated Kotlin delegation" in s["why"]}
              for s in data["steps"] if s["step"].endswith((" kotlin", " ksp"))}
     row = dict(label=label, seconds=round(elapsed, 3), peak_rss_kib=rss.result(),
                sha256=sha256(apk), ran=len(data["steps"]), compilers=steps,
@@ -212,6 +213,8 @@ def profile(root, modules):
                 change = measure(root, warm, f"edit {module}")
                 if f":{module} kotlin" not in change["compilers"] or change["sha256"] == initial["sha256"]:
                     raise AssertionError(f"{module} edit failed to recompile and change the APK: {change['_steps'][:30]!r}")
+                if module == "app" and change["compilers"][":app kotlin"].get("delegation_fallback"):
+                    raise AssertionError("The app's external delegates triggered a full Kotlin compilation")
                 expected[module] = change
             undo = measure(root, warm, f"undo {module}")
             require_same_apk(initial, undo)

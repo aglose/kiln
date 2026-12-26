@@ -36,6 +36,63 @@ fn is_orchestrator(l: &kiln_xdl::catalog::Library) -> bool {
     l.group == "androidx.test" && l.name == "orchestrator"
 }
 
+// ShellMain runs with the device shell's privileges. Only run the reviewed
+// Google Maven pair, even when a custom repository or local cache supplies it.
+const ORCHESTRATOR: &str = "androidx.test:orchestrator:1.5.0";
+const SERVICES: &str = "androidx.test.services:test-services:1.5.0";
+const ORCHESTRATION_APKS: [(&str, &str, &str, &str); 2] = [
+    (ORCHESTRATOR, "orchestrator-1.5.0.apk", "androidx.test.orchestrator",
+        "3c5d4cbbfcf7cc3347022639e66a3cfc233e8b770643f611d12e39463d4c8b88"),
+    (SERVICES, "test-services-1.5.0.apk", "androidx.test.services",
+        "69893d87f3682a2abf95757bfa57c062a491d34f316cb55dc99a022e9c1dbbbe"),
+];
+
+fn check_execution(enabled: bool, kind: ModuleKind, test: &Module) -> Res {
+    let mut declared = test.testing.helpers.iter().filter_map(|h| match h {
+        On::Library(l) if is_orchestrator(l) => Some(l),
+        _ => None,
+    });
+    let helper = declared.next();
+    if !enabled {
+        if helper.is_some() {
+            return Err("Android Test Orchestrator is declared. Use device-test --orchestrator for isolated execution or remove the helper".into());
+        }
+        return Ok(());
+    }
+    if kind != ModuleKind::AndroidApplication || runner(test)? != "androidx.test.runner.AndroidJUnitRunner" {
+        return Err("--orchestrator requires application androidTest with androidx.test.runner.AndroidJUnitRunner".into());
+    }
+    if helper.is_none_or(|l| l.to_string() != ORCHESTRATOR) || declared.next().is_some() {
+        return Err(format!("--orchestrator requires exactly one {ORCHESTRATOR} in testing.device.helpers"));
+    }
+    for (key, _) in &test.testing.runner_arguments {
+        if matches!(key.as_str(), "targetInstrumentation" | "isolated" | "orchestratorInstrumentationArgs" | "listTestsForOrchestrator"
+            | "orchestratorService" | "orchestratorDebug" | "debugOrchestrator" | "log" | "debug" | "count"
+            | "coverage" | "coverageFile" | "coverageFilePath" | "coveragePath") {
+            return Err(format!("--orchestrator does not support runner argument {key}"));
+        }
+    }
+    Ok(())
+}
+
+fn check_orchestration_lock(lock: &Lock, helpers: &[String], enabled: bool) -> Res {
+    for (coord, file, _, digest) in ORCHESTRATION_APKS {
+        let prefix = coord.rsplit_once(':').unwrap().0;
+        let mut matches = helpers.iter().filter(|id| id.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(':')));
+        if !enabled {
+            if coord == ORCHESTRATOR && matches.next().is_some() {
+                return Err("unexpected Android Test Orchestrator in locked helpers. Declare it directly and use --orchestrator".into());
+            }
+            continue;
+        }
+        if matches.next().is_none_or(|id| id != coord) || matches.next().is_some()
+            || !matches!(lock.libraries.get(coord).map(Vec::as_slice), Some([e]) if e.file == file && e.sum == digest) {
+            return Err(format!("--orchestrator requires exactly one verified {coord} APK in this variant's locked helpers"));
+        }
+    }
+    Ok(())
+}
+
 fn valid_name(name: &str) -> bool {
     name.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')))
 }
@@ -54,6 +111,35 @@ pub fn manifest(package: &str, runner: &str) -> Res<String> {
 fn shell_word(value: &str) -> Res<String> {
     if value.contains('\0') { return Err("invalid NUL in instrumentation argument".into()); }
     Ok(format!("'{}'", value.replace('\'', "'\\''")))
+}
+
+fn instrument_args<'a>(component: &'a str, extras: &'a [(String, String)], selector: Option<&'a str>,
+                       animations_disabled: bool, orchestrate: bool) -> Vec<&'a str> {
+    let mut args = vec!["shell"];
+    if orchestrate {
+        args.extend(["CLASSPATH=$(pm path androidx.test.services)", "app_process", "/",
+            "androidx.test.services.shellexecutor.ShellMain"]);
+    }
+    args.extend(["am", "instrument", "-w", "-r"]);
+    if animations_disabled { args.push("--no-window-animation"); }
+    for (key, value) in extras { args.extend(["-e", key, value]); }
+    if let Some(selector) = selector { args.extend(["-e", "class", selector]); }
+    if orchestrate {
+        args.extend(["-e", "targetInstrumentation", component, "-e", "isolated", "true",
+            "androidx.test.orchestrator/.AndroidTestOrchestrator"]);
+    } else {
+        args.push(component);
+    }
+    args
+}
+
+fn install_queryable(adb: &crate::device::Adb, apk: &Path) -> Res {
+    let file = apk.to_str().ok_or("APK path is not UTF-8")?;
+    let log = adb.run(&["install", "--force-queryable", "-r", "-t", file], "install")?;
+    if !log.lines().any(|line| line.trim() == "Success") {
+        return Err(format!("adb did not install {file}: {}", log.trim()));
+    }
+    Ok(())
 }
 
 /// Select the variant of a related Android module (tested app or project helper)
@@ -219,13 +305,17 @@ pub fn prepare_library(lock: &mut Lock, lib: &str, variant: &str) -> Res {
 
 // Inspect the whole list before changing the device. An install with -r could
 // otherwise silently replace the target, runner, or an earlier helper.
-fn check_helpers(aapt: &Path, helpers: &[PathBuf], app: Option<&str>, test: &str) -> Res {
+fn check_helpers(aapt: &Path, helpers: &[PathBuf], app: Option<&str>, test: &str, privileged: &BTreeMap<PathBuf, &str>) -> Res {
     let mut packages = BTreeSet::new();
     for apk in helpers {
         let result = Command::new(aapt).args(["dump", "packagename"]).arg(apk).output().map_err(files::err(aapt))?;
         let package = String::from_utf8_lossy(&result.stdout).trim().to_owned();
         if !result.status.success() || !valid_name(&package) {
             return Err(format!("helper APK {}: cannot read APK package name: {}", apk.display(), String::from_utf8_lossy(&result.stderr).trim()));
+        }
+        if privileged.get(apk).is_some_and(|expected| package != *expected)
+            || (package == "androidx.test.orchestrator" && !privileged.contains_key(apk)) {
+            return Err(format!("helper APK {}: unexpected Android Test Orchestrator package {package}. Use the locked Maven pair with --orchestrator", apk.display()));
         }
         if app.is_some_and(|a| package == a) || package == test || !packages.insert(package.clone()) {
             return Err(format!("helper APK {}: package {package} conflicts with the app, test APK or another helper", apk.display()));
@@ -274,7 +364,7 @@ fn build_apk(e: &Engine, path: &str) -> Res<PathBuf> {
         .map_err(|failures| failures.into_iter().map(|(step, msg)| format!("{step}: {msg}")).collect::<Vec<_>>().join("\n"))
 }
 
-pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], assemble: bool, out: &Out) -> Res {
+pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], assemble: bool, orchestrate: bool, out: &Out) -> Res {
     for pattern in only {
         let (class, method) = pattern.split_once('#').map_or((pattern.as_str(), None), |(c,m)| (c, Some(m)));
         if !valid_name(class) || method.is_some_and(|m| !valid_name(m) || m.contains('.')) {
@@ -317,14 +407,12 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         ModuleKind::JvmLibrary => unreachable!(),
     };
     runner(&test_mod)?;
+    check_execution(orchestrate, kind, &test_mod)?;
 
-    // Validate project helper declarations and refuse Android Test Orchestrator before locking or building.
+    // Validate project helper declarations before locking or building.
     let mut project_helper_variants: BTreeMap<String, Variant> = BTreeMap::new();
     for helper in &declared_helpers {
         match helper {
-            On::Library(l) if is_orchestrator(l) => {
-                return Err("device-test does not support Android Test Orchestrator (androidx.test:orchestrator). Use Gradle for Orchestrator-managed device tests".into());
-            }
             On::Module(h) => {
                 if h == &name || tested_standalone.as_ref().is_some_and(|(a, _, _)| a == h) {
                     return Err(format!("helper module {h} conflicts with the target or test module"));
@@ -364,6 +452,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     let test_path = test_mod.path.clone();
     let how = How { instrument: BTreeSet::from([(name.clone(), variant.name.clone())]), ..how.clone() };
     let lock = crate::locked(root, &mut p, &name, &variant.name, &how, out)?;
+    let helper_key = key("helpers", &test_path, &variant.name);
+    check_orchestration_lock(&lock, lock.list(&helper_key), orchestrate)?;
     let notes = crate::moving::warnings(&p, &lock, &variant.name)?;
     let store = Arc::new(files::Store::open());
     let mut all_warnings: BTreeSet<String> = notes.into_iter().collect();
@@ -466,13 +556,17 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
 
     // Resolve Maven helper APK files from the lock after fetch has ensured they are on disk.
     let mut maven_helper_apks = vec![];
-    for coord in e.lock.list(&key("helpers", &test_path, &e.v.name)) {
-        if coord.starts_with("androidx.test:orchestrator:") {
-            return Err("device-test does not support Android Test Orchestrator (androidx.test:orchestrator). Use Gradle for Orchestrator-managed device tests".into());
-        }
+    let mut privileged = BTreeMap::new();
+    for coord in e.lock.list(&helper_key) {
         let files = e.lock.files(coord, &store)?;
         if files.is_empty() || !files.iter().all(|f| f.extension().is_some_and(|ext| ext == "apk") && f.is_file()) {
             return Err(format!("helper dependency {coord} did not resolve to an .apk file"));
+        }
+        if orchestrate {
+            if let Some((_, _, package, digest)) = ORCHESTRATION_APKS.into_iter().find(|(id, ..)| coord == id) {
+                if files::sha256(&files[0])? != digest { return Err(format!("checksum mismatch for {coord}")); }
+                privileged.insert(files[0].clone(), package);
+            }
         }
         maven_helper_apks.extend(files);
     }
@@ -502,10 +596,11 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     helpers.extend(cli_helpers);
 
     if !helpers.is_empty() {
-        check_helpers(&e.aapt_file()?, &helpers, target_app_id.as_deref(), &test_id)?;
+        check_helpers(&e.aapt_file()?, &helpers, target_app_id.as_deref(), &test_id, &privileged)?;
     }
 
     let mut report = serde_json::json!({"ok": true, "testApk": test_apk, "warnings": *e.notes.lock().unwrap()});
+    if orchestrate { report["orchestrator"] = true.into(); }
     if let Some(apk) = &target_apk { report["apk"] = serde_json::json!(apk); }
     if !helpers.is_empty() { report["helperApks"] = serde_json::json!(helpers); }
     if !how.json {
@@ -519,22 +614,29 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         for (key, source) in &t.testing.runner_arguments {
             if key == "class" && !only.is_empty() { continue; }
             if key.is_empty() { return Err("empty instrumentation argument name".into()); }
-            extras.push((shell_word(key)?, shell_word(&e.p.outside.text(source)?)?));
+            let value = e.p.outside.text(source)?;
+            if orchestrate && key == "clearPackageData" && !matches!(value.as_str(), "true" | "false") {
+                return Err("--orchestrator requires clearPackageData to be true or false".into());
+            }
+            extras.push((shell_word(key)?, shell_word(&value)?));
         }
         let adb = e.sdk_root()?.join("platform-tools/adb");
         let adb = crate::device::Adb { path: if adb.is_file() { &adb } else { Path::new("adb") }, serial: how.device.as_deref() };
+        let queryable = if orchestrate {
+            let api = adb.run(&["shell", "getprop", "ro.build.version.sdk"], "read Android API level")?;
+            api.lines().next().unwrap_or_default().trim().parse::<u32>().map_err(|_| "adb returned no Android API level")? >= 30
+        } else { false };
         for helper in &helpers {
-            adb.install(helper, true).map_err(|err| format!("helper APK {}: {err}", helper.display()))?;
+            let result = if queryable && privileged.contains_key(helper) {
+                install_queryable(&adb, helper)
+            } else { adb.install(helper, true) };
+            result.map_err(|err| format!("helper APK {}: {err}", helper.display()))?;
         }
         if let Some(apk) = &target_apk { adb.install(apk, false)?; }
         adb.install(&test_apk, true)?;
-        let mut args = vec!["shell", "am", "instrument", "-w", "-r"];
-        if t.testing.animations_disabled { args.push("--no-window-animation"); }
-        for (key, value) in &extras { args.extend(["-e", key, value]); }
-        let selector = format!("'{}'", only.join(","));
-        if !only.is_empty() { args.extend(["-e", "class", &selector]); }
-        let component = format!("'{test_id}/{runner_name}'");
-        args.push(&component);
+        let selector = (!only.is_empty()).then(|| format!("'{}'", only.join(",")));
+        let component = shell_word(&format!("{test_id}/{runner_name}"))?;
+        let args = instrument_args(&component, &extras, selector.as_deref(), t.testing.animations_disabled, orchestrate);
         let log = adb.run(&args, "instrument")?;
         files::put(&transcript, log.as_bytes())?;
         let cases = parse(&log).map_err(|e| format!("{e}\nSee {}", transcript.display()))?;
@@ -717,6 +819,40 @@ mod checks {
         let services = kiln_xdl::catalog::Library::parse("androidx.test.services:test-services:1.5.0").unwrap();
         assert!(is_orchestrator(&orch));
         assert!(!is_orchestrator(&services));
+    }
+
+    #[test]
+    fn orchestrator_needs_both_verified_apks_on_the_selected_helper_path() {
+        let mut lock = Lock::default();
+        for (coord, file, _, digest) in ORCHESTRATION_APKS {
+            lock.libraries.insert(coord.into(), vec![crate::lock::Entry {
+                file: file.into(), sum: digest.into(), from: "google".into(), at: None,
+            }]);
+        }
+        let helpers = vec![SERVICES.to_string(), "g:other:1".into(), ORCHESTRATOR.into()];
+        assert!(check_orchestration_lock(&lock, &helpers, true).is_ok());
+        assert!(check_orchestration_lock(&lock, &helpers, false).is_err());
+        assert!(check_orchestration_lock(&lock, &helpers[0..2], false).is_ok());
+        for invalid in [helpers[1..].to_vec(), helpers[..2].to_vec(),
+            vec![ORCHESTRATOR.into(), SERVICES.into(), SERVICES.into()],
+            vec![ORCHESTRATOR.into(), SERVICES.into(), "androidx.test:orchestrator:1.4.2".into()]] {
+            assert!(check_orchestration_lock(&lock, &invalid, true).is_err());
+        }
+        lock.libraries.get_mut(SERVICES).unwrap()[0].sum = "0".repeat(64);
+        assert!(check_orchestration_lock(&lock, &helpers, true).is_err());
+    }
+
+    #[test]
+    fn orchestrator_targets_the_original_component_and_preserves_selection() {
+        let component = "'p.test/androidx.test.runner.AndroidJUnitRunner'";
+        let extras = [(shell_word("message").unwrap(), shell_word("it's a test").unwrap())];
+        let selector = Some("'p.Suite$Nested#method'");
+        let args = instrument_args(component, &extras, selector, true, true);
+        assert_eq!(args, ["shell", "CLASSPATH=$(pm path androidx.test.services)", "app_process", "/",
+            "androidx.test.services.shellexecutor.ShellMain", "am", "instrument", "-w", "-r", "--no-window-animation",
+            "-e", "'message'", r"'it'\''s a test'", "-e", "class", "'p.Suite$Nested#method'",
+            "-e", "targetInstrumentation", component, "-e", "isolated", "true", "androidx.test.orchestrator/.AndroidTestOrchestrator"]);
+        assert_eq!(instrument_args(component, &[], None, false, false), ["shell", "am", "instrument", "-w", "-r", component]);
     }
 
     #[test]

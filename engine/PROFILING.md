@@ -1,6 +1,6 @@
 # Profiling incremental builds on DuckDuckGo
 
-The [incremental profile workflow](../.github/workflows/engine-profile.yml) runs weekly, on demand and on pull requests that change the harness or workflow. It builds the pinned DuckDuckGo `playDebug` variant, then compares three separate Kotlin edits with clean rebuilds. Download the `duckduckgo-profile` artifact for the JSON report. The workflow checks correctness. Runner load can affect elapsed time, so it has no speed threshold.
+The [incremental profile workflow](../.github/workflows/engine-profile.yml) runs weekly, on demand and on pull requests that change the harness, workflow or Kotlin compilation and delegation logic. It builds the pinned DuckDuckGo `playDebug` variant, then compares three separate Kotlin edits with clean rebuilds. Download the `duckduckgo-profile` artifact for the JSON report. The workflow checks correctness. Runner load can affect elapsed time, so it has no speed threshold.
 
 ## Reproduce a run
 
@@ -27,9 +27,15 @@ Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run.
 - **Edit** changes one explicitly typed function body in `DividerAdapter`, `PdfPageContextResolver` or `ActivePlugin`. Its module must recompile and the APK must change. **Undo** restores the original bytes and must reproduce the initial APK before another file changes.
 - **Clean** repeats each edit offline with a fresh output tree and a new server after the warm sequence ends. The lock, signing identity and shared store remain the same. The incremental and clean APK SHA-256 digests must match for every edit.
 - **seconds** measures the CLI call, excluding import, server startup and APK hashing. **peak_rss_kib** samples the Kiln server and its descendants, including the compiler JVM, via `ps` every 250 ms. Sampling can miss short spikes and shared pages can be counted more than once. This is process memory, not live Java heap usage.
-- **compilers** lists Kotlin and KSP steps that ran and flags previous outputs restored by Kiln. Compare the steps with the initial build to see which were skipped. Kotlin timing includes Metro when enabled. It does not isolate Metro's IR work. Parallel step durations can overlap.
+- **compilers** lists Kotlin and KSP steps that ran and flags previous outputs restored by Kiln. Compare the steps with the initial build to see which were skipped. Kotlin timing includes Metro when enabled. The `delegation_fallback` field marks full compilation for generated delegates. The app edit fails if its three external delegates force that fallback. Kotlin timings include other compiler work alongside Metro. Parallel step durations can overlap.
 
 For before and after comparisons, keep the checkout, module order, CLI arguments, toolchain, cache state and host resources the same. Use fresh reports and multiple runs for each Kiln binary. Compare the same edit in each report and check both hashes before drawing conclusions. The first build may include downloads and shared dex work.
+
+## Interpreting generated Kotlin delegation
+
+Kotlin can emit delegated methods in a different order when a local interface comes from a previous build's class files. To preserve clean APK bytes, Kiln can force a full compile of the affected module. Look for `full compilation for generated Kotlin delegation` in the Kotlin step's `why` field in `kiln build --json`.
+
+An unchanged KSP wrapper can still compile incrementally when its simple, explicitly imported delegate is an interface in another project's class directory. Kiln checks the live class file, unchanged classpath and source list, and rules out local declarations and aliases. Ambiguous delegates and unsupported syntax keep the fallback. Ordinary typed `by lazy` properties and comments alone do not trigger it. The [KSP fixture](tests/ksp_edits.py) exercises both local and imported delegates with `--custom` and compares incremental outputs with clean builds.
 
 ## Heap selection on Linux
 

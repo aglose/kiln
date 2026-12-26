@@ -22,7 +22,7 @@ jobs:
   device-test:
     name: Android ${{ matrix.android }} headless device tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -53,12 +53,18 @@ jobs:
             ${{ runner.temp }}/kiln-store/synthetics
             ${{ runner.temp }}/kiln-store/resources
           key: kiln-device-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ hashFiles('engine/example/kiln.lock', 'engine/worker/src/**', 'engine/Cargo.lock') }}
-      - name: Run AndroidJUnitRunner (app, Maven/project helpers, library androidTest, standalone com.android.test)
+      - name: Run AndroidJUnitRunner and check Android Test Orchestrator isolation
         env:
           KILN_STORE: ${{ runner.temp }}/kiln-store
           GRADLE_USER_HOME: ${{ runner.temp }}/empty-gradle
           SUITE: ${{ inputs.suite || 'all' }}
-        run: bash engine/tests/headless.sh python3 -u engine/tests/device.py --expect-avd kiln --expect-api "$API_LEVEL" --suite "$SUITE"
+        run: |
+          bash engine/tests/headless.sh bash -ec '
+            python3 -u engine/tests/device.py --suite "$SUITE" "$@"
+            if [[ "$SUITE" != core ]]; then
+              python3 -u engine/tests/device_orchestrator.py "$@"
+            fi
+          ' device-tests --expect-avd kiln --expect-api "$API_LEVEL"
       - uses: actions/cache/save@v5
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.api == 36 && steps.store.outputs.cache-hit != 'true'
         with:
