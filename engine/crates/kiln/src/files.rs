@@ -97,6 +97,8 @@ impl Store {
         })
     }
     pub fn find(&self, library: &str, e: &Entry) -> Result<PathBuf, String> { self.has(library, e).ok_or_else(|| format!("{library}: {} was here when this build began, and is not any more", e.file)) }
+    /// The sources of a library for people to read, if Gradle once got them. No checksum speaks for them, so nothing is built from them.
+    pub fn sources(&self, library: &str) -> Vec<PathBuf> { if library.starts_with('.') { return vec![]; } let mut l = self.in_gradle(library, |f| f.ends_with("-sources.jar")); l.sort(); l.truncate(1); l }
     fn in_gradle(&self, library: &str, want: impl Fn(&str) -> bool) -> Vec<PathBuf> {
         let mut p = library.split(['#', ':']); let (Some(g), Some(n), Some(v)) = (p.next(), p.next(), p.next()) else { return vec![] };
         fs::read_dir(self.gradle.join(g).join(n).join(v)).into_iter().flatten().flatten().flat_map(|d| fs::read_dir(d.path()).into_iter().flatten().flatten()).filter(|f| want(&f.file_name().to_string_lossy())).map(|f| f.path()).collect()

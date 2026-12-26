@@ -1037,8 +1037,14 @@ extension Detekt for Module {
     version: Version
     /// Libraries with more rules, such as "io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8".
     plugins: [Notation]?
-    /// Resolve types against these versioned JVM libraries and their dependencies. Omit for plain detekt.
+    /// Resolve types against the class path that this module compiles with: its locked libraries, the classes of the modules it
+    /// uses, its own classes and, for Android, `android.jar`. Kiln compiles what is not up to date first.
+    typeResolution: Bool = false
+    /// Resolve types against these versioned JVM libraries and their dependencies. With `typeResolution` they come before the
+    /// module's own class path.
     classpath: [Notation]?
+    /// `kiln check-style --fix` and `kiln format` let detekt correct what its rules can, such as those of detekt-formatting.
+    autoCorrect: Bool = false
     /// Its settings: YAML files in the project's folder. Of several the later ones win.
     config: [String]?
     /// A list of what is known and does not count, in this module's folder.

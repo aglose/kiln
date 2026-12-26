@@ -537,8 +537,12 @@ pub struct Ktlint {
 pub struct Detekt {
     pub version: String,
     pub plugins: Vec<Library>,
-    /// A separate analysis class path. Empty for plain detekt.
+    /// Analyze with the class path that the module compiles with.
+    pub type_resolution: bool,
+    /// More to analyze against, before the module's own class path. Resolved separately from the app.
     pub classpath: Vec<Library>,
+    /// Lets detekt write to the sources when a command asks for corrections.
+    pub auto_correct: bool,
     /// Relative to the project's root.
     pub config: Vec<String>,
     /// Relative to the module's folder.
@@ -2626,6 +2630,8 @@ impl<'e, 'a> Build<'e, 'a> {
             detekt: on("detekt").map(|x| Detekt {
                 version: self.tool_version(x, "detekt"),
                 plugins: self.tool_libraries(x, "plugins"),
+                type_resolution: self.flag(x, "typeResolution"),
+                auto_correct: self.flag(x, "autoCorrect"),
                 classpath: {
                     let before = self.errors.len();
                     let libraries = self.tool_libraries(x, "classpath");
