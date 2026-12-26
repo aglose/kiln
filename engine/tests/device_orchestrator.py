@@ -91,7 +91,7 @@ dependencies {
     model = root / ".kiln/gradle.json"
     for check in [("--gradle", "--offline"), ("--model", str(model))]:
         assert not kiln("check", *check)["order"]
-    automatic = kiln("device-test", ":app", "--assemble-only", "--offline", "--locked")
+    automatic = kiln("device-test", ":app", "--assemble-only", "--locked")
     assert automatic["orchestrator"] and len(automatic["helperApks"]) == 2
     data = json.loads(model.read_text())
     tests = next(m for m in data["modules"] if m["path"] == ":app")["android"]["tests"]

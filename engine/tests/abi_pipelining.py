@@ -71,9 +71,10 @@ def kiln(root, *args):
     return json.loads(result.stdout)
 
 
-def build(root, label):
+def build(root, label, offline=True):
     start = time.monotonic()
-    report = kiln(root, "build", "--locked", "--offline")
+    args = ["build", "--locked"] + (["--offline"] if offline else [])
+    report = kiln(root, *args)
     elapsed = time.monotonic() - start
     steps = {s["step"] for s in report["steps"]}
     print(f"{label:20} {elapsed:.3f}s  {sorted(s for s in steps if s.endswith(' kotlin'))}", flush=True)
@@ -89,7 +90,7 @@ def run(root, benchmark):
     project(root)
     edit(root)
     subprocess.run(["kiln", "lock"], cwd=root, check=True)
-    _, _, initial = build(root, "initial")
+    _, _, initial = build(root, "initial", offline=False)
     assert not build(root, "unchanged")[1]
     if benchmark:
         samples = []
@@ -196,7 +197,7 @@ import androidx.compose.runtime.Composable
 @Composable fun Screen() { println(result()) }
 """)
     subprocess.run(["kiln", "lock"], cwd=root, check=True)
-    _, steps, compose = build(root, "Compose + KSP")
+    _, steps, compose = build(root, "Compose + KSP", offline=False)
     assert ":app ksp" in steps and any("Store_Impl" in k for k in compose)
     for step in (":app kotlin", ":app ksp"):
         assert ":lib kotlin" in seen(step) and ":lib abi.jar" not in seen(step)
