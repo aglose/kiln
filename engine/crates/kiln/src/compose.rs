@@ -73,8 +73,12 @@ pub fn prepare(root: &Path, m: &Module, at: &Path, hashes: &files::Hashes) -> Re
         &inputs,
     ]);
     if let Ok(old) = fs::read_to_string(&stamp) {
-        if out.is_dir() && old == format!("{key} {}", fingerprint(&out, hashes)?) {
-            return Ok(false);
+        // A changed input already requires regeneration. Only traverse and
+        // verify the output tree when it is a candidate for reuse.
+        if let Some((previous, output)) = old.split_once(' ') {
+            if previous == key && out.is_dir() && output == fingerprint(&out, hashes)? {
+                return Ok(false);
+            }
         }
     }
     files::remove(&stamp)?;
@@ -137,7 +141,7 @@ pub fn stage_native(out: &Path, roots: &[PathBuf]) -> Res<bool> {
     files::remove(out)?;
     fs::create_dir_all(out).map_err(files::err(out))?;
     for (rel, file) in inputs {
-        files::write(&out.join(rel), &fs::read(&file).map_err(files::err(&file))?)?;
+        compose_resources::copy_payload(&file, &out.join(rel), |_| {})?;
     }
     Ok(true)
 }
@@ -145,6 +149,58 @@ pub fn stage_native(out: &Path, roots: &[PathBuf]) -> Res<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_payloads_track_inputs_and_repair_corrupt_outputs() {
+        let root = std::env::temp_dir().join(files::unique());
+        files::write(
+            &root.join("kiln.xdl"),
+            br#"project { name "sample", tools { kotlin "2.5.0" } }"#,
+        )
+        .unwrap();
+        files::write(
+            &root.join("lib/kiln.xdl"),
+            br#"jvmLibrary {
+            composeResources { packageOfResClass "sample.resources" }
+        }"#,
+        )
+        .unwrap();
+        let input = root.join("lib/src/main/composeResources/files");
+        let at = root.join("out");
+        let shipped =
+            at.join("compose-generated/resources/composeResources/sample.resources/files");
+        let from = input.join("large");
+        let to = shipped.join("large");
+        let mut bytes = vec![0x81; 131_075];
+        files::write(&from, &bytes).unwrap();
+        let project = kiln_xdl::load(&root, &[]).unwrap();
+        let module = project.module(":lib").unwrap();
+        let hashes = files::Hashes::new(&root, &at);
+        let run = || {
+            hashes.fresh();
+            prepare(&root, module, &at, &hashes).unwrap()
+        };
+        assert!(run());
+        assert!(!run());
+        assert_eq!(fs::read(&to).unwrap(), bytes);
+        bytes[65_536] ^= 1;
+        files::write(&from, &bytes).unwrap();
+        assert!(run());
+        assert_eq!(fs::read(&to).unwrap(), bytes);
+        bytes[131_074] ^= 1;
+        files::write(&to, &bytes).unwrap();
+        assert!(run());
+        assert_eq!(fs::read(&to).unwrap(), fs::read(&from).unwrap());
+        files::write(&input.join("second"), b"added").unwrap();
+        assert!(run());
+        assert_eq!(fs::read(shipped.join("second")).unwrap(), b"added");
+        files::remove(&from).unwrap();
+        assert!(run());
+        assert!(!to.exists());
+        assert!(!run());
+        files::remove(&root).unwrap();
+    }
+
     #[test]
     fn native_resources_follow_dependency_edits_and_reject_duplicates() {
         let tmp = std::env::temp_dir().join(files::unique());
@@ -157,6 +213,12 @@ mod tests {
         assert!(stage_native(&out, &roots).unwrap());
         assert!(!stage_native(&out, &roots).unwrap());
         assert_eq!(fs::read(out.join("files/b")).unwrap(), b"two");
+        files::write(&out.join("files/b"), b"bad").unwrap();
+        assert!(stage_native(&out, &roots).unwrap());
+        assert_eq!(fs::read(out.join("files/b")).unwrap(), b"two");
+        files::write(&b.join("files/b"), b"new").unwrap();
+        assert!(stage_native(&out, &roots).unwrap());
+        assert_eq!(fs::read(out.join("files/b")).unwrap(), b"new");
         files::write(&a.join("files/b"), b"bad").unwrap();
         assert!(stage_native(&out, &roots)
             .unwrap_err()

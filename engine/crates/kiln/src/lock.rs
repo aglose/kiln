@@ -20,7 +20,7 @@ pub const FILE: &str = "kiln.lock";
 pub struct Entry { pub file: String, pub sum: String, /// The repository's name; empty if nobody knows it.
     pub from: String, /// Its address relative to the folder of the version, if that is not its name.
     pub at: Option<String> }
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct Lock { pub libraries: BTreeMap<String, Vec<Entry>>, /// `runtime :app demoDebug` to the names of modules and libraries in order.
     pub lists: BTreeMap<String, Vec<String>> }
 /// The name of a list. A module without Android has no variant.
@@ -514,6 +514,18 @@ mod tests {
         for v in ["demoDebug", "prodDebug"] { l.lists.insert(key("runtime", ":app", v), vec![":core".into(), "a:b:1".into()]); } l.lists.insert(key("runtime", ":app", "other"), vec![]); l.lists.insert(key("compile", ":core", ""), vec!["a:b:1".into()]); l.lists.insert("tool x".into(), vec!["a:b:1".into()]);
         let t = l.text(); assert!(t.contains("[runtime :app demoDebug prodDebug]"), "{t}"); let r = Lock::parse(&t).unwrap(); assert_eq!((r.text(), &r.lists, &r.libraries), (t, &l.lists, &l.libraries)); assert_eq!(r.apps().len(), 3); assert!(Lock::parse("nonsense here").unwrap_err().starts_with("kiln.lock:1: "));
     }
+    #[test]
+    fn comparison_preserves_file_provenance_and_classpath_order() {
+        let text = "library a:b:1 b.jar 0123 central relative.jar\n\n[compile :lib debug release]\n:first\n:second\n";
+        let lock = Lock::parse(text).unwrap();
+        let split = text.replace("debug release]", "debug]\n:first\n:second\n[compile :lib release]");
+        assert_eq!(lock, Lock::parse(&split).unwrap());
+        for (old, new) in [("0123", "0124"), ("central", "mirror"), ("relative.jar", "other.jar"),
+                           (":first\n:second", ":second\n:first"), ("debug release", "debug")] {
+            assert_ne!(lock, Lock::parse(&text.replace(old, new)).unwrap());
+        }
+    }
+
     #[test] fn tools_for_this_system() { let mut l = Lock::default(); l.lists.insert("tool aapt2".into(), ["linux", "osx"].map(|o| format!("a:b:1:{o}")).into()); l.lists.insert("tool y".into(), vec!["a:c:1".into()]); assert_eq!(l.parts("aapt2").count(), 1); assert_eq!(l.parts("y").count(), 1); }
 
     #[test]
