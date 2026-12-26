@@ -15,7 +15,7 @@ import java.util.zip.ZipFile;
 /** The side of D8 of the steps dex, dex-merge, global-synthetics and l8. The settings are AGP's (D8DexArchiveBuilder, D8DexArchiveMerger, GlobalSyntheticsGeneratorTool, L8). */
 public final class D8Tool implements Tools.Dexer {
     @Override public List<String[]> dex(Map<String, List<String>> in, List<Tools.Input> classes, Tools.Fn<String, byte[]> own, BiConsumer<String, String> out, BiConsumer<String, String> log) throws Exception {
-        boolean debug = Tools.on(in, "debug"), each = Tools.on(in, "perClass"); var to = Path.of(Tools.one(in, "out")); var say = new Say(log); var files = new Output(to, out);
+        boolean debug = Tools.on(in, "debug"), each = Tools.on(in, "perClass"); var to = Path.of(Tools.one(in, "out")); var say = debug ? new DebugDiagnostics(log) : new Say(log); var files = new Output(to, out);
         var b = D8Command.builder(say); for (var c : classes) b.addClassProgramData(c.bytes(), new Class(c.path(), new PathOrigin(Path.of(c.from()))));
         b.setMode(debug ? CompilationMode.DEBUG : CompilationMode.RELEASE).setMinApiLevel(Tools.num(in, "minSdk", null)).setIntermediate(true).setIncludeClassesChecksum(debug).setEnableVerboseSyntheticNames(true);
         b.setProgramConsumer(each ? files.perClass() : files.indexed(0));
@@ -191,6 +191,23 @@ public final class D8Tool implements Tools.Dexer {
         @Override public void warning(Diagnostic d) { say("w", d); }
         @Override public void info(Diagnostic d) { }
         @Override public DiagnosticsLevel modifyDiagnosticsLevel(DiagnosticsLevel l, Diagnostic d) { return d instanceof DesugarDiagnostic ? DiagnosticsLevel.INFO : d instanceof UnsupportedFeatureDiagnostic ? DiagnosticsLevel.ERROR : l; }
+    }
+
+    // D8 reports the incompatible Kotlin metadata versions only at info level.
+    // Keep its warnings intact and explain each mismatch once per dex invocation.
+    private static final class DebugDiagnostics extends Say {
+        private static final java.util.regex.Pattern VERSION = java.util.regex.Pattern.compile(
+            "Provided Metadata instance has version ([0-9]+(?:\\.[0-9]+)+), while maximum supported version is ([0-9]+(?:\\.[0-9]+)+)");
+        private final Set<String> reported = new HashSet<>();
+        private final BiConsumer<String, String> log;
+        DebugDiagnostics(BiConsumer<String, String> log) { super(log); this.log = log; }
+        @Override public synchronized void info(Diagnostic d) {
+            var match = VERSION.matcher(d.getDiagnosticMessage());
+            if (match.find() && reported.add(match.group())) {
+                log.accept("w", "D8 " + Version.getVersionString().split(" ", 2)[0] + " supports Kotlin metadata through " + match.group(2)
+                    + " but found " + match.group(1) + ". Select a compatible Android builder or Kotlin version and run kiln lock.");
+            }
+        }
     }
 
     private static final ThreadLocal<ExecutorService> POOL = new ThreadLocal<>();

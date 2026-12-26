@@ -1,0 +1,513 @@
+{
+  "revision": "2e543d696f2916d1de652fd6df1772d370f7c65d",
+  "kiln_sha256": "58f0a7679583a81b27945300d944e3e0d5c2fd6bdb7a003b08cad256fdf2a518",
+  "platform": "macOS-26.1-arm64-arm-64bit",
+  "cpu_count": 12,
+  "commands": {
+    "gradle": [
+      "./gradlew",
+      ":app:androidApp:assembleDebug",
+      "--configuration-cache",
+      "--no-build-cache",
+      "--offline"
+    ],
+    "kiln": [
+      "kiln",
+      "build",
+      ":app:androidApp",
+      "--variant",
+      "debug",
+      "--locked",
+      "--offline"
+    ]
+  },
+  "baseline": {
+    "non_dex_entries": 838,
+    "compose_assets": 272,
+    "native_libraries": 8,
+    "kotlinconf_classes": 2278,
+    "gradle": {
+      "dex_files": 17,
+      "classes": 29090,
+      "apk_bytes": 51063919,
+      "apk_sha256": "ef0b8813a8e0bad0d8a5b15582d1a5f3606bb270b4f8145fca51a29f4104c8a2"
+    },
+    "kiln": {
+      "dex_files": 186,
+      "classes": 29205,
+      "apk_bytes": 53857520,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    "only_gradle_d8_helpers": [
+      "Lcom/google/firebase/concurrent/DelegatingScheduledExecutorService$$ExternalSyntheticLambda0;",
+      "Lcom/google/firebase/concurrent/LimitedConcurrencyExecutorService$$ExternalSyntheticLambda0;",
+      "Lcom/mikepenz/markdown/compose/MarkdownKt$$ExternalSyntheticTypeSwitchClass1;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/ExtendedSpans$$ExternalSyntheticTypeSwitchClass0;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/RoundedCornerSpanPainter$$ExternalSyntheticTypeSwitchClass0;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/SquigglyUnderlineSpanPainter$$ExternalSyntheticTypeSwitchClass0;",
+      "Lcom/mikepenz/markdown/utils/ExtensionsKt$$ExternalSyntheticTypeSwitchClass0;"
+    ],
+    "only_kiln_d8_helpers": [
+      "Landroidx/compose/animation/core/MutatorMutex$mutate$2$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/animation/core/MutatorMutex$mutateWith$2$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/foundation/MutatorMutex$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/foundation/MutatorMutex$mutate$2$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/foundation/MutatorMutex$mutateWith$2$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/foundation/text/input/internal/CursorAnimationState$snapToVisibleAndAnimate$2$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/material3/internal/InternalMutatorMutex$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/material3/internal/InternalMutatorMutex$mutate$2$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/material3/internal/InternalMutatorMutex$mutateWith$2$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/runtime/CompositionImpl$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/runtime/PausedCompositionImpl$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/runtime/snapshots/SnapshotStateObserver$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/ui/SessionMutex$withSessionCancellingPrevious$2$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/ui/platform/WindowRecomposerPolicy$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/compose/ui/text/input/TextInputService$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/core/os/BuildCompat$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/core/provider/FontProvider$$ExternalSyntheticBackport0;",
+      "Landroidx/core/provider/FontRequest$$ExternalSyntheticBackport0;",
+      "Landroidx/core/provider/FontRequestWorker$1$$ExternalSyntheticBackport0;",
+      "Landroidx/core/provider/FontRequestWorker$1$$ExternalSyntheticBackport1;",
+      "Landroidx/core/provider/FontsContractCompat$$ExternalSyntheticBackport0;",
+      "Landroidx/core/provider/FontsContractCompat$$ExternalSyntheticBackport1;",
+      "Landroidx/documentfile/provider/DocumentsContractApi19$$ExternalSyntheticAutoCloseableDispatcher0;",
+      "Landroidx/documentfile/provider/DocumentsContractApi19$$ExternalSyntheticAutoCloseableForwarder1;",
+      "Landroidx/documentfile/provider/DocumentsContractApi19$$ExternalSyntheticThrowIAE2;",
+      "Landroidx/documentfile/provider/TreeDocumentFile$$ExternalSyntheticAutoCloseableDispatcher0;",
+      "Landroidx/documentfile/provider/TreeDocumentFile$$ExternalSyntheticAutoCloseableForwarder1;",
+      "Landroidx/documentfile/provider/TreeDocumentFile$$ExternalSyntheticThrowIAE2;",
+      "Landroidx/lifecycle/AtomicReference$$ExternalSyntheticBackportWithForwarding0;",
+      "Landroidx/lifecycle/viewmodel/internal/ViewModelImpl$$ExternalSyntheticAutoCloseableDispatcher0;",
+      "Landroidx/lifecycle/viewmodel/internal/ViewModelImpl$$ExternalSyntheticAutoCloseableForwarder1;",
+      "Landroidx/lifecycle/viewmodel/internal/ViewModelImpl$$ExternalSyntheticThrowIAE2;",
+      "Lcoil3/SingletonImageLoader$$ExternalSyntheticBackportWithForwarding0;",
+      "Lcoil3/network/internal/UtilsKt$$ExternalSyntheticAutoCloseableDispatcher0;",
+      "Lcoil3/network/internal/UtilsKt$$ExternalSyntheticAutoCloseableForwarder1;",
+      "Lcoil3/network/internal/UtilsKt$$ExternalSyntheticThrowIAE2;",
+      "Lcoil3/util/UtilsKt$$ExternalSyntheticAutoCloseableDispatcher0;",
+      "Lcoil3/util/UtilsKt$$ExternalSyntheticAutoCloseableForwarder1;",
+      "Lcoil3/util/UtilsKt$$ExternalSyntheticThrowIAE2;",
+      "Lcom/google/android/gms/common/api/internal/zap$$ExternalSyntheticBackportWithForwarding0;",
+      "Lcom/google/firebase/FirebaseApp$GlobalBackgroundStateListener$$ExternalSyntheticBackportWithForwarding0;",
+      "Lcom/google/firebase/FirebaseApp$UserUnlockReceiver$$ExternalSyntheticBackportWithForwarding0;",
+      "Lcom/google/firebase/components/ComponentRuntime$$ExternalSyntheticBackportWithForwarding0;",
+      "Lcom/google/firebase/concurrent/DelegatingScheduledExecutorService$$ExternalSyntheticAutoCloseableForwarder0;",
+      "Lcom/google/firebase/concurrent/DelegatingScheduledExecutorService$$ExternalSyntheticLambda12;",
+      "Lcom/google/firebase/concurrent/LimitedConcurrencyExecutorService$$ExternalSyntheticAutoCloseableForwarder0;",
+      "Lcom/google/firebase/concurrent/LimitedConcurrencyExecutorService$$ExternalSyntheticLambda2;",
+      "Lcom/google/firebase/concurrent/PausableExecutorService$$ExternalSyntheticAutoCloseableForwarder0;",
+      "Lcom/google/firebase/concurrent/PausableScheduledExecutorService$$ExternalSyntheticAutoCloseableForwarder0;",
+      "Lcom/mikepenz/markdown/compose/MarkdownKt$$ExternalSyntheticTypeSwitchClass16;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/ExtendedSpans$$ExternalSyntheticBackport0;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/ExtendedSpans$$ExternalSyntheticTypeSwitchClass1;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/RoundedCornerSpanPainter$$ExternalSyntheticBackport0;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/RoundedCornerSpanPainter$$ExternalSyntheticTypeSwitchClass3;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/SquigglyUnderlineSpanPainter$$ExternalSyntheticBackport0;",
+      "Lcom/mikepenz/markdown/compose/extendedspans/SquigglyUnderlineSpanPainter$$ExternalSyntheticTypeSwitchClass3;",
+      "Lcom/mikepenz/markdown/utils/ExtensionsKt$$ExternalSyntheticBackport0;",
+      "Lcom/mikepenz/markdown/utils/ExtensionsKt$$ExternalSyntheticTypeSwitchClass1;",
+      "Ldev/zacsweers/metro/internal/GraphLifecycleState$$ExternalSyntheticAutoCloseableDispatcher0;",
+      "Ldev/zacsweers/metro/internal/GraphLifecycleState$$ExternalSyntheticAutoCloseableForwarder1;",
+      "Ldev/zacsweers/metro/internal/GraphLifecycleState$$ExternalSyntheticBackportWithForwarding2;",
+      "Ldev/zacsweers/metro/internal/GraphLifecycleState$$ExternalSyntheticThrowIAE3;",
+      "Lio/ktor/client/HttpClient$$ExternalSyntheticAutoCloseableDispatcher0;",
+      "Lio/ktor/client/HttpClient$$ExternalSyntheticAutoCloseableForwarder1;",
+      "Lio/ktor/client/HttpClient$$ExternalSyntheticThrowIAE2;",
+      "Lio/ktor/network/selector/ActorSelectorManager$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/network/selector/ActorSelectorManager$ContinuationHolder$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/network/selector/InterestSuspensionsMap$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/network/selector/LockFreeMPSCQueue$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/network/selector/LockFreeMPSCQueueCore$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/network/sockets/DatagramSendChannelBase$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/network/sockets/SocketBase$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/collections/CopyOnWriteHashMap$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/internal/AtomicOp$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/internal/LockFreeLinkedListNode$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/internal/LockFreeLinkedListNode$AbstractAtomicDesc$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/internal/LockFreeLinkedListNode$AbstractAtomicDesc$PrepareOp$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/internal/LockFreeLinkedListNode$AddLastDesc$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/internal/LockFreeLinkedListNode$CondAddOp$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/internal/LockFreeLinkedListNode$RemoveFirstDesc$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/util/internal/LockFreeLinkedListNode$describeRemove$1$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/utils/io/ByteChannel$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/utils/io/SinkByteWriteChannel$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/utils/io/jvm/javaio/RawSourceChannel$$ExternalSyntheticBackportWithForwarding0;",
+      "Lio/ktor/websocket/FrameParser$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlin/SafePublicationLazyImpl$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlin/concurrent/atomics/AtomicArraysKt__AtomicArrays_jvmKt$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlin/concurrent/atomics/AtomicsKt__Atomics_jvmKt$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlin/concurrent/internal/AtomicIntrinsicsKt$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlin/concurrent/internal/AtomicIntrinsicsKt$$ExternalSyntheticBackportWithForwarding1;",
+      "Lkotlin/coroutines/SafeContinuation$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlin/jdk7/AutoCloseableKt$$ExternalSyntheticAutoCloseableDispatcher0;",
+      "Lkotlin/jdk7/AutoCloseableKt$$ExternalSyntheticAutoCloseableForwarder1;",
+      "Lkotlin/jdk7/AutoCloseableKt$$ExternalSyntheticThrowIAE2;",
+      "Lkotlinx/coroutines/CancellableContinuationImpl$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/EventLoopImplBase$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/JobSupport$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/channels/BufferedChannel$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/channels/ChannelSegment$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/debug/internal/ConcurrentWeakMap$Core$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/flow/StateFlowSlot$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/internal/ConcurrentLinkedListKt$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/internal/ConcurrentLinkedListKt$$ExternalSyntheticBackportWithForwarding1;",
+      "Lkotlinx/coroutines/internal/ConcurrentLinkedListKt$$ExternalSyntheticBackportWithForwarding2;",
+      "Lkotlinx/coroutines/internal/ConcurrentLinkedListNode$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/internal/DispatchedContinuation$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/internal/LockFreeLinkedListNode$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/internal/LockFreeTaskQueue$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/internal/LockFreeTaskQueueCore$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/scheduling/WorkQueue$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/scheduling/WorkQueue$$ExternalSyntheticBackportWithForwarding1;",
+      "Lkotlinx/coroutines/selects/SelectImplementation$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/sync/MutexImpl$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/sync/SemaphoreAndMutexImpl$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/coroutines/sync/SemaphoreAndMutexImpl$$ExternalSyntheticBackportWithForwarding1;",
+      "Lkotlinx/coroutines/sync/SemaphoreSegment$$ExternalSyntheticBackportWithForwarding0;",
+      "Lkotlinx/io/SegmentPool$$ExternalSyntheticBackportWithForwarding0;",
+      "Lokhttp3/internal/TagsKt$$ExternalSyntheticBackportWithForwarding0;",
+      "Lokhttp3/internal/_UtilJvmKt$$ExternalSyntheticBackportWithForwarding0;",
+      "Lokhttp3/internal/connection/RealCall$$ExternalSyntheticBackportWithForwarding0;",
+      "Lokhttp3/internal/dns/RealDnsCache$CacheQuery$$ExternalSyntheticBackportWithForwarding0;",
+      "Lokhttp3/internal/dns/StateMachineDnsCall$$ExternalSyntheticBackportWithForwarding0;"
+    ]
+  },
+  "samples": [
+    {
+      "tool": "gradle",
+      "round": 1,
+      "phase": "unchanged",
+      "load_1min": 6.1005859375,
+      "seconds": 0.927783167,
+      "apk_sha256": "ef0b8813a8e0bad0d8a5b15582d1a5f3606bb270b4f8145fca51a29f4104c8a2"
+    },
+    {
+      "tool": "gradle",
+      "round": 1,
+      "phase": "shared_kotlin",
+      "load_1min": 6.1005859375,
+      "seconds": 2.703969083,
+      "apk_sha256": "2d355b4ddab1c7f685c576aa5d627f384500e6976c30b5ce042f5e86c80a08b5"
+    },
+    {
+      "tool": "gradle",
+      "round": 1,
+      "phase": "undo_kotlin",
+      "load_1min": 6.41259765625,
+      "seconds": 1.9161645,
+      "apk_sha256": "0118d0803a2921ed5687ca3af45ad648587cdb73766e43b1d219b904aad99a33"
+    },
+    {
+      "tool": "gradle",
+      "round": 1,
+      "phase": "shared_asset",
+      "load_1min": 6.41259765625,
+      "seconds": 1.141935041,
+      "apk_sha256": "659a2c23aa1ed7288c2aaef952ff4443910a1edabdcf60d047ec4847e24f91be"
+    },
+    {
+      "tool": "gradle",
+      "round": 1,
+      "phase": "undo_asset",
+      "load_1min": 6.77978515625,
+      "seconds": 1.389290083,
+      "apk_sha256": "5be6d67d837ad84c7269c83b95e50dc6568de9c4c6b63a8b8a0c692e38976adb"
+    },
+    {
+      "tool": "kiln",
+      "round": 1,
+      "phase": "unchanged",
+      "load_1min": 6.77978515625,
+      "seconds": 0.0631825,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 1,
+      "phase": "shared_kotlin",
+      "load_1min": 6.77978515625,
+      "seconds": 5.81929975,
+      "apk_sha256": "418cd4abf137ff207c618de8743c3f4d1a667677cf228dc304b5607bc29893bc"
+    },
+    {
+      "tool": "kiln",
+      "round": 1,
+      "phase": "undo_kotlin",
+      "load_1min": 6.95751953125,
+      "seconds": 3.9328395,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 1,
+      "phase": "shared_asset",
+      "load_1min": 6.64013671875,
+      "seconds": 0.162571834,
+      "apk_sha256": "c9237fa68c51134d4eadd106c0670c3360a3104afa685c10feb11aa58e954210"
+    },
+    {
+      "tool": "kiln",
+      "round": 1,
+      "phase": "undo_asset",
+      "load_1min": 6.64013671875,
+      "seconds": 0.151479417,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 2,
+      "phase": "unchanged",
+      "load_1min": 6.64013671875,
+      "seconds": 0.051089292,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 2,
+      "phase": "shared_kotlin",
+      "load_1min": 6.64013671875,
+      "seconds": 3.21520675,
+      "apk_sha256": "43fcf7938fcf58eba3feed561353fa2e8b0d7666f99eec6ae54954fdaa54bc1f"
+    },
+    {
+      "tool": "kiln",
+      "round": 2,
+      "phase": "undo_kotlin",
+      "load_1min": 6.5087890625,
+      "seconds": 3.081863375,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 2,
+      "phase": "shared_asset",
+      "load_1min": 6.5087890625,
+      "seconds": 0.1495365,
+      "apk_sha256": "fcf50893d99dba4ba934e662ba46949a3fdaa402a7ac713bc23a62c27e805e4f"
+    },
+    {
+      "tool": "kiln",
+      "round": 2,
+      "phase": "undo_asset",
+      "load_1min": 6.5087890625,
+      "seconds": 0.168323333,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "gradle",
+      "round": 2,
+      "phase": "unchanged",
+      "load_1min": 6.5087890625,
+      "seconds": 0.788148083,
+      "apk_sha256": "5be6d67d837ad84c7269c83b95e50dc6568de9c4c6b63a8b8a0c692e38976adb"
+    },
+    {
+      "tool": "gradle",
+      "round": 2,
+      "phase": "shared_kotlin",
+      "load_1min": 6.5478515625,
+      "seconds": 2.740265792,
+      "apk_sha256": "ec3fecde23116fe1e2ec851631172d97e560474ab30608b356ff87d27c415ab3"
+    },
+    {
+      "tool": "gradle",
+      "round": 2,
+      "phase": "undo_kotlin",
+      "load_1min": 6.5478515625,
+      "seconds": 2.013474666,
+      "apk_sha256": "f4233bcf2151b84e5ba6c215be04dd834c9b50db2b7ef0fd9b694f03817a4a17"
+    },
+    {
+      "tool": "gradle",
+      "round": 2,
+      "phase": "shared_asset",
+      "load_1min": 6.5478515625,
+      "seconds": 0.827741916,
+      "apk_sha256": "73a351bd0a354b80b363d9ad7d6ca2d65837f5cfa46eedf8eac0e82a5d71b188"
+    },
+    {
+      "tool": "gradle",
+      "round": 2,
+      "phase": "undo_asset",
+      "load_1min": 6.583984375,
+      "seconds": 0.74189925,
+      "apk_sha256": "5be6d67d837ad84c7269c83b95e50dc6568de9c4c6b63a8b8a0c692e38976adb"
+    },
+    {
+      "tool": "gradle",
+      "round": 3,
+      "phase": "unchanged",
+      "load_1min": 6.583984375,
+      "seconds": 0.649487917,
+      "apk_sha256": "5be6d67d837ad84c7269c83b95e50dc6568de9c4c6b63a8b8a0c692e38976adb"
+    },
+    {
+      "tool": "gradle",
+      "round": 3,
+      "phase": "shared_kotlin",
+      "load_1min": 6.583984375,
+      "seconds": 1.928273,
+      "apk_sha256": "27099bd206ee72babadbb091e5a6e6d78ef2326c1ea4932b3fb4193a97a64e00"
+    },
+    {
+      "tool": "gradle",
+      "round": 3,
+      "phase": "undo_kotlin",
+      "load_1min": 6.583984375,
+      "seconds": 1.725794125,
+      "apk_sha256": "f4233bcf2151b84e5ba6c215be04dd834c9b50db2b7ef0fd9b694f03817a4a17"
+    },
+    {
+      "tool": "gradle",
+      "round": 3,
+      "phase": "shared_asset",
+      "load_1min": 6.296875,
+      "seconds": 0.808447167,
+      "apk_sha256": "f98de4e08a42b9c453a9d1f596f663928da7c89136551ee2f0a1bcbe141583d0"
+    },
+    {
+      "tool": "gradle",
+      "round": 3,
+      "phase": "undo_asset",
+      "load_1min": 6.296875,
+      "seconds": 0.750315042,
+      "apk_sha256": "5be6d67d837ad84c7269c83b95e50dc6568de9c4c6b63a8b8a0c692e38976adb"
+    },
+    {
+      "tool": "kiln",
+      "round": 3,
+      "phase": "unchanged",
+      "load_1min": 6.296875,
+      "seconds": 0.050224959,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 3,
+      "phase": "shared_kotlin",
+      "load_1min": 6.296875,
+      "seconds": 4.036589917,
+      "apk_sha256": "4174bb8b294f62cbcd54121653cb65495cdf21de117f222d53f669f159e03a9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 3,
+      "phase": "undo_kotlin",
+      "load_1min": 6.51318359375,
+      "seconds": 2.742558125,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 3,
+      "phase": "shared_asset",
+      "load_1min": 6.51318359375,
+      "seconds": 0.153233042,
+      "apk_sha256": "161742ee641f625204f8828c4670c4383e2283de585ec111ddb897d890d61d21"
+    },
+    {
+      "tool": "kiln",
+      "round": 3,
+      "phase": "undo_asset",
+      "load_1min": 6.51318359375,
+      "seconds": 0.137699583,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 4,
+      "phase": "unchanged",
+      "load_1min": 6.51318359375,
+      "seconds": 0.044694833,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 4,
+      "phase": "shared_kotlin",
+      "load_1min": 6.51318359375,
+      "seconds": 2.671393292,
+      "apk_sha256": "714fc034c2b3b0dee3f33a2e2469bbf21ad09f611fae38cb25157712948cc043"
+    },
+    {
+      "tool": "kiln",
+      "round": 4,
+      "phase": "undo_kotlin",
+      "load_1min": 6.3916015625,
+      "seconds": 2.563164792,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "kiln",
+      "round": 4,
+      "phase": "shared_asset",
+      "load_1min": 6.35986328125,
+      "seconds": 0.133744166,
+      "apk_sha256": "9eb1625bc7dd577a9352141b6546cb4a94a4dd81c4320427900021575802c770"
+    },
+    {
+      "tool": "kiln",
+      "round": 4,
+      "phase": "undo_asset",
+      "load_1min": 6.35986328125,
+      "seconds": 0.127957333,
+      "apk_sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a"
+    },
+    {
+      "tool": "gradle",
+      "round": 4,
+      "phase": "unchanged",
+      "load_1min": 6.35986328125,
+      "seconds": 0.710184375,
+      "apk_sha256": "5be6d67d837ad84c7269c83b95e50dc6568de9c4c6b63a8b8a0c692e38976adb"
+    },
+    {
+      "tool": "gradle",
+      "round": 4,
+      "phase": "shared_kotlin",
+      "load_1min": 6.35986328125,
+      "seconds": 2.6776935,
+      "apk_sha256": "63699d2ef2a0bff447257a829443a0d998ff6821b54eabc24de66aeb0ff44117"
+    },
+    {
+      "tool": "gradle",
+      "round": 4,
+      "phase": "undo_kotlin",
+      "load_1min": 6.35986328125,
+      "seconds": 1.950998083,
+      "apk_sha256": "f4233bcf2151b84e5ba6c215be04dd834c9b50db2b7ef0fd9b694f03817a4a17"
+    },
+    {
+      "tool": "gradle",
+      "round": 4,
+      "phase": "shared_asset",
+      "load_1min": 6.17041015625,
+      "seconds": 0.84366325,
+      "apk_sha256": "2f298d744994aa50cd179ecf553c71e32e5a4d3d6f4dac3c1591c4cebc164e03"
+    },
+    {
+      "tool": "gradle",
+      "round": 4,
+      "phase": "undo_asset",
+      "load_1min": 6.17041015625,
+      "seconds": 0.7258945,
+      "apk_sha256": "5be6d67d837ad84c7269c83b95e50dc6568de9c4c6b63a8b8a0c692e38976adb"
+    }
+  ],
+  "median_seconds": {
+    "gradle": {
+      "shared_asset": 0.835702583,
+      "shared_kotlin": 2.6908312915000003,
+      "unchanged": 0.7491662290000001,
+      "undo_asset": 0.7461071459999999,
+      "undo_kotlin": 1.9335812915
+    },
+    "kiln": {
+      "shared_asset": 0.151384771,
+      "shared_kotlin": 3.6258983335,
+      "unchanged": 0.0506571255,
+      "undo_asset": 0.14458949999999998,
+      "undo_kotlin": 2.91221075
+    }
+  }
+}

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+from kotlinconf_about import android_index
 from kotlinconf_core import CORE_XDL, REVISION, contents, digest, run
 from kotlinconf_ui import compare_files, prepare as prepare_ui, sha
 
@@ -100,16 +101,14 @@ def prepare(source, tmp, android=True):
         shutil.copytree(gradle / module / "src", kiln / module / "src")
         (kiln / module / "kiln.xdl").write_text(config)
     if android:
-        # This plugin also maintains a separate, committed full license list in composeResources/files.
-        # Its generated Android resource is an empty JSON index at the pinned revision.
-        index = source / MODULE / ABOUT
-        empty_index = b'{"libraries":[],"licenses":{}}'
-        if index.exists() and index.read_bytes() != empty_index:
-            raise ValueError(f"Unexpected AboutLibraries Android index at {index}")
+        # Only use the archived build inputs. The full Compose license list
+        # is a separate product of KotlinConf's prepareRelease task.
+        index = android_index(gradle)
         copied = kiln / MODULE / "src/androidMain/res/raw/aboutlibraries.json"
         copied.parent.mkdir(parents=True, exist_ok=True)
-        copied.write_bytes(empty_index)
-        print("Staged the pinned empty AboutLibraries Android index. The Compose license list is unchanged.")
+        with copied.open("xb") as output:
+            output.write(index)
+        print("Derived the AboutLibraries Android index from the pinned KMP configuration.")
     return gradle, kiln
 
 
@@ -160,7 +159,8 @@ def compare_android(reference, product, env, tmp):
     original = reference / "intermediates/assets/androidMain/mergeAndroidMainAssets" / PREFIX
     compare_files("Android Compose assets", contents(original), assets)
     raw = reference / "intermediates/packaged_res/androidMain/packageAndroidMainResources/res/raw/aboutlibraries.json"
-    if aar.get("res/raw/aboutlibraries.json") != raw.read_bytes():
+    index = raw.read_bytes()
+    if aar.get("res/raw/aboutlibraries.json") != index or index != (reference.parent / ABOUT).read_bytes():
         raise ValueError("Gradle and Kiln packaged different Android AboutLibraries indexes")
     result["resource_sha256"] = digest(assets)
     return result

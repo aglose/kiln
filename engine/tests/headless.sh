@@ -8,7 +8,9 @@ tools="$ANDROID_HOME/cmdline-tools/latest/bin"
 export PATH="$ANDROID_HOME/platform-tools:$PATH"
 export ANDROID_AVD_HOME="$RUNNER_TEMP/avd"
 mkdir -p "$ANDROID_AVD_HOME"
-echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd \
+device=()
+if [[ -n "${AVD_DEVICE:-}" ]]; then device=(--device "$AVD_DEVICE"); fi
+echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd "${device[@]}" \
   --name kiln --package "$SYSTEM_IMAGE"
 "$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx kiln
 serial=emulator-5554

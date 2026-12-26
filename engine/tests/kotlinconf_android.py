@@ -162,7 +162,7 @@ def compare(reference, apk):
         }
 
 
-def check(source, kiln, binary, env, offline):
+def check(source, kiln, binary, env, offline, export=None):
     setup = ["--offline"] if offline else []
     command = [binary, "build", APP, "--variant", "debug", "--locked", "--json"]
 
@@ -212,6 +212,10 @@ def check(source, kiln, binary, env, offline):
         apk, _ = build("--offline")
         if sha(apk.read_bytes()) != baseline:
             raise ValueError("Undo did not restore baseline APK")
+        if export is not None:
+            # Export only the restored, verified signed APK, never the edited build.
+            with export.open("xb") as dest:
+                dest.write(apk.read_bytes())
         print(f"Warm 0/{warm['planned']}, shared asset edit, clean build and undo checks passed")
         return report
     finally:
@@ -224,6 +228,7 @@ def main():
     parser.add_argument("--kiln", type=Path, default=os.getenv("KILN") or
                         Path(__file__).resolve().parents[1] / "target/release/kiln")
     parser.add_argument("--offline", action="store_true", help="also require cached setup dependencies")
+    parser.add_argument("--export-apk", type=Path, help="save the verified Kiln APK to a new file")
     parser.add_argument("--out", type=Path, help="save APK digests and D8 helper differences as JSON")
     args = parser.parse_args()
     source = args.source.resolve()
@@ -243,7 +248,7 @@ def main():
     with TemporaryDirectory(prefix="kiln-kotlinconf-android-") as work:
         gradle, kiln = prepare(source, Path(work).resolve())
         add_application(gradle, kiln)
-        report = check(source, kiln, binary, env, args.offline)
+        report = check(source, kiln, binary, env, args.offline, args.export_apk)
     if binary_hash != sha(Path(binary).read_bytes()):
         raise ValueError("Kiln binary changed during verification")
     if args.out:
