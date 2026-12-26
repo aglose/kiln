@@ -41,14 +41,16 @@ def run(root, binaries, rounds):
     asset = (root / ASSET).read_bytes()
     samples = []
     seen = set()
-    with ExitStack() as stack:
-        sessions = []
+
+    def start(stack, binary, out):
         try:
-            for i, binary in enumerate(binaries):
-                os.environ["PATH"] = str(binary.parent) + os.pathsep + path
-                sessions.append(stack.enter_context(server(root, root.parent / f"out{i}")))
+            os.environ["PATH"] = str(binary.parent) + os.pathsep + path
+            return stack.enter_context(server(root, out))
         finally:
             os.environ["PATH"] = path
+
+    with ExitStack() as stack:
+        sessions = [start(stack, binary, root.parent / f"out{i}") for i, binary in enumerate(binaries)]
         for i in range(rounds + 1):
             text = f"MapHandler missing {i - 1:03d}".encode() if i else MESSAGE
             file.write_bytes(original.replace(MESSAGE, text))
@@ -65,7 +67,8 @@ def run(root, binaries, rounds):
                 if step["restored"]:
                     raise ValueError("Unexpected history hit on a new edit")
                 sample = dict(binary=label, edit=i, load_1min=load, seconds=row["seconds"],
-                              shared_seconds=step["seconds"], sha256=row["sha256"], **evidence(out))
+                              shared_seconds=step["seconds"], peak_rss_kib=row["peak_rss_kib"],
+                              sha256=row["sha256"], **evidence(out))
                 samples.append(sample)
                 results.append(row)
             require_same_apk(*results)
@@ -75,7 +78,18 @@ def run(root, binaries, rounds):
             for key in ("classes", "lookups"):
                 if samples[-1][key] != samples[-2][key]:
                     raise ValueError(f"Different shared {key} at edit {i}")
-    return samples
+
+    # Both warm servers are gone. Build the final revision with the candidate
+    # in a third, empty output tree. Keep this outside the timed sample set.
+    out = root.parent / "out2"
+    with ExitStack() as stack:
+        clean = measure(root, start(stack, binaries[1], out), "clean final edit", variant="debug", targets=(APP,))
+        require_same_apk(results[-1], clean)
+        comparison = evidence(out)
+        for key, digest in comparison.items():
+            if digest != samples[-1][key]:
+                raise ValueError(f"Different shared {key} in clean build")
+    return samples, dict(edit=rounds, sha256=clean["sha256"], **comparison)
 
 
 if __name__ == "__main__":
@@ -97,9 +111,10 @@ if __name__ == "__main__":
         migrate(args.source, root)
         java = str(Path(os.environ["JAVA_HOME"]) / "bin/java") if os.getenv("JAVA_HOME") else "java"
         version = subprocess.check_output([java, "-version"], stderr=subprocess.STDOUT, text=True)
+        samples, clean = run(root, bins, args.rounds)
         report = dict(revision=REVISION, platform=platform.platform(), threads=2,
                       java=version.splitlines()[0], heap_override=os.getenv("KILN_HEAP"),
-                      before=sha256(bins[0]), after=sha256(bins[1]), samples=run(root, bins, args.rounds))
+                      before=sha256(bins[0]), after=sha256(bins[1]), samples=samples, clean=clean)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")
     for label in ("before", "after"):
