@@ -188,6 +188,7 @@ def measure(root, session, label, *, offline=True, variant=VARIANT, targets=()):
              for s in data["steps"] if s["step"].endswith((" kotlin", " ksp"))}
     row = dict(label=label, seconds=round(elapsed, 3), peak_rss_kib=rss.result(),
                sha256=sha256(apk), ran=len(data["steps"]), compilers=steps,
+               _seconds={s["step"]: s["seconds"] for s in data["steps"]},
                _steps=[s["step"] for s in data["steps"]], _layout=apk_layout(apk))
     print(f"{label}: {elapsed:.3f}s, {row['peak_rss_kib'] / 1024:.1f} MiB peak RSS, "
           f"{row['ran']} steps, {row['sha256']}", flush=True)

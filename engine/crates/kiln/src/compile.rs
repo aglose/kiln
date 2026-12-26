@@ -129,7 +129,14 @@ impl Engine {
     pub fn debuggable(&self, m: &Module) -> bool { let t = self.variant(m).build_type; m.android.as_ref().is_some_and(|a| a.build_types.iter().any(|b| b.name == t && b.debuggable)) }
 
     /// Java and Kotlin that people wrote. Kotlin and Java may lie in either folder.
-    pub fn written(&self, m: &Module) -> Vec<PathBuf> { ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).flat_map(|d| list(&d, &|n| n.ends_with(".kt") || n.ends_with(".java"))).collect() }
+    pub fn written(&self, m: &Module) -> Vec<PathBuf> { self.written_with_common(m).0 }
+    fn written_with_common(&self, m: &Module) -> (Vec<PathBuf>, std::ops::Range<usize>) {
+        let java = self.folders(m, "java");
+        if m.kotlin.kmp.is_none() { return collect_sources(java, vec![], self.folders(m, "kotlin")); }
+        let mut sets = self.sets(m).into_iter();
+        let common = self.folders_in(m, "kotlin", sets.by_ref().take(1).collect());
+        collect_sources(java, common, self.folders_in(m, "kotlin", sets.collect()))
+    }
     fn hashed(&self, f: &[PathBuf], of: impl Fn(&Path) -> Res<String>) -> Res<BTreeMap<String, String>> { f.iter().map(|p| Ok((s(p), of(p)?))).collect() }
     fn content(&self, p: &Path) -> Res<String> { Ok(self.hashes.of(p)?.to_hex()[..32].to_string()) }
 
@@ -517,14 +524,12 @@ impl Engine {
     }
 
     /// Both the stub and ordinary compilation need the same language, friends and plugins.
-    fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf]) -> Res<(Msg, String)> {
+    fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf], common: std::ops::Range<usize>) -> Res<(Msg, String)> {
         let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
         if let Some(k) = &m.kotlin.kmp {
             let sets = self.sets(m);
-            let files: Vec<_> = self.folders_in(m, "kotlin", vec![sets[0].clone()]).iter()
-                .flat_map(|d| list(d, &|n| n.ends_with(".kt"))).map(|p| s(&p)).collect();
             a.push("-Xmulti-platform".into());
-            if !files.is_empty() { a.push(format!("-Xcommon-sources={}", files.join(","))); }
+            if let Some(arg) = common_sources(&sources[common]) { a.push(arg); }
             if sets.len() > 2 {
                 // A shared fragment may itself provide an actual or introduce
                 // an expect. Generated sources belong to the platform leaf.
@@ -592,22 +597,22 @@ impl Engine {
             && !po.iter().any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination=")) {
             a.push(PARALLEL_BACKEND.into());
         }
-        let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).chain(&sums).cloned().chain([self.tool_sum("kotlin")]));
+        let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).chain(&sums).chain([&self.tool_sum("kotlin")]));
         q = q.with("step", step);
         for (key, values) in [("plugin", own), ("plugin-option", po), ("arg", a)] {
-            q = q.all(key, values.iter().map(String::as_str));
+            q.0.extend(values.into_iter().map(|v| (key.into(), v)));
         }
         Ok((q, key))
     }
 
     pub fn has_kapt(&self, m: &Module) -> bool { !self.libs("kapt", m).is_empty() }
 
-    fn before_kapt(&self, m: &Module) -> Vec<PathBuf> {
-        let mut src = self.written(m);
+    fn before_kapt(&self, m: &Module) -> (Vec<PathBuf>, std::ops::Range<usize>) {
+        let (mut src, common) = self.written_with_common(m);
         for dir in ["generated", "ksp"] {
             src.extend(list(&self.at(&m.path).join(dir), &|n| n.ends_with(".kt") || n.ends_with(".java")));
         }
-        src
+        (src, common)
     }
 
     /// Processors can inspect every source and every class. Only a complete, intact run
@@ -618,10 +623,10 @@ impl Engine {
         let out = at.join("kapt");
         let binding = if self.data_binding(m).is_some() { self.binding_processor(m)? } else { databinding::Processing::default() };
         let options = m.kotlin.kapt.clone().unwrap_or_default();
-        let src = self.before_kapt(m);
+        let (src, common) = self.before_kapt(m);
         let c = self.class_path(m, "compile")?;
         let (processors, sums) = self.processor_classpath(m, "kapt")?;
-        let (tools, compiler) = self.kotlin_args(m, &at, "kapt", &src)?;
+        let (tools, compiler) = self.kotlin_args(m, &at, "kapt", &src, common)?;
         let mut q = tools.with("kapt-dir", s(&out)).with("correct-errors", options.correct_error_types.to_string());
         for f in self.tool("kapt")? { q = q.with("plugin", s(&f)); }
         for arg in self.java_args(m) {
@@ -785,14 +790,14 @@ impl Engine {
         }
         let mut c = self.compile_path(m, plain)?;
         self.kapt_classes(m, &mut c);
-        let mut src = self.before_kapt(m);
+        let (mut src, common) = self.before_kapt(m);
         for d in ["kapt/java", "kapt/kotlin"] { src.extend(list(&at.join(d), &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
         if plain && (src.is_empty() || src.iter().any(|f| !f.extension().is_some_and(|e| e == "kt"))) {
             return Err(format!("{}: sources changed while planning Kotlin compilation, build again", m.path));
         }
         if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
-        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src)?;
+        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src, common)?;
         let key = hash([compiler, c.key.clone(), emit.to_string()]);
         let intact = !emit || self.ver(&abi_id).is_some_and(|v| {
             abi.is_file() && Path::new(&v.snap).is_file() && self.content(&abi).is_ok_and(|sum| sum == v.all)
@@ -1083,6 +1088,40 @@ impl Engine {
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
     pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac", "kapt/classes"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).chain(self.step_dirs(m, "classes")).filter(|d| d.is_dir()).collect() }
+}
+
+/// The common Kotlin roots occur together after all Java roots. Remember
+/// that slice so -Xcommon-sources needs no second directory walk. Matching
+/// paths by prefix would count files twice when custom roots overlap.
+fn collect_sources(java: Vec<PathBuf>, common: Vec<PathBuf>, rest: Vec<PathBuf>) -> (Vec<PathBuf>, std::ops::Range<usize>) {
+    let mut files = vec![];
+    let mut append = |dirs: Vec<PathBuf>| {
+        for d in dirs { files.extend(list(&d, &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
+        files.len()
+    };
+    let range = append(java)..append(common);
+    append(rest);
+    (files, range)
+}
+
+fn common_sources(files: &[PathBuf]) -> Option<String> {
+    let mut paths = files.iter().filter(|p| p.extension().is_some_and(|e| e == "kt"));
+    let mut arg = format!("-Xcommon-sources={}", paths.next()?.display());
+    for p in paths { arg.push(','); arg.push_str(&p.to_string_lossy()); }
+    Some(arg)
+}
+
+#[test]
+fn common_kotlin_files_keep_source_root_order_even_with_overlapping_roots() {
+    let dir = std::env::temp_dir().join(crate::files::unique());
+    for path in ["java/J.kt", "res/Z.kt", "common/A.kt", "common/B.java", "common/inner/C.kt"] {
+        put(&dir.join(path), b"source").unwrap();
+    }
+    let (files, range) = collect_sources(vec![dir.join("java")], vec![dir.join("res"), dir.join("common")], vec![dir.join("common/inner")]);
+    assert_eq!(files, ["java/J.kt", "res/Z.kt", "common/A.kt", "common/B.java", "common/inner/C.kt", "common/inner/C.kt"].map(|p| dir.join(p)));
+    assert_eq!(common_sources(&files[range]), Some(format!("-Xcommon-sources={0}/res/Z.kt,{0}/common/A.kt,{0}/common/inner/C.kt", dir.display())));
+    assert_eq!(common_sources(&[dir.join("common/B.java")]), None);
+    remove(&dir).unwrap();
 }
 
 /// Whether an argument from a build file only changes what the compiler does with what it was given. Some write a report or read a file.

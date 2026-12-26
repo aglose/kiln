@@ -67,7 +67,8 @@ def run(root, binaries, rounds):
                 if step["restored"]:
                     raise ValueError("Unexpected history hit on a new edit")
                 sample = dict(binary=label, edit=i, load_1min=load, seconds=row["seconds"],
-                              shared_seconds=step["seconds"], peak_rss_kib=row["peak_rss_kib"],
+                              shared_seconds=step["seconds"], dex_seconds=row["_seconds"][":app:shared dex"],
+                              apk_seconds=row["_seconds"][APP + " apk"], peak_rss_kib=row["peak_rss_kib"],
                               sha256=row["sha256"], **evidence(out))
                 samples.append(sample)
                 results.append(row)
@@ -98,12 +99,15 @@ if __name__ == "__main__":
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--rounds", type=int, choices=range(2, 21, 2), default=6)
+    parser.add_argument("--threads", type=int, default=2, help="Kiln thread budget for both binaries")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     bins = [p.resolve(strict=True) for p in (args.before, args.after)]
     if any(p.name != "kiln" or not os.access(p, os.X_OK) for p in bins):
         parser.error("Use two executable binaries named kiln in separate directories")
-    os.environ.update(KILN_CACHE="off", KILN_THREADS="2")
+    if args.threads < 1:
+        parser.error("--threads must be positive")
+    os.environ.update(KILN_CACHE="off", KILN_THREADS=str(args.threads))
     for name in ("KILN_OUT", "CI", "KILN_REMOTE_CACHE_URL"):
         os.environ.pop(name, None)
     with TemporaryDirectory() as tmp:
@@ -112,7 +116,7 @@ if __name__ == "__main__":
         java = str(Path(os.environ["JAVA_HOME"]) / "bin/java") if os.getenv("JAVA_HOME") else "java"
         version = subprocess.check_output([java, "-version"], stderr=subprocess.STDOUT, text=True)
         samples, clean = run(root, bins, args.rounds)
-        report = dict(revision=REVISION, platform=platform.platform(), threads=2,
+        report = dict(revision=REVISION, platform=platform.platform(), threads=args.threads,
                       java=version.splitlines()[0], heap_override=os.getenv("KILN_HEAP"),
                       before=sha256(bins[0]), after=sha256(bins[1]), samples=samples, clean=clean)
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -121,4 +125,6 @@ if __name__ == "__main__":
         rows = [s for s in report["samples"] if s["binary"] == label and s["edit"]]
         print(label, f"median of {len(rows)} fresh edits",
               f"{median(s['seconds'] for s in rows):.3f}s total",
-              f"{median(s['shared_seconds'] for s in rows):.3f}s shared Kotlin")
+              f"{median(s['shared_seconds'] for s in rows):.3f}s shared Kotlin",
+              f"{median(s['dex_seconds'] for s in rows):.3f}s shared DEX",
+              f"{median(s['apk_seconds'] for s in rows):.3f}s APK")

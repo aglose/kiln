@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 // Per result, independent of the number of libraries or variants. Larger
@@ -28,7 +29,7 @@ pub struct History {
 struct ResultFiles {
     key: String,
     size: u64,
-    files: BTreeMap<PathBuf, Vec<u8>>,
+    files: BTreeMap<PathBuf, Arc<Vec<u8>>>,
 }
 
 /// Include the ordered request (tools, options, sources, output locations and
@@ -71,11 +72,11 @@ fn visit(
 }
 
 impl ResultFiles {
-    fn read(
+    fn read<'a>(
         at: &Path,
         key: String,
         incremental: bool,
-        reserve: impl FnOnce(u64),
+        reserve: impl FnOnce(u64) -> Option<&'a Self>,
     ) -> io::Result<Self> {
         let mut paths = vec![];
         let mut left = LIMIT;
@@ -95,14 +96,22 @@ impl ResultFiles {
         }
         // Check the size before reading any contents. A large application that
         // exceeds the limit should not pay for a partial copy on every edit.
-        reserve(LIMIT - left);
+        // Charge the full size even for shared bytes. Evicting an older
+        // result must never leave the new result undercounted.
+        let previous = reserve(LIMIT - left);
         let mut files = BTreeMap::new();
         for (path, size) in paths {
             let data = fs::read(at.join(&path))?;
             if data.len() as u64 != size {
                 return Err(io::Error::other("Kotlin output changed"));
             }
-            files.insert(path, data);
+            // Full KMP builds rewrite hundreds of unchanged classes per edit.
+            // Share a buffer only after comparing every byte. Names and IC
+            // state still belong to this exact set of outputs.
+            let same = previous
+                .and_then(|old| old.files.get(&path))
+                .filter(|old| old.as_slice() == data.as_slice());
+            files.insert(path, same.cloned().unwrap_or_else(|| Arc::new(data)));
         }
         Ok(Self {
             key,
@@ -151,7 +160,10 @@ impl History {
 
     pub fn remember(&mut self, at: &Path, key: String, incremental: bool) {
         self.recent.retain(|r| r.key != key);
-        if let Ok(result) = ResultFiles::read(at, key, incremental, |size| self.reserve(size)) {
+        if let Ok(result) = ResultFiles::read(at, key, incremental, |size| {
+            self.reserve(size);
+            self.recent.back()
+        }) {
             self.recent.push_back(result);
         }
     }
@@ -284,6 +296,32 @@ mod tests {
         assert!(history.restore(&at, "full").unwrap());
         assert_eq!(fs::read(at.join("kotlin/A.class")).unwrap(), b"original");
         assert!(!at.join("ic/last-build.bin").exists());
+        remove(&at).unwrap();
+    }
+
+    #[test]
+    fn consecutive_results_share_only_identical_buffers() {
+        let at = std::env::temp_dir().join(unique());
+        let mut history = History::default();
+        let shared = Path::new("kotlin/Shared.class");
+        let edited = Path::new("kotlin/Edited.class");
+        put(&at.join(shared), b"unchanged").unwrap();
+        for revision in ["first", "other"] {
+            put(&at.join(edited), revision.as_bytes()).unwrap();
+            put(&at.join("names"), revision.as_bytes()).unwrap();
+            history.remember(&at, revision.into(), false);
+        }
+        let (a, b) = (&history.recent[0], &history.recent[1]);
+        assert_eq!(a.size, b.size);
+        assert!(Arc::ptr_eq(&a.files[shared], &b.files[shared]));
+        assert!(!Arc::ptr_eq(&a.files[edited], &b.files[edited]));
+        assert!(history.restore(&at, "first").unwrap());
+        assert_eq!(fs::read(at.join(edited)).unwrap(), b"first");
+        history.recent.pop_front();
+        remove(&at).unwrap();
+        assert!(history.restore(&at, "first").unwrap());
+        assert_eq!(fs::read(at.join(shared)).unwrap(), b"unchanged");
+        assert_eq!(fs::read(at.join("names")).unwrap(), b"first");
         remove(&at).unwrap();
     }
 
