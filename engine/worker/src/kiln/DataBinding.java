@@ -20,7 +20,7 @@ import javax.tools.Diagnostic;
 
 /**
  * The two parts of data binding that Android's plugin does outside of the Java compiler, with its own library. The third part, the
- * annotation processor, runs in the step `javac`.
+ * annotation processor, runs in `javac` or on Java sources and Kotlin stubs in `kapt`.
  *
  * The library keeps its errors and who hears of them in static fields, so only one request at a time may use it.
  */

@@ -586,13 +586,16 @@ def kaptModel = { p, m, v, tests ->
   def options = attempt {
     def args = ext.'additionalArguments$kotlin_gradle_plugin_common'
     if (args.containsKey("kapt.kotlin.generated")) unsupported << "kapt.kotlin.generated"
-    // Only diagnostic limits can be forwarded without changing the locked
-    // processor path, source level, inputs or output directories.
-    def limits = ext.javacOptions
-    if (limits.every { k, value ->
-      k in ["-Xmaxerrs", "-Xmaxwarns"] && value ==~ /[0-9]+/ && value.isInteger()
+    // Keep in sync with XDL. No paths, processor discovery, source level or output changes.
+    def javac = ext.javacOptions
+    if (javac.every { k, value ->
+      if (k in ["-Xmaxerrs", "-Xmaxwarns"]) return value ==~ /[0-9]+/ && value.isInteger()
+      if (k == "-encoding") return value.equalsIgnoreCase("UTF-8")
+      value == "" && k in ["-parameters", "-Werror", "-nowarn", "-deprecation", "-implicit:none",
+          "-Xdiags:compact", "-Xdiags:verbose", "-Xlint", "-Xlint:all", "-Xlint:none",
+          "-Xlint:processing", "-Xlint:-processing", "-Xlint:deprecation", "-Xlint:unchecked"]
     }) {
-      m.tasks.kapt = [javacOptions: limits]
+      m.tasks.kapt = [javacOptions: javac]
     } else unsupported << "javacOptions"
     if (ext.includeCompileClasspath == true || p.findProperty("kapt.include.compile.classpath") == "true")
       unsupported << "includeCompileClasspath"
@@ -628,8 +631,24 @@ def kaptModel = { p, m, v, tests ->
         }
         if (found) unsupported << "compile classpath discovery"
       }
-      def extra = t.annotationProcessorOptionsProviders.get().any { provider ->
+      def binding = m.android?.features?.dataBinding && prefix == v
+      def providers = t.annotationProcessorOptionsProviders.get()
+      def data = providers.findAll { it.class.name == "com.android.build.gradle.internal.tasks.databinding.DataBindingCompilerArguments" }
+      def extra = data.size() != (binding ? 1 : 0) || (providers - data).any { provider ->
         !builtIn || provider.class.name != "com.android.build.gradle.tasks.CommandLineArgumentProviderAdapter" || provider.asArguments()
+      }
+      if (binding && data.size() == 1) {
+        def args = data[0].asArguments().collectEntries { arg ->
+          def pair = arg.split("=", 2)
+          [pair[0] - "-Aandroid.databinding.", pair[1]]
+        }
+        def expected = [incremental:"1", artifactType:m.kind == "androidApplication" ? "APPLICATION" : "LIBRARY",
+            modulePackage:m.android.namespace, minApi:m.effective.minSdk.toString(), enableDebugLogs:"0",
+            printEncodedErrorLogs:"0", isTestVariant:"0", enableForTests:"0", enableV2:"1"]
+        def paths = ["dependenciesRFiles","classLogDir","aarOutDir","dependencyArtifactsDir","apiFile","localResourceFile","layoutInfoDir"]
+        if (m.kind == "androidLibrary") paths << "exportClassListOutFile"
+        if (args.findAll { key, value -> !(key in paths) } != expected || !args.keySet().containsAll(paths))
+          unsupported << "data binding arguments"
       }
       if (t.annotationProcessorFqNames.get() || extra ||
           t.annotationProcessorOptionProviders || t.kaptProcessJvmArgs.get()) unsupported << "processor overrides"
@@ -653,6 +672,17 @@ def kaptModel = { p, m, v, tests ->
   }
   m.kapt = inspect(v)
   if (tests) m.testKapt = inspect(v ? "${v}UnitTest" : "test")
+  // The external plugin leaves AGP's compiler on the unused javac configuration.
+  // Only drop that mirror when the processor is actually on kapt's verified path.
+  if (m.android?.features?.dataBinding) {
+    def compiler = m.kapt?.find { it.lib?.startsWith("androidx.databinding:databinding-compiler:") }
+    if (!compiler || m.apt?.any { dep -> !m.kapt.any { it.lib == dep.lib && it.files == dep.files } })
+      unsupported << "data binding processor path"
+    else {
+      m.apt = []
+      if (m.kind == "androidApplication" && m.deviceApt && m.deviceApt == m.kapt) m.deviceApt = []
+    }
+  }
   if (builtIn) {
     m.apt = []
     if (tests) m.testApt = []
@@ -667,45 +697,74 @@ def kaptModel = { p, m, v, tests ->
 def splitVersions = { p, m ->
   def variants = applicationOutputs[p.buildTreePath]
   if (!variants?.containsKey(m.variant)) return ["unverified split outputs"]
-  def abi = m.android.splits.abi
+  def abi = m.android.splits.abi, density = m.android.splits.density
   def unsupported = [] as Set
+  def expected = [] as Set
+  if (abi.enable) {
+    abi.include.each { a ->
+      expected << [a, null]
+      if (density.enable) density.include.each { d -> expected << [a, d] }
+    }
+  } else density.include.each { d -> expected << [null, d] }
+  if (!abi.enable || abi.universalApk) expected << [null, null]
   def common = null
   variants.each { name, variant ->
-    def codes = [:]
-    def names = [] as Set
-    def universal = []
+    def flavors = variant.flavors.collect { flavor -> m.android.flavors.find { it.name == flavor } }
+    def base = flavors*.versionCode.find { it != null } ?: m.android.versionCode
+    def version = flavors*.versionName.find { it != null } ?: m.android.versionName
+    def type = m.android.buildTypes.find { it.name == variant.buildType }
+    if (version != null) (flavors + [type]).each { version += it.nameSuffix ?: "" }
+    if (name == m.variant && base != m.effective.versionCode) unsupported << "per-ABI versionCode"
+    if (name == m.variant && version != m.effective.versionName) unsupported << "per-ABI versionName"
+    def outputs = [:]
     variant.outputs.each { o ->
       if (!o.enabled.get()) unsupported << "disabled split output"
-      def filters = o.filters.toList()
-      def code = o.versionCode.orNull
-      names << o.versionName.orNull
-      if (filters.empty && o.outputType.name() == "UNIVERSAL") {
-        universal << code
-      } else if (filters.size() == 1 && filters[0].filterType.name() == "ABI") {
-        def id = filters[0].identifier
-        if (codes.containsKey(id)) unsupported << "duplicate ABI split"
-        codes[id] = code
-      } else {
-        unsupported << "non-ABI split filter"
+      def filters = o.filters.collectEntries { [(it.filterType.name()): it.identifier] }
+      def key = [filters.ABI, filters.DENSITY]
+      if (o.filters.size() != key.count { it != null } || outputs.containsKey(key) ||
+          (filters.isEmpty() && o.outputType.name() != "UNIVERSAL")) unsupported << "unexpected split filters"
+      outputs[key] = [code:o.versionCode.orNull, version:o.versionName.orNull]
+    }
+    if (outputs.keySet() != expected) unsupported << "unexpected split outputs"
+    def settings = [abi:[versionCodeOffsets:[:], versionNames:[:]], density:[versionCodeOffsets:[:], versionNames:[:]]]
+    def original = [code:base, version:version]
+    def record = { axis, id, value, parent ->
+      def offsets = settings[axis].versionCodeOffsets, names = settings[axis].versionNames
+      if (value.code != parent.code) {
+        if (!parent.code || parent.code < 1 || value.code == null || value.code < parent.code) unsupported << "per-${axis} versionCode".toString()
+        else offsets[id] = value.code - parent.code
+      }
+      if (value.version != parent.version) {
+        if (value.version == null) unsupported << "missing split versionName"
+        else names[id] = value.version
       }
     }
-    if (names.size() != 1 || (name == m.variant && !names.contains(m.effective.versionName))) unsupported << "per-ABI versionName"
-    if (universal.size() != (abi.universalApk ? 1 : 0) || codes.keySet() != abi.include.toSet()) unsupported << "unexpected split outputs"
-    def flavorCode = variant.flavors.collect { flavor -> m.android.flavors.find { it.name == flavor }?.versionCode }.find { it != null }
-    def base = flavorCode != null ? flavorCode : m.android.versionCode
-    if (universal && universal[0] != base) unsupported << "variant-dependent universal versionCode"
-    if (name == m.variant && base != m.effective.versionCode) unsupported << "per-ABI versionCode"
-    def offsets = [:]
-    codes.each { id, code ->
-      if (code != base) {
-        if (base == null || base < 1 || code == null || code < base) unsupported << "per-ABI versionCode"
-        else offsets[id] = code - base
-      }
+    outputs.each { key, value ->
+      def (a, d) = key
+      if (!a && !d && value != original) unsupported << "variant-dependent universal version"
+      if (a && !d) record("abi", a, value, original)
     }
-    if (common != null && common != offsets) unsupported << "variant-dependent per-ABI versionCode"
-    common = offsets
+    outputs.each { key, value ->
+      def (a, d) = key
+      if (d) record("density", d, value, outputs[[a, null]] ?: original)
+    }
+    // Reconstruct every output, including the ABI/density product. Conflicting overrides cannot be represented.
+    outputs.each { key, value ->
+      def (a, d) = key
+      def offset = (settings.abi.versionCodeOffsets[a] ?: 0) + (settings.density.versionCodeOffsets[d] ?: 0)
+      def actual = settings.density.versionNames.getOrDefault(d, settings.abi.versionNames.getOrDefault(a, version))
+      if (actual != value.version || (offset ? base + offset : base) != value.code) unsupported << "inconsistent split versions"
+    }
+    if (common != null && common != settings) {
+      if (common.abi.versionCodeOffsets != settings.abi.versionCodeOffsets) unsupported << "variant-dependent per-ABI versionCode"
+      if (common.abi.versionNames != settings.abi.versionNames) unsupported << "variant-dependent per-ABI versionName"
+      if (common.density != settings.density) unsupported << "variant-dependent density versions"
+    }
+    common = settings
   }
-  if (unsupported.isEmpty() && common) abi.versionCodeOffsets = common.sort()
+  if (unsupported.isEmpty()) common.each { axis, values ->
+    values.each { field, entries -> if (entries) m.android.splits[axis][field] = entries.sort() }
+  }
   unsupported.toList().sort()
 }
 
@@ -959,7 +1018,7 @@ def describe = { p ->
         resourceValues: resourcesOf(attempt { f.resValues }), abiFilters: attempt { f.ndk.abiFilters.toList() },
         applicationId: attempt { f.applicationId }, targetSdk: attempt { f.targetSdk }, versionCode: attempt { f.versionCode },
         versionName: attempt { f.versionName }, signing: attempt { f.signingConfig?.name }, minSdk: attempt { f.minSdk }, idSuffix: attempt { f.applicationIdSuffix }, nameSuffix: attempt { f.versionNameSuffix }, placeholders: holders(attempt { f.manifestPlaceholders }), keep: attempt { f.proguardFiles*.path }, consumerKeep: attempt { f.consumerProguardFiles*.path }, constants: constants(attempt { f.buildConfigFields })] },
-      buildTypes: a.buildTypes.collect { b -> [name: b.name, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resourceValues: resourcesOf(attempt { b.resValues }), placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
+      buildTypes: a.buildTypes.collect { b -> [name: b.name, pseudoLocalesEnabled: attempt { b.pseudoLocalesEnabled } == true, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resourceValues: resourcesOf(attempt { b.resValues }), placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
         abiFilters: attempt { b.ndk.abiFilters.toList() },
         debugSymbolLevel: attempt { b.ndk.debugSymbolLevel?.toString()?.toUpperCase(Locale.ROOT) },
         unsigned: attempt { (app || testMod) && b.signingConfig == null && a.defaultConfig.signingConfig == null },
@@ -989,7 +1048,12 @@ def describe = { p ->
           include: (attempt { a.splits.abi.enable ? a.splits.abi.applicableFilters.toList().sort() : [] } ?: []),
           universalApk: attempt { a.splits.abi.universalApk } == true,
         ],
-        density: attempt { a.splits.density.enable } == true,
+        density: [
+          enable: attempt { a.splits.density.enable } == true,
+          include: attempt { a.splits.density.applicableFilters.toList().sort() } ?: [],
+          compatibleScreens: attempt { a.splits.density.compatibleScreens.toList() } ?: [],
+          universalApk: true,
+        ],
       ] : null,
       bundle: app ? [splitAbi: attempt { a.bundle.abi.enableSplit }, splitDensity: attempt { a.bundle.density.enableSplit }, splitLanguage: attempt { a.bundle.language.enableSplit }, archive: attempt { a.bundle.storeArchive.enable }, libraries: attempt { a.dependenciesInfo.includeInBundle }] : null,
       sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, aidl: attempt { s.aidl.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
@@ -1043,7 +1107,7 @@ def describe = { p ->
         m.android.declaredVersionCode = m.android.versionCode
         m.android.versionCode = code
       }
-      if (m.android.splits?.abi?.enable == true) {
+      if (m.android.splits?.abi?.enable == true || m.android.splits?.density?.enable == true) {
         def unsupported = attempt { splitVersions(p, m) }
         if (unsupported == null) unsupported = ["unverified split outputs"]
         if (unsupported) m.effective.abiSplitUnsupported = unsupported
@@ -1183,7 +1247,7 @@ if (gradle.parent == null) {
         def components = p.extensions.findByName("androidComponents")
         if (components != null) components.onVariants(components.selector().all()) { v ->
           variantSources[p.buildTreePath + ":" + v.name] = v.sources
-          if (id == "com.android.application") applicationOutputs.computeIfAbsent(p.buildTreePath, { [:] })[v.name] = [outputs: v.outputs, flavors: v.productFlavors*.second]
+          if (id == "com.android.application") applicationOutputs.computeIfAbsent(p.buildTreePath, { [:] })[v.name] = [outputs: v.outputs, flavors: v.productFlavors*.second, buildType: v.buildType]
         }
       }
     }

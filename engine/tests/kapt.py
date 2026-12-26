@@ -221,6 +221,10 @@ kapt {
     javacOptions {
         option("-Xmaxerrs", "1")
         option("-Xmaxwarns", "3")
+        option("-parameters")
+        option("-Xlint:-processing")
+        option("-Xdiags:verbose")
+        option("-encoding", "UTF-8")
     }
     arguments { arg("test.greeting", "x=y,z") }
 }
@@ -240,7 +244,10 @@ dependencies {
     assert snapshot["gradle"] == "9.9.4"
     assert kiln(root, "check", "--model", str(model), "--offline")["variant"] == "main"
     lib = next(m for m in snapshot["modules"] if m["path"] == ":lib")
-    assert lib["tasks"]["kapt"]["javacOptions"] == {"-Xmaxerrs": "1", "-Xmaxwarns": "3"}
+    assert lib["tasks"]["kapt"]["javacOptions"] == {
+        "-Xmaxerrs": "1", "-Xmaxwarns": "3", "-parameters": "", "-Xlint:-processing": "",
+        "-Xdiags:verbose": "", "-encoding": "UTF-8",
+    }
     assert "[gaps]" not in (root / "kiln.lock").read_text()
     assert kiln(root, "test", ":lib", "--once", "--locked")["passed"] == 1
 

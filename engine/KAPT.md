@@ -1,26 +1,31 @@
-# Passing javac limits to kapt
+# Passing javac options to kapt
 
-Kiln imports the diagnostic limits that Gradle passes to javac during annotation processing. This Gradle Kotlin build script limits javac to 128 errors and 64 warnings.
+Kiln applies these options while javac processes Java sources and Kotlin stubs for main and unit tests. Changing an option reruns kapt. Ordinary Java compilation keeps its own settings.
 
 ```kotlin
 kapt {
     javacOptions {
         option("-Xmaxerrs", "128")
-        option("-Xmaxwarns", "64")
+        option("-parameters")
     }
 }
 ```
 
-Kiln writes the same limits in the module's `kiln.xdl`.
+In `kiln.xdl`, use an empty string for a flag.
 
 ```xdl
 kotlin {
   kapt {
-    javacOptions ["-Xmaxerrs": "128", "-Xmaxwarns": "64"]
+    javacOptions ["-Xmaxerrs": "128", "-parameters": ""]
   }
 }
 ```
 
-Use a decimal count from 0 through 2147483647. Zero removes that limit. These options apply to javac when it processes Kotlin stubs and Java sources for main and unit tests. They leave ordinary Java compilation alone. Changing either limit reruns kapt. For processor arguments such as `-Aname=value`, use `arguments [name: "value"]` inside `kapt`.
+- `-Xmaxerrs` and `-Xmaxwarns` take a decimal count from 0 through 2147483647. Zero removes the limit.
+- `-encoding` accepts `UTF-8`.
+- Flags include `-parameters`, `-Werror`, `-nowarn`, `-deprecation`, `-implicit:none`, `-Xdiags:compact` and `-Xdiags:verbose`.
+- Use `-Xlint` alone or with one of `:all`, `:none`, `:processing`, `:-processing`, `:deprecation` or `:unchecked`.
 
-Import checks both tasks against the module setting and the Java source level. Different task overrides, other javac options and explicit compile-classpath discovery still block import. Declare processors in `kapt` and `kaptTest` so Kiln can lock their paths.
+Use `arguments [name: "value"]` for processor arguments. Import checks both tasks against these settings and the Java source level. Other options, task-specific overrides and compile-classpath discovery block import. Declare processors in `kapt` and `kaptTest` so Kiln can lock their paths.
+
+With `dataBinding {}` and `kotlin { kapt {} }`, Kiln adds the binding compiler to kapt and supplies Android's processor arguments. Kotlin can declare binding adapters and bindable properties and use the generated `BR` class.
