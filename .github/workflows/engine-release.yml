@@ -1,7 +1,7 @@
 name: DuckDuckGo release parity
 on:
   pull_request:
-    paths: ['engine/tests/*duckduckgo_release.py', 'engine/tests/ReleaseParity.java', '.github/workflows/engine-release.yml']
+    paths: ['engine/tests/*duckduckgo_release.py', 'engine/tests/*import_ci.py', 'engine/tests/duckduckgo_build.py', 'engine/tests/ReleaseParity.java', '.github/workflows/engine-release.yml']
   workflow_dispatch:
   schedule:
     - cron: '41 5 * * 3'
@@ -46,7 +46,9 @@ jobs:
           cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
       - name: Exercise release comparisons with the pinned SDK
-        run: python3 -m unittest discover -s engine/tests -p test_duckduckgo_release.py
+        run: |
+          python3 -m unittest discover -s engine/tests -p test_duckduckgo_release.py
+          python3 -m unittest discover -s engine/tests -p test_import_ci.py
       # Reuse only the public downloads from a successful main branch comparison.
       - uses: actions/cache/restore@v5
         with:

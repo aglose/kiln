@@ -11,6 +11,7 @@ from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from duckduckgo import compare_graph
+from import_ci import retry_import
 
 # A clean build to compare with must not come from the action cache.
 os.environ.setdefault("KILN_CACHE", "off")
@@ -137,9 +138,17 @@ def migrate(root, patches, targets=None):
 
 
 def kiln(root, variant, *command, env=None):
-    result = subprocess.run(["kiln", *command, "--variant", variant, "--json"],
-                            cwd=root, text=True, stdout=subprocess.PIPE, env=env)
-    data = json.loads(result.stdout)
+    args = (*command, "--variant", variant)
+    for delay in (60, 120, None):
+        result = subprocess.run(["kiln", *args, "--json"],
+                                cwd=root, text=True, stdout=subprocess.PIPE, env=env)
+        data = json.loads(result.stdout)
+        if command != ("import",) or result.returncode != 1 or data["ok"]:
+            break
+        errors = [error["message"] for error in data.get("errors", [])]
+        args = retry_import(root, variant, errors, delay)
+        if args is None:
+            break
     if result.returncode or not data["ok"]:
         # Repeated per-module diagnostics can hide lint's final error.
         detail = result.stdout
