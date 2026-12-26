@@ -159,6 +159,18 @@ pub struct NativeCode {
     pub targets: Vec<String>,
 }
 
+/// A C or C++ library in the Prefab package that a library publishes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrefabModule {
+    /// Also the name of the target that builds it.
+    pub name: String,
+    /// A folder, from that of the module.
+    pub headers: Option<String>,
+    pub library_name: Option<String>,
+    pub header_only: bool,
+    pub export_libraries: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Kotlin {
     pub kapt: Option<Kapt>,
@@ -280,6 +292,8 @@ pub struct Android {
     /// This is a `dynamicFeature`: put together like a library, and delivered in the bundle of the app that lists it.
     pub is_feature: bool,
     pub consumer_keep_rules: Vec<String>,
+    /// What the AAR offers to native code elsewhere, by the name of the target.
+    pub prefab_publishing: Vec<PrefabModule>,
     // Of a test module.
     pub tested_app: Option<String>,
     pub self_instrumenting: bool,
@@ -1865,6 +1879,10 @@ impl<'e, 'a> Build<'e, 'a> {
             deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
         }
         let features = self.features(rec, types.as_deref(), plugin);
+        if features.native_code.is_none() && android.as_ref().is_some_and(|a| !a.prefab_publishing.is_empty()) {
+            let at = self.get(r, "prefabPublishing").map_or(r.0.at, |i| i.at);
+            self.error(at, format!("{} publishes C or C++ libraries, but has no native code", m.path), "add `nativeCode`, or remove `prefabPublishing`");
+        }
         if let Some(x) = rec.ext(self.e.s, "dataBinding").filter(|_| kind == ModuleKind::AndroidTest) {
             self.error(x.at, "a module that only has tests cannot have data binding: it is for applications and libraries", "remove `dataBinding`");
         }
@@ -2022,6 +2040,28 @@ impl<'e, 'a> Build<'e, 'a> {
             android,
             features,
         }, publishing)
+    }
+
+    fn prefab_publishing(&mut self, r: See<'e, 'a>) -> Vec<PrefabModule> {
+        // They become folders in the AAR and names in CMake files and makefiles.
+        let fine = |n: &str| !matches!(n, "" | "." | "..") && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-.+".contains(c));
+        let mut all: Vec<PrefabModule> = vec![];
+        for (name, i) in self.map(r, "prefabPublishing").collect::<Vec<_>>() {
+            let Val::Rec(x) = &i.val else { continue };
+            let x = See(x);
+            let library_name = self.text(x, "libraryName");
+            for bad in [Some(&name), library_name.as_ref()].into_iter().flatten().filter(|n| !fine(n)) {
+                self.error(i.at, format!("\"{bad}\" is not a name that Prefab can use"), "use letters, digits, '_', '-', '.' and '+'");
+            }
+            all.push(PrefabModule { name, headers: self.text(x, "headers"), library_name, header_only: self.flag(x, "headerOnly"), export_libraries: self.texts(x, "exportLibraries") });
+        }
+        for m in &all {
+            if let Some(gone) = m.export_libraries.iter().filter_map(|e| e.strip_prefix(':')).find(|e| !all.iter().any(|o| o.name == *e)) {
+                let at = self.get(r, "prefabPublishing").map_or(r.0.at, |i| i.at);
+                self.error(at, format!("\"{}\" exports \":{gone}\", which prefabPublishing does not have{}", m.name, mean(gone, all.iter().map(|m| m.name.as_str()))), "");
+            }
+        }
+        all
     }
 
     fn build_steps(&mut self, r: See<'e, 'a>, kind: ModuleKind) -> Vec<BuildStep> {
@@ -2477,6 +2517,7 @@ impl<'e, 'a> Build<'e, 'a> {
                     _ => None,
                 };
                 a.consumer_keep_rules = self.texts(r, "consumerKeepRules");
+                a.prefab_publishing = self.prefab_publishing(r);
             }
             _ => {
                 a.application_id = self.text(r, "applicationId");

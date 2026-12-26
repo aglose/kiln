@@ -18,7 +18,7 @@ fn socket(root: &Path) -> Option<PathBuf> {
 /// The program and what of the environment has a say in a build.
 fn identity() -> String {
     let exe = std::env::current_exe().ok().and_then(|e| fs::metadata(e).ok()).and_then(|m| m.modified().ok()).and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-    let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| { let k = k.to_string_lossy(); k.starts_with("KILN_") || ["JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT", "GRADLE_USER_HOME", "HOME", "PATH"].contains(&k.as_ref()) }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect(); env.sort();
+    let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| { let k = k.to_string_lossy(); k.starts_with("KILN_") || ["JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT", "GRADLE_USER_HOME", "HOME", "PATH", "SOURCE_DATE_EPOCH"].contains(&k.as_ref()) }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect(); env.sort();
     hash([exe.to_string(), env.join("\n")])
 }
 fn user() -> u32 { fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).or_else(|_| fs::metadata(std::env::var_os("HOME").unwrap_or_default()).map(|m| std::os::unix::fs::MetadataExt::uid(&m))).unwrap_or(0) }

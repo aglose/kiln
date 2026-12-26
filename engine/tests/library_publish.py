@@ -2,8 +2,10 @@
 """End-to-end verification of library-only projects, root-module projects, and deterministic `kiln publish`."""
 import argparse
 import base64
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -24,8 +26,12 @@ def default_kiln_bin():
     return "kiln"
 
 
+# When everything here is published, so that two publications can be compared byte for byte: 2026-12-25 13:37:00 UTC.
+EPOCH = 1798205820
+
+
 def make_env(extra=None):
-    env = dict(os.environ)
+    env = dict(os.environ, SOURCE_DATE_EPOCH=str(EPOCH))
     for key in ("KILN_PUBLISH_USER", "KILN_PUBLISH_PASSWORD", "KILN_PUBLISH_TOKEN"):
         env.pop(key, None)
     if not env.get("ANDROID_HOME") and not env.get("ANDROID_SDK_ROOT"):
@@ -71,8 +77,8 @@ def md5(path):
     return hashlib.md5(Path(path).read_bytes()).hexdigest()
 
 
-def verify_maven_sidecars(artifact_path, pom_path):
-    for p in (artifact_path, pom_path):
+def verify_maven_sidecars(*paths):
+    for p in map(Path, paths):
         assert p.is_file(), f"missing {p}"
         sha_file = Path(f"{p}.sha256")
         md5_file = Path(f"{p}.md5")
@@ -80,12 +86,34 @@ def verify_maven_sidecars(artifact_path, pom_path):
         assert md5_file.read_text(encoding="utf-8").strip() == md5(p), p
 
 
+def files_of(repo):
+    return {str(f.relative_to(repo)): f.read_bytes() for f in sorted(Path(repo).rglob("*")) if f.is_file()}
+
+
+def versions_of(path):
+    """What an artifact's `maven-metadata.xml` says: latest, release, the versions and the time."""
+    v = ET.parse(path).getroot().find("versioning")
+    return v.findtext("latest"), v.findtext("release"), [x.text for x in v.findall("versions/version")], v.findtext("lastUpdated")
+
+
+@contextmanager
+def maven_server(handler):
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def check_remote_publish(bin_path, proj, m2_repo):
-    """Only loopback receives PUTs. Compare all six files for each packaging with local publication."""
+    """Only loopback receives PUTs. Compare all nine files for each packaging with local publication."""
     basic = {"KILN_PUBLISH_USER": "mock-user", "KILN_PUBLISH_PASSWORD": "mock:password"}
     token = {"KILN_PUBLISH_TOKEN": "mock-bearer-token"}
     encoded = base64.b64encode(b"mock-user:mock:password").decode()
-    requests = []
+    requests, kept = [], {}
 
     class Maven(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -94,6 +122,8 @@ def check_remote_publish(bin_path, proj, m2_repo):
         def do_PUT(self):
             body = self.rfile.read(int(self.headers["Content-Length"]))
             requests.append((self.path, self.headers.get("Authorization"), body))
+            if self.path.startswith("/repo/"):
+                kept[self.path] = body
             # Make accidental forwarding or reflection visible even on the same origin.
             if self.path.startswith("/redirect/"):
                 self.send_response(307)
@@ -109,8 +139,24 @@ def check_remote_publish(bin_path, proj, m2_repo):
                 self.wfile.write(b"mock:password")
 
         def do_GET(self):
-            requests.append((self.path, self.headers.get("Authorization"), b""))
-            self.send_error(405)
+            requests.append((self.path, self.headers.get("Authorization"), None))
+            if self.path.startswith("/redirect/"):
+                self.send_response(307)
+                self.send_header("Location", "/other/mock-bearer-token")
+                self.end_headers()
+            elif self.path.startswith("/deny/"):
+                self.send_error(401, "mock:password", "mock:password")
+            elif self.path.startswith("/broken/"):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"<html>mock:password</html>")
+            elif self.path in kept:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(kept[self.path])))
+                self.end_headers()
+                self.wfile.write(kept[self.path])
+            else:
+                self.send_error(404)
 
     def publish(path, credentials, *args, error=None, module=":core"):
         requests.clear()
@@ -127,47 +173,46 @@ def check_remote_publish(bin_path, proj, m2_repo):
             assert error in result.stdout, report
         return report
 
-    with ThreadingHTTPServer(("127.0.0.1", 0), Maven) as server:
-        origin = f"http://127.0.0.1:{server.server_port}"
-        thread = Thread(target=server.serve_forever, daemon=True)
-        thread.start()
-        try:
-            for credentials, extra, reason in [
-                (token, ["--offline"], "--offline"),
-                ({}, [], "KILN_PUBLISH_TOKEN"),
-                ({"KILN_PUBLISH_USER": "mock-user"}, [], "KILN_PUBLISH_PASSWORD"),
-                ({**basic, **token}, [], "KILN_PUBLISH_TOKEN"),
-                ({"KILN_PUBLISH_TOKEN": "mock-bearer-token\ninjected"}, [], "single-line"),
-            ]:
-                publish("/repo", credentials, *extra, error=reason)
-                assert not requests
+    with maven_server(Maven) as origin:
+        for credentials, extra, reason in [
+            (token, ["--offline"], "--offline"),
+            ({}, [], "KILN_PUBLISH_TOKEN"),
+            ({"KILN_PUBLISH_USER": "mock-user"}, [], "KILN_PUBLISH_PASSWORD"),
+            ({**basic, **token}, [], "KILN_PUBLISH_TOKEN"),
+            ({"KILN_PUBLISH_TOKEN": "mock-bearer-token\ninjected"}, [], "single-line"),
+        ]:
+            publish("/repo", credentials, *extra, error=reason)
+            assert not requests
 
-            for module, artifact, packaging, credentials, expected, flags in [
-                (":core", "core-jvm", "jar", basic, "Basic " + encoded, []),
-                (":ui", "ui-android", "aar", token, "Bearer mock-bearer-token",
-                 ["--group", "com.example.kilnpub", "--artifact", "ui-android", "--version", "1.0.0"]),
-            ]:
-                report = publish("/repo/releases/", credentials, *flags, module=module)
-                base = f"/repo/releases/com/example/kilnpub/{artifact}/1.0.0/{artifact}-1.0.0"
-                assert report["repo"] == origin + "/repo/releases"
-                assert report["file"] == origin + base + "." + packaging
-                assert report["pom"] == origin + base + ".pom"
-                assert len(requests) == 6 and all(auth == expected for _, auth, _ in requests)
-                actual = {path: body for path, _, body in requests}
-                for ext in (packaging, "pom"):
-                    for suffix in ("", ".sha256", ".md5"):
-                        path = base + "." + ext + suffix
-                        assert actual[path] == (m2_repo / path[len("/repo/releases/"):]).read_bytes(), path
+        for module, artifact, packaging, credentials, expected, flags in [
+            (":core", "core-jvm", "jar", basic, "Basic " + encoded, []),
+            (":ui", "ui-android", "aar", token, "Bearer mock-bearer-token",
+             ["--group", "com.example.kilnpub", "--artifact", "ui-android", "--version", "1.0.0"]),
+        ]:
+            report = publish("/repo/releases/", credentials, *flags, module=module)
+            folder = f"/repo/releases/com/example/kilnpub/{artifact}"
+            base = f"{folder}/1.0.0/{artifact}-1.0.0"
+            assert report["repo"] == origin + "/repo/releases"
+            assert report["file"] == origin + base + "." + packaging
+            assert report["pom"] == origin + base + ".pom"
+            assert report["metadata"] == [f"{origin}{folder}/maven-metadata.xml"]
+            assert all(auth == expected for _, auth, _ in requests)
+            # The metadata is asked for before anything is changed, and makes the files known at the end.
+            assert [p for p, _, body in requests] == [f"{folder}/maven-metadata.xml"] + [
+                f + suffix for f in (f"{base}.{packaging}", f"{base}.pom", f"{folder}/maven-metadata.xml")
+                for suffix in ("", ".sha256", ".md5")], requests
+            for path, _, body in requests[1:]:
+                assert body == (m2_repo / path[len("/repo/releases/"):]).read_bytes(), path
 
-            publish("/redirect", token, error="HTTP 307")
-            assert len(requests) == 1
-            publish("/deny", basic, error="HTTP 401")
-            assert len(requests) == 1
-            publish("/conflict", token, error="HTTP 409")
-            assert len(requests) == 2 and requests[-1][0].endswith(".jar.sha256")
-        finally:
-            server.shutdown()
-            thread.join()
+        # Nothing is written where the metadata cannot be read or is none.
+        publish("/redirect", token, error="Maven GET com/example/kilnpub/core-jvm/maven-metadata.xml: HTTP 307")
+        assert len(requests) == 1
+        publish("/deny", basic, error="HTTP 401")
+        assert len(requests) == 1
+        publish("/broken", basic, error="Kiln does not replace it")
+        assert len(requests) == 1
+        publish("/conflict", token, error="HTTP 409")
+        assert len(requests) == 3 and requests[-1][0].endswith(".jar.sha256")
     print("  [ok] loopback Maven PUT: Basic, Bearer, JAR/AAR parity, offline, redaction, redirects and errors")
 
 
@@ -297,7 +342,10 @@ class UiBannerTest {
     assert (pub_core["group"], pub_core["artifact"], pub_core["version"]) == ("com.example.kilnpub", "core-jvm", "1.0.0")
     core_jar = Path(pub_core["file"])
     core_pom = Path(pub_core["pom"])
-    verify_maven_sidecars(core_jar, core_pom)
+    core_metadata, = pub_core["metadata"]
+    assert Path(core_metadata) == m2_repo / "com/example/kilnpub/core-jvm/maven-metadata.xml"
+    assert versions_of(core_metadata) == ("1.0.0", "1.0.0", ["1.0.0"], "20261225133700")
+    verify_maven_sidecars(core_jar, core_pom, core_metadata)
     with ZipFile(core_jar) as zf:
         names = set(zf.namelist())
         assert "META-INF/MANIFEST.MF" in names
@@ -364,6 +412,10 @@ class UiBannerTest {
         "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom",
         "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom.sha256",
         "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom.md5",
+        "com/example/kilnpub/core-jvm/maven-metadata.xml",
+        "com/example/kilnpub/core-jvm/maven-metadata.xml.sha256",
+        "com/example/kilnpub/core-jvm/maven-metadata.xml.md5",
+        "com/example/kilnpub/ui-android/maven-metadata.xml",
         "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar",
         "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar.sha256",
         "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar.md5",
@@ -666,6 +718,155 @@ class ConsumerTest {
     print("  [ok] consumer project: resolves published local Maven JAR & AAR, passes tests, byte-for-byte APK")
 
 
+def check_versions_and_snapshots(bin_path, tmp_dir):
+    """Metadata of several versions, and timestamped snapshots, in a folder and over HTTP, up to an app that uses them."""
+    proj, local, served = tmp_dir / "snap", tmp_dir / "snap-local", tmp_dir / "snap-served"
+    write(proj, "kiln.xdl", """\
+project {
+  name "snap"
+  tools { kotlin "2.3.0" }
+  defaults [Module { java 17 }, Android { compileSdk 36, minSdk 24 }]
+}
+""")
+    for module, block in (("core", "jvmLibrary {"), ("ui", """androidLibrary {
+  namespace "com.example.snap.ui"
+  dependencies { api [:projects.core] }""")):
+        write(proj, f"{module}/kiln.xdl", block + """
+  publishing { group "com.example.snap", version "1.2-SNAPSHOT" }
+}
+""")
+    core = write(proj, "core/src/main/kotlin/com/example/snap/Core.kt",
+                 'package com.example.snap\n\nobject Core { fun text(): String = "core-1" }\n')
+    write(proj, "ui/src/main/kotlin/com/example/snap/ui/Ui.kt",
+          'package com.example.snap.ui\n\nimport com.example.snap.Core\n\nobject Ui { fun text(): String = "ui " + Core.text() }\n')
+    asset = write(proj, "ui/src/main/assets/snap.txt", "asset-1\n")
+    kiln(bin_path, proj, "lock", want_json=False)
+
+    class Maven(BaseHTTPRequestHandler):
+        """A repository that keeps what it gets."""
+        def log_message(self, *args):
+            pass
+
+        def do_PUT(self):
+            write(served, self.path.lstrip("/"), self.rfile.read(int(self.headers["Content-Length"])))
+            self.send_response(201)
+            self.end_headers()
+
+        def do_GET(self):
+            file = served / self.path.lstrip("/")
+            self.send_response(200 if file.is_file() else 404)
+            self.end_headers()
+            if file.is_file():
+                self.wfile.write(file.read_bytes())
+
+    folder = "com/example/snap"
+    with maven_server(Maven) as origin:
+        def publish(module, epoch, *flags):
+            """To both places, which must then have the same files."""
+            env = {"SOURCE_DATE_EPOCH": str(epoch), "KILN_PUBLISH_TOKEN": "mock-bearer-token", "NO_PROXY": "*"}
+            args = [bin_path, proj, "publish", module, "--once", "--locked", *flags, "--repo"]
+            report = kiln(*args, str(local), "--offline", env=env)
+            remote = kiln(*args, origin, env=env)
+            assert remote["snapshot"] == report["snapshot"], (report, remote)
+            assert files_of(local) == files_of(served), sorted(files_of(local).keys() ^ files_of(served).keys())
+            verify_maven_sidecars(report["file"], report["pom"], *report["metadata"])
+            return report
+
+        def files_in(artifact, version="1.2-SNAPSHOT"):
+            """The metadata in the folder of a snapshot: its time, its number, and the version in the name of each file."""
+            root = ET.parse(local / folder / artifact / version / "maven-metadata.xml").getroot()
+            assert [root.findtext(k) for k in ("groupId", "artifactId", "version")] == ["com.example.snap", artifact, version]
+            v = root.find("versioning")
+            return (v.findtext("snapshot/timestamp"), v.findtext("snapshot/buildNumber"), v.findtext("lastUpdated"),
+                    {e.findtext("extension"): (e.findtext("value"), e.findtext("updated")) for e in v.findall("snapshotVersions/snapshotVersion")})
+
+        first = {m: publish(f":{m}", EPOCH) for m in ("core", "ui")}
+        for module, extension in (("core", "jar"), ("ui", "aar")):
+            report, value = first[module], "1.2-20261225.133700-1"
+            assert (report["version"], report["snapshot"]) == ("1.2-SNAPSHOT", value), report
+            assert Path(report["file"]) == local / folder / module / f"1.2-SNAPSHOT/{module}-{value}.{extension}", report
+            assert files_in(module) == ("20261225.133700", "1", "20261225133700",
+                                        {e: (value, "20261225133700") for e in (extension, "pom")})
+            assert versions_of(local / folder / module / "maven-metadata.xml") == ("1.2-SNAPSHOT", None, ["1.2-SNAPSHOT"], "20261225133700")
+        assert "<version>1.2-SNAPSHOT</version>" in Path(first["ui"]["pom"]).read_text(encoding="utf-8")
+
+        app = tmp_dir / "snap-app"
+        write(app, "kiln.xdl", f"""\
+project {{
+  name "snap-app"
+  repositories ["{served.resolve().as_uri()}", :google, :mavenCentral]
+  tools {{ kotlin "2.3.0" }}
+  defaults [Module {{ java 17 }}, Android {{ compileSdk 36, minSdk 24 }}]
+}}
+""")
+        write(app, "app/kiln.xdl", """\
+androidApplication {
+  namespace "com.example.snapapp"
+  applicationId "com.example.snapapp"
+  versionCode 1
+  versionName "1.0"
+  targetSdk 36
+  dependencies { implementation ["com.example.snap:ui:1.2-SNAPSHOT"] }
+}
+""")
+        write(app, "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+        write(app, "app/src/main/kotlin/com/example/snapapp/App.kt",
+              'package com.example.snapapp\n\nobject App { fun text(): String = com.example.snap.ui.Ui.text() + com.example.snap.Core.text() }\n')
+
+        def built(what):
+            """The APK, the same as that of a clean build."""
+            apk, clean = (Path(kiln(bin_path, app, "build", "--once", "--locked", "--offline", env=e)["apk"]).read_bytes()
+                          for e in ({}, {"KILN_OUT": str(tmp_dir / f"snap-clean-{what}")}))
+            assert apk == clean, what
+            return apk
+
+        def asset_in(apk):
+            with ZipFile(io.BytesIO(apk)) as z:
+                return z.read("assets/snap.txt"), b"core-1" in b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
+
+        def pinned():
+            text = (app / "kiln.lock").read_text(encoding="utf-8")
+            for module, extension in (("core", "jar"), ("ui", "aar")):
+                file, = [f for f in served.glob(f"{folder}/{module}/1.2-SNAPSHOT/*.{extension}") if f.name in text]
+                assert f"com.example.snap:{module}:1.2-SNAPSHOT {module}-1.2-SNAPSHOT.{extension} {sha256(file)}" in text, text
+                yield file.name
+
+        kiln(bin_path, app, "lock", want_json=False)
+        assert list(pinned()) == ["core-1.2-20261225.133700-1.jar", "ui-1.2-20261225.133700-1.aar"]
+        old_lock, old = (app / "kiln.lock").read_text(encoding="utf-8"), built("first")
+        assert asset_in(old) == (b"asset-1\n", True)
+
+        # The next publication of the same version stands beside the first one.
+        core.write_text(core.read_text(encoding="utf-8").replace("core-1", "core-2"), encoding="utf-8")
+        asset.write_text("asset-2\n", encoding="utf-8")
+        later = {m: publish(f":{m}", EPOCH + 3600) for m in ("core", "ui")}
+        assert later["core"]["snapshot"] == "1.2-20261225.143700-2" and Path(first["core"]["file"]).is_file(), later
+        assert files_in("ui")[:3] == ("20261225.143700", "2", "20261225143700")
+        assert versions_of(local / folder / "ui/maven-metadata.xml") == ("1.2-SNAPSHOT", None, ["1.2-SNAPSHOT"], "20261225143700")
+        assert built("still") == old and (app / "kiln.lock").read_text(encoding="utf-8") == old_lock
+        kiln(bin_path, app, "lock", want_json=False)
+        assert list(pinned()) == ["core-1.2-20261225.143700-2.jar", "ui-1.2-20261225.143700-2.aar"]
+        assert asset_in(built("second")) == (b"asset-2\n", False)
+
+        # Releases, the second one of an older line.
+        for version, versions in (("1.2", ["1.2-SNAPSHOT", "1.2"]), ("1.1.1", ["1.2-SNAPSHOT", "1.2", "1.1.1"]), ("1.2", ["1.2-SNAPSHOT", "1.2", "1.1.1"])):
+            report = publish(":core", EPOCH + 7200, "--version", version)
+            assert report["snapshot"] is None and Path(report["file"]).name == f"core-{version}.jar", report
+            assert versions_of(report["metadata"][0]) == (version, version, versions, "20261225153700")
+        report = publish(":core", EPOCH + 7201, "--version", "1.3-SNAPSHOT")
+        assert versions_of(report["metadata"][1]) == ("1.3-SNAPSHOT", "1.2", ["1.2-SNAPSHOT", "1.2", "1.1.1", "1.3-SNAPSHOT"], "20261225153701")
+
+    # Metadata that is about something else, or is none, is not replaced, and nothing beside it is written.
+    for file, text in ((f"{folder}/core/maven-metadata.xml", "<metadata><artifactId>other</artifactId></metadata>"), (f"{folder}/core/1.2-SNAPSHOT/maven-metadata.xml", "<metadata>")):
+        good = (local / file).read_bytes()
+        write(local, file, text)
+        before = files_of(local)
+        refused = kiln(bin_path, proj, "publish", ":core", "--repo", str(local), "--once", "--locked", "--offline", ok=False)
+        assert f"{file}: " in json.dumps(refused) and files_of(local) == before, refused
+        write(local, file, good)
+    print("  [ok] maven-metadata.xml and timestamped snapshots: local and loopback HTTP, pinned in a consumer, byte-for-byte APK")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--kiln", default=default_kiln_bin())
@@ -676,6 +877,7 @@ def main():
         check_library_only_and_publish(args.kiln, m2, tmp)
         check_root_projects(args.kiln, m2, tmp)
         check_consumer_project(args.kiln, m2, tmp)
+        check_versions_and_snapshots(args.kiln, tmp)
     print("All library-only, root-module, and Maven publishing checks passed.")
 
 

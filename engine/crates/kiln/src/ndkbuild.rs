@@ -2,7 +2,7 @@
 //!
 //! `ndk-build` is GNU make: it knows only what is newer, and forgets what a makefile no longer names. So Kiln compares the content of
 //! every input with the last build. Changed sources and headers lose the objects made from them; after any other change all is made anew.
-use crate::{engine::{s, Engine, Res}, files::{err, list, plain, put, remove, write}, prefab::{explain, major, Found}};
+use crate::{engine::{s, Engine, Res}, files::{err, list, plain, put, remove, write}, prefab::{explain, major, no_target, published, wanted, Found}};
 use kiln_android::prefab::Want;
 use kiln_xdl::project::Module;
 use serde::{Deserialize, Serialize};
@@ -35,6 +35,8 @@ impl Engine {
         a.extend(c.c_flags.iter().map(|f| format!("APP_CFLAGS+={f}"))); a.extend(c.cpp_flags.iter().map(|f| format!("APP_CPPFLAGS+={f}"))); a.extend(c.arguments.iter().cloned());
         // Instead of goals: so the libraries that the targets need are put beside them as well.
         if !c.targets.is_empty() { a.push(format!("APP_MODULES={}", c.targets.join(" "))); }
+        // Alone it leaves out a static library that nothing links.
+        let wanted = wanted(m)?; if c.targets.is_empty() && !wanted.is_empty() { a.push("all".into()); a.extend(wanted.iter().map(|n| n.to_string())); }
         let settings = format!("{}\n{sum}\n{}", a.join("\n"), module_path());
 
         let file = at.join("kiln-state.json"); let old: Option<State> = fs::read(&file).ok().and_then(|b| serde_json::from_slice(&b).ok()).filter(|o: &State| o.settings == settings);
@@ -53,13 +55,17 @@ impl Engine {
         let o = run.current_dir(&dir).arg("-p").arg(format!("-j{}", job.jobs)).args(&a).output().map_err(|e| format!("cannot start {}: {e}", program.display()))?;
         let said = String::from_utf8_lossy(&o.stdout); let (said, about) = said.split_once("# GNU Make ").unwrap_or((&said, ""));
         // The make of the NDK complains about a pipe on macOS, which means nothing.
-        if !o.status.success() { let e = String::from_utf8_lossy(&o.stderr); return Err(explain(&made)(format!("{abi}:\n{said}{}", e.lines().filter(|l| *l != "fcntl(): Bad file descriptor").collect::<Vec<_>>().join("\n")))); }
+        if !o.status.success() { let e = String::from_utf8_lossy(&o.stderr);
+            if let Some(n) = wanted.iter().find(|n| e.lines().any(|l| l.contains("No rule to make target") && l.split(['`', '\'']).nth(1) == Some(n))) { return Err(format!("{}: prefabPublishing \"{n}\": {}", m.path, no_target(abi))); }
+            return Err(explain(&made)(format!("{abi}:\n{said}{}", e.lines().filter(|l| *l != "fcntl(): Bad file descriptor").collect::<Vec<_>>().join("\n")))); }
         let database = about.split_once("# Make data base").map(|x| x.1).ok_or_else(|| format!("{}: {} did not say what it read", m.path, program.display()))?;
 
         // Packed with their symbols, as Android's plugin does it; those are stripped from the app later.
         let installed = list(&libraries.join(abi), &|n| n.ends_with(".so")); fs::create_dir_all(out).map_err(err(out))?;
         for f in list(out, &|_| true) { if !installed.iter().any(|i| i.file_name() == f.file_name()) { remove(&f)?; } }
         for f in installed { let name = f.file_name().unwrap(); let whole = objects.join("local").join(abi).join(name); let from = if whole.is_file() { whole } else { f.clone() }; put(&out.join(name), &fs::read(&from).map_err(err(&from))?)?; }
+
+        if !published(m).is_empty() { self.publish_libraries(m, &want, |name| Ok(built(&objects.join("local").join(abi), name)))?; }
 
         let mut read = words(database, &dir); read.extend(depends(&objects, &dir).into_iter().flat_map(|d| d.1).filter(|f| f.is_file()));
         read.retain(|f| !self.from_elsewhere(f, native, job.ndk)); let mut outside = BTreeMap::new();
@@ -75,6 +81,12 @@ impl Engine {
         for (f, h) in &o.outside { if self.hashes.of(Path::new(f)).ok()?.to_hex().as_str() != h { c.insert(f.into()); } }
         Some(c)
     }
+}
+
+/// The library that ndk-build made for a module, before it is stripped. One without objects only was copied from elsewhere.
+fn built(local: &Path, name: &str) -> Option<PathBuf> {
+    let compiled = ["objs", "objs-debug"].iter().any(|d| !list(&local.join(d).join(name), &|n| n.ends_with(".o")).is_empty());
+    ["so", "a"].iter().map(|e| local.join(format!("lib{name}.{e}"))).find(|f| compiled && f.is_file())
 }
 
 /// Where a person's own modules are, which make reads from the environment.

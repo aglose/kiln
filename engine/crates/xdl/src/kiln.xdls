@@ -797,7 +797,23 @@ root AndroidLibrary with Android & Module {
     resourcePrefix: ResourcePrefix?
     /// What R8 must keep when an app uses this library: files in this module's folder.
     consumerKeepRules: [String]?
+    /// The C and C++ libraries of `nativeCode` that others may link: a Prefab package in the AAR, named after this module.
+    /// Each stands under the name of the target that builds it, such as `[greet: { headers "src/main/cpp/include" }]`.
+    /// If `nativeCode` has `targets`, it must be one of them.
+    prefabPublishing: [String: PrefabModule]?
   }
+}
+
+/// A C or C++ library in the Prefab package of a module.
+record PrefabModule {
+  /// The folder with the headers that come with it. Its content is what users find below their include path.
+  headers: String?
+  /// The name of the library's file without `.so` or `.a`. Without it, `lib` and the name of the target.
+  libraryName: String?
+  /// It consists of headers alone, and no target builds a library for it.
+  headerOnly: Bool = false
+  /// What else its users must link: a flag such as "-llog", ":other" of this package, or "//package:module".
+  exportLibraries: [String]?
 }
 
 type ResourcePrefix = String | FromModulePath

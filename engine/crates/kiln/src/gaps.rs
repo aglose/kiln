@@ -366,7 +366,7 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             out.push("kapt changes how Gradle runs annotationProcessor dependencies".into());
         }
     }
-    let Some(k) = &m.android else { return }; for f in ["renderScript", "prefabPublishing", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
+    let Some(k) = &m.android else { return }; for f in ["renderScript", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     let abi_split_modeled = a["splits"]["abi"].is_object();
     let density = &a["splits"]["density"];
@@ -445,8 +445,9 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     match (&m.features.native_code, e["native"].as_array().is_some_and(|l| !l.is_empty())) {
         (Some(n), true) => { let (c, tool) = if n.ndk_build.is_some() { (&e["ndkBuild"], "ndk-build") } else { (&e["cmake"], "CMake") }; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; // Both take a folder for the file with the usual name in it.
             let place = |f: &Path| { let f = files::plain(f); if ["CMakeLists.txt", "Android.mk"].iter().any(|u| f.ends_with(u)) { f.parent().unwrap().to_path_buf() } else { f } };
-            if c["ndk"] != n.ndk.as_str() || place(Path::new(words(&e["native"])[0])) != place(&base.join(n.ndk_build.as_ref().unwrap_or(&n.cmake))) || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push(format!("{tool} gets other settings from Gradle than nativeCode says")); } }
+            if c["ndk"] != n.ndk.as_str() || place(Path::new(words(&e["native"])[0])) != place(&base.join(n.ndk_build.as_ref().unwrap_or(&n.cmake))) || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| { let mut theirs = words(&c[w.0]); if w.1 == "abis" { theirs.extend(kiln_xdl::convert::published_abis(x)); } theirs != *l }) { out.push(format!("{tool} gets other settings from Gradle than nativeCode says")); } }
         (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
+    prefab_publishing(x, m, p, &base, out);
     variant_settings(x, m, p, &v, &base, out);
     for (n, ours) in [("viewBinding", m.features.view_binding.is_some()), ("dataBinding", m.features.data_binding.is_some()), ("aidl", m.features.aidl), ("prefab", m.features.prefab)] { if (a["features"][n] == true) != ours { out.push(format!("{n} is on in only one of Gradle and the build files")); } }
     if a["features"]["dataBinding"] == true {
@@ -817,6 +818,35 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         check("native packaging NDK", pack["ndk"].as_str().is_some_and(|n| Some(n) != k.packaging.ndk.as_deref()));
     }
     if !different.is_empty() { out.push(format!("these settings differ or are unsupported: {}", different.into_iter().collect::<Vec<_>>().join(", "))); }
+}
+/// The Prefab package that a library puts into its AAR.
+fn prefab_publishing(x: &Value, m: &Module, p: &Project, base: &Path, out: &mut Vec<String>) {
+    let (a, e, ours) = (&x["android"], &x["effective"], crate::prefab::published(m)); let package = &a["prefabPackage"];
+    let theirs: Vec<&Value> = package["modules"].as_array().into_iter().flatten().collect();
+    let export = |name: &str| format!("prefab.{name}.exportLibraries");
+    // The other experimental settings of the native build change it in ways that nobody has looked at.
+    let odd: Vec<&str> = e["nativeOptions"].as_object().into_iter().flatten().filter(|(k, v)| !k.strip_prefix("prefab.").and_then(|r| r.strip_suffix(".exportLibraries"))
+        .is_some_and(|n| v.is_array() && (package.is_null() || theirs.iter().any(|t| t["name"] == n)))).map(|o| o.0.as_str()).collect();
+    if !odd.is_empty() { out.push(format!("experimental properties of the native build are not supported: {}", odd.join(", "))); }
+    if a["features"]["prefabPublishing"] == true && !package["modules"].is_array() { out.push("Gradle did not supply what prefabPublishing publishes".into()); return; }
+    if theirs.is_empty() && ours.is_empty() { return; }
+    if words(&e["native"]).is_empty() { out.push("prefabPublishing without native code publishes nothing in Gradle, and Kiln does not have it".into()); return; }
+    if theirs.is_empty() || ours.is_empty() { out.push("prefabPublishing is in only one of Gradle and the build files".into()); return; }
+    if package["name"].as_str() != Some(&crate::publish::default_artifact(p, m)) { out.push(format!("Gradle names the Prefab package {}, and Kiln {}", package["name"], crate::publish::default_artifact(p, m))); }
+    let version = package["version"].as_str().unwrap_or("unspecified"); let mine = p.publishing(&m.path).and_then(|x| x.version.as_deref()); let cut = kiln_android::prefab::package_version;
+    if version != "unspecified" && cut(version).is_none() { out.push(format!("a Prefab package cannot have the version {version}")); }
+    else if cut(version) != mine.and_then(cut) { out.push(format!("the Prefab package has the version {version} in Gradle and {} in the build files", mine.unwrap_or("none"))); }
+    let names = |l: Vec<&str>| l.into_iter().map(String::from).collect::<BTreeSet<_>>();
+    let (g, k) = (names(theirs.iter().filter_map(|t| t["name"].as_str()).collect()), names(ours.iter().map(|o| o.name.as_str()).collect()));
+    if g != k { out.push(format!("prefabPublishing has other modules in Gradle: {}", g.symmetric_difference(&k).cloned().collect::<Vec<_>>().join(", "))); }
+    for t in &theirs {
+        let Some(o) = ours.iter().find(|o| t["name"] == o.name.as_str()) else { continue }; let mut other = vec![];
+        if t["headers"].as_str().map(|h| files::plain(Path::new(h))) != o.headers.as_ref().map(|h| files::plain(&base.join(h))) { other.push("headers"); }
+        if t["libraryName"].as_str() != o.library_name.as_deref() { other.push("libraryName"); }
+        if (t["headerOnly"] == true) != o.header_only { other.push("headerOnly"); }
+        if words(&e["nativeOptions"][export(&o.name)]) != o.export_libraries { other.push("exportLibraries"); }
+        if !other.is_empty() { out.push(format!("prefabPublishing {} differs in {}", o.name, other.join(", "))); }
+    }
 }
 
 fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path, out: &mut Vec<String>) {
@@ -1366,7 +1396,47 @@ mod tests {
         }
         assert!(gaps(&ours)[0].contains("only one of Gradle"));
         let on = r#"{"android":{"features":{"prefab":true}}}"#; assert!(gaps_with(on, "prefab {}").is_empty()); assert_eq!(gaps(on), [":app: prefab is on in only one of Gradle and the build files"]); assert_eq!(gaps_with("{}", "prefab {}"), gaps(on));
-        assert_eq!(gaps(r#"{"android":{"features":{"prefabPublishing":true}}}"#), [":app: the build feature prefabPublishing is not supported"]);
+    }
+    #[test]
+    fn a_published_prefab_package_must_be_the_same() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-{}", crate::files::unique())); let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        let ours = r#"androidLibrary {
+  namespace "a.b"
+  compileSdk 36
+  minSdk 24
+  java 11
+  publishing { version "1.2-SNAPSHOT" }
+  nativeCode { cmake "cpp", ndk "30.0.1", abis ["x86", "x86_64"] }
+  prefabPublishing [one: { headers "cpp/include", libraryName "libuno", exportLibraries ["-llog", ":head"] }, head: { headers "head", headerOnly true }]
+}
+"#;
+        let theirs = serde_json::json!({"root": d.to_str().unwrap(), "modules": [{"path": ":mine", "variant": "debug", "agp": "9.3.2", "plugins": [], "declared": {},
+            "android": {"sourceSets": {}, "features": {"prefabPublishing": true}, "prefabPackage": {"name": "mine", "version": "1.2.0-rc", "modules": [
+                {"name": "head", "headers": d.join("mine/head"), "libraryName": null, "headerOnly": true}, {"name": "one", "headers": d.join("mine/cpp/include"), "libraryName": "libuno", "headerOnly": false}]}},
+            "effective": {"minSdk": 24, "sets": ["main", "debug"], "native": [d.join("mine/cpp/CMakeLists.txt")], "cmake": {"ndk": "30.0.1", "version": "3.22.1", "abiFilters": ["x86"]}, "abiFilters": [],
+                "nativeOptions": {"prefab.one.exportLibraries": ["-llog", ":head"]}}}]});
+        let gaps = |model: &Value, text: &str| { w("mine/kiln.xdl", text); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); find(model, &p, &Lock::default()).0 };
+        let with = |at: &str, v: Value| { let mut m = theirs.clone(); *m.pointer_mut(&format!("/modules/0/{at}")).unwrap() = v; m };
+        // The version is cut to 1.2 and 1.2.0, and the package is for one kind of processor more.
+        let g = gaps(&theirs, ours); assert!(g.len() == 2 && g[0].contains("CMake gets other settings") && g[1].contains("the version 1.2.0-rc in Gradle and 1.2-SNAPSHOT"), "{g:?}");
+        let theirs = { let mut m = with("android/prefabPackage/version", "1.2".into()); m["modules"][0]["effective"]["cmake"]["abiFilters"] = serde_json::json!(["x86", "x86_64"]); m };
+        let with = |at: &str, v: Value| { let mut m = theirs.clone(); *m.pointer_mut(&format!("/modules/0/{at}")).unwrap() = v; m };
+        assert!(gaps(&theirs, ours).is_empty(), "{:?}", gaps(&theirs, ours));
+        let none = ours.lines().filter(|l| !l.contains("prefabPublishing")).collect::<Vec<_>>().join("\n");
+        for (model, text, word) in [
+            (with("android/prefabPackage/name", "other".into()), ours, "names the Prefab package"),
+            (with("android/prefabPackage/modules/0/name", "two".into()), ours, "other modules in Gradle: head, two"),
+            (with("android/prefabPackage/modules/1/headers", Value::Null), ours, "one differs in headers"),
+            (with("android/prefabPackage/modules/1/libraryName", Value::Null), ours, "one differs in libraryName"),
+            (with("android/prefabPackage/modules/0/headerOnly", false.into()), ours, "head differs in headerOnly"),
+            (with("effective/nativeOptions", Value::Null), ours, "one differs in exportLibraries"),
+            (with("effective/nativeOptions", serde_json::json!({"prefab.one.exportLibraries": ["-llog", ":head"], "ninja.path": "x"})), ours, "not supported: ninja.path"),
+            (with("android/prefabPackage", Value::Null), ours, "did not supply"),
+            (theirs.clone(), &none, "in only one of Gradle"),
+        ] { let g = gaps(&model, text); assert!(g.len() == 1 && g[0].contains(word), "{word}: {g:?}"); }
+        let g = gaps(&with("effective/native", serde_json::json!([])), &none.lines().filter(|l| !l.contains("nativeCode")).collect::<Vec<_>>().join("\n")); assert!(g.len() == 1 && g[0].contains("publishes nothing"), "{g:?}");
+        crate::files::remove(&d).unwrap();
     }
     #[test]
     fn compare_settings_without_printing_their_values() {
