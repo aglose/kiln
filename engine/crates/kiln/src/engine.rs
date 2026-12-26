@@ -38,7 +38,7 @@ pub struct Engine {
     pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Saved>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Kiln that make what is in the store.
     maker: String, /// The application being built.
-    pub app: String, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
+    pub app: String, pub actions: crate::cache::Actions, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     app_shapes: Mutex<HashMap<blake3::Hash, String>>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
@@ -87,9 +87,9 @@ impl Engine {
         let name = if v.name.is_empty() { "main" } else { &v.name }; let out = out_dir(&p.root); let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
         // Whoever changes Kiln changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), actions, worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -97,7 +97,8 @@ impl Engine {
         let value = self.p.outside.look_up(&Source { kind: SourceKind::Property, name: name.into(), otherwise: Some(usual.to_string()), at: String::new() })?;
         value.trim().to_ascii_lowercase().parse().map_err(|_| format!("gradle.properties: {name} must be true or false"))
     }
-    pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
+    /// The end of every build, also of one that failed.
+    pub fn save(&self) -> Res { self.finish_actions(); let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
         if lock.text() != self.lock.text() { *self.kotlin_history.get_mut().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }

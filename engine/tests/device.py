@@ -11,6 +11,9 @@ from tempfile import TemporaryDirectory
 import threading
 import xml.etree.ElementTree as ET
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def run(*args, success=True):
     result = subprocess.run(["kiln", "device-test", "--once", "--json", *args], cwd=root,

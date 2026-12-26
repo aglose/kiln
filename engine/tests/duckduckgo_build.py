@@ -12,6 +12,9 @@ from zipfile import ZipFile
 
 from duckduckgo import compare_graph
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 REVISION = "ab60c8c98e1cb9a130389416463ecaf555cec655"
 MODULE = Path("privacy-config/privacy-config-internal")
 PATCH_DIR = Path("config-patches")

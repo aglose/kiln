@@ -110,15 +110,32 @@ impl Engine {
         let sets: Vec<Vec<ResFile>> = dirs.iter().enumerate().map(|(i, d)| { let mut l = android(list_res(d))?; self.use_stripped(m, i, &mut l); Ok(l) }).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
         let mut r = Rec { key: hash([a.namespace.clone(), self.tool_sum("aapt2"), crunch.to_string()].into_iter().chain(dirs.iter().map(|d| s(d)))), files, ..Default::default() }; let old = self.rec(&step).filter(|o| o.key == r.key && jar.is_file());
         if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
-        let why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; let flat = at.join("res"); let mut parsed = vec![]; let mut jobs = vec![]; let mut want = BTreeSet::new();
+        let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; let flat = at.join("res"); let mut parsed = vec![]; let mut jobs = vec![]; let mut want = BTreeSet::new();
         for (i, set) in sets.iter().enumerate() {
             let sy = android(kiln_android::par_map(set, 2, parse_file))?; android(check_duplicates(&set.iter().zip(&sy).collect::<Vec<_>>()))?; parsed.extend(sy); let to = flat.join(i.to_string());
             for f in set { let out = to.join(f.flat_name()); let p = s(&f.path); if old.as_ref().is_none_or(|o| o.files.get(&p) != r.files.get(&p)) || !out.is_file() { jobs.push((f.clone(), to.clone())); } r.gives.push(s(&out)); want.insert(out); }
         }
         for f in list(&flat, &|_| true) { if !want.contains(&f) { remove(&f)?; } }
-        if !jobs.is_empty() { android(self.aapt()?.compile_all(&jobs, crunch)).map_err(|e| self.name_layouts(m, e))?; }
+        // Only a whole folder is worth looking up: compiling the few files of an edit takes no longer.
+        let action = if old.is_none() && !jobs.is_empty() { self.resources_action(crunch, &sets, &r) } else { None };
+        if self.recall(&step, action.as_ref(), &at, &["res"])? && jobs.iter().all(|(f, to)| to.join(f.flat_name()).is_file()) {
+            why = crate::cache::RESTORED.into();
+        } else if !jobs.is_empty() {
+            android(self.aapt()?.compile_named(&jobs, crunch, |p| self.resource_name(p))).map_err(|e| self.name_layouts(m, self.local(e)))?;
+            self.keep(&step, action.as_ref(), &at, &["res"], jobs.iter().map(|j| j.0.path.as_path()), []);
+        }
         let table = Table::of_files(&parsed); put(&txt, table.to_text().as_bytes())?; put(&jar, &android(rclass::compile_jar(&a.namespace, &table, false))?)?; self.tables.lock().unwrap().insert(m.path.clone(), Arc::new(table));
         self.look(&format!("{} R.jar", m.path), &jar, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+    }
+    /// aapt2 writes the names of the files into what it compiles, so a file without a portable name is never kept.
+    fn resources_action(&self, crunch: bool, sets: &[Vec<ResFile>], r: &Rec) -> Option<crate::cache::Action> {
+        let mut k = self.action("aapt2")?;
+        k.add("tool", [self.tool_sum("aapt2"), crunch.to_string()]);
+        for set in sets {
+            let paths: Vec<String> = set.iter().map(|f| s(&f.path)).collect();
+            self.add_files(&mut k, "resources", paths.iter().map(|p| (p.as_str(), r.files[p].as_str())))?;
+        }
+        Some(k.done())
     }
     pub fn table(&self, m: &Module) -> Res<Arc<Table>> {
         if let Some(t) = self.tables.lock().unwrap().get(&m.path) { return Ok(t.clone()); }
@@ -270,7 +287,7 @@ impl Engine {
         let pk = &self.a(self.base_of(app).unwrap_or(app))?.packaging; let split = self.split(app)?;
         k.push(format!("{:?} {:?}", pk.no_compress, pk.locales)); if let Some((base, id)) = &split { k.extend([self.hashes.of(base)?.to_hex().to_string(), id.to_string()]); }
         self.keyed(&format!("{} bundle resources", app.path), hash(k), &[&out], || {
-            android(self.aapt()?.link(&Link { proto: true, keep_rules: None, android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &out, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) }))?; remove(&txt)?; Ok(vec![])
+            android(self.aapt()?.link(&Link { proto: true, keep_rules: None, android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &out, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) })).map_err(|e| self.local(e))?; remove(&txt)?; Ok(vec![])
         })?; Ok(())
     }
 
@@ -287,7 +304,7 @@ impl Engine {
         k.push(final_fields.to_string());
         let mut made: Vec<&Path> = vec![&ap, &txt, &jar]; made.extend(rules.as_deref());
         self.keyed(&step, hash(k), &made, || {
-            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) }; let done = android(self.aapt()?.link(&l)).map_err(|e| mods.iter().fold(self.name_layouts(m, e), |e, x| self.name_layouts(x, e)))?; self.notes.lock().unwrap().extend(done.warnings);
+            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) }; let done = android(self.aapt()?.link(&l)).map_err(|e| mods.iter().fold(self.name_layouts(m, self.local(e)), |e, x| self.name_layouts(x, e)))?; self.notes.lock().unwrap().extend(done.warnings.into_iter().map(|w| self.local(w)));
             let mut all = android(Table::read(&txt))?; if split.is_some() { all.fill_from(&android(Table::read(&self.at(&owner.path).join("R-all.txt")))?); } let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
             put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, final_fields))?)?; Ok(vec![])
         })?; Ok(())
@@ -452,7 +469,7 @@ impl Engine {
     }
     /// The project's own classes to dex: only those that changed, then joined to one file per module. `below`: the modules this one uses, directly or not.
     pub fn dex(&self, app: &Module, m: &Module, below: &[&Module]) -> Res {
-        let step = format!("{} dex", m.path); let at = self.at(&m.path); let (each, out, graph) = (at.join("dex-classes"), at.join("dex"), at.join("dex-graph")); let folders = self.class_folders(m); let hilt = m.features.hilt.is_some() && m.android.is_some(); let (mut q, k) = self.dex_request(app, hilt)?;
+        let step = format!("{} dex", m.path); let at = self.at(&m.path); let (each, out, graph) = (at.join("dex-classes"), at.join("dex"), at.join("dex-graph")); let folders = self.class_folders(m); let hilt = m.features.hilt.is_some() && m.android.is_some(); let (mut q, k) = self.dex_request(app, hilt)?; let request = k.clone();
         let mut files = BTreeMap::new(); for d in &folders { for (n, h) in self.hashes.tree(d)? { if n.ends_with(".class") { files.insert(n, h.to_hex()[..32].to_string()); } } }
         if m.path == app.path && hilt && app.features.firebase_performance { q = q.with("together", "true"); }
         // Hilt and Firebase ask for superclasses, also those in other modules.
@@ -463,12 +480,27 @@ impl Engine {
         let old = self.rec(&step).filter(|o| o.key == r.key && each.is_dir() && (!joined || out.is_dir()) &&
             if o.files.is_empty() { r.files.is_empty() } else { !r.files.is_empty() && (!joined || graph.is_file()) });
         if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
-        let why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?;
+        let why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; let whole = old.is_none() || !joined;
         // An application for users is made in one piece in the end, so there is nothing to gain from doing single classes, and what they leave behind would stay.
         if let Some(o) = old.as_ref().filter(|_| joined) { for n in o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>() { if o.files.get(n) != r.files.get(n) { q = q.with("changed", n.as_str()); } } } else { remove(&each)?; remove(&graph)?; remove(&out)?; }
         if looks { for x in below { for d in self.class_folders(x) { q = q.with("classpath", s(&d)); } } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
-        for d in &folders { q = q.with("in", s(d)); } fs::create_dir_all(&each).map_err(err(&each))?; if !r.files.is_empty() { self.call(q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2"))?; }
-        if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; self.call(q.with("in", s(&each)).with("out", s(&out)))?; }
+        let mut action = None; let parts = ["dex-classes", "dex", "dex-graph"];
+        if whole && !r.files.is_empty() {
+            if let Some(mut k) = self.jvm_action("dex") {
+                k.add("request", [&request, &joined.to_string(), q.get("together").unwrap_or("")]);
+                if looks {
+                    k.add("around", [self.hierarchy(below)?].into_iter().chain(libs.iter().map(|l| self.sum(l))));
+                    for f in &self.sdk(self.a(app)?.compile_sdk)?.full { k.add("boot", [self.hashes.of(f)?.to_hex().as_str()]); }
+                }
+                for d in &folders { k.add("classes", self.hashes.tree(d)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])); }
+                action = Some(k.done());
+            }
+        }
+        if self.recall(&step, action.as_ref(), &at, &parts)? { self.done(&step, r); self.worked(&step, t, crate::cache::RESTORED); return Ok(()); }
+        let mut notes = vec![];
+        for d in &folders { q = q.with("in", s(d)); } fs::create_dir_all(&each).map_err(err(&each))?; if !r.files.is_empty() { notes.extend(self.call(q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2"))?.notes); }
+        if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; notes.extend(self.call(q.with("in", s(&each)).with("out", s(&out)))?.notes); }
+        self.keep(&step, action.as_ref(), &at, &parts, [], notes.into_iter().map(|n| n.text));
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// Who extends what in the modules around one.

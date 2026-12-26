@@ -44,6 +44,8 @@ impl Hashes {
     /// Kiln itself wrote this one.
     pub fn mine(&self, p: &Path) { self.first.lock().unwrap().remove(p); }
     pub fn moved(&self) -> Vec<PathBuf> { self.first.lock().unwrap().iter().filter(|(p, s)| s.is_none() || stamp_of(p) != **s).map(|x| x.0.clone()).collect() }
+    /// False if this file of the project is not any more what it was when this build first looked.
+    pub fn still(&self, p: &Path) -> bool { self.first.lock().unwrap().get(p).is_none_or(|s| s.is_some() && stamp_of(p) == *s) }
     /// A new build begins.
     pub fn fresh(&self) { self.first.lock().unwrap().clear(); }
     pub fn of(&self, p: &Path) -> Result<Hash, String> {
@@ -109,7 +111,7 @@ mod tests {
     #[test] fn a_changed_file_has_a_new_hash() {
         let d = std::env::temp_dir().join(format!("kiln-files-{}", std::process::id())); let f = d.join("a/b"); let h = Hashes::default();
         write(&f, b"1").unwrap(); let a = h.of(&f).unwrap(); assert!(!put(&f, b"1").unwrap()); assert!(put(&f, b"2").unwrap()); assert_ne!(a, h.of(&f).unwrap());
-        let w = Hashes::new(&d, &d.join("out")); w.of(&f).unwrap(); assert!(w.moved().is_empty()); write(&f, b"3").unwrap(); assert_eq!(w.moved(), [f.clone()]); w.of(&f).unwrap(); assert_eq!(w.moved(), [f.clone()]); w.fresh(); w.of(&f).unwrap(); assert!(w.moved().is_empty()); write(&f, b"2").unwrap();
+        let w = Hashes::new(&d, &d.join("out")); w.of(&f).unwrap(); assert!(w.moved().is_empty() && w.still(&f)); write(&f, b"3").unwrap(); assert_eq!(w.moved(), [f.clone()]); assert!(!w.still(&f) && w.still(&d.join("other"))); w.of(&f).unwrap(); assert_eq!(w.moved(), [f.clone()]); w.fresh(); w.of(&f).unwrap(); assert!(w.moved().is_empty()); write(&f, b"2").unwrap();
         write(&d.join("a/.hidden"), b"x").unwrap(); assert_eq!(h.tree(&d).unwrap(), [("a/b".to_string(), blake3::hash(b"2"))]); assert!(h.tree(&d.join("none")).unwrap().is_empty()); remove(&d).unwrap(); remove(&d).unwrap();
     }
 }

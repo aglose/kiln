@@ -19,6 +19,9 @@ import time
 import traceback
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 ABIS = {"arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}
 CMAKE = "3.22.1"
 EXAMPLE = Path(__file__).resolve().parents[1] / "example"

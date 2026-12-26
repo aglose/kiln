@@ -7,6 +7,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_STORED
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def run(command, variant, *flags, success=True):
     p = subprocess.run(["kiln", command, "--variant", variant, "--json", "--once", *flags],

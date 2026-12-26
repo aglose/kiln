@@ -1,0 +1,111 @@
+# The action cache
+
+Kiln keeps the results of complete steps under what went into them. A clean checkout, another worktree or a second machine with the same inputs gets the files back instead of running the compiler again. The cache is on by default and local. A server is optional.
+
+An action is one execution of one step. Its key is the SHA-256 of everything that decides the output:
+
+- the kind of action, the version of the cache format, the operating system and the processor
+- the `kiln` program itself and the checksums of the tools it runs
+- for compilers in the JVM, the JDK (its `release` file and `lib/modules`) and `KILN_JAVA_OPTIONS`
+- options, target SDK, `minSdk` and the `android.jar` classes where the step sees them
+- the path and SHA-256 of every input file, relative to the project
+- for classes below a module, what a compiler can see of them, which is also the test that decides whether a step has to run
+
+No absolute path is part of a key or of a stored result. A path that lies in none of the project, the build folder, the store, the Gradle cache or the JDK turns the cache off for that step.
+
+## What it covers
+
+| Step | Kept | Runs without the cache |
+|---|---|---|
+| Resources | aapt2's compiled files of a module | When the build only compiles the few files of an edit |
+| Kotlin | Classes and the names the compiler looked up | Incremental compilation, compiler plugins from the build file, Compose reports or metrics, extra arguments that could read or write a file |
+| Java | Classes | Annotation processors, data binding |
+| Dex | The dex files of a module, per class and joined | Incremental dexing |
+| [Declared generators](STEPS.md) | Their declared outputs | Steps without `cache true`, APK checks |
+
+KSP, kapt and Hilt's aggregation always run, because a processor may read anything. Linking, R8 and packaging also run every time they are needed. Converted external libraries have their own folders in the store. This cache neither evicts nor uploads them.
+
+Only complete, successful steps are kept. If an input changes while a step runs, its result is not kept. If two executions with the same key give different files, Kiln removes the entry and says so. Compiler warnings are stored with a result and shown again when it is restored.
+
+`kiln build --steps` shows `restored from the action cache` for a restored step, and `restored verified generator outputs` for a declared generator. Restored Kotlin classes come without the compiler's own incremental state, so the first edit in such a module compiles the whole module.
+
+## Commands
+
+```sh
+kiln cache status
+kiln cache status --json
+kiln cache gc --max-mb 2000
+kiln cache gc --max-bytes 2000000000 --json
+```
+
+`status` reports the entries and bytes for each kind of action, the limit and the server's host. It never contacts the server. `gc` removes leftovers of interrupted writes and files that no entry needs. It then removes the least recently used entries until the rest fits. `--max-mb` counts units of 1,048,576 bytes. Without a limit from a flag or from `KILN_CACHE_MAX_BYTES`, `gc` removes only leftovers. Both commands work outside a project.
+
+| Variable | Meaning |
+|---|---|
+| `KILN_CACHE` | `off` neither reads nor writes any action, here or on a server. Default `on` |
+| `KILN_CACHE_MAX_BYTES` | Trims the cache to this size after every build, and is the default limit of `gc`. No limit if unset |
+| `KILN_STORE` | The folder of the whole store. Default `~/.cache/kiln` |
+
+Without `KILN_CACHE_MAX_BYTES` the cache grows until somebody runs `gc`.
+
+## Layout
+
+```
+$KILN_STORE/actions/
+  ac/<2 digits>/<key>       a manifest: its own checksum, then kind, size, files with their SHA-256, warnings
+  cas/<2 digits>/<sha256>   the bytes of all files of a result, one after another
+  tmp/                      files being written
+  lock                      shared by builds, exclusive for gc
+```
+
+Files are written to `tmp/` and renamed, bytes before manifest. The modification time of both files is the time of the last use. It is safe to delete `actions/` while no build runs.
+
+Before a restore, Kiln checks the manifest's checksum and key, the checksum of the bytes, and size and SHA-256 of every file. Paths that leave the step's folder are refused. If anything does not match, Kiln removes the entry, says so and runs the step.
+
+## Share it through a server
+
+```sh
+export KILN_REMOTE_CACHE_URL=https://cache.example.com/kiln
+export KILN_REMOTE_CACHE_TOKEN=...
+export KILN_REMOTE_CACHE_WRITE=1   # only on trusted machines
+```
+
+| Variable | Meaning |
+|---|---|
+| `KILN_REMOTE_CACHE_URL` | `https` address. `http` is accepted only for `localhost`, `127.0.0.1` and `[::1]`. A login, query or fragment in it is an error |
+| `KILN_REMOTE_CACHE_TOKEN` | Sent as `Authorization: Bearer` |
+| `KILN_REMOTE_CACHE_USER`, `KILN_REMOTE_CACHE_PASSWORD` | Sent as basic authentication, instead of a token |
+| `KILN_REMOTE_CACHE_WRITE` | `1` also uploads. Default: read only |
+
+The server needs `GET` and `PUT` for `ac/<key>` and `cas/<sha256>` below the address and answers 404 for what it does not have. These are the simple HTTP paths of Bazel's remote cache. The manifest is Kiln's own, not an REAPI `ActionResult`, so a server that validates `ac/` must have that turned off. The REAPI gRPC protocol and remote execution are not supported.
+
+Kiln looks here first, then on the server, and keeps what it downloads. Uploads happen after the steps and contain only what this build executed itself. Existing local entries are not uploaded later. Eviction on the server is the server's job.
+
+**A server problem does not fail a build.** A timeout, a refused login, a redirect or an unexpected status gives one warning, and the rest of the build works without the server. Damaged data is refused and the step runs. Kiln waits up to 5 seconds for a connection, 10 for an answer and 120 for the content. A setting that is wrong, such as an address without `https`, is an error, so that nobody works without the cache unknowingly.
+
+**`--offline` never contacts the server**, neither to read nor to write. The local cache still works.
+
+## Security
+
+- **Only let trusted machines write.** The checksums find damage. They do not prove who made a result: whoever can write to the store or the server can put code into an app. Give pull requests from others read access at most.
+- **A result can contain private code.** Class files, resources and compiler warnings are stored and uploaded in plain form. Protect the server like the source code. Signing keys, APKs and finished packages are never stored.
+- **Credentials** are read from the environment only. Kiln removes them from it before it starts anything, so compilers, tools and build files do not get them. Only Kiln's own server process does. Messages contain neither credentials nor the address, and never quote the remote server's answer.
+- **Redirects are never followed**, with or without a login. Loopback addresses are used without a proxy.
+
+## Limits
+
+- Another version of Kiln, another JDK, operating system or processor finds nothing. Machines that share a server need the same `kiln` binary.
+- A result larger than 512 MiB is not kept.
+- An entry evicted by one build is simply made again by the next.
+- What the cache saves depends on the project and the network. There are no measurements yet.
+
+## Tests
+
+From the repository, with `kiln`, a JDK, the Android SDK, Clang with wasm32 support and Rust on hand:
+
+```sh
+python3 engine/tests/action_cache.py
+python3 engine/tests/action_cache.py remote damage
+```
+
+[The fixture](tests/action_cache.py) builds in two checkouts and compares every output and the signed APK with a build without the cache. It damages entries, evicts them, edits and undoes sources, and runs against a local server that demands a login, redirects, fails or sends damaged data. Other fixtures that compare with a clean build set `KILN_CACHE=off`, so that the clean build is one. Set `KILN_CACHE=on` to run them with the cache.

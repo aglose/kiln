@@ -41,6 +41,8 @@ Set `KILN_STORE` to a dedicated absolute path on the runner. The [Linux binary j
 - Only share stores produced by trusted jobs. A store can contain executable code, proprietary dependencies or derived files. Use an isolated private cache when these cannot be read by everyone with access to the workflow. Do not share credentials, signing keys, Gradle state, the entire home directory or project-local `.kiln` outputs.
 - The [scale workflow](../.github/workflows/engine-scale.yml) checks a cold build independently. It transfers an allowlist of files from the same workflow run, verifies the archive digest, then regenerates sources in a new workspace. It compares unsigned APKs to avoid depending on machine-specific signing keys.
 
+The store also holds the [action cache](CACHE.md). Set `KILN_CACHE_MAX_BYTES` so that a saved store does not grow with every run. Jobs can share single steps through `KILN_REMOTE_CACHE_URL` instead of a whole store. Set `KILN_REMOTE_CACHE_WRITE=1` only in trusted jobs, never for pull requests from forks.
+
 ## Reproduce the regression checks
 
 From this repository, with the engine on `PATH` and a JDK and Android SDK installed, run the following. The scale test creates a temporary project for each invocation. Choose an empty transfer directory.
