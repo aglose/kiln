@@ -52,10 +52,22 @@ fn distribution(version: &str) -> Res<PathBuf> {
 }
 
 fn digest(paths: &[PathBuf]) -> Res<String> {
+    fingerprint(paths, files::sha256)
+}
+
+// Re-enumerate the distribution so added and removed files always count.
+// Cache only toolchain hashes, never the project inputs or produced KLIBs.
+// A cold launcher and the server use the very same digest algorithm.
+fn tool_digest(paths: &[PathBuf]) -> Res<String> {
+    thread_local! { static TOOLS: files::Hashes = files::Hashes::default(); }
+    TOOLS.with(|hashes| fingerprint(paths, |file| Ok(hashes.of(file)?.to_hex().to_string())))
+}
+
+fn fingerprint(paths: &[PathBuf], content: impl Fn(&Path) -> Res<String>) -> Res<String> {
     let mut parts = vec![];
     for p in paths {
         for f in if p.is_dir() { files::list_all(p) } else { vec![p.clone()] } {
-            parts.extend([s(&f), files::sha256(&f)?]);
+            parts.extend([s(&f), content(&f)?]);
         }
     }
     Ok(hash(parts))
@@ -76,6 +88,29 @@ struct Native<'a> {
 
 fn section(k: &Kmp, test: bool) -> String {
     lock::key("klib", &format!("{}{}", k.project, if test { "@test" } else { "" }), k.target)
+}
+
+// These options affect the linked runtime. Limit the property lookup to
+// supported names. konanc only warns and falls back for unknown values.
+fn binary_options(outside: &kiln_xdl::outside::Outside) -> Res<Vec<String>> {
+    use kiln_xdl::outside::{Source, SourceKind};
+    let mut args = Vec::new();
+    for key in ["gc", "smallBinary"] {
+        let name = format!("kotlin.native.binary.{key}");
+        let value = outside.look_up(&Source {
+            kind: SourceKind::Property, name: name.clone(),
+            otherwise: Some(String::new()), at: "gradle.properties".into(),
+        })?;
+        match (key, value.as_str()) {
+            (_, "") => continue,
+            ("smallBinary", "true" | "false") |
+            ("gc", "cms" | "pmcs" | "stwms" | "noop" | "concurrent_mark_and_sweep"
+                | "parallel_mark_concurrent_sweep" | "stop_the_world_mark_and_sweep") => {}
+            _ => return Err(format!("unsupported {name} in gradle.properties")),
+        }
+        args.push(format!("-Xbinary={key}={value}"));
+    }
+    Ok(args)
 }
 
 impl<'a> Native<'a> {
@@ -167,6 +202,9 @@ impl<'a> Native<'a> {
         for l in &inputs {
             args.extend(["-l".into(), s(l)]);
         }
+        if kind != "library" {
+            args.extend(binary_options(&self.p.outside)?);
+        }
         if kind != "framework" {
             let name = m
                 .kotlin
@@ -249,7 +287,7 @@ impl<'a> Native<'a> {
                 );
                 for dir in dirs {
                     for f in files::list(&dir, &|n| n.ends_with(".kt")) {
-                        if set.starts_with("common") {
+                        if matches!(set.as_str(), "commonMain" | "commonTest") {
                             common.push(s(&f));
                         }
                         fragments.push(format!("{set}:{}", f.display()));
@@ -272,7 +310,7 @@ impl<'a> Native<'a> {
             // an intermediate set to provide an actual or introduce an expect.
             args.push(format!("-Xfragments={}", sets.join(",")));
             args.push(format!("-Xfragment-sources={}", fragments.join(",")));
-            let edges = sets.windows(2).map(|w| format!("{}:{}", w[1], w[0])).collect::<Vec<_>>();
+            let edges = k.refines(test);
             args.push(format!("-Xfragment-refines={}", edges.join(",")));
             args.extend(sources.iter().map(|p| s(p)));
             inputs.extend(sources);
@@ -291,19 +329,30 @@ impl<'a> Native<'a> {
         files::remove(file)?;
         fs::create_dir_all(file.parent().unwrap()).map_err(files::err(file))?;
         let start = Instant::now();
-        let r = Command::new(&self.bin)
-            .current_dir(&self.p.root)
-            .args(&args)
-            .output()
-            .map_err(files::err(&self.bin))?;
-        if !r.status.success() || !file.exists() {
-            return Err(format!(
-                "{step} failed ({}):\n{}{}",
-                r.status,
-                String::from_utf8_lossy(&r.stdout),
-                String::from_utf8_lossy(&r.stderr)
-            ));
+        let warm = if kind == "library" && m.features.compiler_plugins.is_empty()
+            && !m.kotlin.arguments.iter().any(|a| a.starts_with("-Xplugin")) {
+            crate::konan_worker::compile(&self.p.root, &self.bin, &self.p.kotlin_version, &self.tool, &args)
+        } else {
+            None
+        };
+        if let Some(result) = warm {
+            result.map_err(|e| format!("{step} failed:\n{e}"))?;
+        } else {
+            let r = Command::new(&self.bin)
+                .current_dir(&self.p.root)
+                .args(&args)
+                .output()
+                .map_err(files::err(&self.bin))?;
+            if !r.status.success() {
+                return Err(format!(
+                    "{step} failed ({}):\n{}{}",
+                    r.status,
+                    String::from_utf8_lossy(&r.stdout),
+                    String::from_utf8_lossy(&r.stderr)
+                ));
+            }
         }
+        if !file.exists() { return Err(format!("{step} did not produce {}", file.display())); }
         if hash([self.tool.clone(), hash(&args), digest(&inputs)?]) != key {
             return Err(format!("{step}: inputs changed during compilation, build again"));
         }
@@ -315,6 +364,32 @@ impl<'a> Native<'a> {
 }
 
 pub fn run(root: &Path, mut p: Project, paths: &[String], want: Option<&test::Want>, how: &How, out: &Out) -> Res {
+    let l = crate::locked_targets(root, &mut p, &[], how, out)?;
+    let result = execute(root, &p, &l, paths, want, how, out)?;
+    if how.json && want.is_none() { out('o', &result.to_string()); }
+    Ok(())
+}
+
+pub fn build_native(root: &Path, p: &Project, l: &Lock, paths: &[String], how: &How, out: &Out) -> Res<Vec<Value>> {
+    paths.iter().map(|path| execute(root, p, l, std::slice::from_ref(path), None, how, out)).collect()
+}
+
+pub fn combine(result: &mut Value, reports: Vec<Value>, start: Instant) {
+    for mut report in reports {
+        let target = report["target"].take();
+        for key in ["artifacts", "steps", "warnings"] {
+            let list = result[key].as_array_mut().unwrap();
+            for mut item in report[key].as_array_mut().unwrap().drain(..) {
+                if key == "artifacts" { item["target"] = target.clone(); }
+                if key != "warnings" || !list.contains(&item) { list.push(item); }
+            }
+        }
+        result["planned"] = json!(result["planned"].as_u64().unwrap() + report["planned"].as_u64().unwrap());
+    }
+    result["seconds"] = json!(start.elapsed().as_secs_f32());
+}
+
+fn execute(root: &Path, p: &Project, l: &Lock, paths: &[String], want: Option<&test::Want>, how: &How, out: &Out) -> Res<Value> {
     let start = Instant::now();
     let first = p.module(&paths[0]).unwrap().kotlin.kmp.as_ref().unwrap().clone();
     let target = first.konan.unwrap();
@@ -331,7 +406,7 @@ pub fn run(root: &Path, mut p: Project, paths: &[String], want: Option<&test::Wa
     }
     let home = distribution(&p.kotlin_version)?;
     let bin = home.join("bin/konanc");
-    let tool = digest(&[
+    let tool = tool_digest(&[
         bin.clone(),
         home.join("bin/run_konan"),
         home.join("konan/lib"),
@@ -339,11 +414,10 @@ pub fn run(root: &Path, mut p: Project, paths: &[String], want: Option<&test::Wa
         home.join("klib/common/stdlib"),
         home.join("klib/platform").join(target),
     ])?;
-    let l = crate::locked_targets(root, &mut p, &[], how, out)?;
-    let warnings = crate::moving::warnings(&p, &l, p.default_variant.as_deref().unwrap_or(""))?;
+    let warnings = crate::moving::warnings(p, l, p.default_variant.as_deref().unwrap_or(""))?;
     let mut n = Native {
-        p: &p,
-        l: &l,
+        p,
+        l,
         store: Store::open(),
         bin,
         tool,
@@ -393,7 +467,7 @@ pub fn run(root: &Path, mut p: Project, paths: &[String], want: Option<&test::Wa
             let mut result =
                 json!({"ok":true,"module":k.project,"klib":lib,"artifact":lib,"target":k.target,"warnings":warnings});
             let mut artifacts = vec![json!({"kind":"klib","module":k.project,"file":lib})];
-            if how.framework || k.framework.is_some() {
+            if !how.klib && (how.framework || k.framework.is_some()) {
                 let (name, static_link) = k.framework.clone().unwrap_or_else(|| ("Shared".into(), false));
                 let file = n.dir(k).join(format!("{name}.framework"));
                 let mut args = vec![format!("-Xinclude={}", lib.display())];
@@ -410,7 +484,7 @@ pub fn run(root: &Path, mut p: Project, paths: &[String], want: Option<&test::Wa
             result["planned"] = json!(n.planned);
             result["seconds"] = json!(start.elapsed().as_secs_f32());
             if how.json {
-                out('o', &result.to_string());
+                return Ok(result);
             } else {
                 for note in &warnings {
                     out('o', note);
@@ -440,7 +514,7 @@ pub fn run(root: &Path, mut p: Project, paths: &[String], want: Option<&test::Wa
             return Err(String::new());
         }
     }
-    Ok(())
+    Ok(Value::Null)
 }
 
 fn counts(text: &str) -> Res<(usize, usize, usize)> {
@@ -471,6 +545,20 @@ fn counts(text: &str) -> Res<(usize, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_binary_options_are_validated_and_scoped() {
+        use kiln_xdl::outside::Outside;
+        assert!(binary_options(&Outside::default()).unwrap().is_empty());
+        let opts = |gc: &str, small: &str| binary_options(&Outside::from_maps(Default::default(), [
+            ("kotlin.native.binary.gc".into(), gc.into()),
+            ("kotlin.native.binary.smallBinary".into(), small.into()),
+            ("kotlin.native.binary.other".into(), "unrelated".into()),
+        ].into()));
+        assert_eq!(opts("cms", "true").unwrap(), ["-Xbinary=gc=cms", "-Xbinary=smallBinary=true"]);
+        assert!(opts("unknown", "true").is_err());
+        assert!(opts("pmcs", "yes").is_err());
+    }
 
     #[test]
     fn native_counts_require_a_complete_summary_and_ignore_repeated_names() {

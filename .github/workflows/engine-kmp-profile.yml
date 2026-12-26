@@ -1,0 +1,41 @@
+name: KotlinConf shared library comparison
+on:
+  workflow_dispatch:
+permissions: { contents: read }
+
+jobs:
+  compare:
+    name: Check JVM, Android and iOS Simulator outputs and record warm times
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v6
+        with:
+          repository: JetBrains/kotlinconf-app
+          ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
+          path: kotlinconf
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: android-actions/setup-android@v3
+      - name: Prepare Android and Kotlin/Native
+        run: |
+          sdkmanager 'platforms;android-37.2' 'build-tools;36.0.0'
+          curl -fsSL --retry 3 -o native.tar.gz https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-native-prebuilt/2.5.0/kotlin-native-prebuilt-2.5.0-macos-aarch64.tar.gz
+          echo '70c5e9fd067b3f687ab9f176842b353972cbd675945cf2ed4a1f298c21112d19  native.tar.gz' | shasum -a 256 -c -
+          mkdir -p "$HOME/.konan"
+          tar -xzf native.tar.gz -C "$HOME/.konan"
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+      - name: Verify compiler reuse and compare matching products
+        run: |
+          export KILN="$PWD/engine/target/release/kiln"
+          python3 -u engine/tests/konan_worker.py --version 2.5.0
+          python3 -u engine/tests/kotlinconf_core.py kotlinconf --rounds 5 --out kotlinconf-core-kiln-first.json
+          python3 -u engine/tests/kotlinconf_core.py kotlinconf --rounds 5 --gradle-first --offline --out kotlinconf-core-gradle-first.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: kotlinconf-core
+          path: kotlinconf-core-*.json
+          if-no-files-found: error

@@ -179,21 +179,88 @@ pub struct Kmp {
     pub target: &'static str,
     pub konan: Option<&'static str>,
     pub framework: Option<(String, bool)>,
+    hierarchy: [KmpHierarchy; 2],
+}
+
+/// The graph is scoped to one compilation. Siblings may share ancestors,
+/// but neither can see the other's declarations until a child joins them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KmpHierarchy {
+    pub sets: Vec<String>,
+    pub edges: Vec<String>,
 }
 
 impl Kmp {
     pub fn sets(&self, test: bool) -> Vec<String> {
+        self.hierarchy[test as usize].sets.clone()
+    }
+
+    pub fn refines(&self, test: bool) -> Vec<String> {
+        self.hierarchy[test as usize].edges.clone()
+    }
+
+    /// Defaults apply to a source set only when dependsOn is omitted.
+    pub fn standard(target: &str, test: bool) -> Vec<String> {
         let mut names = vec!["common"];
-        if self.konan.is_some() {
+        if !matches!(target, "jvm" | "android") {
             names.push("native");
-            if self.target != "linuxX64" { names.push("apple"); }
-            if self.target.starts_with("ios") { names.push("ios"); }
-            if self.target.starts_with("macos") { names.push("macos"); }
+            if target != "linuxX64" { names.push("apple"); }
+            if target.starts_with("ios") { names.push("ios"); }
+            if target.starts_with("macos") { names.push("macos"); }
         }
-        names.push(self.target);
+        names.push(target);
         names.into_iter().map(|n| format!("{n}{}", match (test,n) {
             (true,"android") => "UnitTest", (true,_) => "Test", _ => "Main",
         })).collect()
+    }
+
+    pub fn standard_set(name: &str) -> bool {
+        let schema = Schema::kiln();
+        schema.scopes[schema.scope("KmpSets").unwrap()].props.iter().any(|p| &*p.name == name)
+    }
+
+    pub fn resolve(target: &str, test: bool, overrides: &BTreeMap<String, Vec<String>>) -> Result<KmpHierarchy, String> {
+        let defaults = Self::standard(target, test);
+        let common = &defaults[0];
+        let mut graph = KmpHierarchy::default();
+        let mut path = std::collections::BTreeSet::new();
+        let mut pending = vec![(defaults.last().unwrap(), false)];
+        while let Some((name, visited)) = pending.pop() {
+            if visited {
+                path.remove(name);
+                graph.sets.push(name.clone());
+                continue;
+            }
+            if graph.sets.contains(name) { continue; }
+            if !path.insert(name) { return Err(format!("cycle in KMP dependsOn at {name}")); }
+            if !name.ends_with(if test { "Test" } else { "Main" }) {
+                return Err(format!("KMP source set {name} has the wrong source scope for {target}"));
+            }
+            let pos = defaults.iter().position(|s| s == name);
+            if pos.is_none() && Self::standard_set(name) {
+                return Err(format!("KMP source set {name} is unavailable for {target}"));
+            }
+            let parents = match overrides.get(name) {
+                Some(parents) => parents.as_slice(),
+                None => match pos {
+                    Some(0) => &[],
+                    Some(i) => &defaults[i-1..i],
+                    None => return Err(format!("unknown KMP source set {name}")),
+                },
+            };
+            if parents.is_empty() != (name == common) {
+                return Err(format!("only {common} may have no parents in {target}"));
+            }
+            pending.push((name, true));
+            for parent in parents.iter().rev() {
+                let edge = format!("{name}:{parent}");
+                if graph.edges.contains(&edge) { return Err(format!("duplicate KMP dependsOn edge {edge}")); }
+                graph.edges.push(edge);
+                pending.push((parent, false));
+            }
+        }
+        graph.edges.sort();
+        Ok(graph)
     }
 }
 
@@ -290,6 +357,7 @@ pub struct ManagedDevice {
 pub struct Android {
     pub namespace: String,
     pub compile_sdk: i64,
+    pub compile_sdk_minor: Option<i64>,
     pub min_sdk: i64,
     pub target_sdk: Option<i64>,
     pub desugaring: Option<Library>,
@@ -648,13 +716,13 @@ pub struct SqlDelight {
 
 /// Only versions with a matching set of tools and pinned AAPT2 binaries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AndroidPlugin { #[default] V9_3_2, V9_5_3 }
+pub enum AndroidPlugin { #[default] V9_3_2, V9_3_3, V9_5_3 }
 impl AndroidPlugin {
     pub fn parse(version: &str) -> Option<Self> {
-        [Self::V9_3_2, Self::V9_5_3].into_iter().find(|p| p.version() == version)
+        [Self::V9_3_2, Self::V9_3_3, Self::V9_5_3].into_iter().find(|p| p.version() == version)
     }
     pub const fn version(self) -> &'static str {
-        match self { Self::V9_3_2 => "9.3.2", Self::V9_5_3 => "9.5.3" }
+        match self { Self::V9_3_2 => "9.3.2", Self::V9_3_3 => "9.3.3", Self::V9_5_3 => "9.5.3" }
     }
 }
 pub const ANDROID_PLUGIN: &str = AndroidPlugin::V9_3_2.version();
@@ -946,6 +1014,13 @@ impl Module {
 }
 
 impl Android {
+    pub fn platform(&self) -> String {
+        match self.compile_sdk_minor {
+            Some(n) => format!("{}.{n}", self.compile_sdk),
+            None => self.compile_sdk.to_string(),
+        }
+    }
+
     pub fn variants(&self) -> Vec<Variant> {
         let mut all: Vec<Vec<String>> = vec![vec![]];
         for d in self.dimensions() {
@@ -1323,7 +1398,7 @@ impl<'a> Evaluated<'a> {
                 let version = b.version(t, "androidPlugin")?;
                 let plugin = AndroidPlugin::parse(&version);
                 if plugin.is_none() {
-                    b.error(b.get(t, "androidPlugin")?.at, format!("unsupported Android plugin {version}"), "use 9.3.2 or 9.5.3");
+                    b.error(b.get(t, "androidPlugin")?.at, format!("unsupported Android plugin {version}"), "use 9.3.2, 9.3.3 or 9.5.3");
                 }
                 plugin
             }).unwrap_or_default(),
@@ -1341,6 +1416,25 @@ impl<'a> Evaluated<'a> {
             let mut targets = vec![];
             if &*self.s.scopes[rec.scope].block == "kmpLibrary" {
                 let r = See(rec);
+                let mut overrides = BTreeMap::new();
+                let mut active = std::collections::BTreeSet::new();
+                for prop in &self.s.scopes[self.s.scope("KmpSets").unwrap()].props {
+                    for parent in [Some(r), b.rec(r, "sourceSets")].into_iter().flatten() {
+                        let Some(set) = b.rec(parent, &prop.name) else { continue };
+                        if b.get(set,"dependsOn").is_some() && overrides.insert(prop.name.to_string(), b.texts(set, "dependsOn")).is_some() {
+                            b.error(set.0.at, format!("duplicate dependsOn declaration for {}", prop.name), "declare its parents once");
+                        }
+                    }
+                }
+                for (name, item) in b.map(r, "customSourceSets") {
+                    let Val::Rec(set) = &item.val else { continue };
+                    if Kmp::standard_set(&name) || !(name.ends_with("Main") || name.ends_with("Test"))
+                        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') || name.as_bytes()[0].is_ascii_digit() {
+                        b.error(item.at, format!("invalid custom KMP source set {name}"), "use a new identifier ending in Main or Test");
+                        continue;
+                    }
+                    overrides.insert(name, b.texts(See(set), "dependsOn"));
+                }
                 for (target, konan) in [("android", None), ("jvm", None), ("macosArm64", Some("macos_arm64")),
                     ("iosSimulatorArm64", Some("ios_simulator_arm64")), ("iosArm64", Some("ios_arm64")), ("linuxX64", Some("linux_x64"))] {
                     let direct = b.rec(r, target);
@@ -1358,7 +1452,14 @@ impl<'a> Evaluated<'a> {
                             (name, b.flag(f, "isStatic"))
                         })
                     } else { None };
-                    targets.push(Some((Kmp { project: m.path.clone(), target, konan, framework }, cfg)));
+                    let hierarchy = [false, true].map(|test| match Kmp::resolve(target, test, &overrides) {
+                        Ok(graph) => { active.extend(graph.sets.iter().cloned()); graph }
+                        Err(message) => { b.error(cfg.0.at, message, "check source set dependsOn entries"); KmpHierarchy::default() }
+                    });
+                    targets.push(Some((Kmp { project: m.path.clone(), target, konan, framework, hierarchy }, cfg)));
+                }
+                for name in overrides.keys().filter(|n| !active.contains(*n)) {
+                    b.error(rec.at, format!("unused KMP source set {name}"), "connect the set to a declared target with dependsOn");
                 }
                 if targets.is_empty() { b.error(rec.at, "kmpLibrary needs a target", "declare jvm {}, android { ... } or a native target"); }
             } else { targets.push(None); }
@@ -1802,6 +1903,10 @@ impl<'e, 'a> Build<'e, 'a> {
 
     fn dependencies(&mut self, r: See<'e, 'a>, prop: &str, scope: Scope, only: Option<&str>, via: Option<&'static str>, out: &mut Vec<Dependency>) {
         let Some(d) = self.rec(r, prop) else { return };
+        self.buckets(d, scope, only, via, out);
+    }
+
+    fn buckets(&mut self, d: See<'e, 'a>, scope: Scope, only: Option<&str>, via: Option<&'static str>, out: &mut Vec<Dependency>) {
         for (name, bucket) in BUCKETS {
             for i in self.items(d, name) {
                 if bucket == Bucket::Kapt && matches!(scope, Scope::Device | Scope::Fixtures) {
@@ -1938,6 +2043,15 @@ impl<'e, 'a> Build<'e, 'a> {
         if let Some((k,_)) = &target {
             for (test, scope) in [(false, Scope::Main), (true, Scope::Unit)] {
                 for name in k.sets(test) {
+                    if !Kmp::standard_set(&name) {
+                        if let Some((_, item)) = self.map(r, "customSourceSets").find(|(n,_)| n == &name) {
+                            if let Val::Rec(set) = &item.val {
+                                self.buckets(See(set), scope, None, None, &mut deps);
+                                self.dependencies(See(set), "dependencies", scope, None, None, &mut deps);
+                            }
+                        }
+                        continue;
+                    }
                     for parent in [Some(r), self.rec(r, "sourceSets")].into_iter().flatten() {
                         self.dependencies(parent, &name, scope, None, None, &mut deps);
                         if let Some(set) = self.rec(parent, &name) {
@@ -2395,7 +2509,12 @@ impl<'e, 'a> Build<'e, 'a> {
     }
 
     fn android(&mut self, r: See<'e, 'a>, kind: ModuleKind, path: &str, project_name: &str, deps: &mut Vec<Dependency>) -> Android {
+        let minor = self.int(r, "compileSdkMinor");
+        if minor.is_some_and(|n| n < 0) {
+            self.error(self.get(r, "compileSdkMinor").unwrap().at, "compileSdkMinor must be nonnegative", "");
+        }
         let mut a = Android {
+            compile_sdk_minor: minor.filter(|n| *n > 0),
             namespace: self.text(r, "namespace").unwrap_or_default(),
             compile_sdk: self.int(r, "compileSdk").unwrap_or_default(),
             min_sdk: self.int(r, "minSdk").unwrap_or_default(),
@@ -2991,6 +3110,59 @@ mod tests {
         assert!(sees(ios, "common") && sees(ios, "apple") && !sees(ios, "test"));
         assert!(!sees(p.module(":shared@linuxX64").unwrap(), "apple"));
         assert!(sees(p.module(":shared").unwrap(), "test"));
+    }
+
+    fn shared_project(extra: &str) -> Result<Project, String> {
+        let sources = Sources::parse(Path::new("."), r#"project { name "demo", tools { kotlin "2.4.21" } }"#.into(), None, vec![
+            ("shared".into(), format!("kmpLibrary {{ jvm {{}}, iosArm64 {{}}, {extra} }}"))
+        ]).unwrap();
+        Evaluated::new(&sources).project().map_err(|e| e.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))
+    }
+
+    #[test]
+    fn custom_kmp_hierarchies_preserve_diamonds_and_scope_dependencies() {
+        let p = shared_project(r#"
+            customSourceSets [
+              nonAndroidMain: { dependsOn ["commonMain"], api ["g:other:1"] },
+              nonWebMain: { dependsOn ["commonMain"], dependencies { implementation ["g:shared:1"] } },
+              nonWebTest: { dependsOn ["commonTest"], implementation ["g:testing:1"] },
+            ]
+            sourceSets {
+              jvmMain { dependsOn ["nonAndroidMain", "nonWebMain"] }
+              jvmTest { dependsOn ["nonWebTest"] }
+              iosMain { dependsOn ["appleMain", "nonWebMain"] }
+            }
+        "#).unwrap();
+        let jvm = p.module(":shared").unwrap();
+        let ios = p.module(":shared@iosArm64").unwrap();
+        let k = jvm.kotlin.kmp.as_ref().unwrap();
+        assert_eq!(k.sets(false), ["commonMain", "nonAndroidMain", "nonWebMain", "jvmMain"]);
+        assert_eq!(k.refines(false), ["jvmMain:nonAndroidMain", "jvmMain:nonWebMain", "nonAndroidMain:commonMain", "nonWebMain:commonMain"]);
+        assert_eq!(k.sets(true), ["commonTest", "nonWebTest", "jvmTest"]);
+        assert_eq!(ios.kotlin.kmp.as_ref().unwrap().sets(false), ["commonMain", "nativeMain", "appleMain", "nonWebMain", "iosMain", "iosArm64Main"]);
+        let sees = |m: &Module, name: &str, scope| m.dependencies.iter().any(|d| d.scope == scope && matches!(&d.on, On::Library(l) if l.name == name));
+        assert!(sees(jvm, "other", Scope::Main) && !sees(ios, "other", Scope::Main));
+        assert!(sees(jvm, "shared", Scope::Main) && sees(ios, "shared", Scope::Main));
+        assert!(sees(jvm, "testing", Scope::Unit) && !sees(jvm, "testing", Scope::Main));
+        assert!(!sees(ios, "testing", Scope::Unit));
+    }
+
+    #[test]
+    fn bad_kmp_source_set_edges_are_rejected() {
+        for (settings, reason) in [
+            (r#"jvmMain { dependsOn ["missingMain"] }"#, "unknown KMP source set"),
+            (r#"jvmMain { dependsOn ["iosMain"] }"#, "unavailable for jvm"),
+            (r#"jvmMain { dependsOn ["commonTest"] }"#, "wrong source scope"),
+            (r#"jvmMain { dependsOn ["commonMain", "commonMain"] }"#, "duplicate KMP dependsOn"),
+            (r#"customSourceSets [extraMain: { dependsOn ["commonMain"] }]"#, "unused KMP"),
+            (r#"customSourceSets ["../badMain": { dependsOn ["commonMain"] }]"#, "invalid custom KMP"),
+            (r#"customSourceSets [jvmMain: { dependsOn ["commonMain"] }]"#, "invalid custom KMP"),
+            (r#"customSourceSets [extraMain: { dependsOn ["jvmMain"] }], jvmMain { dependsOn ["extraMain"] }"#, "cycle in KMP"),
+            (r#"customSourceSets [extraMain: {}], jvmMain { dependsOn ["extraMain"] }"#, "only commonMain"),
+        ] {
+            let message = shared_project(settings).unwrap_err();
+            assert!(message.contains(reason), "{settings}: {message}");
+        }
     }
 
     #[test]

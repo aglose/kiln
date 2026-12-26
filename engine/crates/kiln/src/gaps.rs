@@ -303,6 +303,10 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
 /// `user_home` is the Java `user.home` that Gradle reported. It may differ from `$HOME`.
 fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
     let model = &x["kmp"];
+    let parents = match kiln_xdl::convert::kmp_parents(model) {
+        Ok(p) => p,
+        Err(e) => { out.push(e); return; }
+    };
     out.extend(words(&model["gaps"]).into_iter().map(|g| format!("unsupported {g}")));
     let mut sets = BTreeSet::new();
     let mut names = BTreeSet::new();
@@ -312,9 +316,16 @@ fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
         names.insert(k.target);
         sets.extend(k.sets(false));
         sets.extend(k.sets(true));
+        for test in [false, true] {
+            match kiln_xdl::project::Kmp::resolve(k.target, test, &parents) {
+                Ok(h) if h.edges == k.refines(test) && h.sets == k.sets(test) => {}
+                Ok(_) => out.push(format!("KMP {} {} source set hierarchy differs", k.target, if test { "test" } else { "main" })),
+                Err(e) => out.push(e),
+            }
+        }
         if !cfg.is_object() { out.push(format!("Gradle has no KMP target {}",k.target)); continue; }
         if let Some(a) = &module.android {
-            if cfg["namespace"] != a.namespace || cfg["compileSdk"] != a.compile_sdk || cfg["minSdk"] != a.min_sdk {
+            if cfg["namespace"] != a.namespace || cfg["compileSdk"] != a.compile_sdk || cfg["compileSdkMinor"].as_i64().unwrap_or(0) != a.compile_sdk_minor.unwrap_or(0) || cfg["minSdk"] != a.min_sdk {
                 out.push("KMP Android namespace or SDK differs".into());
             }
         }
@@ -847,6 +858,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
                 check(&format!("lint {name}"), lint[name].as_bool().is_some_and(|x| x != value));
             }
         }
+        check("compileSdkMinor", a["compileSdkMinor"].as_i64().unwrap_or(0) != k.compile_sdk_minor.unwrap_or(0));
         check("compileSdk", a["compileSdk"].as_i64().is_some_and(|v| v != k.compile_sdk));
         if m.kind == ModuleKind::AndroidApplication {
             check("D8/R8 builder version", p.android_builder.as_deref().zip(x["agp"].as_str()).is_some_and(|(ours, theirs)| ours != theirs));

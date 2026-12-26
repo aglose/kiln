@@ -120,7 +120,7 @@ impl Engine {
     fn path_with_abi(&self, m: &Module, kind: &str, abi: bool) -> Res<Path_> {
         let mut c = Path_ { jars: vec![], libs: vec![], saw: vec![], key: String::new() }; let mut k = vec![];
         let own = |c: &mut Path_, m: &Module, parts: &[&str]| { for part in parts { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { let f = self.at(&m.path).join(part); c.jars.push(f); c.saw.push((id, v)); } } };
-        if let Some(a) = &m.android { let sdk = self.sdk(a.compile_sdk)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
+        if let Some(a) = &m.android { let sdk = self.sdk(a)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
         let custom = |c: &mut Path_, module: &Module| {
             for s in crate::steps::active(module).filter(|s| s.attach == "classes") {
                 own(c, module, &[&format!("steps/{}", s.name)]);
@@ -240,7 +240,7 @@ impl Engine {
         }
         let sdk_root = self.sdk_root()?;
         let aidl_bin = android(kiln_android::aidl::find_binary(&sdk_root, self.p.android_build_tools.as_deref(), a.compile_sdk))?;
-        let framework = self.sdk(a.compile_sdk)?.boot.parent().map(|d| d.join("framework.aidl")).filter(|f| f.is_file());
+        let framework = self.sdk(a)?.boot.parent().map(|d| d.join("framework.aidl")).filter(|f| f.is_file());
         // Include roots ordered highest precedence first: own strongest-to-weakest, then compile deps.
         let mut includes: Vec<PathBuf> = own_roots.iter().rev().cloned().collect();
         let mut k = vec![s(&aidl_bin), self.content(&aidl_bin)?];
@@ -423,14 +423,29 @@ impl Engine {
     }
 
     /// Both the stub and ordinary compilation need the same language, friends and plugins.
-    fn kotlin_args(&self, m: &Module, at: &Path, step: &str) -> Res<(Msg, String)> {
+    fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf]) -> Res<(Msg, String)> {
         let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
-        if m.kotlin.kmp.is_some() {
-            let common = self.sets(m).remove(0);
-            let files: Vec<_> = self.folders_in(m, "kotlin", vec![common]).iter()
+        if let Some(k) = &m.kotlin.kmp {
+            let sets = self.sets(m);
+            let files: Vec<_> = self.folders_in(m, "kotlin", vec![sets[0].clone()]).iter()
                 .flat_map(|d| list(d, &|n| n.ends_with(".kt"))).map(|p| s(&p)).collect();
             a.push("-Xmulti-platform".into());
             if !files.is_empty() { a.push(format!("-Xcommon-sources={}", files.join(","))); }
+            if sets.len() > 2 {
+                // A shared fragment may itself provide an actual or introduce
+                // an expect. Generated sources belong to the platform leaf.
+                let dirs: Vec<_> = sets.iter().flat_map(|name| {
+                    ["java", "kotlin"].into_iter().flat_map(|kind| self.folders_in(m, kind, vec![name.clone()]))
+                        .map(move |dir| (name, dir))
+                }).collect();
+                let fragments = sources.iter().filter(|f| f.extension().is_some_and(|e| e == "kt")).map(|file| {
+                    let set = dirs.iter().find(|(_, dir)| file.starts_with(dir)).map_or(sets.last().unwrap(), |(n,_)| *n);
+                    format!("{set}:{}", file.display())
+                }).collect::<Vec<_>>();
+                a.push(format!("-Xfragments={}", sets.join(",")));
+                a.push(format!("-Xfragment-sources={}", fragments.join(",")));
+                a.push(format!("-Xfragment-refines={}", k.refines(m.tests.is_some()).join(",")));
+            }
         }
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
         if m.android.is_some() { a.push("-no-jdk".into()); } else { a.extend(["-jdk-home".into(), s(&self.java)]); }
@@ -501,7 +516,7 @@ impl Engine {
         let src = self.before_kapt(m);
         let c = self.class_path(m, "compile")?;
         let (processors, sums) = self.processor_classpath(m, "kapt")?;
-        let (tools, compiler) = self.kotlin_args(m, &at, "kapt")?;
+        let (tools, compiler) = self.kotlin_args(m, &at, "kapt", &src)?;
         let mut q = tools.with("kapt-dir", s(&out)).with("correct-errors", options.correct_error_types.to_string());
         for f in self.tool("kapt")? { q = q.with("plugin", s(&f)); }
         for arg in self.java_args(m) {
@@ -602,7 +617,7 @@ impl Engine {
         }
         if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
-        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin")?;
+        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src)?;
         let key = hash([compiler, c.key.clone(), emit.to_string()]);
         let intact = !emit || self.ver(&abi_id).is_some_and(|v| {
             abi.is_file() && Path::new(&v.snap).is_file() && self.content(&abi).is_ok_and(|sum| sum == v.all)

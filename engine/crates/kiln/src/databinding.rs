@@ -146,7 +146,7 @@ impl Engine {
         if !self.libs(path, m).iter().any(|l| l.starts_with("androidx.databinding:databinding-compiler:")) {
             return Err(format!("{}: data binding needs androidx.databinding:databinding-compiler on the {path} path", m.path));
         }
-        let a = self.a(m)?; let api = self.sdk(a.compile_sdk)?.boot.with_file_name("data").join("api-versions.xml"); let (info, log) = (at.join("layouts/info"), at.join("binding-log"));
+        let a = self.a(m)?; let api = self.sdk(a)?.boot.with_file_name("data").join("api-versions.xml"); let (info, log) = (at.join("layouts/info"), at.join("binding-log"));
         let test = m.tests.is_some() || crate::instrument::target(m).is_some(); let app = m.kind == ModuleKind::AndroidApplication && !test;
         let mut arg = |k: &str, v: &str| p.args.push(format!("-Aandroid.databinding.{k}={v}")); let min = self.min_sdk(m).to_string();
         for (k, v) in [("incremental", "1"), ("artifactType", if app { "APPLICATION" } else { "LIBRARY" }), ("modulePackage", a.namespace.as_str()), ("minApi", &min), ("enableDebugLogs", "0"), ("printEncodedErrorLogs", "0"), ("isTestVariant", if test { "1" } else { "0" }), ("enableForTests", "0"), ("enableV2", "1")] { arg(k, v); }

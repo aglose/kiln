@@ -1,0 +1,119 @@
+"""Import a shared KotlinConf-style source graph and verify each target's inputs."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+from kmp import APPLE_NATIVE, KILN, VERSION, kiln, write
+
+
+def check(root):
+    gradle = os.environ.get("GRADLE") or next(
+        Path.home().glob(".gradle/wrapper/dists/gradle-9.9.4-bin/*/gradle-9.9.4/bin/gradle"), None)
+    assert gradle, "Set GRADLE to the Gradle 9.9.4 executable"
+    write(root, "gradlew", f'#!/bin/sh\nexec "{gradle}" "$@"\n').chmod(0o755)
+    write(root, "settings.gradle", """pluginManagement { repositories { mavenCentral(); google(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { mavenCentral(); google() } }
+rootProject.name = 'hierarchy'
+include ':shared'
+""")
+    write(root, "shared/build.gradle", """plugins {
+    id 'org.jetbrains.kotlin.multiplatform' version 'VERSION'
+    id 'com.android.kotlin.multiplatform.library' version '9.3.2'
+}
+kotlin {
+    jvm()
+    android { namespace = 'sample.shared'; compileSdk = 36; minSdk = 24 }
+    iosSimulatorArm64()
+    iosArm64()
+    applyDefaultHierarchyTemplate()
+    sourceSets {
+        def nonWeb = create('nonWebMain') {
+            dependsOn(commonMain)
+            dependencies { implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2' }
+        }
+        def nonAndroid = create('nonAndroidMain') { dependsOn(commonMain) }
+        jvmMain.dependsOn(nonWeb)
+        jvmMain.dependsOn(nonAndroid)
+        iosMain.dependsOn(nonWeb)
+        iosMain.dependsOn(nonAndroid)
+        androidMain.dependsOn(nonWeb)
+    }
+}
+""".replace("VERSION", VERSION))
+    def source(name, body):
+        return write(root, f"shared/src/{name}Main/kotlin/{name}.kt", "package sample\n" + body + "\n")
+
+    source("common", "class Common")
+    source("nonWeb", "expect fun target(): String\nfun job() = kotlinx.coroutines.Job().isActive")
+    extra = source("nonAndroid", 'fun other() = "one"')
+    source("jvm", 'actual fun target() = other()')
+    source("ios", 'actual fun target() = other()')
+    source("android", 'actual fun target() = "android"')
+    subprocess.run(["./gradlew", ":shared:jvmJar", "--no-configuration-cache", "-q"], cwd=root, check=True)
+    result = kiln(root, "import")
+    assert not result["gaps"], result
+    config = root / "shared/kiln.xdl"
+    text = config.read_text()
+    assert 'customSourceSets' in text and 'nonAndroidMain' in text and 'nonWebMain' in text, text
+    model = root / ".kiln/gradle.json"
+    kiln(root, "check", "--model", str(model))
+
+    def build(target, offline=False):
+        return kiln(root, "build", ":shared", "--target", target, "--locked", *(["--offline"] if offline else []))
+
+    def hashes(offline=False):
+        jars = {}
+        for target, product in [("android", "aar"), ("jvm", "jar")]:
+            output = Path(build(target, offline)[product])
+            with ZipFile(output) as package:
+                if target == "android":
+                    with ZipFile(io.BytesIO(package.read("classes.jar"))) as classes:
+                        members = classes.namelist()
+                else:
+                    members = package.namelist()
+            assert "sample/NonWebKt.class" in members, members
+            assert ("sample/NonAndroidKt.class" in members) == (target == "jvm"), members
+            jars[target] = hashlib.sha256(output.read_bytes()).hexdigest()
+        if APPLE_NATIVE:
+            file = Path(build("iosSimulatorArm64", offline)["klib"])
+            jars["ios"] = hashlib.sha256(file.read_bytes()).hexdigest()
+        return jars
+
+    before = hashes()
+    original = extra.read_text()
+    extra.write_text(original.replace("one", "two"))
+    assert not build("android", True)["steps"]
+    edited = hashes(True)
+    assert edited["android"] == before["android"] and edited["jvm"] != before["jvm"]
+    if APPLE_NATIVE:
+        assert edited["ios"] != before["ios"]
+    subprocess.run([KILN, "stop"], cwd=root, check=True)
+    for target in ["main", "debug"] + (["iosSimulatorArm64"] if APPLE_NATIVE else []):
+        shutil.rmtree(root / ".kiln" / target)
+    assert hashes(True) == edited
+    extra.write_text(original)
+    assert hashes(True) == before
+    data = json.loads(model.read_text())
+    shared = next(m for m in data["modules"] if m["path"] == ":shared")
+    shared["kmp"]["sourceSets"]["jvmMain"]["dependsOn"].remove("nonAndroidMain")
+    changed = write(root, "changed.json", json.dumps(data))
+    error = kiln(root, "check", "--model", str(changed), ok=False)
+    assert "jvm main source set hierarchy differs" in str(error), error
+    print("KMP custom hierarchy import, target isolation, edit, clean, undo and drift checks passed.")
+
+
+if __name__ == "__main__":
+    os.environ["KILN_CACHE"] = "off"
+    os.environ.pop("KILN_OUT", None)
+    with TemporaryDirectory(prefix="kiln-hierarchy-") as tmp:
+        root = Path(tmp).resolve()
+        try:
+            check(root)
+        finally:
+            subprocess.run([KILN, "stop"], cwd=root)

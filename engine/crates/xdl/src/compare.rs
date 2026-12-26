@@ -284,6 +284,7 @@ impl Compare<'_> {
     fn android(&mut self, g: &Json, a: &Android) {
         self.line("namespace", shown(&g["namespace"]), Some(a.namespace.clone()), "");
         self.line("compileSdk", shown(&g["compileSdk"]), Some(a.compile_sdk.to_string()), "");
+        self.line("compileSdkMinor", g["compileSdkMinor"].as_i64().filter(|n| *n != 0).map(|n| n.to_string()), a.compile_sdk_minor.map(|n| n.to_string()), "");
         self.line("minSdk", shown(&g["minSdk"]), Some(a.min_sdk.to_string()), "");
         self.line("targetSdk", shown(&g["targetSdk"]), a.target_sdk.map(|n| n.to_string()), "");
         self.line("applicationId", shown(&g["applicationId"]), a.application_id.clone(), "");

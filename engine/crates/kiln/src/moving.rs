@@ -313,6 +313,18 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
     if gradle == "unknown" { return gradle.into(); }
     let mut parts = vec![gradle.to_string()];
     for m in p.modules.iter().filter(|m| !m.is_synthetic() && crate::instrument::target(m).is_none()) {
+        if let Some(a) = m.android.as_ref().filter(|a| a.compile_sdk_minor.is_some()) {
+            parts.push(serde_json::json!(["platform", m.path, a.platform()]).to_string());
+        }
+        if let Some(k) = &m.kotlin.kmp {
+            for test in [false, true] {
+                let sets = k.sets(test);
+                let edges = k.refines(test);
+                if sets != kiln_xdl::project::Kmp::standard(k.target, test) || edges.len() + 1 != sets.len() {
+                    parts.push(serde_json::json!(["sourceSets", m.path, test, sets, edges]).to_string());
+                }
+            }
+        }
         for step in &m.steps { parts.push(format!("{} step {step:?}", m.path)); }
         // A relock can change a local plugin or a transitive tool JAR without
         // changing a Gradle file. Options are ordered and can repeat.
@@ -370,7 +382,7 @@ fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
         else if comparison_stamp(p, l, &inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))?) != *stamp {
             if licensee { return Err("Gradle inputs for Licensee changed. Run `kiln import` again".into()); }
-            notes.push("Gradle build files have changed or the generated asset or compiler plugin inputs differ since the comparison. Run `kiln import` again".into());
+            notes.push("Gradle build files have changed or source sets, generated assets or compiler plugin inputs differ since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {
         notes.push("kiln.lock has an incomplete Gradle comparison. Run `kiln import` again".into());

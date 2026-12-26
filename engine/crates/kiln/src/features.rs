@@ -120,7 +120,7 @@ impl Engine {
     /// The manifest of a pack in the format of a bundle.
     pub fn pack_resources(&self, app: &Module, m: &Module) -> Res {
         let at = self.at(&m.path); let pack = m.features.asset_pack.as_ref().ok_or_else(|| format!("{} is no asset pack", m.path))?;
-        let (man, out, txt) = (at.join("AndroidManifest.xml"), at.join("bundle.ap_"), at.join("bundle-R.txt")); let text = pack_manifest(&self.app_id(app)?.0, pack); let sdk = self.sdk(self.a(app)?.compile_sdk)?;
+        let (man, out, txt) = (at.join("AndroidManifest.xml"), at.join("bundle.ap_"), at.join("bundle-R.txt")); let text = pack_manifest(&self.app_id(app)?.0, pack); let sdk = self.sdk(self.a(app)?)?;
         self.keyed(&format!("{} manifest", m.path), hash([text.clone(), s(&sdk.boot), self.tool_sum("aapt2")]), &[&out], || {
             put(&man, text.as_bytes())?;
             android(self.aapt()?.link(&Link { proto: true, keep_rules: None, android_jar: &sdk.boot, manifest: &man, layers: &[], out: &out, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &[], locales: &[], density: None, split: None }))?; crate::files::remove(&txt)?; Ok(vec![])

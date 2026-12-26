@@ -75,7 +75,7 @@ impl Engine {
         let r = Rec { key: hash(k), files, ..Default::default() }; let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir()); if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
         let why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; if folders.is_empty() { remove(&out)?; fs::create_dir_all(&out).map_err(err(&out))?; self.done(&step, r); return Ok(()); }
         let mut q = Msg::step("transform").with("hilt", "true").with("overlay", "true").with("out", s(&out)).with("state", s(&state)); if let Some(o) = &old { for n in o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>() { if o.files.get(n) != r.files.get(n) { q = q.with("changed", n.as_str()); } } } else { remove(&out)?; }
-        for f in self.tool("transform")? { q = q.with("tool", s(&f)); } for f in &self.sdk(self.a(m)?.compile_sdk)?.full { q = q.with("boot", s(f)); } for d in &folders { q = q.with("in", s(d)); } for j in &c.jars { q = q.with("classpath", s(j)); }
+        for f in self.tool("transform")? { q = q.with("tool", s(&f)); } for f in &self.sdk(self.a(m)?)?.full { q = q.with("boot", s(f)); } for d in &folders { q = q.with("in", s(d)); } for j in &c.jars { q = q.with("classpath", s(j)); }
         self.call(q)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
 
@@ -125,11 +125,11 @@ impl Engine {
                 let (mods, libs) = self.parts(t)?; let own = self.tables_of(&mods, &libs)?; let f = self.at(&t.path).join("R-stub.jar"); let mut all = Table::default(); for x in &own { all.merge(&x.1); }
                 put(&f, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, false))?)?; f
             };
-            k.push(self.hashes.of(&r)?.to_hex().to_string()); cp.push(r); let f = self.mockable(a.compile_sdk, t.testing.return_default_values)?; k.push(s(&f)); cp.push(f);
+            k.push(self.hashes.of(&r)?.to_hex().to_string()); cp.push(r); let f = self.mockable(a, t.testing.return_default_values)?; k.push(s(&f)); cp.push(f);
         }
         Ok((cp, k))
     }
-    fn mockable(&self, api: i64, defaults: bool) -> Res<PathBuf> {
+    fn mockable(&self, api: &kiln_xdl::project::Android, defaults: bool) -> Res<PathBuf> {
         let boot = self.sdk(api)?.boot.clone(); let key = hash([self.hashes.of(&boot)?.to_hex().to_string(), defaults.to_string()]);
         Ok(self.shared("mockable", &key, |d| { let f = d.join("android.jar"); fs::write(&f, android(mockable::jar(&boot, defaults, self.threads))?).map_err(err(&f)) })?.join("android.jar"))
     }

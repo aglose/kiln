@@ -1021,6 +1021,20 @@ def describe = { p ->
         if (!legacy && !androidKmp) gaps << "unrecognized KMP Android plugin"
         cfg.namespace = legacy ? a.namespace : t.namespace
         cfg.compileSdk = legacy ? a.compileSdk : t.compileSdk
+        // The KMP target DSL exposes only the major API. Read the platform
+        // Gradle actually put on its boot classpath, including e.g. 37.2.
+        if (legacy) {
+          cfg.compileSdkMinor = attempt { a.compileSdkMinor }
+        } else {
+          def bootPlatform = attempt { p.extensions.getByName("androidComponents").sdkComponents.bootClasspath.get()
+              .find { it.asFile.name == "android.jar" }.asFile.parentFile.name }
+          def match = (bootPlatform ?: "") =~ /^android-([0-9]+)(?:[.]([0-9]+))?$/
+          if (match.matches() && match.group(1).toInteger() == cfg.compileSdk) {
+            cfg.compileSdkMinor = match.group(2)?.toInteger()
+          } else {
+            gaps << "KMP Android compile SDK platform"
+          }
+        }
         cfg.minSdk = legacy ? a.defaultConfig.minSdk : t.minSdk
         m.agp = attempt { t.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
       }
@@ -1070,7 +1084,7 @@ def describe = { p ->
       any
     }
     def vs = attempt { app ? a.applicationVariants : a.libraryVariants }
-    m.android = [namespace: a.namespace, compileSdk: attempt { a.compileSdk } , minSdk: a.defaultConfig.minSdk, targetSdk: attempt { a.defaultConfig.targetSdk } ?: attempt { a.targetSdk }, applicationId: attempt { a.defaultConfig.applicationId }, versionCode: attempt { a.defaultConfig.versionCode }, versionName: attempt { a.defaultConfig.versionName },
+    m.android = [namespace: a.namespace, compileSdk: attempt { a.compileSdk }, compileSdkMinor: attempt { a.compileSdkMinor }, minSdk: a.defaultConfig.minSdk, targetSdk: attempt { a.defaultConfig.targetSdk } ?: attempt { a.targetSdk }, applicationId: attempt { a.defaultConfig.applicationId }, versionCode: attempt { a.defaultConfig.versionCode }, versionName: attempt { a.defaultConfig.versionName },
       targetProjectPath: testMod ? attempt { a.targetProjectPath } : null,
       buildTools: attempt { a.buildToolsVersion }, resourcePrefix: attempt { a.resourcePrefix }, desugar: a.compileOptions.coreLibraryDesugaringEnabled,
       features: [compose: attempt { a.buildFeatures.compose }, buildConfig: attempt { a.buildFeatures.buildConfig }, resValues: attempt { a.buildFeatures.resValues }, viewBinding: attempt { a.buildFeatures.viewBinding }, dataBinding: attempt { a.buildFeatures.dataBinding }, aidl: attempt { a.buildFeatures.aidl }, renderScript: attempt { a.buildFeatures.renderScript }, prefab: attempt { a.buildFeatures.prefab }, prefabPublishing: attempt { a.buildFeatures.prefabPublishing }, mlModelBinding: attempt { a.buildFeatures.mlModelBinding }],

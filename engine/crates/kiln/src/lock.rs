@@ -47,13 +47,15 @@ pub fn detekt_classpath(d: &Detekt) -> Option<String> { (!d.classpath.is_empty()
 
 /// The version of the Android tools whose behaviour the steps follow; `{tools}` is how its own libraries count.
 fn versions(plugin: AndroidPlugin) -> [(&'static str, &'static str); 3] {
-    let tools = match plugin { AndroidPlugin::V9_3_2 => "32.3.2", AndroidPlugin::V9_5_3 => "32.5.3" };
+    let tools = match plugin { AndroidPlugin::V9_3_2 => "32.3.2", AndroidPlugin::V9_3_3 => "32.3.3", AndroidPlugin::V9_5_3 => "32.5.3" };
     [("{agp}", plugin.version()), ("{tools}", tools), ("{perf}", "2.0.2")]
 }
 /// Pin both hosts so a lock written on macOS can build on Linux and vice versa.
 fn aapt2(plugin: AndroidPlugin) -> (&'static str, [(&'static str, &'static str); 2]) {
     match plugin {
-        AndroidPlugin::V9_3_2 => ("9.3.2-15703166", [
+        // Google Maven publishes identical host jars for both 15703166 builds.
+        AndroidPlugin::V9_3_2 | AndroidPlugin::V9_3_3 => (
+            if plugin == AndroidPlugin::V9_3_2 { "9.3.2-15703166" } else { "9.3.3-15703166" }, [
             ("linux", "e772a3dae8354764f1b0793903218427f483982445207f2e4ffc8c2026755bd4"),
             ("osx", "1e35bc2ce18c3aae840be2a29659ce50d6043e907a44d98ee1cf375d044fa29c"),
         ]),
