@@ -15,7 +15,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
         if app.kind == ModuleKind::AndroidApplication && app.dependencies_in(Scope::Device, &variant).next().is_some() {
             how.instrument.insert((name.clone(), variant.name.clone()));
         }
-        if p.modules.iter().filter(|m| m.path == name || app.lint.check_dependencies)
+        if p.modules.iter().filter(|m| m.path == name || app.lint.check_dependencies ||
+            app.android.as_ref().is_some_and(|a| a.dynamic_features.contains(&m.path)))
             .any(|m| m.dependencies.iter().any(|d| d.scope == Scope::Unit)) {
             crate::with_tests(&mut p);
         }
@@ -59,7 +60,7 @@ struct LintPlan {
     separate: Vec<(String, Vec<&'static str>)>,
 }
 
-/// Why a library module cannot share the app's combined SDK lint invocation.
+/// Why a module cannot share the app's combined SDK lint invocation.
 /// SDK lint applies one `--baseline`, one CLI severity/disable policy, one global
 /// custom-rule registry, and lets the main module's `lint.xml` override libraries.
 fn incompatibility(
@@ -140,9 +141,17 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     let sdk = e.sdk_root()?;
     let version = std::env::var_os("KILN_CMDLINE_TOOLS");
     let tool = lint_tool(&sdk, version.as_ref().map(|v| v.to_str().unwrap_or_default()))?;
-    let (used, _) = e.parts(app)?;
+    // Features are part of the application even without checkDependencies.
+    // Their private libraries, like the base's, are compiled in either case.
+    let (mut used, _) = e.parts(app)?;
+    let features = e.features(app)?;
     let mut targets = vec![app];
-    if app.lint.check_dependencies { targets.extend(&used); }
+    targets.extend(&features);
+    for feature in &features { used.extend(e.parts(feature)?.0); }
+    if app.lint.check_dependencies {
+        let mut seen = BTreeSet::new();
+        targets.extend(used.iter().copied().filter(|m| seen.insert(&m.path)));
+    }
     let mut rules = BTreeSet::new();
     for m in &targets {
         for c in &m.lint.checks {
@@ -192,12 +201,13 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     crate::solve::fetch(&e.p, &e.lock, test_libraries.into_iter(), &e.store, offline)?;
     e.fetch(&roots, offline)?;
     crate::solve::fetch(&e.p, &e.lock, targets.iter().flat_map(|m| e.libs("lint", m).iter().map(String::as_str)), &e.store, offline)?;
+    roots.extend(&features);
     roots.extend(used);
     e.prepare_lint(app, &roots)?;
     let mut checks = BTreeMap::new();
     for &m in &targets { checks.insert(m.path.clone(), e.lint_checks(m)?); }
-    // Lint can only decide whether a library resource is unused in the context
-    // of the consuming app. Partition targets so compatible libraries share the
+    // Lint needs the whole app to see base resources used only by a feature.
+    // Partition targets so compatible features and libraries share the
     // app's combined invocation while modules with incompatible baselines,
     // lint.xml, custom rules or CLI policies run in isolated reports.
     let plan = plan_lint(&e.p.root, app, &targets, &checks);
@@ -205,6 +215,11 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     let shared_set: BTreeSet<&str> = plan.shared.iter().map(String::as_str).collect();
     let linked: BTreeSet<&str> = if combined { shared_set.clone() } else { BTreeSet::new() };
     if !plan.separate.is_empty() && app.kind == ModuleKind::AndroidApplication {
+        if !app.lint.disable.iter().any(|id| id == "UnusedResources") {
+            for feature in features.iter().filter(|f| !shared_set.contains(f.path.as_str())) {
+                e.notes.lock().unwrap().insert(format!("{}: UnusedResources may flag resources used only by {} because lint ran separately", app.path, feature.path));
+            }
+        }
         let mut by_reason: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for (path, reasons) in &plan.separate {
             if !reasons.is_empty() { by_reason.entry(reasons.join(", ")).or_default().push(path.as_str()); }
@@ -255,14 +270,14 @@ fn escape(s: &str) -> String {
 
 fn disabled_checks(m: &Module, report: &Report, manifest_versioned: bool) -> Vec<String> {
     let mut disabled = m.lint.disable.clone();
-    if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication && manifest_versioned
+    if !matches!(report, Report::Test) && (m.kind == ModuleKind::AndroidApplication || m.is_feature()) && manifest_versioned
         && !disabled.iter().any(|s| s == "MissingVersion") {
         disabled.push("MissingVersion".into());
     }
     // AGP's UnusedResourceDetector skips libraries by default (skip-libraries = true)
     // because an isolated library run cannot see consuming apps. Older SDK cmdline-tools
     // lint binaries do not skip libraries in global analysis mode.
-    if matches!(report, Report::Module) && m.kind == ModuleKind::AndroidLibrary
+    if matches!(report, Report::Module) && m.kind == ModuleKind::AndroidLibrary && !m.is_feature()
         && !disabled.iter().any(|s| s == "UnusedResources") {
         disabled.push("UnusedResources".into());
     }
@@ -365,9 +380,15 @@ impl Engine {
         while let Some(path) = stack.pop() {
             let Ok(cur) = self.module(&path) else { continue };
             let v = self.variant(cur);
-            for d in cur.dependencies_in(Scope::Main, &v) {
-                let On::Module(n) = &d.on else { continue };
-                if !matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly) { continue; }
+            // SDK lint walks from the app to libraries. Reverse only the
+            // feature -> base edge here, leaving the compile class path intact.
+            let base = self.base_of(cur);
+            let modules = cur.dependencies_in(Scope::Main, &v).filter_map(|d| match &d.on {
+                On::Module(n) if matches!(d.bucket, Bucket::Api | Bucket::Implementation | Bucket::RuntimeOnly)
+                    && base.is_none_or(|b| b.path != *n) => Some(n),
+                _ => None,
+            });
+            for n in modules.chain(cur.android.iter().flat_map(|a| &a.dynamic_features)) {
                 if !seen.insert(n.clone()) { continue; }
                 if linked.contains(n.as_str()) {
                     deps.insert(n.clone());
@@ -385,7 +406,11 @@ impl Engine {
         let at = self.at(&m.path);
         let path = |p: &Path| escape(&p.to_string_lossy());
         let mut xml = String::new();
-        write!(xml, "<module name=\"{}\" dir=\"{}\" android=\"{}\" library=\"{}\"", escape(&m.path), path(&dir), m.android.is_some(), test || m.kind != ModuleKind::AndroidApplication).unwrap();
+        // An isolated feature is itself the report root. Marking it as a
+        // library would skip UnusedResources on recent SDKs.
+        let app = m.kind == ModuleKind::AndroidApplication || (m.is_feature() && linked.is_empty());
+        let library = test || !app;
+        write!(xml, "<module name=\"{}\" dir=\"{}\" android=\"{}\" library=\"{}\"", escape(&m.path), path(&dir), m.android.is_some(), library).unwrap();
         if test { xml.push_str(r#" test="true""#); }
         if let Some(a) = &m.android { write!(xml, " compile-sdk-version=\"{}\"", a.compile_sdk).unwrap(); }
         xml.push_str(">\n");
@@ -443,7 +468,7 @@ impl Engine {
         if vital { cmd.arg("--fatalOnly"); }
         if !l.allow_errors { cmd.arg("--exitcode"); }
         if l.warnings_as_errors { cmd.arg("-Werror"); }
-        let manifest_versioned = if !matches!(report, Report::Test) && m.kind == ModuleKind::AndroidApplication {
+        let manifest_versioned = if !matches!(report, Report::Test) && (m.kind == ModuleKind::AndroidApplication || m.is_feature()) {
             let manifest = at.join("AndroidManifest.xml");
             versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?)
         } else {

@@ -6,6 +6,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 
+from lint_compare import fixture as feature_fixture
+
 
 def run(*args, success=True, offline=True):
     flags = ["--offline"] if offline else []
@@ -253,3 +255,57 @@ public class Api {
     warnings = "\n".join(mixed.get("warnings", []))
     for mod in (":baselined", ":strict", ":custom", ":rulemod"):
         assert mod in warnings, warnings
+
+
+# Dynamic features belong to the app even with checkDependencies off. The
+# feature still compiles against the base and its own unreported libraries.
+with TemporaryDirectory() as directory:
+    root = Path(directory).resolve()
+    feature_fixture(root)
+    app = root / "app/kiln.xdl"
+    app.write_text(app.read_text().replace("checkDependencies true, ", ""))
+    report, = run("lint", offline=False)["reports"]
+    assert report["module"] == ":app", report
+    model = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    assert [m.get("name") for m in model.findall("module")] == [":app", ":maps"]
+    assert model.find("module[@name=':app']/dep[@module=':maps']") is not None
+    assert not model.findall("module[@name=':maps']/dep")
+
+    def issues(report):
+        return {(i.get("id"), Path(i.find("location").get("file")).name)
+                for i in ET.parse(report["files"][0]).findall("issue")}
+
+    before = issues(report)
+    assert ("CheckResult", "MapView.java") in before, before
+    assert ("UnusedResources", "maps_title.xml") in before, before
+    assert ("UnusedResources", "map_frame.xml") not in before, before
+    assert ("UnusedResources", "strings.xml") not in before, before
+
+    # Removing the only use must restore the warning without a clean build.
+    source = root / "maps/src/main/java/kiln/parity/maps/MapView.java"
+    source.write_text(source.read_text().replace("kiln.parity.app.R.layout.map_frame", "0"))
+    edited, = run("lint")["reports"]
+    assert issues(edited) == before | {("UnusedResources", "map_frame.xml")}, edited
+
+    # A feature with a different lint policy gets its own report, including
+    # its genuinely unused layout. Its disabled checks must not affect the app.
+    feature = root / "maps/kiln.xdl"
+    original = feature.read_text()
+    feature.write_text(original.replace("dynamicFeature {", """dynamicFeature {
+  lint { disable ["HardcodedText"], xmlReport true, warningsAsErrors true }"""))
+    separate = run("lint", success=False)
+    reports = {r["module"]: r for r in separate["reports"]}
+    assert set(reports) == {":app", ":maps"}, reports
+    assert reports[":app"]["ok"] and not reports[":maps"]["ok"], reports
+    assert ("HardcodedText", "app_title.xml") in issues(reports[":app"]), reports
+    feature_issues = issues(reports[":maps"])
+    assert ("UnusedResources", "maps_title.xml") in feature_issues, feature_issues
+    assert not ({"HardcodedText", "MissingVersion"} & {key for key, _ in feature_issues}), feature_issues
+    assert any("UnusedResources" in w and ":maps" in w for w in separate["warnings"]), separate
+
+    feature.write_text(original.replace("dynamicFeature {", "dynamicFeature {\n  lint { xmlReport true }"))
+    write(root / "maps/lint.xml", '<lint><issue id="HardcodedText" severity="fatal"/></lint>')
+    vital = run("lint", "--variant", "release", "--vital", success=False)
+    reports = {r["module"]: r for r in vital["reports"]}
+    assert reports[":app"]["ok"] and not reports[":maps"]["ok"], reports
+    assert ("HardcodedText", "maps_title.xml") in issues(reports[":maps"]), reports
