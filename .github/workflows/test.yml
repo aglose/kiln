@@ -137,6 +137,10 @@ jobs:
         run: env -u CI python3 -u engine/tests/kmp_incremental.py
       - name: Check platform Kotlin edits, caller invalidation and compiler cache recovery
         run: python3 -u engine/tests/kmp_leaf.py
+      - name: Verify shared Kotlin edits and reject calls to platform-only declarations
+        run: python3 -u engine/tests/kmp_leaf.py --common-only
+      - name: Compare parallel shared Compose edits with serial clean JARs and AARs
+        run: python3 -u engine/tests/kmp_shared.py --check-backend
       - name: Verify Metro application undo, redo and changed dependencies against clean APKs
         run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/metro_edits.py --files 8 --rounds 1 --check-steps
 
