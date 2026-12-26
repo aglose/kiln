@@ -375,6 +375,8 @@ record CompilerPlugin {
   dep: Notation?
   /// A self-contained plugin JAR relative to this module.
   jar: String?
+  /// Apply only when compiling unit tests or native tests.
+  testsOnly: Bool = false
   /// In order, e.g. ["annotation=example.Open", "annotation=example.Service"].
   options: [String]?
 }
@@ -838,7 +840,7 @@ root AndroidTest with Android & Module {
 }
 
 /// Kotlin and Java without Android.
-root JvmLibrary with Module {
+root JvmLibrary with Module & ComposeHost & ComposeResourceHost {
   jvmLibrary {
   }
 }
@@ -1116,8 +1118,22 @@ extension Detekt for Module {
 /// Modules that can run the Compose compiler.
 trait ComposeHost {}
 
+trait ComposeResourceHost {}
+
+/// Compose Multiplatform resources in src/commonMain/composeResources or src/main/composeResources.
+extension ComposeResources for ComposeResourceHost {
+  composeResources {
+    /// Kotlin package for generated accessors and the corresponding resource directory.
+    packageOfResClass: String
+    /// Name of the generated Kotlin resource object.
+    nameOfResClass: String = "Res"
+    /// Expose accessors to consumers of this library.
+    publicResClass: Bool = false
+  }
+}
+
 /// Kotlin shared across independently resolved platform compilations.
-root KmpLibrary with Module & ComposeHost & KmpTargets & KmpSets {
+root KmpLibrary with Module & ComposeHost & ComposeResourceHost & KmpTargets & KmpSets {
   kmpLibrary {
     /// Target declarations may also be grouped here.
     targets: Targets?
@@ -1154,6 +1170,8 @@ trait KmpTargets {
 
 /// Android library settings for androidMain.
 record KmpAndroid with Android {
+  /// Set false for a KMP Android library without Android resources or an R class.
+  androidResources: Bool = true
   /// Required resource prefix.
   resourcePrefix: ResourcePrefix?
   /// Shrinker rules for the consuming application.

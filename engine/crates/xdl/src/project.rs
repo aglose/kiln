@@ -355,6 +355,7 @@ pub struct ManagedDevice {
 
 #[derive(Clone, Debug, Default)]
 pub struct Android {
+    pub android_resources: bool,
     pub namespace: String,
     pub compile_sdk: i64,
     pub compile_sdk_minor: Option<i64>,
@@ -617,8 +618,16 @@ pub struct Bundle {
     pub libraries: Option<bool>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposeResources {
+    pub package: String,
+    pub class_name: String,
+    pub public: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Features {
+    pub compose_resources: Option<ComposeResources>,
     pub compose: Option<Compose>,
     pub hilt: Option<Hilt>,
     pub room: Option<Room>,
@@ -651,6 +660,7 @@ pub struct Features {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompilerPlugin {
+    pub tests_only: bool,
     pub id: String,
     pub dep: Option<Library>,
     pub jar: Option<String>,
@@ -2514,6 +2524,7 @@ impl<'e, 'a> Build<'e, 'a> {
             self.error(self.get(r, "compileSdkMinor").unwrap().at, "compileSdkMinor must be nonnegative", "");
         }
         let mut a = Android {
+            android_resources: &*self.e.s.scopes[r.0.scope].name != "KmpAndroid" || self.flag(r, "androidResources"),
             compile_sdk_minor: minor.filter(|n| *n > 0),
             namespace: self.text(r, "namespace").unwrap_or_default(),
             compile_sdk: self.int(r, "compileSdk").unwrap_or_default(),
@@ -2885,7 +2896,7 @@ impl<'e, 'a> Build<'e, 'a> {
                     self.error(i.at, "a compiler plugin option needs name=value", "for example annotation=example.Open");
                 }
             }
-            all.push(CompilerPlugin { id, dep, jar, options });
+            all.push(CompilerPlugin { id, dep, jar, options, tests_only: self.flag(x, "testsOnly") });
         }
         all
     }
@@ -2915,6 +2926,16 @@ impl<'e, 'a> Build<'e, 'a> {
             }
         }
         Features {
+            compose_resources: on("composeResources").map(|x| {
+                let package = self.text(x, "packageOfResClass").unwrap_or_default();
+                let class_name = self.text(x, "nameOfResClass").unwrap_or_else(|| "Res".into());
+                let ident = |name: &str| !name.is_empty() && name.bytes().enumerate().all(|(i, c)|
+                    c == b'_' || c.is_ascii_alphabetic() || i > 0 && c.is_ascii_digit());
+                if !ident(&class_name) || !package.split('.').all(ident) {
+                    self.error(x.0.at, "invalid Compose resource class or package", "use a class name and a dot-separated package");
+                }
+                ComposeResources { package, class_name, public: self.flag(x, "publicResClass") }
+            }),
             compose: on("compose").map(|x| Compose {
                 stability_files: self.texts(x, "stabilityFiles"),
                 metrics: self.switch(x, "metrics").unwrap_or(no.clone()),

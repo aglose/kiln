@@ -33,7 +33,7 @@ ROOT_XDL = '''project {
 CORE_XDL = '''kmpLibrary {
   java 11
   jvm { java 21 }
-  android { namespace "com.jetbrains.kotlinconf.core", compileSdk 37, compileSdkMinor 2, minSdk 28 }
+  android { namespace "com.jetbrains.kotlinconf.core", androidResources false, compileSdk 37, compileSdkMinor 2, minSdk 28 }
   iosSimulatorArm64 { framework { baseName "KotlinConfCore", isStatic true } }
   iosArm64 {}
   serialization {}

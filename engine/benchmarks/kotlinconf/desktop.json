@@ -1,0 +1,21 @@
+{
+  "revision": "2e543d696f2916d1de652fd6df1772d370f7c65d",
+  "gradle_jar_sha256": "65c40d335c78d3b9a1e8a0a31b1627c36669ffe73d62b95b3169fad46899beab",
+  "kiln_jar_sha256": "420cb05387ab0653044756933404c19bf213f248638d68bb6340ad85e4c135a4",
+  "edited_jar_sha256": "785da4d0c1e8a9972b7bf814382fcc77d8df3978eb660068d9e03cf156cd49a5",
+  "public_api_sha256": "d0c3fd6b73a9ffd878375725df2776f3a9029b37efd1820e9af67a13785adbfa",
+  "edit_steps": [
+    ":app:desktopApp kotlin",
+    ":app:desktopApp jar"
+  ],
+  "different_generated_classes": [
+    "org/jetbrains/kotlinconf/generated/resources/desktop/ActualResourceCollectorsKt.class",
+    "org/jetbrains/kotlinconf/generated/resources/desktop/Res$array.class",
+    "org/jetbrains/kotlinconf/generated/resources/desktop/Res$drawable.class",
+    "org/jetbrains/kotlinconf/generated/resources/desktop/Res$font.class",
+    "org/jetbrains/kotlinconf/generated/resources/desktop/Res$plurals.class",
+    "org/jetbrains/kotlinconf/generated/resources/desktop/Res$string.class",
+    "org/jetbrains/kotlinconf/generated/resources/desktop/Res.class",
+    "org/jetbrains/kotlinconf/generated/resources/desktop/String0_mainKt.class"
+  ]
+}

@@ -1,0 +1,135 @@
+{
+  "revision": "2e543d696f2916d1de652fd6df1772d370f7c65d",
+  "kiln_sha256": "58f0a7679583a81b27945300d944e3e0d5c2fd6bdb7a003b08cad256fdf2a518",
+  "phases": {
+    "baseline": {
+      "gradle": {
+        "collector_sha256": "b911b9a6414f4292b577f34bc8850e67dbb9b3cb33fe749ca854643ff64fcdd0",
+        "resource_sha256": "5aa709711cf358e9b599184f267627e766e7e05cb13bfe1b3d64960baba02687",
+        "jvm": {
+          "class_sha256": "8cd80ceb1a951105dcf3f700539c252f1afa637d3807be6226e3b25020b604d9",
+          "source_class_sha256": "8ca78f3cb3a4a4b2f2960715bb031bacb9016364fdd94b31c697fc6340d10635",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "163324c22eff5568f60a1a4d48bb8df22345310cf118f57cfa27e00eef65ee49"
+        },
+        "android": {
+          "class_sha256": "287015daf1b814cb4fc81ae11dc3f58a4bce36ea94105d58ac737593f6fbbb56",
+          "source_class_sha256": "bb617baf87ef9ecb7625afcec7e9f5794ecd43ca952e1a4a369f473b4cba8182",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "e461586197c4748362cf257513a899469a04c6a438a36bb70ce3e03db7930b72"
+        },
+        "native_abi_sha256": "b2bffd7af13f686de835256d510e599433ac3f325c68456ab6b2ec4f207fff30",
+        "native_sha256": "617ac2a0e5972615f15f692f28c2cf7831dd5b73428599d2d707f2c2507ec5e9"
+      },
+      "kiln": {
+        "collector_sha256": "b911b9a6414f4292b577f34bc8850e67dbb9b3cb33fe749ca854643ff64fcdd0",
+        "resource_sha256": "5aa709711cf358e9b599184f267627e766e7e05cb13bfe1b3d64960baba02687",
+        "archive_sha256": {
+          "jar": "6b35d99dd2b9ca4bd773c32c2d0c31374a93a74484bca69f04fe859783d703f7",
+          "aar": "4fc125c32f94ef06c71a1c00289e0b6392c86700afcc35c7c52925d645d8788e",
+          "klib": "c9fe11bea626253692dc17d193908db0ab6950a17e27a28d9cbc48b9ce07d682"
+        },
+        "jvm": {
+          "class_sha256": "e15b29b7c6e0e4b2a04c4123b698706e2edfe1fc078b2a1d3625f98dbead057b",
+          "source_class_sha256": "8ca78f3cb3a4a4b2f2960715bb031bacb9016364fdd94b31c697fc6340d10635",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "163324c22eff5568f60a1a4d48bb8df22345310cf118f57cfa27e00eef65ee49"
+        },
+        "android": {
+          "class_sha256": "ba84b86a153ffe3a067b78eac2332b45958c70aba8c937dfa6a8496fbdb7ca7a",
+          "source_class_sha256": "bb617baf87ef9ecb7625afcec7e9f5794ecd43ca952e1a4a369f473b4cba8182",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "e461586197c4748362cf257513a899469a04c6a438a36bb70ce3e03db7930b72"
+        },
+        "native_abi_sha256": "b2bffd7af13f686de835256d510e599433ac3f325c68456ab6b2ec4f207fff30",
+        "native_sha256": "164bf464c68430867df184427f08e07fb1cb2ff8d96ce59af76733a11f6690e0"
+      }
+    },
+    "edit": {
+      "gradle": {
+        "collector_sha256": "d768081a2e72ad9f6d3685df8560833bee71d4dac0ef1f1878f302777d7890f1",
+        "resource_sha256": "85d423f08b43735883b7bf418403af5978c030659e46c7689006e852d0b70900",
+        "jvm": {
+          "class_sha256": "1150768ccfa1c3274a5a893c4764b19e2cef0c86e87f2f97a118cbe0c72cd54e",
+          "source_class_sha256": "8ca78f3cb3a4a4b2f2960715bb031bacb9016364fdd94b31c697fc6340d10635",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "163324c22eff5568f60a1a4d48bb8df22345310cf118f57cfa27e00eef65ee49"
+        },
+        "android": {
+          "class_sha256": "4458597522e12d93494bfe48b28e7d733da609cd2cacc88feebb22b62c07b39d",
+          "source_class_sha256": "bb617baf87ef9ecb7625afcec7e9f5794ecd43ca952e1a4a369f473b4cba8182",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "e461586197c4748362cf257513a899469a04c6a438a36bb70ce3e03db7930b72"
+        },
+        "native_abi_sha256": "b2bffd7af13f686de835256d510e599433ac3f325c68456ab6b2ec4f207fff30",
+        "native_sha256": "26798ce4cdd3625ed68bd6621631ca614abbd7a088434155668eddb1d7de8bfc"
+      },
+      "kiln": {
+        "collector_sha256": "d768081a2e72ad9f6d3685df8560833bee71d4dac0ef1f1878f302777d7890f1",
+        "resource_sha256": "85d423f08b43735883b7bf418403af5978c030659e46c7689006e852d0b70900",
+        "archive_sha256": {
+          "jar": "e7eb1522be30260190db94d10c1fe9a6d3d70cfb333a65fa338311313a5686e8",
+          "aar": "99aac50ff883bec6f4c32b0d0f549a6734b0178db865cf6e4e9c2e2c782cf05a",
+          "klib": "f396da74ebcc00e7d19c3adfddba7505b9409456cd0b1b5424b810112dff3c32"
+        },
+        "jvm": {
+          "class_sha256": "35db79898a60ddcc480a217f6d7863587591b9e709def6befb98728d410a3905",
+          "source_class_sha256": "8ca78f3cb3a4a4b2f2960715bb031bacb9016364fdd94b31c697fc6340d10635",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "163324c22eff5568f60a1a4d48bb8df22345310cf118f57cfa27e00eef65ee49"
+        },
+        "android": {
+          "class_sha256": "4483aa9c2f567ec63d7b3fd7e53eae12fb0182a6285185070c93d95b653e5a66",
+          "source_class_sha256": "bb617baf87ef9ecb7625afcec7e9f5794ecd43ca952e1a4a369f473b4cba8182",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "e461586197c4748362cf257513a899469a04c6a438a36bb70ce3e03db7930b72"
+        },
+        "native_abi_sha256": "b2bffd7af13f686de835256d510e599433ac3f325c68456ab6b2ec4f207fff30",
+        "native_sha256": "9af21282c3373a5f854d32beec3d8656dfa67f1752d8863df814b12d459892fc"
+      }
+    },
+    "undo": {
+      "gradle": {
+        "collector_sha256": "b911b9a6414f4292b577f34bc8850e67dbb9b3cb33fe749ca854643ff64fcdd0",
+        "resource_sha256": "5aa709711cf358e9b599184f267627e766e7e05cb13bfe1b3d64960baba02687",
+        "jvm": {
+          "class_sha256": "8cd80ceb1a951105dcf3f700539c252f1afa637d3807be6226e3b25020b604d9",
+          "source_class_sha256": "8ca78f3cb3a4a4b2f2960715bb031bacb9016364fdd94b31c697fc6340d10635",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "163324c22eff5568f60a1a4d48bb8df22345310cf118f57cfa27e00eef65ee49"
+        },
+        "android": {
+          "class_sha256": "287015daf1b814cb4fc81ae11dc3f58a4bce36ea94105d58ac737593f6fbbb56",
+          "source_class_sha256": "bb617baf87ef9ecb7625afcec7e9f5794ecd43ca952e1a4a369f473b4cba8182",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "e461586197c4748362cf257513a899469a04c6a438a36bb70ce3e03db7930b72"
+        },
+        "native_abi_sha256": "b2bffd7af13f686de835256d510e599433ac3f325c68456ab6b2ec4f207fff30",
+        "native_sha256": "617ac2a0e5972615f15f692f28c2cf7831dd5b73428599d2d707f2c2507ec5e9"
+      },
+      "kiln": {
+        "collector_sha256": "b911b9a6414f4292b577f34bc8850e67dbb9b3cb33fe749ca854643ff64fcdd0",
+        "resource_sha256": "5aa709711cf358e9b599184f267627e766e7e05cb13bfe1b3d64960baba02687",
+        "archive_sha256": {
+          "jar": "6b35d99dd2b9ca4bd773c32c2d0c31374a93a74484bca69f04fe859783d703f7",
+          "aar": "4fc125c32f94ef06c71a1c00289e0b6392c86700afcc35c7c52925d645d8788e",
+          "klib": "c9fe11bea626253692dc17d193908db0ab6950a17e27a28d9cbc48b9ce07d682"
+        },
+        "jvm": {
+          "class_sha256": "e15b29b7c6e0e4b2a04c4123b698706e2edfe1fc078b2a1d3625f98dbead057b",
+          "source_class_sha256": "8ca78f3cb3a4a4b2f2960715bb031bacb9016364fdd94b31c697fc6340d10635",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "163324c22eff5568f60a1a4d48bb8df22345310cf118f57cfa27e00eef65ee49"
+        },
+        "android": {
+          "class_sha256": "ba84b86a153ffe3a067b78eac2332b45958c70aba8c937dfa6a8496fbdb7ca7a",
+          "source_class_sha256": "bb617baf87ef9ecb7625afcec7e9f5794ecd43ca952e1a4a369f473b4cba8182",
+          "inventory_sha256": "624e7ff1cda778980b692df00ed873eb3f9941903202cf4b6eddcad332e59262",
+          "public_api_sha256": "e461586197c4748362cf257513a899469a04c6a438a36bb70ce3e03db7930b72"
+        },
+        "native_abi_sha256": "b2bffd7af13f686de835256d510e599433ac3f325c68456ab6b2ec4f207fff30",
+        "native_sha256": "164bf464c68430867df184427f08e07fb1cb2ff8d96ce59af76733a11f6690e0"
+      }
+    }
+  }
+}

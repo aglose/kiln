@@ -54,7 +54,17 @@ impl Engine {
     fn folders_in(&self, m: &Module, kind: &str, sets: Vec<String>) -> Vec<PathBuf> {
         let dir = self.p.root.join(&m.dir);
         let mut dirs = vec![];
+        let generated = kind == "kotlin" && m.features.compose_resources.is_some();
         for x in sets {
+            if generated {
+                let at = self.at(&m.path);
+                if x == "commonMain" || x == "main" {
+                    dirs.push(crate::compose::sources(&at, true));
+                }
+                if x == "main" || m.kotlin.kmp.as_ref().is_some_and(|k| x == format!("{}Main", k.target)) {
+                    dirs.push(crate::compose::sources(&at, false));
+                }
+            }
             dirs.push(dir.join("src").join(&x).join(kind));
             for (_, d) in m.sources.iter().filter(|s| s.0 == x).flat_map(|s| &s.1).filter(|d| d.0 == kind) {
                 dirs.push(crate::files::plain(&dir.join(d)));
@@ -163,6 +173,7 @@ impl Engine {
 
     /// What needs no compiler: BuildConfig and the classes of protobuf.
     pub fn generate(&self, m: &Module) -> Res {
+        self.compose_resources(m)?;
         let at = self.at(&m.path).join("generated"); let v = self.variant(m); let mut own = BTreeSet::new();
         if let Some((a, c)) = m.android.as_ref().and_then(|a| Some((a, a.build_config.as_ref()?))) {
             let mut fields: BTreeMap<&str, (&str, String)> = BTreeMap::new();
@@ -315,7 +326,7 @@ impl Engine {
                 }
                 continue;
             }
-            let p = self.module(n)?; let at = self.at(n).join("ksp"); for d in self.class_folders(p).into_iter().chain(["classes", "resources"].map(|x| at.join(x)).into_iter().filter(|d| d.is_dir())).chain(self.folders(p, "resources")) { k.push(s(&d)); k.extend(self.hashes.tree(&d)?.into_iter().flat_map(|(a, b)| [a, b.to_hex().to_string()])); f.push(d); }
+            let p = self.module(n)?; let at = self.at(n).join("ksp"); for d in self.class_folders(p).into_iter().chain(["classes", "resources"].map(|x| at.join(x)).into_iter().filter(|d| d.is_dir())).chain(self.jvm_resources(p)?) { k.push(s(&d)); k.extend(self.hashes.tree(&d)?.into_iter().flat_map(|(a, b)| [a, b.to_hex().to_string()])); f.push(d); }
         }
         Ok((f, k))
     }
@@ -467,7 +478,7 @@ impl Engine {
         if m.features.kotlin_serialization { own.extend(plugins("serialization")?); } if m.features.parcelize { own.extend(plugins("parcelize")?); }
         if let Some(x) = &m.features.metro { own.extend(plugins("metro")?); po.extend(x.told().map(|(k, v)| format!("{}:{k}={v}", Metro::PLUGIN))); a.extend(Metro::order()); }
         let mut sums = vec![];
-        for plugin in &m.features.compiler_plugins {
+        for plugin in m.features.compiler_plugins.iter().filter(|p| !p.tests_only || m.tests.is_some()) {
             if let Some(dep) = &plugin.dep {
                 let tool = crate::lock::compiler_plugin(dep);
                 sums.push(self.tool_sum(&tool));
@@ -579,7 +590,7 @@ impl Engine {
             || !matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary | ModuleKind::AndroidApplication)
             || !m.kotlin.arguments.is_empty() || !m.steps.is_empty()
             || self.has_ksp(m) || self.has_kapt(m) || self.has_apt(m)
-            || f.compose.is_some() || f.metro.is_some() || f.hilt.is_some() || f.room.is_some()
+            || f.compose.is_some() || f.compose_resources.is_some() || f.metro.is_some() || f.hilt.is_some() || f.room.is_some()
             || f.parcelize || f.kotlin_serialization || !f.compiler_plugins.is_empty()
             || f.view_binding.is_some() || self.data_binding(m).is_some() || f.aidl
             || f.protobuf.is_some() || f.sql_delight.is_some()

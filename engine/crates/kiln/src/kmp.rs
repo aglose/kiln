@@ -6,7 +6,7 @@ use crate::{
     lock::{self, Lock},
     solve, test, How, Out,
 };
-use kiln_xdl::project::{Kmp, Module, Project};
+use kiln_xdl::project::{Kmp, Metro, Module, Project};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -181,6 +181,14 @@ impl<'a> Native<'a> {
         let cp = self.classpath(k, false)?;
         let name = k.project.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or("root");
         let file = self.dir(k).join(format!("{name}.klib"));
+        if m.features.compose_resources.is_some() {
+            let start = Instant::now();
+            self.planned += 1;
+            if crate::compose::prepare(&self.p.root, m, &self.dir(k), &files::Hashes::default())? {
+                self.ran.push(json!({"step": format!("{} {} composeResources", k.project, k.target),
+                    "seconds":start.elapsed().as_secs_f32(), "why":"Compose resources or outputs changed"}));
+            }
+        }
         self.compile(m, "library", &file, cp, vec![])?;
         self.active.remove(&m.path);
         self.built.insert(m.path.clone(), file.clone());
@@ -204,6 +212,15 @@ impl<'a> Native<'a> {
         }
         if kind != "library" {
             args.extend(binary_options(&self.p.outside)?);
+        }
+        // Gradle keeps the fully qualified module identity in the KLIB but
+        // uses the project basename to prefix Objective-C declarations.
+        if kind == "library" && !m.kotlin.arguments.iter().any(|arg| arg.starts_with("-Xshort-module-name=")) {
+            let short = k.project.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or("root");
+            args.push(format!("-Xshort-module-name={short}"));
+        }
+        if kind == "framework" || (kind == "library" && !m.kotlin.arguments.iter().any(|arg| arg == "-Xexport-kdoc")) {
+            args.push("-Xexport-kdoc".into());
         }
         if kind != "framework" {
             let name = m
@@ -240,7 +257,14 @@ impl<'a> Native<'a> {
             if m.features.compose.is_some() {
                 tools.push("compose".to_string());
             }
-            for plugin in &m.features.compiler_plugins {
+            if let Some(metro) = &m.features.metro {
+                tools.push("metro".to_string());
+                for (name, value) in metro.told() {
+                    args.extend(["-P".into(), format!("plugin:{}:{name}={value}", Metro::PLUGIN)]);
+                }
+                args.extend(Metro::order());
+            }
+            for plugin in m.features.compiler_plugins.iter().filter(|p| !p.tests_only || test) {
                 if let Some(d) = &plugin.dep {
                     tools.push(lock::compiler_plugin(d));
                 }
@@ -257,6 +281,9 @@ impl<'a> Native<'a> {
                 }
             }
             for tool in tools {
+                if self.l.parts(&tool).next().is_none() {
+                    return Err(format!("kiln.lock has no compiler plugin for [tool {tool}]. Run kiln lock"));
+                }
                 solve::fetch(
                     self.p,
                     self.l,
@@ -285,7 +312,10 @@ impl<'a> Native<'a> {
                         .filter(|(kind, _)| *kind == "kotlin")
                         .map(|(_, dir)| base.join(dir)),
                 );
-                for dir in dirs {
+                let generated = (!test && m.features.compose_resources.is_some()
+                    && (set == "commonMain" || Some(set) == sets.last()))
+                    .then(|| crate::compose::sources(&self.dir(k), set == "commonMain"));
+                for dir in dirs.chain(generated) {
                     for f in files::list(&dir, &|n| n.ends_with(".kt")) {
                         if matches!(set.as_str(), "commonMain" | "commonTest") {
                             common.push(s(&f));
@@ -329,7 +359,9 @@ impl<'a> Native<'a> {
         files::remove(file)?;
         fs::create_dir_all(file.parent().unwrap()).map_err(files::err(file))?;
         let start = Instant::now();
-        let warm = if kind == "library" && m.features.compiler_plugins.is_empty()
+        // Keep third-party plugin state, including Metro's, out of the shared compiler.
+        let warm = if kind == "library" && m.features.metro.is_none()
+            && m.features.compiler_plugins.is_empty()
             && !m.kotlin.arguments.iter().any(|a| a.starts_with("-Xplugin")) {
             crate::konan_worker::compile(&self.p.root, &self.bin, &self.p.kotlin_version, &self.tool, &args)
         } else {
@@ -471,6 +503,11 @@ fn execute(root: &Path, p: &Project, l: &Lock, paths: &[String], want: Option<&t
                 let (name, static_link) = k.framework.clone().unwrap_or_else(|| ("Shared".into(), false));
                 let file = n.dir(k).join(format!("{name}.framework"));
                 let mut args = vec![format!("-Xinclude={}", lib.display())];
+                // Request the Kotlin/Native debugger runtime only on explicit
+                // debug links. Keep ordinary KLIBs free of debug link flags.
+                if how.variant.as_deref() == Some("debug") {
+                    args.push("-g".into());
+                }
                 if static_link {
                     args.push("-Xstatic-framework".into());
                 }
@@ -478,6 +515,24 @@ fn execute(root: &Path, p: &Project, l: &Lock, paths: &[String], want: Option<&t
                 n.compile(m, "framework", &file, cp, args)?;
                 result["framework"] = json!(file);
                 artifacts.push(json!({"kind":"framework","module":k.project,"file":file}));
+            }
+            let roots: Vec<_> = n.built.keys().filter_map(|name| {
+                let dep = p.module(name)?;
+                dep.features.compose_resources.as_ref()?;
+                Some(n.dir(dep.kotlin.kmp.as_ref()?).join("compose-generated/resources"))
+            }).collect();
+            let resources = n.dir(k).join("compose-resources");
+            if !roots.is_empty() {
+                let since = Instant::now();
+                n.planned += 1;
+                if crate::compose::stage_native(&resources, &roots)? {
+                    n.ran.push(json!({"step":format!("{} {} stageComposeResources", k.project, k.target),
+                        "seconds":since.elapsed().as_secs_f32(), "why":"native resource payload changed"}));
+                }
+                result["composeResources"] = json!(resources);
+                artifacts.push(json!({"kind":"composeResources","module":k.project,"file":resources}));
+            } else {
+                files::remove(&resources)?;
             }
             result["artifacts"] = json!(artifacts);
             result["steps"] = json!(n.ran);

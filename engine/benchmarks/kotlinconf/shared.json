@@ -1,0 +1,27 @@
+{
+  "revision": "2e543d696f2916d1de652fd6df1772d370f7c65d",
+  "kiln_sha256": "4e3b911628bdc7044f0ee3d8e15ea024c0bcb9aa82d19437be95a4456810fed6",
+  "products": {
+    "jvm": {
+      "classes": 775,
+      "generated_classes": 13,
+      "generated_api_sha256": "02554105fda7c4c4e6bc3eb9755cc45195732f5a5c915dcf5f9b868e7f1d2ebc",
+      "non_resource_sha256": "0462dcd99f504665fb5854fdc8b33a9fd462c3894439c5f807a628f461558fee",
+      "resource_sha256": "a3bc7f7e0d02d3bd5c2fe71c11d9c93580b4ed42566fb6c2d41a628a70ff847b",
+      "archive_sha256": "cba3dece35f0a6e16c493c0ccf05fa635df82371d195e330b3003c30759bd716"
+    },
+    "android": {
+      "classes": 790,
+      "generated_classes": 13,
+      "generated_api_sha256": "02554105fda7c4c4e6bc3eb9755cc45195732f5a5c915dcf5f9b868e7f1d2ebc",
+      "non_resource_sha256": "94460e1fcaed28215f9fe2040ee3846db9508de9bbbc440388d09ab772ec3f89",
+      "resource_sha256": "a3bc7f7e0d02d3bd5c2fe71c11d9c93580b4ed42566fb6c2d41a628a70ff847b",
+      "archive_sha256": "62c11a266dbccc306b5e8cb371da0af3a5b90f24c099ebc8c944a0bddef9b389"
+    },
+    "iosSimulatorArm64": {
+      "abi_sha256": "0d506ae112eef8280ee8f69f772b2f30dfdba84ac1ba474704a682e9ea424943",
+      "resource_sha256": "c00cceb6b3cf13e6ddc183be9ca7966ffed78fd38bc2926f0b400e79aa840f68",
+      "archive_sha256": "ac35ce95b62f548d310f8fba08bc1fe7e8e2de8091c9e2dc7c238c6594b3dd9e"
+    }
+  }
+}
