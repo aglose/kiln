@@ -137,6 +137,12 @@ objects. A native compile can be reused when the sources, compiler,
 arguments, dependency bytes and previous output still match. Tests execute
 again even when their executable is reused.
 
+For framework and native test links, Kiln reads `kotlin.native.binary.gc`
+and `kotlin.native.binary.smallBinary` from Gradle properties. For example,
+KotlinConf sets `gc=cms` and `smallBinary=true` under that prefix.
+Changing either setting invalidates the link and keeps the compiled KLIBs.
+Other `kotlin.native.binary.*` properties are not forwarded.
+
 ## Native compiler reuse
 
 The project server keeps a Kotlin/Native compiler JVM warm for KLIB

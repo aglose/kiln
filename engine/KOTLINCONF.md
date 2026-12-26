@@ -64,7 +64,7 @@ archives or full behavioral equivalence between the engines.
 
 ## Local observations on 26 December 2026
 
-The two runs used the same release binary on a 12-core Apple M4 Pro with
+The two runs used the same release binary built from `05a7fb6` on a 12-core Apple M4 Pro with
 24 GiB of memory, macOS 26.1 and JDK 21.0.6. Setup was offline. Each row
 below gives median wall time in milliseconds. The last two rows pool the
 individual samples from both runs. The links include all 60 timings, the
@@ -85,3 +85,18 @@ work was running on this Mac. The one-minute load ranged from 5.87 to
 6.20, and the Kiln undo median varied by 136 ms across runs. Treat these
 as observations for this library on this machine. Whole-app and cold
 builds need separate measurements.
+
+## Remaining work for the application
+
+The next module is `:app:ui-components`. It needs generated Compose resource
+accessors and platform resource packaging alongside its
+[shared source sets](KMP_HIERARCHY.md). Then `:app:shared` needs Metro,
+serialization, test-only power-assert and a static simulator framework.
+Check the generated Objective-C header and exported symbols against Gradle.
+The library measurements above skip that link entirely.
+
+Before timing the Android and desktop apps, compare APK manifests, resource
+tables, Compose assets and dex class inventories, including the generated
+AboutLibraries resource. Compare desktop class names and run the same
+shared tests. For both apps verify that the edit reaches the product and
+that Kiln matches its own clean build after editing and reverting.

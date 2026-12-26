@@ -185,16 +185,30 @@ def builds(root):
         assert {(a["target"], a["kind"]) for a in native_only["artifacts"]} == {
             ("iosSimulatorArm64", "klib"), ("macosArm64", "klib")}
         assert not native_only["steps"], native_only
-        result = kiln(root, "build", ":feature", "--target", "iosSimulatorArm64", "--framework",
-                      "--locked")
-        framework = Path(result["framework"])
-        header = (framework / "Headers/Shared.h").read_text()
-        assert "@interface SharedFeature" in header
-        mach = subprocess.check_output(["otool", "-hv", framework / "Shared"], text=True)
-        assert "MH_MAGIC_64" in mach and "ARM64" in mach, mach
-        print("  iOS simulator Mach-O object and Objective-C header verified")
+        framework_check(root)
     else:
         print("  skipped Apple Kotlin/Native execution (host has no macOS Kotlin/Native 2.4.21)")
+
+
+def framework_check(root):
+    result = kiln(root, "build", ":feature", "--target", "iosSimulatorArm64", "--framework",
+                  "--locked")
+    framework = Path(result["framework"])
+    header = (framework / "Headers/Shared.h").read_text()
+    assert "@interface SharedFeature" in header
+    mach = subprocess.check_output(["otool", "-hv", framework / "Shared"], text=True)
+    assert "MH_MAGIC_64" in mach and "ARM64" in mach, mach
+    print("  iOS simulator Mach-O object and Objective-C header verified")
+    link = ["build", ":feature", "--target", "iosSimulatorArm64", "--locked", "--offline"]
+    assert not kiln(root, *link)["steps"]
+    properties = write(root, "gradle.properties", "kotlin.native.binary.gc=cms\nkotlin.native.binary.smallBinary=true\n")
+    assert not kiln(root, *link, "--klib")["steps"]
+    relinked = kiln(root, *link)
+    assert [s["step"] for s in relinked["steps"]] == [":feature iosSimulatorArm64 framework"], relinked
+    assert not kiln(root, *link)["steps"]
+    properties.write_text("kotlin.native.binary.smallBinary=invalid\n")
+    assert "kotlin.native.binary.smallBinary" in str(kiln(root, *link, ok=False))
+    print("  native binary options invalidated the link only")
 
 
 def live(root):

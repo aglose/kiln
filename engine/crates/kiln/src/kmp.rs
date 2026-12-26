@@ -90,6 +90,29 @@ fn section(k: &Kmp, test: bool) -> String {
     lock::key("klib", &format!("{}{}", k.project, if test { "@test" } else { "" }), k.target)
 }
 
+// These options affect the linked runtime. Limit the property lookup to
+// supported names. konanc only warns and falls back for unknown values.
+fn binary_options(outside: &kiln_xdl::outside::Outside) -> Res<Vec<String>> {
+    use kiln_xdl::outside::{Source, SourceKind};
+    let mut args = Vec::new();
+    for key in ["gc", "smallBinary"] {
+        let name = format!("kotlin.native.binary.{key}");
+        let value = outside.look_up(&Source {
+            kind: SourceKind::Property, name: name.clone(),
+            otherwise: Some(String::new()), at: "gradle.properties".into(),
+        })?;
+        match (key, value.as_str()) {
+            (_, "") => continue,
+            ("smallBinary", "true" | "false") |
+            ("gc", "cms" | "pmcs" | "stwms" | "noop" | "concurrent_mark_and_sweep"
+                | "parallel_mark_concurrent_sweep" | "stop_the_world_mark_and_sweep") => {}
+            _ => return Err(format!("unsupported {name} in gradle.properties")),
+        }
+        args.push(format!("-Xbinary={key}={value}"));
+    }
+    Ok(args)
+}
+
 impl<'a> Native<'a> {
     fn classpath(&mut self, k: &Kmp, test: bool) -> Res<Vec<PathBuf>> {
         let key = section(k, test);
@@ -178,6 +201,9 @@ impl<'a> Native<'a> {
         ]);
         for l in &inputs {
             args.extend(["-l".into(), s(l)]);
+        }
+        if kind != "library" {
+            args.extend(binary_options(&self.p.outside)?);
         }
         if kind != "framework" {
             let name = m
@@ -519,6 +545,20 @@ fn counts(text: &str) -> Res<(usize, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_binary_options_are_validated_and_scoped() {
+        use kiln_xdl::outside::Outside;
+        assert!(binary_options(&Outside::default()).unwrap().is_empty());
+        let opts = |gc: &str, small: &str| binary_options(&Outside::from_maps(Default::default(), [
+            ("kotlin.native.binary.gc".into(), gc.into()),
+            ("kotlin.native.binary.smallBinary".into(), small.into()),
+            ("kotlin.native.binary.other".into(), "unrelated".into()),
+        ].into()));
+        assert_eq!(opts("cms", "true").unwrap(), ["-Xbinary=gc=cms", "-Xbinary=smallBinary=true"]);
+        assert!(opts("unknown", "true").is_err());
+        assert!(opts("pmcs", "yes").is_err());
+    }
 
     #[test]
     fn native_counts_require_a_complete_summary_and_ignore_repeated_names() {
