@@ -167,16 +167,17 @@ androidLibrary {
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run`, `publish`, `why` and `stop` exist. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run`, `publish`, `why` and `stop` exist. `kiln bsp` speaks the Build Server Protocol instead. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
 | `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
 | `kiln lint :app --variant demoRelease --vital` | Checks fatal lint issues. Leave out `--vital` for the full lint report. |
-| `kiln check-style --locked --offline` | Checks the Kotlin sources of every module that has a `ktlint` or `detekt` block. With `--fix`, or as `kiln format`, ktlint first corrects what it can |
+| `kiln check-style --locked --offline` | Checks the Kotlin sources of every module that has a `ktlint` or `detekt` block. With `--fix`, or as `kiln format`, ktlint first corrects what it can, and so does detekt with `autoCorrect true` |
 | `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
 | `kiln device-test :app --device SERIAL` | Builds and installs both APKs, runs instrumentation and writes JUnit XML. Use `--assemble-only` instead of `--device SERIAL` to build without adb |
 | `kiln run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
+| [`kiln bsp install`](BSP.md) | Writes `.bsp/kiln.json`, by which editors find `kiln bsp`, a Build Server Protocol server |
 | [`kiln publish :core:data`](PUBLISHING.md) | Publish a JAR or AAR, POM and checksums to a local directory or an authenticated Maven repository |
 | [`kiln why :core:data`](WHY.md) | Explain which steps ran or were skipped in the last build and show Kotlin lookup evidence when available |
 | `kiln show :app` | Every value in effect and the line it comes from |
@@ -475,7 +476,7 @@ detekt { version "1.23.8", config ["config/detekt.yml"], baseline "detekt-baseli
 
 Each module has one step per tool. Its inputs are the sources, the settings, the baseline, every `.editorconfig` beside or above the sources and the tool itself. A step without findings is not run again until one of them changes. One with findings runs each time and fails the command. A tool that breaks, a missing settings file and a module without the tool that was asked for are failures as well. ktlint checks modules with equal settings in one process, since its start costs more than most modules.
 
-ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. By default detekt runs without types. [Explicit locked JVM classpaths](STATIC_CHECKS.md) enable type resolution. Gradle still supplies automatic variant and project classpaths.
+ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. By default detekt runs without types. [`typeResolution true`](STATIC_CHECKS.md#opt-in-to-detekt-type-resolution) gives it the class path of the module's variant, which Kiln compiles first; `classpath` adds locked JVM libraries.
 
 Import takes over both plugins only if their tasks are as the plugins made them: it compares versions, rule sets, settings and the list of files. Tasks of the project's own, added actions, conditions, `ignoreFailures`, `autoCorrect`, filters in code and other differences are named, and the plugin stays an open difference. [STATIC_CHECKS.md](STATIC_CHECKS.md) tells how to run what Kiln has no word for beside it.
 

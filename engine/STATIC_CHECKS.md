@@ -1,6 +1,6 @@
 # Run format and static checks
 
-Kiln runs ktlint and detekt by itself. You can also give detekt an explicit JVM class path for type resolution. Keep a Gradle job for Spotless, custom tasks and checks whose inputs Kiln cannot reproduce.
+Kiln runs ktlint and detekt by itself. detekt can resolve types against the class path that the module compiles with. Keep a Gradle job for Spotless, custom tasks and checks whose inputs Kiln cannot reproduce.
 
 ## ktlint and detekt without Gradle
 
@@ -15,9 +15,11 @@ Run `kiln lock` once and commit `kiln.lock`. Then:
 
 ```sh
 kiln check-style --locked           # fails on every finding; add --json for a machine
-kiln check-style :app --fix         # ktlint corrects first, then both check
-kiln format                         # only ktlint
+kiln check-style :app --fix         # correct first, then check
+kiln format                         # only the tools that correct
 ```
+
+ktlint always corrects with `--fix` and `format`. detekt does so in modules with `autoCorrect true`, which hands it `--auto-correct`; most rules that can correct come from the `detekt-formatting` plugin. A plain `check-style` never changes a file. After a correction Kiln checks the new sources, and only a check without findings is remembered.
 
 `--offline` works once the machine has the files. In CI, keep Kiln's store and `.kiln/check-style` between runs, and modules without changes are not checked again.
 
@@ -25,22 +27,37 @@ Before you drop the Gradle job, run both on the same commit and compare the find
 
 ## Opt in to detekt type resolution
 
-Plain detekt runs without types. To enable rules such as `ForbiddenMethodCall`, give the module's `detekt` block a nonempty `classpath` of versioned JVM libraries. For example, for a main source set that uses Commons Lang and Kotlin's standard library, write the following in the module.
+Plain detekt runs without types. Rules such as `ForbiddenMethodCall` need them:
+
+```
+detekt { version "1.23.8", config ["config/detekt.yml"], typeResolution true }
+```
+
+detekt then gets the class path of the module's main sources in the current variant: the locked JARs, the `classes.jar` of each AAR, the classes of the modules it uses, its own classes including generated ones such as BuildConfig, and `android.jar`. `--variant NAME` selects another variant. In `Detekt { ... }` of the project's `defaults` the field counts for all modules with a `detekt` block.
+
+- Run `kiln lock` after turning it on, and commit the result if it changed.
+- Kiln compiles what is not up to date first. If that fails, the check of the modules that need it fails, too.
+- The first run may need the network for tools that make the classes. After that, `--locked --offline` works.
+- A missing or damaged library fails the check. A module is checked again when a class or library on its path changes.
+
+detekt can miss findings where it does not resolve a type, and still exit successfully. Two cases to know:
+
+- detekt 1.23.8 contains Kotlin 2.0. In libraries and modules compiled by a newer Kotlin it sees classes and their members, but not top-level functions and properties. For the standard library, add an older one as shown below. For your own modules, expect to miss findings that depend on those.
+- Libraries that only tests use are not on this path. If `sources` includes tests, add those libraries by hand.
+
+`classpath` adds versioned JVM libraries with their dependencies. They come before the module's own path. Without `typeResolution` they are the whole path, and nothing is compiled.
 
 ```
 detekt {
   version "1.23.8"
-  sources ["src/main/kotlin"]
-  config ["config/detekt.yml"]
-  classpath ["org.jetbrains.kotlin:kotlin-stdlib:2.0.21", "org.apache.commons:commons-lang3:3.17.0"]
+  typeResolution true
+  classpath ["org.jetbrains.kotlin:kotlin-stdlib:2.0.21"]
 }
 ```
 
-Choose versions compatible with your sources and detekt's compiler. Kiln resolves these libraries and their transitive dependencies separately from the app, detekt itself and its rule plugins. It records the ordered list and checksums in `kiln.lock`. Run `kiln lock` with network access, then `kiln check-style :app --locked --offline --json` on the same machine or with the populated store. Kiln passes the JARs, the selected JDK and the module's `java` target to detekt. If a required JAR is missing or damaged when the check runs, the check fails.
+Kiln resolves this list apart from the app, detekt and its plugins, and records it with checksums in `kiln.lock`.
 
-This list is the analysis class path. Kiln does not infer a variant's compile or test class path, build project dependencies, unpack AARs or add generated classes or the Android SDK here. detekt can miss findings for unresolved types even when it exits successfully. Keep Gradle's typed tasks such as `detektMain` for comparison. Import cannot verify their class paths and never enables this option automatically. Keep Gradle for detekt `autoCorrect` too.
-
-To verify the setup, enable a type-dependent rule and deliberately call a forbidden method on a value whose type comes from a dependency. Compare the file, line, column, rule and message with Gradle. [The fixture](tests/detekt_types.py) checks how changing only the library changes that diagnostic offline.
+`kiln import` turns on neither `typeResolution` nor `autoCorrect`, and does not compare a typed class path with Gradle's. Before you drop a typed Gradle task such as `detektMain`, enable a rule that needs types, call a forbidden method on a value whose type comes from a dependency, and compare the file, line, rule and message. [The fixture](tests/detekt_types.py) does this for an AAR, another module, `android.jar` and a generated class.
 
 ## Everything else, beside Kiln
 

@@ -1,4 +1,5 @@
-"""Run detekt with and without types. Needs kiln on PATH, JAVA_HOME (17+) and Maven Central for the first lock."""
+"""Run detekt with and without types, and let it correct. Needs kiln on PATH, JAVA_HOME (17+), ANDROID_HOME with platform 36,
+and Google's repository and Maven Central for the first lock."""
 import hashlib
 import json
 import os
@@ -6,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import zipfile
 
 
 def write(path, text):
@@ -111,6 +113,175 @@ def check(folder):
     assert lock.read_bytes() == after and (root / expected["file"]).read_text() == source
 
 
+def publish_aar(repo):
+    """An Android library with one class, in the `classes.jar` of its AAR."""
+    publish(repo, "3", "Widget")
+    folder = repo / "sample/widget/1"
+    write(folder / "AndroidManifest.xml", '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="sample.widget"/>\n')
+    with zipfile.ZipFile(folder / "widget-1.aar", "w") as aar:
+        aar.write(folder / "AndroidManifest.xml", "AndroidManifest.xml")
+        aar.write(repo / "sample/api/3/api-3.jar", "classes.jar")
+        aar.writestr("R.txt", "")
+    write(folder / "widget-1.pom", """<project><modelVersion>4.0.0</modelVersion>
+<groupId>sample</groupId><artifactId>widget</artifactId><version>1</version><packaging>aar</packaging></project>
+""")
+
+
+def check_automatic(folder):
+    """`typeResolution` takes the class path that the module compiles with, and `autoCorrect` changes sources only when asked."""
+    root, repo = folder / "automatic project", folder / "automatic-repo"
+    env = dict(os.environ, KILN_STORE=str(folder / "store with spaces"), GRADLE_USER_HOME=str(folder / "gradle"))
+
+    def kiln(*args, success=True):
+        run = subprocess.run(["kiln", *args], cwd=root, env=env, text=True, capture_output=True)
+        assert (run.returncode == 0) == success, (args, run.stdout, run.stderr)
+        return run
+
+    def style(*args, success=True):
+        run = kiln(*(args if args[:1] == ("format",) else ("check-style", *args)), "--locked", "--offline", "--json", success=success)
+        data = json.loads(run.stdout)
+        assert data["ok"] == success and "steps" in data, data
+        data["ran"] = sorted(s["step"] for s in data["steps"])
+        data["found"] = sorted((p["file"], p["line"], p["rule"], p["message"].split("`")[1]) for p in data["problems"])
+        return data
+
+    publish(repo, "2", "Danger")
+    publish_aar(repo)
+    write(root / "kiln.xdl", f"""project {{
+  name "automatic"
+  tools {{ kotlin "2.3.0", androidBuildTools "36.0.0" }}
+  repositories [{{ url "{repo.as_uri()}", only ["sample"] }}, :google, :mavenCentral]
+  defaults [
+    Module {{ java 17 }},
+    Android {{ compileSdk 36, minSdk 24 }},
+    Detekt {{
+      version "1.23.8"
+      config ["rules.yml"]
+      typeResolution true
+      autoCorrect true
+      plugins ["io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8"]
+    }},
+  ]
+}}
+""")
+    write(root / "rules.yml", """style:
+  ForbiddenMethodCall:
+    active: true
+    methods: ['sample.Danger.run', 'sample.Widget.run', 'core.Box.open', 'android.util.Log.d', 'own.BuildConfig.toString']
+formatting:
+  active: true
+  autoCorrect: true
+  NoMultipleSpaces:
+    active: true
+    autoCorrect: true
+""")
+    write(root / "core/kiln.xdl", "jvmLibrary {}\n")
+    box = root / "core/src/main/kotlin/Box.kt"
+    write(box, "package core\n\nclass Box { fun open() = 1 }\n\nclass Shop { fun box() = Box() }\n")
+    write(root / "app/kiln.xdl", """androidApplication {
+  namespace "own"
+  applicationId "own"
+  versionCode 1
+  versionName "1"
+  targetSdk 36
+  buildConfig [:]
+  detekt {}
+  dependencies { implementation [:projects.core, "sample:widget:1"] }
+}
+""")
+    write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>\n")
+    call = root / "app/src/main/kotlin/Call.kt"
+    write(call, """package own
+
+fun library(api: sample.Api) = api.action().run()
+
+fun module() = core.Shop().box().open()
+
+fun android() = android.util.Log.d("a", "b")
+
+fun generated() = BuildConfig().toString()
+""")
+    # No application uses this one, and it declares nothing for detekt but the block.
+    write(root / "tool/kiln.xdl", 'jvmLibrary {\n  detekt {}\n  dependencies { implementation ["sample:api:2"] }\n}\n')
+    tool = root / "tool/src/main/kotlin/Tool.kt"
+    write(tool, "fun call(api: sample.Api) = api.action().run()\n")
+    kiln("lock")
+    lock = (root / "kiln.lock").read_bytes()
+    assert b"[tool detekt-classpath-" not in lock and b"[compile :tool]" in lock
+
+    # `lock` gets the libraries. The first run also gets the tools that make the classes, such as aapt2.
+    kiln("check-style", "--locked", success=False)
+
+    # An AAR's classes.jar, another module, android.jar and generated classes; a JAR that only `tool` uses.
+    rule = "ForbiddenMethodCall"
+    app = [(str(call.relative_to(root)), line, rule, name) for line, name in
+           [(3, "sample.Widget.run"), (5, "core.Box.open"), (7, "android.util.Log.d"), (9, "own.BuildConfig.toString")]]
+    danger = [("tool/src/main/kotlin/Tool.kt", 1, rule, "sample.Danger.run")]
+    first = style(success=False)
+    assert first["found"] == sorted(app + danger) and not first["failed"], first
+    assert (root / "kiln.lock").read_bytes() == lock
+    # A finding is never remembered as a pass.
+    assert style(success=False)["ran"] == [":app detekt", ":tool detekt"]
+    # The same sources without types have nothing to find.
+    settings = root / "tool/kiln.xdl"
+    typed = settings.read_text()
+    settings.write_text(typed.replace("detekt {}", "detekt { typeResolution false }"))
+    assert style(":tool")["ran"] == [":tool detekt"]
+    settings.write_text(typed)
+
+    # A change in another module counts, also where this module stays as it is.
+    write(call, "package own\n\nfun module() = core.Shop().box().open()\n")
+    write(box, "package core\n\nclass Other { fun open() = 1 }\n\nclass Shop { fun box() = Other() }\n")
+    assert style(":app")["ran"] == [":app detekt"]
+    assert style(":app")["ran"] == []
+    write(box, "package core\n\nclass Box { fun open() = 1 }\n\nclass Shop { fun box() = Box() }\n")
+    assert [f[3] for f in style(":app", success=False)["found"]] == ["core.Box.open"]
+    # What does not compile has no types: a failure, never a pass. The other module is still checked.
+    write(box, "package core\n\nclass Shop { fun box() = Missing() }\n")
+    broken = style(success=False)
+    assert [f["step"] for f in broken["failed"]] == [":core kotlin"] and broken["found"] == danger, broken
+    assert "core/src/main/kotlin/Box.kt:3" in str(broken["failed"]) and "Missing" in str(broken["failed"]), broken
+    write(box, "package core\n\nclass Shop { fun box() = 1 }\n")
+    write(call, "package own\n\nfun module() = core.Shop().box()\n")
+
+    # A damaged library is no reason for a pass either.
+    line = next(line for line in lock.decode().splitlines() if line.startswith("library sample:api:2 "))
+    _, _, filename, digest, *_ = line.split()
+    jar = folder / "store with spaces/files" / digest / filename
+    saved = jar.read_bytes()
+    with zipfile.ZipFile(jar, "a") as damaged:
+        damaged.writestr("more.txt", "more")
+    assert "checksum" in str(style(":tool", success=False)["failed"])
+    jar.write_bytes(saved)
+
+    # Only --fix and `format` write. The check that follows sees the corrected files, and only its result is remembered.
+    untidy = "fun  call(api:  sample.Api) = api\n"
+    tidy = "fun call(api: sample.Api) = api\n"
+    write(tool, untidy)
+    found = json.loads(kiln("check-style", ":tool", "--locked", "--offline", "--json", success=False).stdout)
+    assert {p["rule"] for p in found["problems"]} == {"NoMultipleSpaces"} and tool.read_text() == untidy, found
+    for command in [("--fix", ":tool"), ("format", ":tool")]:
+        # Another name each time: what was checked before is not checked again.
+        write(tool, untidy.replace("call", command[0].strip("-")))
+        fixed = style(*command)
+        assert fixed["formatted"] == ["tool/src/main/kotlin/Tool.kt"] and tool.read_text() == tidy.replace("call", command[0].strip("-")), fixed
+        assert fixed["ran"] == [":tool detekt", ":tool detekt format"], fixed
+        assert style(":tool")["ran"] == []
+        assert style(*command)["ran"] == []
+    # What it cannot correct still fails, each time.
+    write(tool, "fun  call(api: sample.Api) = api.action().run()\n")
+    for formatted in (["tool/src/main/kotlin/Tool.kt"], []):
+        data = style("--fix", ":tool", success=False)
+        assert data["formatted"] == formatted and data["found"] == danger, data
+    # Without `autoCorrect` nothing is corrected.
+    settings.write_text(typed.replace("detekt {}", "detekt { autoCorrect false }"))
+    write(tool, untidy)
+    data = json.loads(kiln("check-style", ":tool", "--fix", "--locked", "--offline", "--json", success=False).stdout)
+    assert not data["formatted"] and data["problems"] and tool.read_text() == untidy, data
+    assert "has no `ktlint`" in str(kiln("format", ":tool", "--locked", "--offline", success=False))
+
+
 with tempfile.TemporaryDirectory() as folder:
     check(Path(folder).resolve())
-print("locked offline detekt type resolution: ok")
+    check_automatic(Path(folder).resolve())
+print("locked offline detekt type resolution, automatic class paths and corrections: ok")

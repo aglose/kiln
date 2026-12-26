@@ -252,6 +252,15 @@ impl Engine {
         }
     }
 
+    /// After a step failed: forgets it unless its class folder is still what it last wrote. Kotlin does not always put the
+    /// old classes back after an error in the sources, and with the old record the same sources as before would run nothing.
+    pub fn forget_lost(&self, step: &str, path: &Path) -> Res {
+        let Some(v) = self.ver(step).filter(|_| self.rec(step).is_some()) else { return Ok(()) };
+        let mut now = vec![];
+        for file in crate::files::list(path, &|_| true) { now.push((crate::files::below(&file, path), self.hashes.of(&file)?)); }
+        if hash(now.iter().flat_map(|(n, h)| [n.as_bytes(), h.as_bytes().as_slice()])) == v.all { return Ok(()); }
+        self.forget(step)
+    }
     /// Looks at a class folder or jar after a step wrote it, and remembers its version. `None` if it is not there.
     pub fn look(&self, out: &str, path: &Path, kotlin: &Msg) -> Res<Option<Ver>> {
         self.index(out, path, kotlin, None)
