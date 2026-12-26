@@ -359,14 +359,30 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
                 else { "options or task overrides" };
             out.push(format!("unsupported kapt {reason}"));
         }
-        if declared(&|c| c.ends_with("AnnotationProcessor") || c == "annotationProcessor") {
+        if x["declared"].as_object().into_iter().flatten()
+            .filter(|(c, _)| c.ends_with("AnnotationProcessor") || *c == "annotationProcessor")
+            .flat_map(|(_, deps)| deps.as_array().into_iter().flatten())
+            .any(|d| a["features"]["dataBinding"] != true || !d["lib"].as_str().is_some_and(|l| l.starts_with("androidx.databinding:databinding-compiler:"))) {
             out.push("kapt changes how Gradle runs annotationProcessor dependencies".into());
         }
     }
     let Some(k) = &m.android else { return }; for f in ["renderScript", "prefabPublishing", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     let abi_split_modeled = a["splits"]["abi"].is_object();
-    let unsupported_splits: Vec<&str> = words(&e["splits"]).into_iter().filter(|s| !(*s == "abi" && abi_split_modeled)).collect();
+    let density = &a["splits"]["density"];
+    let ours = &k.splits.density;
+    let values_differ = |name: &str, expected: Value| {
+        let model = &density[name];
+        *model != expected && !(model.is_null() && expected.as_object().is_some_and(|m| m.is_empty()))
+    };
+    if (density["enable"] == true) != ours.enable || ours.enable && (
+        words(&density["include"]).into_iter().collect::<BTreeSet<_>>() != ours.densities().iter().map(String::as_str).collect()
+        || words(&density["compatibleScreens"]) != ours.compatible_screens
+        || (density["universalApk"] != false) != ours.universal_apk
+        || values_differ("versionNames", serde_json::json!(ours.version_names))
+        || values_differ("versionCodeOffsets", serde_json::json!(ours.version_code_offsets))
+    ) { out.push("density splits differ for this variant".into()); }
+    let unsupported_splits: Vec<&str> = words(&e["splits"]).into_iter().filter(|s| !(*s == "abi" && abi_split_modeled || *s == "density" && density["enable"] == true)).collect();
     if !unsupported_splits.is_empty() {
         out.push(format!("splits are not supported: {}", unsupported_splits.join(", ")));
     }
@@ -385,10 +401,11 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         if g_on != k.splits.abi.enable || g_abis != k_abis || g_univ != k_univ {
             out.push("ABI splits differ for this variant".into());
         }
-        let unsupported_abi_opts = words(&e["abiSplitUnsupported"]);
-        if g_on && !unsupported_abi_opts.is_empty() {
-            out.push(format!("ABI splits use unsupported options: {}", unsupported_abi_opts.join(", ")));
-        }
+    }
+    let unsupported = words(&e["abiSplitUnsupported"]);
+    if !unsupported.is_empty() {
+        let axis = if ours.enable { "APK" } else { "ABI" };
+        out.push(format!("{axis} splits use unsupported options: {}", unsupported.join(", ")));
     }
     for (name, ours) in [("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
         if e[name].is_array() && words(&e[name]).into_iter().collect::<BTreeSet<_>>() != ours.iter().map(String::as_str).collect() {
@@ -411,11 +428,11 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             }
         }
     }
-    if e["pseudoLocales"] == true {
-        out.push("pseudoLocalesEnabled is not supported".into());
-    }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
+    if (e["pseudoLocales"] == true) != k.build_types.iter().any(|b| b.name == v.build_type && b.pseudo_locales_enabled) {
+        out.push("pseudoLocalesEnabled differs for this variant".into());
+    }
     if k.splits.abi.enable && !k.splits.abi.accepts_filters(&k.abis_for(&v)) {
         out.push("ABI splits cannot reproduce this variant's abiFilters".into());
     }
@@ -435,7 +452,6 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     if a["features"]["dataBinding"] == true {
         if a["dataBindingForTests"] == true && m.kind == ModuleKind::AndroidApplication { out.push("dataBinding.enableForTests is not supported: tests of an application cannot have layouts with data binding".into()); }
         if x["testFixturesResources"] == true { out.push("test fixtures with Android resources are not supported together with dataBinding".into()); }
-        if has_kapt { out.push("dataBinding together with kapt is not supported".into()); }
         if m.is_feature() { out.push("dataBinding in a dynamic feature is not supported".into()); }
     }
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
@@ -1390,7 +1406,16 @@ mod tests {
         let no_univ = r#"splits { abi { enable true, include ["arm64-v8a", "x86_64"] } }"#;
         assert!(gaps_with(abi_model, no_univ).iter().any(|g| g.contains("ABI splits differ")));
 
-        // Density splits and legacy unmodeled ABI splits remain strictly reported.
+        let density = r#"{"android":{"splits":{"density":{"enable":true,"include":["mdpi"],"compatibleScreens":["small"],"versionNames":{"mdpi":"one"}}}},"effective":{"splits":["density"],"pseudoLocales":true}}"#;
+        let split = r#"splits { density { enable true, include ["mdpi"], compatibleScreens ["small"], versionNames ["mdpi":"one"] } }
+            buildTypes [debug: { pseudoLocalesEnabled true }]"#;
+        assert!(gaps_with(density, split).is_empty(), "{:?}", gaps_with(density, split));
+        for edit in ["one", "small"] {
+            let wrong = density.replace(edit, "other");
+            assert!(gaps_with(&wrong, split).iter().any(|g| g.contains("density splits differ")));
+        }
+
+        // Legacy snapshots with only a boolean cannot describe the generated outputs.
         let density_model = r#"{"android":{"splits":{"abi":{"enable":false,"include":[],"universalApk":false},"density":true}},"effective":{"splits":["density"]}}"#;
         assert!(gaps(density_model).iter().any(|g| g.contains("splits are not supported: density")));
         let both_model = r#"{"android":{"splits":{"abi":{"enable":true,"include":["arm64-v8a"],"universalApk":false},"density":true}},"effective":{"splits":["abi","density"]}}"#;
@@ -1411,7 +1436,7 @@ mod tests {
             .iter().any(|g| g.contains("defaultLocale differs")));
         assert!(gaps(loc_model).iter().any(|g| g.contains("generateLocaleConfig differs")));
 
-        // Invalid resources.properties and pseudoLocalesEnabled are strictly refused.
+        // Report invalid resources.properties and a missing pseudoLocalesEnabled setting.
         let bad_loc = r#"{"android":{"packaging":{"generateLocaleConfig":true}},"effective":{"localeConfig":true,"localeConfigInvalid":"conflicting resources.properties"}}"#;
         assert!(gaps_with(bad_loc, r#"packaging { generateLocaleConfig true }"#)
             .iter().any(|g| g.contains("conflicting resources.properties")));

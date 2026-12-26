@@ -328,6 +328,11 @@ impl Compare<'_> {
             if gradle && (v.starts_with("benchmarkRelease") || v.starts_with("nonMinifiedRelease")) { "the baseline profile plugin makes it for itself; the feature baselineProfile stands for it" } else { "" }
         });
 
+        if let Some(types) = g["buildTypes"].as_array() {
+            self.sets("pseudoLocalesEnabled",
+                types.iter().filter(|b| b["pseudoLocalesEnabled"] == true).filter_map(|b| shown(&b["name"])).collect(),
+                a.build_types.iter().filter(|b| b.pseudo_locales_enabled).map(|b| b.name.clone()).collect(), |_, _| "");
+        }
         let p = &g["packaging"];
         let more = |own: &[&str], ours: &[String]| own.iter().map(|x| x.to_string()).chain(ours.iter().cloned()).collect::<Vec<_>>();
         self.sets("packaging exclude", texts(&p["excludes"]), more(&EXCLUDES, &a.packaging.resource_excludes), |_, _| "");
@@ -337,15 +342,30 @@ impl Compare<'_> {
         self.line("compressed dex files", shown(&p["legacyDex"]), a.packaging.compress_dex.map(|v| v.to_string()), "");
         if self.m.kind == ModuleKind::AndroidApplication {
             self.line("generateLocaleConfig", shown(&p["generateLocaleConfig"]).filter(|v| v == "true"), on(a.packaging.generate_locale_config), "");
+            let density = &g["splits"]["density"];
+            let ours = &a.splits.density;
+            if density["enable"] == true || ours.enable {
+                self.line("splits density enable", on(density["enable"] == true), on(ours.enable), "");
+                self.sets("splits density include", texts(&density["include"]), ours.densities(), |_, _| "");
+                self.line("splits density compatibleScreens", Some(texts(&density["compatibleScreens"]).join(" ")), Some(ours.compatible_screens.join(" ")), "");
+                self.line("splits density universalApk", on(density["universalApk"] != false), on(ours.universal_apk), "");
+            }
+            for (axis, offsets, names) in [
+                ("abi", &a.splits.abi.version_code_offsets, &a.splits.abi.version_names),
+                ("density", &ours.version_code_offsets, &ours.version_names),
+            ] {
+                let model = &g["splits"][axis];
+                for (field, values) in [("versionCodeOffsets", serde_json::json!(offsets)), ("versionNames", serde_json::json!(names))] {
+                    let pairs = |map: &Json| map.as_object().into_iter().flatten().map(|(k, v)| format!("{k}={v}")).collect();
+                    self.sets(&format!("splits {axis} {field}"), pairs(&model[field]), pairs(&values), |_, _| "");
+                }
+            }
             if g["splits"]["abi"].is_object() || a.splits.abi.enable {
                 let g_abi = &g["splits"]["abi"];
                 let g_on = g_abi["enable"] == true;
                 self.line("splits abi enable", on(g_on), on(a.splits.abi.enable), "");
                 if g_on || a.splits.abi.enable {
                     self.sets("splits abi include", if g_on { texts(&g_abi["include"]) } else { vec![] }, a.splits.abi.abis(), |_, _| "");
-                    self.sets("splits abi versionCodeOffsets",
-                        g_abi["versionCodeOffsets"].as_object().into_iter().flatten().map(|(k, v)| format!("{k}={v}")).collect(),
-                        a.splits.abi.version_code_offsets.iter().map(|(k, v)| format!("{k}={v}")).collect(), |_, _| "");
                     self.line("splits abi universalApk", on(g_on && g_abi["universalApk"] == true), on(a.splits.abi.enable && a.splits.abi.universal_apk), "");
                 }
             }

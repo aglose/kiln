@@ -83,6 +83,9 @@ impl Engine {
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.
             if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
             if self.has_kapt(m) {
+                if self.data_binding(m).is_some() {
+                    wait.extend(uses.iter().chain(&near).flat_map(|x| ["resources", "javac"].map(|k| n(x, k))));
+                }
                 let make = self.libs("kapt", m).iter().filter(|x| x.starts_with(':')).map(|x| n(x, "javac"));
                 p.add(self, n(a, "kapt"), wait.iter().cloned().chain(make), 1.0, 450, move || self.kapt(m));
                 wait.push(n(a, "kapt"));
@@ -218,7 +221,7 @@ impl Engine {
         if !bundle {
             for s in crate::steps::active(app).filter(|s| s.attach == "apkCheck") {
                 p.add(self, format!("{a} step {}", s.name), [n(a, "apk")], 0.1, 640, move || {
-                    let apks: Vec<_> = self.apk_outputs(app)?.into_iter().map(|(_, path)| path).collect();
+                    let apks: Vec<_> = self.apk_outputs(app)?.into_iter().map(|o| o.path).collect();
                     self.declared_step(app, s, &apks)
                 });
             }

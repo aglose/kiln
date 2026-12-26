@@ -466,6 +466,7 @@ impl Engine {
         let step = format!("{} kapt", m.path);
         let at = self.at(&m.path);
         let out = at.join("kapt");
+        let binding = if self.data_binding(m).is_some() { self.binding_processor(m)? } else { databinding::Processing::default() };
         let options = m.kotlin.kapt.clone().unwrap_or_default();
         let src = self.before_kapt(m);
         let c = self.class_path(m, "compile")?;
@@ -473,28 +474,39 @@ impl Engine {
         let (tools, compiler) = self.kotlin_args(m, &at, "kapt")?;
         let mut q = tools.with("kapt-dir", s(&out)).with("correct-errors", options.correct_error_types.to_string());
         for f in self.tool("kapt")? { q = q.with("plugin", s(&f)); }
-        for arg in self.java_args(m) { q = q.with("javac-arg", arg); }
-        for (key, value) in options.javac_options {
-            q = q.with("javac-arg", key).with("javac-arg", value);
+        for arg in self.java_args(m) {
+            if arg != "-nowarn" || options.javac_options.is_empty() { q = q.with("javac-arg", arg); }
         }
+        for (key, value) in options.javac_options {
+            q = q.with("javac-arg", key);
+            if !value.is_empty() { q = q.with("javac-arg", value); }
+        }
+        for arg in binding.args { q = q.with("javac-arg", arg); }
         for (key, value) in options.arguments { q = q.with("option", format!("{key}={value}")); }
         for f in processors { q = q.with("processor", s(&f)); }
         for f in c.jars { q = q.with("lib", s(&f)); }
         for f in &src { q = q.with("source", s(f)); }
         let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).chain(sums)
-            .chain([c.key, compiler, self.tool_sum("kapt")]));
+            .chain(binding.key).chain([c.key, compiler, self.tool_sum("kapt")]));
         let mut r = Rec { key, files: self.hashed(&src, |f| self.content(f))?, saw: c.saw, ..Default::default() };
         let digest = || -> Res<String> {
-            Ok(hash(self.hashes.tree(&out)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])))
+            let mut parts = vec![];
+            for dir in ["kapt", "binding-out", "binding-in"] {
+                if dir != "kapt" && self.data_binding(m).is_none() { continue; }
+                parts.push(dir.to_string());
+                parts.extend(self.hashes.tree(&at.join(dir))?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()]));
+            }
+            Ok(hash(parts))
         };
         let old = self.rec(&step);
         let previous = old.as_ref().filter(|o| o.key == r.key);
         if let Some(o) = previous.filter(|o| options.use_build_cache && o.files == r.files && o.saw == r.saw) {
-            if out.join("classes").is_dir() && o.gives == [digest()?] { return Ok(()); }
+            if out.join("classes").is_dir() && !binding.gone && o.gives == [digest()?] { return Ok(()); }
         }
         let t = Instant::now();
         self.forget(&step)?;
         remove(&out)?;
+        if self.data_binding(m).is_some() { self.before_binding(m)?; }
         self.call(q)?;
         self.look(&format!("{step}/classes"), &out.join("classes"), &self.kotlin_tools()?)?;
         r.gives.push(digest()?);
@@ -615,7 +627,10 @@ impl Engine {
 
     pub fn javac(&self, m: &Module) -> Res {
         let step = format!("{} javac", m.path); let at = self.at(&m.path); let out = at.join("javac"); let apt_gen = at.join("apt-generated"); let is_java = |f: &PathBuf| f.extension().is_some_and(|e| e == "java");
-        let binding = self.binding_processor(m)?;
+        let binding_kapt = self.has_kapt(m) && self.data_binding(m).is_some();
+        let binding = if binding_kapt {
+            databinding::Processing { gone: self.hides_binding(m) && !at.join("binding-classes").is_dir(), ..Default::default() }
+        } else { self.binding_processor(m)? };
         let hand: Vec<PathBuf> = self.written(m).into_iter().filter(is_java).collect(); let mut src = hand.clone(); for d in [at.join("generated"), at.join("ksp"), at.join("kapt/java"), at.join("kapt/kotlin")] { src.extend(list(&d, &|n| n.ends_with(".java"))); }
         if src.is_empty() {
             if apt_gen.exists() { remove(&apt_gen)?; }
@@ -646,7 +661,9 @@ impl Engine {
                 reason = Some(format!("{}, {} changed class signatures", self.why(Some(&old), &r), cs.len()));
             }
         }
-        let why = reason.unwrap_or_else(|| self.why(last.as_ref().filter(|o| o.key == r.key), &r)); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?; self.before_binding(m)?;
+        let why = reason.unwrap_or_else(|| self.why(last.as_ref().filter(|o| o.key == r.key), &r)); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?;
+        remove(&at.join("binding-classes"))?;
+        if !binding_kapt { self.before_binding(m)?; }
         let mut q = Msg::step("javac").all("arg", a.iter().map(String::as_str)).with("out", s(&out));
         if !apt.is_empty() {
             q = q.with("gen", s(&apt_gen));

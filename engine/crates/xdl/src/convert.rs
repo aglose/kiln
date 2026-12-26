@@ -472,7 +472,7 @@ fn binding_part<'a>(kind: &str, configuration: &str, library: &'a str) -> Option
     let part = library.strip_prefix("androidx.databinding:")?.split(':').next()?;
     let ours = match part {
         "databinding-common" | "databinding-runtime" | "databinding-adapters" | "databinding-ktx" => configuration == "api",
-        "databinding-compiler" => configuration == "annotationProcessor" || kind == "androidLibrary" && matches!(configuration, "androidTestAnnotationProcessor" | "testAnnotationProcessor"),
+        "databinding-compiler" => matches!(configuration, "annotationProcessor" | "kapt") || kind == "androidLibrary" && matches!(configuration, "androidTestAnnotationProcessor" | "testAnnotationProcessor"),
         _ => false,
     };
     ours.then_some(part)
@@ -959,6 +959,7 @@ impl Names<'_> {
             if kind == "androidApplication" {
                 f.extend(quoted(x, "debugSymbolLevel").map(|v| Fact::one(at("debugSymbolLevel"), v)));
             }
+            if x["pseudoLocalesEnabled"] == true { f.push(Fact::one(at("pseudoLocalesEnabled"), "true")); }
             if let Some(debuggable) = x["debuggable"].as_bool() {
                 if debuggable != (name == "debug") {
                     f.push(Fact::one(at("debuggable"), debuggable.to_string()));
@@ -1013,6 +1014,13 @@ impl Names<'_> {
             note(format!("the key {s} needs its passwords from the environment; its entry in `signing` says under which names"));
         }
 
+        // The external Kotlin plugin adds its standard library after AGP's binding APIs.
+        if list(&m["declared"], "api").filter_map(|d| d["lib"].as_str())
+            .take_while(|l| !l.starts_with("org.jetbrains.kotlin:kotlin-stdlib:"))
+            .any(|l| l.starts_with("androidx.databinding:"))
+            && list(&m["declared"], "api").any(|d| d["lib"].as_str().is_some_and(|l| l.starts_with("org.jetbrains.kotlin:kotlin-stdlib:"))) {
+            f.push(Fact::one("kotlin.stdlibAfterBinding", "true"));
+        }
         // Dependencies.
         let kotlin = self.catalog.plugins.values().find(|p| p.0.starts_with("org.jetbrains.kotlin")).and_then(|p| p.1.clone()).unwrap_or_default();
         let (mut protoc, mut lite, mut for_kotlin) = (None, false, false);
@@ -1241,6 +1249,18 @@ impl Names<'_> {
             if p["generateLocaleConfig"] == true || m["effective"]["localeConfig"] == true {
                 f.push(Fact::one("packaging.generateLocaleConfig", "true"));
             }
+            let density = &a["splits"]["density"];
+            if density["enable"] == true {
+                f.push(Fact::one("splits.density.enable", "true"));
+                for key in ["include", "exclude", "compatibleScreens"] {
+                    f.extend(list(density, key).filter_map(Json::as_str).map(|v| Fact::of(format!("splits.density.{key}"), quote(v))));
+                }
+                if density["universalApk"] == false { f.push(Fact::one("splits.density.universalApk", "false")); }
+                for (name, offset) in density["versionCodeOffsets"].as_object().into_iter().flatten() {
+                    if let Some(n) = offset.as_i64() { f.push(Fact::one(format!("splits.density.versionCodeOffsets[{}]", quote(name)), n.to_string())); }
+                }
+                text_map("splits.density.versionNames", &density["versionNames"], &mut f);
+            }
             let abi_split = &a["splits"]["abi"];
             if abi_split["enable"] == true {
                 f.push(Fact::one("splits.abi.enable", "true"));
@@ -1256,6 +1276,7 @@ impl Names<'_> {
                         f.push(Fact::of("splits.abi.include", quote(abi)));
                     }
                 }
+                text_map("splits.abi.versionNames", &abi_split["versionNames"], &mut f);
                 for (abi, offset) in abi_split["versionCodeOffsets"].as_object().into_iter().flatten() {
                     if let Some(n) = offset.as_i64() {
                         f.push(Fact::one(format!("splits.abi.versionCodeOffsets[{}]", quote(abi)), n.to_string()));
@@ -1623,9 +1644,11 @@ mod tests {
                     "versionCode": 1, "versionName": "1.0", "desugar": false, "features": {},
                     "flavors": [], "buildTypes": [{"name": "debug", "debuggable": true, "minify": false, "coverage": false}],
                     "packaging": {"excludes": [], "pickFirsts": [], "merges": [], "generateLocaleConfig": true},
-                    "splits": {"abi": {"enable": true, "include": ["arm64-v8a", "x86_64"], "universalApk": true, "versionCodeOffsets": {"arm64-v8a": 2}}, "density": false}
+                    "splits": {"abi": {"enable": true, "include": ["arm64-v8a", "x86_64"], "universalApk": true, "versionCodeOffsets": {"arm64-v8a": 2}, "versionNames": {"x86_64":"Intel"}},
+                               "density": {"enable":true, "include":["mdpi","xxhdpi"], "compatibleScreens":["large"],
+                                           "versionCodeOffsets":{"mdpi":4}, "versionNames":{"xxhdpi":"Large"}}}
                 },
-                "effective": {"splits": ["abi"], "localeConfig": true},
+                "effective": {"splits": ["abi", "density"], "localeConfig": true},
                 "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}}
             }]
         });
@@ -1639,8 +1662,14 @@ mod tests {
         assert!(a.splits.abi.universal_apk);
         assert_eq!(a.splits.abi.abis(), ["arm64-v8a", "x86_64"]);
         assert_eq!(a.splits.abi.version_code_offsets["arm64-v8a"], 2);
+        assert_eq!(a.splits.abi.version_names["x86_64"], "Intel");
+        assert_eq!(a.splits.density.densities(), ["mdpi", "xxhdpi"]);
+        assert_eq!(a.splits.density.compatible_screens, ["large"]);
+        assert_eq!(a.splits.density.version_code_offsets["mdpi"], 4);
+        assert_eq!(a.splits.density.version_names["xxhdpi"], "Large");
+        assert!(a.splits.density.universal_apk);
         let diffs: Vec<_> = compare(&model, &p).into_iter()
-            .filter(|l| matches!(l.what.as_str(), "generateLocaleConfig" | "splits abi enable" | "splits abi include" | "splits abi universalApk" | "splits abi versionCodeOffsets") && !l.same())
+            .filter(|l| (l.what == "generateLocaleConfig" || l.what.starts_with("splits ")) && !l.same())
             .collect();
         assert!(diffs.is_empty(), "{diffs:#?}");
     }

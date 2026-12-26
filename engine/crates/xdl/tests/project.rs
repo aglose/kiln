@@ -622,9 +622,10 @@ fn metadata_rules_for_libraries() {
 }
 
 #[test]
-fn kapt_javac_options_are_only_diagnostic_limits() {
+fn kapt_javac_options_refuse_paths_and_invalid_values() {
     for (key, value) in [
-        ("-processorpath", "hidden.jar"), ("--source", "17"), ("-Xmaxerrs", "-1"),
+        ("-processorpath", "hidden.jar"), ("--source", "17"), ("-d", "../outside"),
+        ("-parameters", "true"), ("-encoding", "UTF-16"), ("-Xplugin:custom", ""), ("-J-Duser.timezone=UTC", ""), ("-Xmaxerrs", "-1"),
         ("-Xmaxwarns", "2147483648"), ("-Xmaxerrs", ""), ("-Xmaxerrs", "1 -proc:none"),
     ] {
         let text = format!(r#"jvmLibrary {{ kotlin {{ kapt {{ javacOptions ["{key}": "{value}"] }} }} }}"#);

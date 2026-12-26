@@ -3,7 +3,7 @@
 //! Android's own library does the work, in the order of its Gradle plugin:
 //! 1. `layouts` takes `<layout>`, variables and expressions out of the layouts and writes down what they said. `aapt2` sees the rest.
 //! 2. `binding` writes the classes that the project's code names, such as `ActivityMainBinding`.
-//! 3. The annotation processor, in the step `javac`, writes what makes them work, the class `BR`, and for others what is in a library.
+//! 3. The annotation processor, in `javac` or `kapt`, writes what makes them work, the class `BR`, and for others what is in a library.
 use crate::{engine::{android, hash, s, Engine, Res}, files::{below, err, list, put, remove}, worker::Msg};
 use kiln_android::{aapt2::{list_res, ResFile}, symbols::{Table, Type}, zip::Archive};
 use kiln_xdl::project::{DataBinding, Module, ModuleKind};
@@ -19,7 +19,7 @@ const OLD: &str = "-layoutinfo.bin";
 /// The ending of the list of layouts with a class.
 pub const LOG: &str = "-binding_classes.json";
 
-/// What the step `javac` needs besides its usual inputs.
+/// Extra inputs to the compiler step that runs ProcessDataBinding.
 #[derive(Default)]
 pub struct Processing { pub args: Vec<String>, /// Stands for the content of all files that the arguments name.
     pub key: Vec<String>, /// What an earlier run wrote beside the classes is not there any more, so the step must run.
@@ -141,13 +141,23 @@ impl Engine {
     pub fn binding_processor(&self, m: &Module) -> Res<Processing> {
         let mut p = Processing::default(); let at = self.at(&m.path); let work = at.join("binding-in"); let out = at.join("binding-out");
         if self.data_binding(m).is_none() { for d in [&work, &out, &at.join("binding-classes")] { if d.exists() { remove(d)?; } } return Ok(p); }
-        if self.has_kapt(m) { return Err(format!("{}: dataBinding together with kapt is not supported", m.path)); }
-        if !self.libs("apt", m).iter().any(|l| l.contains(":databinding-compiler:")) { return Err(format!("{}: data binding needs androidx.databinding:databinding-compiler as an annotationProcessor", m.path)); }
+        let kapt = self.has_kapt(m);
+        let path = if kapt { "kapt" } else { "apt" };
+        if !self.libs(path, m).iter().any(|l| l.starts_with("androidx.databinding:databinding-compiler:")) {
+            return Err(format!("{}: data binding needs androidx.databinding:databinding-compiler on the {path} path", m.path));
+        }
         let a = self.a(m)?; let api = self.sdk(a.compile_sdk)?.boot.with_file_name("data").join("api-versions.xml"); let (info, log) = (at.join("layouts/info"), at.join("binding-log"));
         let test = m.tests.is_some() || crate::instrument::target(m).is_some(); let app = m.kind == ModuleKind::AndroidApplication && !test;
         let mut arg = |k: &str, v: &str| p.args.push(format!("-Aandroid.databinding.{k}={v}")); let min = self.min_sdk(m).to_string();
         for (k, v) in [("incremental", "1"), ("artifactType", if app { "APPLICATION" } else { "LIBRARY" }), ("modulePackage", a.namespace.as_str()), ("minApi", &min), ("enableDebugLogs", "0"), ("printEncodedErrorLogs", "0"), ("isTestVariant", if test { "1" } else { "0" }), ("enableForTests", "0"), ("enableV2", "1")] { arg(k, v); }
-        for (k, f) in [("dependencyArtifactsDir", &work.join("deps")), ("layoutInfoDir", &info), ("classLogDir", &log), ("aarOutDir", &out), ("exportClassListOutFile", &work.join("classes.txt")), ("localResourceFile", &work.join("local-R.txt")), ("mergedDependenciesRFile", &work.join("other-R.txt"))] { arg(k, &s(f)); }
+        for (k, f) in [("dependencyArtifactsDir", &work.join("deps")), ("layoutInfoDir", &info), ("classLogDir", &log), ("aarOutDir", &out), ("localResourceFile", &work.join("local-R.txt"))] { arg(k, &s(f)); }
+        if !kapt || !app { arg("exportClassListOutFile", &s(&work.join("classes.txt"))); }
+        if kapt {
+            let mut files = vec![];
+            self.binding_tables(m, &mut |_, _| files.push(work.join(format!("dependency-{}.txt", files.len()))))?;
+            let paths = std::env::join_paths(files).map_err(|e| e.to_string())?;
+            arg("dependenciesRFiles", &paths.to_string_lossy());
+        } else { arg("mergedDependenciesRFile", &s(&work.join("other-R.txt"))); }
         if api.is_file() { arg("apiFile", &s(&api)); p.key.push(self.hashes.of(&api)?.to_hex().to_string()); }
         for (n, f) in self.binding_deps(m)? { p.key.extend([n, self.hashes.of(&f)?.to_hex().to_string()]); } p.key.extend(self.binding_tables_key(m)?);
         for d in [&info, &log] { for (n, h) in self.hashes.tree(d)? { p.key.extend([n, h.to_hex().to_string()]); } }
@@ -156,11 +166,16 @@ impl Engine {
     }
     /// Gathers what the annotation processor reads. It writes some files without the compiler knowing, so what an earlier run left goes away first.
     pub fn before_binding(&self, m: &Module) -> Res {
-        let at = self.at(&m.path); let (work, out) = (at.join("binding-in"), at.join("binding-out")); let deps = work.join("deps"); for d in [&work, &out, &at.join("binding-classes")] { remove(d)?; }
+        let at = self.at(&m.path); let (work, out) = (at.join("binding-in"), at.join("binding-out")); let deps = work.join("deps"); for d in [&work, &out] { remove(d)?; }
         if self.data_binding(m).is_none() { return Ok(()); }
         for d in [&deps, &out] { fs::create_dir_all(d).map_err(err(d))?; } for (n, f) in self.binding_deps(m)? { fs::copy(&f, deps.join(n)).map_err(err(&f))?; }
         let own = if m.tests.is_none() { names(&*self.table(m)?) } else { String::new() }; put(&work.join("local-R.txt"), format!("R_DEF: Internal format may change without notice\nlocal\n{own}").as_bytes())?;
-        let mut all = vec![]; self.binding_tables(m, &mut |package, t| all.push(format!("{package}\n{}", names(t))))?; put(&work.join("other-R.txt"), all.join("\n").as_bytes()).map(|_| ())
+        let mut all = vec![];
+        self.binding_tables(m, &mut |package, t| all.push(format!("{package}\n{}", names(t))))?;
+        if self.has_kapt(m) {
+            for (i, table) in all.iter().enumerate() { put(&work.join(format!("dependency-{i}.txt")), table.as_bytes())?; }
+        } else { put(&work.join("other-R.txt"), all.join("\n").as_bytes())?; }
+        Ok(())
     }
     /// Moves the classes of a library that nobody else may see: each application makes them again, with the numbers of everything it has.
     pub fn hide_binding(&self, m: &Module, classes: &Path) -> Res {
