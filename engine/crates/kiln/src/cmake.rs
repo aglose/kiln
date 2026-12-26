@@ -1,5 +1,5 @@
 //! C and C++, built by CMake and Ninja as the Android plugin calls them, or by `ndk-build`, see [`crate::ndkbuild`].
-use crate::{engine::{hash, s, Engine, Res}, files::{err, list, plain, put, remove}, ndkbuild, prefab::{explain, major, Found}};
+use crate::{engine::{hash, s, Engine, Res}, files::{err, list, plain, put, remove}, ndkbuild, prefab::{explain, major, published, Found, wanted}};
 use kiln_android::prefab::Want;
 use kiln_xdl::project::Module;
 use std::{collections::{BTreeMap, BTreeSet}, os::unix::fs::MetadataExt, path::{Path, PathBuf}, process::Command};
@@ -72,13 +72,16 @@ impl Engine {
         let files: Vec<PathBuf> = self.native_sources(m).into_iter().chain(prev.iter().flat_map(|r| &r.gives).map(PathBuf::from)).collect::<BTreeSet<_>>().into_iter().collect();
         let kind = if self.debuggable(m) { "Debug" } else { "RelWithDebInfo" }; let prefab = self.prefab(m)?;
         let mut head = vec![format!("{c:?} {abis:?} {kind} {}", self.min_sdk(m)), s(&ndk), s(&tools)]; head.extend(prefab.key.iter().cloned()); if c.ndk_build.is_some() { head.push(ndkbuild::module_path()); }
+        // Which libraries are put aside for the Prefab package. The rest of it is of no concern here.
+        let aside = self.published_libraries(m); wanted(m)?; if !published(m).is_empty() { head.push(format!("{:?}", published(m).iter().map(|x| (&x.name, &x.library_name, x.header_only)).collect::<Vec<_>>())); }
         let hash_files = |files: &[PathBuf]| -> Res<BTreeMap<String, String>> { let mut map = BTreeMap::new(); for f in files { if f.is_file() { map.insert(s(f), self.hashes.of(f)?.to_hex().to_string()); } } Ok(map) };
         let key = |files: &BTreeMap<String, String>| -> String { let mut k = head.to_vec(); for (p, h) in files { k.push(p.clone()); k.push(h.clone()); } hash(k) };
         let cur_files = hash_files(&files)?; let k = key(&cur_files);
-        if prev.as_ref().is_some_and(|r| r.key == k) && out.is_dir() { return Ok(()); }
+        if prev.as_ref().is_some_and(|r| r.key == k) && out.is_dir() && (published(m).is_empty() || aside.is_dir()) { return Ok(()); }
         let why = if prev.is_some() { "something it reads changed" } else { "first time" }; let prev_files = prev.as_ref().map(|r| &r.files); self.forget(&step)?; let now = std::time::Instant::now();
         // What is not built any more must not stay.
         for d in std::fs::read_dir(&out).into_iter().flatten().flatten() { if !abis.iter().any(|a| d.file_name() == a.as_str()) { remove(&d.path())?; } } if prefab.packages.is_empty() { remove(&at.join("prefab"))?; }
+        remove(&aside)?; if !published(m).is_empty() { std::fs::create_dir_all(&aside).map_err(err(&aside))?; }
         let jobs = self.threads.div_ceil(abis.len().max(1)).max(1);
         let mut sums = BTreeMap::new(); if c.ndk_build.is_some() { for f in self.native_sources(m).iter().filter(|f| f.is_file()) { sums.insert(s(f), self.hashes.of(f)?.to_hex().to_string()); } }
         let read = kiln_android::par_map(&abis, abis.len().max(1), |abi| {
@@ -104,12 +107,13 @@ impl Engine {
         for (n, l) in [("C", &c.c_flags), ("CXX", &c.cpp_flags)] { if !l.is_empty() { a.push(format!("-DCMAKE_{n}_FLAGS={}", l.join(" "))); } }
         for n in ["LIBRARY", "RUNTIME"] { a.push(format!("-DCMAKE_{n}_OUTPUT_DIRECTORY={}", out.display())); } a.push(format!("-DCMAKE_BUILD_TYPE={kind}"));
         let stl = c.arguments.iter().rev().find_map(|x| x.strip_prefix("-DANDROID_STL")?.trim_start_matches(":STRING").strip_prefix('=')).unwrap_or("c++_static"); let packages = at.parent().unwrap().join("prefab").join(abi).join("prefab");
-        let (made, sum) = self.prefab_files(m, prefab, &Want { abi, api, stl, ndk: major(&c.ndk) }, false, &packages)?; if !made.files.is_empty() { a.push(format!("-DCMAKE_FIND_ROOT_PATH={}", packages.display())); }
+        let want = Want { abi, api, stl, ndk: major(&c.ndk) };
+        let (made, sum) = self.prefab_files(m, prefab, &want, false, &packages)?; if !made.files.is_empty() { a.push(format!("-DCMAKE_FIND_ROOT_PATH={}", packages.display())); }
         a.extend([format!("-B{}", at.display()), "-GNinja".into()]); a.extend(c.arguments.iter().cloned());
         let run = |program: PathBuf, a: &[String]| -> Res<String> { let o = Command::new(&program).args(a).output().map_err(|e| format!("cannot start {}: {e}", program.display()))?; let said = String::from_utf8_lossy(&o.stdout).into_owned(); if o.status.success() { Ok(said) } else { Err(explain(&made)(format!("{abi}:\n{}{}", said, String::from_utf8_lossy(&o.stderr)))) } };
         // Ninja calls CMake again by itself when one of its files changed; settings changes or stale input timestamps need a fresh start.
-        let mark = at.join("kiln-settings"); let built = at.join("kiln-built"); let now = format!("{}\n{sum}", a.join("\n"));
-        if clean || std::fs::read_to_string(&mark).ok().as_ref() != Some(&now) || !at.join("build.ninja").is_file() { remove(at)?; remove(out)?; run(tools.join("cmake"), &a)?; std::fs::write(&mark, &now).map_err(err(&mark))?; }
+        let mark = at.join("kiln-settings"); let built = at.join("kiln-built"); let asks = !published(m).is_empty(); let now = format!("{}\n{sum}{}", a.join("\n"), if asks { "\nsays its targets" } else { "" });
+        if clean || std::fs::read_to_string(&mark).ok().as_ref() != Some(&now) || !at.join("build.ninja").is_file() { remove(at)?; remove(out)?; if asks { put(&at.join(QUERY), b"")?; } run(tools.join("cmake"), &a)?; std::fs::write(&mark, &now).map_err(err(&mark))?; }
         let d = s(at); let mut b = vec!["-C".to_string(), d.clone(), format!("-j{jobs}")]; b.extend(c.targets.iter().cloned()); run(ninja.clone(), &b)?; std::fs::create_dir_all(out).map_err(err(out))?;
         // The library of a target that is gone or has a new name now. Ninja knows what it once made.
         run(ninja.clone(), &["-C".into(), d.clone(), "-t".into(), "cleandead".into()])?;
@@ -118,12 +122,38 @@ impl Engine {
         for n in std::fs::read_to_string(&mark).unwrap_or_default().lines().filter(|n| !names.iter().any(|x| x == n)) { remove(&out.join(n))?; }
         for (f, n) in linked.iter().zip(&names) { put(&out.join(n), &std::fs::read(f).map_err(err(f))?)?; } put(&mark, names.join("\n").as_bytes())?;
         if stl == "c++_shared" { let host = std::fs::read_dir(ndk.join("toolchains/llvm/prebuilt")).map_err(err(ndk))?.flatten().next().ok_or("the NDK has no compiler")?.path(); let f = host.join("sysroot/usr/lib").join(about["triple"].as_str().unwrap_or("")).join("libc++_shared.so"); std::fs::copy(&f, out.join("libc++_shared.so")).map_err(err(&f))?; }
+        if asks {
+            let targets = targets(at)?; let libraries: Vec<String> = wanted(m)?.into_iter().filter(|n| matches!(library_of(&targets, n), Ok(Some(_)))).map(String::from).collect();
+            if !libraries.is_empty() { run(ninja.clone(), &[vec!["-C".to_string(), d.clone(), format!("-j{jobs}")], libraries].concat())?; }
+            self.publish_libraries(m, &want, |name| library_of(&targets, name))?;
+        }
         std::fs::write(&built, b"").map_err(err(&built))?;
         // Headers, and what CMake itself read.
         let mut read: BTreeSet<PathBuf> = run(ninja, &["-C".into(), d, "-t".into(), "deps".into()])?.lines().filter_map(|l| l.strip_prefix("    ")).map(|l| plain(&at.join(l))).collect();
         for l in std::fs::read_to_string(at.join("CMakeFiles/Makefile.cmake")).or_else(|_| std::fs::read_to_string(at.join("build.ninja"))).map_err(err(at))?.lines().filter(|l| l.contains("RERUN_CMAKE")) { read.extend(l.split_whitespace().filter(|w| w.starts_with('/')).map(|w| plain(Path::new(w)))); }
         Ok(read.into_iter().filter(|f| f.is_file()).collect())
     }
+}
+
+/// A file with this name makes CMake say what its targets are, in a folder `reply` beside it.
+const QUERY: &str = ".cmake/api/v1/query/codemodel-v2";
+
+/// The kind of each target and the file it makes, by its name in CMake. A library may have another name on disk.
+fn targets(at: &Path) -> Res<BTreeMap<String, (String, PathBuf)>> {
+    let dir = at.join(".cmake/api/v1/reply"); let read = |n: &str| -> Res<serde_json::Value> { let f = dir.join(n); serde_json::from_slice(&std::fs::read(&f).map_err(err(&f))?).map_err(|e| format!("{}: {e}", f.display())) };
+    let named = |v: &serde_json::Value| v["jsonFile"].as_str().map(String::from).ok_or_else(|| format!("{}: CMake did not say what its targets are", dir.display()));
+    // The last one is the current one.
+    let index = list(&dir, &|n| n.starts_with("index-")).pop().ok_or_else(|| format!("{}: CMake did not say what its targets are", dir.display()))?; let index = read(&index.file_name().unwrap().to_string_lossy())?;
+    let model = read(&named(index["objects"].as_array().into_iter().flatten().find(|o| o["kind"] == "codemodel").unwrap_or(&serde_json::Value::Null))?)?; let mut all = BTreeMap::new();
+    for t in model["configurations"][0]["targets"].as_array().into_iter().flatten() {
+        let t = read(&named(t)?)?; let (Some(name), Some(kind), Some(file)) = (t["name"].as_str(), t["type"].as_str(), t["artifacts"][0]["path"].as_str()) else { continue };
+        all.insert(name.to_string(), (kind.to_string(), plain(&at.join(file))));
+    }
+    Ok(all)
+}
+/// What to publish for a target with this name.
+fn library_of(targets: &BTreeMap<String, (String, PathBuf)>, name: &str) -> Res<Option<PathBuf>> {
+    match targets.get(name) { None => Ok(None), Some((kind, file)) if matches!(kind.as_str(), "SHARED_LIBRARY" | "STATIC_LIBRARY") => Ok(Some(file.clone())), Some((kind, _)) => Err(format!("the target of that name is of the kind {kind}, and only a shared or static library can be published")) }
 }
 
 /// Which of these libraries go into something that Ninja built: `build <outputs>: <rule> <inputs>`, with `$` before a space, a colon and itself.

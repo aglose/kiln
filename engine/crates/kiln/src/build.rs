@@ -79,7 +79,11 @@ impl Engine {
                 wait.push(n(a, "sqldelight"));
             }
             if m.features.aidl && !m.is_synthetic() { p.add(self, n(a, "aidl"), [], 0.1, 20, move || self.aidl(m)); wait.push(n(a, "aidl")); }
-            if m.features.native_code.is_some() && !m.is_synthetic() { p.add(self, n(a, "native"), [], 5.0, 400, move || self.native(m)); }
+            if m.features.native_code.is_some() && !m.is_synthetic() {
+                let need: Vec<String> = uses.iter().filter(|_| m.features.prefab).map(|x| n(x, "prefab")).collect();
+                p.add(self, n(a, "native"), need, 5.0, 400, move || self.native(m));
+                if !crate::prefab::published(m).is_empty() { p.add(self, n(a, "prefab"), [n(a, "native")], 0.05, 20, move || self.prefab_package(m)); }
+            }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.
             if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
             if self.has_kapt(m) {
@@ -129,7 +133,7 @@ impl Engine {
         self.compile_steps(&mut p, &all, &manifests)?;
         for m in mods.iter().copied() {
             let a = m.path.as_str();
-            let wait = ["generate", "resources", "manifest", "assets", "binding", "native", "ksp", "kotlin", "javac"]
+            let wait = ["generate", "resources", "manifest", "assets", "binding", "native", "prefab", "ksp", "kotlin", "javac"]
                 .into_iter().map(|k| n(a, k));
             let kind = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
             p.add(self, n(a, kind), wait, 0.2, 50, move || self.pack_library(m));

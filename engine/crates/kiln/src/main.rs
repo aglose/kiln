@@ -19,6 +19,7 @@ mod symbols;
 mod ndkbuild;
 mod package;
 mod prefab;
+mod maven_metadata;
 mod publish;
 mod release;
 #[allow(dead_code)] mod reach;
@@ -45,7 +46,7 @@ kiln build [MODULE | --module MODULE] [--variant NAME] [--bundle] [--steps] [--j
       --offline uses only what is on this machine.
       KILN_STRICT_IMPORT=1 makes build, test, run, device-test, lint and publish reject stale imports and recorded gaps.
 kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--artifact ARTIFACT] [--version VERSION] [--repo DIR|URL] [--steps] [--json] [--once] [--offline] [--locked]
-      publish a JVM (.jar) or Android (.aar) library with POM, .sha256 and .md5 to Maven (default ~/.m2/repository).
+      publish a JVM (.jar) or Android (.aar) library with POM, maven-metadata.xml, .sha256 and .md5 to Maven (default ~/.m2/repository).
       Set coordinates in XDL `publishing { group; artifact; version }` or on the command line.
       For HTTPS PUT, set KILN_PUBLISH_USER and KILN_PUBLISH_PASSWORD or KILN_PUBLISH_TOKEN in the environment.
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]

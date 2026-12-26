@@ -2,6 +2,7 @@
 use crate::{
     alone, engine, files, load, locked_targets, moving, solve, with_referenced_fixtures,
     engine::Engine,
+    maven_metadata::{self, escape as xml_escape, Moment, Snapshot},
     server::Out,
     How, Problem,
 };
@@ -50,6 +51,10 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
     let v = select_variant(&p, m, how.variant.as_deref())?;
     let (group, artifact, version) = resolve_coordinates(&p, m, args)?;
     let packaging = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
+    if version == "-SNAPSHOT" { return Err("a snapshot needs the version that it comes before, such as 1.2-SNAPSHOT".into()); }
+    let moment = Moment::now()?;
+    // A Prefab package in the AAR has the version that is published, also when the command line says it.
+    if !crate::prefab::published(m).is_empty() { p.publishing.entry(target.clone()).or_default().version = Some(version.clone()); }
 
     let l = locked_targets(root, &mut p, &[(target.clone(), v.name.clone())], how, out)?;
     let notes = moving::warnings(&p, &l, &v.name)?;
@@ -88,18 +93,21 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
     let pom_xml = render_pom(&group, &artifact, &version, packaging, &deps);
     let pom_bytes = pom_xml.as_bytes();
 
-    let artifact_sha256 = sha256_hex(&artifact_bytes);
-    let artifact_md5 = md5_hex(&artifact_bytes);
-    let pom_sha256 = sha256_hex(pom_bytes);
-    let pom_md5 = md5_hex(pom_bytes);
+    // What the repository has is read before anything is written, so that a metadata file nobody can add to leaves it as it was.
+    let folder = format!("{}/{artifact}", group.replace('.', "/"));
+    let (all_path, one_path) = (format!("{folder}/{}", maven_metadata::FILE), format!("{folder}/{version}/{}", maven_metadata::FILE));
+    let told = |path: &str, e: String| format!("{path}: {e}. Kiln does not replace it");
+    let all = maven_metadata::versions(repo.read(&all_path)?.as_deref(), &group, &artifact, &version, moment).map_err(|e| told(&all_path, e))?;
+    let snapshot = version.ends_with("-SNAPSHOT").then(|| Snapshot::next(repo.read(&one_path)?.as_deref(), &group, &artifact, &version, moment).map_err(|e| told(&one_path, e))).transpose()?;
+    let in_name = snapshot.as_ref().map_or(version.as_str(), |s| &s.value);
 
-    let base = format!("{}/{artifact}/{version}/{artifact}-{version}", group.replace('.', "/"));
-    let artifact_dest = repo.write(&format!("{base}.{packaging}"), &artifact_bytes)?;
-    repo.write(&format!("{base}.{packaging}.sha256"), artifact_sha256.as_bytes())?;
-    repo.write(&format!("{base}.{packaging}.md5"), artifact_md5.as_bytes())?;
-    let pom_dest = repo.write(&format!("{base}.pom"), pom_bytes)?;
-    repo.write(&format!("{base}.pom.sha256"), pom_sha256.as_bytes())?;
-    repo.write(&format!("{base}.pom.md5"), pom_md5.as_bytes())?;
+    let base = format!("{folder}/{version}/{artifact}-{in_name}");
+    let (artifact_dest, artifact_sha256, artifact_md5) = repo.write_with_sums(&format!("{base}.{packaging}"), &artifact_bytes)?;
+    let (pom_dest, pom_sha256, pom_md5) = repo.write_with_sums(&format!("{base}.pom"), pom_bytes)?;
+    // Last, because they make the files known.
+    let mut metadata_dest = vec![];
+    if let Some(s) = &snapshot { metadata_dest.push(repo.write_with_sums(&one_path, s.metadata(&group, &artifact, &version, &[packaging, "pom"]).as_bytes())?.0); }
+    metadata_dest.push(repo.write_with_sums(&all_path, all.as_bytes())?.0);
 
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect();
     let secs = started.elapsed().as_secs_f32();
@@ -111,10 +119,12 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
             "group": group,
             "artifact": artifact,
             "version": version,
+            "snapshot": snapshot.as_ref().map(|s| &s.value),
             "packaging": packaging,
             "repo": repo.location(),
             "file": artifact_dest,
             "pom": pom_dest,
+            "metadata": metadata_dest,
             "sha256": artifact_sha256,
             "md5": artifact_md5,
             "pomSha256": pom_sha256,
@@ -130,8 +140,8 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
         if how.steps {
             for w in &built.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); }
         }
-        out('o', &format!("published {group}:{artifact}:{version} ({packaging}), {} steps ran of {}, {secs:.2} s\n{}\n{}",
-            built.ran.len(), built.planned, artifact_dest, pom_dest));
+        out('o', &format!("published {group}:{artifact}:{version} ({packaging}), {} steps ran of {}, {secs:.2} s\n{}\n{}\n{}",
+            built.ran.len(), built.planned, artifact_dest, pom_dest, metadata_dest.join("\n")));
     }
     Ok(())
 }
@@ -235,25 +245,63 @@ impl Repository {
                     .header("Authorization", auth.clone())
                     .header("Content-Type", "application/octet-stream")
                     .send(bytes)
-                    .map_err(|e| {
-                        // A server can reflect a secret in a response or a redirect.
-                        let reason = match e {
-                            ureq::Error::Timeout(_) => "request timed out",
-                            ureq::Error::HostNotFound => "repository host not found",
-                            ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "TLS verification or connection failed",
-                            _ => "request failed",
-                        };
-                        format!("Maven PUT {relative}: {reason}")
-                    })?;
+                    .map_err(|e| failed("PUT", relative, e))?;
                 let status = response.status();
-                if !status.is_success() {
-                    let hint = if status.is_redirection() { " (redirects are not followed)" } else { "" };
-                    return Err(format!("Maven PUT {relative}: HTTP {}{hint}", status.as_u16()));
-                }
+                if !status.is_success() { return Err(refused("PUT", relative, status)); }
                 Ok(dest)
             }
         }
     }
+
+    /// Also its checksums, which it gives back after the place.
+    fn write_with_sums(&self, relative: &str, bytes: &[u8]) -> Result<(String, String, String), String> {
+        let (dest, sha256, md5) = (self.write(relative, bytes)?, sha256_hex(bytes), md5_hex(bytes));
+        self.write(&format!("{relative}.sha256"), sha256.as_bytes())?;
+        self.write(&format!("{relative}.md5"), md5.as_bytes())?;
+        Ok((dest, sha256, md5))
+    }
+
+    /// `None` only if the repository says that there is no such file. Anything else could be a file that must not be replaced.
+    fn read(&self, relative: &str) -> Result<Option<Vec<u8>>, String> {
+        match self {
+            Self::Local(dir) => {
+                let file = dir.join(relative);
+                match fs::read(&file) {
+                    Ok(b) => Ok(Some(b)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(files::err(&file)(e)),
+                }
+            }
+            Self::Remote { url, agent, auth } => {
+                let mut response = agent.get(&format!("{url}/{relative}"))
+                    .header("Authorization", auth.clone())
+                    // What a proxy in between remembers may be older than the last publication.
+                    .header("Cache-Control", "no-cache")
+                    .call()
+                    .map_err(|e| failed("GET", relative, e))?;
+                match response.status() {
+                    s if s.as_u16() == 200 => response.body_mut().read_to_vec().map(Some).map_err(|e| failed("GET", relative, e)),
+                    s if matches!(s.as_u16(), 404 | 410) => Ok(None),
+                    s => Err(refused("GET", relative, s)),
+                }
+            }
+        }
+    }
+}
+
+/// A server can reflect a secret in a response or a redirect, so nothing of them is repeated.
+fn failed(method: &str, relative: &str, e: ureq::Error) -> String {
+    let reason = match e {
+        ureq::Error::Timeout(_) => "request timed out",
+        ureq::Error::HostNotFound => "repository host not found",
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "TLS verification or connection failed",
+        _ => "request failed",
+    };
+    format!("Maven {method} {relative}: {reason}")
+}
+fn refused(method: &str, relative: &str, status: ureq::http::StatusCode) -> String {
+    let hint = if status.is_redirection() { " (redirects are not followed)" } else { "" };
+    format!("Maven {method} {relative}: HTTP {}{hint}", status.as_u16())
 }
 
 fn authorization() -> Result<HeaderValue, String> {
@@ -412,21 +460,6 @@ fn collect_pom_deps(e: &Engine, m: &Module) -> Result<Vec<PomDep>, String> {
         }
     }
     Ok(resolved)
-}
-
-fn xml_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(c),
-        }
-    }
-    out
 }
 
 fn render_pom(group: &str, artifact: &str, version: &str, packaging: &str, deps: &[PomDep]) -> String {

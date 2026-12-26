@@ -660,6 +660,8 @@ impl Engine {
         }
         let jni = collect_tree(&jni_dirs, &mut k)?;
 
+        let prefab = if crate::prefab::published(m).is_empty() { BTreeMap::new() } else { collect_tree(&[self.prefab_dir(m).join("prefab")], &mut k)? };
+
         let aidl_dirs = self.folders(m, "aidl");
         let aidl = collect_tree(&aidl_dirs, &mut k)?;
 
@@ -727,6 +729,7 @@ impl Engine {
                 libs: BTreeMap::new(),
                 data_binding,
                 data_binding_log,
+                prefab,
             };
             let bytes = android(kiln_android::aar::pack_aar(&spec))?;
             put(&out, &bytes)?;

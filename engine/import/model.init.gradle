@@ -424,6 +424,9 @@ def effective = { p, a, app, testMod, feature, hasAndroidTest, v, holders, resou
     ndkBuild: attempt { a.externalNativeBuild.ndkBuild.path } ? [ndk: a.ndkVersion] + ["arguments", "cFlags", "cppFlags", "targets", "abiFilters"].collectEntries { n -> [n, all { x -> x.externalNativeBuild.ndkBuild."$n" }.flatten().unique()] } : null, splits: [attempt { a.splits.abi.enable } ? "abi" : null, attempt { a.splits.density.enable } ? "density" : null].findAll(),
     parts: app ? [attempt { a.bundle.texture.enableSplit } ? "textures" : null, attempt { a.bundle.deviceTier.enableSplit } ? "device tiers" : null, attempt { a.bundle.countrySet.enableSplit } ? "countries" : null].findAll() : [],
     noCompress: ((attempt { a.androidResources.noCompress } ?: []) + none(task("process${cap(v)}Resources", "noCompress"))).unique(), locales: ((attempt { a.androidResources.localeFilters } ?: []) + all { it.resourceConfigurations }.flatten() + none(task("process${cap(v)}Resources", "localeFilters"))).unique(), localeConfig: attempt { a.androidResources.generateLocaleConfig } ?: false, pseudoLocales: attempt { type.pseudoLocalesEnabled } == true]
+  // Settings that only exist as text, such as what else users of a Prefab package link.
+  def options = [:]; ([attempt { a.externalNativeBuild.experimentalProperties }] + all { it.externalNativeBuild.experimentalProperties }).findAll().each { options.putAll(it) }
+  if (options) result.nativeOptions = options.collectEntries { k, x -> [k.toString(), x instanceof Iterable ? x.collect { it.toString() } : x.toString()] }
   if (apk || hasAndroidTest) {
     def args = [:]
     all { it.testInstrumentationRunnerArguments }.each { args.putAll(it) }
@@ -952,6 +955,7 @@ def describe = { p ->
       targetProjectPath: testMod ? attempt { a.targetProjectPath } : null,
       buildTools: attempt { a.buildToolsVersion }, resourcePrefix: attempt { a.resourcePrefix }, desugar: a.compileOptions.coreLibraryDesugaringEnabled,
       features: [compose: attempt { a.buildFeatures.compose }, buildConfig: attempt { a.buildFeatures.buildConfig }, resValues: attempt { a.buildFeatures.resValues }, viewBinding: attempt { a.buildFeatures.viewBinding }, dataBinding: attempt { a.buildFeatures.dataBinding }, aidl: attempt { a.buildFeatures.aidl }, renderScript: attempt { a.buildFeatures.renderScript }, prefab: attempt { a.buildFeatures.prefab }, prefabPublishing: attempt { a.buildFeatures.prefabPublishing }, mlModelBinding: attempt { a.buildFeatures.mlModelBinding }],
+      prefabPackage: attempt { lib && a.buildFeatures.prefabPublishing ? [name: p.name, version: p.version.toString(), modules: a.prefab.collect { x -> [name: x.name, headers: x.headers == null ? null : p.file(x.headers).path, libraryName: x.libraryName, headerOnly: x.headerOnly] }] : null },
       dataBindingForTests: attempt { a.dataBinding.enableForTests } == true,
       flavors: a.productFlavors.toList().sort { f -> (attempt { a.flavorDimensionList } ?: []).indexOf(f.dimension) }.collect { f -> [name: f.name, dimension: f.dimension,
         testApplicationId: attempt { f.testApplicationId }, testRunner: attempt { f.testInstrumentationRunner },

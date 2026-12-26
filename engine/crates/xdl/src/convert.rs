@@ -520,6 +520,17 @@ fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
 /// Lists that CMake or `ndk-build` gets, in the model and in the build file.
 pub const NATIVE: [(&str, &str); 5] = [("arguments", "arguments"), ("cFlags", "cFlags"), ("cppFlags", "cppFlags"), ("targets", "targets"), ("abiFilters", "abis")];
 
+/// Android's plugin builds native code for the kinds of processors in `ndk { abiFilters }` too. For an app Kiln filters what it
+/// packs, but a Prefab package has whatever was built.
+pub fn published_abis(m: &Json) -> Vec<&str> {
+    if list(&m["android"]["prefabPackage"], "modules").next().is_none() {
+        return vec![];
+    }
+    let (e, tool) = (&m["effective"], if m["effective"]["cmake"].is_object() { "cmake" } else { "ndkBuild" });
+    let said: Vec<&str> = list(&e[tool], "abiFilters").filter_map(Json::as_str).collect();
+    list(e, "abiFilters").filter_map(Json::as_str).filter(|a| !said.contains(a)).collect()
+}
+
 /// Only import prebuilt helper APKs that travel with the project. A generated
 /// APK might exist on the importing machine but need a Gradle task on CI.
 pub fn device_helper_files(root: &str, dir: &str, files: &Json) -> Option<Vec<String>> {
@@ -747,12 +758,6 @@ impl Names<'_> {
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != default_module).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
         f.extend(parts);
-        for x in ["prefabPublishing"] {
-            if a["features"][x] == true {
-                note(format!("Kiln does not have the build feature {x} yet"));
-            }
-        }
-
         for x in ["viewBinding", "prefab"] {
             if a["features"][x] == true {
                 features.insert(x);
@@ -867,7 +872,24 @@ impl Names<'_> {
             late.extend(text(c, "ndk").map(|v| Fact::one("nativeCode.ndk", quote(&v))));
             late.extend(text(c, "version").filter(|v| v != "3.22.1").map(|v| Fact::one("nativeCode.cmakeVersion", quote(&v))));
             for (theirs, ours) in NATIVE {
-                late.extend(list(c, theirs).filter_map(Json::as_str).map(|v| Fact::of(format!("nativeCode.{ours}"), quote(v))));
+                let more = if ours == "abis" { published_abis(m) } else { vec![] };
+                late.extend(list(c, theirs).filter_map(Json::as_str).chain(more).map(|v| Fact::of(format!("nativeCode.{ours}"), quote(v))));
+            }
+            for x in list(&a["prefabPackage"], "modules") {
+                let Some(name) = text(x, "name") else { continue };
+                let mut parts = vec![];
+                parts.extend(text(x, "headers").map(|h| format!("headers {}", quote(&in_module(&h)))));
+                parts.extend(text(x, "libraryName").map(|n| format!("libraryName {}", quote(&n))));
+                parts.extend((x["headerOnly"] == true).then(|| "headerOnly true".to_string()));
+                let exports: Vec<String> = list(&m["effective"]["nativeOptions"], &format!("prefab.{name}.exportLibraries")).filter_map(Json::as_str).map(quote).collect();
+                if !exports.is_empty() {
+                    parts.push(format!("exportLibraries [{}]", exports.join(", ")));
+                }
+                f.push(Fact::one(format!("prefabPublishing[{}]", key(&name)), format!("{{ {} }}", parts.join(", "))));
+            }
+            // The package has the version of the project, and in Kiln that is the one to publish.
+            if let Some(v) = text(&a["prefabPackage"], "version").filter(|v| v != "unspecified" && list(&a["prefabPackage"], "modules").next().is_some()) {
+                f.push(Fact::one("publishing.version", quote(&v)));
             }
         }
 
