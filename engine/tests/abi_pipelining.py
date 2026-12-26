@@ -71,6 +71,26 @@ def kiln(root, *args):
     return json.loads(result.stdout)
 
 
+def lock(root):
+    """Give a throttled repository time to recover before timing any builds."""
+    for delay in (60, 120, None):
+        result = subprocess.run(["kiln", "lock", "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
+        if result.returncode == 0:
+            return
+        print(result.stdout, flush=True)
+        if result.returncode != 1 or delay is None:
+            result.check_returncode()
+        # The resolver can group several failures in one diagnostic, each
+        # followed by the list of modules that requested the dependency.
+        errors = json.loads(result.stdout)["errors"]
+        failures = [line for error in errors for line in error["message"].splitlines()
+                    if not line.startswith("  used by ")]
+        if not failures or not all(line.endswith(": the server says 429 Too Many Requests") for line in failures):
+            result.check_returncode()
+        print(f"Dependency download rate limited. Retrying kiln lock in {delay}s.", flush=True)
+        time.sleep(delay)
+
+
 def build(root, label, offline=True):
     start = time.monotonic()
     args = ["build", "--locked"] + (["--offline"] if offline else [])
@@ -89,7 +109,7 @@ def build(root, label, offline=True):
 def run(root, benchmark):
     project(root)
     edit(root)
-    subprocess.run(["kiln", "lock"], cwd=root, check=True)
+    lock(root)
     _, _, initial = build(root, "initial", offline=False)
     assert not build(root, "unchanged")[1]
     if benchmark:
@@ -172,13 +192,13 @@ def run(root, benchmark):
     config = root / "lib/kiln.xdl"
     original = config.read_text()
     write(config, original.replace("androidLibrary {", 'androidLibrary {\n  kotlin { compilerArguments ["-nowarn"] }'))
-    subprocess.run(["kiln", "lock"], cwd=root, check=True)
+    lock(root)
     _, _, full = build(root, "full classpath")
     assert ":api kotlin" in seen(":lib kotlin") and ":lib kotlin" in seen(":app kotlin")
     assert full == {k: v for k, v in initial.items() if k != "lib/abi.jar"}
     parity("full classpath", full)
     write(config, original)
-    subprocess.run(["kiln", "lock"], cwd=root, check=True)
+    lock(root)
     assert build(root, "restore ABI")[2] == initial
     parity("restore ABI", initial)
 
@@ -196,7 +216,7 @@ def run(root, benchmark):
 import androidx.compose.runtime.Composable
 @Composable fun Screen() { println(result()) }
 """)
-    subprocess.run(["kiln", "lock"], cwd=root, check=True)
+    lock(root)
     _, steps, compose = build(root, "Compose + KSP", offline=False)
     assert ":app ksp" in steps and any("Store_Impl" in k for k in compose)
     for step in (":app kotlin", ":app ksp"):
