@@ -392,6 +392,7 @@ fn declared(m: &Module) -> String {
         l.push(format!("{:?} {:?} {:?} {:?} {}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>(), a.tested_app, a.self_instrumenting));
         for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); }
     } else { l.push(m.java.to_string()); }
+    if m.testing.orchestrator { l.push("androidx test orchestrator".into()); }
     let locked_helpers: Vec<_> = m.testing.helpers.iter().filter(|h| !matches!(h, kiln_xdl::project::On::File(_))).collect();
     if !locked_helpers.is_empty() { l.push(format!("helpers {locked_helpers:?}")); }
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }

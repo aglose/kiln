@@ -53,6 +53,40 @@ mod tests {
         run::<()>(&st, &Limits { at_once: 1, memory: 0 }, false, |i| { seen.lock().unwrap().push(i); Ok(()) }).unwrap(); assert_eq!(*seen.lock().unwrap(), [1, 2, 0, 3]);
         assert!(run::<()>(&[], &L, false, |_| Ok(())).unwrap().is_empty());
     }
+    #[test]
+    fn kotlin_can_pass_the_full_class_index_but_runtime_and_mixed_sources_wait() {
+        use crate::{build::Plan, engine::Engine, files::{remove, unique, write, Store}, lock::Lock};
+        let root = std::env::temp_dir().join(format!("kiln-pipeline-{}", unique()));
+        write(&root.join("kiln.xdl"), br#"project { name "pipeline", tools { kotlin "2.4.21" } }"#).unwrap();
+        for m in ["api", "use"] {
+            write(&root.join(m).join("kiln.xdl"), b"jvmLibrary {}").unwrap();
+            write(&root.join(m).join("src/main/kotlin/A.kt"), b"class A").unwrap();
+        }
+        let project = kiln_xdl::load(&root, &[]).unwrap();
+        let variant = project.module(":use").unwrap().variants().remove(0);
+        let mut lock = Lock::default();
+        lock.lists.insert("compile :use".into(), vec![":api".into()]);
+        let engine = Engine::open(project, lock, variant, ":use", std::sync::Arc::new(Store::open())).unwrap();
+        let all = engine.needed(&[engine.module(":use").unwrap()]).unwrap();
+        for mixed in [false, true] {
+            if mixed { write(&root.join("use/src/main/java/J.java"), b"class J {}").unwrap(); }
+            let mut plan = Plan::default();
+            engine.compile_steps(&mut plan, &all, &Default::default()).unwrap();
+            // With one slot and a long downstream compile, the order tests
+            // actual plan edges without relying on thread timing or a JVM.
+            for step in &mut plan.steps {
+                if step.name == ":use kotlin" { step.cost = 100.0; }
+            }
+            let runs = run::<()>(&plan.steps, &Limits { at_once: 1, memory: 2600 }, false, |_| Ok(())).unwrap();
+            let at = |name| runs.iter().position(|r| plan.steps[r.step].name == name).unwrap();
+            assert!(at(":api kotlin") < at(":use kotlin"));
+            assert_eq!(at(":api class index") < at(":use kotlin"), mixed);
+            assert!(at(":api class index") < at(":api javac"));
+            assert!(at(":api javac") < at(":use javac"));
+        }
+        remove(&root).unwrap();
+    }
+
     #[test] fn memory_is_kept() {
         let st: Vec<_> = (0..40).map(|i| s(&[], 1.0, if i == 7 { 500 } else { 40 })).collect(); let (m, max) = (AtomicU32::new(0), AtomicU32::new(0));
         let r = run::<()>(&st, &L, false, |i| { let now = m.fetch_add(st[i].memory, SeqCst) + st[i].memory; if i != 7 { max.fetch_max(now, SeqCst); } else { assert_eq!(now, 500); } std::thread::sleep(Duration::from_micros(300)); m.fetch_sub(st[i].memory, SeqCst); Ok(()) }).unwrap();

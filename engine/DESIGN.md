@@ -156,7 +156,8 @@ androidLibrary {
 - `viewBinding` writes the same classes as Android's plugin; the version is that of the small library they need.
 - `dataBinding` uses the library and the annotation processor of Android's plugin, and brings the dependencies that the plugin adds. `addKtx false` and `addDefaultAdapters false` leave out the optional ones. As in Gradle without kapt, only Java can hold `@BindingAdapter` and `@Bindable`, and Kotlin does not see the class `BR`.
 - `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. With `ndkBuild "src/main/jni/Android.mk"` it runs the NDK's `ndk-build` instead. A module uses one of the two. The module keeps the libraries as they were made; the app strips them when it knows the NDK.
-- `prefab {}` offers the C++ libraries in the module's AARs to `nativeCode`: to CMake for `find_package`, to `ndk-build` for `$(call import-module,prefab/<name>)`. Kiln picks the library that fits the processor, the lowest Android version, the NDK and the C++ library, and says why when none does. It does not make AARs with C++ libraries for others (`prefabPublishing`).
+- `prefab {}` offers the C++ libraries in the module's AARs to `nativeCode`: to CMake for `find_package`, to `ndk-build` for `$(call import-module,prefab/<name>)`. Kiln picks the library that fits the processor, the lowest Android version, the NDK and the C++ library, and says why when none does.
+- `prefabPublishing` puts a module's own C++ libraries and headers into its AAR as such a package, for [others](PUBLISHING.md#c-and-c-libraries) and for the modules of the same project. What Android's plugin would leave out in silence, such as a target that builds no library, is an error.
 - `resValues` declares generated Android resources by type and name. A build type wins over a flavor, and the highest-priority flavor wins over the module default. Only the winning values are read. The importer checks them against Gradle's generation task. It reports unverified keys without printing their values.
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
@@ -166,18 +167,20 @@ androidLibrary {
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run`, `publish`, `why` and `stop` exist. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run`, `publish`, `why` and `stop` exist. `kiln bsp` speaks the Build Server Protocol instead. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
 | `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
 | `kiln lint :app --variant demoRelease --vital` | Checks fatal lint issues. Leave out `--vital` for the full lint report. |
-| `kiln check-style --locked --offline` | Checks the Kotlin sources of every module that has a `ktlint` or `detekt` block. With `--fix`, or as `kiln format`, ktlint first corrects what it can |
+| `kiln check-style --locked --offline` | Checks the Kotlin sources of every module that has a `ktlint` or `detekt` block. With `--fix`, or as `kiln format`, ktlint first corrects what it can, and so does detekt with `autoCorrect true` |
 | `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
 | `kiln device-test :app --device SERIAL` | Builds and installs both APKs, runs instrumentation and writes JUnit XML. Use `--assemble-only` instead of `--device SERIAL` to build without adb |
 | `kiln run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
+| [`kiln bsp install`](BSP.md) | Writes `.bsp/kiln.json`, by which editors find `kiln bsp`, a Build Server Protocol server |
 | [`kiln publish :core:data`](PUBLISHING.md) | Publish a JAR or AAR, POM and checksums to a local directory or an authenticated Maven repository |
 | [`kiln why :core:data`](WHY.md) | Explain which steps ran or were skipped in the last build and show Kotlin lookup evidence when available |
+| [`kiln cache status`, `kiln cache gc`](CACHE.md) | Show and trim the results of earlier steps. An HTTP server can share them |
 | `kiln show :app` | Every value in effect and the line it comes from |
 | `kiln edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
 | `kiln check` | Check build files. A full comparison of Gradle and Kiln outputs remains planned. |
@@ -193,7 +196,7 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 5. **No dex merging in debug builds.** Android 7 and later load many dex files, so a library is converted once and put in the app as it is.
 6. **Longest chain first**, with a limit on memory as well as on cores.
 
-A cache of finished work comes last, and only for what can never change for a given input: the dex of a library, L8, global synthetics.
+A cache of finished work comes last: the dex of a library, L8, global synthetics, and the [results of complete steps](CACHE.md), which another checkout or machine can restore.
 
 What Kiln cannot remove is the Kotlin compiler's own work.
 
@@ -474,7 +477,7 @@ detekt { version "1.23.8", config ["config/detekt.yml"], baseline "detekt-baseli
 
 Each module has one step per tool. Its inputs are the sources, the settings, the baseline, every `.editorconfig` beside or above the sources and the tool itself. A step without findings is not run again until one of them changes. One with findings runs each time and fails the command. A tool that breaks, a missing settings file and a module without the tool that was asked for are failures as well. ktlint checks modules with equal settings in one process, since its start costs more than most modules.
 
-ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. By default detekt runs without types. [Explicit locked JVM classpaths](STATIC_CHECKS.md) enable type resolution. Gradle still supplies automatic variant and project classpaths.
+ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. By default detekt runs without types. [`typeResolution true`](STATIC_CHECKS.md#opt-in-to-detekt-type-resolution) gives it the class path of the module's variant, which Kiln compiles first; `classpath` adds locked JVM libraries.
 
 Import takes over both plugins only if their tasks are as the plugins made them: it compares versions, rule sets, settings and the list of files. Tasks of the project's own, added actions, conditions, `ignoreFailures`, `autoCorrect`, filters in code and other differences are named, and the plugin stays an open difference. [STATIC_CHECKS.md](STATIC_CHECKS.md) tells how to run what Kiln has no word for beside it.
 
@@ -526,7 +529,7 @@ kiln device-test :app --device emulator-5554 --locked \
 
 Kiln imports prebuilt APKs declared with Gradle's `androidTestUtil(files("fixtures/accounts.apk"))` when the files are in the project. In the application module the equivalent is `testing { device { helpers [{ files ["fixtures/accounts.apk"] }] } }`. These paths start in the module directory. Kiln installs declared helpers first, then command-line helpers in order. It checks that each package ID is distinct from the app, the runner APK and every other helper. An installation failure stops the run. Kiln leaves installed packages on the device, including helpers installed before a failure. Use a disposable emulator for a clean device on each run.
 
-File helpers are separate inputs. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Kiln also supports Maven and project helpers. [Android Test Orchestrator](ORCHESTRATOR.md) requires an explicit flag and pinned Maven helpers.
+File helpers are separate inputs. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Kiln also supports Maven and project helpers. [Android Test Orchestrator](ORCHESTRATOR.md) requires pinned Maven helpers and either `testing.device.orchestrator` or `--orchestrator`. Kiln imports Gradle’s `ANDROIDX_TEST_ORCHESTRATOR` execution mode for application tests.
 
 Use a debuggable, unminified application with minSdk 21 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, run test annotation processors or support standalone test modules.
 

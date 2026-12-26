@@ -1,11 +1,15 @@
 """Check Compose stack trace mappings in R8 releases and bundles across app/library modules and Kotlin versions."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
+
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
 
 
 def build(root, *args):

@@ -12,6 +12,9 @@ from zipfile import ZipFile
 
 from duckduckgo import compare_graph
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 REVISION = "ab60c8c98e1cb9a130389416463ecaf555cec655"
 MODULE = Path("privacy-config/privacy-config-internal")
 PATCH_DIR = Path("config-patches")
@@ -341,6 +344,8 @@ def prepare(source, root, variant, revision=REVISION):
     imported = kiln(root, variant, "import")
     assert imported["variant"] == variant and not imported["gaps"]
     compare_graph(root, variant)
+    if variant == "playDebug" and revision == REVISION:
+        assert not imported["order"], imported["order"][:5]
     # Check the saved migration without another Gradle invocation. Import
     # reports order separately, while strict comparison fails on it too.
     lock = (root / "kiln.lock").read_bytes()

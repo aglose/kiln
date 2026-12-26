@@ -9,6 +9,9 @@ from zipfile import ZipFile
 from aidl_apt import kiln, sha256
 from kapt import write
 
+# Restoring generated files is part of what this checks.
+os.environ["KILN_CACHE"] = "on"
+
 
 def tool(root):
     src = write(root, "tool.c", r"""
@@ -101,8 +104,11 @@ def check(root):
         hits = [s["step"] for s in restored["steps"] if s["why"] == "restored verified generator outputs"]
         assert hits == [":app step assets"], restored
         assert sha256(other / restored["apk"]) == original
-    cache = Path(os.environ["KILN_STORE"]) / "generators"
-    next(cache.glob("*/0")).write_bytes(b"corrupt")
+    cache = Path(os.environ["KILN_STORE"]) / "actions"
+    # The entry says what kind of action it is, and names its bytes.
+    entry = next(p for p in cache.glob("ac/*/*") if p.read_text().splitlines()[1].startswith("wasm "))
+    blob = entry.read_text().splitlines()[1].split()[1]
+    (cache / "cas" / blob[:2] / blob).write_bytes(b"corrupt")
     (root / ".kiln/debug/app/steps/assets/config").unlink()
     recovered = kiln(root, *flags)
     assert sha256(apk) == original

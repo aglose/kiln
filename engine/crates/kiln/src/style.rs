@@ -5,20 +5,31 @@
 //! found something always is.
 use crate::{engine::{hash, s, Engine, Rec, Res}, files::{self, err}, lock, server::Out, test::class_pattern, How};
 use kiln_xdl::project::{Chosen, Detekt, Ktlint, Module, Project, Variant};
+use kiln_android::zip::Archive;
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex}, time::Instant};
 
 /// Its folder in `.kiln`. No variant can have this name.
 const NAME: &str = "check-style";
 /// Changes when the same inputs could give another result because Kiln runs the tools in another way.
-const VERSION: &str = "1";
+const VERSION: &str = "2";
 
 /// What a command asks for.
 pub struct Want<'a> {
     pub modules: &'a [&'a str],
-    /// ktlint corrects what it can before anything is checked.
+    /// ktlint, and detekt with `autoCorrect`, correct what they can before anything is checked.
     pub fix: bool,
-    /// Without detekt, which corrects nothing.
-    pub only_ktlint: bool,
+    /// Without detekt where it corrects nothing.
+    pub only_correcting: bool,
+}
+/// Which tools of a module to look at.
+#[derive(Clone, Copy, PartialEq)]
+enum Which { All, /// ktlint, and detekt with `autoCorrect`.
+    Correcting, Ktlint, /// detekt with `autoCorrect`.
+    Detekt }
+impl Which {
+    fn ktlint(self) -> bool { self != Which::Detekt }
+    fn detekt(self, d: &Detekt) -> bool { match self { Which::All => true, Which::Correcting | Which::Detekt => d.auto_correct, Which::Ktlint => false } }
+    fn any(self, m: &Module) -> bool { m.features.ktlint.is_some() && self.ktlint() || m.features.detekt.as_ref().is_some_and(|d| self.detekt(d)) }
 }
 
 #[derive(Clone, Copy)]
@@ -34,14 +45,61 @@ impl Tool<'_> {
     fn settings(&self, m: &Module) -> String {
         match self {
             Tool::Ktlint(k) => format!("{k:?}"),
-            Tool::Detekt(d) if !d.classpath.is_empty() => format!("{d:?} jvm-target {}", m.java),
+            Tool::Detekt(d) if typed(d) => format!("{d:?} jvm-target {}", m.java),
             Tool::Detekt(d) => format!("{d:?}"),
         }
     }
 }
 
+/// Whether detekt looks up types at all.
+fn typed(d: &Detekt) -> bool { d.type_resolution || !d.classpath.is_empty() }
+fn wants_types(m: &Module) -> bool { m.features.detekt.as_ref().is_some_and(|d| d.type_resolution) }
+
+/// What a module compiles with, and its own classes, for `typeResolution`.
+struct Types { path: Vec<PathBuf>, /// Those of `kiln.lock` that it is made of.
+    libraries: Vec<String>, /// Stands for the content of all of it.
+    key: String }
+
 /// One tool on one module, with everything it reads.
-struct Task<'a> { m: &'a Module, tool: Tool<'a>, step: String, sources: Vec<PathBuf>, rec: Rec }
+struct Task<'a> { m: &'a Module, tool: Tool<'a>, step: String, sources: Vec<PathBuf>, types: Option<&'a Types>, rec: Rec }
+
+/// The builds that `typeResolution` needs: the same as those of `kiln build`, so what one of them compiled the other need not.
+struct Classes<'a> { root: &'a Path, how: &'a How, lock: lock::Lock, app: String, v: Variant, held: Option<Engine> }
+impl Classes<'_> {
+    /// Compiles these modules with all that they use. Gives the class paths of those where that went well, and what did not.
+    fn of(&mut self, modules: &[String], notes: &Mutex<BTreeSet<String>>) -> Res<(BTreeMap<String, Types>, Vec<(String, String)>)> {
+        if modules.is_empty() { return Ok(Default::default()); }
+        let mut p = crate::load(self.root)?;
+        crate::with_referenced_fixtures(&mut p);
+        let e = crate::engine(p, self.lock.clone(), self.v.clone(), &self.app, &mut self.held)?;
+        let of = modules.iter().map(|m| e.module(m)).collect::<Res<Vec<_>>>()?;
+        e.fetch(&of, self.how.offline)?;
+        let done = e.compile(&of)?;
+        // What the compilers warn of is for `kiln build` to say.
+        notes.lock().unwrap().extend(e.notes.lock().unwrap().iter().filter(|n| n.starts_with("changed while")).cloned());
+        let mut all = BTreeMap::new();
+        for m in &of {
+            let needs: BTreeSet<&str> = e.needed(&[m])?.iter().map(|m| m.path.as_str()).collect();
+            // A step without a module, such as looking at a library, may be for anyone.
+            if done.failed.iter().any(|(step, _)| step.split_once(' ').is_none_or(|(of, _)| !of.starts_with(':') || needs.contains(of))) { continue; }
+            all.insert(m.path.clone(), types(e, m)?);
+        }
+        let failed = done.failed.into_iter().map(|(step, x)| (step, crate::Problem::all(self.root, &x).iter().map(|p| p.to_string()).collect::<Vec<_>>().join("\n"))).collect();
+        Ok((all, failed))
+    }
+}
+fn types(e: &Engine, m: &Module) -> Res<Types> {
+    let c = e.class_path(m, "compile")?;
+    let (mut path, mut key) = (vec![], vec![c.key.clone()]);
+    // BuildConfig, bindings and other generated classes are among the module's own.
+    for part in ["kotlin", "javac", "kapt/classes"] {
+        let id = format!("{} {part}", m.path);
+        if let Some(v) = e.ver(&id) { path.push(e.at(&m.path).join(part)); key.extend([id, v.all]); }
+    }
+    key.extend(c.saw.into_iter().flat_map(|(id, v)| [id, v.all]));
+    path.extend(c.jars);
+    Ok(Types { path, libraries: e.libs("compile", m).iter().filter(|n| !n.starts_with([':', '.'])).cloned().collect(), key: hash(key) })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Finding { file: PathBuf, line: u32, column: u32, rule: String, message: String }
@@ -58,23 +116,46 @@ pub fn run(root: &Path, want: &Want, how: &How, out: &Out) -> Res {
     let mut p = crate::load(root)?;
     crate::with_referenced_fixtures(&mut p);
     let of = chosen_modules(&p, want)?;
-    let l = locked(root, &mut p, how, out)?;
+    let which = if want.only_correcting { Which::Correcting } else { Which::All };
+    let around = around(&p, how)?;
+    let l = locked(root, &mut p, &of, around.as_ref(), how, out)?;
     let compared = l.list("import").first().cloned().unwrap_or_default();
     let notes = crate::moving::warnings(&p, &l, &compared)?;
+    let mut classes = around.map(|(app, v, _)| Classes { root, how, lock: l.clone(), app, v, held: None });
     let v = Variant { name: NAME.into(), flavors: vec![], build_type: String::new() };
     let e = Engine::open(p, l, v, "", Arc::new(files::Store::open()))?;
     e.notes.lock().unwrap().extend(notes);
+    let mut types = |which: Which| -> Res<(BTreeMap<String, Types>, Vec<(String, String)>)> {
+        let Some(c) = &mut classes else { return Ok(Default::default()) };
+        let mut need = vec![];
+        for n in &of {
+            let m = e.module(n)?;
+            if let Some(d) = m.features.detekt.as_ref().filter(|d| d.type_resolution && which.detekt(d)) {
+                if !detekt_sources(&e.p, m, d)?.is_empty() { need.push(n.clone()); }
+            }
+        }
+        c.of(&need, &e.notes)
+    };
 
     let mut formatted = vec![];
     let mut broken = vec![];
     if want.fix {
-        let tasks: Vec<Task> = tasks(&e, &of, true)?.into_iter().filter(|t| stale(&e, t)).collect();
-        broken = e.format(&tasks, how, &mut formatted)?;
+        // One after the other: detekt reads what ktlint wrote. What does not compile is said by the check below.
+        for which in [Which::Ktlint, Which::Detekt] {
+            let (types, _) = types(which)?;
+            let tasks = tasks(&e, &of, which, &types)?;
+            // Also where detekt puts up with what it found.
+            let l: Vec<&Task> = tasks.iter().filter(|t| stale(&e, t) || e.rec(&t.step).is_some_and(|r| !r.gives.is_empty())).collect();
+            broken = e.format(&l, how, &mut formatted)?;
+            if !broken.is_empty() { break; }
+        }
     }
-    let tasks = tasks(&e, &of, want.only_ktlint)?;
+    let (types, failed) = if broken.is_empty() { types(which)? } else { Default::default() };
+    let tasks = tasks(&e, &of, which, &types)?;
     let mut found: Vec<(&Task, Vec<Finding>)> = vec![];
     // Files that could not be corrected because a tool did not work say nothing about the sources.
     if broken.is_empty() {
+        broken = failed;
         let (stale, same): (Vec<&Task>, Vec<&Task>) = tasks.iter().partition(|t| stale(&e, t));
         for t in same { e.notes.lock().unwrap().extend(e.rec(&t.step).into_iter().flat_map(|r| r.gives)); }
         e.get(&stale, how)?;
@@ -99,6 +180,7 @@ pub fn run(root: &Path, want: &Want, how: &How, out: &Out) -> Res {
     let ok = broken.is_empty() && found.is_empty();
     let (ran, notes, seconds) = (e.ran.lock().unwrap(), e.notes.lock().unwrap(), t.elapsed().as_secs_f32());
     formatted.sort();
+    formatted.dedup();
     let formatted: Vec<String> = formatted.iter().map(|f| files::below(f, root)).collect();
     if how.json {
         let v = serde_json::json!({
@@ -134,8 +216,8 @@ pub fn used(p: &Project) -> bool { p.modules.iter().any(|m| m.features.ktlint.is
 
 /// The modules that are asked for and have a tool. Asking for one without is a mistake, and so is a project without any.
 fn chosen_modules(p: &Project, want: &Want) -> Res<Vec<String>> {
-    let has = |m: &Module| m.features.ktlint.is_some() || m.features.detekt.is_some() && !want.only_ktlint;
-    let tools = if want.only_ktlint { "`ktlint`" } else { "`ktlint` or `detekt`" };
+    let has = |m: &Module| if want.only_correcting { Which::Correcting } else { Which::All }.any(m);
+    let tools = if want.only_correcting { "`ktlint`, or `detekt` with `autoCorrect`," } else { "`ktlint` or `detekt`" };
     for n in want.modules {
         let m = p.module(n).ok_or_else(|| format!("there is no module {n}"))?;
         if !has(m) { return Err(format!("{n} has no {tools} in {}", m.file)); }
@@ -145,36 +227,52 @@ fn chosen_modules(p: &Project, want: &Want) -> Res<Vec<String>> {
     Ok(all)
 }
 
+/// The application, the variant and what the lock must know for `typeResolution`, if a module has it.
+type Around = (String, Variant, Vec<(String, String)>);
+fn around(p: &Project, how: &How) -> Res<Option<Around>> {
+    if !p.modules.iter().any(wants_types) { return Ok(None); }
+    crate::whole(p, how, wants_types).map(Some)
+}
+/// What `kiln lock` must find class paths for, besides what it builds.
+pub fn targets(p: &Project, how: &How) -> Res<Vec<(String, String)>> { Ok(around(p, how)?.map_or(vec![], |a| a.2)) }
+
 /// `kiln.lock` as it must be for these build files. The tools belong to no variant, so a project without an application has one, too.
-fn locked(root: &Path, p: &mut Project, how: &How, out: &Out) -> Res<lock::Lock> {
+fn locked(root: &Path, p: &mut Project, of: &[String], around: Option<&Around>, how: &How, out: &Out) -> Res<lock::Lock> {
+    let need: Vec<(String, String)> = around.iter().flat_map(|(app, v, _)| of.iter().filter_map(|n| p.module(n)).filter(|m| wants_types(m)).map(|m| (m.path.clone(), crate::compile::variant_of(p, app, v, m).name))).collect();
+    let lacks = |l: &lock::Lock| need.iter().find(|(m, v)| !l.lists.contains_key(&lock::key("compile", m, v))).map(|(m, v)| format!("it has no class path for {}", format!("{m} {v}").trim_end()));
     let old = crate::read_lock(root)?;
     crate::moving::check(root, old.as_ref().unwrap_or(&lock::Lock::default()))?;
-    let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p) { None => return Ok(old.unwrap()), Some(w) => w } };
+    let why = match &old { None => "there is none yet".to_string(), Some(l) => match l.stale(p).or_else(|| lacks(l)) { None => return Ok(old.unwrap()), Some(w) => w } };
     if how.locked { return Err(format!("{} does not fit the build files: {why}. With --locked Kiln leaves it as it is: run `kiln lock` and add the file to your change", lock::FILE)); }
     if !how.json { out('o', &format!("{}: {why}; looking for the libraries", lock::FILE)); }
     let old = old.unwrap_or_default();
     let mut apps = crate::known(p, &old);
+    apps.extend(around.iter().flat_map(|a| a.2.iter().cloned()));
     // The next build then finds what it needs, if it is clear which one that will be.
     if apps.is_empty() { if let Ok((a, v)) = crate::choose(p, None, how) { apps.insert((a, v.name)); } }
-    crate::write_lock(root, p, &old, apps, how, out)
+    let l = crate::write_lock(root, p, &old, apps, how, out)?;
+    match lacks(&l) { None => Ok(l), Some(w) => Err(format!("{}: {w}. Select a variant that this module has with --variant, or give its detekt a `classpath`", lock::FILE)) }
 }
 
 fn stale(e: &Engine, t: &Task) -> bool { e.rec(&t.step).is_none_or(|r| r.key != t.rec.key || r.files != t.rec.files) }
 
-fn tasks<'e>(e: &'e Engine, of: &[String], only_ktlint: bool) -> Res<Vec<Task<'e>>> {
+/// Without those that want types and are not in `types`: they, or what they use, do not compile.
+fn tasks<'e>(e: &'e Engine, of: &[String], which: Which, types: &'e BTreeMap<String, Types>) -> Res<Vec<Task<'e>>> {
     let mut all = vec![];
     for n in of {
         let m = e.module(n)?;
-        let tools = m.features.ktlint.iter().map(Tool::Ktlint).chain(m.features.detekt.iter().filter(|_| !only_ktlint).map(Tool::Detekt));
+        let tools = m.features.ktlint.iter().filter(|_| which.ktlint()).map(Tool::Ktlint).chain(m.features.detekt.iter().filter(|d| which.detekt(d)).map(Tool::Detekt));
         for tool in tools {
-            let t = task(e, m, tool)?;
-            if t.sources.is_empty() { e.notes.lock().unwrap().insert(format!("{n}: there are no Kotlin files for {}", tool.name())); } else { all.push(t); }
+            let t = task(e, m, tool, types.get(n))?;
+            if t.sources.is_empty() { e.notes.lock().unwrap().insert(format!("{n}: there are no Kotlin files for {}", tool.name())); }
+            else if t.types.is_some() || !matches!(tool, Tool::Detekt(d) if d.type_resolution) { all.push(t); }
         }
     }
     Ok(all)
 }
 
-fn task<'a>(e: &Engine, m: &'a Module, tool: Tool<'a>) -> Res<Task<'a>> {
+fn task<'a>(e: &Engine, m: &'a Module, tool: Tool<'a>, types: Option<&'a Types>) -> Res<Task<'a>> {
+    let types = types.filter(|_| matches!(tool, Tool::Detekt(d) if d.type_resolution));
     let dir = e.p.root.join(&m.dir);
     let mut settings = vec![];
     let mut setting = |name: &str, base: &Path, f: &str| {
@@ -193,20 +291,21 @@ fn task<'a>(e: &Engine, m: &'a Module, tool: Tool<'a>) -> Res<Task<'a>> {
         Tool::Detekt(d) => {
             for f in &d.config { setting("config", &e.p.root, f)?; }
             if let Some(f) = &d.baseline { setting("baseline", &dir, f)?; }
-            if !d.classpath.is_empty() { settings.push(e.java.join("release")); }
-            sources(&e.p, m, &d.files, tool.name(), &DETEKT_SOURCES.map(String::from))?
+            if typed(d) { settings.push(e.java.join("release")); }
+            detekt_sources(&e.p, m, d)?
         }
     };
     // ktlint takes its rules from these files, and so do rules of ktlint within detekt.
     if matches!(tool, Tool::Ktlint(_)) || matches!(tool, Tool::Detekt(d) if !d.plugins.is_empty()) { settings.extend(editor_configs(&sources)); }
-    let mut rec = Rec { key: hash([VERSION.to_string(), tool.settings(m)].into_iter().chain(tool.lists().iter().map(|l| e.tool_sum(l)))), ..Default::default() };
+    let mut rec = Rec { key: hash([VERSION.to_string(), tool.settings(m)].into_iter().chain(tool.lists().iter().map(|l| e.tool_sum(l))).chain(types.map(|t| t.key.clone()))), ..Default::default() };
     for f in sources.iter().chain(&settings) { rec.files.insert(s(f), e.hashes.of(f)?.to_hex().to_string()); }
     let sources: BTreeSet<PathBuf> = sources.into_iter().collect();
-    Ok(Task { m, tool, step: format!("{} {}", m.path, tool.name()), sources: sources.into_iter().collect(), rec })
+    Ok(Task { m, tool, step: format!("{} {}", m.path, tool.name()), sources: sources.into_iter().collect(), types, rec })
 }
 
 /// What detekt's plugin for Gradle reads unless it is told otherwise.
 const DETEKT_SOURCES: [&str; 4] = ["src/main/java", "src/test/java", "src/main/kotlin", "src/test/kotlin"];
+fn detekt_sources(p: &Project, m: &Module, d: &Detekt) -> Res<Vec<PathBuf>> { sources(p, m, &d.files, "detekt", &DETEKT_SOURCES.map(String::from)) }
 fn kotlin(n: &str) -> bool { n.ends_with(".kt") || n.ends_with(".kts") }
 /// `kotlin` and `java` of every source set, also of those that no build uses, and the folders that the build file adds.
 fn all_sets(dir: &Path, m: &Module) -> Vec<String> {
@@ -262,12 +361,10 @@ impl Engine {
         let whys: Vec<String> = tasks.iter().map(|t| self.why_run(t)).collect();
         for t in tasks { self.forget(&t.step)?; }
         let done = Mutex::new(vec![]);
-        // Each of them is a Java of its own with a Kotlin compiler in it.
-        let at_once = (self.threads / 2).min(crate::engine::machine_memory() as usize / 2048).clamp(1, 8);
-        kiln_resolve::net::spread(processes(tasks), at_once, |group, _| {
+        kiln_resolve::net::spread(processes(tasks), self.at_once(), |group, _| {
             let t = Instant::now();
             let l: Vec<&Task> = group.iter().map(|i| tasks[*i]).collect();
-            let r = match l[0].tool { Tool::Ktlint(k) => self.ktlint(k, &l, false), Tool::Detekt(d) => self.detekt(d, l[0]).map(|r| vec![r]) };
+            let r = match l[0].tool { Tool::Ktlint(k) => self.ktlint(k, &l, false), Tool::Detekt(d) => self.detekt(d, l[0], false).map(|r| vec![r]) };
             for i in &group { self.worked(&tasks[*i].step, t, whys[*i].as_str()); }
             let mut done = done.lock().unwrap();
             match r {
@@ -280,29 +377,39 @@ impl Engine {
         Ok(done.into_iter().map(|(i, r)| (tasks[i], r)).collect())
     }
 
-    /// Lets ktlint write to the sources. What it cannot correct the check says afterwards; here only that it did not work counts.
-    fn format(&self, tasks: &[Task], how: &How, formatted: &mut Vec<PathBuf>) -> Res<Vec<(String, String)>> {
-        let tasks: Vec<&Task> = tasks.iter().collect();
-        self.get(&tasks, how)?;
-        let mut broken = vec![];
-        for group in processes(&tasks) {
+    /// Each of them is a Java of its own with a Kotlin compiler in it.
+    fn at_once(&self) -> usize { (self.threads / 2).min(crate::engine::machine_memory() as usize / 2048).clamp(1, 8) }
+
+    /// Lets the tools write to the sources. What they cannot correct the check says afterwards; here only that one did not work counts.
+    /// Nothing is remembered of these runs, not even that one found nothing: only the check knows the files as they are now.
+    fn format(&self, tasks: &[&Task], how: &How, formatted: &mut Vec<PathBuf>) -> Res<Vec<(String, String)>> {
+        self.get(tasks, how)?;
+        let files: BTreeSet<&PathBuf> = tasks.iter().flat_map(|t| &t.sources).collect();
+        // Two that write to the same file must not do so at the same time.
+        let at_once = if files.len() == tasks.iter().map(|t| t.sources.len()).sum::<usize>() { self.at_once() } else { 1 };
+        let done = Mutex::new((vec![], vec![]));
+        kiln_resolve::net::spread(processes(tasks), at_once, |group, _| {
             let l: Vec<&Task> = group.iter().map(|i| tasks[*i]).collect();
-            let Tool::Ktlint(k) = l[0].tool else { continue };
             let t = Instant::now();
-            let r = self.ktlint(k, &l, true);
-            for t in &l {
-                for f in &t.sources {
-                    // It wrote them, so for this run they are as they were meant to be.
-                    self.hashes.mine(f);
-                    if self.hashes.of(f)?.to_hex().as_str() != t.rec.files[&s(f)] { formatted.push(f.clone()); }
-                }
-            }
+            let r = match l[0].tool { Tool::Ktlint(k) => self.ktlint(k, &l, true).map(|_| ()), Tool::Detekt(d) => self.detekt(d, l[0], true).map(|_| ()) };
+            let mut done = done.lock().unwrap();
             for x in &l {
                 let step = format!("{} format", x.step);
+                for f in &x.sources {
+                    // It wrote them, so for this run they are as they were meant to be.
+                    self.hashes.mine(f);
+                    match self.hashes.of(f) {
+                        Ok(h) => if h.to_hex().as_str() != x.rec.files[&s(f)] { done.0.push(f.clone()); },
+                        Err(e) => done.1.push((step.clone(), e)),
+                    }
+                }
                 self.worked(&step, t, self.why_run(x));
-                if let Err(e) = &r { broken.push((step, e.clone())); }
+                if let Err(e) = &r { done.1.push((step, e.clone())); }
             }
-        }
+        });
+        let (files, mut broken) = done.into_inner().unwrap();
+        formatted.extend(files);
+        broken.sort();
         Ok(broken)
     }
 
@@ -343,27 +450,40 @@ impl Engine {
         by_module(tasks, found)
     }
 
-    /// detekt can finish successfully with missing types. Check every locked input before giving it the class path.
-    fn detekt_classpath(&self, key: &str) -> Res<String> {
-        let mut jars = vec![];
-        for name in self.lock.parts(key) {
-            let entries = self.lock.libraries.get(name).filter(|l| !l.is_empty())
-                .ok_or_else(|| format!("{} lists no files for detekt classpath entry {name}", lock::FILE))?;
-            for entry in entries {
-                let file = self.store.find(name, entry)?;
-                if !entry.file.ends_with(".jar") { return Err(format!("detekt classpath needs JVM JARs, got {}", entry.file)); }
-                if files::sha256(&file)? != entry.sum { return Err(format!("detekt classpath: {} differs from the checksum in {}", file.display(), lock::FILE)); }
-                kiln_android::zip::Archive::open(&file).map_err(|e| format!("detekt classpath: {e}"))?;
-                jars.push(file);
+    /// The files of a library of the lock, each checked against its checksum.
+    fn verified(&self, name: &str) -> Res<Vec<PathBuf>> {
+        let entries = self.lock.libraries.get(name).filter(|l| !l.is_empty())
+            .ok_or_else(|| format!("{} lists no files for detekt classpath entry {name}", lock::FILE))?;
+        entries.iter().map(|entry| {
+            let file = self.store.find(name, entry)?;
+            if files::sha256(&file)? != entry.sum { return Err(format!("detekt classpath: {} differs from the checksum in {}", file.display(), lock::FILE)); }
+            Ok(file)
+        }).collect()
+    }
+
+    /// detekt can finish successfully with missing types. Check every input before giving it the class path.
+    fn detekt_classpath(&self, d: &Detekt, types: Option<&Types>) -> Res<String> {
+        let mut path = vec![];
+        if let Some(key) = lock::detekt_classpath(d) {
+            for name in self.lock.parts(&key) {
+                for file in self.verified(name)? {
+                    if file.extension().is_none_or(|e| e != "jar") { return Err(format!("detekt classpath needs JVM JARs, got {}", file.display())); }
+                    path.push(file);
+                }
             }
+            if path.is_empty() { return Err(format!("{} has no JARs for detekt classpath {key}: run `kiln lock`", lock::FILE)); }
         }
-        if jars.is_empty() { return Err(format!("{} has no JARs for detekt classpath {key}: run `kiln lock`", lock::FILE)); }
-        std::env::join_paths(&jars).map_err(|e| format!("detekt classpath: {e}"))?
+        if let Some(t) = types {
+            for name in &t.libraries { self.verified(name)?; }
+            path.extend(t.path.iter().cloned());
+        }
+        for f in path.iter().filter(|f| !f.is_dir()) { Archive::open(f).map_err(|e| format!("detekt classpath: {e}"))?; }
+        std::env::join_paths(&path).map_err(|e| format!("detekt classpath: {e}"))?
             .into_string().map_err(|_| "detekt classpath needs UTF-8 paths".into())
     }
 
-    fn detekt(&self, d: &Detekt, t: &Task) -> Said {
-        let at = self.at(&t.m.path).join("detekt");
+    fn detekt(&self, d: &Detekt, t: &Task, correct: bool) -> Said {
+        let at = self.at(&t.m.path).join(if correct { "detekt-format" } else { "detekt" });
         let report = at.join("report.xml");
         files::remove(&report)?;
         fs::create_dir_all(&at).map_err(err(&at))?;
@@ -372,9 +492,10 @@ impl Engine {
         if !d.config.is_empty() { args.extend(["--config".into(), join(d.config.iter().map(|f| files::plain(&self.p.root.join(f))).collect())?]); }
         if let Some(f) = &d.baseline { args.extend(["--baseline".into(), s(&files::plain(&self.p.root.join(&t.m.dir).join(f)))]); }
         if let Some(l) = lock::detekt_plugins(d) { args.extend(["--plugins".into(), join(self.tool(&l)?)?]); }
-        if let Some(key) = lock::detekt_classpath(d) {
+        if correct { args.push("--auto-correct".into()); }
+        if typed(d) {
             let target = if t.m.java == 8 { "1.8".into() } else { t.m.java.to_string() };
-            args.extend(["--classpath".into(), self.detekt_classpath(&key)?, "--jdk-home".into(), s(&self.java), "--jvm-target".into(), target]);
+            args.extend(["--classpath".into(), self.detekt_classpath(d, t.types)?, "--jdk-home".into(), s(&self.java), "--jvm-target".into(), target]);
         }
         for (on, flag) in [(d.build_upon_default, "--build-upon-default-config"), (d.all_rules, "--all-rules"), (d.disable_defaults, "--disable-default-rulesets")] { if on { args.push(flag.into()); } }
         let o = self.java_tool(&at, "io.gitlab.arturbosch.detekt.cli.Main", &self.tool(&lock::detekt(d))?, &args)?.current_dir(&self.p.root).output().map_err(|e| format!("cannot run Java: {e}"))?;
@@ -392,7 +513,7 @@ impl Engine {
 pub fn as_gradle(p: &Project, m: Option<&Module>, name: &str, theirs: &serde_json::Value) -> Res {
     let odd = kiln_xdl::convert::static_tool_gaps(theirs);
     if !odd.is_empty() { return Err(odd.join("; ")); }
-    if name == "detekt" && (m.and_then(|m| m.features.detekt.as_ref()).is_some_and(|d| !d.classpath.is_empty()) || !theirs["classpath"].is_null()) {
+    if name == "detekt" && (m.and_then(|m| m.features.detekt.as_ref()).is_some_and(|d| typed(d)) || !theirs["classpath"].is_null()) {
         return Err("Kiln cannot compare the detekt classpath with Gradle's".into());
     }
     let list = |key: &str| -> Vec<String> { theirs[key].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
@@ -430,7 +551,7 @@ pub fn as_gradle(p: &Project, m: Option<&Module>, name: &str, theirs: &serde_jso
             same("allRules", d.all_rules == on("allRules"));
             same("disableDefaultRuleSets", d.disable_defaults == on("disableDefaultRuleSets"));
             same("exclude", sorted(&d.files.exclude) == sorted(&list("exclude")));
-            sources(p, m, &d.files, name, &DETEKT_SOURCES.map(String::from))?
+            detekt_sources(p, m, d)?
         }
     };
     if !differ.is_empty() { return Err(format!("its {} in {} differs", differ.join(", "), m.file)); }
@@ -533,7 +654,7 @@ mod tests {
     }
     fn folder() -> PathBuf { std::env::temp_dir().join(format!("kiln-style-{}", files::unique())) }
     fn task<'a>(m: &'a Module, tool: Tool<'a>, sources: &[&str]) -> Task<'a> {
-        Task { m, tool, step: format!("{} {}", m.path, tool.name()), sources: sources.iter().map(PathBuf::from).collect(), rec: Rec::default() }
+        Task { m, tool, step: format!("{} {}", m.path, tool.name()), sources: sources.iter().map(PathBuf::from).collect(), types: None, rec: Rec::default() }
     }
 
     #[test]
@@ -621,7 +742,7 @@ mod tests {
     fn asks_only_modules_that_have_the_tool() {
         let d = folder();
         let p = project(&d, &[("both", "ktlint { version \"1.8.0\" }\n  detekt { version \"1.23.8\" }"), ("one", r#"detekt { version "1.23.8" }"#), ("none", "")]);
-        let ask = |modules: &[&str], only_ktlint| chosen_modules(&p, &Want { modules, fix: false, only_ktlint });
+        let ask = |modules: &[&str], only_correcting| chosen_modules(&p, &Want { modules, fix: false, only_correcting });
         assert_eq!(ask(&[], false).unwrap(), [":both", ":one"]);
         assert_eq!(ask(&[], true).unwrap(), [":both"]);
         assert_eq!(ask(&[":one"], false).unwrap(), [":one"]);
@@ -631,7 +752,7 @@ mod tests {
         let bare = folder();
         let q = project(&bare, &[("none", "")]);
         // Nothing to check is no success.
-        assert!(chosen_modules(&q, &Want { modules: &[], fix: false, only_ktlint: false }).unwrap_err().contains("no module has"));
+        assert!(chosen_modules(&q, &Want { modules: &[], fix: false, only_correcting: false }).unwrap_err().contains("no module has"));
         assert!(used(&p) && !used(&q));
         for d in [d, bare] { files::remove(&d).unwrap(); }
     }

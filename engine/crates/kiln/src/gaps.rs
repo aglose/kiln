@@ -168,7 +168,7 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
     let (mut unknown, mut advice) = root_plugins(model);
     let mut tools = vec![]; static_tools(model, ":", p, &mut unknown, &mut tools);
     // A helper dependency alone says nothing about Gradle's execution mode.
-    if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if l.group == "androidx.test" && l.name == "orchestrator"))) {
+    if p.modules.iter().any(|m| !m.testing.orchestrator && crate::instrument::declares_orchestrator(m)) {
         advice.push("androidTestUtil declares Android Test Orchestrator. To request isolation explicitly, use device-test --orchestrator with the supported application runner and helper versions.".into());
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
@@ -359,14 +359,30 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
                 else { "options or task overrides" };
             out.push(format!("unsupported kapt {reason}"));
         }
-        if declared(&|c| c.ends_with("AnnotationProcessor") || c == "annotationProcessor") {
+        if x["declared"].as_object().into_iter().flatten()
+            .filter(|(c, _)| c.ends_with("AnnotationProcessor") || *c == "annotationProcessor")
+            .flat_map(|(_, deps)| deps.as_array().into_iter().flatten())
+            .any(|d| a["features"]["dataBinding"] != true || !d["lib"].as_str().is_some_and(|l| l.starts_with("androidx.databinding:databinding-compiler:"))) {
             out.push("kapt changes how Gradle runs annotationProcessor dependencies".into());
         }
     }
-    let Some(k) = &m.android else { return }; for f in ["renderScript", "prefabPublishing", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
+    let Some(k) = &m.android else { return }; for f in ["renderScript", "mlModelBinding"] { if a["features"][f] == true { out.push(format!("the build feature {f} is not supported")); } }
     if e.is_null() { return; }
     let abi_split_modeled = a["splits"]["abi"].is_object();
-    let unsupported_splits: Vec<&str> = words(&e["splits"]).into_iter().filter(|s| !(*s == "abi" && abi_split_modeled)).collect();
+    let density = &a["splits"]["density"];
+    let ours = &k.splits.density;
+    let values_differ = |name: &str, expected: Value| {
+        let model = &density[name];
+        *model != expected && !(model.is_null() && expected.as_object().is_some_and(|m| m.is_empty()))
+    };
+    if (density["enable"] == true) != ours.enable || ours.enable && (
+        words(&density["include"]).into_iter().collect::<BTreeSet<_>>() != ours.densities().iter().map(String::as_str).collect()
+        || words(&density["compatibleScreens"]) != ours.compatible_screens
+        || (density["universalApk"] != false) != ours.universal_apk
+        || values_differ("versionNames", serde_json::json!(ours.version_names))
+        || values_differ("versionCodeOffsets", serde_json::json!(ours.version_code_offsets))
+    ) { out.push("density splits differ for this variant".into()); }
+    let unsupported_splits: Vec<&str> = words(&e["splits"]).into_iter().filter(|s| !(*s == "abi" && abi_split_modeled || *s == "density" && density["enable"] == true)).collect();
     if !unsupported_splits.is_empty() {
         out.push(format!("splits are not supported: {}", unsupported_splits.join(", ")));
     }
@@ -385,10 +401,11 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
         if g_on != k.splits.abi.enable || g_abis != k_abis || g_univ != k_univ {
             out.push("ABI splits differ for this variant".into());
         }
-        let unsupported_abi_opts = words(&e["abiSplitUnsupported"]);
-        if g_on && !unsupported_abi_opts.is_empty() {
-            out.push(format!("ABI splits use unsupported options: {}", unsupported_abi_opts.join(", ")));
-        }
+    }
+    let unsupported = words(&e["abiSplitUnsupported"]);
+    if !unsupported.is_empty() {
+        let axis = if ours.enable { "APK" } else { "ABI" };
+        out.push(format!("{axis} splits use unsupported options: {}", unsupported.join(", ")));
     }
     for (name, ours) in [("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
         if e[name].is_array() && words(&e[name]).into_iter().collect::<BTreeSet<_>>() != ours.iter().map(String::as_str).collect() {
@@ -411,11 +428,11 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             }
         }
     }
-    if e["pseudoLocales"] == true {
-        out.push("pseudoLocalesEnabled is not supported".into());
-    }
     // What the build files say about this variant.
     let name = x["variant"].as_str().unwrap_or(""); let Some(v) = m.variants().into_iter().find(|v| v.name == name) else { out.push(format!("the build files give it no variant {name}")); return };
+    if (e["pseudoLocales"] == true) != k.build_types.iter().any(|b| b.name == v.build_type && b.pseudo_locales_enabled) {
+        out.push("pseudoLocalesEnabled differs for this variant".into());
+    }
     if k.splits.abi.enable && !k.splits.abi.accepts_filters(&k.abis_for(&v)) {
         out.push("ABI splits cannot reproduce this variant's abiFilters".into());
     }
@@ -428,14 +445,14 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     match (&m.features.native_code, e["native"].as_array().is_some_and(|l| !l.is_empty())) {
         (Some(n), true) => { let (c, tool) = if n.ndk_build.is_some() { (&e["ndkBuild"], "ndk-build") } else { (&e["cmake"], "CMake") }; let lists = [&n.arguments, &n.c_flags, &n.cpp_flags, &n.targets, &n.abis]; // Both take a folder for the file with the usual name in it.
             let place = |f: &Path| { let f = files::plain(f); if ["CMakeLists.txt", "Android.mk"].iter().any(|u| f.ends_with(u)) { f.parent().unwrap().to_path_buf() } else { f } };
-            if c["ndk"] != n.ndk.as_str() || place(Path::new(words(&e["native"])[0])) != place(&base.join(n.ndk_build.as_ref().unwrap_or(&n.cmake))) || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| words(&c[w.0]) != *l) { out.push(format!("{tool} gets other settings from Gradle than nativeCode says")); } }
+            if c["ndk"] != n.ndk.as_str() || place(Path::new(words(&e["native"])[0])) != place(&base.join(n.ndk_build.as_ref().unwrap_or(&n.cmake))) || c["version"].as_str().is_some_and(|v| v != n.cmake_version) || NATIVE.iter().zip(lists).any(|(w, l)| { let mut theirs = words(&c[w.0]); if w.1 == "abis" { theirs.extend(kiln_xdl::convert::published_abis(x)); } theirs != *l }) { out.push(format!("{tool} gets other settings from Gradle than nativeCode says")); } }
         (None, false) => {} _ => out.push("native code built by CMake or ndk-build is in only one of Gradle and the build files".into()) }
+    prefab_publishing(x, m, p, &base, out);
     variant_settings(x, m, p, &v, &base, out);
     for (n, ours) in [("viewBinding", m.features.view_binding.is_some()), ("dataBinding", m.features.data_binding.is_some()), ("aidl", m.features.aidl), ("prefab", m.features.prefab)] { if (a["features"][n] == true) != ours { out.push(format!("{n} is on in only one of Gradle and the build files")); } }
     if a["features"]["dataBinding"] == true {
         if a["dataBindingForTests"] == true && m.kind == ModuleKind::AndroidApplication { out.push("dataBinding.enableForTests is not supported: tests of an application cannot have layouts with data binding".into()); }
         if x["testFixturesResources"] == true { out.push("test fixtures with Android resources are not supported together with dataBinding".into()); }
-        if has_kapt { out.push("dataBinding together with kapt is not supported".into()); }
         if m.is_feature() { out.push("dataBinding in a dynamic feature is not supported".into()); }
     }
     let mut same = |what: &str, gradle: Option<String>, kiln: Option<String>| if gradle.is_some() && gradle != kiln { out.push(format!("{what} is {} in Gradle and {} in the build files", gradle.unwrap(), kiln.unwrap_or("not set".into()))); };
@@ -722,8 +739,20 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         ("returnDefaultValues", &a["tests"]["defaults"], t.return_default_values), ("JUnit Platform", &run["platform"], t.junit_platform)] {
         check(name, g.as_bool().is_some_and(|v| v != ours));
     }
-    // A command-line opt-in cannot preserve testOptions.execution in imported build files.
-    check("Android Test Orchestrator", a["tests"]["orchestrator"] == true);
+    // Older models only flagged some Orchestrator modes and cannot prove
+    // which pair was resolved. Never infer execution from a helper alone.
+    let device = &a["tests"];
+    let execution = device.get("execution");
+    let isolated = device["execution"] == "ANDROIDX_TEST_ORCHESTRATOR";
+    check("testOptions.execution (Android Test Orchestrator)", device["orchestrator"] == true
+        || execution.is_some_and(|e| e != "HOST" && !isolated) || isolated != t.orchestrator);
+    if isolated {
+        if let Err(why) = crate::instrument::check_import(m, x["variant"].as_str().unwrap_or(""), jars.lock, &device["helperApks"]) {
+            out.push(format!("Android Test Orchestrator: {why}"));
+        }
+    } else if crate::instrument::declares_orchestrator(m) {
+        if let Err(why) = crate::instrument::check_helper_versions(m) { out.push(why); }
+    }
     if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest)
         || (m.kind == ModuleKind::AndroidLibrary && (x["deviceCompile"].is_array() || x["deviceRuntime"].is_array())) {
         let device = &a["tests"];
@@ -789,6 +818,35 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         check("native packaging NDK", pack["ndk"].as_str().is_some_and(|n| Some(n) != k.packaging.ndk.as_deref()));
     }
     if !different.is_empty() { out.push(format!("these settings differ or are unsupported: {}", different.into_iter().collect::<Vec<_>>().join(", "))); }
+}
+/// The Prefab package that a library puts into its AAR.
+fn prefab_publishing(x: &Value, m: &Module, p: &Project, base: &Path, out: &mut Vec<String>) {
+    let (a, e, ours) = (&x["android"], &x["effective"], crate::prefab::published(m)); let package = &a["prefabPackage"];
+    let theirs: Vec<&Value> = package["modules"].as_array().into_iter().flatten().collect();
+    let export = |name: &str| format!("prefab.{name}.exportLibraries");
+    // The other experimental settings of the native build change it in ways that nobody has looked at.
+    let odd: Vec<&str> = e["nativeOptions"].as_object().into_iter().flatten().filter(|(k, v)| !k.strip_prefix("prefab.").and_then(|r| r.strip_suffix(".exportLibraries"))
+        .is_some_and(|n| v.is_array() && (package.is_null() || theirs.iter().any(|t| t["name"] == n)))).map(|o| o.0.as_str()).collect();
+    if !odd.is_empty() { out.push(format!("experimental properties of the native build are not supported: {}", odd.join(", "))); }
+    if a["features"]["prefabPublishing"] == true && !package["modules"].is_array() { out.push("Gradle did not supply what prefabPublishing publishes".into()); return; }
+    if theirs.is_empty() && ours.is_empty() { return; }
+    if words(&e["native"]).is_empty() { out.push("prefabPublishing without native code publishes nothing in Gradle, and Kiln does not have it".into()); return; }
+    if theirs.is_empty() || ours.is_empty() { out.push("prefabPublishing is in only one of Gradle and the build files".into()); return; }
+    if package["name"].as_str() != Some(&crate::publish::default_artifact(p, m)) { out.push(format!("Gradle names the Prefab package {}, and Kiln {}", package["name"], crate::publish::default_artifact(p, m))); }
+    let version = package["version"].as_str().unwrap_or("unspecified"); let mine = p.publishing(&m.path).and_then(|x| x.version.as_deref()); let cut = kiln_android::prefab::package_version;
+    if version != "unspecified" && cut(version).is_none() { out.push(format!("a Prefab package cannot have the version {version}")); }
+    else if cut(version) != mine.and_then(cut) { out.push(format!("the Prefab package has the version {version} in Gradle and {} in the build files", mine.unwrap_or("none"))); }
+    let names = |l: Vec<&str>| l.into_iter().map(String::from).collect::<BTreeSet<_>>();
+    let (g, k) = (names(theirs.iter().filter_map(|t| t["name"].as_str()).collect()), names(ours.iter().map(|o| o.name.as_str()).collect()));
+    if g != k { out.push(format!("prefabPublishing has other modules in Gradle: {}", g.symmetric_difference(&k).cloned().collect::<Vec<_>>().join(", "))); }
+    for t in &theirs {
+        let Some(o) = ours.iter().find(|o| t["name"] == o.name.as_str()) else { continue }; let mut other = vec![];
+        if t["headers"].as_str().map(|h| files::plain(Path::new(h))) != o.headers.as_ref().map(|h| files::plain(&base.join(h))) { other.push("headers"); }
+        if t["libraryName"].as_str() != o.library_name.as_deref() { other.push("libraryName"); }
+        if (t["headerOnly"] == true) != o.header_only { other.push("headerOnly"); }
+        if words(&e["nativeOptions"][export(&o.name)]) != o.export_libraries { other.push("exportLibraries"); }
+        if !other.is_empty() { out.push(format!("prefabPublishing {} differs in {}", o.name, other.join(", "))); }
+    }
 }
 
 fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path, out: &mut Vec<String>) {
@@ -1239,6 +1297,22 @@ mod tests {
     }
 
     #[test]
+    fn execution_must_be_recognized_and_preserved_in_both_directions() {
+        for mode in ["ANDROID_TEST_ORCHESTRATOR", "CUSTOM", "ANDROIDX_TEST_ORCHESTRATOR"] {
+            let model = serde_json::json!({"android":{"tests":{"execution":mode}}});
+            assert!(gaps(&model.to_string()).iter().any(|g| g.contains("testOptions.execution")), "{mode}");
+        }
+        let ours = "testing { device { orchestrator true } }";
+        assert!(gaps_with(r#"{"android":{"tests":{"execution":"HOST"}}}"#, ours)
+            .iter().any(|g| g.contains("testOptions.execution")));
+        assert!(gaps_with(r#"{"android":{"tests":{"execution":"ANDROIDX_TEST_ORCHESTRATOR"}}}"#, ours)
+            .iter().any(|g| g.contains("Android Test Orchestrator")));
+        let custom = r#"testing { device { helpers ["androidx.test:orchestrator:1.4.2"] } }"#;
+        assert!(gaps_with(r#"{"android":{"tests":{"execution":"HOST"}}}"#, custom)
+            .iter().any(|g| g.contains("requires androidx.test:orchestrator:1.5.0")));
+    }
+
+    #[test]
     fn standalone_android_test_module_gaps_are_checked() {
         let d = std::env::temp_dir().join(format!("kiln-gaps-standalone-{}", crate::files::unique()));
         let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
@@ -1322,7 +1396,47 @@ mod tests {
         }
         assert!(gaps(&ours)[0].contains("only one of Gradle"));
         let on = r#"{"android":{"features":{"prefab":true}}}"#; assert!(gaps_with(on, "prefab {}").is_empty()); assert_eq!(gaps(on), [":app: prefab is on in only one of Gradle and the build files"]); assert_eq!(gaps_with("{}", "prefab {}"), gaps(on));
-        assert_eq!(gaps(r#"{"android":{"features":{"prefabPublishing":true}}}"#), [":app: the build feature prefabPublishing is not supported"]);
+    }
+    #[test]
+    fn a_published_prefab_package_must_be_the_same() {
+        let d = std::env::temp_dir().join(format!("kiln-gaps-{}", crate::files::unique())); let w = |f: &str, t: &str| crate::files::write(&d.join(f), t.as_bytes()).unwrap();
+        w("kiln.xdl", "project {\n  name \"x\"\n  tools { kotlin \"2.3.0\" }\n}\n");
+        let ours = r#"androidLibrary {
+  namespace "a.b"
+  compileSdk 36
+  minSdk 24
+  java 11
+  publishing { version "1.2-SNAPSHOT" }
+  nativeCode { cmake "cpp", ndk "30.0.1", abis ["x86", "x86_64"] }
+  prefabPublishing [one: { headers "cpp/include", libraryName "libuno", exportLibraries ["-llog", ":head"] }, head: { headers "head", headerOnly true }]
+}
+"#;
+        let theirs = serde_json::json!({"root": d.to_str().unwrap(), "modules": [{"path": ":mine", "variant": "debug", "agp": "9.3.2", "plugins": [], "declared": {},
+            "android": {"sourceSets": {}, "features": {"prefabPublishing": true}, "prefabPackage": {"name": "mine", "version": "1.2.0-rc", "modules": [
+                {"name": "head", "headers": d.join("mine/head"), "libraryName": null, "headerOnly": true}, {"name": "one", "headers": d.join("mine/cpp/include"), "libraryName": "libuno", "headerOnly": false}]}},
+            "effective": {"minSdk": 24, "sets": ["main", "debug"], "native": [d.join("mine/cpp/CMakeLists.txt")], "cmake": {"ndk": "30.0.1", "version": "3.22.1", "abiFilters": ["x86"]}, "abiFilters": [],
+                "nativeOptions": {"prefab.one.exportLibraries": ["-llog", ":head"]}}}]});
+        let gaps = |model: &Value, text: &str| { w("mine/kiln.xdl", text); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); find(model, &p, &Lock::default()).0 };
+        let with = |at: &str, v: Value| { let mut m = theirs.clone(); *m.pointer_mut(&format!("/modules/0/{at}")).unwrap() = v; m };
+        // The version is cut to 1.2 and 1.2.0, and the package is for one kind of processor more.
+        let g = gaps(&theirs, ours); assert!(g.len() == 2 && g[0].contains("CMake gets other settings") && g[1].contains("the version 1.2.0-rc in Gradle and 1.2-SNAPSHOT"), "{g:?}");
+        let theirs = { let mut m = with("android/prefabPackage/version", "1.2".into()); m["modules"][0]["effective"]["cmake"]["abiFilters"] = serde_json::json!(["x86", "x86_64"]); m };
+        let with = |at: &str, v: Value| { let mut m = theirs.clone(); *m.pointer_mut(&format!("/modules/0/{at}")).unwrap() = v; m };
+        assert!(gaps(&theirs, ours).is_empty(), "{:?}", gaps(&theirs, ours));
+        let none = ours.lines().filter(|l| !l.contains("prefabPublishing")).collect::<Vec<_>>().join("\n");
+        for (model, text, word) in [
+            (with("android/prefabPackage/name", "other".into()), ours, "names the Prefab package"),
+            (with("android/prefabPackage/modules/0/name", "two".into()), ours, "other modules in Gradle: head, two"),
+            (with("android/prefabPackage/modules/1/headers", Value::Null), ours, "one differs in headers"),
+            (with("android/prefabPackage/modules/1/libraryName", Value::Null), ours, "one differs in libraryName"),
+            (with("android/prefabPackage/modules/0/headerOnly", false.into()), ours, "head differs in headerOnly"),
+            (with("effective/nativeOptions", Value::Null), ours, "one differs in exportLibraries"),
+            (with("effective/nativeOptions", serde_json::json!({"prefab.one.exportLibraries": ["-llog", ":head"], "ninja.path": "x"})), ours, "not supported: ninja.path"),
+            (with("android/prefabPackage", Value::Null), ours, "did not supply"),
+            (theirs.clone(), &none, "in only one of Gradle"),
+        ] { let g = gaps(&model, text); assert!(g.len() == 1 && g[0].contains(word), "{word}: {g:?}"); }
+        let g = gaps(&with("effective/native", serde_json::json!([])), &none.lines().filter(|l| !l.contains("nativeCode")).collect::<Vec<_>>().join("\n")); assert!(g.len() == 1 && g[0].contains("publishes nothing"), "{g:?}");
+        crate::files::remove(&d).unwrap();
     }
     #[test]
     fn compare_settings_without_printing_their_values() {
@@ -1390,7 +1504,16 @@ mod tests {
         let no_univ = r#"splits { abi { enable true, include ["arm64-v8a", "x86_64"] } }"#;
         assert!(gaps_with(abi_model, no_univ).iter().any(|g| g.contains("ABI splits differ")));
 
-        // Density splits and legacy unmodeled ABI splits remain strictly reported.
+        let density = r#"{"android":{"splits":{"density":{"enable":true,"include":["mdpi"],"compatibleScreens":["small"],"versionNames":{"mdpi":"one"}}}},"effective":{"splits":["density"],"pseudoLocales":true}}"#;
+        let split = r#"splits { density { enable true, include ["mdpi"], compatibleScreens ["small"], versionNames ["mdpi":"one"] } }
+            buildTypes [debug: { pseudoLocalesEnabled true }]"#;
+        assert!(gaps_with(density, split).is_empty(), "{:?}", gaps_with(density, split));
+        for edit in ["one", "small"] {
+            let wrong = density.replace(edit, "other");
+            assert!(gaps_with(&wrong, split).iter().any(|g| g.contains("density splits differ")));
+        }
+
+        // Legacy snapshots with only a boolean cannot describe the generated outputs.
         let density_model = r#"{"android":{"splits":{"abi":{"enable":false,"include":[],"universalApk":false},"density":true}},"effective":{"splits":["density"]}}"#;
         assert!(gaps(density_model).iter().any(|g| g.contains("splits are not supported: density")));
         let both_model = r#"{"android":{"splits":{"abi":{"enable":true,"include":["arm64-v8a"],"universalApk":false},"density":true}},"effective":{"splits":["abi","density"]}}"#;
@@ -1411,7 +1534,7 @@ mod tests {
             .iter().any(|g| g.contains("defaultLocale differs")));
         assert!(gaps(loc_model).iter().any(|g| g.contains("generateLocaleConfig differs")));
 
-        // Invalid resources.properties and pseudoLocalesEnabled are strictly refused.
+        // Report invalid resources.properties and a missing pseudoLocalesEnabled setting.
         let bad_loc = r#"{"android":{"packaging":{"generateLocaleConfig":true}},"effective":{"localeConfig":true,"localeConfigInvalid":"conflicting resources.properties"}}"#;
         assert!(gaps_with(bad_loc, r#"packaging { generateLocaleConfig true }"#)
             .iter().any(|g| g.contains("conflicting resources.properties")));

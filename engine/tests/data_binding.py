@@ -11,6 +11,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 ENGINE = Path(__file__).resolve().parents[1]
 AGP = "9.3.2"
 KOTLIN = "2.3.0"
@@ -657,7 +660,56 @@ public class CardTest {
     print("Library unit test and device test checks passed")
 
 
-def gradle_outputs(root, module):
+def kotlin_binding():
+    sources = dict(SOURCES)
+    sources.pop("lib/src/main/java/ex/lib/User.java")
+    sources["lib/src/main/java/ex/lib/User.kt"] = """package ex.lib
+
+import android.widget.TextView
+import androidx.databinding.*
+
+class User(name: String) : BaseObservable() {
+    @get:Bindable var name = name
+        set(value) { field = value; notifyPropertyChanged(BR.name) }
+    @get:Bindable var visits = 0
+        set(value) { field = value; notifyPropertyChanged(BR.visits) }
+}
+
+@BindingAdapter("kotlinBadge")
+fun badge(view: TextView, text: String?) { view.contentDescription = text }
+"""
+    card = "lib/src/main/res/layout/lib_card.xml"
+    sources[card] = sources[card].replace("app:badge=", "app:kotlinBadge=")
+    sources["app/src/main/java/ex/app/Property.kt"] = "package ex.app\nfun property(): Int = BR.visits\n"
+    return sources
+
+
+def check_kapt():
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve() / "binding"
+        modules = {f"{n}/kiln.xdl": text.replace("dataBinding {}", "dataBinding {}\n  kotlin { kapt {} }")
+                   if n in ("app", "lib") else text for n, text in MODULES.items()}
+        write(root, {**kotlin_binding(), "kiln.xdl": ROOT_XDL, **modules})
+        first = kiln(root, "build", ":app")
+        out = root / ".kiln/debug"
+        assert {":lib kapt", ":app kapt"} <= ran(first)
+        assert b"UserKt.badge" in (out / "lib/kapt/java/ex/lib/databinding/LibCardBindingImpl.java").read_bytes()
+        warm = kiln(root, "build", ":app", "--locked")
+        assert not ran(warm), warm["steps"]
+        kiln(root, "build", ":lib")
+        with ZipFile(io.BytesIO(entries(next((out / "lib").glob("*.aar")))["classes.jar"])) as jar:
+            assert "ex/lib/BR.class" not in jar.namelist() and "ex/lib/User.class" in jar.namelist()
+        user = root / "lib/src/main/java/ex/lib/User.kt"
+        replace(user, ("@get:Bindable var visits", "@get:Bindable val admin = true\n    @get:Bindable var visits"))
+        edited = kiln(root, "build", ":app", "--locked")
+        assert b"admin" in (out / "app/kapt/java/ex/app/BR.java").read_bytes()
+        parity = Parity(directory)
+        parity.check("Kotlin bindable", root, edited["apk"])
+        parity.finish()
+    print("Kotlin binding adapters, BR, AAR and incremental parity passed")
+
+
+def gradle_outputs(root, module, kapt=False):
     """What AGP leaves for the same parts, by the names that Kiln has for them."""
     build = root / module / "build"
     of = {
@@ -670,15 +722,35 @@ def gradle_outputs(root, module):
         "apt-generated": "generated/ap_generated_sources/debug/out",
         "javac": "intermediates/javac/debug/compileDebugJavaWithJavac/classes",
     }
+    if kapt:
+        of["binding-out"] = "intermediates/data_binding_artifact/debug/kaptDebugKotlin"
+        of["kapt/java"] = "generated/source/kapt/debug"
+        of["kotlin"] = "intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes" if kapt == "com.android.legacy-kapt" else "tmp/kotlin-classes/debug"
+        del of["apt-generated"]
     # For view binding alone AGP makes some of them, too, but nothing reads them.
     parts = of if module != "plain" else ["generated/binding", "binding-log", "javac"]
     return {ours: files(build / of[ours]) for ours in parts}
 
 
-def check_gradle_parity(gradle):
+def check_gradle_parity(gradle, plugin=None):
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve() / "binding"
-        write(root, {**SOURCES, **GRADLE})
+        scripts = dict(GRADLE)
+        if plugin:
+            legacy = plugin == "com.android.legacy-kapt"
+            if legacy:
+                scripts["build.gradle"] = ROOT_GRADLE.replace("dependencies {", 'dependencies {\n        classpath "com.android.tools.build:gradle-kotlin:9.3.2"')
+            else:
+                scripts["gradle.properties"] += "android.builtInKotlin=false\nandroid.newDsl=false\n"
+            for module in MODULES:
+                file = module + "/build.gradle"
+                ids = "" if legacy else '; id "org.jetbrains.kotlin.android"'
+                if module in ("app", "lib"):
+                    ids += f'; id "{plugin}"'
+                scripts[file] = scripts[file].replace('" }', '"' + ids + ' }', 1)
+                if not legacy:
+                    scripts[file] += "\nkotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }\n"
+        write(root, {**(kotlin_binding() if plugin else SOURCES), **scripts})
         init = ENGINE / "import/model.init.gradle"
 
         def run_gradle(model, *tasks):
@@ -699,7 +771,7 @@ def check_gradle_parity(gradle):
 
         built = kiln(root, "build", ":app", "--locked")
         for module in MODULES:
-            for part, want in gradle_outputs(root, module).items():
+            for part, want in gradle_outputs(root, module, plugin if module in ("app", "lib") else None).items():
                 have = files(root / ".kiln/debug" / module / part)
                 if part == "javac":
                     # AGP takes the classes that a library hides out of its JAR, Kiln out of this folder.
@@ -710,6 +782,10 @@ def check_gradle_parity(gradle):
                 assert want == have, (module, part, [k for k in want if want[k] != have[k]])
         with ZipFile(root / "app/build/outputs/apk/debug/app-debug.apk") as theirs, ZipFile(built["apk"]) as ours:
             assert theirs.read("resources.arsc") == ours.read("resources.arsc")
+
+        if plugin:
+            print(f"Gradle {gradle} {plugin} import (0 gaps) and output parity passed")
+            return
 
         # What Kiln does not do is refused, and settings of the feature come over.
         gradle_text = GRADLE["app/build.gradle"]
@@ -725,7 +801,7 @@ def check_gradle_parity(gradle):
     print(f"Gradle {gradle} import (0 gaps) and output parity checks passed")
 
 
-CHECKS = {"engine": check_engine, "release": check_release_and_aar, "tests": check_tests}
+CHECKS = {"engine": check_engine, "kapt": check_kapt, "release": check_release_and_aar, "tests": check_tests}
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
@@ -738,6 +814,7 @@ if __name__ == "__main__":
     if not args.only or "gradle" in args.only:
         gradle = find_gradle(args.gradle)
         if gradle:
-            check_gradle_parity(gradle)
+            for plugin in (None, "com.android.legacy-kapt", "org.jetbrains.kotlin.kapt"):
+                check_gradle_parity(gradle, plugin)
         else:
             print("Skipping the Gradle parity checks (no Gradle 9.9.4 found; use --gradle)")

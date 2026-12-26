@@ -297,6 +297,8 @@ record DeviceTests {
   runner: String?
   /// Switches the animations of the system off while they run.
   animationsDisabled: Bool = false
+  /// Run each application test in isolation with AndroidJUnitRunner and the verified AndroidX Orchestrator 1.5.0 helper.
+  orchestrator: Bool = false
   /// Helper APKs installed before instrumentation: prebuilt files relative to this module, Maven APK coordinates, or application modules.
   helpers: [DeviceHelper]?
   /// Emulators that Kiln starts for the tests, by name.
@@ -403,7 +405,7 @@ record Sources {
 record Kapt {
   /// Processor arguments without the -A prefix. Kiln supplies kapt.kotlin.generated.
   arguments: [String: String]?
-  /// Diagnostic limits for kapt's javac only. Use -Xmaxerrs or -Xmaxwarns with a decimal count.
+  /// Options for kapt's javac only. Use an empty value for a flag. See KAPT.md for the allowed list.
   javacOptions: [String: String]?
   /// Preserve references to types that processors will generate in Kotlin's Java stubs.
   correctErrorTypes: Bool = false
@@ -416,6 +418,8 @@ record Kotlin {
   kapt: Kapt?
   /// Add the Kotlin standard library when the module does not declare it.
   addStdlib: Bool = true
+  /// Put the Kotlin standard library after the Android binding libraries, as the external Kotlin Android plugin does.
+  stdlibAfterBinding: Bool = false
   /// Name used in Kotlin metadata and internal JVM member names.
   moduleName: String?
   /// Annotations whose use needs no `@OptIn`.
@@ -602,6 +606,8 @@ record BuildType {
   like: Symbol?
   /// A debugger can look into the app. `debug` is, the others are not.
   debuggable: Bool?
+  /// Generate en-XA and ar-XB pseudo-locales for testing translated layouts.
+  pseudoLocalesEnabled: Bool?
   /// Shrinks, optimizes and renames the code with R8.
   minify: Switch?
   /// Also leaves out resources that no code uses; needs `minify`.
@@ -726,6 +732,26 @@ root AndroidApplication with Android & Module {
 record Splits {
   /// Separate APKs by processor architecture.
   abi: AbiSplits?
+  /// Separate APKs by screen density.
+  density: DensitySplits?
+}
+
+/// Resource configurations for APKs built for a particular screen density.
+record DensitySplits {
+  /// Generate density-filtered APKs.
+  enable: Bool = false
+  /// Densities to package. Defaults to ldpi, mdpi, hdpi, xhdpi, xxhdpi and xxxhdpi.
+  include: [String]?
+  /// Remove these densities from the selected set.
+  exclude: [String]?
+  /// Manifest screen sizes supported by each filtered APK, from small through xlarge.
+  compatibleScreens: [String]?
+  /// Also produce an APK with all densities for each selected ABI or for the application.
+  universalApk: Bool = true
+  /// Positive offsets added to the variant code and any ABI offset.
+  versionCodeOffsets: [String: Int]?
+  /// Full version names for density APKs. A density name overrides the ABI name.
+  versionNames: [String: String]?
 }
 
 /// Configuration for per-ABI APK splits.
@@ -738,6 +764,8 @@ record AbiSplits {
   exclude: [String]?
   /// Add to the variant versionCode for the named APKs only. Unlisted ABIs use the base code.
   versionCodeOffsets: [String: Int]?
+  /// Full version names for individual ABI APKs. Other APKs keep the variant name.
+  versionNames: [String: String]?
   /// Also produce a universal APK containing all native libraries allowed by abiFilters.
   universalApk: Bool = false
 }
@@ -769,7 +797,23 @@ root AndroidLibrary with Android & Module {
     resourcePrefix: ResourcePrefix?
     /// What R8 must keep when an app uses this library: files in this module's folder.
     consumerKeepRules: [String]?
+    /// The C and C++ libraries of `nativeCode` that others may link: a Prefab package in the AAR, named after this module.
+    /// Each stands under the name of the target that builds it, such as `[greet: { headers "src/main/cpp/include" }]`.
+    /// If `nativeCode` has `targets`, it must be one of them.
+    prefabPublishing: [String: PrefabModule]?
   }
+}
+
+/// A C or C++ library in the Prefab package of a module.
+record PrefabModule {
+  /// The folder with the headers that come with it. Its content is what users find below their include path.
+  headers: String?
+  /// The name of the library's file without `.so` or `.a`. Without it, `lib` and the name of the target.
+  libraryName: String?
+  /// It consists of headers alone, and no target builds a library for it.
+  headerOnly: Bool = false
+  /// What else its users must link: a flag such as "-llog", ":other" of this package, or "//package:module".
+  exportLibraries: [String]?
 }
 
 type ResourcePrefix = String | FromModulePath
@@ -1037,8 +1081,14 @@ extension Detekt for Module {
     version: Version
     /// Libraries with more rules, such as "io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8".
     plugins: [Notation]?
-    /// Resolve types against these versioned JVM libraries and their dependencies. Omit for plain detekt.
+    /// Resolve types against the class path that this module compiles with: its locked libraries, the classes of the modules it
+    /// uses, its own classes and, for Android, `android.jar`. Kiln compiles what is not up to date first.
+    typeResolution: Bool = false
+    /// Resolve types against these versioned JVM libraries and their dependencies. With `typeResolution` they come before the
+    /// module's own class path.
     classpath: [Notation]?
+    /// `kiln check-style --fix` and `kiln format` let detekt correct what its rules can, such as those of detekt-formatting.
+    autoCorrect: Bool = false
     /// Its settings: YAML files in the project's folder. Of several the later ones win.
     config: [String]?
     /// A list of what is known and does not count, in this module's folder.

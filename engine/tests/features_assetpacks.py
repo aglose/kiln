@@ -16,6 +16,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 ANDROID = "http://schemas.android.com/apk/res/android"
 DIST = "http://schemas.android.com/apk/distribution"
 KOTLIN = "2.3.20"

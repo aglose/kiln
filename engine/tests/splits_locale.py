@@ -10,6 +10,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def find_kiln():
     found = shutil.which("kiln")
@@ -364,6 +367,145 @@ def check_engine(kiln_bin: str):
     print("Engine ABI splits + generateLocaleConfig checks passed (cold, warm, edits, clean parity, release/bundle, refusals, cleanup)")
 
 
+def check_density(kiln_bin):
+    # Density splits were removed in AGP 9. Use the last 8.x DSL for the reference APKs.
+    gradle = next((Path.home() / ".gradle/wrapper/dists").glob("gradle-9.4.1-*/**/bin/gradle"), None)
+    sdk = find_android_home()
+    aapt = sdk / "build-tools/36.0.0/aapt2"
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        def write(name, text):
+            file = root / name
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(text)
+        write("kiln.xdl", 'project { name "density", defaultVariant "debug", tools { kotlin "2.3.0" } }')
+        app = """androidApplication {
+  namespace "ex.app"
+  applicationId "ex.app"
+  versionCode 2
+  versionName "1.0"
+  minSdk 24
+  targetSdk 24
+  compileSdk 36
+  java 17
+  buildTypes [debug: { pseudoLocalesEnabled true }]
+  splits {
+    density {
+      enable true
+      include ["hdpi", "xxhdpi", "mdpi"]
+      exclude ["hdpi"]
+      compatibleScreens ["small", "normal", "large", "xlarge"]
+      versionCodeOffsets ["mdpi": 3]
+      versionNames ["xxhdpi": "2.0 & test"]
+    }
+  }
+}"""
+        write("app/kiln.xdl", app)
+        write("app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+        write("app/src/main/res/values/s.xml", '<resources><string name="greeting">Hello</string></resources>')
+        for d in ["mdpi", "hdpi", "xxhdpi"]:
+            write(f"app/src/main/res/drawable-{d}/mark.xml", '<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval"/>')
+        def build():
+            return Path(kiln_run(kiln_bin, root, "build", "--once")["apk"]).parent
+        out = build()
+        def hashes():
+            return {f.name: sha256(f) for f in out.glob("*.apk")}
+        def dump(path, *what):
+            return subprocess.check_output([aapt, "dump", *what, path], text=True)
+        baseline = hashes()
+        assert sorted(baseline) == ["app-mdpi-debug.apk", "app-universal-debug.apk", "app-xxhdpi-debug.apk"]
+        for name in baseline:
+            apk = out / name
+            check_apk_valid(aapt.parent, apk, True)
+            assert version_code(aapt, apk) == (5 if "mdpi" in name else 2)
+            configs = set(dump(apk, "configurations").split())
+            assert {"en-rXA", "ar-rXB"} <= configs, configs
+            sizes = dump(apk, "xmltree", "--file", "AndroidManifest.xml").count("android:screenSize")
+            assert sizes == (0 if "universal" in name else 4)
+            densities = {"mdpi", "hdpi", "xxhdpi"}
+            assert configs & densities == (densities if "universal" in name else {name.split("-")[1]}), configs
+        assert "versionName='2.0 & test'" in dump(out / "app-xxhdpi-debug.apk", "badging")
+        if gradle:
+            write("settings.gradle", 'dependencyResolutionManagement { repositories { google(); mavenCentral() } }\ninclude ":app"')
+            write("build.gradle", """buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies { classpath "com.android.tools.build:gradle:8.13.2" }
+}""")
+            write("app/build.gradle", """plugins { id "com.android.application" }
+android {
+    namespace "ex.app"
+    compileSdk 36
+    defaultConfig { minSdk 24; versionCode 2; versionName "1.0" }
+    buildTypes.debug.pseudoLocalesEnabled = true
+    splits.density {
+        enable = true
+        reset()
+        include "mdpi", "xxhdpi"
+        compatibleScreens "small", "normal", "large", "xlarge"
+    }
+}
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    variant.outputs.each { output ->
+        def d = output.filters.find { it.filterType.name() == "DENSITY" }?.identifier
+        if (d == "mdpi") output.versionCode.set(5)
+        if (d == "xxhdpi") output.versionName.set("2.0 & test")
+    }
+}
+""")
+            init = Path(__file__).resolve().parents[1] / "import/model.init.gradle"
+            model = root / "model.json"
+            subprocess.run([gradle, "kilnModel", "assembleDebug", "-q", "--no-configuration-cache", "-I", init], cwd=root,
+                           env=dict(os.environ, ANDROID_HOME=str(sdk), KILN_MODEL=str(model), KILN_VARIANT="debug"), check=True)
+            module = next(m for m in json.loads(model.read_text())["modules"] if m["path"] == ":app")
+            assert not module["effective"].get("abiSplitUnsupported"), module["effective"]
+            assert module["android"]["splits"]["density"] == {
+                "enable": True, "include": ["mdpi", "xxhdpi"], "universalApk": True,
+                "compatibleScreens": ["small", "normal", "large", "xlarge"],
+                "versionCodeOffsets": {"mdpi": 3}, "versionNames": {"xxhdpi": "2.0 & test"},
+            }
+            theirs = root / "app/build/outputs/apk/debug"
+            assert sorted(baseline) == sorted(f.name for f in theirs.glob("*.apk"))
+            for name in baseline:
+                assert version_code(aapt, theirs / name) == version_code(aapt, out / name)
+                assert dump(theirs / name, "configurations") == dump(out / name, "configurations")
+                def screens(path):
+                    return [line.strip() for line in dump(path, "xmltree", "--file", "AndroidManifest.xml").splitlines()
+                            if "android:screen" in line or "android:versionName" in line]
+                assert screens(theirs / name) == screens(out / name), (name, screens(theirs / name), screens(out / name))
+                with ZipFile(theirs / name) as gz, ZipFile(out / name) as kz:
+                    assert gz.read("resources.arsc") == kz.read("resources.arsc"), name
+            print("Gradle 9.4.1 / AGP 8.13.2 density APK parity passed")
+        else:
+            print("Skipping live AGP 8.13.2 density parity (Gradle 9.4.1 unavailable)")
+        write("app/kiln.xdl", app.replace("pseudoLocalesEnabled true", "pseudoLocalesEnabled false")
+              .replace("enable true", "enable true, universalApk false").replace("2.0 & test", "edited"))
+        build()
+        edited = hashes()
+        assert "app-universal-debug.apk" not in edited and not (out / "apk-state-universal").exists()
+        assert "en-rXA" not in dump(out / "app-mdpi-debug.apk", "configurations")
+        shutil.rmtree(root / ".kiln")
+        build()
+        assert hashes() == edited
+        write("app/kiln.xdl", app)
+        build()
+        assert hashes() == baseline
+        combined = app.replace("    density {", """    abi {
+      enable true
+      include ["x86_64"]
+      versionCodeOffsets ["x86_64": 10]
+      versionNames ["x86_64": "abi-version"]
+    }
+    density {""")
+        write("app/kiln.xdl", combined)
+        build()
+        assert sorted(hashes()) == ["app-mdpiX86_64-debug.apk", "app-x86_64-debug.apk", "app-xxhdpiX86_64-debug.apk"]
+        assert version_code(aapt, out / "app-mdpiX86_64-debug.apk") == 15
+        assert "versionName='abi-version'" in dump(out / "app-mdpiX86_64-debug.apk", "badging")
+        assert "versionName='2.0 & test'" in dump(out / "app-xxhdpiX86_64-debug.apk", "badging")
+        assert not (out / "apk-splits/mdpi").exists()
+        print("Density APKs, compatible screens, pseudo-locales and clean parity passed")
+
+
 def check_gradle_parity(kiln_bin: str, gradle_bin: Path):
     sdk = find_android_home()
     aapt2 = sdk / "build-tools/36.0.0/aapt2"
@@ -443,6 +585,7 @@ android {
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     androidResources { generateLocaleConfig = true }
+    buildTypes.debug.pseudoLocalesEnabled = true
     splits {
         abi {
             enable = true
@@ -455,6 +598,7 @@ android {
 androidComponents.onVariants(androidComponents.selector().all()) { v ->
     v.outputs.each { o ->
         def offsets = ["arm64-v8a": 2, "x86_64": 4]
+        if (!o.filters.empty) o.versionName.set("1.0-" + o.filters.first().identifier)
         o.versionCode.set(o.versionCode.get() * 10 + (o.filters.empty ? 0 : offsets[o.filters.first().identifier]))
     }
 }
@@ -483,6 +627,7 @@ dependencies { implementation project(":lib") }
         assert imp.returncode == 0, f"kiln import failed:\nSTDOUT:\n{imp.stdout}\nSTDERR:\n{imp.stderr}"
         imported_app = (root / "app/kiln.xdl").read_text(encoding="utf-8")
         assert "generateLocaleConfig true" in imported_app, imported_app
+        assert "versionNames" in imported_app and "pseudoLocalesEnabled true" in imported_app, imported_app
         assert "abiFilters" in imported_app, imported_app
         assert "versionCodeOffsets" in imported_app and "versionCode 12340" in imported_app, imported_app
         assert "universalApk true" in imported_app and "arm64-v8a" in imported_app and "x86_64" in imported_app, imported_app
@@ -504,6 +649,10 @@ dependencies { implementation project(":lib") }
             g_apk, k_apk = gradle_dir / name, kiln_dir / name
             expected = 12342 if "arm64" in name else 12344 if "x86" in name else 12340
             assert version_code(aapt2, g_apk) == version_code(aapt2, k_apk) == expected, name
+            for apk in (g_apk, k_apk):
+                version = "1.0" if "universal" in name else "1.0-" + name[4:-10]
+                assert f"versionName='{version}'" in subprocess.check_output([aapt2, "dump", "badging", apk], text=True)
+                assert {"en-rXA", "ar-rXB"} <= set(subprocess.check_output([aapt2, "dump", "configurations", apk], text=True).split())
             with ZipFile(g_apk) as gz, ZipFile(k_apk) as kz:
                 g_libs = sorted(n for n in gz.namelist() if n.startswith("lib/"))
                 k_libs = sorted(n for n in kz.namelist() if n.startswith("lib/"))
@@ -518,14 +667,24 @@ dependencies { implementation project(":lib") }
                 assert k_def == g_def, (name, xml, k_def, g_def)
                 assert set(k_locs) == set(g_locs), (name, xml, k_locs, g_locs)
 
-        # Verify unsupported split/locale options (variant-dependent offsets, versionName, pseudoLocalesEnabled) are strictly refused on import.
+        # Change an ABI name without touching the universal output. The edited APKs match a clean build.
+        before = {p.name: sha256(p) for p in kiln_dir.glob("*.apk")}
+        assert "1.0-arm64-v8a" in imported_app
+        (root / "app/kiln.xdl").write_text(imported_app.replace("1.0-arm64-v8a", "2.0-arm64"))
+        kiln_run(kiln_bin, root, "build", "--variant", "debug", "--once", "--locked")
+        after = {p.name: sha256(p) for p in kiln_dir.glob("*.apk")}
+        assert [n for n in after if before[n] != after[n]] == ["app-arm64-v8a-debug.apk"]
+        clean = kiln_run(kiln_bin, root, "build", "--variant", "debug", "--once", "--locked", env={"KILN_OUT": str(root / "clean")})
+        assert after == {p.name: sha256(p) for p in Path(clean["apk"]).parent.glob("*.apk")}
+        (root / "app/kiln.xdl").write_text(imported_app)
+
+        # Variant-dependent offsets and names cannot be represented by per-filter constants.
         w("app/build.gradle", app_gradle + """
-android.buildTypes.debug.pseudoLocalesEnabled = true
 androidComponents.onVariants(androidComponents.selector().all()) { v ->
     v.outputs.each { o ->
         if (!o.filters.empty) {
             if (v.name == "release") o.versionCode.set(12399)
-            o.versionName.set("custom")
+            if (v.name == "release") o.versionName.set("custom")
         }
     }
 }
@@ -548,7 +707,7 @@ androidComponents.onVariants(androidComponents.selector().all()) { v ->
         combined = refused.stdout + "\n" + refused.stderr
         assert refused.returncode != 0, combined
         assert "variant-dependent per-ABI versionCode" in combined, combined
-        assert "per-ABI versionName" in combined and "pseudoLocalesEnabled" in combined, combined
+        assert "per-ABI versionName" in combined, combined
 
     print(f"Gradle {gradle_bin} parity + strict import checks passed")
 
@@ -558,6 +717,7 @@ if __name__ == "__main__":
     parser.add_argument("--gradle", type=Path, help="Optional path to gradle executable for AGP parity checks")
     args = parser.parse_args()
     kiln_bin = find_kiln()
+    check_density(kiln_bin)
     check_engine(kiln_bin)
     gradle_bin = find_gradle(args.gradle)
     if gradle_bin:

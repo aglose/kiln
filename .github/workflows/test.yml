@@ -73,6 +73,37 @@ jobs:
       - name: Publish and consume JVM and Android libraries in a temporary repository
         run: python3 -u engine/tests/library_publish.py
 
+  engine-roadmap:
+    name: ABI pipelining, action cache, BSP, Data Binding, splits and import order
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "$PWD/engine/target/debug" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/gradle-9.9.4/bin" >> "$GITHUB_PATH"
+      - name: Verify Kotlin ABI JARs and compilation pipelining
+        run: python3 -u engine/tests/abi_pipelining.py
+      - name: Verify local and HTTP remote content-addressed action cache and GC
+        run: python3 -u engine/tests/action_cache.py
+      - name: Verify Gradle library, fixture, unit and device classpath ordering
+        run: python3 -u engine/tests/import_order.py
+      - name: Verify Gradle import of AndroidX Test Orchestrator execution
+        run: python3 -u engine/tests/device_orchestrator.py --gradle "$GRADLE"
+      - name: Verify Build Server Protocol 2.1 server over stdio
+        run: python3 -u engine/tests/bsp.py
+      - name: Verify Data Binding with kapt and Gradle parity
+        run: python3 -u engine/tests/data_binding.py --gradle "$GRADLE"
+      - name: Verify ABI/density splits, pseudoLocalesEnabled and locale config
+        run: python3 -u engine/tests/splits_locale.py --gradle "$GRADLE"
+
   engine:
     name: Engine
     runs-on: ubuntu-24.04

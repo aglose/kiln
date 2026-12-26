@@ -1,4 +1,6 @@
+mod bsp;
 mod build;
+mod cache;
 mod cmake;
 mod compile;
 mod databinding;
@@ -19,6 +21,7 @@ mod symbols;
 mod ndkbuild;
 mod package;
 mod prefab;
+mod maven_metadata;
 mod publish;
 mod release;
 #[allow(dead_code)] mod reach;
@@ -45,7 +48,7 @@ kiln build [MODULE | --module MODULE] [--variant NAME] [--bundle] [--steps] [--j
       --offline uses only what is on this machine.
       KILN_STRICT_IMPORT=1 makes build, test, run, device-test, lint and publish reject stale imports and recorded gaps.
 kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--artifact ARTIFACT] [--version VERSION] [--repo DIR|URL] [--steps] [--json] [--once] [--offline] [--locked]
-      publish a JVM (.jar) or Android (.aar) library with POM, .sha256 and .md5 to Maven (default ~/.m2/repository).
+      publish a JVM (.jar) or Android (.aar) library with POM, maven-metadata.xml, .sha256 and .md5 to Maven (default ~/.m2/repository).
       Set coordinates in XDL `publishing { group; artifact; version }` or on the command line.
       For HTTPS PUT, set KILN_PUBLISH_USER and KILN_PUBLISH_PASSWORD or KILN_PUBLISH_TOKEN in the environment.
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
@@ -53,9 +56,10 @@ kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       KILN_CMDLINE_TOOLS selects an installed SDK command-line tools version for lint (default: latest)
 kiln check-style [MODULE...] [--fix] [--steps] [--json] [--offline] [--locked]
       check the Kotlin sources with ktlint and detekt, in every module that has a `ktlint` or `detekt` block. Modules without
-      problems and without changes are not checked again. --fix first lets ktlint correct what it can
+      problems and without changes are not checked again. --fix first lets ktlint correct what it can, and detekt with
+      `autoCorrect true`. --variant selects the class path for `typeResolution true`
 kiln format [MODULE...] [--steps] [--json] [--offline] [--locked]
-      let ktlint correct the Kotlin sources, and fail if it cannot correct everything
+      let ktlint, and detekt with `autoCorrect true`, correct the Kotlin sources, and fail if they cannot correct everything
 kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
@@ -68,6 +72,10 @@ kiln test [MODULE...] [--only PATTERN] [--again] [--define NAME=VALUE] [--varian
       com.a.*, and may repeat. --define sets a property for this run, such as roborazzi.test.record=true
 kiln lock [MODULE | --module MODULE] [--variant NAME] [--offline]
       find the libraries again and write kiln.lock, for all variants it knows and the one named here
+kiln bsp [--variant NAME] [--offline] [--locked]
+      serve the Build Server Protocol 2.1 to an editor on standard input and output, without Gradle
+kiln bsp install [--output FILE] [--variant NAME] [--offline] [--locked]
+      write .bsp/kiln.json, by which editors find that server
 kiln why MODULE [--variant NAME] [--json]
       explain work or skipped steps for a module in the last successful build
 kiln check                  read all build files and report every error
@@ -83,9 +91,14 @@ kiln import [--variant NAME] [--accept-gaps]
       compare everything with what Gradle does. Changes nothing of Gradle's. Fails when Kiln would build something else;
       with --accept-gaps it writes the differences into kiln.lock instead, and every build names them.
       --model FILE takes what an earlier run saw, such as .kiln/gradle.json, and does not start Gradle
+kiln cache status [--json]  what the action cache holds, and how much room it takes
+kiln cache gc [--max-bytes N | --max-mb N] [--json]
+      remove what was not used for the longest time until the rest fits (default: KILN_CACHE_MAX_BYTES, which also
+      makes every build do this). KILN_CACHE=off turns the cache off. KILN_REMOTE_CACHE_URL shares it: see engine/CACHE.md
 kiln stop                   end the process that keeps the compilers warm";
 
 fn main() -> ExitCode {
+    cache::take_secrets();
     let a: Vec<String> = std::env::args().skip(1).collect(); let out: Out = Arc::new(|k, t| if k == 'e' { eprintln!("{t}") } else { println!("{t}") });
     let here = |out: &Out| match run(&a, &mut None, out) { Ok(()) => 0, Err(e) => { if !e.is_empty() { out('e', &e); } 1 } };
     let code = match a.first().map(String::as_str) {
@@ -113,7 +126,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("gradle") && plain != ["check"] { return Err("--gradle is for kiln check".into()); }
     if opt.contains_key("model") && plain != ["check"] && plain != ["import"] { return Err("--model is for kiln check or import".into()); }
     if opt.contains_key("gradle") && opt.contains_key("model") { return Err("choose either --gradle or --model".into()); }
@@ -123,6 +136,10 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     let publishing = plain.first() == Some(&"publish");
     for o in ["group", "artifact", "version", "repo"] {
         if opt.contains_key(o) && !publishing { return Err(format!("--{o} is for kiln publish")); }
+    }
+    if opt.contains_key("output") && plain != ["bsp", "install"] { return Err("--output is for kiln bsp install".into()); }
+    for o in ["max-bytes", "max-mb"] {
+        if opt.contains_key(o) && plain != ["cache", "gc"] { return Err(format!("--{o} is for kiln cache gc")); }
     }
     let instrument = plain.first() == Some(&"device-test");
     if opt.contains_key("orchestrator") && !instrument { return Err("--orchestrator is for device-test".into()); }
@@ -148,6 +165,8 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     };
     match plain[..] {
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
+        ["cache", "status"] => cache::status(how.json, out),
+        ["cache", "gc"] => cache::gc(opt.get("max-bytes"), opt.get("max-mb"), how.json, out),
         ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
         ["publish", ref m @ ..] if m.len() < 2 => {
             let args = publish::PublishArgs {
@@ -161,8 +180,10 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         }
         ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, opt.contains_key("assemble-only"), opt.contains_key("orchestrator"), out),
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, pick_module(m)?.as_deref(), &how, opt.contains_key("vital"), out),
-        ["check-style", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: opt.contains_key("fix"), only_ktlint: false }, &how, out),
-        ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_ktlint: true }, &how, out),
+        ["check-style", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: opt.contains_key("fix"), only_correcting: false }, &how, out),
+        ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_correcting: true }, &how, out),
+        ["bsp"] => bsp::serve(&root()?, &how),
+        ["bsp", "install"] => bsp::install(&root()?, opt.get("output").map(Path::new), &how, out),
         ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, pick_module(m)?.as_deref(), &how, held, out),
         ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),
         ["lock", ref m @ ..] if m.len() < 2 => lock_cmd(&root()?, pick_module(m)?.as_deref(), &how, out),
@@ -190,6 +211,9 @@ fn with_referenced_fixtures(p: &mut kiln_xdl::project::Project) {
         .filter(|d| d.test_fixtures && matches!(d.scope, kiln_xdl::project::Scope::Main | kiln_xdl::project::Scope::Device))
         .filter_map(|d| if let kiln_xdl::project::On::Module(n) = &d.on { Some(n.clone()) } else { None })
         .collect();
+    // AGP wires an Android library's own fixtures onto its device test paths.
+    todo.extend(p.modules.iter().filter(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidLibrary
+        && !m.is_synthetic() && m.testing.fixtures.as_ref().is_some_and(|f| f.enabled)).map(|m| m.path.clone()));
     let mut needed = BTreeSet::new();
     while let Some(path) = todo.pop() {
         if !needed.insert(path.clone()) { continue; }
@@ -346,6 +370,38 @@ fn library_targets(p: &kiln_xdl::project::Project, how: &How) -> Result<(String,
     }).collect();
     Ok((anchor, v, targets))
 }
+/// The application and variant that stand for the whole project, and what the lock must know so that each of the modules `of` has
+/// a class path in the variant that goes with them. A module that no application uses is asked for by itself.
+fn whole(p: &kiln_xdl::project::Project, how: &How, of: impl Fn(&kiln_xdl::project::Module) -> bool) -> Result<(String, kiln_xdl::project::Variant, Vec<(String, String)>), String> {
+    use kiln_xdl::project::{Module, ModuleKind, On, Scope};
+    let apps = solve::apps(p);
+    if apps.is_empty() { return library_targets(p, how); }
+    // Of several applications any will do: only the variant counts.
+    let (app, v) = choose(p, (apps.len() > 1 && !apps.contains(&":app")).then(|| apps[0]), how)?;
+    let mut seen = BTreeSet::new();
+    let walk = |root: &Module, seen: &mut BTreeSet<String>| {
+        let rv = compile::variant_of(p, &app, &v, root);
+        let mut todo = vec![root];
+        while let Some(m) = todo.pop() {
+            let own = compile::variant_of(p, &root.path, &rv, m);
+            if own.name != compile::variant_of(p, &app, &v, m).name || !seen.insert(m.path.clone()) { continue; }
+            todo.extend(m.dependencies_in(Scope::Main, &own).filter_map(|d| if let On::Module(n) = &d.on { p.module(&if d.test_fixtures { format!("{n}@testFixtures") } else { n.clone() }) } else { None }));
+            todo.extend(m.android.iter().flat_map(|a| &a.dynamic_features).filter_map(|n| p.module(n)));
+        }
+    };
+    let mut targets = vec![(app.clone(), v.name.clone())];
+    walk(p.module(&app).unwrap(), &mut seen);
+    let mut rest: Vec<&Module> = p.modules.iter().filter(|m| !m.is_synthetic() && !m.is_asset_pack() && of(m)).collect();
+    // Those bring most of the others with them.
+    rest.sort_by_key(|m| m.kind != ModuleKind::AndroidApplication);
+    for m in rest {
+        let own = compile::variant_of(p, &app, &v, m).name;
+        if seen.contains(&m.path) || !m.variants().iter().any(|x| x.name == own) { continue; }
+        walk(m, &mut seen);
+        targets.push((m.path.clone(), own));
+    }
+    Ok((app, v, targets))
+}
 fn lock_cmd(r: &Path, module: Option<&str>, how: &How, out: &Out) -> Result<(), String> {
     let _guard = alone(r, out)?; let mut p = load(r)?; with_referenced_fixtures(&mut p);
     let old = read_lock(r)?.unwrap_or_default(); moving::check(r, &old)?;
@@ -366,6 +422,7 @@ fn lock_cmd(r: &Path, module: Option<&str>, how: &How, out: &Out) -> Result<(), 
             Err(e) => return Err(e),
         }
     }
+    targets.extend(style::targets(&p, how)?);
     write_lock(r, &mut p, &old, targets, how, out).map(|_| ())
 }
 /// The application and the variant that a command is about.
@@ -532,9 +589,15 @@ impl Problem {
     fn of(root: &Path, t: &str) -> Problem {
         let none = || Problem { file: None, line: None, column: None, text: t.into(), fix: None };
         if let [f, l, c, m] = t.splitn(4, ':').collect::<Vec<_>>()[..] { if let (false, Ok(l), Ok(c), Some(m)) = (f.is_empty() || f.contains(' '), l.parse(), c.parse(), m.strip_prefix(' ')) { return Problem { file: Some(f.into()), line: Some(l), column: Some(c), text: m.into(), fix: None }; } }
-        let Some((at, text)) = t.strip_prefix("file://").and_then(|r| r.split_once(' ')) else { return none() };
+        // A path may have spaces, too. It ends with a line, or with the name of a source file.
+        let Some(r) = t.strip_prefix("file://") else { return none() };
+        let ends = |a: &str| a.rsplit_once(':').is_some_and(|x| x.1.parse::<u32>().is_ok()) || [".kt", ".kts", ".java", ".xml"].iter().any(|e| a.ends_with(e));
+        let first = r.lines().next().unwrap_or("");
+        let Some((at, text)) = first.match_indices(' ').map(|x| x.0).find(|i| ends(&r[..*i])).map(|i| (&r[..i], &r[i + 1..])).or_else(|| r.split_once(' ')) else { return none() };
         let mut p = at.rsplitn(3, ':'); let (a, b, c) = (p.next().and_then(|x| x.parse().ok()), p.next(), p.next());
         let (file, line, column) = match (a, b.and_then(|x| x.parse().ok()), b, c) { (Some(col), Some(l), _, Some(f)) => (f.to_string(), Some(l), Some(col)), (Some(l), None, Some(f), None) => (f.to_string(), Some(l), None), (Some(l), None, Some(x), Some(f)) => (format!("{f}:{x}"), Some(l), None), _ => (at.to_string(), None, None) };
+        // Kotlin writes the address of the file, javac its path.
+        let file = if file.contains('%') && !Path::new(&file).exists() { bsp::path(&format!("file://{file}")).map_or(file, |f| engine::s(&f)) } else { file };
         Problem { file: Some(Path::new(&file).strip_prefix(root).map_or(file.clone(), |f| f.to_string_lossy().into_owned())), line, column, text: text.into(), fix: None }
     }
     /// One for each message; lines that belong to the message above stay with it.
@@ -553,6 +616,7 @@ mod tests {
     #[test] fn takes_messages_apart() {
         let t = |m: &str| Problem::of(Path::new("/p"), m).to_string();
         assert_eq!(t("file:///p/a/B.kt:59:38 Type: wrong"), "a/B.kt:59:38: Type: wrong"); assert_eq!(t("file:///p/a/B.java:7 no"), "a/B.java:7: no"); assert_eq!(t("file:///q/B.kt no"), "/q/B.kt: no"); assert_eq!(t("something else"), "something else");
+        assert_eq!(t("file:///p/a b/B.kt:59:38 Type: wrong"), "a b/B.kt:59:38: Type: wrong"); assert_eq!(t("file:///p/a b/B.kt wrong:3 no"), "a b/B.kt: wrong:3 no"); assert_eq!(t("file:///p/a%20b/B.kt:5:3 no"), "a b/B.kt:5:3: no");
         let p = Problem::all(Path::new("/p"), "a/kiln.xdl:5:3: no such word\n  fix: write it\nmore"); assert_eq!((p.len(), p[0].line, p[0].fix.as_deref(), p[1].text.as_str()), (2, Some(5), Some("write it"), "more"));
     }
     #[test]

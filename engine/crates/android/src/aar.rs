@@ -187,6 +187,8 @@ pub struct AarSpec {
     pub data_binding: BTreeMap<String, Vec<u8>>,
     /// Its layouts that have a class.
     pub data_binding_log: BTreeMap<String, Vec<u8>>,
+    /// Its C and C++ libraries for native code elsewhere, as [`crate::prefab`] describes them.
+    pub prefab: BTreeMap<String, Vec<u8>>,
 }
 
 /// Packages a deterministic Android library `.aar` archive that round-trips cleanly through [`unpack`].
@@ -218,6 +220,7 @@ pub fn pack_aar(spec: &AarSpec) -> Result<Vec<u8>> {
         ("libs/", &spec.libs),
         ("data-binding/", &spec.data_binding),
         ("data-binding-base-class-log/", &spec.data_binding_log),
+        ("prefab/", &spec.prefab),
     ] {
         for (rel, data) in map {
             entries.insert(format!("{prefix}{rel}"), data.clone());

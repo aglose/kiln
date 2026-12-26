@@ -26,6 +26,13 @@ pub struct LibraryBuilt {
     pub modules: BTreeSet<String>, pub planned: usize,
     pub ran: Vec<Worked>,
 }
+/// What compiling without packaging did. A module that does not compile says nothing about those that do not use it.
+pub struct Compiled {
+    /// Every module that had steps.
+    pub modules: BTreeSet<String>,
+    /// Steps that failed, with their messages.
+    pub failed: Vec<(String, String)>,
+}
 pub struct Worked { pub step: String, pub start: f32, pub took: f32, pub why: String }
 
 impl Engine {
@@ -42,6 +49,7 @@ impl Engine {
     }
     /// Gets what this machine does not have yet of the files that these applications or tests need. Gives how many and how large.
     pub fn fetch(&self, of: &[&Module], offline: bool) -> Res<(usize, u64)> {
+        self.actions.begin(offline)?;
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
         let mut whole = vec![]; for app in of { whole.push(*app); whole.extend(self.features(app)?); }
         for app in whole { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
@@ -53,8 +61,21 @@ impl Engine {
     pub fn compile_steps<'a>(&'a self, p: &mut Plan<'a>, all: &[&'a Module], manifests: &BTreeSet<&str>) -> Res {
         let n = |m: &str, k: &str| format!("{m} {k}"); let mut snaps: BTreeMap<PathBuf, String> = BTreeMap::new();
         for m in all { let m: &Module = m; for j in self.compiler_class_path(m)?.libs { if !snaps.contains_key(&j) { let k = n(&j.to_string_lossy(), "snapshot"); let f = j.clone(); p.add(self, k.clone(), [], 0.3, 200, move || self.library_snapshot(&f).map(|_| ())); snaps.insert(j, k); } } }
+        let mut producers = BTreeSet::new();
         for m in all.iter().copied() {
-            let a = m.path.as_str(); let mut wait: Vec<String> = vec![n(a, "generate"), n(a, "resources")]; let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect(); for x in &uses { for k in ["resources", "kotlin", "javac"] { wait.push(n(x, k)); } }
+            let a = m.path.as_str();
+            let plain = self.plain_kotlin(m);
+            let emit = plain && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary);
+            let mut wait = vec![n(a, "generate"), n(a, "resources")];
+            let uses: Vec<&String> = self.libs("compile", m).iter().filter(|x| x.starts_with(':')).collect();
+            let mut full = vec![];
+            for x in &uses {
+                wait.extend([n(x, "resources"), n(x, "kotlin")]);
+                // Kotlin publishes the ABI before indexing full classes. Keep
+                // the full dependency barrier for javac, D8 and packaging.
+                if plain && producers.contains(x.as_str()) { full.push(n(x, "javac")); }
+                else { wait.push(n(x, "javac")); }
+            }
             let mut generators = vec![];
             for s in crate::steps::active(m).filter(|s| s.attach != "apkCheck") {
                 let id = format!("{a} step {}", s.name);
@@ -79,17 +100,34 @@ impl Engine {
                 wait.push(n(a, "sqldelight"));
             }
             if m.features.aidl && !m.is_synthetic() { p.add(self, n(a, "aidl"), [], 0.1, 20, move || self.aidl(m)); wait.push(n(a, "aidl")); }
-            if m.features.native_code.is_some() && !m.is_synthetic() { p.add(self, n(a, "native"), [], 5.0, 400, move || self.native(m)); }
+            if m.features.native_code.is_some() && !m.is_synthetic() {
+                let need: Vec<String> = uses.iter().filter(|_| m.features.prefab).map(|x| n(x, "prefab")).collect();
+                p.add(self, n(a, "native"), need, 5.0, 400, move || self.native(m));
+                if !crate::prefab::published(m).is_empty() { p.add(self, n(a, "prefab"), [n(a, "native")], 0.05, 20, move || self.prefab_package(m)); }
+            }
             // A module that had these steps and lost them must still clean up; the steps see that by themselves.
             if self.has_ksp(m) { let make = self.libs("processors", m).iter().filter(|x| x.starts_with(':')).flat_map(|x| ["ksp", "kotlin", "javac"].map(|k| n(x, k))); p.add(self, n(a, "ksp"), wait.iter().cloned().chain(make), 1.0, 450, move || self.ksp(m)); wait.push(n(a, "ksp")); }
             if self.has_kapt(m) {
+                if self.data_binding(m).is_some() {
+                    wait.extend(uses.iter().chain(&near).flat_map(|x| ["resources", "javac"].map(|k| n(x, k))));
+                }
                 let make = self.libs("kapt", m).iter().filter(|x| x.starts_with(':')).map(|x| n(x, "javac"));
                 p.add(self, n(a, "kapt"), wait.iter().cloned().chain(make), 1.0, 450, move || self.kapt(m));
                 wait.push(n(a, "kapt"));
             }
             wait.extend(self.compiler_class_path(m)?.libs.iter().map(|j| snaps[j].clone()));
-            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || self.kotlin(m));
+            p.add(self, n(a, "kotlin"), wait, 1.0, 450, move || {
+                let r = self.kotlin(m, plain, emit);
+                if r.is_err() { self.forget_lost(&n(a, "kotlin"), &self.at(a).join("kotlin"))?; }
+                r
+            });
             let mut javac_wait = vec![n(a, "generate"), n(a, "aidl"), n(a, "ksp"), n(a, "kotlin")];
+            javac_wait.extend(full);
+            if emit {
+                producers.insert(a);
+                p.add(self, n(a, "class index"), [n(a, "kotlin")], 0.05, 200, move || self.index_kotlin(m));
+                javac_wait.push(n(a, "class index"));
+            }
             // The annotation processor of data binding reads what every module below left for it.
             if self.data_binding(m).is_some() { javac_wait.push(n(a, "binding")); javac_wait.extend(uses.iter().chain(&near).flat_map(|x| ["resources", "javac"].map(|k| n(x, k)))); }
             if self.has_apt(m) {
@@ -104,6 +142,31 @@ impl Engine {
     /// Compiles and packages one or more library modules into deterministic JAR/AAR artifacts.
     pub fn build_libraries(&self, targets: &[&str]) -> Result<LibraryBuilt, Vec<(String, String)>> {
         self.go_libraries(targets).map_err(|e| if e.is_empty() { std::mem::take(&mut *self.failed.lock().unwrap()) } else { vec![("kiln".into(), e)] })
+    }
+    /// The class files of these modules and of all that they use, also where some fail. `Err`: nothing could be planned.
+    pub fn compile(&self, of: &[&Module]) -> Res<Compiled> {
+        let all = self.needed(of)?;
+        let from: BTreeSet<&str> = all.iter().flat_map(|m| self.libs("compile", m)).filter(|n| !n.starts_with(':')).map(String::as_str).collect();
+        let from: Vec<&str> = from.into_iter().collect();
+        kiln_android::par_map(&from, self.threads, |l| self.library(l).map(|_| ()).map_err(kiln_android::Error::new)).map_err(|e| e.to_string())?;
+        let mut p = Plan::default();
+        self.compile_steps(&mut p, &all, &BTreeSet::new())?;
+        // No class file depends on native code or on assets, and the first may take minutes.
+        let extra = |i: usize| p.steps[i].name.ends_with(" native") || p.steps[i].name.ends_with(" assets");
+        let limits = Limits { at_once: self.threads, memory: 2600 };
+        let r = sched::run(&p.steps, &limits, true, |i| if extra(i) { Ok(()) } else { (p.run[i])() });
+        let moved = self.drop_moved();
+        if !moved.is_empty() {
+            self.notes.lock().unwrap().insert(format!("changed while the compilers were at work, so the result may be a mix; try again: {}", moved[..moved.len().min(5)].join(", ")));
+        }
+        self.save()?;
+        let failed = match r {
+            Ok(_) => vec![],
+            Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))),
+            Err(sched::Error::Failed(f)) => f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(),
+        };
+        self.tidy();
+        Ok(Compiled { modules: p.modules(), failed })
     }
     fn go_libraries(&self, targets: &[&str]) -> Res<LibraryBuilt> {
         if targets.is_empty() { return Err("no library modules to build".into()); }
@@ -129,7 +192,7 @@ impl Engine {
         self.compile_steps(&mut p, &all, &manifests)?;
         for m in mods.iter().copied() {
             let a = m.path.as_str();
-            let wait = ["generate", "resources", "manifest", "assets", "binding", "native", "ksp", "kotlin", "javac"]
+            let wait = ["generate", "resources", "manifest", "assets", "binding", "native", "prefab", "ksp", "kotlin", "javac"]
                 .into_iter().map(|k| n(a, k));
             let kind = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
             p.add(self, n(a, kind), wait, 0.2, 50, move || self.pack_library(m));
@@ -218,7 +281,7 @@ impl Engine {
         if !bundle {
             for s in crate::steps::active(app).filter(|s| s.attach == "apkCheck") {
                 p.add(self, format!("{a} step {}", s.name), [n(a, "apk")], 0.1, 640, move || {
-                    let apks: Vec<_> = self.apk_outputs(app)?.into_iter().map(|(_, path)| path).collect();
+                    let apks: Vec<_> = self.apk_outputs(app)?.into_iter().map(|o| o.path).collect();
                     self.declared_step(app, s, &apks)
                 });
             }

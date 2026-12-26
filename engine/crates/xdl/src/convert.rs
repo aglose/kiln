@@ -472,7 +472,7 @@ fn binding_part<'a>(kind: &str, configuration: &str, library: &'a str) -> Option
     let part = library.strip_prefix("androidx.databinding:")?.split(':').next()?;
     let ours = match part {
         "databinding-common" | "databinding-runtime" | "databinding-adapters" | "databinding-ktx" => configuration == "api",
-        "databinding-compiler" => configuration == "annotationProcessor" || kind == "androidLibrary" && matches!(configuration, "androidTestAnnotationProcessor" | "testAnnotationProcessor"),
+        "databinding-compiler" => matches!(configuration, "annotationProcessor" | "kapt") || kind == "androidLibrary" && matches!(configuration, "androidTestAnnotationProcessor" | "testAnnotationProcessor"),
         _ => false,
     };
     ours.then_some(part)
@@ -519,6 +519,17 @@ fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
 
 /// Lists that CMake or `ndk-build` gets, in the model and in the build file.
 pub const NATIVE: [(&str, &str); 5] = [("arguments", "arguments"), ("cFlags", "cFlags"), ("cppFlags", "cppFlags"), ("targets", "targets"), ("abiFilters", "abis")];
+
+/// Android's plugin builds native code for the kinds of processors in `ndk { abiFilters }` too. For an app Kiln filters what it
+/// packs, but a Prefab package has whatever was built.
+pub fn published_abis(m: &Json) -> Vec<&str> {
+    if list(&m["android"]["prefabPackage"], "modules").next().is_none() {
+        return vec![];
+    }
+    let (e, tool) = (&m["effective"], if m["effective"]["cmake"].is_object() { "cmake" } else { "ndkBuild" });
+    let said: Vec<&str> = list(&e[tool], "abiFilters").filter_map(Json::as_str).collect();
+    list(e, "abiFilters").filter_map(Json::as_str).filter(|a| !said.contains(a)).collect()
+}
 
 /// Only import prebuilt helper APKs that travel with the project. A generated
 /// APK might exist on the importing machine but need a Gradle task on CI.
@@ -747,12 +758,6 @@ impl Names<'_> {
         one("kotlin.moduleName", text(k, "moduleName").filter(|n| Some(n.as_str()) != default_module).map(|n| quote(&n)));
         one("java", java.map(|j| j.trim_start_matches("1.").to_string()));
         f.extend(parts);
-        for x in ["prefabPublishing"] {
-            if a["features"][x] == true {
-                note(format!("Kiln does not have the build feature {x} yet"));
-            }
-        }
-
         for x in ["viewBinding", "prefab"] {
             if a["features"][x] == true {
                 features.insert(x);
@@ -786,6 +791,9 @@ impl Names<'_> {
             f.extend(quoted(t, "testApplicationId").map(|v| Fact::one("testing.device.applicationId", v)));
             f.extend(quoted(t, "testNamespace").map(|v| Fact::one("testing.device.namespace", v)));
             text_map("testing.device.runnerArguments", &t["runnerArguments"], &mut f);
+        }
+        if t["execution"] == "ANDROIDX_TEST_ORCHESTRATOR" {
+            f.push(Fact::one("testing.device.orchestrator", "true"));
         }
         let runner = text(t, "runner").filter(|r| !r.starts_with("android.test."));
         f.extend(runner.map(|r| Fact::one("testing.device.runner", quote(&r))));
@@ -867,7 +875,24 @@ impl Names<'_> {
             late.extend(text(c, "ndk").map(|v| Fact::one("nativeCode.ndk", quote(&v))));
             late.extend(text(c, "version").filter(|v| v != "3.22.1").map(|v| Fact::one("nativeCode.cmakeVersion", quote(&v))));
             for (theirs, ours) in NATIVE {
-                late.extend(list(c, theirs).filter_map(Json::as_str).map(|v| Fact::of(format!("nativeCode.{ours}"), quote(v))));
+                let more = if ours == "abis" { published_abis(m) } else { vec![] };
+                late.extend(list(c, theirs).filter_map(Json::as_str).chain(more).map(|v| Fact::of(format!("nativeCode.{ours}"), quote(v))));
+            }
+            for x in list(&a["prefabPackage"], "modules") {
+                let Some(name) = text(x, "name") else { continue };
+                let mut parts = vec![];
+                parts.extend(text(x, "headers").map(|h| format!("headers {}", quote(&in_module(&h)))));
+                parts.extend(text(x, "libraryName").map(|n| format!("libraryName {}", quote(&n))));
+                parts.extend((x["headerOnly"] == true).then(|| "headerOnly true".to_string()));
+                let exports: Vec<String> = list(&m["effective"]["nativeOptions"], &format!("prefab.{name}.exportLibraries")).filter_map(Json::as_str).map(quote).collect();
+                if !exports.is_empty() {
+                    parts.push(format!("exportLibraries [{}]", exports.join(", ")));
+                }
+                f.push(Fact::one(format!("prefabPublishing[{}]", key(&name)), format!("{{ {} }}", parts.join(", "))));
+            }
+            // The package has the version of the project, and in Kiln that is the one to publish.
+            if let Some(v) = text(&a["prefabPackage"], "version").filter(|v| v != "unspecified" && list(&a["prefabPackage"], "modules").next().is_some()) {
+                f.push(Fact::one("publishing.version", quote(&v)));
             }
         }
 
@@ -959,6 +984,7 @@ impl Names<'_> {
             if kind == "androidApplication" {
                 f.extend(quoted(x, "debugSymbolLevel").map(|v| Fact::one(at("debugSymbolLevel"), v)));
             }
+            if x["pseudoLocalesEnabled"] == true { f.push(Fact::one(at("pseudoLocalesEnabled"), "true")); }
             if let Some(debuggable) = x["debuggable"].as_bool() {
                 if debuggable != (name == "debug") {
                     f.push(Fact::one(at("debuggable"), debuggable.to_string()));
@@ -1013,6 +1039,13 @@ impl Names<'_> {
             note(format!("the key {s} needs its passwords from the environment; its entry in `signing` says under which names"));
         }
 
+        // The external Kotlin plugin adds its standard library after AGP's binding APIs.
+        if list(&m["declared"], "api").filter_map(|d| d["lib"].as_str())
+            .take_while(|l| !l.starts_with("org.jetbrains.kotlin:kotlin-stdlib:"))
+            .any(|l| l.starts_with("androidx.databinding:"))
+            && list(&m["declared"], "api").any(|d| d["lib"].as_str().is_some_and(|l| l.starts_with("org.jetbrains.kotlin:kotlin-stdlib:"))) {
+            f.push(Fact::one("kotlin.stdlibAfterBinding", "true"));
+        }
         // Dependencies.
         let kotlin = self.catalog.plugins.values().find(|p| p.0.starts_with("org.jetbrains.kotlin")).and_then(|p| p.1.clone()).unwrap_or_default();
         let (mut protoc, mut lite, mut for_kotlin) = (None, false, false);
@@ -1241,6 +1274,18 @@ impl Names<'_> {
             if p["generateLocaleConfig"] == true || m["effective"]["localeConfig"] == true {
                 f.push(Fact::one("packaging.generateLocaleConfig", "true"));
             }
+            let density = &a["splits"]["density"];
+            if density["enable"] == true {
+                f.push(Fact::one("splits.density.enable", "true"));
+                for key in ["include", "exclude", "compatibleScreens"] {
+                    f.extend(list(density, key).filter_map(Json::as_str).map(|v| Fact::of(format!("splits.density.{key}"), quote(v))));
+                }
+                if density["universalApk"] == false { f.push(Fact::one("splits.density.universalApk", "false")); }
+                for (name, offset) in density["versionCodeOffsets"].as_object().into_iter().flatten() {
+                    if let Some(n) = offset.as_i64() { f.push(Fact::one(format!("splits.density.versionCodeOffsets[{}]", quote(name)), n.to_string())); }
+                }
+                text_map("splits.density.versionNames", &density["versionNames"], &mut f);
+            }
             let abi_split = &a["splits"]["abi"];
             if abi_split["enable"] == true {
                 f.push(Fact::one("splits.abi.enable", "true"));
@@ -1256,6 +1301,7 @@ impl Names<'_> {
                         f.push(Fact::of("splits.abi.include", quote(abi)));
                     }
                 }
+                text_map("splits.abi.versionNames", &abi_split["versionNames"], &mut f);
                 for (abi, offset) in abi_split["versionCodeOffsets"].as_object().into_iter().flatten() {
                     if let Some(n) = offset.as_i64() {
                         f.push(Fact::one(format!("splits.abi.versionCodeOffsets[{}]", quote(abi)), n.to_string()));
@@ -1399,6 +1445,12 @@ fn defaults(modules: &mut [Module]) -> Vec<Rule> {
                 let known = rest.iter().filter(|i| !modules[***i].unknown.iter().any(|u| e.path.starts_with(u))).count();
                 // What a feature brings are its own libraries, and what else Hilt's code generator needs.
                 let feature = BRINGS.iter().find(|b| b.0 == r.head);
+                // A default is prepended to every module's remaining declarations.
+                // Only lift a shared prefix. Feature blocks are positioned by arrange().
+                if feature.is_none() && e.dependency() && r.modules.iter().any(|&i|
+                    modules[i].facts.iter().find(|f| f.path == e.path) != Some(&e)) {
+                    return false;
+                }
                 if feature.is_some_and(|b| e.dependency() && !e.library.starts_with(b.3) && !(b.1 == "hilt" && e.path.ends_with(".ksp"))) {
                     return false;
                 }
@@ -1450,7 +1502,7 @@ fn presets(modules: &mut [Module], rules: &mut Vec<Rule>) {
             }
             let own = |f: &&Fact| !matches!(f.path.as_str(), "namespace" | "applicationId") && !f.path.contains('!');
             let list = |m: &Module, path: &str| m.facts.iter().filter(|f| f.path == path).cloned().collect::<Vec<_>>();
-            let same = |f: &&Fact| with.iter().all(|&i| if whole_list(f) { list(&modules[i], &f.path) == list(first, &f.path) } else { modules[i].facts.contains(f) });
+            let same = |f: &&Fact| with.iter().all(|&i| if whole_list(f) || f.dependency() { list(&modules[i], &f.path) == list(first, &f.path) } else { modules[i].facts.contains(f) });
             let shared: Vec<Fact> = first.facts.iter().filter(own).filter(same).cloned().collect();
             (shared.len() > 1).then(|| (c.clone(), with, shared))
         });
@@ -1612,6 +1664,26 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn defaults_do_not_move_a_common_suffix_before_module_dependencies() {
+        let modules = ["one", "two", "three"].map(|name| json!({
+            "kind": "jvmLibrary", "path": format!(":{name}"), "dir": name,
+            "versions": {"kotlin": "2.3.0"},
+            "declared": {"api": [{"lib":"g:first:1"}, {"lib":format!("g:{name}:1")}, {"lib":"g:last:1"}]}
+        }));
+        let done = convert(&json!({"modules":modules}), &Catalog::default()).unwrap();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").into(), t.clone())).collect();
+        let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
+        let p = Evaluated::new(&s).project().unwrap();
+        for m in &p.modules {
+            let order: Vec<_> = m.dependencies.iter().filter_map(|d| match &d.on {
+                crate::project::On::Library(l) if l.group == "g" => Some(l.name.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(order, ["first", m.dir.as_str(), "last"]);
+        }
+    }
+
+    #[test]
     fn splits_abi_and_locale_config_round_trip_and_compare() {
         let model = json!({
             "root": "/p", "name": "demo", "variant": "debug", "repositories": [], "rules": {},
@@ -1623,9 +1695,11 @@ mod tests {
                     "versionCode": 1, "versionName": "1.0", "desugar": false, "features": {},
                     "flavors": [], "buildTypes": [{"name": "debug", "debuggable": true, "minify": false, "coverage": false}],
                     "packaging": {"excludes": [], "pickFirsts": [], "merges": [], "generateLocaleConfig": true},
-                    "splits": {"abi": {"enable": true, "include": ["arm64-v8a", "x86_64"], "universalApk": true, "versionCodeOffsets": {"arm64-v8a": 2}}, "density": false}
+                    "splits": {"abi": {"enable": true, "include": ["arm64-v8a", "x86_64"], "universalApk": true, "versionCodeOffsets": {"arm64-v8a": 2}, "versionNames": {"x86_64":"Intel"}},
+                               "density": {"enable":true, "include":["mdpi","xxhdpi"], "compatibleScreens":["large"],
+                                           "versionCodeOffsets":{"mdpi":4}, "versionNames":{"xxhdpi":"Large"}}}
                 },
-                "effective": {"splits": ["abi"], "localeConfig": true},
+                "effective": {"splits": ["abi", "density"], "localeConfig": true},
                 "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}}
             }]
         });
@@ -1639,8 +1713,14 @@ mod tests {
         assert!(a.splits.abi.universal_apk);
         assert_eq!(a.splits.abi.abis(), ["arm64-v8a", "x86_64"]);
         assert_eq!(a.splits.abi.version_code_offsets["arm64-v8a"], 2);
+        assert_eq!(a.splits.abi.version_names["x86_64"], "Intel");
+        assert_eq!(a.splits.density.densities(), ["mdpi", "xxhdpi"]);
+        assert_eq!(a.splits.density.compatible_screens, ["large"]);
+        assert_eq!(a.splits.density.version_code_offsets["mdpi"], 4);
+        assert_eq!(a.splits.density.version_names["xxhdpi"], "Large");
+        assert!(a.splits.density.universal_apk);
         let diffs: Vec<_> = compare(&model, &p).into_iter()
-            .filter(|l| matches!(l.what.as_str(), "generateLocaleConfig" | "splits abi enable" | "splits abi include" | "splits abi universalApk" | "splits abi versionCodeOffsets") && !l.same())
+            .filter(|l| (l.what == "generateLocaleConfig" || l.what.starts_with("splits ")) && !l.same())
             .collect();
         assert!(diffs.is_empty(), "{diffs:#?}");
     }

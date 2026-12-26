@@ -265,7 +265,7 @@ tasks.register("unrelated") { doLast guard }
         assert "private-password-fixture" not in model.read_text()
         assert app["effective"]["versionCode"] == 37 and app["android"]["versionCode"] == 1
         assert "versionCodeOffsets" not in app["android"]["splits"]["abi"]
-        assert "variant-dependent universal versionCode" in app["effective"]["abiSplitUnsupported"]
+        assert "variant-dependent universal version" in app["effective"]["abiSplitUnsupported"], app["effective"]["abiSplitUnsupported"]
         model.unlink()
         disabled = subprocess.run(command, cwd=root, text=True, capture_output=True, timeout=360,
                                   env=dict(env, KILN_VARIANT="disabled"))

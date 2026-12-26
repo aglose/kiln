@@ -87,14 +87,18 @@ impl Engine {
     /// Only Kotlin, Java and the snapshots they use see the opt-in subset.
     /// Code generators and Android tools still have the original resolved graph.
     pub fn compiler_class_path(&self, m: &Module) -> Res<Path_> {
-        if !m.features.strict_deps { return self.class_path(m, "compile"); }
+        self.compile_path(m, false)
+    }
+
+    fn compile_path(&self, m: &Module, abi: bool) -> Res<Path_> {
+        if !m.features.strict_deps { return self.path_with_abi(m, "compile", abi); }
         let key = crate::lock::key("strictCompile", &m.path, &self.variant(m).name);
         let strict = self.lock.lists.get(&key).ok_or_else(|| format!("kiln.lock lacks [{key}]. Run `kiln lock`"))?;
         let mut full = self.libs("compile", m).iter();
         if !strict.iter().all(|n| full.any(|f| f == n)) {
             return Err(format!("[{key}] must be an ordered subset of the compile classpath. Run `kiln lock`"));
         }
-        self.class_path(m, "strictCompile")
+        self.path_with_abi(m, "strictCompile", abi)
     }
 
     fn compile_error(&self, m: &Module, error: String) -> String {
@@ -109,6 +113,10 @@ impl Engine {
 
     /// The class path of a module: libraries as jars, with the hash that stands for them, and class folders of other modules with their versions.
     pub fn class_path(&self, m: &Module, kind: &str) -> Res<Path_> {
+        self.path_with_abi(m, kind, false)
+    }
+
+    fn path_with_abi(&self, m: &Module, kind: &str, abi: bool) -> Res<Path_> {
         let mut c = Path_ { jars: vec![], libs: vec![], saw: vec![], key: String::new() }; let mut k = vec![];
         let own = |c: &mut Path_, m: &Module, parts: &[&str]| { for part in parts { let id = format!("{} {part}", m.path); if let Some(v) = self.ver(&id) { let f = self.at(&m.path).join(part); c.jars.push(f); c.saw.push((id, v)); } } };
         if let Some(a) = &m.android { let sdk = self.sdk(a.compile_sdk)?; k.push(self.content(&sdk.boot)?); c.libs.push(sdk.boot.clone()); c.jars.push(sdk.boot.clone()); if let Some(l) = &sdk.lambda { c.jars.push(l.clone()); c.libs.push(l.clone()); } }
@@ -121,7 +129,21 @@ impl Engine {
         custom(&mut c, m);
         if kind == "strictCompile" { k.push("strictCompile".into()); }
         for n in self.libs(kind, m) {
-            k.push(n.clone()); if n.starts_with(':') { own(&mut c, self.module(n)?, &["R.jar", "kotlin", "javac", "kapt/classes"]); custom(&mut c, self.module(n)?); if m.tests.as_ref() == Some(n) { own(&mut c, self.module(n)?, &["binding-classes"]); } continue; }
+            k.push(n.clone());
+            if n.starts_with(':') {
+                let dep = self.module(n)?;
+                if abi && self.ver(&format!("{n} abi.jar")).is_some() {
+                    // Never consult a pending full class index, or last build's
+                    // javac output during a mixed-to-Kotlin transition.
+                    own(&mut c, dep, &["R.jar", "abi.jar"]);
+                    k.push("abi.jar".into());
+                } else {
+                    own(&mut c, dep, &["R.jar", "kotlin", "javac", "kapt/classes"]);
+                }
+                custom(&mut c, dep);
+                if m.tests.as_ref() == Some(n) { own(&mut c, dep, &["binding-classes"]); }
+                continue;
+            }
             k.push(self.sum(n)); let l = self.library(n)?; let r = self.library_r(n, &l)?; for f in l.0.iter().chain(&r) { c.libs.push(f.clone()); c.jars.push(f.clone()); }
         }
         c.key = hash(k); Ok(c)
@@ -466,6 +488,7 @@ impl Engine {
         let step = format!("{} kapt", m.path);
         let at = self.at(&m.path);
         let out = at.join("kapt");
+        let binding = if self.data_binding(m).is_some() { self.binding_processor(m)? } else { databinding::Processing::default() };
         let options = m.kotlin.kapt.clone().unwrap_or_default();
         let src = self.before_kapt(m);
         let c = self.class_path(m, "compile")?;
@@ -473,28 +496,39 @@ impl Engine {
         let (tools, compiler) = self.kotlin_args(m, &at, "kapt")?;
         let mut q = tools.with("kapt-dir", s(&out)).with("correct-errors", options.correct_error_types.to_string());
         for f in self.tool("kapt")? { q = q.with("plugin", s(&f)); }
-        for arg in self.java_args(m) { q = q.with("javac-arg", arg); }
-        for (key, value) in options.javac_options {
-            q = q.with("javac-arg", key).with("javac-arg", value);
+        for arg in self.java_args(m) {
+            if arg != "-nowarn" || options.javac_options.is_empty() { q = q.with("javac-arg", arg); }
         }
+        for (key, value) in options.javac_options {
+            q = q.with("javac-arg", key);
+            if !value.is_empty() { q = q.with("javac-arg", value); }
+        }
+        for arg in binding.args { q = q.with("javac-arg", arg); }
         for (key, value) in options.arguments { q = q.with("option", format!("{key}={value}")); }
         for f in processors { q = q.with("processor", s(&f)); }
         for f in c.jars { q = q.with("lib", s(&f)); }
         for f in &src { q = q.with("source", s(f)); }
         let key = hash(q.0.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).chain(sums)
-            .chain([c.key, compiler, self.tool_sum("kapt")]));
+            .chain(binding.key).chain([c.key, compiler, self.tool_sum("kapt")]));
         let mut r = Rec { key, files: self.hashed(&src, |f| self.content(f))?, saw: c.saw, ..Default::default() };
         let digest = || -> Res<String> {
-            Ok(hash(self.hashes.tree(&out)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])))
+            let mut parts = vec![];
+            for dir in ["kapt", "binding-out", "binding-in"] {
+                if dir != "kapt" && self.data_binding(m).is_none() { continue; }
+                parts.push(dir.to_string());
+                parts.extend(self.hashes.tree(&at.join(dir))?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()]));
+            }
+            Ok(hash(parts))
         };
         let old = self.rec(&step);
         let previous = old.as_ref().filter(|o| o.key == r.key);
         if let Some(o) = previous.filter(|o| options.use_build_cache && o.files == r.files && o.saw == r.saw) {
-            if out.join("classes").is_dir() && o.gives == [digest()?] { return Ok(()); }
+            if out.join("classes").is_dir() && !binding.gone && o.gives == [digest()?] { return Ok(()); }
         }
         let t = Instant::now();
         self.forget(&step)?;
         remove(&out)?;
+        if self.data_binding(m).is_some() { self.before_binding(m)?; }
         self.call(q)?;
         self.look(&format!("{step}/classes"), &out.join("classes"), &self.kotlin_tools()?)?;
         r.gives.push(digest()?);
@@ -514,19 +548,64 @@ impl Engine {
         }
     }
 
-    pub fn kotlin(&self, m: &Module) -> Res {
-        let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin"); let mut c = self.compiler_class_path(m)?;
+    /// Both ends of an early edge must be ordinary Kotlin compilations. Decide
+    /// once when wiring the plan, before any generated sources are written.
+    pub fn plain_kotlin(&self, m: &Module) -> bool {
+        let f = &m.features;
+        if m.is_synthetic() || m.is_feature() || crate::instrument::target(m).is_some()
+            || !matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary | ModuleKind::AndroidApplication)
+            || !m.kotlin.arguments.is_empty() || !m.steps.is_empty()
+            || self.has_ksp(m) || self.has_kapt(m) || self.has_apt(m)
+            || f.compose.is_some() || f.metro.is_some() || f.hilt.is_some() || f.room.is_some()
+            || f.parcelize || f.kotlin_serialization || !f.compiler_plugins.is_empty()
+            || f.view_binding.is_some() || self.data_binding(m).is_some() || f.aidl
+            || f.protobuf.is_some() || f.sql_delight.is_some()
+            || m.android.as_ref().is_some_and(|a| a.build_config.is_some()) { return false; }
+        let files = self.written(m);
+        !files.is_empty() && files.iter().all(|p| p.extension().is_some_and(|e| e == "kt"))
+    }
+
+    /// Full classes are indexed on the runtime branch of the plan. A failed or
+    /// interrupted index leaves the version absent, so a no-op compile retries it.
+    pub fn index_kotlin(&self, m: &Module) -> Res {
+        let id = format!("{} kotlin", m.path);
+        if self.ver(&id).is_none() {
+            let abi = self.ver(&format!("{} abi.jar", m.path)).ok_or_else(|| format!("{id} missing ABI snapshot"))?;
+            self.index(&id, &self.at(&m.path).join("kotlin"), &Msg::default(), Some(abi.snap))?
+                .ok_or_else(|| format!("{id} missing class output"))?;
+        }
+        Ok(())
+    }
+
+    pub fn kotlin(&self, m: &Module, plain: bool, emit: bool) -> Res {
+        let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin");
+        let abi = at.join("abi.jar");
+        let abi_id = format!("{} abi.jar", m.path);
+        if !emit && (abi.exists() || self.ver(&abi_id).is_some()) {
+            remove(&abi)?;
+            self.invalidate_output(&abi_id);
+        }
+        let mut c = self.compile_path(m, plain)?;
         self.kapt_classes(m, &mut c);
         let mut src = self.before_kapt(m);
         for d in ["kapt/java", "kapt/kotlin"] { src.extend(list(&at.join(d), &|n| n.ends_with(".kt") || n.ends_with(".java"))); }
-        if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if self.ver(&format!("{} kotlin", m.path)).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
+        if plain && (src.is_empty() || src.iter().any(|f| !f.extension().is_some_and(|e| e == "kt"))) {
+            return Err(format!("{}: sources changed while planning Kotlin compilation, build again", m.path));
+        }
+        if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
         let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin")?;
-        let key = hash([compiler, c.key.clone()]);
-        let mut r = Rec { key, files, saw: c.saw, ..Default::default() }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        let key = hash([compiler, c.key.clone(), emit.to_string()]);
+        let intact = !emit || self.ver(&abi_id).is_some_and(|v| {
+            abi.is_file() && Path::new(&v.snap).is_file() && self.content(&abi).is_ok_and(|sum| sum == v.all)
+        });
+        let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
+        let busy = at.join("compiling");
+        let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        let mut reason = (!intact && old.is_some()).then(|| "missing or damaged Kotlin ABI jar or snapshot".to_string());
+        let old = old.filter(|_| intact);
         // A third-party plugin can inspect other sources or class bodies without
         // reporting a lookup to Kotlin. Reuse only an entirely unchanged compile.
-        let mut reason = None;
         let old = old.filter(|o| {
             if m.features.compiler_plugins.is_empty() || (o.files == r.files && o.saw == r.saw) { return true; }
             reason = Some(format!("{}, full compilation for compiler plugins", self.why(Some(o), &r)));
@@ -536,7 +615,15 @@ impl Engine {
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
             if modified.is_empty() && removed.is_empty() {
-                if o.saw == r.saw { return Ok(()); }
+                if o.saw == r.saw {
+                    let ran = self.ran.lock().unwrap();
+                    if let Some(dep) = r.saw.iter().filter_map(|(id, _)| id.strip_suffix(" abi.jar"))
+                        .find(|dep| ran.contains_key(&format!("{dep} kotlin"))) {
+                        self.skipped.lock().unwrap().insert(step.clone(),
+                            format!("{dep} ABI jar unchanged, no changed Kotlin names"));
+                    }
+                    return Ok(());
+                }
                 let d = self.changed_names(&o.saw, &r.saw, &self.kotlin_tools()?)?; let ns = d.get().unwrap().as_ref().map_err(String::clone)?;
                 let names = self.names(&m.path);
                 let evidence = crate::why::kotlin(o, &r, &names, ns);
@@ -555,17 +642,22 @@ impl Engine {
         // Restoring a verified whole result never mixes source and binary
         // declarations. Keep it eligible even if partial compilation is unsafe.
         let can_restore = old.is_some();
+        // The action cache brings the classes without Kotlin's own incremental caches.
+        let old = old.filter(|o| {
+            if at.join("ic").is_dir() { return true; }
+            let why = reason.take().unwrap_or_else(|| self.why(Some(o), &r));
+            reason = Some(format!("{why}, full compilation after a restore from the action cache"));
+            false
+        });
         let old = match old {
             Some(o) if ksp::may_delegate(&at.join("ksp"), &o, &r, &c.jars)? => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
-                modified.clear();
-                removed.clear();
                 None
             }
             other => other,
         };
-        if old.is_none() { self.forget(&step)?; for d in ["kotlin", "ic", "names"] { remove(&at.join(d))?; } }
+        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; for d in ["kotlin", "ic", "names"] { remove(&at.join(d))?; } }
         // Only an actual compile needs the ordered snapshots. Avoid rebuilding
         // paths for every pair of jars and project outputs on a large class path.
         let mut project = BTreeMap::new();
@@ -596,26 +688,74 @@ impl Engine {
         let restored = if let Some(key) = key.as_ref().filter(|_| can_restore) {
             self.kotlin_history.lock().unwrap().restore(&at, key)?
         } else { false };
+        // Neither look up nor keep what a partial compile makes: only a complete one is the same everywhere.
+        let action = if old.is_none() && !restored { self.kotlin_action(m, &q, &c, &src, &r)? } else { None };
+        let cached = self.recall(&step, action.as_ref(), &at, &["kotlin", "names"])?;
         if restored {
             why = "restored previous Kotlin outputs".into();
+        } else if cached {
+            why = crate::cache::RESTORED.into();
         } else {
             let e = self.call(q);
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
-            e.map_err(|error| self.compile_error(m, error))?;
+            let a = e.map_err(|error| self.compile_error(m, error))?;
+            self.keep(&step, action.as_ref(), &at, &["kotlin", "names"], src.iter().chain(&c.jars).map(PathBuf::as_path), a.notes.into_iter().map(|n| n.text));
         }
         self.new_names(&m.path);
-        self.look(&step, &out, &self.kotlin_tools()?)?;
+        let tools = self.kotlin_tools()?;
+        if emit {
+            self.invalidate_output(&step);
+            self.call(tools.clone().with("step", "abi").with("entry", s(&out)).with("out", s(&abi)))?;
+            self.look_abi(&abi_id, &abi, &out, &tools)?;
+        } else {
+            self.look(&step, &out, &tools)?;
+        }
         remove(&busy)?;
-        if let Some(key) = key.filter(|_| !restored) {
+        if let Some(key) = key.filter(|_| !restored && !cached) {
             self.kotlin_history.lock().unwrap().remember(&at, key);
         }
         self.done(&step, r); self.worked(&step, t, why); Ok(())
+    }
+    /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
+    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec) -> Res<Option<crate::cache::Action>> {
+        let reports = q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
+        if reports || !m.features.compiler_plugins.is_empty() || !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok(None); }
+        let mut stability = vec![];
+        for f in m.features.compose.iter().flat_map(|c| &c.stability_files) { stability.push(self.content(&self.p.root.join(f))?); }
+        let Some(mut k) = self.jvm_action("kotlin") else { return Ok(None) };
+        k.add("tools", ["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| self.tool_sum(t)));
+        // The place of a plugin says nothing, and the checksums above stand for its content.
+        k.add("plugins", q.list("plugin").map(|p| p.rsplit('/').next().unwrap()));
+        k.add("stability", stability);
+        for part in ["arg", "plugin-option"] {
+            let Some(l) = q.list(part).map(|a| self.portable(a)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+            k.add(part, l);
+        }
+        Ok(self.sources_and_libraries(k, c, src, r, |v| v.snap.rsplit('/').next().unwrap().into()))
+    }
+    fn javac_action(&self, args: &[String], c: &Path_, src: &[PathBuf], r: &Rec) -> Option<crate::cache::Action> {
+        let mut k = self.jvm_action("javac")?;
+        k.add("arg", args.iter().map(|a| self.portable(a)).collect::<Option<Vec<_>>>()?);
+        self.sources_and_libraries(k, c, src, r, |v| v.classes.clone())
+    }
+    /// `sees`: what of a class folder the compiler can see. It is the same test that decides whether a step has to run at all.
+    fn sources_and_libraries(&self, mut k: crate::cache::Key, c: &Path_, src: &[PathBuf], r: &Rec, sees: impl Fn(&Ver) -> String) -> Option<crate::cache::Action> {
+        k.add("libraries", [&c.key]);
+        // The key above goes by the name of this one, because a project has only one version of it.
+        for f in c.libs.iter().filter(|f| f.ends_with("core-lambda-stubs.jar")) { k.add("stubs", [self.content(f).ok()?]); }
+        k.add("modules", r.saw.iter().flat_map(|(id, v)| [id.clone(), sees(v)]));
+        let paths: Vec<String> = src.iter().map(|p| s(p)).collect();
+        self.add_files(&mut k, "sources", paths.iter().map(|p| (p.as_str(), r.files[p].as_str())))?;
+        Some(k.done())
     }
     fn at_of(&self, id: &str) -> PathBuf { let (m, p) = id.split_once(' ').unwrap(); self.at(m).join(p) }
 
     pub fn javac(&self, m: &Module) -> Res {
         let step = format!("{} javac", m.path); let at = self.at(&m.path); let out = at.join("javac"); let apt_gen = at.join("apt-generated"); let is_java = |f: &PathBuf| f.extension().is_some_and(|e| e == "java");
-        let binding = self.binding_processor(m)?;
+        let binding_kapt = self.has_kapt(m) && self.data_binding(m).is_some();
+        let binding = if binding_kapt {
+            databinding::Processing { gone: self.hides_binding(m) && !at.join("binding-classes").is_dir(), ..Default::default() }
+        } else { self.binding_processor(m)? };
         let hand: Vec<PathBuf> = self.written(m).into_iter().filter(is_java).collect(); let mut src = hand.clone(); for d in [at.join("generated"), at.join("ksp"), at.join("kapt/java"), at.join("kapt/kotlin")] { src.extend(list(&d, &|n| n.ends_with(".java"))); }
         if src.is_empty() {
             if apt_gen.exists() { remove(&apt_gen)?; }
@@ -646,14 +786,22 @@ impl Engine {
                 reason = Some(format!("{}, {} changed class signatures", self.why(Some(&old), &r), cs.len()));
             }
         }
-        let why = reason.unwrap_or_else(|| self.why(last.as_ref().filter(|o| o.key == r.key), &r)); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?; self.before_binding(m)?;
+        let mut why = reason.unwrap_or_else(|| self.why(last.as_ref().filter(|o| o.key == r.key), &r)); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?;
+        remove(&at.join("binding-classes"))?;
+        if !binding_kapt { self.before_binding(m)?; }
+        // An annotation processor may read anything.
+        let action = if apt.is_empty() && self.data_binding(m).is_none() { self.javac_action(&a, &c, &src, &r) } else { None };
         let mut q = Msg::step("javac").all("arg", a.iter().map(String::as_str)).with("out", s(&out));
         if !apt.is_empty() {
             q = q.with("gen", s(&apt_gen));
             for f in &apt { q = q.with("processor", s(f)); }
         }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
-        self.call(q).map_err(|error| self.compile_error(m, error))?; self.hide_binding(m, &out)?; let tools = self.kotlin_tools()?; self.look(&step, &out, &tools)?; self.look(&format!("{} binding-classes", m.path), &at.join("binding-classes"), &tools)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+        if self.recall(&step, action.as_ref(), &at, &["javac"])? { why = crate::cache::RESTORED.into(); } else {
+            let done = self.call(q).map_err(|error| self.compile_error(m, error))?;
+            self.keep(&step, action.as_ref(), &at, &["javac"], src.iter().chain(&c.jars).map(PathBuf::as_path), done.notes.into_iter().map(|n| n.text));
+        }
+        self.hide_binding(m, &out)?; let tools = self.kotlin_tools()?; self.look(&step, &out, &tools)?; self.look(&format!("{} binding-classes", m.path), &at.join("binding-classes"), &tools)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
 
     /// The component of an application: Hilt collects its marker classes from everywhere, and Dagger writes the code that puts everything together.
@@ -683,6 +831,13 @@ impl Engine {
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
     pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac", "kapt/classes"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).chain(self.step_dirs(m, "classes")).filter(|d| d.is_dir()).collect() }
+}
+
+/// Whether an argument from a build file only changes what the compiler does with what it was given. Some write a report or read a file.
+fn harmless(arg: &str) -> bool {
+    let t = arg.to_ascii_lowercase();
+    t.starts_with("-x") && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=+.:,*".contains(&b))
+        && !["dump", "report", "profile", "plugin", "path", "file", "dir", "root", "output", "script"].iter().any(|w| t.contains(w))
 }
 
 /// A class path in order.

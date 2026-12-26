@@ -47,6 +47,23 @@ const ORCHESTRATION_APKS: [(&str, &str, &str, &str); 2] = [
         "69893d87f3682a2abf95757bfa57c062a491d34f316cb55dc99a022e9c1dbbbe"),
 ];
 
+pub(crate) fn declares_orchestrator(m: &Module) -> bool {
+    m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if is_orchestrator(l)))
+}
+
+pub(crate) fn check_helper_versions(m: &Module) -> Res {
+    for h in &m.testing.helpers {
+        let On::Library(l) = h else { continue };
+        if is_orchestrator(l) && l.to_string() != ORCHESTRATOR {
+            return Err(format!("Android Test Orchestrator requires {ORCHESTRATOR}"));
+        }
+        if l.group == "androidx.test.services" && l.name == "test-services" && l.to_string() != SERVICES {
+            return Err(format!("Android Test Orchestrator requires {SERVICES}"));
+        }
+    }
+    Ok(())
+}
+
 fn check_execution(enabled: bool, kind: ModuleKind, test: &Module) -> Res {
     let mut declared = test.testing.helpers.iter().filter_map(|h| match h {
         On::Library(l) if is_orchestrator(l) => Some(l),
@@ -62,9 +79,10 @@ fn check_execution(enabled: bool, kind: ModuleKind, test: &Module) -> Res {
     if kind != ModuleKind::AndroidApplication || runner(test)? != "androidx.test.runner.AndroidJUnitRunner" {
         return Err("--orchestrator requires application androidTest with androidx.test.runner.AndroidJUnitRunner".into());
     }
-    if helper.is_none_or(|l| l.to_string() != ORCHESTRATOR) || declared.next().is_some() {
+    if helper.is_none() || declared.next().is_some() {
         return Err(format!("--orchestrator requires exactly one {ORCHESTRATOR} in testing.device.helpers"));
     }
+    check_helper_versions(test)?;
     for (key, _) in &test.testing.runner_arguments {
         if matches!(key.as_str(), "targetInstrumentation" | "isolated" | "orchestratorInstrumentationArgs" | "listTestsForOrchestrator"
             | "orchestratorService" | "orchestratorDebug" | "debugOrchestrator" | "log" | "debug" | "count"
@@ -88,6 +106,25 @@ fn check_orchestration_lock(lock: &Lock, helpers: &[String], enabled: bool) -> R
         if matches.next().is_none_or(|id| id != coord) || matches.next().is_some()
             || !matches!(lock.libraries.get(coord).map(Vec::as_slice), Some([e]) if e.file == file && e.sum == digest) {
             return Err(format!("--orchestrator requires exactly one verified {coord} APK in this variant's locked helpers"));
+        }
+    }
+    Ok(())
+}
+
+/// Use the same runner and lock checks at import and execution, including
+/// flavor overrides. Verify Gradle's resolved pair independently of our lock.
+pub(crate) fn check_import(m: &Module, variant: &str, lock: &Lock, apks: &serde_json::Value) -> Res {
+    let v = m.variants().into_iter().find(|v| v.name == variant).ok_or("missing Orchestrator variant")?;
+    check_execution(true, m.kind, &tests(m, &v)?)?;
+    let helpers = lock.list(&key("helpers", &format!("{}@androidTest", m.path), variant));
+    check_orchestration_lock(lock, helpers, true)?;
+    for (coord, file, _, digest) in ORCHESTRATION_APKS {
+        let prefix = coord.rsplit_once(':').unwrap().0;
+        let mut entries = apks.as_array().into_iter().flatten().filter(|a|
+            a["lib"].as_str().and_then(|id| id.rsplit_once(':')).is_some_and(|(name, _)| name == prefix));
+        if entries.next().is_none_or(|a| a["lib"] != coord || a["file"] != file || a["sha256"] != digest)
+            || entries.next().is_some() {
+            return Err(format!("Gradle did not supply exactly one verified {coord} APK"));
         }
     }
     Ok(())
@@ -407,6 +444,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         ModuleKind::JvmLibrary => unreachable!(),
     };
     runner(&test_mod)?;
+    let orchestrate = orchestrate || test_mod.testing.orchestrator;
     check_execution(orchestrate, kind, &test_mod)?;
 
     // Validate project helper declarations before locking or building.

@@ -42,7 +42,7 @@ kiln publish :core --locked --repo https://maven.example.com/releases --json
 
 Keep credentials out of command arguments, URLs and build files. Kiln rejects
 URL credentials, queries and fragments. It sends the authorization header on
-each PUT, uses platform certificate verification and refuses redirects.
+each request, uses platform certificate verification and refuses redirects.
 Remote publishing runs outside Kiln's long-lived build server. Only expose
 publishing secrets to trusted builds, since build tools can inherit the
 environment. The credentials for fetching dependencies are configured
@@ -55,17 +55,66 @@ proxies.
 
 ## Files and failures
 
-For the example above, Kiln sends `com/example/core/1.2.0/core-1.2.0.jar`,
-then its `.sha256` and `.md5` files, followed by the POM and its two checksums.
-The bytes match local publication. The JSON fields `repo`, `file` and `pom`
-contain the destination paths or URLs.
+For the example above, Kiln first reads `com/example/core/maven-metadata.xml`
+with a GET, where 404 and 410 mean that there is none yet. Then it sends
+`com/example/core/1.2.0/core-1.2.0.jar`, the POM and the merged
+`maven-metadata.xml`, each followed by its `.sha256` and `.md5` files. The
+bytes match local publication. The JSON fields `repo`, `file`, `pom` and
+`metadata` contain the destination paths or URLs.
 
-All six PUTs must return a 2xx response. Kiln stops at the first failure and
-reports the affected file and HTTP status when available. A repository may
-retain earlier uploads. Check its contents and overwrite policy before
-retrying. Kiln does not update `maven-metadata.xml`, produce timestamped
-snapshots, sign artifacts or run repository-specific staging and release
-steps. Use a repository that accepts direct PUTs for fixed versions.
+The metadata keeps every version it already lists. `latest` is the version
+published last, `release` the last one that is no snapshot. Kiln refuses to
+replace metadata that it cannot read or that names another library.
+
+All nine PUTs (twelve for a snapshot) must return a 2xx response. Kiln stops at
+the first failure and reports the affected file and HTTP status when
+available. A repository may retain earlier uploads. Check its contents and
+overwrite policy before retrying. Publish one version of a library at a time:
+Maven repositories have no lock, so of two merges at once one can be lost.
+Kiln does not sign artifacts or run repository-specific staging and release
+steps.
+
+## Snapshots
+
+A version that ends in `-SNAPSHOT` gets a new file with each publication, such
+as `1.3-SNAPSHOT/core-1.3-20261225.133700-2.jar`. The number at the end is one
+more than that in `1.3-SNAPSHOT/maven-metadata.xml`, which Kiln updates
+too. The JSON field `snapshot` has the version with its
+time. Earlier files stay.
+
+A project that uses `com.example:core:1.3-SNAPSHOT` pins one of these files by
+its SHA-256 in `kiln.lock`, and takes a newer one when you run `kiln lock`.
+
+Set `SOURCE_DATE_EPOCH` to a number of seconds since 1970 to use that time
+instead of now, for a publication that can be repeated byte for byte.
+
+## C and C++ libraries
+
+An Android library with `nativeCode` can offer its libraries and headers to the
+native code of others, as a Prefab package in its AAR:
+
+```xdl
+androidLibrary {
+  nativeCode { cmake "src/main/cpp/CMakeLists.txt" }
+  prefabPublishing [
+    greet: { headers "src/main/cpp/include", exportLibraries ["-llog", ":greet_types"] },
+    greet_types: { headers "src/main/cpp/types", headerOnly true },
+  ]
+}
+```
+
+Each entry has the name of the target that builds it. If `nativeCode` has
+`targets`, those must include it. Say `libraryName` when the file has another
+name than `lib<target>`. The package has the name of the module and the
+version that is published, of which Prefab takes only the leading numbers.
+The [schema](crates/xdl/src/kiln.xdls) explains every field.
+
+Users say `prefab {}`, then `find_package(<module> CONFIG)` in CMake or
+`$(call import-module,prefab/<module>)` in `Android.mk`. Modules of the same
+project can do so without publishing. As with Android's plugin, a
+`//package:module` in `exportLibraries` is not declared as a dependency of the
+package, so its users must add that library themselves.
 
 Run `python3 tests/library_publish.py` from `engine/` after building Kiln to
-exercise local publication and the authenticated loopback server.
+exercise local publication and the authenticated loopback server, and
+`python3 tests/prefab_publishing.py` for C and C++ libraries.

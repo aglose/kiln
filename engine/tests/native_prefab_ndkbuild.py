@@ -19,6 +19,9 @@ import time
 import traceback
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 ABIS = {"arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}
 CMAKE = "3.22.1"
 EXAMPLE = Path(__file__).resolve().parents[1] / "example"
@@ -455,11 +458,7 @@ dependencies {{ implementation "org.example:greet:1.2.3"{more} }}
 
     def bring(*options):
         return subprocess.run(["kiln", "import", "--variant", "debug", *options], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    # Gradle says file:/ for a repository in a folder, which Kiln does not take. Only this test has one.
-    first = bring()
-    assert "is not the address of a repository" in first.stdout, first.stdout
-    replace(root / "kiln.xdl", '"file:/', '"file:///')
-    done = bring("--model", ".kiln/gradle.json")
+    done = bring()
     assert "ndk-build" not in done.stdout and "prefab" not in done.stdout and "CMake" not in done.stdout, done.stdout
     assert done.returncode == 0, done.stdout
     text = (root / "viandk/kiln.xdl").read_text(encoding="utf-8")

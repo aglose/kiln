@@ -9,6 +9,9 @@ import subprocess
 from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def kiln(*args, success=True):
     result = subprocess.run(["kiln", *args, "--once", "--json"], cwd=root,
@@ -41,7 +44,76 @@ def check_cases(report, expected):
         assert report[status] == list(expected.values()).count(status), report
 
 
+def check_gradle(gradle):
+    from kapt import write
+
+    os.environ["PATH"] = str(gradle.parent) + os.pathsep + os.environ["PATH"]
+    write(root, "settings.gradle", '''dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "orchestrator"
+include ":app"
+''')
+    write(root, "build.gradle", '''buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies {
+        classpath "com.android.tools.build:gradle:9.3.2"
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0"
+    }
+}
+''')
+    write(root, "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    write(root, "app/src/androidTest/java/Example.java", "class Example {}")
+    script = write(root, "app/build.gradle", '''plugins { id "com.android.application" }
+android {
+    namespace "kiln.c2"
+    compileSdk 36
+    defaultConfig {
+        applicationId "kiln.c2"
+        minSdk 24
+        targetSdk 36
+        versionCode 1
+        versionName "1.0"
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    testOptions { execution "ANDROIDX_TEST_ORCHESTRATOR" }
+}
+dependencies {
+    androidTestImplementation "androidx.test:runner:1.6.2"
+    androidTestImplementation "androidx.test.ext:junit:1.2.1"
+    androidTestUtil "androidx.test:orchestrator:1.5.0"
+}
+''')
+    original = script.read_text()
+    imported = kiln("import")
+    assert imported["gaps"] == imported["order"] == imported["advice"] == [], imported
+    config = root / "app/kiln.xdl"
+    assert "orchestrator true" in config.read_text()
+    model = root / ".kiln/gradle.json"
+    for check in [("--gradle", "--offline"), ("--model", str(model))]:
+        assert not kiln("check", *check)["order"]
+    automatic = kiln("device-test", ":app", "--assemble-only", "--locked")
+    assert automatic["orchestrator"] and len(automatic["helperApks"]) == 2
+    data = json.loads(model.read_text())
+    tests = next(m for m in data["modules"] if m["path"] == ":app")["android"]["tests"]
+    assert tests["execution"] == "ANDROIDX_TEST_ORCHESTRATOR"
+    helper = next(apk for apk in tests["helperApks"] if apk["lib"].startswith("androidx.test:orchestrator:"))
+    helper["lib"] = "androidx.test:orchestrator:1.4.2"
+    drift = write(root, "drift.json", json.dumps(data))
+    reject("verified", "check", "--model", str(drift))
+    helper["lib"] = "androidx.test:orchestrator:1.5.0"
+    tests["helperApks"][0]["sha256"] = "0" * 64
+    drift.write_text(json.dumps(data))
+    reject("verified", "check", "--model", str(drift))
+    script.write_text(original.replace("ANDROIDX_TEST_ORCHESTRATOR", "ANDROID_TEST_ORCHESTRATOR"))
+    reject("testOptions.execution", "check", "--gradle", "--offline")
+    config.unlink()
+    (root / "kiln.xdl").unlink()
+    reject("testOptions.execution", "import", "--offline")
+    print("Verified Gradle Orchestrator import, automatic assembly and unsupported execution refusal", flush=True)
+
+
 parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--gradle", type=Path, help="also verify import with this Gradle executable")
 parser.add_argument("--device")
 parser.add_argument("--expect-avd")
 parser.add_argument("--expect-api", type=int)
@@ -56,6 +128,11 @@ if args.device:
         parser.error(f"unexpected device API {api}")
 elif args.expect_avd or args.expect_api:
     parser.error("--expect-avd and --expect-api require --device")
+
+if args.gradle:
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        check_gradle(args.gradle.resolve())
 
 with TemporaryDirectory() as directory:
     root = Path(directory)
@@ -107,6 +184,8 @@ public class IsolationTest {
     config.write_text(project.replace(declaration, ""))
     reject("--orchestrator is for device-test", "build", "--orchestrator")
     reject("requires exactly one", *command, "--assemble-only")
+    config.write_text(project.replace("orchestrator:1.5.0", "orchestrator:1.4.2"))
+    reject("requires androidx.test:orchestrator:1.5.0", *command, "--assemble-only")
     config.write_text(project.replace("marker:", "isolated:"))
     reject("runner argument isolated", *command, "--assemble-only")
     config.write_text(project)

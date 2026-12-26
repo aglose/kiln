@@ -95,6 +95,9 @@ pub struct Aapt2 {
     free: Condvar,
 }
 
+// AGP generates the two pseudo-locales without extra grammatical-gender configurations.
+const PSEUDO: [&str; 3] = ["--pseudo-localize", "--pseudo-localize-gender-ratio", "0"];
+
 impl Aapt2 {
     pub fn new(exe: &Path, limit: usize) -> Aapt2 {
         Aapt2 { exe: exe.into(), limit: limit.max(1), state: Mutex::new((Vec::new(), 0)), free: Condvar::new() }
@@ -171,11 +174,18 @@ impl Aapt2 {
     /// Compiles one resource file into `out_dir`, which must exist, and returns the `.flat` file and the warnings.
     /// `crunch` makes PNG files smaller; Android's build does so for libraries from outside and for release builds,
     /// not for the project's own files in a debug build.
-    pub fn compile(&self, file: &ResFile, out_dir: &Path, crunch: bool) -> Result<(PathBuf, Vec<String>)> {
-        let mut args = Vec::with_capacity(6);
+    /// `name`: what the `.flat` file and aapt2's messages call the resource file, instead of its path on this machine.
+    pub fn compile(&self, file: &ResFile, out_dir: &Path, crunch: bool, name: Option<String>) -> Result<(PathBuf, Vec<String>)> {
+        self.compile_resource(file, out_dir, crunch, false, name)
+    }
+
+    fn compile_resource(&self, file: &ResFile, out_dir: &Path, crunch: bool, pseudo: bool, name: Option<String>) -> Result<(PathBuf, Vec<String>)> {
+        let mut args = Vec::with_capacity(10);
+        if pseudo { args.extend(PSEUDO.map(String::from)); }
         if !crunch && file.name.ends_with(".png") && !file.name.ends_with(".9.png") {
             args.push("--no-crunch".into());
         }
+        args.extend(name.into_iter().flat_map(|n| ["--source-path".into(), n]));
         args.extend(["--legacy".into(), "-o".into(), text(out_dir)?, text(&file.path)?]);
         let warnings = self.run("c", &args)?;
         let flat = out_dir.join(file.flat_name());
@@ -188,20 +198,42 @@ impl Aapt2 {
     /// Compiles many files at once, each into the folder that belongs to it. The order of the results is the order of the files.
     /// A file that is gone from the sources leaves its `.flat` file behind; what counts is the list given to [`Aapt2::link`].
     pub fn compile_all(&self, files: &[(ResFile, PathBuf)], crunch: bool) -> Result<Vec<PathBuf>> {
+        self.compile_named_resources(files, crunch, false, |_| None)
+    }
+
+    /// Pseudo-localization is a compile flag. The linker consumes the extra configurations in the flat files.
+    pub fn compile_resources(&self, files: &[(ResFile, PathBuf)], crunch: bool, pseudo: bool) -> Result<Vec<PathBuf>> {
+        self.compile_named_resources(files, crunch, pseudo, |_| None)
+    }
+
+    /// The same with a name for every file, see [`Aapt2::compile`].
+    pub fn compile_named(&self, files: &[(ResFile, PathBuf)], crunch: bool, name: impl Fn(&Path) -> Option<String> + Sync) -> Result<Vec<PathBuf>> {
+        self.compile_named_resources(files, crunch, false, name)
+    }
+
+    /// Compiles many resource files with optional pseudo-localization and portable source names.
+    pub fn compile_named_resources(&self, files: &[(ResFile, PathBuf)], crunch: bool, pseudo: bool, name: impl Fn(&Path) -> Option<String> + Sync) -> Result<Vec<PathBuf>> {
         let mut dirs: Vec<&PathBuf> = files.iter().map(|f| &f.1).collect();
         dirs.dedup();
         for d in dirs {
             std::fs::create_dir_all(d).at(d)?;
         }
-        par_map(files, self.limit, |(f, dir)| self.compile(f, dir, crunch).map(|r| r.0))
+        par_map(files, self.limit, |(f, dir)| self.compile_resource(f, dir, crunch, pseudo, name(&f.path)).map(|r| r.0))
     }
 
     /// Compiles the whole `res` folder of an unpacked AAR into one zip file that [`Aapt2::link`] takes as a layer.
     /// The AAR never changes, so this runs once per AAR and is kept.
     pub fn compile_aar(&self, res: &Path, out: &Path) -> Result<Vec<String>> {
+        self.compile_aar_resources(res, out, false)
+    }
+
+    /// Use the consuming application's pseudo-locales for library resources as well.
+    pub fn compile_aar_resources(&self, res: &Path, out: &Path, pseudo: bool) -> Result<Vec<String>> {
         list_res(res)?; // names the file when a name is not valid, which aapt2 does not always do
         let temp = temp_beside(out);
-        let warnings = self.run("c", &["--legacy".into(), "--dir".into(), text(res)?, "-o".into(), text(&temp)?])?;
+        let mut args = vec!["--legacy".into(), "--dir".into(), text(res)?, "-o".into(), text(&temp)?];
+        if pseudo { args.extend(PSEUDO.map(String::from)); }
+        let warnings = self.run("c", &args)?;
         std::fs::rename(&temp, out).at(out)?;
         Ok(warnings)
     }

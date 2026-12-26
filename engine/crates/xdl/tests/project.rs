@@ -622,9 +622,10 @@ fn metadata_rules_for_libraries() {
 }
 
 #[test]
-fn kapt_javac_options_are_only_diagnostic_limits() {
+fn kapt_javac_options_refuse_paths_and_invalid_values() {
     for (key, value) in [
-        ("-processorpath", "hidden.jar"), ("--source", "17"), ("-Xmaxerrs", "-1"),
+        ("-processorpath", "hidden.jar"), ("--source", "17"), ("-d", "../outside"),
+        ("-parameters", "true"), ("-encoding", "UTF-16"), ("-Xplugin:custom", ""), ("-J-Duser.timezone=UTC", ""), ("-Xmaxerrs", "-1"),
         ("-Xmaxwarns", "2147483648"), ("-Xmaxerrs", ""), ("-Xmaxerrs", "1 -proc:none"),
     ] {
         let text = format!(r#"jvmLibrary {{ kotlin {{ kapt {{ javacOptions ["{key}": "{value}"] }} }} }}"#);
@@ -641,7 +642,7 @@ fn tools_for_the_sources() {
     Detekt { version "1.23.8", config ["config/detekt.yml"], buildUponDefaultConfig true },
     // Every Android module."#);
     let text = model(r#"ktlint { baseline "ktlint.xml", exclude ["**/generated/**"] }
-  detekt { plugins ["io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8"], sources ["src/main/kotlin"], allRules true }"#);
+  detekt { plugins ["io.gitlab.arturbosch.detekt:detekt-formatting:1.23.8"], sources ["src/main/kotlin"], allRules true, typeResolution true, autoCorrect true }"#);
     let p = Evaluated::new(&sources_with(&root, &[("core/model-types", &text)]).unwrap()).project().unwrap();
     let m = p.module(":core:model-types").unwrap();
     let k = m.features.ktlint.as_ref().unwrap();
@@ -650,6 +651,7 @@ fn tools_for_the_sources() {
     assert_eq!(k.files, Chosen { sources: None, include: vec![], exclude: vec!["**/generated/**".into()] });
     let d = m.features.detekt.as_ref().unwrap();
     assert_eq!((d.version.as_str(), d.build_upon_default, d.all_rules, d.disable_defaults, &d.config[..]), ("1.23.8", true, true, false, &["config/detekt.yml".to_string()][..]));
+    assert!(d.type_resolution && d.auto_correct && d.classpath.is_empty());
     assert_eq!((d.plugins.len(), &d.files.sources), (1, &Some(vec!["src/main/kotlin".to_string()])));
     // Neither those who do not ask for them, nor the tests as a module of their own, have the tools. No library comes with them.
     assert!(p.modules.iter().filter(|m| m.path != ":core:model-types").all(|m| m.features.ktlint.is_none() && m.features.detekt.is_none()));

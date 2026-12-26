@@ -17,7 +17,8 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled: Vec<String>, /// Whatever the step wants to tell those after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
-/// One state of a class folder or class jar: hash of everything, Kotlin's snapshot, and the list of its classes.
+/// One state of a class folder or class jar: hash of everything, Kotlin's snapshot,
+/// and the class index (empty for compile-only jars, which processors never see).
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Debug)]
 pub struct Ver { pub all: String, pub snap: String, pub classes: String }
 #[derive(Default, Serialize, Deserialize)]
@@ -38,7 +39,7 @@ pub struct Engine {
     pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Saved>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Kiln that make what is in the store.
     maker: String, /// The application being built.
-    pub app: String, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
+    pub app: String, pub actions: crate::cache::Actions, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     app_shapes: Mutex<HashMap<blake3::Hash, String>>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
@@ -68,7 +69,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     Ok(s)
 }
 /// The part of Kiln that runs in Java, as source, so that Kiln is a single file.
-const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
+const SOURCES: &[(&str, &str)] = { macro_rules! java { ($($n:literal)*) => { &[$(($n, include_str!(concat!("../../../worker/src/kiln/", $n, ".java")))),*] } } java!("Abi" "BundleSign" "AsmChange" "Calls23" "Calls24" "ClassFiles" "ComposeMapping" "DataBinding" "D8Tool" "Dex" "Hierarchy" "Hilt" "HiltVisitor" "Javac" "Kotlin" "Ksp" "Manifest" "Names" "PerfVisitor" "Profile" "R8Tool" "Shrink" "Tools" "Transform" "Worker") };
 /// Common reporting and the two runners, compiled only against the chosen framework.
 pub const JUNIT4: &str = include_str!("../../../worker/src/kiln/run/JUnit4.java");
 pub const PLATFORM: &str = include_str!("../../../worker/src/kiln/run/Platform.java");
@@ -87,9 +88,9 @@ impl Engine {
         let name = if v.name.is_empty() { "main" } else { &v.name }; let out = out_dir(&p.root); let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
         // Whoever changes Kiln changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), actions, worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -97,7 +98,8 @@ impl Engine {
         let value = self.p.outside.look_up(&Source { kind: SourceKind::Property, name: name.into(), otherwise: Some(usual.to_string()), at: String::new() })?;
         value.trim().to_ascii_lowercase().parse().map_err(|_| format!("gradle.properties: {name} must be true or false"))
     }
-    pub fn save(&self) -> Res { let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
+    /// The end of every build, also of one that failed.
+    pub fn save(&self) -> Res { self.finish_actions(); let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
         if lock.text() != self.lock.text() { *self.kotlin_history.get_mut().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
@@ -125,6 +127,7 @@ impl Engine {
         g.steps.retain(|n, r| !ran.contains_key(n) || !(r.files.is_empty() || moved.iter().any(|m| r.files.contains_key(m)))); let root = s(&self.p.root); moved.iter().map(|m| m.strip_prefix(&root).unwrap_or(m).trim_start_matches('/').to_string()).collect()
     }
     pub fn ver(&self, out: &str) -> Option<Ver> { self.saved.lock().unwrap().outs.get(out).cloned() }
+    pub fn invalidate_output(&self, out: &str) { self.saved.lock().unwrap().outs.remove(out); }
     pub fn took(&self, step: &str) -> Option<f32> { self.saved.lock().unwrap().took.get(step).copied() }
     /// Notes that a step really worked, for how long, and why.
     pub fn worked(&self, step: &str, since: Instant, why: impl Into<String>) { self.saved.lock().unwrap().took.insert(step.into(), since.elapsed().as_secs_f32()); self.ran.lock().unwrap().insert(step.into(), why.into()); }
@@ -250,8 +253,21 @@ impl Engine {
         }
     }
 
+    /// After a step failed: forgets it unless its class folder is still what it last wrote. Kotlin does not always put the
+    /// old classes back after an error in the sources, and with the old record the same sources as before would run nothing.
+    pub fn forget_lost(&self, step: &str, path: &Path) -> Res {
+        let Some(v) = self.ver(step).filter(|_| self.rec(step).is_some()) else { return Ok(()) };
+        let mut now = vec![];
+        for file in crate::files::list(path, &|_| true) { now.push((crate::files::below(&file, path), self.hashes.of(&file)?)); }
+        if hash(now.iter().flat_map(|(n, h)| [n.as_bytes(), h.as_bytes().as_slice()])) == v.all { return Ok(()); }
+        self.forget(step)
+    }
     /// Looks at a class folder or jar after a step wrote it, and remembers its version. `None` if it is not there.
     pub fn look(&self, out: &str, path: &Path, kotlin: &Msg) -> Res<Option<Ver>> {
+        self.index(out, path, kotlin, None)
+    }
+
+    pub fn index(&self, out: &str, path: &Path, kotlin: &Msg, snapshot: Option<String>) -> Res<Option<Ver>> {
         if !path.exists() { self.saved.lock().unwrap().outs.remove(out); return Ok(None); }
         let mut tree = vec![];
         let all = if path.is_dir() {
@@ -288,8 +304,27 @@ impl Engine {
             }
         }
         let id = hash([&text]); let f = self.dir.join("classes").join(&id); if !f.is_file() { write(&f, text.as_bytes())?; }
-        let mut m = Msg::step("snapshot"); m.0.extend(kotlin.0.iter().cloned()); let a = self.call(m.with("entry", s(path)).with("to", s(&self.dir.join("snapshots"))).with("members", "true"))?;
-        let v = Ver { all, snap: a.msg.get("file").ok_or("the snapshot step gave no file")?.into(), classes: id }; self.saved.lock().unwrap().outs.insert(out.into(), v.clone()); Ok(Some(v))
+        let snap = match snapshot { Some(s) => s, None => self.snapshot(path, kotlin)? };
+        let v = Ver { all, snap, classes: id };
+        self.saved.lock().unwrap().outs.insert(out.into(), v.clone());
+        Ok(Some(v))
+    }
+
+    /// Take Kotlin's authoritative snapshot once, on the original bytecode.
+    /// Stubbing never changes the lookup evidence for full-class consumers.
+    /// Only Kotlin sees this version, so the processor index can run later.
+    pub fn look_abi(&self, out: &str, jar: &Path, classes: &Path, kotlin: &Msg) -> Res {
+        let all = self.hashes.of(jar)?.to_hex()[..32].to_string();
+        let snap = self.snapshot(classes, kotlin)?;
+        self.saved.lock().unwrap().outs.insert(out.into(), Ver { all, snap, classes: String::new() });
+        Ok(())
+    }
+
+    fn snapshot(&self, path: &Path, kotlin: &Msg) -> Res<String> {
+        let mut m = Msg::step("snapshot");
+        m.0.extend(kotlin.0.iter().cloned());
+        let a = self.call(m.with("entry", s(path)).with("to", s(&self.dir.join("snapshots"))).with("members", "true"))?;
+        Ok(a.msg.get("file").ok_or("the snapshot step gave no file")?.into())
     }
     pub fn classes(&self, v: &Ver) -> Res<Arc<Classes>> {
         if let Some(c) = self.classes.lock().unwrap().get(&v.classes) { return Ok(c.clone()); }

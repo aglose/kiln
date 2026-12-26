@@ -7,6 +7,9 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def kiln_bin():
     found = shutil.which("kiln")

@@ -159,6 +159,18 @@ pub struct NativeCode {
     pub targets: Vec<String>,
 }
 
+/// A C or C++ library in the Prefab package that a library publishes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PrefabModule {
+    /// Also the name of the target that builds it.
+    pub name: String,
+    /// A folder, from that of the module.
+    pub headers: Option<String>,
+    pub library_name: Option<String>,
+    pub header_only: bool,
+    pub export_libraries: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Kotlin {
     pub kapt: Option<Kapt>,
@@ -227,6 +239,8 @@ pub struct Testing {
     pub test_namespace: Option<String>,
     pub runner_arguments: Vec<Placeholder>,
     pub animations_disabled: bool,
+    /// Select AndroidX Test Orchestrator for application instrumentation.
+    pub orchestrator: bool,
     pub managed_devices: Vec<ManagedDevice>,
     pub helpers: Vec<On>,
     pub fixtures: Option<Fixtures>,
@@ -278,6 +292,8 @@ pub struct Android {
     /// This is a `dynamicFeature`: put together like a library, and delivered in the bundle of the app that lists it.
     pub is_feature: bool,
     pub consumer_keep_rules: Vec<String>,
+    /// What the AAR offers to native code elsewhere, by the name of the target.
+    pub prefab_publishing: Vec<PrefabModule>,
     // Of a test module.
     pub tested_app: Option<String>,
     pub self_instrumenting: bool,
@@ -349,6 +365,8 @@ pub struct Flavor {
 
 #[derive(Debug, Default, Clone)]
 pub struct BuildType {
+    /// Have aapt2 generate pseudo-localized strings for this build type.
+    pub pseudo_locales_enabled: bool,
     pub abi_filters: Vec<String>,
     pub debug_symbol_level: Option<String>,
     pub consumer_keep_rules: Vec<String>,
@@ -413,6 +431,40 @@ pub const ALLOWED_SPLIT_ABIS: [&str; 8] = ["arm64-v8a", "armeabi", "armeabi-v7a"
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Splits {
     pub abi: AbiSplits,
+    /// APKs selected by resource density.
+    pub density: DensitySplits,
+}
+
+/// The six densities enabled by default in Android's density splits DSL.
+pub const DEFAULT_DENSITIES: [&str; 6] = ["ldpi", "mdpi", "hdpi", "xhdpi", "xxhdpi", "xxxhdpi"];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DensitySplits {
+    /// Enable density splits.
+    pub enable: bool,
+    /// Requested densities before exclusions.
+    pub include: Vec<String>,
+    /// Densities to omit.
+    pub exclude: Vec<String>,
+    /// Manifest-compatible screen sizes, in declaration order.
+    pub compatible_screens: Vec<String>,
+    /// Also keep an APK with every density.
+    pub universal_apk: bool,
+    /// Additions to the base version code.
+    pub version_code_offsets: std::collections::BTreeMap<String, i32>,
+    /// Per-density replacements for the base version name.
+    pub version_names: std::collections::BTreeMap<String, String>,
+}
+
+impl DensitySplits {
+    pub fn densities(&self) -> Vec<String> {
+        if !self.enable { return vec![]; }
+        let mut out = if self.include.is_empty() { DEFAULT_DENSITIES.map(String::from).to_vec() } else { self.include.clone() };
+        out.retain(|d| !self.exclude.contains(d));
+        out.sort();
+        out.dedup();
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -422,6 +474,8 @@ pub struct AbiSplits {
     pub exclude: Vec<String>,
     pub universal_apk: bool,
     pub version_code_offsets: std::collections::BTreeMap<String, i32>,
+    /// Per-ABI replacements for the base version name.
+    pub version_names: std::collections::BTreeMap<String, String>,
 }
 
 impl AbiSplits {
@@ -537,8 +591,12 @@ pub struct Ktlint {
 pub struct Detekt {
     pub version: String,
     pub plugins: Vec<Library>,
-    /// A separate analysis class path. Empty for plain detekt.
+    /// Analyze with the class path that the module compiles with.
+    pub type_resolution: bool,
+    /// More to analyze against, before the module's own class path. Resolved separately from the app.
     pub classpath: Vec<Library>,
+    /// Lets detekt write to the sources when a command asks for corrections.
+    pub auto_correct: bool,
     /// Relative to the project's root.
     pub config: Vec<String>,
     /// Relative to the module's folder.
@@ -1825,9 +1883,15 @@ impl<'e, 'a> Build<'e, 'a> {
             deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
         }
         let features = self.features(rec, types.as_deref(), plugin);
+        if features.native_code.is_none() && android.as_ref().is_some_and(|a| !a.prefab_publishing.is_empty()) {
+            let at = self.get(r, "prefabPublishing").map_or(r.0.at, |i| i.at);
+            self.error(at, format!("{} publishes C or C++ libraries, but has no native code", m.path), "add `nativeCode`, or remove `prefabPublishing`");
+        }
         if let Some(x) = rec.ext(self.e.s, "dataBinding").filter(|_| kind == ModuleKind::AndroidTest) {
             self.error(x.at, "a module that only has tests cannot have data binding: it is for applications and libraries", "remove `dataBinding`");
         }
+        let binding_kapt = self.rec(r, "kotlin").and_then(|k| self.rec(k, "kapt")).is_some()
+            || deps.iter().any(|d| d.scope == Scope::Main && d.bucket == Bucket::Kapt);
         let mut bring = |via: &'static str, bucket, group: &str, name: &str, version: &str, at: &'e Rec<'a>| {
             let mut from = self.at(at.at);
             from.order = order(at.at);
@@ -1843,7 +1907,7 @@ impl<'e, 'a> Build<'e, 'a> {
         if let (Some(b), Some(x)) = (&features.data_binding, rec.ext(self.e.s, "dataBinding")) {
             let group = "androidx.databinding";
             bring("dataBinding", Bucket::Api, group, "databinding-common", &b.version, x);
-            bring("dataBinding", Bucket::AnnotationProcessor, group, "databinding-compiler", &b.version, x);
+            bring("dataBinding", if binding_kapt { Bucket::Kapt } else { Bucket::AnnotationProcessor }, group, "databinding-compiler", &b.version, x);
             if b.default_adapters {
                 for name in ["databinding-runtime", "databinding-adapters"] {
                     bring("dataBinding", Bucket::Api, group, name, &b.version, x);
@@ -1856,6 +1920,9 @@ impl<'e, 'a> Build<'e, 'a> {
         if let (Some(m), Some(x)) = (&features.metro, rec.ext(self.e.s, "metro")) {
             bring("metro", Bucket::Implementation, "dev.zacsweers.metro", "runtime", &m.version, x);
         }
+        if self.rec(r, "kotlin").is_some_and(|k| self.flag(k, "stdlibAfterBinding")) {
+            deps.sort_by_key(|d| d.scope == Scope::Main && d.bucket == Bucket::Api && stdlib(d));
+        }
         // The APK with a library's tests runs its bindings, and so do tests on this computer that have resources: there, too, the annotation processor makes what is missing.
         if let (Some(b), Some(x), ModuleKind::AndroidLibrary) = (&features.data_binding, rec.ext(self.e.s, "dataBinding"), kind) {
             let resources = self.rec(r, "testing").and_then(|t| self.rec(t, "unit")).is_some_and(|u| self.flag(u, "includeAndroidResources"));
@@ -1863,8 +1930,9 @@ impl<'e, 'a> Build<'e, 'a> {
             from.order = order(x.at);
             for scope in [Scope::Device, Scope::Unit].into_iter().filter(|s| self.flag(See(x), "addLibraries") && (*s == Scope::Device || resources)) {
                 let on = On::Library(Library { group: "androidx.databinding".into(), name: "databinding-compiler".into(), version: Some(b.version.clone()) });
-                if !deps.iter().any(|d| d.only.is_none() && !d.test_fixtures && (d.scope, d.bucket, &d.on) == (scope, Bucket::AnnotationProcessor, &on)) {
-                    deps.push(Dependency { scope, bucket: Bucket::AnnotationProcessor, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from: from.clone(), via: Some("dataBinding") });
+                let bucket = if binding_kapt && scope == Scope::Unit { Bucket::Kapt } else { Bucket::AnnotationProcessor };
+                if !deps.iter().any(|d| d.only.is_none() && !d.test_fixtures && (d.scope, d.bucket, &d.on) == (scope, bucket, &on)) {
+                    deps.push(Dependency { scope, bucket, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from: from.clone(), via: Some("dataBinding") });
                 }
             }
         }
@@ -1888,13 +1956,20 @@ impl<'e, 'a> Build<'e, 'a> {
         });
         if let Some(a) = self.rec(r, "kotlin").and_then(|k| self.rec(k, "kapt")) {
             for (key, item) in self.map(a, "javacOptions").collect::<Vec<_>>() {
-                if !matches!(key.as_str(), "-Xmaxerrs" | "-Xmaxwarns") || !text_of(item).is_some_and(|v|
-                    v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<i32>().is_ok()) {
-                    self.error(item.at, "unsupported kapt javacOptions", "use -Xmaxerrs or -Xmaxwarns with a decimal count from 0 to 2147483647");
+                let safe = text_of(item).is_some_and(|v| match key.as_str() {
+                    "-Xmaxerrs" | "-Xmaxwarns" => v.bytes().all(|b| b.is_ascii_digit()) && v.parse::<i32>().is_ok(),
+                    "-encoding" => v.eq_ignore_ascii_case("UTF-8"),
+                    "-parameters" | "-Werror" | "-nowarn" | "-deprecation" | "-implicit:none"
+                    | "-Xdiags:compact" | "-Xdiags:verbose" | "-Xlint" | "-Xlint:all" | "-Xlint:none"
+                    | "-Xlint:processing" | "-Xlint:-processing" | "-Xlint:deprecation" | "-Xlint:unchecked" => v.is_empty(),
+                    _ => false,
+                });
+                if !safe {
+                    self.error(item.at, "unsupported kapt javacOptions", "use diagnostic limits, UTF-8 or a supported javac flag with an empty value (see KAPT.md)");
                 }
             }
             for (key, item) in self.map(a, "arguments").collect::<Vec<_>>() {
-                if key.is_empty() || key.contains('=') || key == "kapt.kotlin.generated" {
+                if key.is_empty() || key.contains('=') || key == "kapt.kotlin.generated" || features.data_binding.is_some() && key.starts_with("android.databinding.") {
                     self.error(item.at, "invalid or reserved kapt argument", "use an annotation processor option name without -A or =");
                 }
             }
@@ -1969,6 +2044,28 @@ impl<'e, 'a> Build<'e, 'a> {
             android,
             features,
         }, publishing)
+    }
+
+    fn prefab_publishing(&mut self, r: See<'e, 'a>) -> Vec<PrefabModule> {
+        // They become folders in the AAR and names in CMake files and makefiles.
+        let fine = |n: &str| !matches!(n, "" | "." | "..") && n.chars().all(|c| c.is_ascii_alphanumeric() || "_-.+".contains(c));
+        let mut all: Vec<PrefabModule> = vec![];
+        for (name, i) in self.map(r, "prefabPublishing").collect::<Vec<_>>() {
+            let Val::Rec(x) = &i.val else { continue };
+            let x = See(x);
+            let library_name = self.text(x, "libraryName");
+            for bad in [Some(&name), library_name.as_ref()].into_iter().flatten().filter(|n| !fine(n)) {
+                self.error(i.at, format!("\"{bad}\" is not a name that Prefab can use"), "use letters, digits, '_', '-', '.' and '+'");
+            }
+            all.push(PrefabModule { name, headers: self.text(x, "headers"), library_name, header_only: self.flag(x, "headerOnly"), export_libraries: self.texts(x, "exportLibraries") });
+        }
+        for m in &all {
+            if let Some(gone) = m.export_libraries.iter().filter_map(|e| e.strip_prefix(':')).find(|e| !all.iter().any(|o| o.name == *e)) {
+                let at = self.get(r, "prefabPublishing").map_or(r.0.at, |i| i.at);
+                self.error(at, format!("\"{}\" exports \":{gone}\", which prefabPublishing does not have{}", m.name, mean(gone, all.iter().map(|m| m.name.as_str()))), "");
+            }
+        }
+        all
     }
 
     fn build_steps(&mut self, r: See<'e, 'a>, kind: ModuleKind) -> Vec<BuildStep> {
@@ -2080,6 +2177,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 }
             }
             t.animations_disabled = self.flag(d, "animationsDisabled");
+            t.orchestrator = self.flag(d, "orchestrator");
             for (name, i) in self.map(d, "managedDevices") {
                 let Val::Rec(m) = &i.val else { continue };
                 let m = See(m);
@@ -2356,6 +2454,10 @@ impl<'e, 'a> Build<'e, 'a> {
                                 }
                             }
                         }
+                        for (name, item) in self.map(abi, "versionNames") {
+                            if !targets.contains(&name) { self.error(item.at, format!("no enabled ABI split for '{name}'"), "name an ABI included by splits.abi"); }
+                            if let Some(value) = text_of(item) { a.splits.abi.version_names.insert(name, value); }
+                        }
                         if a.splits.abi.enable {
                             if targets.is_empty() && !a.splits.abi.universal_apk {
                                 self.error(abi.0.at, "splits.abi is enabled with no ABIs and universalApk false", "include at least one ABI or set `universalApk true`");
@@ -2363,6 +2465,41 @@ impl<'e, 'a> Build<'e, 'a> {
                             if !a.splits.abi.accepts_filters(&a.packaging.abi_filters) {
                                 self.error(abi.0.at, "splits.abi cannot be combined with these packaging.nativeLibraries.abiFilters", "remove abiFilters or use universalApk true with filters matching the split ABIs");
                             }
+                        }
+                    }
+                    if let Some(d) = self.rec(s, "density") {
+                        let density = &mut a.splits.density;
+                        density.enable = self.flag(d, "enable");
+                        density.universal_apk = self.flag(d, "universalApk");
+                        density.include = self.texts(d, "include");
+                        density.exclude = self.texts(d, "exclude");
+                        density.compatible_screens = self.texts(d, "compatibleScreens");
+                        for value in density.include.iter().chain(&density.exclude) {
+                            if !DEFAULT_DENSITIES.contains(&value.as_str()) && value != "tvdpi" {
+                                self.error(d.0.at, format!("unknown density '{value}'"), "use a screen density such as mdpi or xxhdpi");
+                            }
+                        }
+                        for size in &density.compatible_screens {
+                            if !matches!(size.as_str(), "small" | "normal" | "large" | "xlarge") {
+                                self.error(d.0.at, format!("unknown compatible screen size '{size}'"), "use small, normal, large or xlarge");
+                            }
+                        }
+                        let targets = density.densities();
+                        if density.enable && targets.is_empty() && !density.universal_apk {
+                            self.error(d.0.at, "no enabled density splits", "include a density or set universalApk true");
+                        }
+                        for (name, item) in self.map(d, "versionCodeOffsets") {
+                            if !targets.contains(&name) { self.error(item.at, format!("no enabled density split for '{name}'"), "name an included density"); }
+                            if let Val::One(Value { kind: Kind::Int(offset), .. }) = &item.val {
+                                match i32::try_from(*offset) {
+                                    Ok(n) if n > 0 => { density.version_code_offsets.insert(name, n); }
+                                    _ => self.error(item.at, "invalid versionCode offset", "use a positive 32-bit integer"),
+                                }
+                            }
+                        }
+                        for (name, item) in self.map(d, "versionNames") {
+                            if !targets.contains(&name) { self.error(item.at, format!("no enabled density split for '{name}'"), "name an included density"); }
+                            if let Some(value) = text_of(item) { density.version_names.insert(name, value); }
                         }
                     }
                 }
@@ -2384,6 +2521,7 @@ impl<'e, 'a> Build<'e, 'a> {
                     _ => None,
                 };
                 a.consumer_keep_rules = self.texts(r, "consumerKeepRules");
+                a.prefab_publishing = self.prefab_publishing(r);
             }
             _ => {
                 a.application_id = self.text(r, "applicationId");
@@ -2432,6 +2570,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 };
                 b.name = name.to_string();
                 if let Some(x) = rec {
+                    if self.get(x, "pseudoLocalesEnabled").is_some() { b.pseudo_locales_enabled = self.flag(x, "pseudoLocalesEnabled"); }
                     if self.get(x, "debuggable").is_some() {
                         b.debuggable = self.flag(x, "debuggable");
                     }
@@ -2626,6 +2765,8 @@ impl<'e, 'a> Build<'e, 'a> {
             detekt: on("detekt").map(|x| Detekt {
                 version: self.tool_version(x, "detekt"),
                 plugins: self.tool_libraries(x, "plugins"),
+                type_resolution: self.flag(x, "typeResolution"),
+                auto_correct: self.flag(x, "autoCorrect"),
                 classpath: {
                     let before = self.errors.len();
                     let libraries = self.tool_libraries(x, "classpath");

@@ -8,6 +8,9 @@ import shutil
 import subprocess
 import tempfile
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
 
 

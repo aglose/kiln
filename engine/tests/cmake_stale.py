@@ -10,6 +10,9 @@ import time
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def kiln(root, *args, env=None, ok=True):
     result = subprocess.run(

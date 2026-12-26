@@ -44,12 +44,18 @@ impl Hashes {
     /// Kiln itself wrote this one.
     pub fn mine(&self, p: &Path) { self.first.lock().unwrap().remove(p); }
     pub fn moved(&self) -> Vec<PathBuf> { self.first.lock().unwrap().iter().filter(|(p, s)| s.is_none() || stamp_of(p) != **s).map(|x| x.0.clone()).collect() }
+    /// False if this file of the project is not any more what it was when this build first looked.
+    pub fn still(&self, p: &Path) -> bool { self.first.lock().unwrap().get(p).is_none_or(|s| s.is_some() && stamp_of(p) == *s) }
     /// A new build begins.
     pub fn fresh(&self) { self.first.lock().unwrap().clear(); }
     pub fn of(&self, p: &Path) -> Result<Hash, String> {
         let m = fs::metadata(p).map_err(err(p))?; let s = stamp(&m); self.touch(p, s);
         if let Some((o, h)) = self.known.lock().unwrap().get(p) { if *o == s { return Ok(*h); } }
-        let h = blake3::hash(&fs::read(p).map_err(err(p))?);
+        // Large classpath entries (including compile jars) can be hashed
+        // concurrently. Avoid keeping an entire jar per scheduler slot.
+        let h = if m.len() > 1 << 20 {
+            blake3::Hasher::new().update_reader(fs::File::open(p).map_err(err(p))?).map_err(err(p))?.finalize()
+        } else { blake3::hash(&fs::read(p).map_err(err(p))?) };
         // A file changed twice within one tick of the clock would look unchanged, so a very young one is not remembered.
         let old = m.modified().ok().and_then(|t| SystemTime::now().duration_since(t).ok()).is_some_and(|d| d > Duration::from_millis(30));
         if old { self.known.lock().unwrap().insert(p.into(), (s, h)); }
@@ -97,6 +103,8 @@ impl Store {
         })
     }
     pub fn find(&self, library: &str, e: &Entry) -> Result<PathBuf, String> { self.has(library, e).ok_or_else(|| format!("{library}: {} was here when this build began, and is not any more", e.file)) }
+    /// The sources of a library for people to read, if Gradle once got them. No checksum speaks for them, so nothing is built from them.
+    pub fn sources(&self, library: &str) -> Vec<PathBuf> { if library.starts_with('.') { return vec![]; } let mut l = self.in_gradle(library, |f| f.ends_with("-sources.jar")); l.sort(); l.truncate(1); l }
     fn in_gradle(&self, library: &str, want: impl Fn(&str) -> bool) -> Vec<PathBuf> {
         let mut p = library.split(['#', ':']); let (Some(g), Some(n), Some(v)) = (p.next(), p.next(), p.next()) else { return vec![] };
         fs::read_dir(self.gradle.join(g).join(n).join(v)).into_iter().flatten().flatten().flat_map(|d| fs::read_dir(d.path()).into_iter().flatten().flatten()).filter(|f| want(&f.file_name().to_string_lossy())).map(|f| f.path()).collect()
@@ -109,7 +117,7 @@ mod tests {
     #[test] fn a_changed_file_has_a_new_hash() {
         let d = std::env::temp_dir().join(format!("kiln-files-{}", std::process::id())); let f = d.join("a/b"); let h = Hashes::default();
         write(&f, b"1").unwrap(); let a = h.of(&f).unwrap(); assert!(!put(&f, b"1").unwrap()); assert!(put(&f, b"2").unwrap()); assert_ne!(a, h.of(&f).unwrap());
-        let w = Hashes::new(&d, &d.join("out")); w.of(&f).unwrap(); assert!(w.moved().is_empty()); write(&f, b"3").unwrap(); assert_eq!(w.moved(), [f.clone()]); w.of(&f).unwrap(); assert_eq!(w.moved(), [f.clone()]); w.fresh(); w.of(&f).unwrap(); assert!(w.moved().is_empty()); write(&f, b"2").unwrap();
+        let w = Hashes::new(&d, &d.join("out")); w.of(&f).unwrap(); assert!(w.moved().is_empty() && w.still(&f)); write(&f, b"3").unwrap(); assert_eq!(w.moved(), [f.clone()]); assert!(!w.still(&f) && w.still(&d.join("other"))); w.of(&f).unwrap(); assert_eq!(w.moved(), [f.clone()]); w.fresh(); w.of(&f).unwrap(); assert!(w.moved().is_empty()); write(&f, b"2").unwrap();
         write(&d.join("a/.hidden"), b"x").unwrap(); assert_eq!(h.tree(&d).unwrap(), [("a/b".to_string(), blake3::hash(b"2"))]); assert!(h.tree(&d.join("none")).unwrap().is_empty()); remove(&d).unwrap(); remove(&d).unwrap();
     }
 }

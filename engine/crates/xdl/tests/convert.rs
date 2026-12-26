@@ -203,9 +203,13 @@ fn ndk_build_and_prefab() {
     let mut m = model();
     let x = &mut m["modules"][0];
     x["android"]["features"] = json!({"prefab": true, "prefabPublishing": true});
-    x["effective"] = json!({"native": ["/p/core/data/src/main/jni/Android.mk"], "cmake": null, "ndkBuild": {"ndk": "30.0.1", "arguments": ["APP_STL=c++_shared", "-j2"], "cFlags": ["-DC=1"], "cppFlags": ["-O2"], "targets": ["one"], "abiFilters": ["x86"]}});
+    x["android"]["prefabPackage"] = json!({"name": "data", "version": "1.2-SNAPSHOT", "modules": [
+        {"name": "data-one", "headers": "/p/core/data/src/main/jni/include", "libraryName": "libone", "headerOnly": false},
+        {"name": "head", "headers": "/p/shared/include", "libraryName": null, "headerOnly": true}]});
+    x["effective"] = json!({"native": ["/p/core/data/src/main/jni/Android.mk"], "cmake": null, "ndkBuild": {"ndk": "30.0.1", "arguments": ["APP_STL=c++_shared", "-j2"], "cFlags": ["-DC=1"], "cppFlags": ["-O2"], "targets": ["one"], "abiFilters": ["x86"]},
+        "abiFilters": ["x86_64", "x86"], "nativeOptions": {"prefab.data-one.exportLibraries": ["-llog", ":head"]}});
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
-    assert!(done.notes.iter().any(|n| format!("{n:?}").contains("prefabPublishing")), "{:?}", done.notes);
+    assert!(!done.notes.iter().any(|n| format!("{n:?}").contains("refab")), "{:?}", done.notes);
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
     let text = file("core/data/kiln.xdl");
     assert!(text.contains("prefab {}") && text.contains("ndkBuild \"src/main/jni/Android.mk\"") && !text.contains("cmake"), "{text}");
@@ -218,7 +222,15 @@ fn ndk_build_and_prefab() {
     let f = &p.module(":core:data").unwrap().features;
     let c = f.native_code.as_ref().unwrap();
     assert!(f.prefab && c.ndk_build.as_deref() == Some("src/main/jni/Android.mk") && c.ndk == "30.0.1");
-    assert_eq!([&c.arguments, &c.c_flags, &c.cpp_flags, &c.targets, &c.abis].map(|l| l.join(" ")), ["APP_STL=c++_shared -j2", "-DC=1", "-O2", "one", "x86"]);
+    assert_eq!([&c.arguments, &c.c_flags, &c.cpp_flags, &c.targets, &c.abis].map(|l| l.join(" ")), ["APP_STL=c++_shared -j2", "-DC=1", "-O2", "one", "x86 x86_64"]);
+    let mine = &p.module(":core:data").unwrap().android.as_ref().unwrap().prefab_publishing;
+    assert_eq!(mine.iter().map(|m| (m.name.as_str(), m.headers.as_deref().unwrap(), m.library_name.as_deref(), m.header_only, m.export_libraries.join(" "))).collect::<Vec<_>>(),
+        [("data-one", "src/main/jni/include", Some("libone"), false, "-llog :head".to_string()), ("head", "../../shared/include", None, true, String::new())]);
+    assert_eq!(p.publishing(":core:data").unwrap().version.as_deref(), Some("1.2-SNAPSHOT"));
+    for (old, new, word) in [("\":head\"", "\":haed\"", "did you mean"), ("\"libone\"", "\"lib/one\"", "not a name that Prefab can use")] {
+        let e = load(&text.replace(old, new)).unwrap_err();
+        assert!(e.contains(word), "{e}\n{text}");
+    }
     // Gradle refuses two as well.
     let e = load(&text.replace("ndkBuild", "cmake \"CMakeLists.txt\", ndkBuild")).unwrap_err();
     assert!(e.contains("CMake or with ndk-build"), "{e}");

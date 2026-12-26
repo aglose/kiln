@@ -6,6 +6,7 @@
 use crate::aar::check_path;
 use crate::error::{At, Error, Result};
 use crate::zip::Archive;
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -371,6 +372,84 @@ pub fn ndk_build(packages: &[Package], want: &Want) -> Result<Made> {
     Ok(made)
 }
 
+/// The parts of a version that CMake can compare: up to four numbers at its start. Android's plugin cuts it the same way.
+pub fn package_version(version: &str) -> Option<String> {
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let mut end = digits(version);
+    if end == 0 {
+        return None;
+    }
+    for _ in 0..3 {
+        match version[end..].strip_prefix('.').map(digits) {
+            Some(n) if n > 0 => end += 1 + n,
+            _ => break,
+        }
+    }
+    Some(version[..end].into())
+}
+
+// The three files of a package, with the keys and their order as Android's plugin writes them.
+
+/// `prefab.json`. Which other packages the modules refer to is left to those who use them, as in Android's plugin.
+pub fn package_json(name: &str, version: Option<&str>) -> Result<String> {
+    #[derive(Serialize)]
+    struct About<'a> {
+        name: &'a str,
+        schema_version: i64,
+        dependencies: [&'a str; 0],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        version: Option<&'a str>,
+    }
+    let at = Path::new("prefab.json");
+    name_of(at, name)?;
+    if let Some(v) = version.filter(|v| !is_version(v)) {
+        return Err(Error::at(at, format!("the version {v:?} is not one to four numbers with dots, which CMake needs")));
+    }
+    Ok(json(&About { name, schema_version: 2, dependencies: [], version }))
+}
+
+/// `modules/<name>/module.json`.
+pub fn module_json(name: &str, library_name: Option<&str>, export_libraries: &[String]) -> Result<String> {
+    #[derive(Serialize)]
+    struct About<'a> {
+        export_libraries: &'a [String],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        library_name: Option<&'a str>,
+        android: Empty,
+    }
+    #[derive(Serialize)]
+    struct Empty {}
+    let at = PathBuf::from(format!("{name}/module.json"));
+    name_of(&at, name)?;
+    library_name.map(|n| name_of(&at, n)).transpose()?;
+    for e in export_libraries {
+        Export::parse(&at, e)?;
+    }
+    Ok(json(&About { export_libraries, library_name, android: Empty {} }))
+}
+
+/// `modules/<name>/libs/android.<abi>/abi.json`.
+pub fn abi_json(want: &Want, is_static: bool) -> Result<String> {
+    #[derive(Serialize)]
+    struct About<'a> {
+        abi: &'a str,
+        api: i64,
+        ndk: i64,
+        stl: &'a str,
+        #[serde(rename = "static")]
+        is_static: bool,
+    }
+    triple(want.abi)?;
+    if family(want.stl).is_none() {
+        return Err(Error::new(format!("{:?} is no C++ library that Prefab knows", want.stl)));
+    }
+    Ok(json(&About { abi: want.abi, api: want.api, ndk: want.ndk, stl: want.stl, is_static }))
+}
+
+fn json(v: &impl Serialize) -> String {
+    serde_json::to_string_pretty(v).unwrap()
+}
+
 fn read(path: &Path) -> Result<Value> {
     let text = std::fs::read_to_string(path).at(path)?;
     serde_json::from_str(&text).map_err(|e| Error::line(path, e.line() as u32, format!("the JSON is not valid: {e}")))
@@ -446,4 +525,53 @@ fn triple(abi: &str) -> Result<&'static str> {
         "x86_64" => "x86_64-linux-android",
         _ => return Err(Error::new(format!("Prefab does not know the processor {abi}"))),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_version_is_cut_as_androids_plugin_does_it() {
+        for (whole, cut) in [("1.2-SNAPSHOT", Some("1.2")), ("1.2.3.4.5", Some("1.2.3.4")), ("7", Some("7")), ("1.", Some("1")), ("1..2", Some("1")), ("2.0rc1", Some("2.0")), ("unspecified", None), ("v1", None), ("", None)] {
+            assert_eq!(package_version(whole).as_deref(), cut, "{whole}");
+        }
+    }
+
+    #[test]
+    fn a_written_package_can_be_used() {
+        let d = std::env::temp_dir().join(format!("kiln-prefab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let want = Want { abi: "x86_64", api: 24, stl: "c++_shared", ndk: 27 };
+        let abi = abi_json(&want, false).unwrap();
+        assert_eq!(abi, "{\n  \"abi\": \"x86_64\",\n  \"api\": 24,\n  \"ndk\": 27,\n  \"stl\": \"c++_shared\",\n  \"static\": false\n}");
+        let flags = ["-llog".to_string(), ":head".into(), "//other:one".into()];
+        for (file, text) in [
+            ("prefab.json", package_json("mine", Some("1.2")).unwrap()),
+            ("modules/head/module.json", module_json("head", None, &[]).unwrap()),
+            ("modules/head/include/h.h", String::new()),
+            ("modules/one/module.json", module_json("one", Some("libuno"), &flags).unwrap()),
+            ("modules/one/libs/android.x86_64/abi.json", abi),
+            ("modules/one/libs/android.x86_64/libuno.so", String::new()),
+        ] {
+            let f = d.join("prefab").join(file);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, text).unwrap();
+        }
+        let p = load(&d).unwrap().unwrap();
+        assert_eq!((p.name.as_str(), p.version.as_deref(), p.modules[1].exports.len()), ("mine", Some("1.2"), 3));
+        let made = cmake(&[p.clone()], &want).unwrap();
+        let text = &made.files["lib/x86_64-linux-android/cmake/mine/mineConfig.cmake"];
+        assert!(text.contains("add_library(mine::head INTERFACE IMPORTED)") && text.contains("libuno.so") && text.contains("-llog;mine::head;other::one"), "{text}");
+        assert!(made.skipped.is_empty() && made.shared.len() == 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn what_no_reader_would_take_is_not_written() {
+        assert!(package_json("a b", None).is_err() && package_json("a", Some("1-SNAPSHOT")).is_err());
+        assert!(module_json("..", None, &[]).is_err() && module_json("a", Some("a/b"), &[]).is_err() && module_json("a", None, &["-l$(X)".into()]).is_err());
+        let want = Want { abi: "x86", api: 24, stl: "mine", ndk: 27 };
+        assert!(abi_json(&want, true).is_err() && abi_json(&Want { abi: "mips", stl: "none", ..want }, true).is_err());
+    }
 }
