@@ -170,20 +170,20 @@ struct Packed {
     name: String,
     data: Vec<u8>,
     crc: u32,
-    size: u32,
+    size: u64,
     sum: String,
 }
 
 fn pack(name: &str, data: &[u8]) -> Result<Packed> {
-    if data.len() > u32::MAX as usize {
-        return Err(Error::new(format!("{name} is larger than 4 GB")));
+    if name.len() > u16::MAX as usize {
+        return Err(Error::new("bundle entry name exceeds 65535 bytes"));
     }
     let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(LEVEL).map_err(|_| Error::new("no such level"))?);
     let mut out = vec![0; c.deflate_compress_bound(data.len())];
     let n = c.deflate_compress(data, &mut out).map_err(|e| Error::new(format!("cannot compress {name}: {e}")))?;
     out.truncate(n);
     out.shrink_to_fit();
-    Ok(Packed { name: name.into(), data: out, crc: crc32fast::hash(data), size: data.len() as u32, sum: base64(&Sha256::digest(data)) })
+    Ok(Packed { name: name.into(), data: out, crc: crc32fast::hash(data), size: data.len() as u64, sum: base64(&Sha256::digest(data)) })
 }
 
 /// Produces a detached PKCS #7 signature for the JAR signature file.
@@ -194,9 +194,6 @@ pub fn write(out: &Path, mut entries: Vec<Entry>, signing: Option<(&SignFile<'_>
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     if let Some(w) = entries.windows(2).find(|w| w[0].name == w[1].name) {
         return Err(Error::new(format!("{} would be in the bundle twice", w[0].name)));
-    }
-    if entries.len() > 65000 {
-        return Err(Error::new(format!("a bundle with {} files needs zip64, which is not supported", entries.len())));
     }
     let mut all = crate::par_map(&entries, threads, |e| pack(&e.name, &e.source.read()?))?;
     let mut first = if let Some((signer, alias)) = signing {
@@ -220,18 +217,15 @@ pub fn write(out: &Path, mut entries: Vec<Entry>, signing: Option<(&SignFile<'_>
         let mut f = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&temp)?);
         let (mut at, mut cd) = (0u64, Vec::new());
         for p in &first {
-            let head = Head { name: &p.name, method: DEFLATED, crc: p.crc, packed: p.data.len() as u32, size: p.size };
-            head.central(at as u32, &mut cd);
+            let head = Head { name: &p.name, method: DEFLATED, crc: p.crc, packed: p.data.len() as u64, size: p.size };
+            head.central(at, &mut cd);
             let local = head.local(&[]);
             f.write_all(&local)?;
             f.write_all(&p.data)?;
             at += (local.len() + p.data.len()) as u64;
         }
-        if at + cd.len() as u64 > u32::MAX as u64 {
-            return Err(std::io::Error::other("the bundle would be larger than 4 GB"));
-        }
         f.write_all(&cd)?;
-        f.write_all(&end_record(first.len() as u16, cd.len() as u32, at as u32))?;
+        f.write_all(&end_record(first.len(), cd.len(), at))?;
         f.flush()?;
         drop(f);
         std::fs::rename(&temp, out)

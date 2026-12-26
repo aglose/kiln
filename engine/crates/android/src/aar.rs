@@ -128,9 +128,6 @@ pub const DEFAULT_MANIFEST: &[u8] = b"Manifest-Version: 1.0\r\n\r\n";
 
 /// Writes a deterministic ZIP archive (JAR or AAR) with sorted entries and fixed timestamps.
 pub fn write_deterministic_zip(entries: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>> {
-    if entries.len() > 65534 {
-        return Err(Error::new(format!("an archive with {} entries needs zip64, which is not supported", entries.len())));
-    }
     let mut compressor = libdeflater::Compressor::new(libdeflater::CompressionLvl::new(6).unwrap());
     let mut out = Vec::new();
     let mut cd = Vec::new();
@@ -143,36 +140,25 @@ pub fn write_deterministic_zip(entries: &BTreeMap<String, Vec<u8>>) -> Result<Ve
         if bad {
             return Err(Error::new(format!("the archive entry \"{}\" has a path that is not allowed", name.escape_debug())));
         }
-        if data.len() > u32::MAX as usize {
-            return Err(Error::new(format!("the archive entry {name} is larger than 4 GB, which needs zip64")));
-        }
         let crc = crc32fast::hash(data);
-        let (method, payload): (u16, Vec<u8>) = if data.is_empty() {
-            (STORED, Vec::new())
+        let mut buf = Vec::new();
+        let (method, payload): (u16, &[u8]) = if data.is_empty() {
+            (STORED, data)
         } else {
-            let max = compressor.deflate_compress_bound(data.len());
-            let mut buf = vec![0u8; max];
+            buf.resize(compressor.deflate_compress_bound(data.len()), 0);
             match compressor.deflate_compress(data, &mut buf) {
-                Ok(n) if n < data.len() => {
-                    buf.truncate(n);
-                    (DEFLATED, buf)
-                }
-                _ => (STORED, data.clone()),
+                Ok(n) if n < data.len() => (DEFLATED, &buf[..n]),
+                _ => (STORED, data),
             }
         };
-        let offset = u32::try_from(out.len()).map_err(|_| Error::new("archive exceeds 4 GB, which needs zip64"))?;
-        let head = Head { name, method, crc, packed: payload.len() as u32, size: data.len() as u32 };
-        head.central(offset, &mut cd);
+        let head = Head { name, method, crc, packed: payload.len() as u64, size: data.len() as u64 };
+        head.central(out.len() as u64, &mut cd);
         out.extend(head.local(&[]));
-        out.extend(&payload);
+        out.extend(payload);
     }
-    let cd_offset = u32::try_from(out.len()).map_err(|_| Error::new("archive exceeds 4 GB, which needs zip64"))?;
-    let cd_len = u32::try_from(cd.len()).map_err(|_| Error::new("archive directory exceeds 4 GB, which needs zip64"))?;
-    if u64::from(cd_offset) + u64::from(cd_len) + 22 > u64::from(u32::MAX) {
-        return Err(Error::new("archive exceeds 4 GB, which needs zip64"));
-    }
+    let cd_offset = out.len() as u64;
     out.extend(&cd);
-    out.extend(end_record(entries.len() as u16, cd_len, cd_offset));
+    out.extend(end_record(entries.len(), cd.len(), cd_offset));
     Ok(out)
 }
 
