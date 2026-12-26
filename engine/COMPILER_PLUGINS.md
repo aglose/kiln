@@ -21,6 +21,13 @@ Use the compiler's plugin ID and the artifact built for the embeddable compiler.
 
 Use `options` for the part after `-P plugin:<id>:`. Kiln keeps their order, including repeated names. Use the existing dedicated settings for Compose, serialization, Parcelize, Metro and kapt. Additional plugins follow the built-in compiler plugins in declaration order.
 
+Set `testsOnly true` on a plugin to load it only during unit and native
+test compilation. The default is false. For example, the
+[KotlinConf test fixture](tests/kotlinconf_tests.py) uses the Power-Assert
+compiler plugin with six assertion functions. Declare the plugin's runtime
+support library in test dependencies. Gradle import reports a gap if it
+cannot verify this scope.
+
 ## Lock and verify
 
 Only use trusted plugins. They execute with the build's permissions. Run `kiln lock` and review the JAR checksums in `kiln.lock`. Commit the lock and any local JARs. In CI, run `kiln build --locked`. A changed local JAR requires a new lock. Changing an option invalidates compilation without requiring dependency resolution.

@@ -148,6 +148,23 @@ impl Engine {
     /// Checks and compiles the resources of a module, and writes its class R as others compile against it.
     pub fn resources(&self, m: &Module) -> Res {
         let step = format!("{} resources", m.path); let at = self.at(&m.path); let a = self.a(m)?; let mut dirs = self.folders(m, "res"); dirs.extend(self.generated_res(m)?); let (jar, txt) = (at.join("R.jar"), at.join("R.txt"));
+        if !a.android_resources {
+            if dirs.iter().any(|d| !list(d, &|_| true).is_empty()) {
+                return Err(format!("{}: androidResources is false but the library has Android res files", m.path));
+            }
+            let key = "no Android resources";
+            if self.rec(&step).is_some_and(|r| r.key == key) && !jar.exists() && !txt.exists() { return Ok(()); }
+            let start = Instant::now();
+            self.forget(&step)?;
+            remove(&jar)?;
+            remove(&txt)?;
+            remove(&at.join("res"))?;
+            self.tables.lock().unwrap().remove(&m.path);
+            self.look(&format!("{} R.jar", m.path), &jar, &Msg::default())?;
+            self.done(&step, Rec { key: key.into(), ..Default::default() });
+            self.worked(&step, start, "Android resources disabled");
+            return Ok(());
+        }
         let pseudo = self.pseudo_locales();
         let crunch = self.v.build_type != "debug"; // As in Gradle: it goes by the name.
         let sets: Vec<Vec<ResFile>> = dirs.iter().enumerate().map(|(i, d)| { let mut l = android(list_res(d))?; self.use_stripped(m, i, &mut l); Ok(l) }).collect::<Res<_>>()?; let mut files = BTreeMap::new(); for f in sets.iter().flatten() { files.insert(s(&f.path), self.hashes.of(&f.path)?.to_hex()[..32].to_string()); }
@@ -357,7 +374,7 @@ impl Engine {
 
     /// The names of the resources of modules and libraries, with the package of each.
     pub fn tables_of(&self, mods: &[&Module], libs: &[&str]) -> Res<Vec<(String, Arc<Table>)>> {
-        let mut own = vec![]; for x in mods { if let Some(y) = &x.android { if x.fixtures_of.is_none() || x.fixtures_android_resources() { own.push((y.namespace.clone(), self.table(x)?)); } } }
+        let mut own = vec![]; for x in mods { if let Some(y) = &x.android { if y.android_resources && (x.fixtures_of.is_none() || x.fixtures_android_resources()) { own.push((y.namespace.clone(), self.table(x)?)); } } }
         for l in libs { if let Some(y) = &self.library(l)?.1 { own.push((y.package.clone(), Arc::new(y.r_txt.as_ref().map_or(Ok(Table::default()), |p| android(Table::read_names(p)))?))); } } Ok(own)
     }
     /// Whether this module declares generated assets for the selected variant or still has stale outputs to clean.
@@ -456,6 +473,22 @@ impl Engine {
         Ok(d.is_dir().then_some(d))
     }
 
+    // Android reads Compose resources from assets, not from classes.jar.
+    // Use the same layers for a published AAR and an in-project dependency.
+    fn module_assets(&self, m: &Module) -> Res<Vec<PathBuf>> {
+        let mut dirs = self.folders(m, "assets");
+        dirs.extend(self.generated_asset_dir(m)?);
+        if m.android.is_some() { dirs.extend(self.compose_resources(m)?); }
+        Ok(dirs)
+    }
+
+    /// The JVM classpath should expose the same resources as the packaged JAR.
+    pub fn jvm_resources(&self, m: &Module) -> Res<Vec<PathBuf>> {
+        let mut dirs = self.folders(m, "resources");
+        if m.kind == ModuleKind::JvmLibrary { dirs.extend(self.compose_resources(m)?); }
+        Ok(dirs)
+    }
+
     /// The folders with the assets of an application or of tests, the strongest last.
     pub fn asset_layers(&self, m: &Module) -> Res<Vec<PathBuf>> {
         let mut l = vec![];
@@ -463,13 +496,10 @@ impl Engine {
             if !n.starts_with(':') {
                 l.extend(self.library(n)?.1.as_ref().and_then(|a| a.assets.clone()));
             } else {
-                let dep = self.module(n)?;
-                l.extend(self.folders(dep, "assets"));
-                l.extend(self.generated_asset_dir(dep)?);
+                l.extend(self.module_assets(self.module(n)?)?);
             }
         }
-        l.extend(self.folders(m, "assets"));
-        l.extend(self.generated_asset_dir(m)?);
+        l.extend(self.module_assets(m)?);
         Ok(l)
     }
 
@@ -565,7 +595,7 @@ impl Engine {
         for m in [app].into_iter().chain(mods.iter().copied()) {
             let sc = if m.path == app.path { Scope::App } else { Scope::Module };
             let mut add = |d: PathBuf, to: &mut Vec<Input>, classes: bool| -> Res { let t = self.hashes.tree(&d)?; k.extend(t.iter().filter(|f| classes || !f.0.ends_with(".class")).flat_map(|f| [f.0.clone(), f.1.to_hex().to_string()])); k.push(s(&d)); to.push(Input { path: d, scope: sc }); Ok(()) };
-            for d in self.class_folders(m).into_iter().chain([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())).chain(self.folders(m, "resources")).chain(if m.features.protobuf.is_some() { self.folders(m, "proto") } else { vec![] }) { add(d, &mut java, false)?; } for d in self.folders(m, "jniLibs").into_iter().chain(m.features.native_code.as_ref().map(|_| self.native_libs(m))) { add(d, &mut natives, true)?; }
+            for d in self.class_folders(m).into_iter().chain([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())).chain(self.jvm_resources(m)?).chain(if m.features.protobuf.is_some() { self.folders(m, "proto") } else { vec![] }) { add(d, &mut java, false)?; } for d in self.folders(m, "jniLibs").into_iter().chain(m.features.native_code.as_ref().map(|_| self.native_libs(m))) { add(d, &mut natives, true)?; }
         }
         if self.measured(app) { let d = self.at(&app.path).join("jacoco"); put(&d.join(generated::JACOCO_AGENT.0), generated::JACOCO_AGENT.1.as_bytes())?; java.push(Input { path: d, scope: Scope::App }); }
         for l in &libs { let x = self.library(l)?; let inputs = || x.0.iter().map(|j| Input { path: j.clone(), scope: Scope::Library }); java.extend(inputs()); natives.extend(inputs()); if let Some(y) = &x.1 { natives.extend(y.jni.iter().map(|p| Input { path: p.clone(), scope: Scope::Library })); } k.push(self.sum(l)); }
@@ -688,7 +718,7 @@ impl Engine {
         let mut dirs = self.class_folders(m);
         let ksp_res = self.at(&m.path).join("ksp/resources");
         if ksp_res.is_dir() { dirs.push(ksp_res); }
-        dirs.extend(self.folders(m, "resources"));
+        dirs.extend(self.jvm_resources(m)?);
         if m.features.protobuf.is_some() { dirs.extend(self.folders(m, "proto")); }
         for d in dirs {
             key_parts.push(s(&d));
@@ -764,9 +794,7 @@ impl Engine {
             data_binding_log = collect_tree(&[at.join("binding-log")], &mut k)?;
         }
 
-        let mut asset_dirs = self.folders(m, "assets");
-        if let Some(gen_assets) = self.generated_asset_dir(m)? { asset_dirs.push(gen_assets); }
-        let assets = collect_tree(&asset_dirs, &mut k)?;
+        let assets = collect_tree(&self.module_assets(m)?, &mut k)?;
 
         let mut jni_dirs = self.folders(m, "jniLibs");
         if m.features.native_code.is_some() {
@@ -1141,6 +1169,59 @@ mod tests {
         let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
         let store = Arc::new(Store::open());
         Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn compose_payloads_follow_the_target_across_edits_and_removals() {
+        use kiln_android::zip::Archive;
+        let root = std::env::temp_dir().join(format!("kiln-compose-pack-{}", unique()));
+        let w = |f: &str, b: &[u8]| write(&root.join(f), b).unwrap();
+        w("kiln.xdl", br#"project { name "sample", tools { kotlin "2.5.0" } }"#);
+        w("app/kiln.xdl", br#"androidApplication {
+  namespace "sample.app"
+  applicationId "sample.app"
+  compileSdk 36
+  minSdk 24
+  dependencies { implementation [:projects.shared] }
+}"#);
+        w("shared/kiln.xdl", br#"kmpLibrary {
+  jvm {}
+  android { namespace "sample.shared", compileSdk 36, minSdk 24 }
+  compose {}
+  composeResources { packageOfResClass "org.sample.resources", nameOfResClass "UiRes", publicResClass true }
+}"#);
+        let input = "shared/src/commonMain/composeResources/files/payload.txt";
+        let resource = "composeResources/org.sample.resources/files/payload.txt";
+        let asset = format!("assets/{resource}");
+        let mut e = open_engine(&root, &[]);
+        e.lock.lists.insert(crate::lock::key("manifests", ":app", &e.v.name), vec![":shared".into()]);
+        w("shared/src/commonMain/composeResources/files/keep.txt", b"keep");
+        let mut baseline = None;
+        for payload in [Some("one"), Some("two"), None, Some("one")] {
+            if let Some(text) = payload { w(input, text.as_bytes()); } else { fs::remove_file(root.join(input)).unwrap(); }
+            e.again(kiln_xdl::load(&root, &[]).unwrap(), e.lock.clone(), ":app").unwrap();
+            write(&e.at(":shared").join("AndroidManifest.xml"), br#"<manifest package="sample.shared"/>"#).unwrap();
+            let expected = payload.map(|text| text.as_bytes().to_vec());
+            let jvm = e.module(":shared@jvm").unwrap();
+            let android = e.module(":shared").unwrap();
+            e.pack_library(jvm).unwrap();
+            e.pack_library(android).unwrap();
+            let jar = Archive::open(&e.library_product(jvm)).unwrap();
+            let aar = Archive::open(&e.library_product(android)).unwrap();
+            assert_eq!(jar.read_name(resource).unwrap(), expected);
+            assert_eq!(aar.read_name(&asset).unwrap(), expected);
+            assert!(!e.collect_jar_entries(android).unwrap().0.contains_key(resource));
+            let layers = e.asset_layers(e.module(":app").unwrap()).unwrap();
+            let entries = assets::merge(&layers, &[]).unwrap();
+            let file = entries.iter().find(|x| x.name == asset);
+            assert_eq!(file.map(|x| x.source.read().unwrap()), expected);
+            if payload == Some("one") {
+                let bytes = [jvm, android].map(|m| fs::read(e.library_product(m)).unwrap());
+                if let Some(original) = baseline.replace(bytes.clone()) { assert_eq!(original, bytes); }
+            }
+            e.save().unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

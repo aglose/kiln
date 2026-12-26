@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'engine/tests/*duckduckgo_profile.py'
+      - 'engine/tests/*install_sdk.py'
       - 'engine/crates/kiln/src/ksp.rs'
       - 'engine/crates/kiln/src/shape.rs'
       - 'engine/crates/kiln/src/compile.rs'
@@ -37,10 +38,12 @@ jobs:
           path: duckduckgo
           persist-credentials: false
       - name: Check profiling and parity assertions
-        run: python3 -m unittest discover -s engine/tests -p test_duckduckgo_profile.py
+        run: |
+          python3 -m unittest discover -s engine/tests -p test_duckduckgo_profile.py
+          python3 -m unittest discover -s engine/tests -p test_install_sdk.py
       - name: Install the pinned toolchain
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' \
+          python3 engine/tests/install_sdk.py 'platforms;android-36' \
             'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358' 'build-tools;36.0.0'
           cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"

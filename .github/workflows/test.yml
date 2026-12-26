@@ -109,6 +109,31 @@ jobs:
           python3 -u engine/tests/kmp.py
           python3 -u engine/tests/kmp_hierarchy.py
 
+  compose-resources:
+    name: Compose Multiplatform resource import and incremental packaging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Build Kiln and provision Gradle for the import comparison
+        run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "KILN=$PWD/engine/target/debug/kiln" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
+      - name: Check KotlinConf migration and benchmark assertions
+        run: python3 -m unittest discover -s engine/tests -p test_kotlinconf.py
+      - name: Verify JVM and Android imports and reject unsupported settings
+        run: env -u CI python3 -u engine/tests/compose_import.py
+      - name: Verify runtime accessors and clean JAR, AAR and APK parity
+        run: env -u CI python3 -u engine/tests/compose_resources.py
+      - name: Check test-only plugin isolation and changes of scope
+        run: python3 -u engine/tests/plugin_scope.py
+
   native-worker:
     name: Kotlin/Native compiler reuse and clean KLIB parity
     runs-on: ubuntu-24.04
