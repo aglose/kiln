@@ -43,6 +43,7 @@ pub struct Engine {
     app_shapes: Mutex<HashMap<blake3::Hash, String>>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason, and warnings.
+    pub skipped: Mutex<BTreeMap<String, String>>,
     pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<i64, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// For these applications or tests all files from outside were here.
     pub complete: Mutex<BTreeSet<String>> }
 
@@ -88,7 +89,7 @@ impl Engine {
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let version = hash([&maker, &hashes.of(&exe)?.to_hex().to_string(), &s(&java)]); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -100,7 +101,7 @@ impl Engine {
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
         if lock.text() != self.lock.text() { *self.kotlin_history.get_mut().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
-        self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
+        self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
         if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { *self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; self.app_shapes.get_mut().unwrap().clear(); *self.kotlin_history.get_mut().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
@@ -138,6 +139,16 @@ impl Engine {
         if self.rec(step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(false); }
         let why = if self.rec(step).is_some() { "something it reads changed" } else { "first time" }; self.forget(step)?; let t = Instant::now(); let gives = run()?; self.done(step, Rec { key, gives, ..Default::default() }); self.worked(step, t, why); Ok(true)
     }
+    /// Include hits as well as misses, once per content key. The per-build memo
+    /// is cleared on reload, even when a server handles consecutive builds.
+    pub fn library_dex_keys(&self) -> BTreeSet<String> {
+        self.once.lock().unwrap().iter().filter_map(|(key, cell)| {
+            if !key.starts_with("dex/") { return None; }
+            let path = cell.get()?.as_ref().ok()?;
+            Some(path.file_name()?.to_str()?.to_owned())
+        }).collect()
+    }
+
     /// A scheduled step that fills the shared store. A slow cache lookup is still a hit.
     pub fn shared_step(&self, step: &str, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
         self.shared(kind, key, |d| {
@@ -199,7 +210,7 @@ impl Engine {
     }
     /// Compiles the part of Kiln that runs in Java, once per machine and set of tools: against the very versions it will call.
     pub(crate) fn java_part(&self) -> Res<PathBuf> {
-        let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).filter(|t| !crate::lock::for_sources(t)).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
+        let tools: Vec<&str> = self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).filter(|t| !crate::lock::for_sources(t) && !t.starts_with(crate::lock::COMPILER_PLUGIN)).collect(); let has = |g: &str| tools.iter().any(|t| self.lock.parts(t).any(|n| n.starts_with(g)));
         let key = hash(tools.iter().map(|t| self.tool_sum(t)).chain([s(&self.java)]));
         self.shared("worker", &key, |d| {
             let from = d.join("source"); let mut files = vec![]; fs::create_dir_all(&from).map_err(err(&from))?;
@@ -333,15 +344,59 @@ fn describe_class(bytes: &[u8]) -> Res<String> {
     Ok(format!("{}\t{}\t{}\t{}\t{}\n", r.name, shape, r.declared.join(","), r.mentioned.join(","), r.supers.join(",")))
 }
 
-/// Megabytes of memory that this machine has.
+/// MiB available to this process, including inherited container limits.
 pub fn machine_memory() -> u32 {
     let n = |t: &str| t.split_whitespace().find_map(|x| x.parse::<u64>().ok());
-    if let Some(k) = fs::read_to_string("/proc/meminfo").ok().and_then(|t| n(t.lines().next()?)) { let mut mb = k >> 10;
-        for f in ["/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"] {
-            if let Some(bytes) = fs::read_to_string(f).ok().and_then(|v| n(&v)) { mb = mb.min(bytes >> 20); }
-        }
-        return mb as u32; }
+    if let Ok(info) = fs::read_to_string("/proc/meminfo") {
+        let mb = info.lines().find_map(|line| n(line.strip_prefix("MemTotal:")?)).map_or(8192, |kb| kb >> 10);
+        let groups = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+        return cgroup_memory(mb, &groups, &mounts, |p| fs::read_to_string(p).ok());
+    }
     std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok().and_then(|o| n(&String::from_utf8_lossy(&o.stdout))).map_or(8192, |b| (b >> 20) as u32)
+}
+
+/// A systemd scope or nested CI job can have a much smaller budget than the
+/// host. The leaf may say "max" while a parent still imposes a hard limit.
+fn cgroup_memory(mut mb: u64, groups: &str, mounts: &str, read: impl Fn(&Path) -> Option<String>) -> u32 {
+    fn mount_path(field: &str) -> PathBuf {
+        field.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\").into()
+    }
+    let mut check = |dir: &Path, file: &str| {
+        if let Some(bytes) = read(&dir.join(file)).and_then(|value| value.trim().parse::<u64>().ok()) {
+            mb = mb.min(bytes >> 20);
+        }
+    };
+    // Keep the conventional root checks even when procfs hides membership.
+    check(Path::new("/sys/fs/cgroup"), "memory.max");
+    check(Path::new("/sys/fs/cgroup/memory"), "memory.limit_in_bytes");
+    for group in groups.lines() {
+        let mut fields = group.splitn(3, ':');
+        let (Some(id), Some(controllers), Some(path)) = (fields.next(), fields.next(), fields.next()) else { continue };
+        let v2 = id == "0" && controllers.is_empty();
+        if !v2 && !controllers.split(',').any(|c| c == "memory") { continue; }
+        let group = Path::new(path);
+        if !group.is_absolute() || group.components().any(|c| c == std::path::Component::ParentDir) { continue; }
+        let file = if v2 { "memory.max" } else { "memory.limit_in_bytes" };
+        for line in mounts.lines() {
+            let Some((left, right)) = line.split_once(" - ") else { continue };
+            let mut fs = right.split_whitespace();
+            let Some(kind) = fs.next() else { continue };
+            if v2 {
+                if kind != "cgroup2" { continue; }
+            } else if kind != "cgroup" || !fs.nth(1).is_some_and(|options| options.split(',').any(|s| s == "memory")) {
+                continue;
+            }
+            let mut fields = left.split_whitespace().skip(3);
+            let (Some(root), Some(at)) = (fields.next(), fields.next()) else { continue };
+            let at = mount_path(at);
+            // A bind mount can start partway down the hierarchy. In a private
+            // cgroup namespace, membership may already be relative to that root.
+            let relative = group.strip_prefix(mount_path(root)).or_else(|_| group.strip_prefix("/")).unwrap();
+            for parent in relative.ancestors() { check(&at.join(parent), file); }
+        }
+    }
+    mb.min(u32::MAX as u64) as u32
 }
 
 /// The measured large build used 8.1 GB total at 6g. Leave room for the OS
@@ -355,4 +410,46 @@ fn only_large_builds_with_room_get_a_larger_heap() {
     assert_eq!(default_heap(214, 16 * 1024), "6g");
     assert_eq!(default_heap(214, 8 * 1024), "3g");
     assert_eq!(default_heap(36, 16 * 1024), "3g");
+    assert_eq!(default_heap(200, 15 * 1024), "6g");
+    assert_eq!(default_heap(200, 15 * 1024 - 1), "3g");
+    assert_eq!(default_heap(199, 15 * 1024), "3g");
+}
+
+#[test]
+fn cgroup_v2_inherits_tighter_parent_limit_even_when_leaf_is_unlimited() {
+    let mount = "32 25 0:28 / /sys/fs/cgroup rw - cgroup2 cgroup rw";
+    let mb = cgroup_memory(64 * 1024, "0::/ci/job:1\n", mount, |p| match p.to_str()? {
+        "/sys/fs/cgroup/memory.max" => Some("34359738368".into()),
+        "/sys/fs/cgroup/ci/memory.max" => Some("8589934592\n".into()),
+        "/sys/fs/cgroup/ci/job:1/memory.max" => Some("max".into()),
+        _ => None,
+    });
+    assert_eq!(mb, 8 * 1024);
+    assert_eq!(default_heap(205, mb), "3g");
+}
+
+#[test]
+fn cgroup_v1_tracks_the_memory_controller_inside_a_subtree_mount() {
+    let mount = "32 25 0:28 /builds /custom\\040groups rw - cgroup cgroup rw,memory,cpu";
+    for group in ["5:cpu,memory:/builds/job", "5:memory:/job"] {
+        let mb = cgroup_memory(32 * 1024, group, mount, |p| match p.to_str()? {
+            "/custom groups/job/memory.limit_in_bytes" => Some("4294967296".into()),
+            "/custom groups/memory.limit_in_bytes" => Some("9223372036854771712".into()),
+            _ => None,
+        });
+        assert_eq!(mb, 4 * 1024);
+    }
+}
+
+#[test]
+fn cgroup_fallbacks_do_not_inflate_physical_memory_or_leave_the_mount() {
+    let mount = "32 25 0:28 / /cg rw - cgroup2 cgroup rw";
+    let mb = cgroup_memory(16 * 1024, "0::/../../escape", mount, |p| match p.to_str()? {
+        "/sys/fs/cgroup/memory.max" => Some("max".into()),
+        "/sys/fs/cgroup/memory/memory.limit_in_bytes" => Some("9223372036854771712".into()),
+        _ => panic!("unexpected probe {}", p.display()),
+    });
+    assert_eq!(default_heap(200, mb), "6g");
+    assert_eq!(mb, 16 * 1024);
+    assert_eq!(cgroup_memory(mb.into(), "", "", |_| Some("4294967296".into())), 4096);
 }

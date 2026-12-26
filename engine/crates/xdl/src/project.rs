@@ -461,6 +461,7 @@ pub struct Features {
     pub data_binding: Option<DataBinding>,
     pub aidl: bool,
     pub metro: Option<Metro>,
+    pub compiler_plugins: Vec<CompilerPlugin>,
     pub native_code: Option<NativeCode>,
     /// Native code may use the C and C++ libraries in AARs.
     pub prefab: bool,
@@ -477,6 +478,15 @@ pub struct Features {
     pub detekt: Option<Detekt>,
     /// The module is an `assetPack`: it has assets and nothing to compile.
     pub asset_pack: Option<AssetPack>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompilerPlugin {
+    pub id: String,
+    pub dep: Option<Library>,
+    pub jar: Option<String>,
+    /// Ordered and repeatable, as for Kotlin's -P.
+    pub options: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -796,7 +806,7 @@ impl Module {
             Scope::Device | Scope::Fixtures => false,
         });
         // Of the features only those that change how code is compiled.
-        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(),
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), compiler_plugins: self.features.compiler_plugins.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(),
             data_binding: self.features.data_binding.clone().filter(|_| self.kind == ModuleKind::AndroidLibrary && self.testing.include_android_resources), ..Default::default() };
         if let Some(a) = &mut m.android {
             a.namespace.push_str(".test");
@@ -812,7 +822,7 @@ impl Module {
         m.tests = None;
         m.fixtures_of = Some(self.path.clone());
         m.dependencies.retain(|d| d.scope == Scope::Fixtures);
-        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), ..Default::default() };
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), compiler_plugins: self.features.compiler_plugins.clone(), ..Default::default() };
         if let Some(a) = &mut m.android {
             a.namespace.push_str(".testFixtures");
             a.build_config = None;
@@ -2405,6 +2415,44 @@ impl<'e, 'a> Build<'e, 'a> {
         done
     }
 
+    fn compiler_plugins(&mut self, r: See<'e, 'a>) -> Vec<CompilerPlugin> {
+        let mut all = Vec::<CompilerPlugin>::new();
+        for i in self.items(r, "compilerPlugins") {
+            let Val::Rec(x) = &i.val else { continue };
+            let x = See(x);
+            let id = self.text(x, "id").unwrap_or_default();
+            if id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+                self.error(i.at, "invalid compiler plugin id", "use the plugin id that follows -P plugin:, such as org.jetbrains.kotlin.allopen");
+            }
+            if matches!(id.as_str(), Metro::PLUGIN | "androidx.compose.compiler.plugins.kotlin" |
+                "org.jetbrains.kotlinx.serialization" | "org.jetbrains.kotlin.parcelize" | "org.jetbrains.kotlin.kapt3") {
+                self.error(i.at, format!("{id} is a built-in compiler plugin"), "use its dedicated Kiln feature");
+            }
+            if all.iter().any(|p| p.id == id) {
+                self.error(i.at, format!("compiler plugin {id} occurs twice"), "list all its options together");
+            }
+            let dep = self.library(x, "dep");
+            let jar = self.text(x, "jar");
+            if self.get(x, "dep").is_some() == jar.is_some() {
+                self.error(i.at, "a compiler plugin needs exactly one of dep or jar", "use Maven coordinates or a local JAR");
+            }
+            if dep.as_ref().is_some_and(|d| d.version.is_none()) {
+                self.error(i.at, "a compiler plugin needs a version", "use group:name:version or a versioned catalog entry");
+            }
+            if jar.as_ref().is_some_and(|j| !j.ends_with(".jar") || Path::new(j).is_absolute()) {
+                self.error(i.at, "a compiler plugin jar must be a relative .jar path", "give its location relative to this module");
+            }
+            let options = self.texts(x, "options");
+            for option in &options {
+                if !option.split_once('=').is_some_and(|(key, _)| !key.is_empty() && !key.contains(':') && !key.contains(char::is_whitespace)) {
+                    self.error(i.at, "a compiler plugin option needs name=value", "for example annotation=example.Open");
+                }
+            }
+            all.push(CompilerPlugin { id, dep, jar, options });
+        }
+        all
+    }
+
     fn features(&mut self, rec: &'e Rec<'a>, types: Option<&[String]>, plugin: AndroidPlugin) -> Features {
         let s = self.e.s;
         let on = |name: &str| rec.ext(s, name).map(See);
@@ -2459,6 +2507,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 targets: self.texts(x, "targets"),
             }),
             prefab: on("prefab").is_some(),
+            compiler_plugins: self.compiler_plugins(See(rec)),
             metro: on("metro").map(|x| Metro { version: self.version(x, "version").unwrap_or_default(), options: self.map(x, "options").filter_map(|(k, i)| Some((k, text_of(i)?))).collect() }),
             sql_delight: on("sqlDelight").map(|x| {
                 let database = self.text(x, "database").unwrap_or_default();

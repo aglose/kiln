@@ -64,7 +64,10 @@ fn library(path: &str, plugins: &[&str], more: &[(&str, Value)], stability: bool
         },
         "tasks": {
             "java": {"source": "17", "target": "17"},
-            "kotlin": {"free": free, "jvmTarget": "17", "optIn": [], "pluginOptions": if stability { vec!["x:stabilityConfigurationPath=/p/stable.conf"] } else { vec![] }},
+            "kotlin": {"free": free, "jvmTarget": "17", "optIn": [], "pluginOptions": if stability { vec![
+                "other:stabilityConfigurationPath=/p/other.conf",
+                "androidx.compose.compiler.plugins.kotlin:stabilityConfigurationPath=/p/stable.conf",
+            ] } else { vec![] }},
             "ksp": {"options": options(plugins.contains(&HILT))},
         },
     })

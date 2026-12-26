@@ -303,17 +303,51 @@ def extraWork = { p, v ->
   }
   result.toList().sort()
 }
+// The Gradle wrapper supplies the compiler ID and artifact, not necessarily
+// its version. Read what the selected task actually resolved, in classpath
+// order. Never load classes out of an arbitrary compiler JAR to infer its ID.
+def compilerPlugins = { p, t, v, paths ->
+  if (!paths) return []
+  def api = t.class.classLoader.loadClass("org.jetbrains.kotlin.gradle.plugin.KotlinCompilerPluginSupportPlugin")
+  def extra = p.plugins.withType(api).findAll { plugin ->
+    !(plugin.class.name.replace("_Decorated", "").tokenize(".").last() in [
+      "ComposeCompilerGradleSubplugin", "SerializationGradleSubplugin", "ParcelizeSubplugin",
+      "MetroGradleSubplugin", "Kapt3GradleSubplugin", "KspGradleSubplugin",
+      "ScriptingKotlinGradleSubplugin", "ScriptingGradleSubplugin"])
+  }
+  if (!extra) return []
+  def suffix = t.name == "compileKotlin" ? "Main" : cap(v)
+  def config = p.configurations.getByName("kotlinCompilerPluginClasspath" + suffix)
+  def jars = config.incoming.artifacts.artifacts.collectEntries { [(it.file.path): it.id.componentIdentifier] }
+  paths.findResults { path ->
+    def dep = jars[path]
+    if (!(dep instanceof ModuleComponentIdentifier)) return null
+    def found = extra.findAll { plugin ->
+      def artifact = plugin.getPluginArtifact()
+      artifact.groupId == dep.group && artifact.artifactId == dep.module
+    }
+    if (found.size() != 1) return null
+    def plugin = found.first()
+    def hash = java.security.MessageDigest.getInstance("SHA-256").digest(new File(path).bytes).encodeHex().toString()
+    [wrapper: plugin.class.name, id: plugin.getCompilerPluginId(), sha256: hash,
+     dep: "${dep.group}:${dep.module}:${dep.version}".toString()]
+  }
+}
 def tasksOf = { p, v ->
   def out = [:]
   def want = ["compile${cap(v)}Kotlin", "compileKotlin", "ksp${cap(v)}Kotlin", "kspKotlin", "compile${cap(v)}JavaWithJavac", "compileJava", "generateProto", "generate${cap(v)}Proto"]*.toString()
   p.tasks.names.findAll { it in want }.collect { p.tasks.getByName(it) }.each { t ->
     def cls = t.class.name.replace("_Decorated", "")
-    if (cls.endsWith(".KotlinCompile") && (t.name == "compile${cap(v)}Kotlin" || t.name == "compileKotlin")) out.kotlin = [
-      free: attempt { t.compilerOptions.freeCompilerArgs.get() }, jvmTarget: attempt { t.compilerOptions.jvmTarget.get().target }, moduleName: attempt { t.compilerOptions.moduleName.orNull },
-      optIn: attempt { t.compilerOptions.optIn.get() }, language: attempt { t.compilerOptions.languageVersion.orNull?.version }, progressive: attempt { t.compilerOptions.progressiveMode.get() }, warningsAsErrors: attempt { t.compilerOptions.allWarningsAsErrors.get() },
-      noJdk: attempt { t.compilerOptions.noJdk.get() }, jvmDefault: attempt { t.compilerOptions.jvmDefault.orNull?.toString() },
-      pluginJars: attempt { t.pluginClasspath.files*.path }, pluginOptions: attempt { t.pluginOptions.get().collectMany { it.allOptions().collectMany { k, l -> l.collect { "$k:${it.key}=${it.value}" as String } } } },
-      sources: attempt { t.sources.files*.path }, friends: attempt { t.friendPaths.files*.path }]
+    if (cls.endsWith(".KotlinCompile") && (t.name == "compile${cap(v)}Kotlin" || t.name == "compileKotlin")) {
+      out.kotlin = [
+        free: attempt { t.compilerOptions.freeCompilerArgs.get() }, jvmTarget: attempt { t.compilerOptions.jvmTarget.get().target }, moduleName: attempt { t.compilerOptions.moduleName.orNull },
+        optIn: attempt { t.compilerOptions.optIn.get() }, language: attempt { t.compilerOptions.languageVersion.orNull?.version }, progressive: attempt { t.compilerOptions.progressiveMode.get() }, warningsAsErrors: attempt { t.compilerOptions.allWarningsAsErrors.get() },
+        noJdk: attempt { t.compilerOptions.noJdk.get() }, jvmDefault: attempt { t.compilerOptions.jvmDefault.orNull?.toString() },
+        pluginJars: attempt { t.pluginClasspath.files*.path }, pluginOptions: attempt { t.pluginOptions.get().collectMany { it.allOptions().collectMany { k, l -> l.collect { "$k:${it.key}=${it.value}" as String } } } },
+        sources: attempt { t.sources.files*.path }, friends: attempt { t.friendPaths.files*.path }]
+      def plugins = attempt { compilerPlugins(p, t, v, out.kotlin.pluginJars) }
+      if (plugins) out.kotlin.compilerPlugins = plugins
+    }
     if (cls.endsWith(".KspAATask") && (t.name == "ksp${cap(v)}Kotlin" || t.name == "kspKotlin")) out.ksp = [
       options: attempt { t.kspConfig.processorOptions.get() } , allWarnings: attempt { t.kspConfig.allWarningsAsErrors.get() },
       kspJars: attempt { t.kspClasspath.files*.path }, sources: attempt { t.kspConfig.sourceRoots.files*.path }, moduleName: attempt { t.kspConfig.moduleName.get() },

@@ -131,11 +131,14 @@ fn aligned(p: &Project) -> Vec<Vec<String>> {
     for r in &p.metadata_rules { if let Some(n) = &r.align { by.entry(n).or_default().push(r.module.clone()); } }
     by.into_values().collect()
 }
-/// The class paths of the tools that read only the sources, by the names of their lists, with the module that asks first.
-fn source_tools(p: &Project) -> BTreeMap<String, (&Module, Vec<Dep>)> {
+/// Tool class paths resolved separately from application dependencies, with the module that asks first.
+fn independent_tools(p: &Project) -> BTreeMap<String, (&Module, Vec<Dep>)> {
     let mut all = BTreeMap::new();
     let own = |group: &str, name: &str, version: &str| Dep { group: group.into(), name: name.into(), version: Want::of(version), ..Default::default() };
     for m in &p.modules {
+        for dep in m.features.compiler_plugins.iter().filter_map(|p| p.dep.as_ref()) {
+            all.entry(crate::lock::compiler_plugin(dep)).or_insert_with(|| (m, vec![library(dep)]));
+        }
         if let Some(k) = &m.features.ktlint {
             all.entry(crate::lock::ktlint(k)).or_insert_with(|| (m, std::iter::once(own(KTLINT, "ktlint-cli", &k.version)).chain(k.rule_sets.iter().map(library)).collect()));
         }
@@ -411,7 +414,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
         }
     }
-    let tools = source_tools(p);
+    let tools = independent_tools(p);
     if !tools.is_empty() {
         // They have nothing to do with the modules, and what the project forces for its own code is not for them.
         let w = worlds.len(); worlds.push(HashMap::new()); own_files.push(HashMap::new());
@@ -521,7 +524,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         let mut all: Vec<(&Text, &Text, String)> = items.iter().filter(|i| !i.root && &*i.id.0 != PROJECT && !i.files.is_empty()).map(|i| { let mut n = name(i); if let Some((of, l)) = repos.licences(&i.id, &i.version) { let one = l.len() == 1; for x in std::iter::once(&of).chain(l.iter().flat_map(|(a, b)| [Some(a).filter(|_| !one), Some(b)]).flatten()) { n.push('\t'); n.push_str(&x.split_whitespace().collect::<Vec<_>>().join(" ")); } } (&i.id.0, &i.id.1, n) }).collect(); all.sort(); all.dedup();
         l.lists.insert(crate::lock::key("licences", &j.m.path, v), all.into_iter().map(|x| x.2).collect());
     }
-    l.tools(p, repos, store)?; l.note(p); Ok(l)
+    l.pin_plugins(p)?; l.tools(p, repos, store)?; l.note(p); Ok(l)
 }
 fn bundle_edges<'a>(positions: &[Option<usize>], deps: impl Fn(usize) -> &'a [usize], root: Option<usize>) -> Vec<String> {
     let mut by_parent = BTreeMap::<Option<usize>, BTreeSet<usize>>::new();
@@ -1009,19 +1012,52 @@ mod source_tool_tests {
     }
 
     #[test]
+    fn compiler_plugins_are_pinned_outside_the_application_graph() {
+        let d = folder();
+        let text = r#"compilerPlugins [
+            { id "p", dep "a:plugin:1", options ["annotation=Open"] },
+            { id "local", jar "tools/local.jar" },
+        ]"#;
+        let p = project(&d, "", text);
+        let jar = d.join("m/tools/local.jar");
+        crate::files::write(&jar, b"one").unwrap();
+        assert!(graph(&p, &d).is_empty());
+        let tools = independent_tools(&p);
+        let (key, (m, deps)) = tools.first_key_value().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert!(!crate::lock::for_sources(key));
+        assert_eq!(deps.len(), 1);
+        assert_eq!(&*deps[0].name, "plugin");
+        let mut lock = Lock::default();
+        assert!(lock.pin_plugins(&p).is_err());
+        lock.libraries.insert("a:plugin:1".into(), vec![Entry { file: "plugin-1.jar".into(), sum: "0".repeat(64), from: "repo".into(), at: None }]);
+        lock.lists.insert(format!("tool {key}"), vec!["a:plugin:1".into()]);
+        lock.pin_plugins(&p).unwrap();
+        lock.note(&p);
+        let lock = Lock::parse(&lock.text()).unwrap();
+        assert_eq!(lock.list(&crate::lock::local_plugin(&m.unit_tests(), "local")), [crate::files::sha256(&jar).unwrap()]);
+        assert_eq!(lock.stale(&p), None);
+        assert_eq!(lock.stale(&project(&d, "", &text.replace("annotation=Open", "annotation=Other"))), None);
+        assert!(lock.stale(&project(&d, "", &text.replace("a:plugin:1", "a:plugin:2"))).is_some());
+        crate::files::write(&jar, b"two").unwrap();
+        assert!(lock.stale(&p).unwrap().contains("tools/local.jar changed"));
+        crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
     fn tools_for_sources_have_lists_of_their_own() {
         use crate::lock::{for_sources, detekt, detekt_plugins, ktlint};
         let d = folder();
         let of = |tools: &str| project(&d, "", tools);
         let plain = of("");
-        assert!(source_tools(&plain).is_empty());
+        assert!(independent_tools(&plain).is_empty());
         let mut before = Lock::default();
         before.note(&plain);
         let both = "ktlint { version \"1.8.0\", ruleSets [\"a:r:1\"] }\n  detekt { version \"1.23.8\", plugins [\"a:p:1\"] }";
         let p = of(both);
         let f = &p.module(":m").unwrap().features;
         let (k, t) = (f.ktlint.as_ref().unwrap(), f.detekt.as_ref().unwrap());
-        let all = source_tools(&p);
+        let all = independent_tools(&p);
         let said: BTreeMap<&str, Vec<String>> = all.iter().map(|(n, (_, l))| (n.as_str(), l.iter().map(|d| format!("{}:{}", d.group, d.name)).collect())).collect();
         assert_eq!(said, BTreeMap::from([
             (ktlint(k).as_str(), vec!["com.pinterest.ktlint:ktlint-cli".to_string(), "a:r".into()]),
@@ -1047,7 +1083,7 @@ mod source_tool_tests {
         publish(&d, "a:rules:1", &[&format!("{KTLINT}:ktlint-core:1.8.0")]);
         let check = |version: &str| {
             let p = project(&d, "", &format!("ktlint {{ version \"{version}\", ruleSets [\"a:rules:1\"] }}"));
-            let (_, (m, on)) = source_tools(&p).into_iter().next().unwrap();
+            let (_, (m, on)) = independent_tools(&p).into_iter().next().unwrap();
             let source = Repos::new(vec![Repo::new("test", &format!("file://{}/repo", d.display()))], Net::new(false, vec![]), &d.join("metadata"), None, HashMap::new());
             let l = Graph::resolve((PROJECT.into(), ":m".into()), side("root", "", on), &source, &Request::jvm(Use::Runtime, 21), &Rules::default()).unwrap();
             check_ktlint(m, &l)

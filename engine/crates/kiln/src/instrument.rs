@@ -90,7 +90,7 @@ fn tests(m: &Module, variant: &Variant) -> Res<Module> {
     t.kotlin.module_name = Some(format!("{}_androidTest", crate::compile::name(m)));
     t.dependencies.retain(|d| d.scope == Scope::Device);
     t.features = Features { compose: m.features.compose.clone(), kotlin_serialization: m.features.kotlin_serialization,
-        parcelize: m.features.parcelize, ..Default::default() };
+        parcelize: m.features.parcelize, compiler_plugins: m.features.compiler_plugins.clone(), ..Default::default() };
     Ok(t)
 }
 

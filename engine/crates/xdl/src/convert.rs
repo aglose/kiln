@@ -89,6 +89,21 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         if p == "com.android.build.gradle.AndroidKaptPlugin" { return true; }
         if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin" | "DynamicFeaturePlugin" | "AssetPackPlugin") { return true; }
         if p == "app.cash.sqldelight.gradle.SqlDelightPlugin" && crate::sqldelight::model(m).is_some() { return true; }
+        // A generic compiler integration does not by itself prove its Gradle
+        // wrapper has no other effects. Recognize these standard wrappers
+        // only when the selected task reports the expected implementation.
+        let tool = match p {
+            "org.jetbrains.kotlin.allopen.gradle.AllOpenGradleSubplugin" => Some("allopen"),
+            "org.jetbrains.kotlin.noarg.gradle.NoArgGradleSubplugin" => Some("noarg"),
+            _ => None,
+        };
+        if let Some(name) = tool {
+            return list(&m["tasks"]["kotlin"], "compilerPlugins").any(|c| {
+                c["wrapper"].as_str().is_some_and(|w| w.trim_end_matches("_Decorated") == p)
+                    && c["id"] == format!("org.jetbrains.kotlin.{name}")
+                    && c["dep"].as_str().is_some_and(|d| d.starts_with(&format!("org.jetbrains.kotlin:kotlin-{name}-compiler-plugin-embeddable:")))
+            });
+        }
         PLUGINS.iter().any(|x| x.0 == name)
     };
     list(m, "plugins").filter_map(Json::as_str).filter(|p| !known(p)).map(class).collect()
@@ -1125,8 +1140,19 @@ impl Names<'_> {
         if !measured.is_empty() && measured != [":debug"] {
             f.push(Fact::one("coverage.measuredIn", format!("[{}]", measured.join(", "))));
         }
+        // Keep JAR order and repeated options intact, including repeated keys.
+        let plugins: Vec<_> = list(k, "compilerPlugins").filter_map(|plugin| {
+            let id = plugin["id"].as_str()?;
+            let dep = self.library(plugin["dep"].as_str()?);
+            let prefix = format!("{id}:");
+            let options: Vec<_> = list(k, "pluginOptions").filter_map(|o| o.as_str()?.strip_prefix(&prefix).map(quote)).collect();
+            Some(format!("{{ id {}, dep {dep}, options [{}] }}", quote(id), options.join(", ")))
+        }).collect();
+        if !plugins.is_empty() {
+            f.push(Fact::one("compilerPlugins", format!("[{}]", plugins.join(", "))));
+        }
         for o in list(k, "pluginOptions").filter_map(Json::as_str) {
-            if let Some((_, file)) = o.split_once("stabilityConfigurationPath=") {
+            if let Some(file) = o.strip_prefix("androidx.compose.compiler.plugins.kotlin:stabilityConfigurationPath=") {
                 f.push(Fact::of("compose.stabilityFiles", quote(self.relative(file))));
             }
             if let Some((n, v)) = o.strip_prefix(Metro::PLUGIN).and_then(|o| o.strip_prefix(':')?.split_once('=')).filter(|(n, v)| !Metro::usual(n, v)) {
@@ -1334,7 +1360,7 @@ fn defaults(modules: &mut [Module]) -> Vec<Rule> {
     // Values: what most have, from the general to the particular.
     for r in rules[..kinds].iter_mut() {
         let paths: Vec<String> = distinct(r.modules.iter().flat_map(|&i| modules[i].facts.iter().filter(|f| !f.element && !f.feature()).map(|f| f.path.clone())));
-        for p in paths.iter().filter(|p| !matches!(p.as_str(), "namespace" | "applicationId" | "app")) {
+        for p in paths.iter().filter(|p| !matches!(p.as_str(), "namespace" | "applicationId" | "app" | "compilerPlugins")) {
             if !takes(&r.head, p) {
                 continue;
             }

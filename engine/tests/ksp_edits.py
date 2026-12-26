@@ -73,6 +73,9 @@ def build(root, label, *flags):
     if result.returncode:
         raise RuntimeError(result.stdout[:4000])
     report = json.loads(result.stdout)
+    if label == "custom block":
+        assert any(s["step"] == ":app kotlin" and "generated Kotlin delegation" in s["why"]
+                   for s in report["steps"]), report["steps"]
     steps = {s["step"]: s["seconds"] for s in report["steps"]}
     restored = any(s["why"] == "restored previous KSP outputs" for s in report["steps"])
     if restored:
@@ -89,6 +92,9 @@ def build(root, label, *flags):
 def custom_processor(root, source):
     # A project processor can inspect text that isn't part of a Kotlin signature.
     provider = root / "codegen"
+    write(source.parent / "Api.kt", """package edits.app
+interface Api { val priority: Int; fun render(): String }
+""")
     write(provider / "kiln.xdl", """jvmLibrary {
   dependencies { implementation ["com.google.devtools.ksp:symbol-processing-api:2.3.12"] }
 }
@@ -108,7 +114,9 @@ class Provider : SymbolProcessorProvider {
                 val file = resolver.getAllFiles().first { it.fileName == "Data.kt" }
                 val value = File(file.filePath).readText().substringAfter("return ").substringBefore(" }")
                 environment.codeGenerator.createNewFile(Dependencies(false, file), "edits.app", "Generated")
-                    .bufferedWriter().use { it.write("package edits.app; const val generated = $value") }
+                    .bufferedWriter().use {
+                        it.write("package edits.app; const val generated = $value; class Wrapper(x: Api) : Api by x")
+                    }
                 done = true
             }
             return emptyList()

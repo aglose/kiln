@@ -200,7 +200,7 @@ impl Compare<'_> {
             let theirs = texts(&k["free"]).into_iter().chain(texts(&k["optIn"]).into_iter().map(|o| format!("-opt-in={o}"))).collect();
             self.sets("kotlin argument", theirs, ours, |v, gradle| if gradle && PLUGIN_ARGUMENTS.contains(&v) { "the Android Gradle plugin adds it by itself, no build script has it; it belongs to the compile step" } else { "" });
             let root = t["dir"].as_str().unwrap_or_default();
-            let theirs = texts(&k["pluginOptions"]).iter().filter_map(|o| Some(o.split_once("stabilityConfigurationPath=")?.1.rsplit('/').next()?.to_string())).collect();
+            let theirs = texts(&k["pluginOptions"]).iter().filter_map(|o| Some(o.strip_prefix("androidx.compose.compiler.plugins.kotlin:stabilityConfigurationPath=")?.rsplit('/').next()?.to_string())).collect();
             let ours = m.features.compose.iter().flat_map(|c| c.stability_files.iter().map(|f| f.rsplit('/').next().unwrap_or(f).to_string())).collect();
             self.sets("compose stability file", theirs, ours, |_, _| "");
             let odd = |(n, v): (&str, &str)| (!Metro::usual(n, v)).then(|| format!("{n}={v}"));

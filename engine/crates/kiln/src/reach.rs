@@ -32,6 +32,10 @@ impl Names {
     }
     pub fn unknown() -> Names { Names(None) }
     pub fn has(&self, h: u64) -> bool { self.0.as_ref().is_none_or(|s| s.contains(&h)) }
+    /// One actual match, excluding the fallback when lookup history is missing.
+    pub fn matching(&self, changed: &HashSet<u64>) -> Option<u64> {
+        self.0.as_ref()?.intersection(changed).copied().min()
+    }
     /// True if one of the changed names was looked up here.
     pub fn any(&self, changed: &HashSet<u64>) -> bool {
         match &self.0 { None => !changed.is_empty(), Some(s) => { let (a, b) = if s.len() < changed.len() { (s, changed) } else { (changed, s) }; a.iter().any(|h| b.contains(h)) } }
