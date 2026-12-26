@@ -748,6 +748,8 @@ def check_gradle_parity(gradle, plugin=None):
                 if module in ("app", "lib"):
                     ids += f'; id "{plugin}"'
                 scripts[file] = scripts[file].replace('" }', '"' + ids + ' }', 1)
+                if not legacy:
+                    scripts[file] += "\nkotlin { compilerOptions { jvmTarget = org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17 } }\n"
         write(root, {**(kotlin_binding() if plugin else SOURCES), **scripts})
         init = ENGINE / "import/model.init.gradle"
 
