@@ -76,6 +76,9 @@ def build(root, label, *flags):
     if label == "custom block":
         assert any(s["step"] == ":app kotlin" and "generated Kotlin delegation" in s["why"]
                    for s in report["steps"]), report["steps"]
+    if label == "custom undo" and not os.getenv("CI"):
+        assert any(s["step"] == ":app kotlin" and s["why"] == "restored previous Kotlin outputs"
+                   for s in report["steps"]), report["steps"]
     steps = {s["step"]: s["seconds"] for s in report["steps"]}
     restored = any(s["why"] == "restored previous KSP outputs" for s in report["steps"])
     if restored:

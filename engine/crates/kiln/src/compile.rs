@@ -511,6 +511,9 @@ impl Engine {
         // DuckDuckGo this changes 16 KSP wrappers after an unrelated edit.
         // Keep no-op and lookup skips above. Once a compile is necessary,
         // compile the whole module if a generated file could use delegation.
+        // Restoring a verified whole result never mixes source and binary
+        // declarations. Keep it eligible even if partial compilation is unsafe.
+        let can_restore = old.is_some();
         let old = match old {
             Some(o) if ksp::may_delegate(&at.join("ksp"), &src)? => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
@@ -549,7 +552,7 @@ impl Engine {
         // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
         fs::create_dir_all(&at).map_err(err(&at))?;
         fs::write(&busy, b"").map_err(err(&busy))?;
-        let restored = if let Some(key) = key.as_ref().filter(|_| old.is_some()) {
+        let restored = if let Some(key) = key.as_ref().filter(|_| can_restore) {
             self.kotlin_history.lock().unwrap().restore(&at, key)?
         } else { false };
         if restored {

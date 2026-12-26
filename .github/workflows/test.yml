@@ -59,7 +59,7 @@ jobs:
       - name: Compare Gradle plugin inputs, class files and edited APKs
         run: python3 -u engine/tests/compiler_plugins.py
       - name: Compare KSP-generated Kotlin delegates after edit, undo and clean builds
-        run: python3 -u engine/tests/ksp_edits.py --files 6 --custom
+        run: env -u CI python3 -u engine/tests/ksp_edits.py --files 6 --custom
       - name: Explain Kotlin lookup hits, skips and failed builds
         run: python3 -u engine/tests/why.py
       - name: Publish and consume JVM and Android libraries in a temporary repository
