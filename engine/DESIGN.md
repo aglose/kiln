@@ -237,7 +237,12 @@ python3 tests/metro_edits.py --files 120 --rounds 3
 python3 tests/metro_edits.py --files 8 --rounds 1 --check-steps
 ```
 
-A snapshot file is named after its content, because Kotlin remembers such files by name.
+Kotlin remembers snapshot files by name. The worker saves Kotlin's classpath
+snapshot to a temporary file, streams its bytes through SHA-256 and uses the
+first 16 digest bytes as the filename before publishing it atomically.
+This avoids loading a second copy or sorting a separate class map. The
+[Compose edit check](tests/kmp_shared.py) verifies each filename and compares
+the full digest across edited, serial and clean builds.
 
 ## Measured
 
