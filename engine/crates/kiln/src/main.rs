@@ -14,6 +14,7 @@ mod files;
 mod lock;
 mod ksp;
 mod kmp;
+mod konan_worker;
 mod kotlin_history;
 mod lint;
 mod licensee;
@@ -42,10 +43,11 @@ use server::Out;
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
-kiln build [MODULE | --module MODULE] [--target NAME] [--framework] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--offline] [--locked]
+kiln build [MODULE | --module MODULE] [--target NAME]... [--klib | --framework] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--offline] [--locked]
       build an application or library; without a module, builds the application or all libraries when there is no app.
       --steps shows every step that ran, and why. --once keeps no process alive afterwards (also when CI is set).
       When the dependencies changed, Kiln finds the libraries and writes kiln.lock; with --locked, for CI, it refuses instead.
+      Repeat --target to build multiple platforms of a KMP library. --klib skips Apple framework linking.
       --offline uses only what is on this machine.
       KILN_STRICT_IMPORT=1 makes build, test, run, device-test, lint and publish reject stale imports and recorded gaps.
 kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--artifact ARTIFACT] [--version VERSION] [--repo DIR|URL] [--steps] [--json] [--once] [--offline] [--locked]
@@ -119,6 +121,7 @@ fn run(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String>
     }
 }
 fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    let mut targets = Vec::new();
     let mut helpers = Vec::new();
     let mut plain = vec![]; let mut want = test::Want::default(); let mut opt = std::collections::HashMap::new(); let mut i = a.iter();
     while let Some(x) = i.next() { match x.strip_prefix("--") {
@@ -127,7 +130,12 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
-        Some(o @ ("target" | "variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some("target") => {
+            let name = i.next().filter(|n| !n.is_empty() && !n.starts_with("--")).ok_or("--target needs a value")?;
+            if targets.contains(name) { return Err(format!("duplicate target {name}")); }
+            targets.push(name.clone());
+        }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("gradle") && plain != ["check"] { return Err("--gradle is for kiln check".into()); }
     if opt.contains_key("model") && plain != ["check"] && plain != ["import"] { return Err("--model is for kiln check or import".into()); }
     if opt.contains_key("gradle") && opt.contains_key("model") { return Err("choose either --gradle or --model".into()); }
@@ -155,9 +163,14 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     if run && opt.contains_key("bundle") { return Err("kiln run installs an APK. Remove --bundle".into()); }
     if publishing && opt.contains_key("bundle") { return Err("kiln publish packages a library (.jar or .aar). Remove --bundle".into()); }
     if !run && !instrument && opt.contains_key("device") { return Err("--device is for kiln run or device-test".into()); }
-    if opt.contains_key("target") && !matches!(plain.first(), Some(&"build" | &"test")) { return Err("--target is for build and test".into()); }
-    if opt.contains_key("framework") && (plain.first() != Some(&"build") || !opt.contains_key("target")) { return Err("--framework requires build --target and an Apple target".into()); }
-    let how = How { target: opt.get("target").cloned(), framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
+    if !targets.is_empty() && !matches!(plain.first(), Some(&"build" | &"test")) { return Err("--target is for build and test".into()); }
+    if targets.len() > 1 && plain.first() != Some(&"build") { return Err("repeat --target only with build".into()); }
+    let klib = opt.contains_key("klib");
+    if klib && opt.contains_key("framework") { return Err("choose either --klib or --framework".into()); }
+    if (klib || opt.contains_key("framework")) && (plain.first() != Some(&"build") || targets.is_empty()) {
+        return Err("--klib and --framework require build --target".into());
+    }
+    let how = How { target: targets.first().cloned(), klib, framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     let pick_module = |pos: &[&str]| -> Result<Option<String>, String> {
         match (pos.first(), opt.get("module")) {
             (Some(_), Some(_)) => Err("pass a module either positionally or with --module, not both".into()),
@@ -187,7 +200,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_correcting: true }, &how, out),
         ["bsp"] => bsp::serve(&root()?, &how),
         ["bsp", "install"] => bsp::install(&root()?, opt.get("output").map(Path::new), &how, out),
-        ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, pick_module(m)?.as_deref(), &how, held, out),
+        ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, pick_module(m)?.as_deref(), &targets, &how, held, out),
         ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),
         ["lock", ref m @ ..] if m.len() < 2 => lock_cmd(&root()?, pick_module(m)?.as_deref(), &how, out),
         ["why", ref m @ ..] if m.len() < 2 => {
@@ -267,7 +280,7 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     if let Err(fs::TryLockError::WouldBlock) = guard.try_lock() { out('e', "waiting for another build of this project"); guard.lock().map_err(files::err(&g))?; } Ok(guard)
 }
 /// How a command was asked for.
-#[derive(Default, Clone)] struct How { target: Option<String>, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
+#[derive(Default, Clone)] struct How { target: Option<String>, klib: bool, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
     bundle: bool }
 fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
     // Licensee also resolves POM-only components and applies project policy.
@@ -441,10 +454,13 @@ fn choose(p: &kiln_xdl::project::Project, module: Option<&str>, how: &How) -> Re
     let all = solve::apps(p); let app = match (module, &all[..]) { (Some(m), _) => m.to_string(), (None, [x]) => x.to_string(), (None, l) if l.contains(&":app") => ":app".into(), (None, []) => return Err("this project has no application".into()), _ => return Err(format!("which application? There are: {}", all.join(", "))) }; let m = p.module(&app).ok_or_else(|| format!("there is no module {app}"))?;
     let v = pick_variant(p, m, how)?; Ok((app, v))
 }
-fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+fn build(root: &Path, module: Option<&str>, targets: &[String], how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
     // Two builds must not write the same files. The lock ends with this function or this process.
     let _guard = alone(root, out)?; why::begin(root)?; let mut p = load(root)?; with_referenced_fixtures(&mut p);
+    if targets.len() > 1 {
+        return build_platforms(root, p, module, targets, how, held, out, t);
+    }
     let selection;
     let module = if let Some(target) = how.target.as_deref() {
         if how.bundle { return Err("--target cannot produce an Android app bundle".into()); }
@@ -453,6 +469,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
             return kmp::run(root, p, &[selection], None, how, out);
         }
         if how.framework { return Err("--framework requires an Apple target".into()); }
+        if how.klib { return Err("--klib requires a Kotlin/Native target".into()); }
         Some(selection.as_str())
     } else { module };
     if module.and_then(|n| p.module(n)).is_some_and(|m| m.konan().is_some()) {
@@ -466,12 +483,12 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
                 if how.bundle { return Err(format!("{} is not an application and cannot build an app bundle", found.path)); }
                 let path = found.path.clone();
                 let v = pick_variant(&p, found, how)?;
-                return build_libraries(root, p, path.clone(), v.clone(), vec![(path, v.name)], how, held, out, t);
+                return build_libraries(root, p, path.clone(), v.clone(), vec![(path, v.name)], vec![], how, held, out, t);
             }
         } else if solve::apps(&p).is_empty() {
             if how.bundle { return Err("this project has no application".into()); }
             let (anchor, v, targets) = library_targets(&p, how)?;
-            return build_libraries(root, p, anchor, v, targets, how, held, out, t);
+            return build_libraries(root, p, anchor, v, targets, vec![], how, held, out, t);
         }
     }
     let (app, v) = choose(&p, module, how)?;
@@ -518,17 +535,65 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     out('o', &format!("{} steps ran of {}, {secs:.2} s\n{}", b.ran.len(), b.planned, b.file.display()));
     if let Some(id) = launched { out('o', &format!("started {id}")); } Ok(())
 }
-fn build_libraries(root: &Path, mut p: kiln_xdl::project::Project, anchor: String, v: kiln_xdl::project::Variant, targets: Vec<(String, String)>, how: &How, held: &mut Option<Engine>, out: &Out, t: std::time::Instant) -> Result<(), String> {
+/// Resolve the entire request before building anything. JVM and Android
+/// share one compilation plan, including the same warm compiler worker.
+fn build_platforms(root: &Path, mut p: kiln_xdl::project::Project, module: Option<&str>, names: &[String],
+                   how: &How, held: &mut Option<Engine>, out: &Out, t: std::time::Instant) -> engine::Res {
+    if how.bundle { return Err("--target cannot produce an Android app bundle".into()); }
+    let mut project = module;
+    let mut libraries = vec![];
+    let mut native = vec![];
+    for name in names {
+        let path = kmp::select(&p, project, name)?;
+        let m = p.module(&path).unwrap();
+        project = Some(&m.kotlin.kmp.as_ref().unwrap().project);
+        if let Some(target) = m.konan() {
+            if how.framework && target == "linux_x64" { return Err("frameworks require an Apple target".into()); }
+            native.push(path);
+        } else {
+            libraries.push(m);
+        }
+    }
+    if native.is_empty() && (how.klib || how.framework) { return Err("select a Kotlin/Native target for --klib or --framework".into()); }
+    let Some(anchor) = libraries.iter().find(|m| m.android.is_some()).or(libraries.first()) else {
+        let l = locked_targets(root, &mut p, &[], how, out)?;
+        let reports = kmp::build_native(root, &p, &l, &native, how, out)?;
+        if how.json {
+            let mut result = serde_json::json!({"ok":true, "artifacts":[], "steps":[], "planned":0, "warnings":[]});
+            kmp::combine(&mut result, reports, t);
+            out('o', &result.to_string());
+        }
+        return Ok(());
+    };
+    let v = pick_variant(&p, anchor, how)?;
+    let targets = libraries.iter().map(|m| (m.path.clone(), compile::variant_of(&p, &anchor.path, &v, m).name)).collect();
+    let anchor = anchor.path.clone();
+    build_libraries(root, p, anchor, v, targets, native, how, held, out, t)
+}
+
+fn build_libraries(root: &Path, mut p: kiln_xdl::project::Project, anchor: String, v: kiln_xdl::project::Variant, targets: Vec<(String, String)>, native: Vec<String>, how: &How, held: &mut Option<Engine>, out: &Out, t: std::time::Instant) -> Result<(), String> {
     let (steps, json) = (how.steps, how.json);
     let l = locked_targets(root, &mut p, &targets, how, out)?;
     let notes = moving::warnings(&p, &l, &v.name)?;
-    let e = engine(p, l, v, &anchor, held)?;
+    let e: &Engine = engine(p, l, v, &anchor, held)?;
     e.notes.lock().unwrap().extend(notes);
     let mods: Vec<_> = targets.iter().map(|(m, _)| e.module(m)).collect::<Result<Vec<_>, _>>()?;
     let (n, b) = e.fetch(&mods, how.offline)?;
     if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
     let target_paths: Vec<&str> = targets.iter().map(|(m, _)| m.as_str()).collect();
-    let r = e.build_libraries(&target_paths);
+    // Native products have a separate output tree. Keep the native worker
+    // on the server thread so the next request can reuse its compiler.
+    let build_native = || kmp::build_native(root, &e.p, &e.lock, &native, how, out);
+    let (r, reports) = if !native.is_empty() && e.threads > 1 {
+        std::thread::scope(|scope| {
+            let managed = scope.spawn(|| e.build_libraries(&target_paths));
+            let native = build_native();
+            (managed.join().unwrap(), native)
+        })
+    } else {
+        (e.build_libraries(&target_paths), build_native())
+    };
+    let reports = reports?;
     if let Ok(b) = &r { why::record(e, &target_paths, &b.modules, &b.ran)?; }
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect();
     let secs = t.elapsed().as_secs_f32();
@@ -544,7 +609,9 @@ fn build_libraries(root: &Path, mut p: kiln_xdl::project::Project, anchor: Strin
                     "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(),
                     "warnings": list(&notes),
                 });
-                if let [(m, k, f)] = &b.artifacts[..] {
+                if !reports.is_empty() {
+                    kmp::combine(&mut obj, reports, t);
+                } else if let [(m, k, f)] = &b.artifacts[..] {
                     obj["module"] = serde_json::json!(m);
                     obj[*k] = serde_json::json!(f);
                     obj["artifact"] = serde_json::json!(f);

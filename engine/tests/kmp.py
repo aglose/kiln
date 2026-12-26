@@ -160,11 +160,31 @@ def builds(root):
     with ZipFile(aar["aar"]) as z:
         assert b"android.permission.INTERNET" in z.read("AndroidManifest.xml")
         assert any(name.startswith("res/values/") for name in z.namelist())
+    paired = ["build", ":feature", "--target", "jvm", "--target", "android", "--locked"]
+    for bad in [("--target", "android"), ("--target", "missing"), ("--klib",), ("--framework",)]:
+        kiln(root, *paired, *bad, ok=False)
+    kiln(root, "test", ":feature", "--target", "jvm", "--target", "android", ok=False)
+    kiln(root, "build", ":feature", "--target", "iosSimulatorArm64", "--klib", "--framework", ok=False)
+    result = kiln(root, *paired)
+    assert {a["kind"] for a in result["artifacts"]} == {"jar", "aar"}, result
+    assert not kiln(root, *paired, "--offline")["steps"]
+    reverse = kiln(root, "build", ":feature", "--target", "android", "--target", "jvm", "--locked", "--offline")
+    assert not reverse["steps"] and {a["file"] for a in reverse["artifacts"]} == {a["file"] for a in result["artifacts"]}
     parity(root, src)
     if APPLE_NATIVE:
         native = kiln(root, "test", ":feature", "--target", "macosArm64", "--locked")
         assert native["passed"] == 2 and native["failed"] == 0, native
         print("  macOS tests passed")
+        combined = [*paired, "--target", "iosSimulatorArm64", "--klib"]
+        products = kiln(root, *combined)
+        assert {a["kind"] for a in products["artifacts"]} == {"klib", "jar", "aar"}, products
+        assert not list((root / ".kiln/iosSimulatorArm64").rglob("*.framework"))
+        assert not kiln(root, *combined, "--offline")["steps"]
+        native_only = kiln(root, "build", ":feature", "--target", "iosSimulatorArm64",
+                           "--target", "macosArm64", "--klib", "--offline", "--locked")
+        assert {(a["target"], a["kind"]) for a in native_only["artifacts"]} == {
+            ("iosSimulatorArm64", "klib"), ("macosArm64", "klib")}
+        assert not native_only["steps"], native_only
         result = kiln(root, "build", ":feature", "--target", "iosSimulatorArm64", "--framework",
                       "--locked")
         framework = Path(result["framework"])
@@ -192,8 +212,8 @@ include ':shared', ':app'
 """)
     write(root, "build.gradle", """plugins {
  id 'org.jetbrains.kotlin.multiplatform' version '2.4.21' apply false
- id 'com.android.kotlin.multiplatform.library' version '9.3.2' apply false
- id 'com.android.application' version '9.3.2' apply false
+ id 'com.android.kotlin.multiplatform.library' version '9.3.3' apply false
+ id 'com.android.application' version '9.3.3' apply false
 }
 """)
     write(root, "shared/build.gradle", """plugins {
@@ -218,11 +238,27 @@ dependencies { implementation project(':shared') }
 """)
     write(root, "app/src/main/AndroidManifest.xml", '<manifest><application/></manifest>')
     write(root, "app/src/main/kotlin/Use.kt", 'package sample.app\nfun platform() = sample.target()')
+    sdk = Path(os.environ.get("ANDROID_HOME", Path.home() / "Library/Android/sdk"))
+    minor = (sdk / "platforms/android-37.2/android.jar").is_file()
+    if minor:
+        shared = root / "shared/build.gradle"
+        shared.write_text(shared.read_text().replace("compileSdk = 36", "compileSdk { version = release(37) { minorApiLevel = 2 } }"))
     result = kiln(root, "import")
     assert not result["gaps"], result
     assert "kmpLibrary" in (root / "shared/kiln.xdl").read_text()
     model = json.loads((root / ".kiln/gradle.json").read_text())
     assert model["gradle"] == "9.9.4"
+    lock = (root / "kiln.lock").read_text()
+    assert "com.android.tools.build:aapt2:9.3.3-15703166" in lock
+    assert "com.android.tools.build:manifest-merger:32.3.3" in lock
+    if minor:
+        xdl = root / "shared/kiln.xdl"
+        original = xdl.read_text()
+        assert "compileSdkMinor 2" in original, original
+        xdl.write_text(original.replace("compileSdkMinor 2", "compileSdkMinor 99"))
+        failed = kiln(root, "build", ":app", "--locked", ok=False)
+        assert "no platform 37.99" in str(failed), failed
+        xdl.write_text(original)
     kiln(root, "build", ":app", "--locked")
     assert kiln(root, "build", ":app", "--locked", "--offline")["steps"] == []
     print("  Gradle 9.9.4 import matched and imported Android application built")

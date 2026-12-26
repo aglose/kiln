@@ -462,6 +462,8 @@ trait Android with ComposeHost {
   namespace: String
   /// The version of Android that the code is compiled against.
   compileSdk: Int
+  /// Minor Android API level. Use 2 with compileSdk 37 for platform android-37.2.
+  compileSdkMinor: Int?
   /// The oldest version of Android that it runs on.
   minSdk: Int
   /// The version of Android whose behavior it expects. A library uses it for its tests only.
@@ -1121,6 +1123,8 @@ root KmpLibrary with Module & ComposeHost & KmpTargets & KmpSets {
     targets: Targets?
     /// Source sets may also be grouped here.
     sourceSets: SourceSets?
+    /// Named intermediate source sets. Connect each one to a target with dependsOn.
+    customSourceSets: [String: KmpSet]?
   }
 }
 
@@ -1234,6 +1238,8 @@ trait KmpSets {
 
 /// Dependencies may be written directly or under dependencies.
 record KmpSet with DependencyBuckets {
+  /// Direct parent sets, replacing the default parents when specified.
+  dependsOn: [String]?
   /// Libraries and projects visible to this source set.
   dependencies: Dependencies?
 }

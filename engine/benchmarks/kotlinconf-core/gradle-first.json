@@ -1,0 +1,476 @@
+{
+  "revision": "2e543d696f2916d1de652fd6df1772d370f7c65d",
+  "jdk": "openjdk version \"21.0.6\" 2025-01-21",
+  "platform": "macOS-26.1-arm64-arm-64bit",
+  "cpu_count": 12,
+  "setup_offline": true,
+  "gradle_version": "9.9.1",
+  "kotlin_version": "2.5.0",
+  "kiln_sha256": "d97a8a18f2f90a00dfd9527b1c85e3a679d6b27037008fad5519c8b05ffa6c88",
+  "rounds": 5,
+  "order": [
+    "gradle",
+    "kiln"
+  ],
+  "gradle": {
+    "samples": [
+      {
+        "round": 1,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.537265584,
+        "load_1min": 6.16552734375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 1,
+        "phase": "edit",
+        "zone": "Europe/Amsterdam",
+        "seconds": 0.731694875,
+        "load_1min": 6.16552734375,
+        "sha256": {
+          "jvm": "1e8e9a03a8e4fb0cdefed2b3ce56e0192f87292c0f2099bc4301c21372e9d116",
+          "android": "e880b289fef521e637465602c300ff5e9bf43a0fc85164bad92efbde4f551b52",
+          "ios": "451924b203e35b57ed2f12112c26bf74c21c5710c0eca96666fa67c953054f10",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 1,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.752629625,
+        "load_1min": 6.16552734375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 2,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.515536,
+        "load_1min": 6.16552734375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 2,
+        "phase": "edit",
+        "zone": "Europe/Andorra",
+        "seconds": 0.734600709,
+        "load_1min": 6.16552734375,
+        "sha256": {
+          "jvm": "acc731e7add9b6d87d0d32e903c615a00965b0f17ac1b83a0f013f850d2fde45",
+          "android": "d7d9867f9b3243b174553d8ccaba1de4e6d64c689cfde87325e69cb59d6641b1",
+          "ios": "64c21c7fa7e8177aba3a810849d75ce4812c1553590961dc355e5a0b9421f245",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 2,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.749356833,
+        "load_1min": 6.16552734375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 3,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.52490025,
+        "load_1min": 6.16552734375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 3,
+        "phase": "edit",
+        "zone": "Europe/Astrakhan",
+        "seconds": 0.715546667,
+        "load_1min": 6.16552734375,
+        "sha256": {
+          "jvm": "0562b7acfd79e9e8393fc09a0460ce85ab6c84e751a35edea018fcbb625ab3e8",
+          "android": "6da2fd8da50b7bf459fd03ee0a6520678b9e0966804601e00263268bc26c57cf",
+          "ios": "6de12ea608128d083a987c2e565166095cff7a8549f3259128110b263d71dfbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 3,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.770343416,
+        "load_1min": 5.91162109375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 4,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.538382208,
+        "load_1min": 5.91162109375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 4,
+        "phase": "edit",
+        "zone": "Europe/Athens",
+        "seconds": 0.736260958,
+        "load_1min": 5.91162109375,
+        "sha256": {
+          "jvm": "7840c7209a42ebc4d5603fe49b6eea0418af976087d254009cdf6ad6449c9885",
+          "android": "73aa066f7593220404eb6755534546ed9f22efdec42d6e5a19aae2b2b50e9c59",
+          "ios": "3e31133fd9e79af4430b959dcbbd93095fa5761bd163b07f6dac16ea726d6172",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 4,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.716218916,
+        "load_1min": 5.91162109375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 5,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.557813208,
+        "load_1min": 5.91162109375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 5,
+        "phase": "edit",
+        "zone": "Europe/Belgrade",
+        "seconds": 0.7515825,
+        "load_1min": 5.91162109375,
+        "sha256": {
+          "jvm": "ea6e4f8f2f7690a61cd9907701b9824b61053531daf168cb3a5342f5a8f6f4c3",
+          "android": "130da13b0b3e61d17e0f4bbe68772ef6c820675d0f0d7e1c787251ce20450b76",
+          "ios": "43dae1a04ce9512d8d1b0d47f06ea31fb51e303023d0077feeec51c6709c84cc",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 5,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.74852625,
+        "load_1min": 5.91162109375,
+        "sha256": {
+          "jvm": "b1176e3b284d22d847986eec421b2eff90f6a4180c1020170602f89d98b5f628",
+          "android": "bb41d515dbcd6611aa322ebb918333a303e2c897f069632cc7ac21944caea85e",
+          "ios": "b88622a188ca93548dec7ae67d98f12289becb139c95852fb7bf4e48240f1fbe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      }
+    ],
+    "median_seconds": {
+      "unchanged": 0.537265584,
+      "edit": 0.734600709,
+      "undo": 0.749356833
+    },
+    "command": [
+      "gradlew",
+      ":core:jvmJar",
+      ":core:bundleAndroidMainAar",
+      ":core:compileKotlinIosSimulatorArm64",
+      "--configuration-cache",
+      "--no-build-cache",
+      "--offline"
+    ]
+  },
+  "kiln": {
+    "samples": [
+      {
+        "round": 1,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.057012542,
+        "load_1min": 5.99853515625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 1,
+        "phase": "edit",
+        "zone": "Europe/Amsterdam",
+        "seconds": 0.754431041,
+        "load_1min": 5.99853515625,
+        "sha256": {
+          "jvm": "257f6bcf65383c5e11a7e4ca48100643fb33e90c80e2cfd3032271235bb0e485",
+          "android": "2d5f71562b2ab7136ba704f7ede87a5c1e9c1490c20a5f7ecf88130c089fdaf0",
+          "ios": "6965afdd689d423ff058400cb59f3e3391cb37a2e3eb7417f32de214410652fe",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 1,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.627975,
+        "load_1min": 5.99853515625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 2,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.055201042,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 2,
+        "phase": "edit",
+        "zone": "Europe/Andorra",
+        "seconds": 0.523323417,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "be86d7a6e391796f672b87da3a664c26f90013e5906c97180e0ee8e5ce49c5f6",
+          "android": "4f1613a3b3bada3d73a03be1fa0c7418f625aa6da884e19a13a1fb6c1819a2c0",
+          "ios": "f655f7a56c609371f222ffd3fca6bbb6bd3cb4c5ac7350ee1e1c05c2c942c131",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 2,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.520868667,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 3,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.06184175,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 3,
+        "phase": "edit",
+        "zone": "Europe/Astrakhan",
+        "seconds": 0.471964458,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "005378eae9974711940065af71c466e540aed2de24e9db9962ba5cb44afc1b34",
+          "android": "5ec8b3d4335935ffc7c209a9179a0dba1cab1dc91b77edc27d734858403b32cc",
+          "ios": "fc09c065af0a9ed42fec529c1b456beb0cdb7c71e290f355e3e369bcf9a9b465",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 3,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.467679584,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 4,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.056145125,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 4,
+        "phase": "edit",
+        "zone": "Europe/Athens",
+        "seconds": 0.45047975,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "b5b3d08f114aed09caa6521c1dd944f7042d050b8f311ceb86f21e56e30cbe87",
+          "android": "09ae7ee40f971139945d9aac41a50abc5b036dd350ec7521ab05a730503314b5",
+          "ios": "59157100cc3d94673c03e0a03300a837fa182d23cc2ae43196d2044e3ba4cd98",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 4,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.469131083,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 5,
+        "phase": "unchanged",
+        "zone": "Europe/Berlin",
+        "seconds": 0.057993791,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 5,
+        "phase": "edit",
+        "zone": "Europe/Belgrade",
+        "seconds": 0.436851792,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "812a175776c19b4528986fbda91e621772797f6a8e0c77fc009a3fc79e1afcf6",
+          "android": "8cd5ad73f28ac79f0f7dd2e1cd4809141439ef97829ee53d6a327323a72f71ba",
+          "ios": "0b85fe4335107f07a76d559a0155e37a3e042cc94b288d33b48386787aea6749",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      },
+      {
+        "round": 5,
+        "phase": "undo",
+        "zone": "Europe/Berlin",
+        "seconds": 0.52263325,
+        "load_1min": 6.15869140625,
+        "sha256": {
+          "jvm": "7288666fe624c82ba5acb992fb72df9faa15588fd7da08ac058f6bc14031df43",
+          "android": "0436e0c448f0565e2d3460dbaff9459ce15019a045d7487fa974af51a2f48312",
+          "ios": "9e3f53eedbd081df1d5bbbe87890da6770e7c8e29dfc65a624edf5a515a44fa9",
+          "class_inventory": "eef5480cb89e918b899489f44612ecb383d2d70d5ad3ca3360fd9290d2a4a6bc",
+          "native_signatures": "1b164521b198a5a43cac399a525128f9da81239e3af7bf418f2e6ccc669a083f"
+        }
+      }
+    ],
+    "median_seconds": {
+      "unchanged": 0.057012542,
+      "edit": 0.471964458,
+      "undo": 0.520868667
+    },
+    "command": [
+      "kiln",
+      "build",
+      ":core",
+      "--target",
+      "jvm",
+      "--target",
+      "android",
+      "--target",
+      "iosSimulatorArm64",
+      "--klib",
+      "--locked",
+      "--offline"
+    ]
+  }
+}

@@ -45,7 +45,7 @@ pub struct Engine {
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason, and warnings.
     pub skipped: Mutex<BTreeMap<String, String>>,
-    pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<i64, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// For these applications or tests all files from outside were here.
+    pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<String, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// For these applications or tests all files from outside were here.
     pub complete: Mutex<BTreeSet<String>> }
 
 /// Changes when what a step writes changes without its inputs doing so.
@@ -194,9 +194,11 @@ impl Engine {
         Ok(kiln_xdl::outside::Outside::read(&self.p.root, &[]).ok().and_then(|o| o.look_up(&kiln_xdl::outside::Source { kind: kiln_xdl::outside::SourceKind::LocalProperty, name: "sdk.dir".into(), otherwise: None, at: String::new() }).ok()).map(PathBuf::from)
             .or_else(|| ["ANDROID_HOME", "ANDROID_SDK_ROOT"].iter().find_map(std::env::var_os).map(PathBuf::from)).ok_or("where is the Android SDK? Set ANDROID_HOME, or sdk.dir in local.properties")?)
     }
-    pub fn sdk(&self, api: i64) -> Res<Arc<Sdk>> {
+    pub fn sdk(&self, android: &kiln_xdl::project::Android) -> Res<Arc<Sdk>> {
+        let api = android.platform();
         if let Some(s) = self.sdks.lock().unwrap().get(&api) { return Ok(s.clone()); } let root = self.sdk_root()?;
-        let d = [format!("android-{api}"), format!("android-{api}.0")].iter().map(|n| root.join("platforms").join(n)).find(|d| d.join("android.jar").is_file()).ok_or_else(|| format!("the Android SDK at {} has no platform {api}", root.display()))?;
+        let candidates = std::iter::once(format!("android-{api}")).chain(android.compile_sdk_minor.is_none().then(|| format!("android-{api}.0")));
+        let d = candidates.map(|n| root.join("platforms").join(n)).find(|d| d.join("android.jar").is_file()).ok_or_else(|| format!("the Android SDK at {} has no platform {api}", root.display()))?;
         let boot = d.join("android.jar"); let mut full = vec![boot.clone()]; full.extend(Some(d.join("uiautomator.jar")).filter(|f| f.is_file())); full.extend(crate::files::list(&d.join("optional"), &|n| n.ends_with(".jar")));
         let lambda = self.p.android_build_tools.as_ref().map(|v| root.join("build-tools").join(v).join("core-lambda-stubs.jar")).filter(|f| f.is_file());
         let s = Arc::new(Sdk { boot, lambda, full }); self.sdks.lock().unwrap().insert(api, s.clone()); Ok(s)

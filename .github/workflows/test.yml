@@ -103,8 +103,31 @@ jobs:
         run: python3 -u engine/tests/data_binding.py --gradle "$GRADLE"
       - name: Verify ABI/density splits, pseudoLocalesEnabled and locale config
         run: python3 -u engine/tests/splits_locale.py --gradle "$GRADLE"
-      - name: Verify Kotlin Multiplatform resolution, JVM/Android builds, tests and Gradle import
-        run: python3 -u engine/tests/kmp.py
+      - name: Verify KMP target selection, Android API 37.2 and overlapping source sets
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.2'
+          python3 -u engine/tests/kmp.py
+          python3 -u engine/tests/kmp_hierarchy.py
+
+  native-worker:
+    name: Kotlin/Native compiler reuse and clean KLIB parity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Install the pinned Linux Kotlin/Native distribution
+        run: |
+          curl -fsSL --retry 3 -o native.tar.gz https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-native-prebuilt/2.4.21/kotlin-native-prebuilt-2.4.21-linux-x86_64.tar.gz
+          echo '4935d8c8da90a2d2a8ff51da7d2c264c0d6026e1d35a8f169e218d9209965678  native.tar.gz' | sha256sum -c -
+          mkdir -p "$HOME/.konan"
+          tar -xzf native.tar.gz -C "$HOME/.konan"
+      - name: Check the warm worker against the standalone compiler
+        run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
+          KILN="$PWD/engine/target/debug/kiln" python3 -u engine/tests/konan_worker.py
 
   engine:
     name: Engine

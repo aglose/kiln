@@ -10,7 +10,7 @@ use crate::diag::Diag;
 use crate::edit::{element_type, rank, record, segments, Seg};
 use crate::eval::{literal, Scoped};
 use crate::format::lay_out;
-use crate::project::{upper, Metro, FILE};
+use crate::project::{upper, Kmp, Metro, FILE};
 use crate::schema::{Schema, Ty};
 use crate::syntax::{quote, Value};
 use serde_json::Value as Json;
@@ -360,6 +360,19 @@ fn text(o: &Json, key: &str) -> Option<String> {
     o.get(key)?.as_str().map(Into::into)
 }
 
+/// Source-set membership comes from Gradle's direct edges. Preserve diamonds
+/// instead of inferring a single chain from the order of directories.
+pub fn kmp_parents(model: &Json) -> Result<BTreeMap<String, Vec<String>>, String> {
+    let mut overrides = BTreeMap::new();
+    for (set, cfg) in model["sourceSets"].as_object().into_iter().flatten() {
+        if let Some(value) = cfg.get("dependsOn") {
+            let parents = serde_json::from_value(value.clone()).map_err(|_| format!("invalid KMP source set parents for {set}"))?;
+            overrides.insert(set.clone(), parents);
+        }
+    }
+    Ok(overrides)
+}
+
 fn list<'j>(o: &'j Json, key: &str) -> impl Iterator<Item = &'j Json> {
     o.get(key).and_then(Json::as_array).into_iter().flatten()
 }
@@ -694,6 +707,9 @@ impl Names<'_> {
                     "android" => {
                         let namespace = text(cfg, "namespace").ok_or_else(|| format!("{path}: missing KMP Android namespace"))?;
                         facts.push(Fact::one("android.namespace", quote(&namespace)));
+                        if let Some(minor) = cfg["compileSdkMinor"].as_i64().filter(|v| *v != 0) {
+                            facts.push(Fact::one("android.compileSdkMinor", minor.to_string()));
+                        }
                         for field in ["compileSdk", "minSdk"] {
                             let version = cfg[field].as_i64().ok_or_else(|| format!("{path}: missing KMP Android {field}"))?;
                             facts.push(Fact::one(format!("android.{field}"), version.to_string()));
@@ -712,12 +728,28 @@ impl Names<'_> {
             for feature in ["serialization","compose"] {
                 if m[feature] == true { facts.push(Fact::one(feature, "{}")); }
             }
+            let parents = kmp_parents(k)?;
+            let mut active = BTreeSet::new();
+            let mut defaults = BTreeMap::new();
+            for target in k["targets"].as_object().unwrap().keys() {
+                for test in [false, true] {
+                    active.extend(Kmp::resolve(target, test, &parents)?.sets);
+                    for edge in Kmp::standard(target, test).windows(2) {
+                        defaults.insert(edge[1].clone(), edge[0].clone());
+                    }
+                }
+            }
             for (set, cfg) in k["sourceSets"].as_object().into_iter().flatten() {
-                let schema = Schema::kiln();
-                if !schema.scopes[schema.scope("KmpSets").unwrap()].props.iter().any(|p| &*p.name == set) { continue; }
+                if !active.contains(set) { continue; }
+                let field = if Kmp::standard_set(set) { set.clone() } else { format!("customSourceSets[{}]", key(set)) };
+                if let Some(names) = parents.get(set) {
+                    if names.iter().ne(defaults.get(set)) {
+                        facts.push(Fact::one(format!("{field}.dependsOn"), format!("[{}]", names.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", "))));
+                    }
+                }
                 for bucket in ["api","implementation","compileOnly","runtimeOnly"] {
                     for d in list(cfg,bucket) {
-                        facts.push(Fact::of(format!("{set}.{bucket}"), self.dependency(d)?));
+                        facts.push(Fact::of(format!("{field}.{bucket}"), self.dependency(d)?));
                     }
                 }
             }
@@ -780,6 +812,7 @@ impl Names<'_> {
         }
         one("namespace", quoted(a, "namespace"));
         one("compileSdk", number(a, "compileSdk"));
+        if a["compileSdkMinor"].as_i64().unwrap_or(0) != 0 { one("compileSdkMinor", number(a, "compileSdkMinor")); }
         one("minSdk", number(a, "minSdk"));
         one("targetSdk", number(a, "targetSdk"));
         // A feature has the same words for these, and no prefix.

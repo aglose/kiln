@@ -122,7 +122,7 @@ impl Engine {
 
     /// Code, files and resources of the whole application through R8.
     pub fn shrink(&self, app: &Module) -> Res {
-        let at = self.at(&app.path); let a = self.a(app)?; let to = at.join("r8"); let rules = self.keep_rules(app)?; let res = self.shrinks(app)?; let (own, mods, jars) = self.program(app)?; let (_, libs) = self.parts(app)?; let sdk = self.sdk(a.compile_sdk)?; let (java, ap) = (at.join("java.jar"), at.join("linked.ap_"));
+        let at = self.at(&app.path); let a = self.a(app)?; let to = at.join("r8"); let rules = self.keep_rules(app)?; let res = self.shrinks(app)?; let (own, mods, jars) = self.program(app)?; let (_, libs) = self.parts(app)?; let sdk = self.sdk(a)?; let (java, ap) = (at.join("java.jar"), at.join("linked.ap_"));
         let features = self.features(app)?; if !features.is_empty() && self.measured(app) { return Err(format!("{}: coverage of a build type with minify does not work together with dynamic features", app.path)); }
         let (_, start) = self.profile_rules(app)?; let profile = Some(at.join("profile-rules.txt")).filter(|f| f.is_file()); let (mut q, k) = self.dex_request(app, app.features.hilt.is_some() || mods_with_hilt(self, app)?)?; q.0[0].1 = "shrink".into();
         // Files with tools:keep say what R8 must not take out.
@@ -208,7 +208,7 @@ impl Engine {
         if !enabled { remove(&at.join("mapping-base.txt"))?; }
         let (out, profile) = (at.join("dex-library"), at.join("profile-library.txt")); let a = self.a(app)?; let small = self.minified(app)?; let map = at.join("r8/mapping.txt");
         let Some(config) = self.desugar_config(a)? else { remove(&out)?; remove(&profile)?; if small { fs::copy(&map, &names).map_err(err(&names))?; } return Ok(()) };
-        let mut dex = vec![at.join(if small { "r8/dex" } else { "dex-all" })]; for f in self.features(app)? { dex.extend(self.feature_dex(app, f)?); } let sdk = self.sdk(a.compile_sdk)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string(), enabled.to_string()]; for d in &dex { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
+        let mut dex = vec![at.join(if small { "r8/dex" } else { "dex-all" })]; for f in self.features(app)? { dex.extend(self.feature_dex(app, f)?); } let sdk = self.sdk(a)?; let (mut q, k) = self.d8("l8-shrink", app)?; let id = k.clone(); let mut k = vec![k, small.to_string(), enabled.to_string()]; for d in &dex { k.extend(self.hashes.tree(d)?.into_iter().map(|f| f.1.to_hex().to_string())); } if small { k.push(self.hashes.of(&map)?.to_hex().to_string()); }
         let (rules, _) = self.profile_rules(app)?; k.push(self.sums(&rules)?); let made: Vec<&Path> = if small { vec![&out, &names] } else { vec![&out] };
         self.keyed(&format!("{} library dex", app.path), hash(k), &made, || {
             remove(&profile)?; let (mut c, _) = self.d8("l8-classes", app)?;

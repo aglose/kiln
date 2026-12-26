@@ -328,7 +328,7 @@ impl Engine {
     }
     /// The same resources once more in the format that bundles have, unless R8 already needed them in it.
     pub fn bundle_resources(&self, app: &Module) -> Res {
-        let at = self.at(&app.path); let (man, out, txt) = (at.join("AndroidManifest.xml"), at.join("bundle.ap_"), at.join("bundle-R.txt")); let sdk = self.sdk(self.a(app)?.compile_sdk)?; let (layers, mut k) = self.layers(app)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2")]);
+        let at = self.at(&app.path); let (man, out, txt) = (at.join("AndroidManifest.xml"), at.join("bundle.ap_"), at.join("bundle-R.txt")); let sdk = self.sdk(self.a(app)?)?; let (layers, mut k) = self.layers(app)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2")]);
         let pk = &self.a(self.base_of(app).unwrap_or(app))?.packaging; let split = self.split(app)?;
         k.push(format!("{:?} {:?}", pk.no_compress, pk.locales)); if let Some((base, id)) = &split { k.extend([self.hashes.of(base)?.to_hex().to_string(), id.to_string()]); }
         self.keyed(&format!("{} bundle resources", app.path), hash(k), &[&out], || {
@@ -342,7 +342,7 @@ impl Engine {
         let (layers, mut k) = self.layers(m)?;
         let pk = &self.a(owner)?.packaging;
         k.push(format!("{:?} {:?}", pk.no_compress, pk.locales)); if let Some((base, id)) = &split { k.extend([self.hashes.of(base)?.to_hex().to_string(), id.to_string()]); }
-        let sdk = self.sdk(a.compile_sdk)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2"), format!("{proto} {}", rules.is_some())]); k.extend(libs.iter().map(|l| self.sum(l))); k.push(a.namespace.clone()); k.extend(mods.iter().filter_map(|m| m.android.as_ref()).map(|a| a.namespace.clone()));
+        let sdk = self.sdk(a)?; k.extend([s(&sdk.boot), self.hashes.of(&man)?.to_hex().to_string(), self.tool_sum("aapt2"), format!("{proto} {}", rules.is_some())]); k.extend(libs.iter().map(|l| self.sum(l))); k.push(a.namespace.clone()); k.extend(mods.iter().filter_map(|m| m.android.as_ref()).map(|a| a.namespace.clone()));
         if split.is_some() { k.push(self.hashes.of(&self.at(&owner.path).join("R-all.txt"))?.to_hex().to_string()); }
         // Only the linked R classes have real ids that may be inlined.
         let final_fields = !self.property("android.nonFinalResIds", true)?;
@@ -476,7 +476,7 @@ impl Engine {
     pub fn measured(&self, app: &Module) -> bool { !app.is_feature() && crate::lock::agent(app, &self.variant(app).build_type).is_some() }
     /// The common part of every request to D8.
     pub fn d8(&self, step: &str, app: &Module) -> Res<(Msg, String)> {
-        let a = self.a(app)?; let min = self.min_sdk(app).to_string(); let debug = self.debuggable(app).to_string(); let sdk = self.sdk(a.compile_sdk)?; let k = hash([&min, &debug, &self.tool_sum("d8"), &self.hashes.of(&sdk.boot)?.to_hex().to_string(), &self.desugar_sum(a), &self.tool_sum("worker")]);
+        let a = self.a(app)?; let min = self.min_sdk(app).to_string(); let debug = self.debuggable(app).to_string(); let sdk = self.sdk(a)?; let k = hash([&min, &debug, &self.tool_sum("d8"), &self.hashes.of(&sdk.boot)?.to_hex().to_string(), &self.desugar_sum(a), &self.tool_sum("worker")]);
         Ok((Msg::step(step).all("d8", self.tool("d8")?.iter().map(|f| s(f)).collect::<Vec<_>>().iter().map(String::as_str)).with("minSdk", min).with("debug", debug), k))
     }
     pub fn desugaring(&self) -> &[String] { self.lock.list(&crate::lock::key("desugaring", &self.app, &self.v.name)) }
@@ -486,7 +486,7 @@ impl Engine {
     }
     /// What happens to every class of the application on the way to dex.
     pub fn dex_request(&self, app: &Module, hilt: bool) -> Res<(Msg, String)> {
-        let a = self.a(app)?; let (mut q, k) = self.d8("dex", app)?; let sdk = self.sdk(a.compile_sdk)?; q = q.with("library", s(&sdk.boot)); if !self.debuggable(app) { q = q.with("apiModel", "true"); }
+        let a = self.a(app)?; let (mut q, k) = self.d8("dex", app)?; let sdk = self.sdk(a)?; q = q.with("library", s(&sdk.boot)); if !self.debuggable(app) { q = q.with("apiModel", "true"); }
         if let Some(c) = self.desugar_config(a)? { q = q.with("desugarLib", s(&c)); } let (perf, cov) = (app.features.firebase_performance, self.measured(app)); if hilt { q = q.with("hilt", "true"); } if perf { q = q.with("perf", "true"); }
         if cov { for f in self.tool("jacoco")? { q = q.with("jacoco", s(&f)); } } if hilt || perf { for f in self.tool("transform")? { q = q.with("tool", s(&f)); } for f in &sdk.full { q = q.with("boot", s(f)); } }
         Ok((q, hash([k, format!("{hilt} {perf} {cov}{}", if self.debuggable(app) { "" } else { " apiModel" }), if hilt || perf { self.tool_sum("transform") } else { String::new() }, if cov { self.tool_sum("jacoco") } else { String::new() }])))
@@ -508,7 +508,7 @@ impl Engine {
     }
     /// The parts of dex that depend only on versions: classes shared by all, and the library that replaces parts of `java.*`.
     pub fn fixed_dex(&self, app: &Module) -> Res<Vec<PathBuf>> {
-        let a = self.a(app)?; let sdk = self.sdk(a.compile_sdk)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared_step(&format!("{} fixed dex", app.path), "synthetics", &k, |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))).map(|_| ()))?];
+        let a = self.a(app)?; let sdk = self.sdk(a)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared_step(&format!("{} fixed dex", app.path), "synthetics", &k, |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))).map(|_| ()))?];
         if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared_step(&format!("{} fixed dex", app.path), "desugaring", &k, |d| { for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))).map(|_| ()) })?); }
         Ok(v)
     }
@@ -535,7 +535,7 @@ impl Engine {
                 k.add("request", [&request, &joined.to_string(), q.get("together").unwrap_or("")]);
                 if looks {
                     k.add("around", [self.hierarchy(below)?].into_iter().chain(libs.iter().map(|l| self.sum(l))));
-                    for f in &self.sdk(self.a(app)?.compile_sdk)?.full { k.add("boot", [self.hashes.of(f)?.to_hex().as_str()]); }
+                    for f in &self.sdk(self.a(app)?)?.full { k.add("boot", [self.hashes.of(f)?.to_hex().as_str()]); }
                 }
                 for d in &folders { k.add("classes", self.hashes.tree(d)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])); }
                 action = Some(k.done());
@@ -646,7 +646,7 @@ impl Engine {
         let xml = fs::read_to_string(&source).map_err(err(&source))?;
         put(&man, split_manifest(&xml, name, density, &a.splits.density.compatible_screens)?.as_bytes())?;
         let (layers, _) = self.layers(app)?;
-        android(self.aapt()?.link(&Link { proto: false, keep_rules: None, android_jar: &self.sdk(a.compile_sdk)?.boot,
+        android(self.aapt()?.link(&Link { proto: false, keep_rules: None, android_jar: &self.sdk(a)?.boot,
             manifest: &man, layers: &layers, out: &linked, r_txt: &txt, stable_ids_out: None, stable_ids_in: None,
             package: None, no_compress: &a.packaging.no_compress, locales: &a.packaging.locales, density, split: None }))?;
         let mut entries = android(apk::linked_resources(&linked))?;
