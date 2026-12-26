@@ -526,7 +526,7 @@ kiln device-test :app --device emulator-5554 --locked \
 
 Kiln imports prebuilt APKs declared with Gradle's `androidTestUtil(files("fixtures/accounts.apk"))` when the files are in the project. In the application module the equivalent is `testing { device { helpers [{ files ["fixtures/accounts.apk"] }] } }`. These paths start in the module directory. Kiln installs declared helpers first, then command-line helpers in order. It checks that each package ID is distinct from the app, the runner APK and every other helper. An installation failure stops the run. Kiln leaves installed packages on the device, including helpers installed before a failure. Use a disposable emulator for a clean device on each run.
 
-File helpers are separate inputs. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Kiln also supports Maven and project helpers. [Android Test Orchestrator](ORCHESTRATOR.md) requires an explicit flag and pinned Maven helpers.
+File helpers are separate inputs. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Kiln also supports Maven and project helpers. [Android Test Orchestrator](ORCHESTRATOR.md) requires pinned Maven helpers and either `testing.device.orchestrator` or `--orchestrator`. Kiln imports Gradle’s `ANDROIDX_TEST_ORCHESTRATOR` execution mode for application tests.
 
 Use a debuggable, unminified application with minSdk 21 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, run test annotation processors or support standalone test modules.
 

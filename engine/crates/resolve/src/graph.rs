@@ -252,7 +252,15 @@ impl<'a> Graph<'a> {
     fn link(&mut self, e: usize, f: &Rc<Filter>, defer: bool, found: &mut Vec<usize>) { if !self.edges[e].limits { self.edges[e].inherited = f.clone(); } self.compute_selector(e, defer); self.unattach(e); found.push(e); let n = self.edges[e].from; self.nodes[n].outgoing.push(e); }
     fn remove_outgoing(&mut self, n: usize) {
         if self.nodes[n].before.is_none() { return; }
-        for e in std::mem::take(&mut self.nodes[n].outgoing) { self.detach(e); self.disconnect(n, e); }
+        // Detaching an endorsed platform requeues its still-attached siblings.
+        // Keep the outgoing list visible until the last edge is disconnected,
+        // as Gradle does, or a later removal can put those nodes at the front.
+        for i in 0..self.nodes[n].outgoing.len() {
+            let e = self.nodes[n].outgoing[i];
+            self.detach(e);
+            self.disconnect(n, e);
+        }
+        self.nodes[n].outgoing.clear();
         for m in std::mem::take(&mut self.nodes[n].upcoming) { for e in self.modules[m].unattached.clone() { if self.edges[e].selector.is_some_and(|s| !self.selectors[s].resolved) { let f = self.edges[e].from; if !self.nodes[f].again.contains(&e) { self.nodes[f].again.push(e); } self.more(f); } } }
         if let Some(l) = self.nodes[n].allowed.take() { for &e in l.iter() { let m = self.edges[e].module; if self.edges[e].limits && self.modules[m].hard == 0 { self.modules[m].waiting.retain(|x| *x != n); } } }
         let x = &mut self.nodes[n]; x.before = None; x.visited = false; x.again.clear(); x.endorsed = None;
@@ -335,6 +343,24 @@ mod tests {
         let root = Variant { name: "root".into(), attributes: vec![], capabilities: vec![], deps: asks.iter().map(|d| dep(d)).collect(), files: Files::None, elsewhere: false, exclude: vec![] };
         let l = Graph::resolve((PROJECT.into(), ":x".into()), root, from, &Request::jvm(want, 17), rules)?;
         Ok(l[1..].iter().map(|i| format!("{}:{}:{}", i.id.0, i.id.1, i.version)).collect::<Vec<_>>().join(" "))
+    }
+
+    #[test]
+    fn detaching_an_endorsed_platform_requeues_the_following_sibling_at_the_back() {
+        // A version change drops a platform before dropping its sibling.
+        // Gradle requeues the sibling while the platform is being removed.
+        let root = Variant { name: "root".into(), attributes: vec![], capabilities: vec![],
+            deps: vec![Dep { endorse: true, ..dep("f:core:1") }, dep("z:new:1")],
+            files: Files::None, elsewhere: false, exclude: vec![] };
+        let from = published(vec![]);
+        let request = Request::jvm(Use::Compile, 17);
+        let rules = Rules::default();
+        let mut g = Graph::new((PROJECT.into(), ":x".into()), root, &from, &request, &rules);
+        g.run();
+        g.more(0);
+        g.remove_outgoing(0);
+        let names: Vec<_> = g.queue.iter().map(|&n| &*g.modules[g.comps[g.nodes[n].comp].module].id.1).collect();
+        assert_eq!(names, ["core", ":x", "new"]);
     }
 
     #[test]

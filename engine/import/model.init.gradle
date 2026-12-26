@@ -971,7 +971,7 @@ def describe = { p ->
         runnerArguments: holders(attempt { a.defaultConfig.testInstrumentationRunnerArguments }),
         testApplicationId: attempt { a.defaultConfig.testApplicationId },
         testNamespace: attempt { a.testNamespace != a.namespace + ".test" ? a.testNamespace : null },
-        orchestrator: attempt { a.testOptions.execution.toString().contains("ORCHESTRATOR") },
+        execution: attempt { a.testOptions.execution.toString().toUpperCase(Locale.ROOT) } ?: "UNKNOWN",
         noAnimations: attempt { a.testOptions.animationsDisabled }, devices: attempt { a.testOptions.managedDevices.localDevices.collectEntries { [it.name, [device: it.device, apiLevel: it.apiLevel, image: it.systemImageSource]] } }],
       lint: [baseline: attempt { a.lint.baseline ? p.projectDir.toPath().relativize(a.lint.baseline.toPath()).toString() : null }, xml: attempt { a.lint.xmlReport },
         release: attempt { a.lint.checkReleaseBuilds }, warningsAsErrors: attempt { a.lint.warningsAsErrors }, abortOnError: attempt { a.lint.abortOnError },
@@ -993,6 +993,17 @@ def describe = { p ->
       ] : null,
       bundle: app ? [splitAbi: attempt { a.bundle.abi.enableSplit }, splitDensity: attempt { a.bundle.density.enableSplit }, splitLanguage: attempt { a.bundle.language.enableSplit }, archive: attempt { a.bundle.storeArchive.enable }, libraries: attempt { a.dependenciesInfo.includeInBundle }] : null,
       sourceSets: a.sourceSets.collectEntries { s -> [s.name, [java: attempt { s.java.srcDirs*.path }, kotlin: attempt { s.kotlin.srcDirs*.path ?: s.kotlin.directories }, res: attempt { s.res.srcDirs*.path }, assets: attempt { s.assets.srcDirs*.path }, resources: attempt { s.resources.srcDirs*.path }, jni: attempt { s.jniLibs.srcDirs*.path }, aidl: attempt { s.aidl.srcDirs*.path }, manifest: attempt { s.manifest.srcFile.path }]] }]
+    // Compare the APKs Gradle actually selected, including transitive Test
+    // Services. A force, substitution or repository can change either one.
+    if (m.android.tests.execution == "ANDROIDX_TEST_ORCHESTRATOR") {
+      m.android.tests.helperApks = attempt {
+        p.configurations.getByName("androidTestUtil").incoming.artifacts.artifacts.collect { artifact ->
+          def id = artifact.id.componentIdentifier
+          if (!(id instanceof ModuleComponentIdentifier)) return null
+          [lib: componentName(id), file: artifact.file.name, sha256: snapshotSum(artifact.file.path)]
+        }
+      }
+    }
     if (app) {
       m.android.dynamicFeatures = attempt { a.dynamicFeatures.toList() } ?: []
       m.android.assetPacks = attempt { a.assetPacks.toList() } ?: []

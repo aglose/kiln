@@ -787,6 +787,9 @@ impl Names<'_> {
             f.extend(quoted(t, "testNamespace").map(|v| Fact::one("testing.device.namespace", v)));
             text_map("testing.device.runnerArguments", &t["runnerArguments"], &mut f);
         }
+        if t["execution"] == "ANDROIDX_TEST_ORCHESTRATOR" {
+            f.push(Fact::one("testing.device.orchestrator", "true"));
+        }
         let runner = text(t, "runner").filter(|r| !r.starts_with("android.test."));
         f.extend(runner.map(|r| Fact::one("testing.device.runner", quote(&r))));
         for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["defaults"], "testing.unit.returnDefaultValues"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
@@ -1399,6 +1402,12 @@ fn defaults(modules: &mut [Module]) -> Vec<Rule> {
                 let known = rest.iter().filter(|i| !modules[***i].unknown.iter().any(|u| e.path.starts_with(u))).count();
                 // What a feature brings are its own libraries, and what else Hilt's code generator needs.
                 let feature = BRINGS.iter().find(|b| b.0 == r.head);
+                // A default is prepended to every module's remaining declarations.
+                // Only lift a shared prefix. Feature blocks are positioned by arrange().
+                if feature.is_none() && e.dependency() && r.modules.iter().any(|&i|
+                    modules[i].facts.iter().find(|f| f.path == e.path) != Some(&e)) {
+                    return false;
+                }
                 if feature.is_some_and(|b| e.dependency() && !e.library.starts_with(b.3) && !(b.1 == "hilt" && e.path.ends_with(".ksp"))) {
                     return false;
                 }
@@ -1450,7 +1459,7 @@ fn presets(modules: &mut [Module], rules: &mut Vec<Rule>) {
             }
             let own = |f: &&Fact| !matches!(f.path.as_str(), "namespace" | "applicationId") && !f.path.contains('!');
             let list = |m: &Module, path: &str| m.facts.iter().filter(|f| f.path == path).cloned().collect::<Vec<_>>();
-            let same = |f: &&Fact| with.iter().all(|&i| if whole_list(f) { list(&modules[i], &f.path) == list(first, &f.path) } else { modules[i].facts.contains(f) });
+            let same = |f: &&Fact| with.iter().all(|&i| if whole_list(f) || f.dependency() { list(&modules[i], &f.path) == list(first, &f.path) } else { modules[i].facts.contains(f) });
             let shared: Vec<Fact> = first.facts.iter().filter(own).filter(same).cloned().collect();
             (shared.len() > 1).then(|| (c.clone(), with, shared))
         });
@@ -1610,6 +1619,26 @@ mod tests {
     use crate::{compare::compare, project::{Evaluated, Sources}};
     use serde_json::json;
     use std::path::Path;
+
+    #[test]
+    fn defaults_do_not_move_a_common_suffix_before_module_dependencies() {
+        let modules = ["one", "two", "three"].map(|name| json!({
+            "kind": "jvmLibrary", "path": format!(":{name}"), "dir": name,
+            "versions": {"kotlin": "2.3.0"},
+            "declared": {"api": [{"lib":"g:first:1"}, {"lib":format!("g:{name}:1")}, {"lib":"g:last:1"}]}
+        }));
+        let done = convert(&json!({"modules":modules}), &Catalog::default()).unwrap();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").into(), t.clone())).collect();
+        let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
+        let p = Evaluated::new(&s).project().unwrap();
+        for m in &p.modules {
+            let order: Vec<_> = m.dependencies.iter().filter_map(|d| match &d.on {
+                crate::project::On::Library(l) if l.group == "g" => Some(l.name.as_str()),
+                _ => None,
+            }).collect();
+            assert_eq!(order, ["first", m.dir.as_str(), "last"]);
+        }
+    }
 
     #[test]
     fn splits_abi_and_locale_config_round_trip_and_compare() {

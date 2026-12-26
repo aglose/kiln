@@ -227,6 +227,8 @@ pub struct Testing {
     pub test_namespace: Option<String>,
     pub runner_arguments: Vec<Placeholder>,
     pub animations_disabled: bool,
+    /// Select AndroidX Test Orchestrator for application instrumentation.
+    pub orchestrator: bool,
     pub managed_devices: Vec<ManagedDevice>,
     pub helpers: Vec<On>,
     pub fixtures: Option<Fixtures>,
@@ -2080,6 +2082,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 }
             }
             t.animations_disabled = self.flag(d, "animationsDisabled");
+            t.orchestrator = self.flag(d, "orchestrator");
             for (name, i) in self.map(d, "managedDevices") {
                 let Val::Rec(m) = &i.val else { continue };
                 let m = See(m);

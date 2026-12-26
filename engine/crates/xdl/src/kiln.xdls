@@ -297,6 +297,8 @@ record DeviceTests {
   runner: String?
   /// Switches the animations of the system off while they run.
   animationsDisabled: Bool = false
+  /// Run each application test in isolation with AndroidJUnitRunner and the verified AndroidX Orchestrator 1.5.0 helper.
+  orchestrator: Bool = false
   /// Helper APKs installed before instrumentation: prebuilt files relative to this module, Maven APK coordinates, or application modules.
   helpers: [DeviceHelper]?
   /// Emulators that Kiln starts for the tests, by name.
