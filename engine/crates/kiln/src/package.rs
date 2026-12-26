@@ -545,7 +545,12 @@ impl Engine {
     /// The project's own classes to dex: only those that changed, then joined to one file per module. `below`: the modules this one uses, directly or not.
     pub fn dex(&self, app: &Module, m: &Module, below: &[&Module]) -> Res {
         let step = format!("{} dex", m.path); let at = self.at(&m.path); let (each, out, graph) = (at.join("dex-classes"), at.join("dex"), at.join("dex-graph")); let folders = self.class_folders(m); let hilt = m.features.hilt.is_some() && m.android.is_some(); let (mut q, k) = self.dex_request(app, hilt)?; let request = k.clone();
-        let mut files = BTreeMap::new(); for d in &folders { for (n, h) in self.hashes.tree(d)? { if n.ends_with(".class") { files.insert(n, h.to_hex()[..32].to_string()); } } }
+        let mut files = BTreeMap::new();
+        for d in &folders {
+            for p in list(d, &|n| n.ends_with(".class")) {
+                files.insert(crate::files::below(&p, d), self.hashes.of(&p)?.to_hex()[..32].to_string());
+            }
+        }
         if m.path == app.path && hilt && app.features.firebase_performance { q = q.with("together", "true"); }
         // Hilt and Firebase ask for superclasses, also those in other modules.
         let mut libs = self.parts(app)?.1; for f in self.features(app)? { libs.extend(self.parts(f)?.1); } let looks = hilt || app.features.firebase_performance; let mut k = vec![k]; k.extend(folders.iter().map(|d| s(d)));
@@ -594,17 +599,32 @@ impl Engine {
         let (mods, libs) = self.parts(app)?; let (mut java, mut natives, mut k) = (vec![], vec![], vec![]);
         for m in [app].into_iter().chain(mods.iter().copied()) {
             let sc = if m.path == app.path { Scope::App } else { Scope::Module };
-            let mut add = |d: PathBuf, to: &mut Vec<Input>, classes: bool| -> Res { let t = self.hashes.tree(&d)?; k.extend(t.iter().filter(|f| classes || !f.0.ends_with(".class")).flat_map(|f| [f.0.clone(), f.1.to_hex().to_string()])); k.push(s(&d)); to.push(Input { path: d, scope: sc }); Ok(()) };
+            let mut add = |d: PathBuf, to: &mut Vec<Input>, classes: bool| -> Res {
+                // DEX tracks bytecode separately. Filter before looking up any
+                // stamps or hashes in Kotlin's potentially large output tree.
+                for p in list(&d, &|n| classes || !n.ends_with(".class")) {
+                    k.push(crate::files::below(&p, &d));
+                    k.push(self.hashes.of(&p)?.to_hex().to_string());
+                }
+                k.push(s(&d));
+                to.push(Input { path: d, scope: sc });
+                Ok(())
+            };
             for d in self.class_folders(m).into_iter().chain([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())).chain(self.jvm_resources(m)?).chain(if m.features.protobuf.is_some() { self.folders(m, "proto") } else { vec![] }) { add(d, &mut java, false)?; } for d in self.folders(m, "jniLibs").into_iter().chain(m.features.native_code.as_ref().map(|_| self.native_libs(m))) { add(d, &mut natives, true)?; }
         }
         if self.measured(app) { let d = self.at(&app.path).join("jacoco"); put(&d.join(generated::JACOCO_AGENT.0), generated::JACOCO_AGENT.1.as_bytes())?; java.push(Input { path: d, scope: Scope::App }); }
         for l in &libs { let x = self.library(l)?; let inputs = || x.0.iter().map(|j| Input { path: j.clone(), scope: Scope::Library }); java.extend(inputs()); natives.extend(inputs()); if let Some(y) = &x.1 { natives.extend(y.jni.iter().map(|p| Input { path: p.clone(), scope: Scope::Library })); } k.push(self.sum(l)); }
         k.push(format!("{:?} {}", self.a(app)?.packaging, self.measured(app))); Ok((java, natives, k))
     }
+    fn java_rules(&self, app: &Module) -> Res<Rules> {
+        let pk = &self.a(app)?.packaging; let mut merge: Vec<&str> = DEFAULT_MERGES.to_vec(); merge.extend(pk.resource_merge.iter().map(String::as_str)); let mut no: Vec<&str> = pk.resource_excludes.iter().map(String::as_str).collect(); no.extend(DEFAULT_EXCLUDES); let pick: Vec<&str> = pk.resource_pick_first.iter().map(String::as_str).collect();
+        android(Rules::new(&pick, &merge, &no).and_then(|r| r.exclude(APK_EXCLUDES)))
+    }
     /// The files that are no classes, as the application gets them.
     pub fn merged_java(&self, app: &Module, java: &[Input]) -> Res<Vec<Entry>> {
-        let pk = &self.a(app)?.packaging; let mut merge: Vec<&str> = DEFAULT_MERGES.to_vec(); merge.extend(pk.resource_merge.iter().map(String::as_str)); let mut no: Vec<&str> = pk.resource_excludes.iter().map(String::as_str).collect(); no.extend(DEFAULT_EXCLUDES); let pick: Vec<&str> = pk.resource_pick_first.iter().map(String::as_str).collect();
-        let rules = android(Rules::new(&pick, &merge, &no).and_then(|r| r.exclude(APK_EXCLUDES)))?; let j = android(javares::merge(java, &rules, &pk.no_compress, self.threads))?; self.notes.lock().unwrap().extend(j.warnings); Ok(j.entries)
+        let j = android(javares::merge(java, &self.java_rules(app)?, &self.a(app)?.packaging.no_compress, self.threads))?;
+        self.notes.lock().unwrap().extend(j.warnings);
+        Ok(j.entries)
     }
     pub fn unsigned(&self, app: &Module) -> bool {
         let variant = self.variant(app);
@@ -956,14 +976,23 @@ impl Engine {
             } else {
                 &abis
             };
-            let mut n = android(native::merge(&natives, &nr, &native::Options { abis: merge_abis, compressed: pk.compress_native, threads: self.threads }))?;
+            let options = native::Options { abis: merge_abis, compressed: pk.compress_native, threads: self.threads };
+            // R8 already merged Java resources. Otherwise inspect every shared
+            // jar only once, even when a single changed dex triggered packaging.
+            let (mut n, resources) = if small {
+                (android(native::merge(&natives, &nr, &options))?, vec![])
+            } else {
+                let (n, j) = android(native::merge_with_java(&natives, &nr, &options, &java, &self.java_rules(app)?, &pk.no_compress))?;
+                self.notes.lock().unwrap().extend(j.warnings);
+                (n, j.entries)
+            };
             let mut native_debug = symbols.process(self, &mut n.entries, &mut n.warnings)?;
             if !debug && app.features.crashlytics.is_some() && !n.entries.is_empty() {
                 n.warnings.push(format!("{}: Kiln does not upload native symbols to Crashlytics", app.path));
             }
             let mut base = android(apk::linked_resources(&ap))?; if self.shrinks(app)? { for x in &mut base { x.stored |= kiln_android::packaging::is_stored(&x.name, &pk.no_compress); } } // R8 packs all of them.
             let resource_count = base.len();
-            if small { if let Some(f) = &rest { base.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: kiln_android::packaging::is_stored(&x.name, &pk.no_compress), ..x })); } } else { base.extend(self.merged_java(app, &java)?); }
+            if small { if let Some(f) = &rest { base.extend(android(apk::linked_resources(f))?.into_iter().map(|x| Entry { stored: kiln_android::packaging::is_stored(&x.name, &pk.no_compress), ..x })); } } else { base.extend(resources); }
             base.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(self.p.android_plugin.version()); base.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
             // Android reads the profile straight from the package.
             for (n, b) in more { base.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
@@ -1169,6 +1198,34 @@ mod tests {
         let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
         let store = Arc::new(Store::open());
         Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn kotlin_output_contributes_resources_but_not_bytecode_to_packaging_key() {
+        if std::env::var_os("KILN_OUT").is_some() { return; }
+        let root = std::env::temp_dir().join(format!("kiln-pack-key-{}", unique()));
+        write(&root.join("kiln.xdl"), br#"project { name "sample", tools { kotlin "2.5.0" } }"#).unwrap();
+        write(&root.join("app/kiln.xdl"), br#"androidApplication {
+  namespace "sample.app"
+  applicationId "sample.app"
+  compileSdk 36
+  minSdk 24
+}"#).unwrap();
+        let e = open_engine(&root, &[]);
+        let output = e.at(":app").join("kotlin");
+        let class = output.join("sample/Screen.class");
+        let module = output.join("META-INF/app.kotlin_module");
+        write(&class, b"first").unwrap();
+        write(&module, b"meta").unwrap();
+        let key = || e.file_inputs(e.module(":app").unwrap()).unwrap().2;
+        let before = key();
+        write(&class, b"second").unwrap();
+        assert_eq!(key(), before);
+        write(&module, b"edit").unwrap();
+        assert_ne!(key(), before);
+        write(&module, b"meta").unwrap();
+        assert_eq!(key(), before);
+        remove(&root).unwrap();
     }
 
     #[test]

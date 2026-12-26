@@ -71,10 +71,20 @@ fn visit(
 }
 
 impl ResultFiles {
-    fn read(at: &Path, key: String, reserve: impl FnOnce(u64)) -> io::Result<Self> {
+    fn read(
+        at: &Path,
+        key: String,
+        incremental: bool,
+        reserve: impl FnOnce(u64),
+    ) -> io::Result<Self> {
         let mut paths = vec![];
         let mut left = LIMIT;
         for part in PARTS {
+            // Whole-target compiles have no IC state. On restore the normal
+            // stale-file cleanup still removes any previous IC contents.
+            if part == "ic" && !incremental {
+                continue;
+            }
             visit(at, Path::new(part), &mut |path, size| {
                 left = left
                     .checked_sub(size + 128 + path.as_os_str().len() as u64)
@@ -139,9 +149,9 @@ impl History {
         }
     }
 
-    pub fn remember(&mut self, at: &Path, key: String) {
+    pub fn remember(&mut self, at: &Path, key: String, incremental: bool) {
         self.recent.retain(|r| r.key != key);
-        if let Ok(result) = ResultFiles::read(at, key, |size| self.reserve(size)) {
+        if let Ok(result) = ResultFiles::read(at, key, incremental, |size| self.reserve(size)) {
             self.recent.push_back(result);
         }
     }
@@ -215,10 +225,10 @@ mod tests {
             }
         };
         save(b"first");
-        h.remember(&at, "first".into());
+        h.remember(&at, "first".into(), true);
         save(b"second");
         put(&at.join("kotlin/Extra.class"), b"extra").unwrap();
-        h.remember(&at, "second".into());
+        h.remember(&at, "second".into(), true);
         assert!(!h.restore(&at, "other").unwrap());
         remove(&at.join("ic")).unwrap();
         remove(&at.join("names")).unwrap();
@@ -243,13 +253,13 @@ mod tests {
             for path in ["kotlin/A.class", "ic/cache", "names"] {
                 put(&dir.join(path), key.as_bytes()).unwrap();
             }
-            h.remember(&dir, key);
+            h.remember(&dir, key, true);
         }
         let dir = at.join("module0");
         put(&dir.join("kotlin/A.class"), b"edited").unwrap();
         assert!(h.restore(&dir, "module0").unwrap());
         assert_eq!(fs::read(dir.join("kotlin/A.class")).unwrap(), b"module0");
-        h.remember(&dir, "extra".into());
+        h.remember(&dir, "extra".into(), true);
         assert_eq!(h.recent.len(), ENTRIES);
         assert!(!h.restore(&at.join("module1"), "module1").unwrap());
         // Model two maximum-size entries without allocating 128 MiB.
@@ -261,12 +271,29 @@ mod tests {
     }
 
     #[test]
+    fn whole_target_history_needs_names_but_no_incremental_cache() {
+        let at = std::env::temp_dir().join(unique());
+        let mut history = History::default();
+        put(&at.join("kotlin/A.class"), b"original").unwrap();
+        history.remember(&at, "missing".into(), false);
+        assert!(history.recent.is_empty());
+        put(&at.join("names"), b"lookups").unwrap();
+        history.remember(&at, "full".into(), false);
+        put(&at.join("kotlin/A.class"), b"changed").unwrap();
+        put(&at.join("ic/last-build.bin"), b"stale").unwrap();
+        assert!(history.restore(&at, "full").unwrap());
+        assert_eq!(fs::read(at.join("kotlin/A.class")).unwrap(), b"original");
+        assert!(!at.join("ic/last-build.bin").exists());
+        remove(&at).unwrap();
+    }
+
+    #[test]
     fn incomplete_linked_or_oversize_outputs_are_not_saved() {
         let at = std::env::temp_dir().join(unique());
         put(&at.join("kotlin/A.class"), b"ok").unwrap();
         put(&at.join("ic/cache"), b"ok").unwrap();
         let read = || {
-            ResultFiles::read(&at, String::new(), |_| {
+            ResultFiles::read(&at, String::new(), true, |_| {
                 panic!("invalid results must not evict anything")
             })
         };

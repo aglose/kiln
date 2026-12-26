@@ -159,6 +159,48 @@ fn merges_native_libraries() {
 }
 
 #[test]
+fn one_scan_keeps_java_and_native_precedence_and_apk_bytes() {
+    use kiln_android::apk;
+    let d = Dir::new();
+    let a = d.zip("a.jar", &[
+        ("lib/x86/first.so", b"a"), ("lib/arm64-v8a/skip.so", b"arm"),
+        ("first.txt", b"a"), ("META-INF/services/S", b"A"), ("Model.CLASS", b"class"),
+    ]);
+    let b = d.zip("b.jar", &[
+        ("lib/x86/first.so", b"b"), ("lib/x86/b.SO", b"native"),
+        ("first.txt", b"b"), ("META-INF/services/S", b"B"), ("own.txt", b"jar"),
+    ]);
+    d.file("resources/own.txt", "app");
+    d.file("jni/x86/only.so", "project");
+    d.file("jni/ignored.txt", "not a Java resource");
+    let libs = [input(&a, Scope::Library), input(&b, Scope::Library), input(&d.join("jni"), Scope::Module)];
+    let java = [input(&b, Scope::Library), input(&a, Scope::Library), input(&a, Scope::App),
+                input(&d.join("resources"), Scope::App)];
+    let nr = Rules::new(&["**/first.so"], &[], &[]).unwrap();
+    let abis = ["x86".to_string()];
+    let stored = [".txt".to_string()];
+    let pack = |file: &str, mut n: Vec<Entry>, j: Vec<Entry>| {
+        n.extend(j);
+        let out = d.join(file);
+        apk::write(&out, n, &apk::Options { signer: None, min_sdk: 28, level: apk::DEBUG_LEVEL, threads: 2, state: None }).unwrap();
+        std::fs::read(out).unwrap()
+    };
+    for threads in [1, 3] {
+        let opts = native::Options { abis: &abis, compressed: false, threads };
+        let (n, j) = native::merge_with_java(&libs, &nr, &opts, &java, &rules(), &stored).unwrap();
+        assert_eq!(texts(&n.entries), pairs(&[("lib/x86/b.SO", "native"), ("lib/x86/first.so", "a"), ("lib/x86/only.so", "project")]));
+        assert_eq!(texts(&j.entries), pairs(&[("META-INF/services/S", "B\nA"), ("first.txt", "b"), ("own.txt", "app")]));
+        assert!(matches!((&n.entries[0].source, &j.entries[1].source),
+                         (Source::Zip(x, _), Source::Zip(y, _)) if std::sync::Arc::ptr_eq(x, y)));
+        let old_n = native::merge(&libs, &nr, &opts).unwrap();
+        let old_j = javares::merge(&java, &rules(), &stored, threads).unwrap();
+        assert_eq!(n.warnings, old_n.warnings);
+        assert_eq!(j.warnings, old_j.warnings);
+        assert_eq!(pack("shared.apk", n.entries, j.entries), pack("separate.apk", old_n.entries, old_j.entries));
+    }
+}
+
+#[test]
 fn layers_assets() {
     use std::io::Write;
     let d = Dir::new();

@@ -654,6 +654,51 @@ impl Engine {
         Ok(())
     }
 
+    /// Only let Kotlin reuse the IC graph for plain platform sources. Plugins
+    /// and generators can inspect declarations outside Kotlin's lookup graph.
+    fn kmp_leaf_ic(&self, m: &Module) -> bool {
+        let f = &m.features;
+        self.p.kotlin_version == "2.5.0"
+            && m.kotlin.kmp.as_ref().is_some_and(|k| matches!(k.target, "jvm" | "android"))
+            && m.sources.is_empty() && m.kotlin.kapt.is_none()
+            && f.hilt.is_none() && f.room.is_none() && f.sql_delight.is_none() && f.protobuf.is_none()
+            && f.compose.is_none() && f.compose_resources.is_none() && f.metro.is_none()
+            && !f.kotlin_serialization && !f.parcelize
+            && m.kotlin.arguments.iter().all(|arg| arg == "-Xexpect-actual-classes")
+    }
+
+    /// Fingerprint every source that must stay unchanged. An actual
+    /// declaration disappearing matters just as much as a new one.
+    fn kmp_fixed_sources(&self, m: &Module, r: &Rec) -> Option<String> {
+        let target = m.kotlin.kmp.as_ref()?.target;
+        let leaf = self.p.root.join(&m.dir).join("src").join(format!("{target}Main")).join("kotlin");
+        let mut fixed = vec![];
+        for (file, digest) in &r.files {
+            if !file.ends_with(".kt") { return None; }
+            let text = fs::read_to_string(file).ok()?;
+            if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
+            // A local delegated interface can yield a different method order
+            // when Kotlin sees a class file instead of its source.
+            if text.contains("by") && !crate::shape::delegated_types(&text)?.is_empty() { return None; }
+            if !Path::new(file).starts_with(&leaf) || text.contains("actual") || text.contains("expect") {
+                fixed.extend([file, digest]);
+            }
+        }
+        Some(hash(fixed))
+    }
+
+    /// A partial compile leaves unrelated classes and lookups in place. Check
+    /// these along with the IC graph before trusting a previous compilation.
+    fn kmp_ic_digest(&self, at: &Path) -> Option<String> {
+        let ic = at.join("ic");
+        if !ic.join("last-build.bin").is_file() || !ic.join("caches-jvm").is_dir() { return None; }
+        let tree = |dir: &Path| {
+            let files = self.hashes.tree(dir).ok()?;
+            Some(hash(files.iter().flat_map(|(name, h)| [name.as_bytes(), h.as_bytes().as_slice()])))
+        };
+        Some(hash([tree(&ic)?, tree(&at.join("kotlin"))?, self.content(&at.join("names")).ok()?]))
+    }
+
     pub fn kotlin(&self, m: &Module, plain: bool, emit: bool) -> Res {
         let step = format!("{} kotlin", m.path); let at = self.at(&m.path); let out = at.join("kotlin");
         let abi = at.join("abi.jar");
@@ -712,6 +757,31 @@ impl Engine {
                 reason = Some(evidence);
             }
         }
+        let kmp = m.kotlin.kmp.is_some() && !m.is_synthetic()
+            && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary)
+            && m.steps.is_empty() && !self.has_ksp(m) && !self.has_kapt(m) && !self.has_apt(m)
+            && m.features.compiler_plugins.iter().all(|p| p.tests_only)
+            && m.features.metro.as_ref().is_none_or(|metro| metro.options.is_empty())
+            && m.kotlin.arguments.iter().all(|arg| matches!(arg.as_str(), "-Xexpect-actual-classes"
+                | "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"));
+        let leaf_ic = kmp && self.kmp_leaf_ic(m);
+        // On Kotlin 2.5 we can collect the same lookup evidence for a
+        // whole KMP compilation without maintaining unused JVM IC caches.
+        let incremental = leaf_ic || !kmp || self.p.kotlin_version != "2.5.0";
+        if incremental {
+            // Only an actual compile needs the ordered snapshots. Avoid rebuilding
+            // paths for every pair of jars and project outputs on a large class path.
+            let mut project = BTreeMap::new();
+            for (id, version) in &r.saw {
+                project.entry(self.at_of(id)).or_insert(&version.snap);
+            }
+            for jar in &c.jars {
+                r.compiled.push(match project.get(jar) {
+                    Some(snap) => (*snap).clone(),
+                    None => s(&self.library_snapshot(jar)?),
+                });
+            }
+        }
         // Kotlin can emit delegated methods in a different order when the
         // interface comes from a previous class file instead of source. In
         // DuckDuckGo this changes 16 KSP wrappers after an unrelated edit.
@@ -721,11 +791,20 @@ impl Engine {
         // declarations. Keep it eligible even if partial compilation is unsafe.
         let can_restore = old.is_some();
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
-        // Keep the expect and actual sides together unless every input matches
-        // a complete result in this server's history.
+        // Only pass known changes for a platform-only edit to a compilation
+        // with the same file membership, snapshots and intact compiler state.
+        let fixed = if leaf_ic { self.kmp_fixed_sources(m, &r) } else { None };
         let old = old.filter(|o| {
             if m.kotlin.kmp.is_none() { return true; }
             let why = reason.take().unwrap_or_else(|| self.why(Some(o), &r));
+            if let [sources, cache] = o.gives.as_slice() {
+                if fixed.as_ref() == Some(sources) && !modified.is_empty()
+                    && o.files.keys().eq(r.files.keys()) && o.saw == r.saw && o.compiled == r.compiled
+                    && self.kmp_ic_digest(&at).as_ref() == Some(cache) {
+                    reason = Some(format!("{why}, KMP platform-only changes"));
+                    return true;
+                }
+            }
             reason = Some(format!("{why}, full compilation for Kotlin Multiplatform"));
             false
         });
@@ -745,39 +824,29 @@ impl Engine {
             other => other,
         };
         if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; }
-        // Only an actual compile needs the ordered snapshots. Avoid rebuilding
-        // paths for every pair of jars and project outputs on a large class path.
-        let mut project = BTreeMap::new();
-        for (id, version) in &r.saw {
-            project.entry(self.at_of(id)).or_insert(&version.snap);
-        }
-        for jar in &c.jars {
-            r.compiled.push(match project.get(jar) {
-                Some(snap) => (*snap).clone(),
-                None => s(&self.library_snapshot(jar)?),
-            });
-        }
         self.begin(&step)?;
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now(); let same = old.as_ref().is_some_and(|o| o.compiled == r.compiled);
         for (k, l) in [("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
-        q = q.with("out", s(&out)).with("ic", s(&at.join("ic"))).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if old.is_some() { "known" } else { "unknown" }).with("libs-same", same.to_string());
+        if incremental { q = q.with("ic", s(&at.join("ic"))); }
+        q = q.with("out", s(&out)).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if old.is_some() { "known" } else { "unknown" }).with("libs-same", same.to_string());
         // Only remember compilations whose inputs and outputs are fully
         // described by the request. Active user plugins and reports may touch
         // other files. A test-only plugin is absent from a production request.
-        let kmp = m.kotlin.kmp.is_some() && !m.is_synthetic()
-            && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary)
-            && m.steps.is_empty() && !self.has_ksp(m) && !self.has_kapt(m) && !self.has_apt(m)
-            && m.features.compiler_plugins.iter().all(|p| p.tests_only)
-            && m.features.metro.as_ref().is_none_or(|metro| metro.options.is_empty())
-            && m.kotlin.arguments.iter().all(|arg| matches!(arg.as_str(), "-Xexpect-actual-classes"
-                | "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"));
         let app = m.path == self.app && m.kind == ModuleKind::AndroidApplication
             && m.features.metro.is_some() && m.kotlin.arguments.is_empty() && m.features.compiler_plugins.is_empty();
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && (app || kmp)
             && !q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
-        let key = remember.then(|| crate::kotlin_history::key(&r, &q));
+        let key = if remember {
+            let request = crate::kotlin_history::key(&r, &q);
+            // For IC the ordered snapshot paths already identify the jars.
+            // A full compile still needs their bytes in the undo key.
+            Some(if incremental { request } else {
+                let jars = c.libs.iter().map(|f| self.content(f)).collect::<Res<Vec<_>>>()?;
+                hash(std::iter::once(request).chain(jars))
+            })
+        } else { None };
         // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
         fs::create_dir_all(&at).map_err(err(&at))?;
         fs::write(&busy, b"").map_err(err(&busy))?;
@@ -812,8 +881,12 @@ impl Engine {
             self.look(&step, &out, &tools)?;
         }
         remove(&busy)?;
-        if let Some(key) = key.filter(|_| !restored && !cached) {
-            self.kotlin_history.lock().unwrap().remember(&at, key);
+        // Only a complete KMP compilation is a reference for a future undo.
+        if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none())) {
+            self.kotlin_history.lock().unwrap().remember(&at, key, incremental);
+        }
+        if let Some(sources) = fixed {
+            if let Some(cache) = self.kmp_ic_digest(&at) { r.gives = vec![sources, cache]; }
         }
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }

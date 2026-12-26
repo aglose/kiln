@@ -281,6 +281,22 @@ the first updated run. Host load is the range of one-minute averages at
 build start. Memory pressure and varying CPU availability limit what these
 runs can establish about peak memory or speed on a new edit.
 
+### Compare fresh Kotlin edits
+
+The [paired runner](tests/kotlinconf_edits.py) starts two servers in
+different output directories and alternates which binary goes first.
+Each change replaces a message in shared Kotlin with a fresh string.
+The runner checks the string in DEX, the shared asset, all shared class
+files, Kotlin lookup records and the entire signed APK after each pair.
+Only the root path of generated lookup sources is normalized. A history
+hit fails the comparison. Use a warm dependency store and the same
+signing key. Allow enough RAM for both workers.
+
+```sh
+python3 -u engine/tests/kotlinconf_edits.py "$ref" "$before/bin/kiln" "$after/bin/kiln" \
+  --rounds 6 --out /tmp/edits.json
+```
+
 ### Local application checks on 26 December 2026
 
 These reports came from successive development builds on Apple silicon.

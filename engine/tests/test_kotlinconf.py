@@ -6,6 +6,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 import kotlinconf_memory as memory
+from kotlinconf_edits import evidence
 from kotlinconf_migrate import migrate
 from kotlinconf_memory import compare
 from kotlinconf_profile import MESSAGE, PAYLOAD, verify
@@ -27,6 +28,19 @@ class KotlinConfChecks(unittest.TestCase):
                       dict(before, samples=[a]), dict(before, samples=[a, dict(b, sha256="a")])):
             with self.assertRaises(ValueError):
                 compare(before, after)
+
+    def test_edit_evidence_normalizes_generated_paths_and_detects_changes(self):
+        a, b = self.root / "out0", self.root / "out1"
+        for out in (a, b):
+            shared = out / "debug/app/shared"
+            (shared / "kotlin").mkdir(parents=True)
+            (shared / "names").write_bytes(bytes(out) + b"/generated.kt\0lookup")
+            (shared / "kotlin/Main.class").write_bytes(b"class")
+        self.assertEqual(evidence(a), evidence(b))
+        (shared / "names").write_bytes(bytes(b) + b"/generated.kt\0other")
+        self.assertNotEqual(evidence(a)["lookups"], evidence(b)["lookups"])
+        (shared / "kotlin/Main.class").write_bytes(b"edited")
+        self.assertNotEqual(evidence(a)["classes"], evidence(b)["classes"])
 
     def test_memory_profile_checks_each_clean_apk_and_warm_reuse(self):
         source = self.root / memory.SOURCE

@@ -2,7 +2,7 @@
 
 use crate::apk::{Entry, Source};
 use crate::error::{Error, Result};
-use crate::javares::{find, Found, Input, Merged, Scope};
+use crate::javares::{self, find, Found, Input, Merged, Scope};
 use crate::packaging::{Action, Rules};
 use std::collections::BTreeMap;
 use std::os::unix::fs::FileExt;
@@ -19,13 +19,32 @@ pub struct Options<'a> {
 /// Merges native libraries. A folder holds `<abi>/<file>` (the jni folder of an AAR, `src/main/jniLibs`);
 /// of a jar the entries `lib/<abi>/<file>` count.
 pub fn merge(inputs: &[Input], rules: &Rules, options: &Options) -> Result<Merged<Entry>> {
-    let found = find(inputs, options.threads, |rel, in_jar| {
-        let rel = if in_jar { rel.strip_prefix("lib/")? } else { rel };
-        let (abi, file) = rel.split_once('/')?;
-        let wanted = file.to_ascii_lowercase().ends_with(".so") || file == "gdbserver" || file == "gdb.setup";
-        let abi_wanted = options.abis.is_empty() || options.abis.iter().any(|a| a == abi);
-        (wanted && abi_wanted && !file.contains('/')).then(|| format!("lib/{rel}"))
-    })?;
+    let [found] = find([(inputs, &|rel, jar| keep(rel, jar, options.abis))], options.threads)?;
+    merge_found(found, rules, options.compressed)
+}
+
+/// Both sets of inputs typically contain the same dependency jars. Keep
+/// directory membership, scope, ordering and merge rules independent.
+pub fn merge_with_java(
+    inputs: &[Input], rules: &Rules, options: &Options,
+    java: &[Input], java_rules: &Rules, no_compress: &[String],
+) -> Result<(Merged<Entry>, Merged<Entry>)> {
+    let [libs, resources] = find([
+        (inputs, &|rel, jar| keep(rel, jar, options.abis)),
+        (java, &javares::keep),
+    ], options.threads)?;
+    Ok((merge_found(libs, rules, options.compressed)?, javares::merge_found(resources, java_rules, no_compress)?))
+}
+
+fn keep(rel: &str, in_jar: bool, abis: &[String]) -> Option<String> {
+    let rel = if in_jar { rel.strip_prefix("lib/")? } else { rel };
+    let (abi, file) = rel.split_once('/')?;
+    let wanted = file.to_ascii_lowercase().ends_with(".so") || file == "gdbserver" || file == "gdb.setup";
+    let abi_wanted = abis.is_empty() || abis.iter().any(|a| a == abi);
+    (wanted && abi_wanted && !file.contains('/')).then(|| format!("lib/{rel}"))
+}
+
+fn merge_found(found: Vec<Found>, rules: &Rules, compressed: bool) -> Result<Merged<Entry>> {
     let mut by_name: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     for f in found {
         by_name.entry(f.name.clone()).or_default().push(f);
@@ -58,7 +77,7 @@ pub fn merge(inputs: &[Input], rules: &Rules, options: &Options) -> Result<Merge
             warnings.push(format!("{name}: the project's own file {} replaces the one of a library", list[0].place()));
         }
         let source = list.swap_remove(0).source;
-        entries.push(Entry { name, source, stored: !options.compressed });
+        entries.push(Entry { name, source, stored: !compressed });
     }
     if !errors.is_empty() {
         errors.push("Say in the packaging section of the build file which one to use: jniLibs pickFirsts or excludes.".into());
