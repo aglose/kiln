@@ -92,8 +92,50 @@ impl Engine {
     fn hashed(&self, f: &[PathBuf], of: impl Fn(&Path) -> Res<String>) -> Res<BTreeMap<String, String>> { f.iter().map(|p| Ok((s(p), of(p)?))).collect() }
     fn content(&self, p: &Path) -> Res<String> { Ok(self.hashes.of(p)?.to_hex()[..32].to_string()) }
 
-    /// Kotlin's compiler and its plugins: always the same list, so that there is one compiler in memory and not one per kind of module.
-    pub fn kotlin_tools(&self) -> Res<Msg> { let mut m = Msg::default(); for f in self.tool("kotlin")? { m = m.with("compiler", s(&f)); } for t in ["compose", "serialization", "parcelize", "metro"] { for f in self.lock.tool(t, &self.store)? { m = m.with("plugin", s(&f)); } } Ok(m) }
+    /// A jar on the compiler's class path is warm for later calls. Only the
+    /// module's separate "plugin" list turns into -Xplugin arguments.
+    fn kotlin_compiler(&self, preload: &[&str]) -> Res<Msg> {
+        let mut m = Msg::default();
+        for f in self.tool("kotlin")? { m = m.with("compiler", s(&f)); }
+        for t in preload {
+            for f in self.lock.tool(t, &self.store)? { m = m.with("compiler", s(&f)); }
+        }
+        Ok(m)
+    }
+
+    /// Snapshots, ABI extraction and change analysis use the same class path.
+    pub fn kotlin_tools(&self) -> Res<Msg> {
+        self.kotlin_compiler(&["compose", "serialization", "parcelize", "metro"])
+    }
+
+    /// A separate compiler for each subset of the bundled plugins retains a
+    /// copy of the compiler classes and caches per combination. Only pool the
+    /// tool class paths tested with plugins enabled and disabled in one JVM.
+    /// To inspect a new lock, evaluate the following before the guards below:
+    /// `["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| (t, self.tool_sum(t)))`.
+    /// These cover the ordered checksums, so a republished tool stays isolated.
+    fn kotlin_preload(&self, m: &Module, step: &str) -> &'static [&'static str] {
+        if step != "kotlin" || m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some())
+            || m.kotlin.arguments.iter().any(|a| !harmless(a) && a != "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin") {
+            return &[];
+        }
+        // Compose, Serialization, Parcelize and Metro, in that order. Metro
+        // bundles classes also in Kotlin's dependencies, so keep Metro in
+        // the loader key only for modules which actually enable it.
+        let sums = match self.tool_sum("kotlin").as_str() {
+            "47c3660e71861827adc59bf993609e42" => [ // Kotlin 2.4.21
+                "1d612c0d410570876beffef26f3985f7", "c1b195547691cde153b11bec73ca7d3b",
+                "63e1630e1ae917e439a609db73032b94", "1dc2b31b017d720cbb48ab87aed717a5"],
+            "0599bd56b152814b77e65c6a149970f2" => [ // Kotlin 2.5.0
+                "6e93ae7e0589d8b9a97ed59647bd94a1", "de67a006f13e340832338355b2d7a56d",
+                "b13efb42640fcc481ca6ee368dc73776", "f5d3aa0b6d420773097561d89eee6e76"],
+            _ => return &[],
+        };
+        for (tool, sum) in ["compose", "serialization", "parcelize", "metro"].into_iter().zip(sums) {
+            if self.lock.parts(tool).next().is_some() && self.tool_sum(tool) != sum { return &[]; }
+        }
+        &["compose", "serialization", "parcelize"]
+    }
 
     /// Only Kotlin, Java and the snapshots they use see the opt-in subset.
     /// Code generators and Android tools still have the original resolved graph.
@@ -472,7 +514,8 @@ impl Engine {
             a.push(format!("-Xfriend-paths={}", friends.join(",")));
         }
         if m.features.compose.is_some() { a.push("-Xallow-unstable-dependencies".into()); }
-        let mut q = self.kotlin_tools()?; let plugins = |t: &str| -> Res<Vec<String>> { Ok(self.tool(t)?.iter().map(|p| s(p)).collect()) }; let mut own = vec![]; let mut po = vec![];
+        let mut q = self.kotlin_compiler(self.kotlin_preload(m, step))?;
+        let plugins = |t: &str| -> Res<Vec<String>> { Ok(self.tool(t)?.iter().map(|p| s(p)).collect()) }; let mut own = vec![]; let mut po = vec![];
         if let Some(x) = &m.features.compose { own.extend(plugins("compose")?); let p = "androidx.compose.compiler.plugins.kotlin:"; po.push(format!("{p}sourceInformation=true")); po.push(format!("{p}traceMarkersEnabled=true")); for f in &x.stability_files { let f = self.p.root.join(f); po.push(format!("{p}stabilityConfigurationPath={}", f.display()));}
             for (g, n) in [(&x.metrics, "metricsDestination"), (&x.reports, "reportsDestination")] { if self.p.outside.switch(g)? { po.push(format!("{p}{n}={}", at.join("compose").display())); } } }
         if m.features.kotlin_serialization { own.extend(plugins("serialization")?); } if m.features.parcelize { own.extend(plugins("parcelize")?); }
@@ -497,7 +540,7 @@ impl Engine {
             po.extend(plugin.options.iter().map(|option| format!("{}:{option}", plugin.id)));
         }
         // Only enable this module's plugins, with options in declaration order.
-        q.0.retain(|x| x.0 != "plugin"); let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
+        let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
         let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).chain(&sums).cloned().chain([self.tool_sum("kotlin")]));
         q = q.with("step", step);
         for (key, values) in [("plugin", own), ("plugin-option", po), ("arg", a)] {
@@ -641,7 +684,8 @@ impl Engine {
         // A third-party plugin can inspect other sources or class bodies without
         // reporting a lookup to Kotlin. Reuse only an entirely unchanged compile.
         let old = old.filter(|o| {
-            if m.features.compiler_plugins.is_empty() || (o.files == r.files && o.saw == r.saw) { return true; }
+            if !m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some())
+                || (o.files == r.files && o.saw == r.saw) { return true; }
             reason = Some(format!("{}, full compilation for compiler plugins", self.why(Some(o), &r)));
             false
         });
@@ -675,9 +719,16 @@ impl Engine {
         // compile the whole module if generated delegation could target local source.
         // Restoring a verified whole result never mixes source and binary
         // declarations. Keep it eligible even if partial compilation is unsafe.
-        // The expect and actual sides must be compiled in the same invocation.
-        let old = old.filter(|_| m.kotlin.kmp.is_none());
         let can_restore = old.is_some();
+        // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
+        // Keep the expect and actual sides together unless every input matches
+        // a complete result in this server's history.
+        let old = old.filter(|o| {
+            if m.kotlin.kmp.is_none() { return true; }
+            let why = reason.take().unwrap_or_else(|| self.why(Some(o), &r));
+            reason = Some(format!("{why}, full compilation for Kotlin Multiplatform"));
+            false
+        });
         // The action cache brings the classes without Kotlin's own incremental caches.
         let old = old.filter(|o| {
             if at.join("ic").is_dir() { return true; }
@@ -693,7 +744,7 @@ impl Engine {
             }
             other => other,
         };
-        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; for d in ["kotlin", "ic", "names"] { remove(&at.join(d))?; } }
+        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; }
         // Only an actual compile needs the ordered snapshots. Avoid rebuilding
         // paths for every pair of jars and project outputs on a large class path.
         let mut project = BTreeMap::new();
@@ -711,11 +762,20 @@ impl Engine {
         for (k, l) in [("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
         q = q.with("out", s(&out)).with("ic", s(&at.join("ic"))).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if old.is_some() { "known" } else { "unknown" }).with("libs-same", same.to_string());
-        // Restrict history to the server's Metro application. Extra compiler
-        // arguments and Compose reports can read or write files outside this step.
+        // Only remember compilations whose inputs and outputs are fully
+        // described by the request. Active user plugins and reports may touch
+        // other files. A test-only plugin is absent from a production request.
+        let kmp = m.kotlin.kmp.is_some() && !m.is_synthetic()
+            && matches!(m.kind, ModuleKind::JvmLibrary | ModuleKind::AndroidLibrary)
+            && m.steps.is_empty() && !self.has_ksp(m) && !self.has_kapt(m) && !self.has_apt(m)
+            && m.features.compiler_plugins.iter().all(|p| p.tests_only)
+            && m.features.metro.as_ref().is_none_or(|metro| metro.options.is_empty())
+            && m.kotlin.arguments.iter().all(|arg| matches!(arg.as_str(), "-Xexpect-actual-classes"
+                | "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"));
+        let app = m.path == self.app && m.kind == ModuleKind::AndroidApplication
+            && m.features.metro.is_some() && m.kotlin.arguments.is_empty() && m.features.compiler_plugins.is_empty();
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
-            && m.path == self.app && m.kind == ModuleKind::AndroidApplication
-            && m.features.metro.is_some() && m.kotlin.arguments.is_empty() && m.features.compiler_plugins.is_empty()
+            && (app || kmp)
             && !q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
         let key = remember.then(|| crate::kotlin_history::key(&r, &q));
         // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
@@ -724,6 +784,11 @@ impl Engine {
         let restored = if let Some(key) = key.as_ref().filter(|_| can_restore) {
             self.kotlin_history.lock().unwrap().restore(&at, key)?
         } else { false };
+        // An exact restore removes stale outputs and keeps identical classes
+        // in place. Only clear the trees before a fresh compile or cache hit.
+        if old.is_none() && !restored {
+            for d in ["kotlin", "ic", "names"] { remove(&at.join(d))?; }
+        }
         // Neither look up nor keep what a partial compile makes: only a complete one is the same everywhere.
         let action = if old.is_none() && !restored { self.kotlin_action(m, &q, &c, &src, &r)? } else { None };
         let cached = self.recall(&step, action.as_ref(), &at, &["kotlin", "names"])?;

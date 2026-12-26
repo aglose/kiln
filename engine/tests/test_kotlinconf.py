@@ -1,9 +1,13 @@
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
+import kotlinconf_memory as memory
 from kotlinconf_migrate import migrate
+from kotlinconf_memory import compare
 from kotlinconf_profile import MESSAGE, PAYLOAD, verify
 from kotlinconf_tests import cases
 
@@ -13,6 +17,52 @@ class KotlinConfChecks(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def test_memory_profiles_require_the_same_revision_and_ordered_apks(self):
+        a = dict(label="initial", sha256="a")
+        b = dict(label="edit 1", sha256="b")
+        before = dict(revision="abc", samples=[a, b])
+        compare(before, dict(before, samples=[a, dict(b, seconds=1.0)]))
+        for after in (dict(before, revision="xyz"), dict(before, samples=[b, a]),
+                      dict(before, samples=[a]), dict(before, samples=[a, dict(b, sha256="a")])):
+            with self.assertRaises(ValueError):
+                compare(before, after)
+
+    def test_memory_profile_checks_each_clean_apk_and_warm_reuse(self):
+        source = self.root / memory.SOURCE
+        asset = self.root / memory.ASSET
+        for path in (source, asset):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        asset.write_bytes(b"resource")
+        bad = None
+
+        def measure(root, session, label, **kwargs):
+            out = Path(session[1]["KILN_OUT"])
+            state = out / "debug/state.json"
+            state.parent.mkdir(exist_ok=True)
+            if label != "unchanged" or bad == "state":
+                state.write_bytes(b"{}")
+                if label == "unchanged":
+                    state.replace(out / "old")
+                    state.touch()
+            message = source.read_bytes()
+            with ZipFile(out / "debug.apk", "w") as apk:
+                apk.writestr(PAYLOAD, asset.read_bytes())
+                apk.writestr("classes.dex", message)
+            step = {":app:shared kotlin": dict(restored=label.startswith("undo") and bad != "restore")}
+            return dict(label=label, peak_rss_kib=1, ran=int(label != "unchanged"), compilers=step,
+                        sha256="other" if label == bad else message.hex(), _layout=({}, None), _steps=[])
+
+        def run():
+            source.write_bytes(MESSAGE)
+            return memory.profile(self.root, rounds=2, check_reuse=True, clean_all=True)
+
+        with patch.object(memory.subprocess, "run"), patch.object(memory, "measure", measure), \
+                patch.object(memory, "server", lambda root, out: nullcontext((None, {"KILN_OUT": out}))):
+            self.assertEqual([row["label"] for row in run()][-2:], ["clean edit 1", "clean edit 2"])
+            for bad, cause in [("state", "rewrote"), ("restore", "restore"), ("clean edit 1", "APK mismatch")]:
+                with self.assertRaisesRegex((AssertionError, ValueError), cause):
+                    run()
 
     def test_destination_must_be_new_and_outside_the_source(self):
         source = self.root / "source"

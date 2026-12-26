@@ -165,7 +165,7 @@ def require_same_apk(expected, actual):
     raise AssertionError("\n".join(lines))
 
 
-def measure(root, session, label, *, offline=True):
+def measure(root, session, label, *, offline=True, variant=VARIANT, targets=()):
     proc, env = session
     done = Event()
     print(f"Building {label}", flush=True)
@@ -174,7 +174,7 @@ def measure(root, session, label, *, offline=True):
         start = time.monotonic()
         try:
             flags = ["--locked"] + (["--offline"] if offline else [])
-            data = kiln(root, VARIANT, "build", *flags, env=env)
+            data = kiln(root, variant, "build", *targets, *flags, env=env)
         finally:
             elapsed = time.monotonic() - start
             done.set()

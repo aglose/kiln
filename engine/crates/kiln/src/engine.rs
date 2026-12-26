@@ -24,6 +24,52 @@ pub struct Ver { pub all: String, pub snap: String, pub classes: String }
 #[derive(Default, Serialize, Deserialize)]
 struct Saved { version: String, steps: BTreeMap<String, Rec>, outs: BTreeMap<String, Ver>, took: BTreeMap<String, f32> }
 
+/// Keep the saved format unchanged. Even updates that skip compilation can
+/// advance lookup evidence, so track mutable access instead of counting steps.
+struct Tracked {
+    state: Saved,
+    dirty: bool,
+}
+impl std::ops::Deref for Tracked {
+    type Target = Saved;
+    fn deref(&self) -> &Saved { &self.state }
+}
+impl std::ops::DerefMut for Tracked {
+    fn deref_mut(&mut self) -> &mut Saved {
+        self.dirty = true;
+        &mut self.state
+    }
+}
+
+impl Tracked {
+    fn save(&mut self, dir: &Path, mark: &mut Option<Stamp>) -> Res {
+        use std::io::{BufWriter, Write};
+        let file = dir.join("state.json");
+        let busy = dir.join(BUSY);
+        if !self.dirty && mark.is_some() && stamp_of(&file) == *mark && !busy.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(dir).map_err(err(dir))?;
+        let tmp = dir.join(format!(".{}.new", unique()));
+        // Stream large state files into a sibling. Publish only after a successful flush.
+        let output = fs::File::create_new(&tmp).map_err(err(&tmp))?;
+        let result = (|| -> Res {
+            let mut out = BufWriter::with_capacity(64 << 10, output);
+            serde_json::to_writer(&mut out, &self.state).map_err(|e| format!("{}: {e}", file.display()))?;
+            out.flush().map_err(err(&tmp))?;
+            fs::rename(&tmp, &file).map_err(err(&file))
+        })();
+        if let Err(e) = result {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        *mark = stamp_of(&file);
+        remove(&busy)?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
 /// A class as others see it.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Class { pub shape: String, pub declared: Vec<String>, pub mentioned: Vec<String>, pub supers: Vec<String> }
@@ -36,7 +82,7 @@ pub struct Sdk { pub boot: PathBuf, pub lambda: Option<PathBuf>, /// android.jar
 
 pub struct Engine {
     pub p: Project, pub lock: Lock, pub v: Variant, pub store: Arc<Store>, pub hashes: Hashes, /// `.kiln/<variant>`.
-    pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Saved>, /// `state.json` as this process last read or wrote it.
+    pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Tracked>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Kiln that make what is in the store.
     maker: String, /// The application being built.
     pub app: String, pub actions: crate::cache::Actions, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
@@ -90,7 +136,7 @@ impl Engine {
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("KILN_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(saved), mark, version, maker, app: app.into(), actions, worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, app: app.into(), actions, worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), app_shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -99,14 +145,18 @@ impl Engine {
         value.trim().to_ascii_lowercase().parse().map_err(|_| format!("gradle.properties: {name} must be true or false"))
     }
     /// The end of every build, also of one that failed.
-    pub fn save(&self) -> Res { self.finish_actions(); let b = serde_json::to_vec(&*self.saved.lock().unwrap()).map_err(|e| e.to_string())?; let f = self.dir.join("state.json"); write(&f, &b)?; *self.mark.lock().unwrap() = stamp_of(&f); remove(&self.dir.join(BUSY)) }
+    pub fn save(&self) -> Res {
+        self.finish_actions();
+        let mut mark = self.mark.lock().unwrap();
+        self.saved.lock().unwrap().save(&self.dir, &mut mark)
+    }
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
-        if lock.text() != self.lock.text() { *self.kotlin_history.get_mut().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
+        if lock != self.lock { *self.kotlin_history.get_mut().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
         self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
-        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { *self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; self.app_shapes.get_mut().unwrap().clear(); *self.kotlin_history.get_mut().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
+        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; self.app_shapes.get_mut().unwrap().clear(); *self.kotlin_history.get_mut().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
         Ok(())
     }
 
@@ -502,4 +552,32 @@ fn cgroup_fallbacks_do_not_inflate_physical_memory_or_leave_the_mount() {
     assert_eq!(default_heap(200, mb), "6g");
     assert_eq!(mb, 16 * 1024);
     assert_eq!(cgroup_memory(mb.into(), "", "", |_| Some("4294967296".into())), 4096);
+}
+
+#[test]
+fn persist_only_changed_state_and_recover_incomplete_writes() {
+    let dir = std::env::temp_dir().join(unique());
+    let file = dir.join("state.json");
+    let mut mark = None;
+    let mut saved = Tracked { state: Saved { version: "test".into(), ..Default::default() }, dirty: true };
+    saved.steps.insert("lib kotlin".into(), Rec { key: "old".into(), ..Default::default() });
+    saved.save(&dir, &mut mark).unwrap();
+    let first = mark.unwrap();
+    assert_eq!(fs::read(&file).unwrap(), serde_json::to_vec(&saved.state).unwrap());
+    assert_eq!(saved.steps["lib kotlin"].key, "old");
+    saved.save(&dir, &mut mark).unwrap();
+    assert!(stamp_of(&file) == Some(first));
+    saved.steps.get_mut("lib kotlin").unwrap().saw.push(("dep".into(), Ver::default()));
+    saved.save(&dir, &mut mark).unwrap();
+    assert!(stamp_of(&file) != Some(first));
+    assert_eq!(load(&dir, "test").unwrap().steps["lib kotlin"].saw.len(), 1);
+    fs::remove_file(&file).unwrap();
+    saved.save(&dir, &mut mark).unwrap();
+    assert!(file.is_file());
+    write(&dir.join(BUSY), b"lib kotlin\n").unwrap();
+    *saved = load(&dir, "test").unwrap();
+    saved.save(&dir, &mut mark).unwrap();
+    assert!(!dir.join(BUSY).exists());
+    assert!(load(&dir, "test").unwrap().steps.is_empty());
+    fs::remove_dir_all(dir).unwrap();
 }

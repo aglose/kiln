@@ -133,6 +133,10 @@ jobs:
         run: env -u CI python3 -u engine/tests/compose_resources.py
       - name: Check test-only plugin isolation and changes of scope
         run: python3 -u engine/tests/plugin_scope.py
+      - name: Verify expect and actual edits against clean JVM and Android builds
+        run: env -u CI python3 -u engine/tests/kmp_incremental.py
+      - name: Verify Metro application undo, redo and changed dependencies against clean APKs
+        run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/metro_edits.py --files 8 --rounds 1 --check-steps
 
   native-worker:
     name: Kotlin/Native compiler reuse and clean KLIB parity
