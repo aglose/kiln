@@ -147,6 +147,35 @@ jobs:
           "$cli" check
           "$cli" show :app --json > app.json
           python3 -c 'import json; assert json.load(open("app.json"))["kind"] == "androidApplication"'
+      - name: Exercise detached signing and reject changed checksums with a throwaway key
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/sign-test.XXXXXXXX")
+          export GNUPGHOME="$scratch/gnupg"
+          mkdir -m 700 "$GNUPGHOME"
+          trap 'gpgconf --kill gpg-agent || true; rm -rf "$scratch"' EXIT
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-generate-key \
+            'Kiln CI test <ci@example.invalid>' ed25519 sign 1d
+          gpg --batch --armor --export > "$scratch/test.asc"
+          bundle="$scratch/SHA256SUMS.txt"
+          archive="$RUNNER_TEMP/dist/$NAME.tar.gz"
+          python3 engine/tests/verify_archive.py --write-bundle "$bundle" "$archive"
+          gpg --batch --armor --detach-sign --output "$bundle.asc" "$bundle"
+          verify_test_signature() {
+            python3 engine/tests/verify_archive.py --bundle "$bundle" --dir "$1" \
+              --expect "$NAME.tar.gz" --sig "$bundle.asc" --sig-tool gpg --public-key "$scratch/test.asc"
+          }
+          verify_test_signature "$RUNNER_TEMP/dist"
+          # The substituted archive and its checksum agree. Only the signature should fail.
+          cp "$archive" "$scratch/"
+          printf x >> "$scratch/$NAME.tar.gz"
+          python3 engine/tests/verify_archive.py --write-bundle "$bundle" "$scratch/$NAME.tar.gz"
+          if verify_test_signature "$scratch" > "$scratch/rejected" 2>&1; then
+            echo "::error::A substituted archive and checksum passed signature verification"
+            exit 1
+          fi
+          grep -q 'GPG signature verification failed' "$scratch/rejected"
       - uses: actions/setup-java@v5
         if: runner.os == 'Linux'
         with: { distribution: temurin, java-version: 17 }
@@ -161,6 +190,7 @@ jobs:
             ${{ runner.temp }}/kiln-store/synthetics
             ${{ runner.temp }}/kiln-store/resources
           key: kiln-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-${{ hashFiles('engine/example/kiln.lock', 'engine/worker/src/**', 'engine/Cargo.lock') }}
+          restore-keys: kiln-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk17-
       - name: Build the example with the extracted CLI, offline on a cache hit
         if: runner.os == 'Linux'
         working-directory: engine/example
@@ -171,7 +201,20 @@ jobs:
           KILN_STRICT_IMPORT: '1'
         run: |
           flags=(--locked --once)
-          if [[ "$CACHE_HIT" == true ]]; then flags+=(--offline); fi
+          if [[ "$CACHE_HIT" == true ]]; then
+            flags+=(--offline)
+          elif [[ "$CACHE_HIT" == false ]]; then
+            # Only reuse content-addressed downloads across different toolchains.
+            rm -rf -- "$KILN_STORE"/{dex,synthetics,resources}
+            shopt -s nullglob
+            files=("$KILN_STORE"/files/*/*)
+            if (( ${#files[@]} )); then
+              for file in "${files[@]}"; do
+                dir=${file%/*}
+                printf '%s  %s\n' "${dir##*/}" "$file"
+              done | shasum -a 256 --check --quiet
+            fi
+          fi
           "$KILN_CLI" build "${flags[@]}"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify .kiln/debug/app/app-debug.apk
       - uses: actions/cache/save@v5

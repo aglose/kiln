@@ -160,12 +160,13 @@ androidLibrary {
 - `resValues` declares generated Android resources by type and name. A build type wins over a flavor, and the highest-priority flavor wins over the module default. Only the winning values are read. The importer checks them against Gradle's generation task. It reports unverified keys without printing their values.
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
+- [Compiler plugins](COMPILER_PLUGINS.md) take an ID, a Maven dependency or local JAR and ordered options. Kiln locks their JARs separately from the application class path.
 - The importer preserves non-default Kotlin module names with `kotlin { moduleName "root:name" }`. Kotlin and KSP both receive that name.
 - `buildConfig [BRANCH: { git :branch }, COMMIT: { git :revision, short 8 }]` reads Git at the project root on each build. Detached checkouts report `HEAD` for the branch. The revision uses Git's unique abbreviation with a minimum length of 4 to 40 characters. Omit `short` for the full commit ID. Missing Git or an unreadable HEAD stops generation. The importer recognizes direct Kotlin string mappings from simple Git value sources in the included `plugins` build and compares each value with Gradle.
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run` and `stop` exist. `why` is still planned. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run`, `publish`, `why` and `stop` exist. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
@@ -175,10 +176,11 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 | `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
 | `kiln device-test :app --device SERIAL` | Builds and installs both APKs, runs instrumentation and writes JUnit XML. Use `--assemble-only` instead of `--device SERIAL` to build without adb |
 | `kiln run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
-| `kiln why :core:data` | Why it was rebuilt, or why it was not: the changed name and who uses it |
+| [`kiln publish :core:data`](PUBLISHING.md) | Publish a JAR or AAR, POM and checksums to a local directory or an authenticated Maven repository |
+| [`kiln why :core:data`](WHY.md) | Explain which steps ran or were skipped in the last build and show Kotlin lookup evidence when available |
 | `kiln show :app` | Every value in effect and the line it comes from |
 | `kiln edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
-| `kiln check` | Builds with Gradle and Kiln and compares the two apps |
+| `kiln check` | Check build files. A full comparison of Gradle and Kiln outputs remains planned. |
 
 A step Kiln does not know is a small declared program: inputs, outputs, command, and one of a closed list of places where it attaches (generated sources, resources, manifest, classes, assets, a check of the APK).
 

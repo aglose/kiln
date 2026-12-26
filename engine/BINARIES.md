@@ -38,7 +38,7 @@ python3 engine/tests/verify_archive.py \
 
 ## CI downloads
 
-Open [Engine binaries](https://github.com/aglose/kiln/actions/workflows/engine-binaries.yml) and choose a successful run on `main` for a commit you trust. Download **kiln-linux-x64** or **kiln-macos-arm64** under **Artifacts**. Tag and `main` runs also upload a **kiln-\[vX.Y.Z-\]checksums** artifact containing the sorted `SHA256SUMS.txt` bundle (and any detached signatures produced when signing secrets are configured). The workflow requests 14 days of storage. Use **Run workflow** with the version field empty to rebuild an expired download. Pull request runs build Linux only and never require signing or Apple secrets.
+Open [Engine binaries](https://github.com/aglose/kiln/actions/workflows/engine-binaries.yml) and choose a successful run on `main` for a commit you trust. Download **kiln-linux-x64** or **kiln-macos-arm64** under **Artifacts**. Tag and `main` runs also upload a **kiln-\[vX.Y.Z-\]checksums** artifact containing the sorted `SHA256SUMS.txt` bundle (and any detached signatures produced when signing secrets are configured). The workflow requests 14 days of storage. Use **Run workflow** with the version field empty to rebuild an expired download. Pull request runs build Linux only and never require signing or Apple secrets. The Linux job signs a temporary checksum bundle with a disposable GPG key, verifies the download and checks that substituting both the archive and checksum fails signature verification. It discards this key and signature before upload.
 
 Unzip the download into an empty folder. In that folder, set `name` to the artifact you chose and run these commands together.
 

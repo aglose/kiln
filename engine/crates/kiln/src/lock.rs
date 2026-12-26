@@ -29,6 +29,13 @@ pub fn key(kind: &str, module: &str, variant: &str) -> String { format!("{kind} 
 /// The tools that read only the sources. Their lists are named after what the build files ask for, so that modules may differ.
 /// Nothing that builds uses them: a build neither gets their files nor changes with them.
 pub fn for_sources(tool: &str) -> bool { tool.starts_with("ktlint-") || tool.starts_with("detekt-") }
+/// Plugins are executable tools, separate from both the app dependencies and Kiln's worker compilation.
+pub const COMPILER_PLUGIN: &str = "compiler-plugin-";
+pub fn compiler_plugin(dep: &Library) -> String { format!("{COMPILER_PLUGIN}{}", short(&[dep.to_string()])) }
+pub fn local_plugin(m: &Module, id: &str) -> String {
+    key("plugin", m.owner().or_else(|| m.path.strip_suffix("@androidTest")).unwrap_or(&m.path), id)
+}
+
 fn names(l: &[Library]) -> Vec<String> { l.iter().map(Library::to_string).collect() }
 /// Rules for ktlint are written against its own classes, so both are one class path.
 pub fn ktlint(k: &Ktlint) -> String { if k.rule_sets.is_empty() { format!("ktlint-{}", k.version) } else { format!("ktlint-{}-{}", k.version, short(&names(&k.rule_sets))) } }
@@ -156,6 +163,26 @@ impl Lock {
         self.libraries.get(library).ok_or_else(|| format!("{FILE} uses {library} but does not list it"))?.iter().map(|e| store.find(library, e)).collect()
     }
 
+    /// Lock local plugin bytes, too. Their location is project-relative and may change between builds.
+    pub fn pin_plugins(&mut self, p: &Project) -> Result<(), String> {
+        for m in p.modules.iter().filter(|m| !m.is_synthetic()) {
+            for plugin in &m.features.compiler_plugins {
+                if let Some(jar) = &plugin.jar {
+                    let sum = crate::files::sha256(&p.root.join(&m.dir).join(jar))?;
+                    self.lists.insert(local_plugin(m, &plugin.id), vec![sum]);
+                }
+                if let Some(dep) = &plugin.dep {
+                    let name = compiler_plugin(dep);
+                    let files: Vec<_> = self.parts(&name).flat_map(|n| self.libraries.get(n).into_iter().flatten()).collect();
+                    if files.is_empty() || files.iter().any(|e| !e.file.ends_with(".jar")) {
+                        return Err(format!("{}: compiler plugin {dep} must resolve to JARs", m.path));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Adds the tools that this project needs.
     pub fn tools(&mut self, p: &Project, repos: &Repos, store: &Store) -> Result<(), String> {
         let mut v: Vec<(&str, String)> = versions(p.android_plugin).iter().filter(|x| x.0 != "{perf}" || p.modules.iter().any(|m| m.features.firebase_performance)).map(|(k, v)| (*k, v.to_string())).collect(); v.push(("{kotlin}", p.kotlin_version.clone())); v.extend(p.ksp_version.iter().map(|k| ("{ksp}", k.clone())));
@@ -225,6 +252,19 @@ impl Lock {
     /// Why the class paths may be wrong: the build files say something else than when it was made. None: they are right.
     pub fn stale(&self, p: &Project) -> Option<String> {
         let l = self.list("made for"); if l.is_empty() { return Some("it does not say what it was made for".into()); } if l[0] != whole(p) { return Some("the versions of the tools, the repositories or the rules for libraries changed".into()); }
+        for m in p.modules.iter().filter(|m| !m.is_synthetic()) {
+            for plugin in &m.features.compiler_plugins {
+                if let Some(jar) = &plugin.jar {
+                    let sum = match crate::files::sha256(&p.root.join(&m.dir).join(jar)) {
+                        Ok(sum) => sum,
+                        Err(e) => return Some(e),
+                    };
+                    if self.list(&local_plugin(m, &plugin.id)) != [sum] {
+                        return Some(format!("{}: compiler plugin {jar} changed", m.path));
+                    }
+                }
+            }
+        }
         // A build does not mind what there is for tests. For them, all modules with tests must be there.
         let tests = p.modules.iter().any(|m| m.tests.is_some()); if tests && !self.tests() { return Some("it has no libraries for tests yet".into()); }
         let present: HashSet<&str> = p.modules.iter().map(|m| m.path.as_str()).collect();
@@ -356,6 +396,9 @@ fn declared(m: &Module) -> String {
     if let Some(k) = &m.features.ktlint { l.push(ktlint(k)); }
     if let Some(d) = &m.features.detekt { l.push(detekt(d)); l.extend(detekt_plugins(d)); }
     let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc)));
+    for plugin in &f.compiler_plugins {
+        l.push(format!("compiler plugin {} {:?} {:?}", plugin.id, plugin.dep, plugin.jar));
+    }
     if f.data_binding.is_some() { l.push("dataBinding".into()); }
     short(&l)
 }

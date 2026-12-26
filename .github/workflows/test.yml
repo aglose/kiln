@@ -35,11 +35,35 @@ jobs:
       - name: Check cross-project Android task detection
         if: matrix.gradle == '9.9.4' && matrix.part == '--main'
         run: python3 engine/tests/import_work.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
-      - name: Compare Gradle and Kiln lint on an app and its Android library
+      - name: Compare Gradle and Kiln lint on an app, feature and libraries
         if: matrix.gradle == '9.9.4' && matrix.part == '--main'
         run: |
           cargo build --locked --manifest-path engine/Cargo.toml -p kiln
           PATH="$PWD/engine/target/debug:$PATH" python3 engine/tests/lint_compare.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
+
+  engine-integration:
+    name: Compiler plugins, rebuild explanations and Maven publishing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "$PWD/engine/target/debug" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
+      - name: Compare Gradle plugin inputs, class files and edited APKs
+        run: python3 -u engine/tests/compiler_plugins.py
+      - name: Compare KSP-generated Kotlin delegates after edit, undo and clean builds
+        run: env -u CI python3 -u engine/tests/ksp_edits.py --files 6 --custom
+      - name: Explain Kotlin lookup hits, skips and failed builds
+        run: python3 -u engine/tests/why.py
+      - name: Publish and consume JVM and Android libraries in a temporary repository
+        run: python3 -u engine/tests/library_publish.py
 
   engine:
     name: Engine

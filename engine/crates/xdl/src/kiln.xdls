@@ -322,6 +322,8 @@ trait Module {
   java: Int = 17
   /// How Kotlin is compiled.
   kotlin: Kotlin?
+  /// Additional Kotlin compiler plugins, in order. Only use trusted plugins. They run inside the compiler.
+  compilerPlugins: [CompilerPlugin]?
   /// Options for the code generators in `ksp` and `annotationProcessor`, such as `["room.incremental": "true"]`. Features set their own.
   processorOptions: [String: String]?
   /// What the code uses.
@@ -336,6 +338,18 @@ trait Module {
   lint: Lint?
   /// Coordinates for publishing this library to a local Maven repository (`kiln publish`).
   publishing: Publishing?
+}
+
+/// A Kotlin compiler plugin, from exactly one of `dep` and `jar`.
+record CompilerPlugin {
+  /// The plugin id used in Kotlin's `-P plugin:id:name=value`.
+  id: String
+  /// Maven coordinates of the compiler plugin itself, including the version.
+  dep: Notation?
+  /// A self-contained plugin JAR relative to this module.
+  jar: String?
+  /// In order, e.g. ["annotation=example.Open", "annotation=example.Service"].
+  options: [String]?
 }
 
 /// Maven coordinates used by `kiln publish`.

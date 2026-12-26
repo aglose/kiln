@@ -6,7 +6,21 @@ use crate::{
     shape,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, path::{Path, PathBuf}};
+
+/// A standalone `by` can introduce interface delegation. False positives
+/// (properties, comments or strings) cost one full module compile.
+pub fn may_delegate(output: &Path, sources: &[PathBuf]) -> Res<bool> {
+    for file in sources {
+        if file.starts_with(output) && file.extension().is_some_and(|ext| ext == "kt") {
+            let text = fs::read_to_string(file).map_err(err(file))?;
+            if text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|word| word == "by") {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct State {
@@ -166,6 +180,20 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_generated_kotlin_can_trigger_the_delegation_fallback() {
+        use crate::files;
+        let root = std::env::temp_dir().join(files::unique());
+        let output = root.join("ksp");
+        let generated = output.join("kotlin/Wrapper.kt");
+        let sources = [root.join("src/User.kt"), output.join("java/By.java"), generated.clone()];
+        files::write(&generated, b"class Nearby(val bytes: Int)").unwrap();
+        assert!(!may_delegate(&output, &sources).unwrap());
+        files::write(&generated, b"class Wrapper(x: Api) : Api\nby/* delegate */ x").unwrap();
+        assert!(may_delegate(&output, &sources).unwrap());
+        files::remove(&root).unwrap();
+    }
 
     #[test]
     fn every_provider_must_be_known() {

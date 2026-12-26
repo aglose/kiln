@@ -1,4 +1,4 @@
-//! Deterministic local Maven publishing (`kiln publish`) for JVM JARs and Android AARs.
+//! Deterministic Maven publishing (`kiln publish`) for JVM JARs and Android AARs.
 use crate::{
     alone, engine, files, load, locked_targets, moving, solve, with_referenced_fixtures,
     engine::Engine,
@@ -10,7 +10,12 @@ use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Instant,
+    time::{Duration, Instant},
+};
+use ureq::{
+    http::{HeaderValue, Uri},
+    tls::{RootCerts, TlsConfig},
+    Agent,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -39,7 +44,7 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
     let mut p = load(root)?;
     with_referenced_fixtures(&mut p);
 
-    let repo = resolve_repo(args.repo.as_deref())?;
+    let repo = resolve_repo(args.repo.as_deref(), how.offline)?;
     let target = choose_library(&p, args.module.as_deref())?;
     let m = p.module(&target).ok_or_else(|| format!("there is no module {target}"))?;
     let v = select_variant(&p, m, how.variant.as_deref())?;
@@ -88,17 +93,13 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
     let pom_sha256 = sha256_hex(pom_bytes);
     let pom_md5 = md5_hex(pom_bytes);
 
-    let dest_dir = repo.join(group.replace('.', "/")).join(&artifact).join(&version);
-    let base = format!("{artifact}-{version}");
-    let artifact_dest = dest_dir.join(format!("{base}.{packaging}"));
-    let pom_dest = dest_dir.join(format!("{base}.pom"));
-
-    files::write(&artifact_dest, &artifact_bytes)?;
-    files::write(&dest_dir.join(format!("{base}.{packaging}.sha256")), artifact_sha256.as_bytes())?;
-    files::write(&dest_dir.join(format!("{base}.{packaging}.md5")), artifact_md5.as_bytes())?;
-    files::write(&pom_dest, pom_bytes)?;
-    files::write(&dest_dir.join(format!("{base}.pom.sha256")), pom_sha256.as_bytes())?;
-    files::write(&dest_dir.join(format!("{base}.pom.md5")), pom_md5.as_bytes())?;
+    let base = format!("{}/{artifact}/{version}/{artifact}-{version}", group.replace('.', "/"));
+    let artifact_dest = repo.write(&format!("{base}.{packaging}"), &artifact_bytes)?;
+    repo.write(&format!("{base}.{packaging}.sha256"), artifact_sha256.as_bytes())?;
+    repo.write(&format!("{base}.{packaging}.md5"), artifact_md5.as_bytes())?;
+    let pom_dest = repo.write(&format!("{base}.pom"), pom_bytes)?;
+    repo.write(&format!("{base}.pom.sha256"), pom_sha256.as_bytes())?;
+    repo.write(&format!("{base}.pom.md5"), pom_md5.as_bytes())?;
 
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect();
     let secs = started.elapsed().as_secs_f32();
@@ -111,7 +112,7 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
             "artifact": artifact,
             "version": version,
             "packaging": packaging,
-            "repo": repo,
+            "repo": repo.location(),
             "file": artifact_dest,
             "pom": pom_dest,
             "sha256": artifact_sha256,
@@ -130,7 +131,7 @@ pub fn run(root: &Path, args: &PublishArgs, how: &How, held: &mut Option<Engine>
             for w in &built.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); }
         }
         out('o', &format!("published {group}:{artifact}:{version} ({packaging}), {} steps ran of {}, {secs:.2} s\n{}\n{}",
-            built.ran.len(), built.planned, artifact_dest.display(), pom_dest.display()));
+            built.ran.len(), built.planned, artifact_dest, pom_dest));
     }
     Ok(())
 }
@@ -176,6 +177,7 @@ pub(crate) fn default_artifact(p: &Project, m: &Module) -> String {
 
 fn validate_coord(kind: &str, val: &str) -> Result<(), String> {
     let bad = val.is_empty()
+        || val == "."
         || val.contains("..")
         || val.contains(['/', '\\', ':', '\0'])
         || val.chars().any(|c| c.is_whitespace())
@@ -207,29 +209,134 @@ fn resolve_coordinates(p: &Project, m: &Module, args: &PublishArgs) -> Result<(S
     Ok((group, artifact, version))
 }
 
-fn resolve_repo(raw: Option<&str>) -> Result<PathBuf, String> {
-    match raw {
-        None => {
-            let home = std::env::var_os("HOME").filter(|v| !v.is_empty())
-                .ok_or("cannot locate default local Maven repository (~/.m2/repository): HOME is not set; pass --repo <dir>")?;
-            Ok(PathBuf::from(home).join(".m2/repository"))
+enum Repository {
+    Local(PathBuf),
+    Remote { url: String, agent: Agent, auth: HeaderValue },
+}
+
+impl Repository {
+    fn location(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Local(dir) => dir.to_string_lossy(),
+            Self::Remote { url, .. } => url.as_str().into(),
         }
-        Some(r) => {
-            if let Some((scheme, rest)) = r.split_once("://") {
-                if scheme != "file" {
-                    return Err(format!("kiln publish writes only to a local Maven directory; remote repository \"{r}\" is not supported"));
+    }
+
+    fn write(&self, relative: &str, bytes: &[u8]) -> Result<String, String> {
+        match self {
+            Self::Local(dir) => {
+                let dest = dir.join(relative);
+                files::write(&dest, bytes)?;
+                Ok(dest.display().to_string())
+            }
+            Self::Remote { url, agent, auth } => {
+                let dest = format!("{url}/{relative}");
+                let response = agent.put(&dest)
+                    .header("Authorization", auth.clone())
+                    .header("Content-Type", "application/octet-stream")
+                    .send(bytes)
+                    .map_err(|e| {
+                        // A server can reflect a secret in a response or a redirect.
+                        let reason = match e {
+                            ureq::Error::Timeout(_) => "request timed out",
+                            ureq::Error::HostNotFound => "repository host not found",
+                            ureq::Error::Tls(_) | ureq::Error::Rustls(_) => "TLS verification or connection failed",
+                            _ => "request failed",
+                        };
+                        format!("Maven PUT {relative}: {reason}")
+                    })?;
+                let status = response.status();
+                if !status.is_success() {
+                    let hint = if status.is_redirection() { " (redirects are not followed)" } else { "" };
+                    return Err(format!("Maven PUT {relative}: HTTP {}{hint}", status.as_u16()));
                 }
-                if rest.is_empty() {
-                    return Err("--repo needs a directory path".into());
-                }
-                Ok(PathBuf::from(rest))
-            } else if r.is_empty() {
-                Err("--repo needs a directory path".into())
-            } else {
-                Ok(PathBuf::from(r))
+                Ok(dest)
             }
         }
     }
+}
+
+fn authorization() -> Result<HeaderValue, String> {
+    let read = |name| match std::env::var(name) {
+        Ok(value) if !value.is_empty() && !value.chars().any(char::is_control) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        _ => Err(format!("{name} must be non-empty, single-line UTF-8")),
+    };
+    let value = match (read("KILN_PUBLISH_USER")?, read("KILN_PUBLISH_PASSWORD")?, read("KILN_PUBLISH_TOKEN")?) {
+        (Some(user), Some(password), None) if !user.contains(':') => {
+            format!("Basic {}", kiln_resolve::net::base64(format!("{user}:{password}").as_bytes()))
+        }
+        (Some(user), _, _) if user.contains(':') => return Err("KILN_PUBLISH_USER cannot contain ':'".into()),
+        (None, None, Some(token)) if token.bytes().all(|b| b.is_ascii_graphic()) => format!("Bearer {token}"),
+        (None, None, Some(_)) => return Err("KILN_PUBLISH_TOKEN must be ASCII without whitespace".into()),
+        _ => return Err("for a remote Maven repository set either KILN_PUBLISH_USER and KILN_PUBLISH_PASSWORD or KILN_PUBLISH_TOKEN".into()),
+    };
+    let mut auth = HeaderValue::from_str(&value).map_err(|_| "invalid Maven credentials")?;
+    auth.set_sensitive(true);
+    Ok(auth)
+}
+
+pub fn is_remote(raw: &str) -> bool {
+    !raw.starts_with("file://") && (raw.contains("://") || raw.starts_with("http:") || raw.starts_with("https:"))
+}
+
+fn remote_url(raw: &str) -> Result<String, String> {
+    // Never quote the input in errors, even when an attempted login made it invalid.
+    let invalid = "invalid Maven repository URL; use HTTPS without credentials, query or fragment";
+    if raw.contains(['@', '?', '#', '\\']) || raw.chars().any(char::is_control) {
+        return Err(invalid.into());
+    }
+    let uri: Uri = raw.parse().map_err(|_| invalid)?;
+    let authority = uri.authority().ok_or(invalid)?;
+    let host = authority.host();
+    if host.is_empty() || (authority.as_str() != host && authority.port_u16().is_none()) {
+        return Err(invalid.into());
+    }
+    let url = raw.trim_end_matches('/');
+    if url.starts_with("http://") {
+        // Pin localhost to loopback even if the system resolver has been reconfigured.
+        if host.eq_ignore_ascii_case("localhost") {
+            return Ok(url.replacen(host, "127.0.0.1", 1));
+        }
+        if !host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()) && host != "[::1]" {
+            return Err("remote Maven publishing requires HTTPS except on loopback".into());
+        }
+    } else if !url.starts_with("https://") {
+        return Err(invalid.into());
+    }
+    Ok(url.to_string())
+}
+
+fn resolve_repo(raw: Option<&str>, offline: bool) -> Result<Repository, String> {
+    let Some(raw) = raw else {
+        let home = std::env::var_os("HOME").filter(|v| !v.is_empty())
+            .ok_or("cannot locate default local Maven repository (~/.m2/repository): HOME is not set; pass --repo <dir>")?;
+        return Ok(Repository::Local(PathBuf::from(home).join(".m2/repository")));
+    };
+    if !is_remote(raw) {
+        let dir = raw.strip_prefix("file://").unwrap_or(raw);
+        if raw.starts_with("file://") && dir.split('/').next().unwrap_or("").contains('@') {
+            return Err("file repository URLs must not contain credentials".into());
+        }
+        if dir.is_empty() { return Err("--repo needs a directory path".into()); }
+        return Ok(Repository::Local(dir.into()));
+    }
+    if offline { return Err("cannot publish to a remote Maven repository with --offline".into()); }
+    let url = remote_url(raw)?;
+    let auth = authorization()?;
+    let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
+    let mut config = Agent::config_builder()
+        .tls_config(tls)
+        .max_redirects(0).max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .user_agent("kiln");
+    if url.starts_with("http://") {
+        // A proxy would take the cleartext loopback exception off this machine.
+        config = config.proxy(None);
+    }
+    Ok(Repository::Remote { url, agent: config.build().into(), auth })
 }
 
 fn collect_pom_deps(e: &Engine, m: &Module) -> Result<Vec<PomDep>, String> {
@@ -453,12 +560,27 @@ mod tests {
     }
 
     #[test]
-    fn repo_rejects_remote_urls_and_accepts_local_paths() {
-        assert_eq!(resolve_repo(Some("/tmp/m2")).unwrap(), PathBuf::from("/tmp/m2"));
-        assert_eq!(resolve_repo(Some("file:///tmp/m2")).unwrap(), PathBuf::from("/tmp/m2"));
-        assert!(resolve_repo(Some("https://repo.example/m2")).unwrap_err().contains("remote repository"));
-        assert!(resolve_repo(Some("http://repo.example/m2")).unwrap_err().contains("remote repository"));
-        assert!(resolve_repo(Some("")).is_err());
+    fn repository_locations() {
+        for path in ["/tmp/m2", "file:///tmp/m2"] {
+            assert_eq!(resolve_repo(Some(path), true).unwrap().location(), "/tmp/m2");
+        }
+        assert!(resolve_repo(Some(""), false).is_err());
+        assert!(resolve_repo(Some("file://user:secret@server/repo"), false).is_err());
+        assert!(resolve_repo(Some("https:/repo.example/m2"), false).is_err());
+        assert!(resolve_repo(Some("https://repo.example/m2"), true).is_err());
+        assert_eq!(remote_url("https://repo.example/m2/").unwrap(), "https://repo.example/m2");
+        assert_eq!(remote_url("http://localhost:1234").unwrap(), "http://127.0.0.1:1234");
+        assert!(remote_url("http://127.0.0.2").is_ok());
+        assert!(remote_url("http://[::1]:8000/m2").is_ok());
+        for url in [
+            "ftp://repo.example", "http://repo.example", "HTTP://repo.example", "http://127.0.0.1.example",
+            "http://localhost.example", "http://[::2]", "http://localhost:99999",
+            "https:///m2", "https://repo.example:bad", "https://user:secret@repo.example",
+            "https://repo.example/m2?secret", "https://repo.example/m2#secret",
+            "http://localhost@repo.example", "http://localhost\\@repo.example",
+        ] {
+            assert!(!remote_url(url).unwrap_err().contains("secret"), "{url}");
+        }
     }
 
     #[test]

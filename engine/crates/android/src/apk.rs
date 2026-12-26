@@ -4,7 +4,7 @@
 
 use crate::error::{At, Error, Result};
 use crate::sign::{Alg, Signer, CHUNK};
-use crate::zip::{end_record, Archive, Head, Stamp, DEFLATED, STORED};
+use crate::zip::{classic_end_record, Archive, Head, Stamp, DEFLATED, STORED};
 use crate::{par_map, temp_beside, write_atomic};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -251,9 +251,20 @@ fn rank(name: &str) -> (u8, u32) {
     (first, 0)
 }
 
+// Android rejects a ZIP64 locator when verifying the APK Signing Block.
+// Unsigned APKs must remain signable by external tools too.
+const NO_ZIP64: &str = "Android APK signing does not support ZIP64";
+
+fn check_apk_size(name: &str, size: u64) -> Result<()> {
+    if size >= u32::MAX as u64 {
+        return Err(Error::new(format!("{name} needs ZIP64 ({size} bytes), but {NO_ZIP64}")));
+    }
+    Ok(())
+}
+
 fn check_names(out: &Path, entries: &[Entry]) -> Result<()> {
     if entries.len() > 65534 {
-        return Err(Error::at(out, format!("the app has {} files; an APK can hold 65534", entries.len())));
+        return Err(Error::at(out, format!("the app has {} files (maximum 65534), but {NO_ZIP64}", entries.len())));
     }
     let mut seen: HashMap<&str, &Entry> = HashMap::with_capacity(entries.len());
     for e in entries {
@@ -276,12 +287,20 @@ fn key(e: &Entry, level: u32, started: i128) -> Result<String> {
         (s.ctime_ns.max(s.mtime_ns) < started - TICK).then(|| format!("{} {} {} {} {}", s.len, s.mtime_ns, s.ctime_ns, s.ino, p.display()))
     };
     let what = match &e.source {
-        Source::Bytes(b) => Some(Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect()),
+        Source::Bytes(b) => {
+            check_apk_size(&e.name, b.len() as u64)?;
+            Some(Sha256::digest(b).iter().map(|b| format!("{b:02x}")).collect())
+        }
         Source::File(p) => {
             let f = File::open(p).at(p)?;
-            stamp(p, &Stamp::of(&f).at(p)?)
+            let metadata = Stamp::of(&f).at(p)?;
+            check_apk_size(&e.name, metadata.len)?;
+            stamp(p, &metadata)
         }
-        Source::Zip(a, i) => stamp(&a.path, &a.stamp).map(|s| format!("{}!{s}", a.entries[*i].name)),
+        Source::Zip(a, i) => {
+            check_apk_size(&e.name, a.entries[*i].size)?;
+            stamp(&a.path, &a.stamp).map(|s| format!("{}!{s}", a.entries[*i].name))
+        }
     };
     let how = if e.stored { "stored".to_string() } else if deflate_java(e, level) { format!("deflate {level}") } else { format!("level {level}") };
     Ok(what.map(|w| format!("{how} {w}")).unwrap_or_default())
@@ -386,8 +405,8 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
             s.spawn(|| packer.work());
         }
         for (i, e) in entries.iter().enumerate().skip(unmoved) {
-            if out.pos > u32::MAX as u64 {
-                return Err(Error::at(out.path, "the APK would be larger than 4 GB"));
+            if out.pos >= u32::MAX as u64 {
+                return Err(Error::at(out.path, NO_ZIP64));
             }
             if let Some(old) = reusable(i) {
                 let last = last.unwrap();
@@ -420,8 +439,8 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
         }
         Ok(())
     })?;
-    if out.pos > u32::MAX as u64 {
-        return Err(Error::at(temp, "the APK would be larger than 4 GB"));
+    if out.pos >= u32::MAX as u64 {
+        return Err(Error::at(temp, NO_ZIP64));
     }
     out.flush()?;
     let chunks = finish(&mut out, &olds, last.map_or(&[][..], |l| &l.chunks[..l.chunks.len().min((same_until / CHUNK) as usize)]), o)?;
@@ -432,12 +451,10 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
 /// Writes the header with the padding that puts the content at the right place, then the content.
 #[allow(clippy::too_many_arguments)]
 fn place(out: &mut Out, e: &Entry, key: &str, method: u16, crc: u32, packed: u64, size: u64, content: impl FnOnce(&mut Out) -> Result<()>) -> Result<Old> {
-    if size >= u32::MAX as u64 || packed >= u32::MAX as u64 {
-        return Err(Error::at(out.path, format!("{} is larger than 4 GB, which an APK cannot hold", e.name)));
-    }
+    check_apk_size(&e.name, size.max(packed))?;
     let start = out.pos;
     let extra = padding(start + 30 + e.name.len() as u64, if method == STORED { alignment(&e.name) } else { 1 });
-    out.put(&Head { name: &e.name, method, crc, packed: packed as u32, size: size as u32 }.local(&extra))?;
+    out.put(&Head { name: &e.name, method, crc, packed, size }.local(&extra))?;
     let data = out.pos;
     content(out)?;
     Ok(Old { name: e.name.clone(), key: key.into(), start, data, method, crc, packed: packed as u32, size: size as u32 })
@@ -492,14 +509,18 @@ fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result
     let entries_end = out.pos;
     let mut cd = Vec::with_capacity(olds.len() * 100);
     for e in olds {
-        Head { name: &e.name, method: e.method, crc: e.crc, packed: e.packed, size: e.size }.central(e.start as u32, &mut cd);
+        Head { name: &e.name, method: e.method, crc: e.crc, packed: e.packed.into(), size: e.size.into() }.central(e.start, &mut cd);
     }
-    let Some(signer) = o.signer else {
-        if entries_end + cd.len() as u64 > u32::MAX as u64 {
-            return Err(Error::at(out.path, "the APK would be larger than 4 GB"));
+    let end_record = |at: u64| {
+        if at >= u32::MAX as u64 || cd.len() >= u32::MAX as usize || at + cd.len() as u64 > u32::MAX as u64 {
+            return Err(Error::at(out.path, NO_ZIP64));
         }
+        Ok(classic_end_record(olds.len() as u16, cd.len() as u32, at as u32))
+    };
+    let unsigned_end = end_record(entries_end)?;
+    let Some(signer) = o.signer else {
         out.put(&cd)?;
-        out.put(&end_record(olds.len() as u16, cd.len() as u32, entries_end as u32))?;
+        out.put(&unsigned_end)?;
         out.flush()?;
         return Ok(vec![]);
     };
@@ -517,15 +538,13 @@ fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result
     let keep = digests[..full].to_vec();
     digests.extend(alg.chunks(&cd));
     // For the digest, the end record points at the signing block, as if it were not there.
-    digests.extend(alg.chunks(&end_record(olds.len() as u16, cd.len() as u32, entries_end as u32)));
+    digests.extend(alg.chunks(&unsigned_end));
     let block = signer.block(&alg.top(&digests))?;
     let cd_at = entries_end + block.len() as u64;
-    if cd_at + cd.len() as u64 > u32::MAX as u64 {
-        return Err(Error::at(path, "the APK would be larger than 4 GB"));
-    }
+    let signed_end = end_record(cd_at)?;
     out.put(&block)?;
     out.put(&cd)?;
-    out.put(&end_record(olds.len() as u16, cd.len() as u32, cd_at as u32))?;
+    out.put(&signed_end)?;
     out.flush()?;
     Ok(keep)
 }
@@ -583,6 +602,7 @@ impl<'a> Packer<'a> {
                 }
                 Source::Zip(a, z) => (a.entries[*z].size, None),
             };
+            check_apk_size(&entries[i].name, size)?;
             let first = tasks.len();
             // An entry of another zip file is read as a whole; there it was not worth packing, so it is rare.
             let piece = if level > 9 || matches!(entries[i].source, Source::Zip(..)) { size.max(1) } else { PIECE as u64 };

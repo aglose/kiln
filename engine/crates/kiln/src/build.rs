@@ -7,6 +7,10 @@ pub type Do<'a> = Box<dyn Fn() -> Res + Sync + 'a>;
 #[derive(Default)]
 pub struct Plan<'a> { pub steps: Vec<Step>, pub run: Vec<Do<'a>>, at: HashMap<String, usize> }
 impl<'a> Plan<'a> {
+    fn modules(&self) -> BTreeSet<String> {
+        self.steps.iter().filter(|s| s.name.starts_with(':')).filter_map(|s| s.name.split_once(' '))
+            .map(|(module, _)| module).collect::<BTreeSet<_>>().into_iter().map(String::from).collect()
+    }
     pub fn add(&mut self, e: &Engine, name: String, after: impl IntoIterator<Item = String>, guess: f32, memory: u32, run: impl Fn() -> Res + Sync + 'a) {
         // A step that is not in the plan has nothing to wait for, for example the resources of a module without Android.
         let after = after.into_iter().filter_map(|a| self.at.get(&a).copied()).collect(); let cost = e.took(&name).unwrap_or(guess); self.at.insert(name.clone(), self.steps.len()); self.steps.push(Step { name, after, cost, memory }); self.run.push(Box::new(run));
@@ -14,12 +18,12 @@ impl<'a> Plan<'a> {
 }
 /// What a build did.
 pub struct Built { /// The APK or the bundle.
-    pub file: PathBuf, pub planned: usize, /// In the order they started; only those that worked.
+    pub file: PathBuf, pub modules: BTreeSet<String>, pub planned: usize, /// In the order they started; only those that worked.
     pub ran: Vec<Worked> }
 /// What a library build did (one or more JVM JARs / Android AARs).
 pub struct LibraryBuilt {
     pub artifacts: Vec<(String, &'static str, PathBuf)>,
-    pub planned: usize,
+    pub modules: BTreeSet<String>, pub planned: usize,
     pub ran: Vec<Worked>,
 }
 pub struct Worked { pub step: String, pub start: f32, pub took: f32, pub why: String }
@@ -151,7 +155,7 @@ impl Engine {
             let kind = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
             (m.path.clone(), kind, self.library_product(m))
         }).collect();
-        Ok(LibraryBuilt { artifacts, planned: p.steps.len(), ran })
+        Ok(LibraryBuilt { artifacts, modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })
     }
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?;
@@ -209,6 +213,6 @@ impl Engine {
         let limits = Limits { at_once: self.threads, memory: 2600 }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
         let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step)?.clone(), step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
-        Ok(Built { file: self.product(app, bundle), planned: p.steps.len(), ran })
+        Ok(Built { file: self.product(app, bundle), modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })
     }
 }

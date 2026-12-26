@@ -343,6 +343,24 @@ impl Engine {
 
     pub fn own(&self, m: &Module, parts: &[&str]) -> Res<Vec<std::sync::Arc<crate::engine::Classes>>> { parts.iter().filter_map(|p| self.ver(&format!("{} {p}", m.path))).map(|v| self.classes(&v)).collect() }
 
+    /// The worker reuses loaders by class path. Give a local JAR an immutable path
+    /// so replacing a plugin in place cannot leave old code in a warm worker.
+    fn local_plugin_jar(&self, m: &Module, id: &str, jar: &str) -> Res<PathBuf> {
+        let key = crate::lock::local_plugin(m, id);
+        let [sum] = self.lock.list(&key) else { return Err(format!("kiln.lock has no checksum for {key}")) };
+        let source = self.p.root.join(&m.dir).join(jar);
+        self.hashes.of(&source)?;
+        let dir = self.shared("compiler-plugins", sum, |dir| {
+            let file = dir.join("plugin.jar");
+            fs::copy(&source, &file).map_err(err(&source))?;
+            if crate::files::sha256(&file)? != *sum { return Err(format!("{} changed during the build", source.display())); }
+            Ok(())
+        })?;
+        let file = dir.join("plugin.jar");
+        if crate::files::sha256(&file)? != *sum { return Err(format!("{} differs from kiln.lock", file.display())); }
+        Ok(file)
+    }
+
     /// Both the stub and ordinary compilation need the same language, friends and plugins.
     fn kotlin_args(&self, m: &Module, at: &Path, step: &str) -> Res<(Msg, String)> {
         let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
@@ -365,9 +383,28 @@ impl Engine {
             for (g, n) in [(&x.metrics, "metricsDestination"), (&x.reports, "reportsDestination")] { if self.p.outside.switch(g)? { po.push(format!("{p}{n}={}", at.join("compose").display())); } } }
         if m.features.kotlin_serialization { own.extend(plugins("serialization")?); } if m.features.parcelize { own.extend(plugins("parcelize")?); }
         if let Some(x) = &m.features.metro { own.extend(plugins("metro")?); po.extend(x.told().map(|(k, v)| format!("{}:{k}={v}", Metro::PLUGIN))); a.extend(Metro::order()); }
-        // One toolchain for all: the compiler gets its plugins from the same loader, and each module only turns on its own.
+        let mut sums = vec![];
+        for plugin in &m.features.compiler_plugins {
+            if let Some(dep) = &plugin.dep {
+                let tool = crate::lock::compiler_plugin(dep);
+                sums.push(self.tool_sum(&tool));
+                let files = self.tool(&tool)?;
+                let entries = self.lock.parts(&tool).flat_map(|name| &self.lock.libraries[name]);
+                for (f, entry) in files.iter().zip(entries) {
+                    if crate::files::sha256(f)? != entry.sum { return Err(format!("{} differs from kiln.lock", f.display())); }
+                    let path = s(f);
+                    if !own.contains(&path) { own.push(path); }
+                }
+            }
+            if let Some(jar) = &plugin.jar {
+                let f = s(&self.local_plugin_jar(m, &plugin.id, jar)?);
+                if !own.contains(&f) { own.push(f); }
+            }
+            po.extend(plugin.options.iter().map(|option| format!("{}:{option}", plugin.id)));
+        }
+        // Only enable this module's plugins, with options in declaration order.
         q.0.retain(|x| x.0 != "plugin"); let stab: Vec<String> = m.features.compose.iter().flat_map(|c| &c.stability_files).map(|f| self.content(&self.p.root.join(f))).collect::<Res<_>>()?;
-        let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).cloned().chain([self.tool_sum("kotlin")]));
+        let key = hash(a.iter().chain(&own).chain(&po).chain(&stab).chain(&sums).cloned().chain([self.tool_sum("kotlin")]));
         q = q.with("step", step);
         for (key, values) in [("plugin", own), ("plugin-option", po), ("arg", a)] {
             q = q.all(key, values.iter().map(String::as_str));
@@ -446,15 +483,48 @@ impl Engine {
         let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin")?;
         let key = hash([compiler, c.key.clone()]);
         let mut r = Rec { key, files, saw: c.saw, ..Default::default() }; let busy = at.join("compiling"); let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        // A third-party plugin can inspect other sources or class bodies without
+        // reporting a lookup to Kotlin. Reuse only an entirely unchanged compile.
+        let mut reason = None;
+        let old = old.filter(|o| {
+            if m.features.compiler_plugins.is_empty() || (o.files == r.files && o.saw == r.saw) { return true; }
+            reason = Some(format!("{}, full compilation for compiler plugins", self.why(Some(o), &r)));
+            false
+        });
         let (mut modified, mut removed) = (vec![], vec![]);
         if let Some(o) = &old {
             modified = r.files.iter().filter(|(p, h)| o.files.get(*p) != Some(*h)).map(|x| x.0.clone()).collect(); removed = o.files.keys().filter(|p| !r.files.contains_key(*p)).cloned().collect();
             if modified.is_empty() && removed.is_empty() {
                 if o.saw == r.saw { return Ok(()); }
                 let d = self.changed_names(&o.saw, &r.saw, &self.kotlin_tools()?)?; let ns = d.get().unwrap().as_ref().map_err(String::clone)?;
-                if !self.names(&m.path).any(ns) { r.compiled = o.compiled.clone(); self.done(&step, r); return Ok(()); }
+                let names = self.names(&m.path);
+                let evidence = crate::why::kotlin(o, &r, &names, ns);
+                if !names.any(ns) {
+                    self.skipped.lock().unwrap().insert(step.clone(), evidence);
+                    r.compiled = o.compiled.clone(); self.done(&step, r); return Ok(());
+                }
+                reason = Some(evidence);
             }
-        } else { self.forget(&step)?; for d in ["kotlin", "ic", "names"] { remove(&at.join(d))?; } }
+        }
+        // Kotlin can emit delegated methods in a different order when the
+        // interface comes from a previous class file instead of source. In
+        // DuckDuckGo this changes 16 KSP wrappers after an unrelated edit.
+        // Keep no-op and lookup skips above. Once a compile is necessary,
+        // compile the whole module if a generated file could use delegation.
+        // Restoring a verified whole result never mixes source and binary
+        // declarations. Keep it eligible even if partial compilation is unsafe.
+        let can_restore = old.is_some();
+        let old = match old {
+            Some(o) if ksp::may_delegate(&at.join("ksp"), &src)? => {
+                let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
+                reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
+                modified.clear();
+                removed.clear();
+                None
+            }
+            other => other,
+        };
+        if old.is_none() { self.forget(&step)?; for d in ["kotlin", "ic", "names"] { remove(&at.join(d))?; } }
         // Only an actual compile needs the ordered snapshots. Avoid rebuilding
         // paths for every pair of jars and project outputs on a large class path.
         let mut project = BTreeMap::new();
@@ -468,7 +538,7 @@ impl Engine {
             });
         }
         self.begin(&step)?;
-        let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); let same = old.as_ref().is_some_and(|o| o.compiled == r.compiled);
+        let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now(); let same = old.as_ref().is_some_and(|o| o.compiled == r.compiled);
         for (k, l) in [("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
         q = q.with("out", s(&out)).with("ic", s(&at.join("ic"))).with("root", s(&self.p.root)).with("module-out", s(&at)).with("names", s(&at.join("names"))).with("changes", if old.is_some() { "known" } else { "unknown" }).with("libs-same", same.to_string());
@@ -476,13 +546,13 @@ impl Engine {
         // arguments and Compose reports can read or write files outside this step.
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && m.path == self.app && m.kind == ModuleKind::AndroidApplication
-            && m.features.metro.is_some() && m.kotlin.arguments.is_empty()
+            && m.features.metro.is_some() && m.kotlin.arguments.is_empty() && m.features.compiler_plugins.is_empty()
             && !q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
         let key = remember.then(|| crate::kotlin_history::key(&r, &q));
         // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
         fs::create_dir_all(&at).map_err(err(&at))?;
         fs::write(&busy, b"").map_err(err(&busy))?;
-        let restored = if let Some(key) = key.as_ref().filter(|_| old.is_some()) {
+        let restored = if let Some(key) = key.as_ref().filter(|_| can_restore) {
             self.kotlin_history.lock().unwrap().restore(&at, key)?
         } else { false };
         if restored {
@@ -521,15 +591,21 @@ impl Engine {
             }
         }
         a.extend(binding.args); let mut r = Rec { key: hash(a.iter().cloned().chain(apt_sums).chain(binding.key).chain([c.key.clone()])), files: self.hashed(&src, |f| self.content(f))?, saw: c.saw.clone(), ..Default::default() };
+        let mut reason = None;
         let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && o.files == r.files && out.is_dir() && !binding.gone && (apt.is_empty() || apt_gen.is_dir())) {
             if old.saw == r.saw { return Ok(()); }
             if apt.is_empty() {
                 let cs = self.changed_classes(&old.saw, &r.saw)?; let mut go = !hand.is_empty() && !cs.is_empty();
                 if !go && !cs.is_empty() { let (seen, own) = (r.saw.iter().map(|x| self.classes(&x.1)).collect::<Res<Vec<_>>>()?, self.own(m, &["javac"])?); let walk = reach::Classes::new(seen.iter().chain(&own).flat_map(|c| c.iter().map(|(n, c)| (n.as_str(), c.declared.as_slice())))); go = walk.reach(own.iter().flat_map(|c| c.values()).flat_map(|c| &c.mentioned).map(String::as_str), &cs); }
-                if !go { r.gives = old.gives; self.done(&step, r); return Ok(()); }
+                if !go {
+                    let why = if cs.is_empty() { "no dependency class ABI changed" } else { "no changed class was reachable from the compiled Java sources" };
+                    self.skipped.lock().unwrap().insert(step.clone(), why.into());
+                    r.gives = old.gives; self.done(&step, r); return Ok(());
+                }
+                reason = Some(format!("{}, {} changed class signatures", self.why(Some(&old), &r), cs.len()));
             }
         }
-        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?; self.before_binding(m)?;
+        let why = reason.unwrap_or_else(|| self.why(last.as_ref().filter(|o| o.key == r.key), &r)); let t = Instant::now(); self.forget(&step)?; remove(&out)?; remove(&apt_gen)?; self.before_binding(m)?;
         let mut q = Msg::step("javac").all("arg", a.iter().map(String::as_str)).with("out", s(&out));
         if !apt.is_empty() {
             q = q.with("gen", s(&apt_gen));

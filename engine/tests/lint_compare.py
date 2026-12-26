@@ -1,4 +1,4 @@
-"""Compare Gradle lintDebug with Kiln SDK lint on the same app and library."""
+"""Compare Gradle lintDebug with Kiln SDK lint on an app, dynamic feature and libraries."""
 import argparse
 from collections import Counter
 import json
@@ -17,7 +17,7 @@ def fixture(root):
     write(root / "settings.gradle", """\
 dependencyResolutionManagement { repositories { google(); mavenCentral() } }
 rootProject.name = "comparison"
-include ":app", ":shared", ":legacy"
+include ":app", ":shared", ":legacy", ":maps", ":tiles"
 """)
     write(root / "build.gradle", """\
 buildscript {
@@ -38,6 +38,7 @@ plugins { id "com.android.application" }
 android {
     namespace "kiln.parity.app"
     compileSdk 36
+    dynamicFeatures = [":maps"]
     defaultConfig {
         minSdk 24
         targetSdk 36
@@ -59,6 +60,7 @@ dependencies {
 androidApplication {
   namespace "kiln.parity.app"
   applicationId "kiln.parity.app"
+  dynamicFeatures [:projects.maps]
   targetSdk 36
   versionCode 1
   versionName "1"
@@ -103,10 +105,71 @@ androidLibrary {
   dependencies { implementation [:projects.shared] }
 }
 """)
+    write(root / "maps/build.gradle", """\
+plugins { id "com.android.dynamic-feature" }
+android {
+    namespace "kiln.parity.maps"
+    compileSdk 36
+    defaultConfig { minSdk 24 }
+}
+dependencies {
+    implementation project(":app")
+    implementation project(":tiles")
+    implementation project(":shared")
+}
+""")
+    write(root / "maps/kiln.xdl", """\
+dynamicFeature {
+  namespace "kiln.parity.maps"
+  dependencies { implementation [:projects.app, :projects.tiles, :projects.shared] }
+}
+""")
+    write(root / "tiles/build.gradle", """\
+plugins { id "com.android.library" }
+android {
+    namespace "kiln.parity.tiles"
+    compileSdk 36
+    defaultConfig { minSdk 24 }
+    lint { xmlReport = true; htmlReport = false }
+}
+""")
+    write(root / "tiles/kiln.xdl", 'androidLibrary { namespace "kiln.parity.tiles" }\n')
+    write(root / "tiles/src/main/AndroidManifest.xml", "<manifest/>")
+    write(root / "maps/src/main/AndroidManifest.xml", """\
+<manifest xmlns:dist="http://schemas.android.com/apk/distribution">
+    <dist:module dist:instant="false" dist:title="@string/maps_title">
+        <dist:delivery><dist:on-demand/></dist:delivery>
+        <dist:fusing dist:include="true"/>
+    </dist:module>
+    <application/>
+</manifest>
+""")
+    write(root / "app/src/main/res/values/strings.xml",
+          '<resources><string name="maps_title">Maps</string></resources>')
+    # Only the feature reads these layouts. Its own unused layout must still be reported.
+    write(root / "app/src/main/res/layout/map_frame.xml", """\
+<View xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent" />
+""")
+    write(root / "tiles/src/main/res/layout/map_tile.xml", """\
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:text="Map tile" />
+""")
+    write(root / "maps/src/main/java/kiln/parity/maps/MapView.java", """\
+package kiln.parity.maps;
+public class MapView {
+    void inspect() { kiln.parity.shared.Api.answer(); }
+    int layout() { return kiln.parity.app.R.layout.map_frame; }
+    int tile() { return kiln.parity.tiles.R.layout.map_tile; }
+}
+""")
     write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
     write(root / "shared/src/main/AndroidManifest.xml", "<manifest/>")
     write(root / "legacy/src/main/AndroidManifest.xml", "<manifest/>")
-    for module in ("app", "shared", "legacy"):
+    for module in ("app", "shared", "legacy", "maps"):
         write(root / f"{module}/src/main/res/layout/{module}_title.xml", """\
 <TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="wrap_content"
@@ -173,8 +236,10 @@ def findings(root, module, report, *, gradle=False):
 def compare(gradle, kiln, required, *, label="combined"):
     for finding in sorted((gradle & kiln).elements()):
         print(f"Both ({label}): {finding}")
+    used = ("res/layout/consumed.xml:", "res/layout/map_frame.xml:", "res/layout/map_tile.xml:",
+            "app/src/main/res/values/strings.xml:")
     differences = [f"Used resource marked unused ({label}): {key}" for key in gradle | kiln
-                   if "res/layout/consumed.xml:" in key and "[UnusedResources]" in key]
+                   if "[UnusedResources]" in key and any(path in key for path in used)]
     for category, delta in [(f"Missing Gradle control ({label})", required - gradle),
                             (f"Only Gradle ({label})", gradle - kiln),
                             (f"Only Kiln ({label})", kiln - gradle)]:
@@ -188,12 +253,16 @@ def check(gradle, offline):
     with TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         fixture(root)
-        subprocess.run([gradle, ":app:lintDebug", ":legacy:lintDebug", "--no-daemon", "--max-workers=1",
+        subprocess.run([gradle, ":app:lintDebug", ":legacy:lintDebug", ":tiles:lintDebug", "--no-daemon", "--max-workers=1",
                         "-Dorg.gradle.jvmargs=-Xmx768m -XX:ActiveProcessorCount=2", *flags],
                        cwd=root, check=True, timeout=420)
         app_ref = findings(root, "app", root / "app/build/reports/lint-results-debug.xml", gradle=True)
-        # Gradle's :app:lintDebug also includes :legacy's findings; filter to :app + :shared for the combined comparison.
+        # Gradle's :app:lintDebug also includes :legacy's findings; compare :legacy separately.
         combined_ref = Counter({k: v for k, v in app_ref.items() if not k.startswith("legacy/")})
+        # AGP 9.3.2 omits the feature-only library from :app's report. Kiln
+        # checks it with checkDependencies, so get its Gradle findings directly.
+        tiles_ref = findings(root, "tiles", root / "tiles/build/reports/lint-results-debug.xml", gradle=True)
+        combined_ref |= tiles_ref
         legacy_ref = findings(root, "legacy", root / "legacy/build/reports/lint-results-debug.xml", gradle=True)
         process = subprocess.run(["kiln", "lint", "--once", "--json", *flags], cwd=root,
                                  stdout=subprocess.PIPE, text=True, timeout=300)
@@ -204,10 +273,11 @@ def check(gradle, offline):
         if not data["ok"] or set(reports) != {":app", ":legacy"}:
             raise AssertionError(f"Expected combined :app and separate :legacy reports: {data}")
         model = ET.parse(root / ".kiln/debug/app/lint/project.xml")
-        if {m.get("name") for m in model.findall("module")} != {":app", ":shared"}:
-            raise AssertionError("Combined SDK lint model should contain :app and :shared only")
-        if model.find("module[@name=':app']/dep[@module=':shared']") is None:
-            raise AssertionError("SDK lint model lost :app's dependency on :shared")
+        if Counter(m.get("name") for m in model.findall("module")) != Counter([":app", ":shared", ":maps", ":tiles"]):
+            raise AssertionError("Expected the app, feature and their compatible libraries exactly once")
+        for module, deps in {":app": {":shared", ":maps"}, ":maps": {":shared", ":tiles"}}.items():
+            actual = {d.get("module") for d in model.findall(f"module[@name='{module}']/dep")}
+            assert actual == deps, (module, actual)
         [app_xml] = reports[":app"]["files"]
         [legacy_xml] = reports[":legacy"]["files"]
         # Independent controls catch a skipped module or a detector disabled in both tools.
@@ -218,12 +288,16 @@ def check(gradle, offline):
             "shared/src/main/res/layout/shared_title.xml:4 Warning [HardcodedText]",
             "app/src/main/res/layout/app_title.xml:1 Warning [UnusedResources]",
             "shared/src/main/res/layout/shared_title.xml:1 Warning [UnusedResources]",
+            "maps/src/main/java/kiln/parity/maps/MapView.java:3 Warning [CheckResult]",
+            "maps/src/main/res/layout/maps_title.xml:4 Warning [HardcodedText]",
+            "maps/src/main/res/layout/maps_title.xml:1 Warning [UnusedResources]",
+            "tiles/src/main/res/layout/map_tile.xml:4 Warning [HardcodedText]",
         ])
         legacy_required = Counter([
             "legacy/src/main/java/kiln/parity/legacy/LegacyCaller.java:3 Warning [CheckResult]",
             "legacy/src/main/res/layout/legacy_icon.xml:1 Warning [ContentDescription]",
         ])
-        compare(combined_ref, findings(root, "app", Path(app_xml)), combined_required, label="combined :app+:shared")
+        compare(combined_ref, findings(root, "app", Path(app_xml)), combined_required, label="combined app and feature")
         legacy_kiln = findings(root, "legacy", Path(legacy_xml))
         assert not any("[HardcodedText]" in k for k in legacy_kiln), legacy_kiln
         compare(legacy_ref, legacy_kiln, legacy_required, label="separate :legacy")

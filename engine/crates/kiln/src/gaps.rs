@@ -496,19 +496,68 @@ struct CompilerJars<'a> {
 }
 
 impl CompilerJars<'_> {
-    fn supported(&mut self, paths: &Value, features: &Features, kotlin: &str, kapt: bool) -> bool {
+    // Compare the task's actual bytes with the ordered, locked classpath,
+    // including support JARs brought by generic plugins. Do not teach
+    // inspect() to accept these globally: the next module may not use them.
+    fn matches(&mut self, task: &Value, m: &Module, kotlin: &str, kapt: bool) -> bool {
+        let plugins = &m.features.compiler_plugins;
+        if plugins.is_empty() {
+            return task.get("compilerPlugins").is_none() &&
+                task.get("pluginJars").is_none_or(|paths| self.supported(paths, &m.features, kotlin, kapt, &[]));
+        }
+        if let Some(declared) = task.get("compilerPlugins") {
+            let Some(declared) = declared.as_array() else { return false };
+            if !declared.iter().map(|d| d["id"].as_str()).eq(plugins.iter().map(|p| Some(p.id.as_str()))) {
+                return false;
+            }
+        }
+        let mut expected = vec![];
+        let mut seen = BTreeSet::new();
+        for (index, plugin) in plugins.iter().enumerate() {
+            let snapshot = task.get("compilerPlugins").map(|v| &v[index]["sha256"]);
+            if let Some(dep) = &plugin.dep {
+                let tool = crate::lock::compiler_plugin(dep);
+                let mut found = false;
+                let coordinate = dep.to_string();
+                for part in self.lock.parts(&tool) {
+                    let Some(files) = self.lock.libraries.get(part) else { return false };
+                    if part == &coordinate {
+                        found = files.len() == 1 && snapshot.is_none_or(|s| s == &files[0].sum);
+                    }
+                    if !seen.insert(part) { continue; }
+                    expected.extend(files.iter().map(|f| f.sum.clone()));
+                }
+                if !found { return false; }
+            } else {
+                let [sum] = self.lock.list(&crate::lock::local_plugin(m, &plugin.id)) else { return false };
+                if snapshot.is_some_and(|s| s != sum) { return false; }
+                expected.push(sum.clone());
+            }
+        }
+        self.supported(&task["pluginJars"], &m.features, kotlin, kapt, &expected)
+    }
+
+    fn supported(&mut self, paths: &Value, features: &Features, kotlin: &str, kapt: bool, extra: &[String]) -> bool {
         let Some(paths) = paths.as_array() else { return false };
         let mut enabled = BTreeSet::new();
+        let mut next = 0;
         for path in paths {
             let Some(path) = path.as_str() else { return false };
+            if extra.get(next).is_some_and(|sum| files::sha256(Path::new(path)).as_ref().ok() == Some(sum)) {
+                next += 1;
+                continue;
+            }
             if !self.known.contains_key(path) {
                 let tool = self.inspect(Path::new(path), kotlin);
                 self.known.insert(path.into(), tool);
             }
             let Some(tool) = self.known[path] else { return false };
+            // Kiln appends generic plugins after the built-ins. Swapping
+            // registrar order may change the generated classes.
+            if next != 0 && tool != "support" { return false; }
             if tool != "support" && !enabled.insert(tool) { return false; }
         }
-        enabled.contains("kapt") == kapt &&
+        next == extra.len() && enabled.contains("kapt") == kapt &&
             enabled.contains("compose") == features.compose.is_some() &&
             enabled.contains("serialization") == features.kotlin_serialization &&
             enabled.contains("parcelize") == features.parcelize &&
@@ -623,16 +672,19 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
     check("Kotlin progressive", kt["progressive"] == true);
     check("Kotlin jvmDefault", kt["jvmDefault"].as_str().is_some_and(|v| !v.eq_ignore_ascii_case("enable")));
     check("Kotlin warningsAsErrors", kt["warningsAsErrors"].as_bool().is_some_and(|v| m.kotlin.warnings_as_errors.as_ref().map_or(Ok(false), |g| p.outside.switch(g)) != Ok(v)));
+    let mut expected = m.features.compiler_plugins.iter().flat_map(|p| p.options.iter().map(|o| format!("{}:{o}", p.id)));
+    if !m.features.compiler_plugins.is_empty() {
+        check("Kotlin compiler plugin options", kt["pluginOptions"].as_array().is_none_or(|a| a.iter().any(|o| !o.is_string())));
+    }
     for option in words(&kt["pluginOptions"]) {
         if let Some(o) = option.strip_prefix("androidx.compose.compiler.plugins.kotlin:") {
             check("Compose compiler options", !matches!(o, "sourceInformation=true" | "traceMarkersEnabled=true") && !o.starts_with("stabilityConfigurationPath="));
         } else if !option.starts_with("dev.zacsweers.metro.compiler:") {
-            check("Kotlin compiler plugin options", true);
+            check("Kotlin compiler plugin options", expected.next().as_deref() != Some(option));
         }
     }
-    if let Some(paths) = kt.get("pluginJars") {
-        check("Kotlin compiler plugins", !jars.supported(paths, &m.features, &p.kotlin_version, x["kaptOptions"].is_object()));
-    }
+    check("Kotlin compiler plugin options", expected.next().is_some());
+    check("Kotlin compiler plugins", !jars.matches(kt, m, &p.kotlin_version, x["kaptOptions"].is_object()));
     check("Kotlin compiler plugins", words(&kt["free"]).iter().any(|arg|
         *arg == "-Xplugin" || arg.starts_with("-Xplugin=") || *arg == "-Xcompiler-plugin" || arg.starts_with("-Xcompiler-plugin=")));
     let t = &m.testing;
@@ -835,6 +887,42 @@ fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() 
 mod tests {
     use super::*;
     #[test]
+    fn compiler_plugin_wrappers_require_matching_gradle_evidence() {
+        let wrapper = "org.jetbrains.kotlin.allopen.gradle.AllOpenGradleSubplugin";
+        let mut module = serde_json::json!({
+            "plugins": [wrapper],
+            "tasks": {"kotlin": {"compilerPlugins": [{
+                "wrapper": wrapper,
+                "id": "org.jetbrains.kotlin.allopen",
+                "dep": "org.jetbrains.kotlin:kotlin-allopen-compiler-plugin-embeddable:2.3.0"
+            }]}}
+        });
+        assert!(unknown_plugins(&module, &mut vec![]).is_empty());
+        for field in ["id", "dep", "wrapper"] {
+            let mut wrong = module.clone();
+            wrong["tasks"]["kotlin"]["compilerPlugins"][0][field] = "unrelated".into();
+            assert_eq!(unknown_plugins(&wrong, &mut vec![]), ["AllOpenGradleSubplugin"]);
+        }
+        module["plugins"][0] = "other.AllOpenGradleSubplugin".into();
+        assert_eq!(unknown_plugins(&module, &mut vec![]), ["AllOpenGradleSubplugin"]);
+    }
+
+    #[test]
+    fn compiler_plugin_options_are_ordered_and_redacted() {
+        let ours = r#"compilerPlugins [{ id "example", jar "a.jar", options ["a=PRIVATE", "a=second"] }]"#;
+        let check = |options: Value| {
+            let task = serde_json::json!({"tasks": {"kotlin": {"pluginOptions": options}}});
+            let gaps = gaps_with(&task.to_string(), ours);
+            assert!(!gaps.iter().any(|g| g.contains("PRIVATE")));
+            gaps.iter().any(|g| g.contains("Kotlin compiler plugin options"))
+        };
+        assert!(!check(serde_json::json!(["example:a=PRIVATE", "example:a=second"])));
+        assert!(check(serde_json::json!(["example:a=second", "example:a=PRIVATE"])));
+        assert!(check(serde_json::json!(["example:a=PRIVATE"])));
+        assert!(check(Value::Null));
+    }
+
+    #[test]
     fn compiler_plugins_require_the_locked_bytes_and_the_enabled_feature() {
         let dir = std::env::temp_dir().join(files::unique());
         let name = "kotlin-parcelize-compiler-2.4.21.jar";
@@ -851,12 +939,15 @@ mod tests {
         let mut jars = CompilerJars { lock: &lock, cache: dir.join("cache"), known: BTreeMap::new() };
         let features = Features { parcelize: true, ..Features::default() };
         let paths = serde_json::json!([jar]);
-        assert!(jars.supported(&paths, &features, "2.4.21", false));
-        assert!(!jars.supported(&paths, &Features::default(), "2.4.21", false));
-        assert!(!jars.supported(&serde_json::json!([]), &features, "2.4.21", false));
+        assert!(jars.supported(&paths, &features, "2.4.21", false, &[]));
+        assert!(!jars.supported(&paths, &Features::default(), "2.4.21", false, &[]));
+        assert!(!jars.supported(&serde_json::json!([]), &features, "2.4.21", false, &[]));
         let other = dir.join("custom").join(name);
         files::write(&other, &bytes(2)).unwrap();
-        assert!(!jars.supported(&serde_json::json!([other]), &features, "2.4.21", false));
+        assert!(!jars.supported(&serde_json::json!([other]), &features, "2.4.21", false, &[]));
+        let extra = [files::sha256(&other).unwrap()];
+        assert!(jars.supported(&serde_json::json!([jar, other]), &features, "2.4.21", false, &extra));
+        assert!(!jars.supported(&serde_json::json!([other, jar]), &features, "2.4.21", false, &extra));
 
         let support = jars.cache.join("org.jetbrains/annotations/13.0/hash/annotations-13.0.jar");
         files::write(&support, &kiln_android::zip::stored(&[]).unwrap()).unwrap();

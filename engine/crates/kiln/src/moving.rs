@@ -140,7 +140,7 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
     if !gaps.is_empty() { l.lists.insert("gaps".into(), gaps); }
     if !dirs.is_empty() { l.lists.insert("included builds".into(), dirs); }
     let recorded_variant = if v.is_empty() { "main".to_string() } else { v };
-    l.lists.insert("import".into(), vec![recorded_variant, comparison_stamp(&p, m["gradleInputs"].as_str().unwrap_or("unknown"))]);
+    l.lists.insert("import".into(), vec![recorded_variant, comparison_stamp(&p, &l, m["gradleInputs"].as_str().unwrap_or("unknown"))]);
     files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     if how.json {
         out('o', &serde_json::json!({"ok":true, "variant":l.list("import")[0], "gaps":l.list("gaps"), "order":order, "advice":advice}).to_string());
@@ -179,6 +179,33 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
     let mut paths = std::collections::BTreeSet::new();
     collect(root, false, &mut paths)?;
     for dir in modules { collect(&root.join(dir), false, &mut paths)?; }
+    // Build scripts sometimes read project data outside conventional Gradle
+    // paths. Track explicitly listed files without scanning the source tree.
+    let manifest = root.join("gradle/kiln-inputs.txt");
+    if manifest.try_exists().map_err(files::err(&manifest))? {
+        let base = root.canonicalize().map_err(files::err(root))?;
+        let checked = |file: &Path| -> Res<()> {
+            let dest = file.canonicalize().map_err(files::err(file))?;
+            if !dest.starts_with(&base) || !dest.is_file() || dest.ends_with("local.properties") {
+                return Err("gradle/kiln-inputs.txt must reference regular project files, excluding local.properties".into());
+            }
+            Ok(())
+        };
+        checked(&manifest)?;
+        let entries = fs::read_to_string(&manifest).map_err(files::err(&manifest))?;
+        paths.insert(manifest);
+        for (i, line) in entries.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
+            let path = Path::new(line);
+            if !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+                return Err(format!("gradle/kiln-inputs.txt line {} needs a project-relative file", i + 1));
+            }
+            let file = root.join(path);
+            checked(&file)?;
+            paths.insert(file);
+        }
+    }
     let mut parts = vec![];
     for f in paths {
         parts.push(f.strip_prefix(root).unwrap_or(&f).to_string_lossy().into_owned());
@@ -191,10 +218,25 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
 /// Bind the comparison to the ordered selections checked against that model. Only
 /// hash values consumed by asset rules, never the whole local.properties file.
 /// File contents are ordinary build inputs and may change without reimporting.
-fn comparison_stamp(p: &Project, gradle: &str) -> String {
+fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
     if gradle == "unknown" { return gradle.into(); }
     let mut parts = vec![gradle.to_string()];
     for m in p.modules.iter().filter(|m| !m.is_synthetic() && crate::instrument::target(m).is_none()) {
+        // A relock can change a local plugin or a transitive tool JAR without
+        // changing a Gradle file. Options are ordered and can repeat.
+        for plugin in &m.features.compiler_plugins {
+            let mut sums = vec![];
+            if let Some(dep) = &plugin.dep {
+                for part in lock.parts(&lock::compiler_plugin(dep)) {
+                    if let Some(files) = lock.libraries.get(part) {
+                        sums.extend(files.iter().map(|entry| &entry.sum));
+                    }
+                }
+            } else {
+                sums.extend(lock.list(&lock::local_plugin(m, &plugin.id)));
+            }
+            parts.push(serde_json::json!(["compilerPlugin", m.path, plugin.id, plugin.options, sums]).to_string());
+        }
         let Some(a) = &m.android else { continue };
         // Cover overrides as well. A missing property in an inactive flavor
         // must not prevent importing a variant that doesn't use it.
@@ -234,9 +276,9 @@ fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>
     if let [variant, stamp] = l.list("import") {
         if variant != effective_v { notes.push(format!("only {variant} was compared with Gradle. Run `kiln import --variant {effective_v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `kiln import` to check them".into()); }
-        else if comparison_stamp(p, &inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))?) != *stamp {
+        else if comparison_stamp(p, l, &inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))?) != *stamp {
             if licensee { return Err("Gradle inputs for Licensee changed. Run `kiln import` again".into()); }
-            notes.push("Gradle build files have changed or generated asset inputs differ since the comparison. Run `kiln import` again".into());
+            notes.push("Gradle build files have changed or the generated asset or compiler plugin inputs differ since the comparison. Run `kiln import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {
         notes.push("kiln.lock has an incomplete Gradle comparison. Run `kiln import` again".into());
@@ -298,6 +340,59 @@ mod tests {
     }
 
     #[test]
+    fn extra_script_inputs_are_relative_and_fail_closed() {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        let digest = || inputs(&root, std::iter::empty());
+        let manifest = "gradle/kiln-inputs.txt";
+        write("app/version/version.properties", "VERSION=1");
+        let original = digest().unwrap();
+        write(manifest, "# release version\n\napp/version/version.properties\n");
+        let listed = digest().unwrap();
+        assert_ne!(original, listed);
+        write("app/version/version.properties", "VERSION=2");
+        assert_ne!(listed, digest().unwrap());
+        write("local.properties", "ignored");
+        for bad in ["../outside", "/etc/hosts", "missing", "local.properties", "app/version"] {
+            write(manifest, bad);
+            assert!(digest().is_err(), "{bad}");
+        }
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink("/etc/hosts", root.join("link")).unwrap();
+            write(manifest, "link");
+            assert!(digest().is_err());
+        }
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn relocking_cannot_reapprove_compiler_plugin_bytes_or_options() {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("kiln.xdl", r#"project { name "sample", tools { kotlin "2.3.0" } }"#);
+        let module = r#"jvmLibrary { compilerPlugins [
+            { id "test.plugin", jar "tool.jar", options ["item=a", "item=b"] }
+        ] }"#;
+        write("lib/kiln.xdl", module);
+        write("lib/tool.jar", "original");
+        let read = || kiln_xdl::load(&root, &[]).unwrap();
+        let mut lock = Lock::default();
+        lock.pin_plugins(&read()).unwrap();
+        let gradle = inputs(&root, ["lib"].into_iter()).unwrap();
+        lock.lists.insert("import".into(), vec!["main".into(), comparison_stamp(&read(), &lock, &gradle)]);
+        assert!(!lock.text().contains("item="));
+        assert!(import_notes(&read(), &lock, "main", true).unwrap().is_empty());
+        write("lib/kiln.xdl", &module.replace("item=a", "item=private"));
+        let err = import_notes(&read(), &lock, "main", true).unwrap_err();
+        assert!(err.contains("compiler plugin") && !err.contains("private"));
+        write("lib/kiln.xdl", module);
+        write("lib/tool.jar", "replacement");
+        lock.pin_plugins(&read()).unwrap();
+        assert!(import_notes(&read(), &lock, "main", true).is_err());
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
     fn comparison_tracks_ordered_asset_selections_without_recording_local_properties() {
         let root = std::env::temp_dir().join(files::unique());
         let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
@@ -314,7 +409,7 @@ mod tests {
         let read = || kiln_xdl::load(&root, &[]).unwrap();
         let gradle = inputs(&root, ["app"].into_iter()).unwrap();
         let mut lock = Lock::default();
-        lock.lists.insert("import".into(), vec!["debug".into(), comparison_stamp(&read(), &gradle)]);
+        lock.lists.insert("import".into(), vec!["debug".into(), comparison_stamp(&read(), &lock, &gradle)]);
         assert!(!lock.text().contains("b,a"));
         let lock = Lock::parse(&lock.text()).unwrap();
         write("local.properties", "files=b,a\nunrelated=ignored");
@@ -326,7 +421,7 @@ mod tests {
             assert_eq!(import_notes(&p, &lock, "debug", false).unwrap().len(), 1);
             let err = import_notes(&p, &lock, "debug", true).unwrap_err();
             assert!(err.contains("generated asset") && !err.contains("a,b"));
-            assert_eq!(comparison_stamp(&p, "unknown"), "unknown");
+            assert_eq!(comparison_stamp(&p, &lock, "unknown"), "unknown");
         }
         files::remove(&root).unwrap();
     }

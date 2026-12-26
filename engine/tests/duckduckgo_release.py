@@ -16,6 +16,9 @@ from zipfile import ZipFile
 
 from duckduckgo_build import checkout, kiln, prepare
 
+# 5.308.0 release merge. Keep debug measurements on the original baseline.
+RELEASE_REVISION = "ac02b6ba945cd6f6c316b70dd765725767cfd960"
+
 
 def identity(apk):
     tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
@@ -230,13 +233,13 @@ def run(source, workspace, variant):
     # trees together can exhaust the free space on a hosted runner.
     with TemporaryDirectory(dir=workspace) as clone:
         gradle = Path(clone)
-        checkout(source, gradle)
+        checkout(source, gradle, RELEASE_REVISION)
         subprocess.run(["./gradlew", "--no-configuration-cache", "--no-scan", "--max-workers=2", "--quiet", task],
                        cwd=gradle, check=True)
         (reference / "app/build").mkdir(parents=True)
         shutil.move(gradle / "app/build/outputs", reference / "app/build/outputs")
     print(f"Gradle built {variant}. Starting the strict migration.", flush=True)
-    prepare(source, root, variant)
+    prepare(source, root, variant, RELEASE_REVISION)
     lock = (root / "kiln.lock").read_bytes()
     flags = ["--once", "--locked"]
     cold = kiln(root, variant, "build", *flags)

@@ -30,6 +30,7 @@ mod sqldelight;
 mod style;
 mod test;
 mod worker;
+mod why;
 use engine::Engine;
 use lock::Lock;
 use server::Out;
@@ -42,9 +43,10 @@ kiln build [MODULE | --module MODULE] [--variant NAME] [--bundle] [--steps] [--j
       When the dependencies changed, Kiln finds the libraries and writes kiln.lock; with --locked, for CI, it refuses instead.
       --offline uses only what is on this machine.
       KILN_STRICT_IMPORT=1 makes build, test, run, device-test, lint and publish reject stale imports and recorded gaps.
-kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--artifact ARTIFACT] [--version VERSION] [--repo DIR] [--steps] [--json] [--once] [--offline] [--locked]
-      package a JVM (.jar) or Android (.aar) library with POM, .sha256 and .md5 into a local Maven repository
-      (defaults to ~/.m2/repository; coordinates may also be set via XDL `publishing { group; artifact; version }`)
+kiln publish [MODULE | --module MODULE] [--variant NAME] [--group GROUP] [--artifact ARTIFACT] [--version VERSION] [--repo DIR|URL] [--steps] [--json] [--once] [--offline] [--locked]
+      publish a JVM (.jar) or Android (.aar) library with POM, .sha256 and .md5 to Maven (default ~/.m2/repository).
+      Set coordinates in XDL `publishing { group; artifact; version }` or on the command line.
+      For HTTPS PUT, set KILN_PUBLISH_USER and KILN_PUBLISH_PASSWORD or KILN_PUBLISH_TOKEN in the environment.
 kiln lint [MODULE] [--variant NAME] [--vital] [--json] [--offline] [--locked]
       check the application's sources with Android SDK lint. --vital checks only fatal issues
       KILN_CMDLINE_TOOLS selects an installed SDK command-line tools version for lint (default: latest)
@@ -64,6 +66,8 @@ kiln test [MODULE...] [--only PATTERN] [--again] [--define NAME=VALUE] [--varian
       com.a.*, and may repeat. --define sets a property for this run, such as roborazzi.test.record=true
 kiln lock [MODULE | --module MODULE] [--variant NAME] [--offline]
       find the libraries again and write kiln.lock, for all variants it knows and the one named here
+kiln why MODULE [--variant NAME] [--json]
+      explain work or skipped steps for a module in the last successful build
 kiln check                  read all build files and report every error
 kiln show [MODULE] [--json] the values in effect and where each comes from
 kiln edit MODULE [--dry-run] [--expect HASH] OPERATIONS
@@ -81,6 +85,8 @@ fn main() -> ExitCode {
     let a: Vec<String> = std::env::args().skip(1).collect(); let out: Out = Arc::new(|k, t| if k == 'e' { eprintln!("{t}") } else { println!("{t}") });
     let here = |out: &Out| match run(&a, &mut None, out) { Ok(()) => 0, Err(e) => { if !e.is_empty() { out('e', &e); } 1 } };
     let code = match a.first().map(String::as_str) {
+        // Keep remote publishing credentials out of the long-lived build server.
+        Some("publish") if a.windows(2).any(|w| w[0] == "--repo" && publish::is_remote(&w[1])) => here(&out),
         Some(c @ ("build" | "run" | "test" | "publish" | "stop")) if !a.iter().any(|x| x == "--once") && (c == "stop" || std::env::var_os("CI").is_none_or(|v| v.is_empty())) => match root().and_then(|r| server::ask(&r, &a, c != "stop")) { Ok(Some(c)) => c, Ok(None) if c == "stop" => 0, Ok(None) => here(&out), Err(e) => { eprintln!("{e}"); 1 } },
         Some("serve") => match root().and_then(|r| server::serve(&r, |a, e, out| match run(a, e, out) { Ok(()) => 0, Err(x) => { if !x.is_empty() { out('e', &x); } 1 } })) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } },
         _ => here(&out),
@@ -151,6 +157,10 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, pick_module(m)?.as_deref(), &how, held, out),
         ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),
         ["lock", ref m @ ..] if m.len() < 2 => lock_cmd(&root()?, pick_module(m)?.as_deref(), &how, out),
+        ["why", ref m @ ..] if m.len() < 2 => {
+            let module = pick_module(m)?.ok_or("kiln why needs a module, such as :app")?;
+            why::run(&root()?, &module, how.variant.as_deref(), how.json, out)
+        }
         ["check"] => edit::check(&root()?, opt.contains_key("json"), out),
         ["show", ref m @ ..] if m.len() < 2 => edit::show(&root()?, pick_module(m)?.as_deref(), opt.contains_key("json"), out),
         ["fmt", ref f @ ..] if !f.is_empty() => edit::fmt(f, opt.contains_key("check")),
@@ -355,7 +365,7 @@ fn choose(p: &kiln_xdl::project::Project, module: Option<&str>, how: &How) -> Re
 fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
     // Two builds must not write the same files. The lock ends with this function or this process.
-    let _guard = alone(root, out)?; let mut p = load(root)?; with_referenced_fixtures(&mut p);
+    let _guard = alone(root, out)?; why::begin(root)?; let mut p = load(root)?; with_referenced_fixtures(&mut p);
     // Dispatch library builds when a library module is requested explicitly or the project has no application (and not `kiln run` / `--bundle`).
     if !how.run {
         if let Some(m) = module {
@@ -394,6 +404,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
             launched = Some(id);
         }
     }
+    if let Ok(b) = &r { why::record(e, &[&app], &b.modules, &b.ran)?; }
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32();
     let symbols = r.as_ref().ok().filter(|_| !how.bundle)
         .map(|b| b.file.with_file_name(symbols::ARCHIVE)).filter(|p| p.is_file());
@@ -403,6 +414,7 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
             Ok(b) => serde_json::json!({ "ok": true, "signed": !unsigned, "seconds": secs, (if how.bundle { "bundle" } else { "apk" }): b.file, "planned": b.planned, "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(), "warnings": list(&notes) }),
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
+        if steps && r.is_ok() { v["libraryDexKeys"] = serde_json::json!(e.library_dex_keys()); }
         if let Some(path) = symbols { v["nativeSymbols"] = path.to_string_lossy().into_owned().into(); }
         if let Some(id) = launched { v["started"] = id.into(); }
         out('o', &format!("{v:#}")); return if r.is_ok() { Ok(()) } else { Err(String::new()) };
@@ -425,6 +437,7 @@ fn build_libraries(root: &Path, mut p: kiln_xdl::project::Project, anchor: Strin
     if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
     let target_paths: Vec<&str> = targets.iter().map(|(m, _)| m.as_str()).collect();
     let r = e.build_libraries(&target_paths);
+    if let Ok(b) = &r { why::record(e, &target_paths, &b.modules, &b.ran)?; }
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect();
     let secs = t.elapsed().as_secs_f32();
     if json {

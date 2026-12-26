@@ -20,7 +20,7 @@ jobs:
       matrix:
         variant: [fdroidRelease, playRelease]
     env:
-      DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
+      DDG_REVISION: ac02b6ba945cd6f6c316b70dd765725767cfd960
       GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.parallel=false
       KILN_THREADS: '3'
       KILN_HEAP: 9g
