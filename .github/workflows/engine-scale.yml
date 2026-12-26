@@ -133,6 +133,7 @@ jobs:
         env:
           KILN_THREADS: '3'
           KILN_HEAP: 6g
+          KILN_CACHE_MAX_BYTES: '536870912'
           DDG_DEX_CACHE_HIT: ${{ steps.libraries.outputs.cache-hit }}
           COMPARE_CLEAN: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
         run: |

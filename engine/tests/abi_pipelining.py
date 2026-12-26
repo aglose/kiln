@@ -13,6 +13,9 @@ from zipfile import ZipFile
 
 from ksp_edits import data, write
 
+# A clean build to compare with must not come from the action cache.
+os.environ.setdefault("KILN_CACHE", "off")
+
 
 def project(root):
     write(root / "kiln.xdl", """project {
