@@ -18,9 +18,12 @@ impl Source for With<'_> {
 /// The dependencies of some buckets in Gradle's order: by the name of the configuration, in each first what it brings in, then what it only says about versions.
 fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], more: impl IntoIterator<Item = (String, Dep)>) -> Vec<Dep> {
     let mut by: BTreeMap<String, (Vec<Dep>, Vec<Dep>)> = BTreeMap::new();
-    for d in m.dependencies_in(scope, v).filter(|d| buckets.contains(&d.bucket)) {
+    // Android test compile inherits main configurations. Gradle sorts the
+    // combined set by configuration name, including variant-specific additions.
+    let main = (scope == Scope::Device && buckets == COMPILE).then(|| m.dependencies_in(Scope::Main, v));
+    for d in m.dependencies_in(scope, v).chain(main.into_iter().flatten()).filter(|d| buckets.contains(&d.bucket)) {
         // Metro's plugin adds its library to the variant, not to all of them.
-        let to = if d.via == Some("metro") && m.android.is_some() { format!("{}{}Implementation", v.name, if m.tests.is_some() { "UnitTest" } else if m.fixtures_of.is_some() { "TestFixtures" } else { "" }) } else { d.configuration() };
+        let to = if d.via == Some("metro") && m.android.is_some() { format!("{}{}Implementation", v.name, if m.fixtures_of.is_some() { "TestFixtures" } else { "" }) } else { d.configuration() };
         let slot = by.entry(to).or_default(); let exclude: Vec<Id> = d.exclude.iter().map(|(g, n)| (g.as_str().into(), n.as_deref().unwrap_or("*").into())).collect();
         match &d.on {
             On::Module(n) => {
@@ -75,14 +78,15 @@ fn metro_in(m: &Module, v: &Variant, part: &str) -> Option<(String, Dep)> {
         Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(l.version.as_deref().unwrap_or("")), ..Default::default() },
     ))
 }
-fn library_device_deps(p: &Project, m: &Module, v: &Variant, kind: &str, buckets: &[Bucket], label: &str) -> Vec<Dep> {
+fn library_device_deps(p: &Project, m: &Module, v: &Variant, buckets: &[Bucket], label: &str) -> Vec<Dep> {
     let lib_dep = (format!("{}AndroidTest{label}Classpath", v.name), Dep { group: PROJECT.into(), name: m.path.as_str().into(), version: Want::of("local"), ..Default::default() });
-    let extra = [lib_dep].into_iter()
+    let fixtures = p.module(&format!("{}@testFixtures", m.path)).map(|tf| (
+        lib_dep.0.clone(), Dep { group: PROJECT.into(), name: tf.path.as_str().into(), version: Want::of("local"), ..Default::default() },
+    ));
+    let extra = fixtures.into_iter().chain([lib_dep])
         .chain(metro_in(m, v, "AndroidTest"))
         .chain(parcelize_in(p, m, v, "AndroidTest", label));
-    let mut all = deps(p, m, v, Scope::Device, buckets, extra);
-    if kind != "runtime" { all.extend(deps(p, m, v, Scope::Main, buckets, None)); }
-    all
+    deps(p, m, v, Scope::Device, buckets, extra)
 }
 const COMPILE: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::CompileOnly, Bucket::CompileOnlyApi];
 const RUNTIME: &[Bucket] = &[Bucket::Api, Bucket::Implementation, Bucket::RuntimeOnly];
@@ -264,6 +268,9 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         }
         let mut used: BTreeMap<&str, (&Module, Variant)> = BTreeMap::new();
         if device && matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidLibrary) {
+            if app.kind == ModuleKind::AndroidLibrary {
+                todo.extend(p.module(&format!("{path}@testFixtures")));
+            }
             for d in app.dependencies_in(Scope::Device, &v) {
                 if let On::Module(n) = &d.on {
                     let target = if d.test_fixtures { format!("{n}@testFixtures") } else { n.clone() };
@@ -377,8 +384,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                             // Tests compile against the target, but their runtime only
                             // requests test dependencies, constrained by the target.
                             let extra = metro_in(m, v, "AndroidTest").into_iter().chain(parcelize_in(p, m, v, "AndroidTest", label));
-                            let mut all = deps(p, m, v, Scope::Device, buckets, extra);
-                            if kind == "compile" { all.extend(deps(p, m, v, Scope::Main, buckets, None)); }
+                            let all = deps(p, m, v, Scope::Device, buckets, extra);
                             let first = own_in(m, v, Scope::Device, buckets).collect();
                             let manifests = (kind == "runtime").then(|| crate::lock::key("manifests", &test, &v.name));
                             let job = Job { key: crate::lock::key(kind, &test, &v.name), m, request: request(usage),
@@ -408,7 +414,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                         if !seen.insert(key.clone()) { continue; }
                         // Library device tests are self-instrumenting and reach the library's
                         // runtime graph through the library project node, matching Gradle's order.
-                        let all = library_device_deps(p, m, v, kind, buckets, label);
+                        let all = library_device_deps(p, m, v, buckets, label);
                         let mut first: Vec<String> = own_in(m, v, Scope::Device, buckets).collect();
                         if kind == "compile" {
                             for f in own_in(m, v, Scope::Main, buckets) {
@@ -962,7 +968,16 @@ fn library_device_runtime_orders_metro_and_project_deps_like_gradle() {
     let repos = Repos::new(vec![Repo::new("test", &format!("file://{}", repo.display()))],
         Net::new(false, vec![]), &root.join("metadata"), None, HashMap::new());
     let source = With { repos: &repos, projects };
-    let root_deps = library_device_deps(&p, lib, v, "runtime", RUNTIME, "Runtime");
+    // In debugAndroidTestCompileClasspath the API bucket sorts between
+    // androidTestImplementation and debugAndroidTestCompileClasspath.
+    let compile = library_device_deps(&p, lib, v, COMPILE, "Compile");
+    let names = |deps: &[Dep]| deps.iter().map(|d| d.name.to_string()).collect::<Vec<_>>();
+    assert_eq!(names(&compile), ["mockito-android", "kotlin-stdlib", ":lib", "runtime", "runtime", ":other", ":store"]);
+    let unit = lib.unit_tests();
+    let owner = ("debugUnitTestCompileClasspath".into(), Dep { group: PROJECT.into(), name: ":lib".into(), ..Default::default() });
+    let unit_compile = deps(&p, &unit, v, Scope::Main, COMPILE, [owner]);
+    assert_eq!(names(&unit_compile), ["kotlin-stdlib", "runtime", ":lib", ":other", ":store"]);
+    let root_deps = library_device_deps(&p, lib, v, RUNTIME, "Runtime");
     let items = Graph::resolve((PROJECT.into(), lib.path.as_str().into()), side("root", "", root_deps),
         &source, &Request::android(Use::Runtime, "debug", &[]), &Rules::default()).unwrap();
     let order: Vec<String> = items.iter().filter(|i| !i.root && !i.files.is_empty()).map(|i| {

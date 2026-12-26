@@ -190,6 +190,9 @@ fn with_referenced_fixtures(p: &mut kiln_xdl::project::Project) {
         .filter(|d| d.test_fixtures && matches!(d.scope, kiln_xdl::project::Scope::Main | kiln_xdl::project::Scope::Device))
         .filter_map(|d| if let kiln_xdl::project::On::Module(n) = &d.on { Some(n.clone()) } else { None })
         .collect();
+    // AGP wires an Android library's own fixtures onto its device test paths.
+    todo.extend(p.modules.iter().filter(|m| m.kind == kiln_xdl::project::ModuleKind::AndroidLibrary
+        && !m.is_synthetic() && m.testing.fixtures.as_ref().is_some_and(|f| f.enabled)).map(|m| m.path.clone()));
     let mut needed = BTreeSet::new();
     while let Some(path) = todo.pop() {
         if !needed.insert(path.clone()) { continue; }

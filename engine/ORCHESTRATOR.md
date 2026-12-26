@@ -1,6 +1,6 @@
 # Android Test Orchestrator
 
-Use `kiln device-test :app --orchestrator` to run each application test in a fresh instrumentation process. Use a disposable emulator. Kiln installs the helpers, app and test APK and leaves them installed, even after a failure. It never uninstalls an existing package to resolve a signing conflict.
+Android Test Orchestrator runs each application test in a fresh instrumentation process. Use a disposable emulator. Kiln installs the helpers, app and test APK and leaves them installed, even after a failure. It never uninstalls an existing package to resolve a signing conflict.
 
 ## Configure and run
 
@@ -10,6 +10,7 @@ Use an unminified, signed, debuggable application variant with minSdk 21 or newe
 testing {
   device {
     runner "androidx.test.runner.AndroidJUnitRunner"
+    orchestrator true
     helpers ["androidx.test:orchestrator:1.5.0"]
   }
 }
@@ -21,13 +22,13 @@ testDependencies {
 ```
 
 ```sh
-kiln device-test :app --orchestrator --assemble-only
-kiln device-test :app --orchestrator --device emulator-5554 --locked --offline
-kiln device-test :app --orchestrator --device emulator-5554 --locked --offline \
+kiln device-test :app --assemble-only
+kiln device-test :app --device emulator-5554 --locked --offline
+kiln device-test :app --device emulator-5554 --locked --offline \
   --only 'example.LoginTest#signIn' --json
 ```
 
-The first command resolves both AndroidX APKs, updates `kiln.lock` if needed and builds without adb. Review the lock and keep it with the build files. A helper declaration alone never selects an execution mode. Kiln refuses to run or assemble a declared Orchestrator without the flag. The flag also requires the direct Maven helper declaration.
+The first command resolves both AndroidX APKs, updates `kiln.lock` if needed and builds without adb. Review the lock and keep it with the build files. A helper declaration alone never selects an execution mode. To opt in for one command, pass `--orchestrator` instead of setting `orchestrator true`. Both modes require the direct Maven helper declaration. Kiln refuses to run or assemble a declared Orchestrator without either opt-in.
 
 The [AndroidX command-line protocol](https://developer.android.com/training/testing/instrumented-tests/androidx-test-libraries/runner#enable-android-test-orchestrator) runs Test Services' `ShellMain` with device shell privileges. Kiln checks the selected variant's helper list, filenames, SHA-256 values and actual APK bytes against the Google Maven releases of [Orchestrator 1.5.0](https://dl.google.com/dl/android/maven2/androidx/test/orchestrator/1.5.0/orchestrator-1.5.0.apk) and [Test Services 1.5.0](https://dl.google.com/dl/android/maven2/androidx/test/services/test-services/1.5.0/test-services-1.5.0.apk). The latter comes from Orchestrator's POM. Kiln checks package names and collisions before installing anything. Only these two APKs receive `--force-queryable` on API 30 and newer.
 
@@ -37,16 +38,18 @@ The JSON report includes `orchestrator: true` and `helperApks`. For a run, inspe
 
 ## Scope and verification
 
-This mode covers application `src/androidTest` with AndroidJUnitRunner. Keep Gradle for other runners, library or standalone orchestration, other helper versions and projects that select Orchestrator through Gradle's `testOptions.execution`. The importer can record an `androidTestUtil` helper and advise about the flag. It still blocks an execution setting that the generated build files cannot preserve.
+This mode covers application `src/androidTest` with AndroidJUnitRunner. Gradle’s `testOptions.execution = "ANDROIDX_TEST_ORCHESTRATOR"` imports as `testing { device { orchestrator true } }`. Declare `androidTestUtil("androidx.test:orchestrator:1.5.0")` in Gradle. Import checks the filenames and SHA-256 hashes of both APKs resolved by Gradle and by Kiln. Assembly and execution then use Orchestrator automatically. An older model may omit the execution mode. Run a fresh import when migrating.
+
+Keep Gradle for other runners, the legacy `ANDROID_TEST_ORCHESTRATOR` mode, library or standalone orchestration and other helper versions.
 
 With Kiln on PATH, a JDK, Android platform 36 and Build Tools 36.0.0, run from the repository root.
 
 ```sh
-python3 -u engine/tests/device_orchestrator.py
+python3 -u engine/tests/device_orchestrator.py --gradle /path/to/gradle-9.9.4/bin/gradle
 python3 -u engine/tests/device_orchestrator.py --device emulator-5554 --expect-avd kiln --expect-api 36
 ```
 
-The first invocation checks refusals, the transitive lock and byte-for-byte clean rebuilds. The second also verifies process isolation, a deliberately failing test, an ignored test, method selection and JUnit XML. On a Linux CI worker with KVM, SDK command-line tools, ANDROID_HOME and RUNNER_TEMP, use the existing headless harness.
+Both invocations check refusals, the transitive lock and byte-for-byte clean rebuilds. The first also checks Gradle import, automatic assembly and rejection of legacy execution. The second verifies process isolation, a deliberately failing test, an ignored test, method selection and JUnit XML. On a Linux CI worker with KVM, SDK command-line tools, ANDROID_HOME and RUNNER_TEMP, use the existing headless harness.
 
 ```sh
 SYSTEM_IMAGE='system-images;android-36;google_apis;x86_64' \

@@ -168,7 +168,7 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
     let (mut unknown, mut advice) = root_plugins(model);
     let mut tools = vec![]; static_tools(model, ":", p, &mut unknown, &mut tools);
     // A helper dependency alone says nothing about Gradle's execution mode.
-    if p.modules.iter().any(|m| m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if l.group == "androidx.test" && l.name == "orchestrator"))) {
+    if p.modules.iter().any(|m| !m.testing.orchestrator && crate::instrument::declares_orchestrator(m)) {
         advice.push("androidTestUtil declares Android Test Orchestrator. To request isolation explicitly, use device-test --orchestrator with the supported application runner and helper versions.".into());
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
@@ -722,8 +722,20 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         ("returnDefaultValues", &a["tests"]["defaults"], t.return_default_values), ("JUnit Platform", &run["platform"], t.junit_platform)] {
         check(name, g.as_bool().is_some_and(|v| v != ours));
     }
-    // A command-line opt-in cannot preserve testOptions.execution in imported build files.
-    check("Android Test Orchestrator", a["tests"]["orchestrator"] == true);
+    // Older models only flagged some Orchestrator modes and cannot prove
+    // which pair was resolved. Never infer execution from a helper alone.
+    let device = &a["tests"];
+    let execution = device.get("execution");
+    let isolated = device["execution"] == "ANDROIDX_TEST_ORCHESTRATOR";
+    check("testOptions.execution (Android Test Orchestrator)", device["orchestrator"] == true
+        || execution.is_some_and(|e| e != "HOST" && !isolated) || isolated != t.orchestrator);
+    if isolated {
+        if let Err(why) = crate::instrument::check_import(m, x["variant"].as_str().unwrap_or(""), jars.lock, &device["helperApks"]) {
+            out.push(format!("Android Test Orchestrator: {why}"));
+        }
+    } else if crate::instrument::declares_orchestrator(m) {
+        if let Err(why) = crate::instrument::check_helper_versions(m) { out.push(why); }
+    }
     if matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest)
         || (m.kind == ModuleKind::AndroidLibrary && (x["deviceCompile"].is_array() || x["deviceRuntime"].is_array())) {
         let device = &a["tests"];
@@ -1236,6 +1248,22 @@ mod tests {
         assert!(gaps(r#"{"android":{"tests":{"orchestrator":true}}}"#)
             .iter().any(|gap| gap.contains("Android Test Orchestrator")));
         crate::files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn execution_must_be_recognized_and_preserved_in_both_directions() {
+        for mode in ["ANDROID_TEST_ORCHESTRATOR", "CUSTOM", "ANDROIDX_TEST_ORCHESTRATOR"] {
+            let model = serde_json::json!({"android":{"tests":{"execution":mode}}});
+            assert!(gaps(&model.to_string()).iter().any(|g| g.contains("testOptions.execution")), "{mode}");
+        }
+        let ours = "testing { device { orchestrator true } }";
+        assert!(gaps_with(r#"{"android":{"tests":{"execution":"HOST"}}}"#, ours)
+            .iter().any(|g| g.contains("testOptions.execution")));
+        assert!(gaps_with(r#"{"android":{"tests":{"execution":"ANDROIDX_TEST_ORCHESTRATOR"}}}"#, ours)
+            .iter().any(|g| g.contains("Android Test Orchestrator")));
+        let custom = r#"testing { device { helpers ["androidx.test:orchestrator:1.4.2"] } }"#;
+        assert!(gaps_with(r#"{"android":{"tests":{"execution":"HOST"}}}"#, custom)
+            .iter().any(|g| g.contains("requires androidx.test:orchestrator:1.5.0")));
     }
 
     #[test]
