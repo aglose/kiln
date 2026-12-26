@@ -171,8 +171,40 @@ pub struct PrefabModule {
     pub export_libraries: Vec<String>,
 }
 
+/// One physical compilation of a logical KMP project. Android has the public
+/// path when present, then JVM, then the first native target.
+#[derive(Clone, Debug)]
+pub struct Kmp {
+    pub project: String,
+    pub target: &'static str,
+    pub konan: Option<&'static str>,
+    pub framework: Option<(String, bool)>,
+}
+
+impl Kmp {
+    pub fn sets(&self, test: bool) -> Vec<String> {
+        let mut names = vec!["common"];
+        if self.konan.is_some() {
+            names.push("native");
+            if self.target != "linuxX64" { names.push("apple"); }
+            if self.target.starts_with("ios") { names.push("ios"); }
+            if self.target.starts_with("macos") { names.push("macos"); }
+        }
+        names.push(self.target);
+        names.into_iter().map(|n| format!("{n}{}", match (test,n) {
+            (true,"android") => "UnitTest", (true,_) => "Test", _ => "Main",
+        })).collect()
+    }
+}
+
+impl Module {
+    pub fn project_path(&self) -> &str { self.kotlin.kmp.as_ref().map_or(&self.path, |k| &k.project) }
+    pub fn konan(&self) -> Option<&'static str> { self.kotlin.kmp.as_ref()?.konan }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Kotlin {
+    pub kmp: Option<Kmp>,
     pub kapt: Option<Kapt>,
     pub module_name: Option<String>,
     pub opt_in: Vec<String>,
@@ -1306,15 +1338,65 @@ impl<'a> Evaluated<'a> {
         let built = spread(&numbers, |&i| {
             let (m, (rec, preset)) = (&self.sources.modules[i], self.modules[i].as_ref()?);
             let mut b = Build { e: self, doc: &m.doc, file: Arc::from(m.doc.file.as_str()), own: own.clone(), errors: vec![] };
-            let (module, publishing) = b.module(m, rec, preset.map(|p| self.rules.presets[p].name), &project.name, &project.kotlin_version, project.android_plugin);
-            Some((module, publishing, b.errors))
+            let mut targets = vec![];
+            if &*self.s.scopes[rec.scope].block == "kmpLibrary" {
+                let r = See(rec);
+                for (target, konan) in [("android", None), ("jvm", None), ("macosArm64", Some("macos_arm64")),
+                    ("iosSimulatorArm64", Some("ios_simulator_arm64")), ("iosArm64", Some("ios_arm64")), ("linuxX64", Some("linux_x64"))] {
+                    let direct = b.rec(r, target);
+                    let grouped = b.rec(r, "targets").and_then(|t| b.rec(t, target));
+                    if direct.is_some() && grouped.is_some() {
+                        b.error(rec.at, format!("duplicate KMP target {target}"), "declare the target once");
+                    }
+                    let Some(cfg) = direct.or(grouped) else { continue };
+                    let framework = if konan.is_some() && target != "linuxX64" {
+                        b.rec(cfg, "framework").map(|f| {
+                            let name = b.text(f, "baseName").unwrap_or_default();
+                            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') || name.as_bytes()[0].is_ascii_digit() {
+                                b.error(f.0.at, "invalid Apple framework name", "use an identifier such as Shared");
+                            }
+                            (name, b.flag(f, "isStatic"))
+                        })
+                    } else { None };
+                    targets.push(Some((Kmp { project: m.path.clone(), target, konan, framework }, cfg)));
+                }
+                if targets.is_empty() { b.error(rec.at, "kmpLibrary needs a target", "declare jvm {}, android { ... } or a native target"); }
+            } else { targets.push(None); }
+            let modules = targets.into_iter().enumerate().map(|(i, target)| {
+                let (mut module, publishing) = b.module(m, rec, preset.map(|p| self.rules.presets[p].name), &project.name, &project.kotlin_version, project.android_plugin, target);
+                if i > 0 { module.path.push_str(&format!("@{}", module.kotlin.kmp.as_ref().unwrap().target)); }
+                (module, publishing)
+            }).collect::<Vec<_>>();
+            Some((modules, b.errors))
         });
-        for (module, publishing, mut found) in built.into_iter().flatten() {
-            if let Some(pub_meta) = publishing {
-                project.publishing.insert(module.path.clone(), pub_meta);
+        for (modules, mut found) in built.into_iter().flatten() {
+            for (module, publishing) in modules {
+                if let Some(pub_meta) = publishing {
+                    project.publishing.insert(module.path.clone(), pub_meta);
+                }
+                project.modules.push(module);
             }
-            project.modules.push(module);
             errors.append(&mut found);
+        }
+        project.modules.sort_by(|a,b| a.path.cmp(&b.path));
+        let mut platforms = std::collections::BTreeMap::<String, std::collections::BTreeMap<&str, String>>::new();
+        for module in &project.modules {
+            if let Some(k) = &module.kotlin.kmp {
+                platforms.entry(k.project.clone()).or_default().insert(k.target, module.path.clone());
+            }
+        }
+        for module in &mut project.modules {
+            let target = module.kotlin.kmp.as_ref().map_or(if module.android.is_some() { "android" } else { "jvm" }, |k| k.target);
+            for d in &mut module.dependencies {
+                let On::Module(path) = &mut d.on else { continue };
+                let Some(choices) = platforms.get(path) else { continue };
+                let wanted = if d.bucket == Bucket::Ksp { "jvm" } else { target };
+                if let Some(selected) = choices.get(wanted).or_else(|| (wanted == "android").then(|| choices.get("jvm")).flatten()) {
+                    path.clone_from(selected);
+                } else {
+                    errors.push(Diag { file: module.file.clone(), line: d.from.line, column: 1, message: format!("{path} has no {wanted} target for {}", module.path), hint: format!("declare {wanted} in {path}") });
+                }
+            }
         }
         if let (Some(v), Some(i)) = (&project.default_variant, b.get(p, "defaultVariant")) {
             let mut names: Vec<String> = project.modules.iter().flat_map(|m| m.variants()).map(|v| v.name).collect();
@@ -1841,10 +1923,11 @@ impl<'e, 'a> Build<'e, 'a> {
         }
     }
 
-    fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, project_name: &str, kotlin: &str, plugin: AndroidPlugin) -> (Module, Option<Publishing>) {
+    fn module(&mut self, m: &ModuleSource, rec: &'e Rec<'a>, preset: Option<&str>, project_name: &str, kotlin: &str, plugin: AndroidPlugin, target: Option<(Kmp, See<'e, 'a>)>) -> (Module, Option<Publishing>) {
         let r = self.see(rec);
         if &*self.e.s.scopes[rec.scope].block == "assetPack" { return (self.asset_pack(m, r, preset), None); }
         let kind = match &*self.e.s.scopes[rec.scope].block {
+            "kmpLibrary" if target.as_ref().is_some_and(|(k,_)| k.target == "android") => ModuleKind::AndroidLibrary,
             "androidApplication" => ModuleKind::AndroidApplication,
             "androidLibrary" | "dynamicFeature" => ModuleKind::AndroidLibrary,
             "androidTest" => ModuleKind::AndroidTest,
@@ -1852,7 +1935,19 @@ impl<'e, 'a> Build<'e, 'a> {
         };
         let mut deps = vec![];
         self.all_dependencies(r, None, None, &mut deps);
-        let android = (kind != ModuleKind::JvmLibrary).then(|| self.android(r, kind, &m.path, project_name, &mut deps));
+        if let Some((k,_)) = &target {
+            for (test, scope) in [(false, Scope::Main), (true, Scope::Unit)] {
+                for name in k.sets(test) {
+                    for parent in [Some(r), self.rec(r, "sourceSets")].into_iter().flatten() {
+                        self.dependencies(parent, &name, scope, None, None, &mut deps);
+                        if let Some(set) = self.rec(parent, &name) {
+                            self.dependencies(set, "dependencies", scope, None, None, &mut deps);
+                        }
+                    }
+                }
+            }
+        }
+        let android = (kind != ModuleKind::JvmLibrary).then(|| self.android(target.as_ref().map_or(r, |t| t.1), kind, &m.path, project_name, &mut deps));
         let types = android.as_ref().map(|a| a.build_types.iter().map(|b| b.name.clone()).collect::<Vec<_>>());
         for e in &rec.exts {
             let before = deps.len();
@@ -1943,6 +2038,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }
         }
         let mut kotlin = self.rec(r, "kotlin").map_or_else(Kotlin::default, |k| Kotlin {
+            kmp: None,
             kapt: self.rec(k, "kapt").map(|a| Kapt {
                 arguments: self.map(a, "arguments").filter_map(|(key, item)| Some((key, text_of(item)?))).collect(),
                 javac_options: self.map(a, "javacOptions").filter_map(|(key, item)| Some((key, text_of(item)?))).collect(),
@@ -1977,6 +2073,8 @@ impl<'e, 'a> Build<'e, 'a> {
         if m.path == ":" && kotlin.module_name.is_none() {
             kotlin.module_name = Some(if project_name.is_empty() { "root".into() } else { project_name.into() });
         }
+        let java = target.as_ref().filter(|t| t.0.target == "jvm").and_then(|t| self.int(t.1, "java")).or_else(|| self.int(r, "java")).unwrap_or_default();
+        kotlin.kmp = target.map(|t| t.0);
         let publishing = self.rec(r, "publishing").map(|p| {
             let check_coord = |b: &mut Self, name: &str| -> Option<String> {
                 let val = b.text(p, name)?;
@@ -2034,7 +2132,7 @@ impl<'e, 'a> Build<'e, 'a> {
             tests: None,
             fixtures_of: None,
             preset: preset.map(Into::into),
-            java: self.int(r, "java").unwrap_or_default(),
+            java,
             kotlin,
             processor_options: self.map(r, "processorOptions").filter_map(|(k, v)| Some((k, text_of(v)?))).collect(),
             dependencies: deps,
@@ -2706,7 +2804,7 @@ impl<'e, 'a> Build<'e, 'a> {
             // A module without Android puts nothing together, so there is nothing to aggregate.
             hilt: on("hilt").map(|x| Hilt { aggregate: &*s.scopes[x.0.scope].name == "HiltAndroid" && self.flag(x, "aggregate") }),
             room: on("room").map(|x| Room { schema_directory: self.text(x, "schemaDirectory"), generate_kotlin: self.flag(x, "generateKotlin") }),
-            kotlin_serialization: on("kotlinSerialization").is_some(),
+            kotlin_serialization: on("kotlinSerialization").is_some() || on("serialization").is_some(),
             parcelize: on("parcelize").is_some(),
             view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| plugin.version().into())),
             data_binding: on("dataBinding").map(|x| DataBinding {
@@ -2858,6 +2956,41 @@ mod tests {
         let s = Sources::parse(Path::new("."), root, None, vec![("app".into(), app), ("lib".into(), lib)])
             .map_err(|e| e.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))?;
         Evaluated::new(&s).project().map_err(|e| e.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))
+    }
+
+    #[test]
+    fn kmp_projects_select_one_source_hierarchy_per_consumer() {
+        let sources = Sources::parse(Path::new("."), r#"project { name "demo", tools { kotlin "2.4.21" } }"#.into(), None, vec![
+            ("shared".into(), r#"kmpLibrary {
+              targets {
+                android { namespace "demo.shared", compileSdk 36, minSdk 24 }
+                jvm { java 11 }
+                iosArm64 { framework { baseName "Demo", isStatic true } }
+                linuxX64 {}
+              }
+              sourceSets {
+                commonMain { dependencies { api ["g:common:1"] } }
+                appleMain { implementation ["g:apple:1"] }
+                androidUnitTest { compileOnly ["g:test:1"] }
+              }
+              serialization {}
+              compose {}
+            }"#.into()),
+            ("desktop".into(), "jvmLibrary { dependencies { api [:projects.shared] } }".into()),
+            ("app".into(), r#"androidLibrary { namespace "demo.app", compileSdk 36, minSdk 24, dependencies { api [:projects.shared] } }"#.into())
+        ]).unwrap();
+        let p = Evaluated::new(&sources).project().unwrap();
+        assert!(matches!(&p.module(":desktop").unwrap().dependencies[0].on, On::Module(n) if n == ":shared@jvm"));
+        assert!(matches!(&p.module(":app").unwrap().dependencies[0].on, On::Module(n) if n == ":shared"));
+        assert_eq!(p.module(":shared@jvm").unwrap().java, 11);
+        let ios = p.module(":shared@iosArm64").unwrap();
+        assert_eq!(ios.konan(), Some("ios_arm64"));
+        assert_eq!(ios.kotlin.kmp.as_ref().unwrap().framework, Some(("Demo".into(),true)));
+        assert!(ios.features.kotlin_serialization && ios.features.compose.is_some());
+        let sees = |m: &Module, name: &str| m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.name == name));
+        assert!(sees(ios, "common") && sees(ios, "apple") && !sees(ios, "test"));
+        assert!(!sees(p.module(":shared@linuxX64").unwrap(), "apple"));
+        assert!(sees(p.module(":shared").unwrap(), "test"));
     }
 
     #[test]

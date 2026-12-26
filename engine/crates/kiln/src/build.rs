@@ -222,7 +222,7 @@ impl Engine {
         ran.sort_by(|a, b| a.start.total_cmp(&b.start));
         let artifacts = mods.iter().map(|m| {
             let kind = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
-            (m.path.clone(), kind, self.library_product(m))
+            (m.project_path().to_owned(), kind, self.library_product(m))
         }).collect();
         Ok(LibraryBuilt { artifacts, modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })
     }

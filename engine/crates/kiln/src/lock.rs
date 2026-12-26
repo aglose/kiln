@@ -136,7 +136,7 @@ impl Lock {
         let mut done = HashSet::new();
         for (n, l) in &self.lists {
             if !done.insert(n) { continue; } let p: Vec<&str> = n.split(' ').collect(); let mut head = n.clone();
-            if p.len() == 3 { let start = format!("{} {} ", p[0], p[1]); for (m, _) in self.lists.range(n.clone()..).take_while(|x| x.0.starts_with(&start)).filter(|x| x.1 == l) { if done.insert(m) { head.push_str(&m[start.len() - 1..]); } } }
+            if p.len() == 3 && p[0] != "klib" { let start = format!("{} {} ", p[0], p[1]); for (m, _) in self.lists.range(n.clone()..).take_while(|x| x.0.starts_with(&start)).filter(|x| x.1 == l) { if done.insert(m) { head.push_str(&m[start.len() - 1..]); } } }
             let _ = writeln!(o, "\n[{head}]"); for x in l { let _ = writeln!(o, "{x}"); }
         }
         o
@@ -146,7 +146,7 @@ impl Lock {
     pub fn apps(&self) -> BTreeSet<(String, String)> {
         self.lists.keys().filter_map(|k| {
             let p: Vec<&str> = k.split(' ').collect();
-            if p[0] != "runtime" || p.get(1).is_none_or(|m| m.contains('@')) { return None; }
+            if p[0] != "runtime" || p.get(1).is_none_or(|m| m.contains('@') && !m.ends_with("@jvm")) { return None; }
             match p.len() {
                 2 => Some((p[1].into(), String::new())),
                 3 => Some((p[1].into(), p[2].into())),
@@ -282,8 +282,28 @@ impl Lock {
     /// The second list says less: these class paths of the compilers only have another order. It counts for nothing unless two libraries have the same class.
     pub fn against(&self, m: &Value) -> (Vec<String>, Vec<String>) {
         let (mut out, mut order) = (vec![], vec![]);
+        // Gradle names a project once, even when several target compilations
+        // have independent class paths. Compare each with its own lock section.
+        let mut paths = Vec::new();
+        let mut aliases = BTreeMap::new();
         for x in m["modules"].as_array().into_iter().flatten() {
-            let path = x["path"].as_str().unwrap_or(""); let v = x["variant"].as_str().unwrap_or("");
+            let path = x["path"].as_str().unwrap_or("");
+            let v = x["variant"].as_str().unwrap_or("");
+            if let Some(targets) = x["kmp"]["targets"].as_object() {
+                for (target, cfg) in targets {
+                    let native = !matches!(target.as_str(), "android" | "jvm");
+                    let name = if target == "jvm" && targets.contains_key("android") { format!("{path}@jvm") } else { path.into() };
+                    let variant = if native { target } else if target == "android" { v } else { "" };
+                    if !cfg["compile"].is_array() || !native && !cfg["runtime"].is_array() {
+                        out.push(format!("{path}: missing Gradle class path for {target}"));
+                    }
+                    paths.push((cfg, name.clone(), variant, native));
+                    aliases.insert(format!("{path}@{target}"), path);
+                }
+            } else { paths.push((x, path.to_string(), v, false)); }
+        }
+        for (x, name, v, native) in paths {
+            let path = name.as_str();
             // Older Gradle snapshots could select a disabled flavor and
             // serialize null instead of a classpath. Empty arrays are valid.
             if x["kind"] == "androidApplication" && (!x["compile"].is_array() || !x["runtime"].is_array()) {
@@ -294,11 +314,15 @@ impl Lock {
                 ("testFixturesCompile", "compile"), ("testFixturesRuntime", "runtime"), ("testFixturesProcessors", "processors"), ("testFixturesApt", "apt"),
                 ("deviceCompile", "compile"), ("deviceRuntime", "runtime"), ("deviceApt", "apt")] {
                 let Some(a) = x[theirs].as_array() else { continue };
+                let ours = if native { "klib" } else { ours };
                 let device = theirs.starts_with("device");
                 let fixtures = theirs.starts_with("testFixtures");
                 let unit = theirs.starts_with("test") && !fixtures;
                 let test = if device { format!("{path}@androidTest") } else if fixtures { format!("{path}@testFixtures") } else { format!("{path}@test") };
                 let path = if device || fixtures || unit { &test } else { path };
+                if (native || x.get("path").is_none()) && !self.lists.contains_key(&key(ours, path, v)) {
+                    out.push(format!("{path}: missing {ours} {v} class path in kiln.lock"));
+                }
                 let none = vec![];
                 let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit || matches!(ours, "apt" | "kapt") || x["includedRoot"].is_string()).then_some(&none)) else { continue };
                 // Gradle resolves the test runtime with its target. Compare only
@@ -349,7 +373,7 @@ impl Lock {
                 }
                 for e in a.iter().filter(|e| e["unresolved"].is_string()) { let s = format!("Gradle itself does not find {} ({})", e["unresolved"].as_str().unwrap(), e["why"].as_str().unwrap_or("no reason given")); if !out.contains(&s) { out.push(s); } }
                 names.sort(); let me = if fixtures || ours == "kapt" { "-" } else { path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-") }; // Gradle adds a module to the class path of its tests in different ways.
-                let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| ours == "kapt" || !n.starts_with("./")).map(|n| n.split('#').next().unwrap()).collect(); if gradle == kiln { continue; }
+                let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let kiln: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| ours == "kapt" || !n.starts_with("./")).map(|n| aliases.get(n).copied().unwrap_or_else(|| n.split('#').next().unwrap())).collect(); if gradle == kiln { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), kiln.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
                 let to = if less.is_empty() && more.is_empty() && ours != "kapt" && (ours != "runtime" || unit || fixtures) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != kiln.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, kiln.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Kiln has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
             }
@@ -378,6 +402,7 @@ fn whole(p: &Project) -> String {
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {} {:?} {}", d.scope, d.configuration(), d.on, d.test_fixtures, d.exclude, d.transitive)).collect();
+    if let Some(k) = &m.kotlin.kmp { l.push(format!("kmp {}", k.target)); }
     if m.dir != m.owner().unwrap_or(&m.path).trim_start_matches(':').replace(':', "/") { l.push(format!("directory {}", m.dir)); }
     if let Some(f) = &m.testing.fixtures { l.push(format!("fixtures {} {}", f.enabled, f.android_resources)); }
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }

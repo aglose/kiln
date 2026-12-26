@@ -13,6 +13,7 @@ mod gaps;
 mod files;
 mod lock;
 mod ksp;
+mod kmp;
 mod kotlin_history;
 mod lint;
 mod licensee;
@@ -41,7 +42,7 @@ use server::Out;
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
-kiln build [MODULE | --module MODULE] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--offline] [--locked]
+kiln build [MODULE | --module MODULE] [--target NAME] [--framework] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--offline] [--locked]
       build an application or library; without a module, builds the application or all libraries when there is no app.
       --steps shows every step that ran, and why. --once keeps no process alive afterwards (also when CI is set).
       When the dependencies changed, Kiln finds the libraries and writes kiln.lock; with --locked, for CI, it refuses instead.
@@ -66,7 +67,7 @@ kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [
       build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
       --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator:1.5.0 helper and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
-kiln test [MODULE...] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
+kiln test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
       nothing new are not run again, unless --again says so. --only takes names such as FooTest, FooTest.saves or
       com.a.*, and may repeat. --define sets a property for this run, such as roborazzi.test.record=true
@@ -126,7 +127,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("target" | "variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("gradle") && plain != ["check"] { return Err("--gradle is for kiln check".into()); }
     if opt.contains_key("model") && plain != ["check"] && plain != ["import"] { return Err("--model is for kiln check or import".into()); }
     if opt.contains_key("gradle") && opt.contains_key("model") { return Err("choose either --gradle or --model".into()); }
@@ -154,7 +155,9 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     if run && opt.contains_key("bundle") { return Err("kiln run installs an APK. Remove --bundle".into()); }
     if publishing && opt.contains_key("bundle") { return Err("kiln publish packages a library (.jar or .aar). Remove --bundle".into()); }
     if !run && !instrument && opt.contains_key("device") { return Err("--device is for kiln run or device-test".into()); }
-    let how = How { run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
+    if opt.contains_key("target") && !matches!(plain.first(), Some(&"build" | &"test")) { return Err("--target is for build and test".into()); }
+    if opt.contains_key("framework") && (plain.first() != Some(&"build") || !opt.contains_key("target")) { return Err("--framework requires build --target and an Apple target".into()); }
+    let how = How { target: opt.get("target").cloned(), framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     let pick_module = |pos: &[&str]| -> Result<Option<String>, String> {
         match (pos.first(), opt.get("module")) {
             (Some(_), Some(_)) => Err("pass a module either positionally or with --module, not both".into()),
@@ -251,7 +254,10 @@ fn with_tests(p: &mut kiln_xdl::project::Project) {
     let fixtures: Vec<_> = p.modules.iter().filter(has_fixtures).map(|m| m.test_fixtures()).collect();
     let has = |m: &&kiln_xdl::project::Module| !m.is_synthetic() && m.kind != kiln_xdl::project::ModuleKind::AndroidTest
         && p.module(&format!("{}@test", m.path)).is_none()
-        && fs::read_dir(p.root.join(&m.dir).join("src")).into_iter().flatten().flatten().any(|d| d.file_name().to_str().and_then(|n| n.strip_prefix("test")).is_some_and(|n| n != "Fixtures" && !n.starts_with(|c: char| c.is_ascii_lowercase())) && !files::list(&d.path(), &|n| n.ends_with(".kt") || n.ends_with(".java")).is_empty());
+        && m.konan().is_none()
+        && if let Some(k) = &m.kotlin.kmp {
+            k.sets(true).iter().any(|set| !files::list(&p.root.join(&m.dir).join("src").join(set), &|n| n.ends_with(".kt") || n.ends_with(".java")).is_empty())
+        } else { fs::read_dir(p.root.join(&m.dir).join("src")).into_iter().flatten().flatten().any(|d| d.file_name().to_str().and_then(|n| n.strip_prefix("test")).is_some_and(|n| n != "Fixtures" && !n.starts_with(|c: char| c.is_ascii_lowercase())) && !files::list(&d.path(), &|n| n.ends_with(".kt") || n.ends_with(".java")).is_empty()) };
     let l: Vec<_> = p.modules.iter().filter(has).map(|m| m.unit_tests()).collect();
     if !fixtures.is_empty() || !l.is_empty() { p.modules.extend(fixtures); p.modules.extend(l); p.modules.sort_by(|a, b| a.path.cmp(&b.path)); }
 }
@@ -261,7 +267,7 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     if let Err(fs::TryLockError::WouldBlock) = guard.try_lock() { out('e', "waiting for another build of this project"); guard.lock().map_err(files::err(&g))?; } Ok(guard)
 }
 /// How a command was asked for.
-#[derive(Default, Clone)] struct How { run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
+#[derive(Default, Clone)] struct How { target: Option<String>, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
     bundle: bool }
 fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
     // Licensee also resolves POM-only components and applies project policy.
@@ -273,7 +279,7 @@ fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps:
     }
     // Who once asked for the libraries of tests keeps getting them.
     let before: BTreeSet<String> = p.modules.iter().map(|m| m.path.clone()).collect();
-    if old.tests() { with_tests(p); }
+    if old.tests() || p.modules.iter().any(|m| m.kotlin.kmp.is_some()) { with_tests(p); }
     let t = std::time::Instant::now(); let store = files::Store::open(); let r = solve::open(p, &store, how.offline)?; let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut devices = instrument::locked_targets(old, p);
     devices.extend(how.instrument.iter().cloned());
@@ -349,7 +355,7 @@ fn pick_variant(p: &kiln_xdl::project::Project, m: &kiln_xdl::project::Module, h
 }
 /// For a library-only project, selects an anchor `(module, variant)` and every non-synthetic library's `(path, variant)`.
 fn library_targets(p: &kiln_xdl::project::Project, how: &How) -> Result<(String, kiln_xdl::project::Variant, Vec<(String, String)>), String> {
-    let libs: Vec<&kiln_xdl::project::Module> = p.modules.iter().filter(|m| !m.is_synthetic() && !m.is_feature() && !m.is_asset_pack() && matches!(m.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary)).collect();
+    let libs: Vec<&kiln_xdl::project::Module> = p.modules.iter().filter(|m| m.konan().is_none() && !m.is_synthetic() && !m.is_feature() && !m.is_asset_pack() && matches!(m.kind, kiln_xdl::project::ModuleKind::AndroidLibrary | kiln_xdl::project::ModuleKind::JvmLibrary)).collect();
     if libs.is_empty() { return Err("this project has no application".into()); }
     let android_libs: Vec<_> = libs.iter().copied().filter(|m| m.android.is_some()).collect();
     let (anchor, v) = if !android_libs.is_empty() {
@@ -418,8 +424,13 @@ fn lock_cmd(r: &Path, module: Option<&str>, how: &How, out: &Out) -> Result<(), 
     } else if targets.is_empty() || how.variant.is_some() {
         match library_targets(&p, how) {
             Ok((_, _, libs)) => targets.extend(libs),
-            Err(_) if how.variant.is_none() && style::used(&p) => {}
+            Err(_) if how.variant.is_none() && (style::used(&p) || p.modules.iter().any(|m| m.konan().is_some())) => {}
             Err(e) => return Err(e),
+        }
+    }
+    if module.is_none() && p.modules.iter().any(|m| m.kotlin.kmp.is_some()) {
+        for m in p.modules.iter().filter(|m| !m.is_synthetic() && m.konan().is_none() && m.kind == kiln_xdl::project::ModuleKind::JvmLibrary) {
+            targets.insert((m.path.clone(), String::new()));
         }
     }
     targets.extend(style::targets(&p, how)?);
@@ -434,6 +445,19 @@ fn build(root: &Path, module: Option<&str>, how: &How, held: &mut Option<Engine>
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
     // Two builds must not write the same files. The lock ends with this function or this process.
     let _guard = alone(root, out)?; why::begin(root)?; let mut p = load(root)?; with_referenced_fixtures(&mut p);
+    let selection;
+    let module = if let Some(target) = how.target.as_deref() {
+        if how.bundle { return Err("--target cannot produce an Android app bundle".into()); }
+        selection = kmp::select(&p, module, target)?;
+        if p.module(&selection).unwrap().konan().is_some() {
+            return kmp::run(root, p, &[selection], None, how, out);
+        }
+        if how.framework { return Err("--framework requires an Apple target".into()); }
+        Some(selection.as_str())
+    } else { module };
+    if module.and_then(|n| p.module(n)).is_some_and(|m| m.konan().is_some()) {
+        return Err("choose a Kotlin/Native target with --target".into());
+    }
     // Dispatch library builds when a library module is requested explicitly or the project has no application (and not `kiln run` / `--bundle`).
     if !how.run {
         if let Some(m) = module {
@@ -552,6 +576,20 @@ fn slowest(o: &test::Outcome) -> Vec<serde_json::Value> {
 }
 fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     use test::How as H; let t = std::time::Instant::now(); let json = how.json; let _guard = alone(root, out)?; let mut p = load(root)?; with_tests(&mut p);
+    let selected;
+    let names;
+    let of = if let Some(target) = how.target.as_deref() {
+        selected = if of.is_empty() {
+            p.modules.iter().filter(|m| !m.is_synthetic() && m.kotlin.kmp.as_ref().is_some_and(|k| k.target == target && k.sets(true).iter().any(|set|
+                !files::list(&root.join(&m.dir).join("src").join(set), &|n| n.ends_with(".kt")).is_empty()))).map(|m| m.path.clone()).collect::<Vec<_>>()
+        } else { of.iter().map(|m| kmp::select(&p, Some(m), target)).collect::<Result<Vec<_>,_>>()? };
+        if selected.is_empty() { return Err(format!("no KMP tests for {target}")); }
+        if p.module(&selected[0]).unwrap().konan().is_some() {
+            return kmp::run(root, p, &selected, Some(want), how, out);
+        }
+        names = selected.iter().map(String::as_str).collect::<Vec<_>>();
+        &names[..]
+    } else { of };
     let (app, v, lock_targets) = if !solve::apps(&p).is_empty() {
         let (a, v) = choose(&p, None, how)?;
         let targets = vec![(a.clone(), v.name.clone())];

@@ -44,7 +44,7 @@ def choose = {
     if (one == null) throw new GradleException(apps ? "no application has the variant $V; there are: ${every*.name.unique().join(', ')}" : "no Android module has the variant $V; there are: ${every*.name.unique().join(', ')}")
     V = one.name; flavorsOf = one.flavors; typeOf = one.type
   } else {
-    def jvms = gradle.rootProject.allprojects.findAll { it.extensions.findByName("java") != null }
+    def jvms = gradle.rootProject.allprojects.findAll { it.extensions.findByName("java") != null || it.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform") }
     if (!jvms) throw new GradleException("no module of this project applies an Android or Java plugin")
     if (V && V != "main") throw new GradleException("JVM-only projects have no variant $V")
     V = ""; flavorsOf = [:]; typeOf = null
@@ -271,6 +271,10 @@ def builtinAction = { t, wrapper ->
   def action = field.get(wrapper).getClass()
   def owner = null
   switch (action.name) {
+    case 'org.jetbrains.kotlin.gradle.plugin.diagnostics.checkers.KmpPartiallyResolvedDependenciesChecker$runChecks$2$1':
+      if (t.name != "kmpPartiallyResolvedDependenciesChecker") return false
+      owner = t.project.plugins.findPlugin("org.jetbrains.kotlin.multiplatform")
+      break
     case 'com.android.build.gradle.tasks.KotlinCompileCreationAction$ensureConsistentJvmTargetWithJavaCompileTask$1':
     case 'com.android.build.gradle.tasks.JavaCompileKt$recordAnnotationProcessors$1':
     case 'com.android.build.gradle.tasks.JavaCompileUtils$checkDeprecatedSourceAndTargetAtExecutionTime$1':
@@ -977,6 +981,62 @@ def describe = { p ->
     }*.path.sort() }
     return m + [kind: "assetPack", pack: [name: attempt { pack.packName.orNull }, delivery: attempt { pack.dynamicDelivery.deliveryType.orNull }, instant: attempt { pack.instantDelivery.deliveryType.orNull }],
       extraWork: makers == null ? ["unverified task wiring for ${p.path}".toString()] : makers.collect { "task ${it} that makes files of the asset pack".toString() }]
+  }
+  if (p.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform")) {
+    def kotlin = p.extensions.getByName("kotlin")
+    def legacy = p.plugins.hasPlugin("com.android.library")
+    def androidKmp = p.plugins.hasPlugin("com.android.kotlin.multiplatform.library")
+    def gaps = [], targets = [:], sets = [:], deps = declared(p)
+    m.kind = "kmpLibrary"
+    m.versions = [kotlin: kotlin.coreLibrariesVersion]
+    m.variant = legacy ? variantOf(a) : V ?: "debug"
+    m.serialization = p.plugins.hasPlugin("org.jetbrains.kotlin.plugin.serialization")
+    m.compose = p.plugins.hasPlugin("org.jetbrains.kotlin.plugin.compose")
+    if (p.plugins.hasPlugin("org.jetbrains.kotlin.native.cocoapods")) gaps << "KMP CocoaPods integration"
+    if (p.plugins.hasPlugin("org.jetbrains.compose") || p.file("src").listFiles()?.any { new File(it, "composeResources").isDirectory() })
+      gaps << "Compose Multiplatform resources"
+    kotlin.targets.each { t ->
+      def platform = t.platformType.toString(), name = t.name
+      if (platform == "common") return
+      if (!(name in ["android", "jvm", "macosArm64", "iosSimulatorArm64", "iosArm64", "linuxX64"])) {
+        gaps << "KMP target $name ($platform)".toString()
+        return
+      }
+      def c = t.compilations.findByName(legacy && name == "android" ? m.variant : "main")
+      if (!c) { gaps << "KMP compilation $name".toString(); return }
+      def cfg = [compile: classpath(p, c.compileDependencyConfigurationName)]
+      if (name in ["jvm", "android"]) {
+        cfg.runtime = classpath(p, c.runtimeDependencyConfigurationName)
+        def jvm = attempt { c.compileTaskProvider.get().compilerOptions.jvmTarget.orNull.target }
+        if (jvm) cfg.java = jvm.tokenize('.').last().toInteger()
+      } else {
+        if (t.compilations.any { !it.cinterops.empty }) gaps << "KMP cinterop for $name".toString()
+        def frameworks = t.binaries.findAll { it.outputKind.toString().equalsIgnoreCase("framework") }.collect {
+          [baseName: it.baseName, isStatic: it.isStatic()]
+        }.unique()
+        if (frameworks) cfg.framework = frameworks.first()
+        if (frameworks.size() > 1) gaps << "KMP multiple framework settings for $name".toString()
+      }
+      if (name == "android") {
+        if (!legacy && !androidKmp) gaps << "unrecognized KMP Android plugin"
+        cfg.namespace = legacy ? a.namespace : t.namespace
+        cfg.compileSdk = legacy ? a.compileSdk : t.compileSdk
+        cfg.minSdk = legacy ? a.defaultConfig.minSdk : t.minSdk
+        m.agp = attempt { t.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
+      }
+      targets[name] = cfg
+    }
+    kotlin.sourceSets.each { set ->
+      def config = [dirs: set.kotlin.srcDirs*.path, dependsOn: set.dependsOn*.name]
+      ["api", "implementation", "compileOnly", "runtimeOnly"].each { bucket ->
+        def list = deps[set.name + cap(bucket)]
+        if (list) config[bucket] = list
+      }
+      sets[set.name] = config
+    }
+    m.kmp = [targets: targets, sourceSets: sets, gaps: gaps]
+    if (!targets) throw new GradleException("No supported KMP target in " + p.path + ": " + gaps.join(", "))
+    return m
   }
   if (a == null && !p.extensions.findByName("java")) return m + [kind: "none"]
   def literals = attempt { kotlinStrings(p) } ?: []

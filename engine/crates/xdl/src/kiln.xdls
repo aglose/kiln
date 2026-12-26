@@ -187,7 +187,10 @@ record Files {
   files: [String]
 }
 
-record Dependencies {
+record Dependencies with DependencyBuckets {}
+
+/// Dependencies grouped by how a compilation uses them.
+trait DependencyBuckets {
   /// Compiled against here, and by modules that depend on this one.
   api: [Dependency]?
   /// Compiled against here only.
@@ -454,7 +457,7 @@ record Lint {
 }
 
 /// Everything with an Android manifest.
-trait Android {
+trait Android with ComposeHost {
   /// The package of the generated classes `R` and `BuildConfig`.
   namespace: String
   /// The version of Android that the code is compiled against.
@@ -853,7 +856,7 @@ trait Feature {
 }
 
 /// Jetpack Compose: the compiler plugin and the libraries.
-extension Compose with Feature for Android {
+extension Compose with Feature for ComposeHost {
   compose {
     /// Files in the project's folder that name classes which are stable though the compiler cannot see it.
     stabilityFiles: [String]?
@@ -1106,4 +1109,131 @@ extension Detekt for Module {
     /// Not these files, as paths in their source folder: "**/generated/**".
     exclude: [String]?
   }
+}
+
+/// Modules that can run the Compose compiler.
+trait ComposeHost {}
+
+/// Kotlin shared across independently resolved platform compilations.
+root KmpLibrary with Module & ComposeHost & KmpTargets & KmpSets {
+  kmpLibrary {
+    /// Target declarations may also be grouped here.
+    targets: Targets?
+    /// Source sets may also be grouped here.
+    sourceSets: SourceSets?
+  }
+}
+
+/// Compiler plugin for kotlinx.serialization.
+extension Serialization with Feature for KmpLibrary {
+  serialization {}
+}
+
+/// Platforms built by this library.
+record Targets with KmpTargets {}
+
+/// Each declaration enables one platform.
+trait KmpTargets {
+  /// Kotlin on the JVM.
+  jvm: KmpJvm?
+  /// Android library with its own SDK and namespace.
+  android: KmpAndroid?
+  /// Apple silicon Macs.
+  macosArm64: KmpApple?
+  /// iOS simulator on Apple silicon.
+  iosSimulatorArm64: KmpApple?
+  /// iOS devices.
+  iosArm64: KmpApple?
+  /// 64-bit Linux on Intel or AMD.
+  linuxX64: KmpLinux?
+}
+
+/// Android library settings for androidMain.
+record KmpAndroid with Android {
+  /// Required resource prefix.
+  resourcePrefix: ResourcePrefix?
+  /// Shrinker rules for the consuming application.
+  consumerKeepRules: [String]?
+  /// Native packages for consumers.
+  prefabPublishing: [String: PrefabModule]?
+}
+
+/// JVM bytecode settings.
+record KmpJvm {
+  /// Overrides the module's Java version.
+  java: Int?
+}
+
+/// Linux native library.
+record KmpLinux {}
+
+/// Apple library and optional Objective-C bridge.
+record KmpApple {
+  /// Also link an Apple framework.
+  framework: AppleFramework?
+}
+
+/// Framework settings for one target.
+record AppleFramework {
+  /// Name of the binary, header and bundle.
+  baseName: String
+  /// Link statically instead of producing a dynamic library.
+  isStatic: Bool = false
+}
+
+/// Dependency declarations for the default source hierarchy.
+record SourceSets with KmpSets {}
+
+/// Dependencies shared with all descendants.
+trait KmpSets {
+  /// Dependencies of src/commonMain/kotlin.
+  commonMain: KmpSet?
+  /// Dependencies of src/commonTest/kotlin.
+  commonTest: KmpSet?
+  /// Dependencies of src/jvmMain/kotlin.
+  jvmMain: KmpSet?
+  /// Dependencies of src/jvmTest/kotlin.
+  jvmTest: KmpSet?
+  /// Dependencies of src/androidMain/kotlin.
+  androidMain: KmpSet?
+  /// Dependencies of src/androidUnitTest/kotlin.
+  androidUnitTest: KmpSet?
+  /// Dependencies of src/nativeMain/kotlin.
+  nativeMain: KmpSet?
+  /// Dependencies of src/nativeTest/kotlin.
+  nativeTest: KmpSet?
+  /// Dependencies of src/appleMain/kotlin.
+  appleMain: KmpSet?
+  /// Dependencies of src/appleTest/kotlin.
+  appleTest: KmpSet?
+  /// Dependencies of src/iosMain/kotlin.
+  iosMain: KmpSet?
+  /// Dependencies of src/iosTest/kotlin.
+  iosTest: KmpSet?
+  /// Dependencies shared by macOS compilations.
+  macosMain: KmpSet?
+  /// Test dependencies shared by macOS compilations.
+  macosTest: KmpSet?
+  /// Dependencies of src/macosArm64Main/kotlin.
+  macosArm64Main: KmpSet?
+  /// Dependencies of src/macosArm64Test/kotlin.
+  macosArm64Test: KmpSet?
+  /// Dependencies of src/iosSimulatorArm64Main/kotlin.
+  iosSimulatorArm64Main: KmpSet?
+  /// Dependencies of src/iosSimulatorArm64Test/kotlin.
+  iosSimulatorArm64Test: KmpSet?
+  /// Dependencies of src/iosArm64Main/kotlin.
+  iosArm64Main: KmpSet?
+  /// Dependencies of src/iosArm64Test/kotlin.
+  iosArm64Test: KmpSet?
+  /// Dependencies of src/linuxX64Main/kotlin.
+  linuxX64Main: KmpSet?
+  /// Dependencies of src/linuxX64Test/kotlin.
+  linuxX64Test: KmpSet?
+}
+
+/// Dependencies may be written directly or under dependencies.
+record KmpSet with DependencyBuckets {
+  /// Libraries and projects visible to this source set.
+  dependencies: Dependencies?
 }

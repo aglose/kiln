@@ -35,7 +35,7 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
                 // Kotlin's plugin gives its own libraries its version when nobody names one.
                 if l.version.is_none() && l.group == "org.jetbrains.kotlin" && !bom { slot.1.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(&p.kotlin_version), constraint: true, ..Default::default() }); }
                 // In a module without Android its plugin also asks for the part that fits what runs the tests.
-                if m.tests.is_some() && m.android.is_none() && l.group == "org.jetbrains.kotlin" && l.name == "kotlin-test" {
+                if m.tests.is_some() && (m.android.is_none() || m.kotlin.kmp.is_some()) && l.group == "org.jetbrains.kotlin" && l.name == "kotlin-test" {
                     let part = if m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.group == "org.junit.jupiter")) { "junit5" } else { "junit" };
                     slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: version.clone(), capabilities: vec![(l.group.as_str().into(), format!("kotlin-test-framework-{part}").as_str().into())], ..Default::default() });
                 }
@@ -253,11 +253,20 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         }).collect()
     };
     let no_apps = self::apps(p).is_empty();
+    // Lock all declared KMP targets together, including test dependencies.
+    // This keeps switching targets possible in a disconnected build.
+    for m in p.modules.iter().filter(|m| m.kotlin.kmp.is_some() && !m.is_synthetic() && m.konan().is_none()) {
+        if !roots.iter().any(|(path,_)| path == &m.path) {
+            let v = m.variants().into_iter().next().unwrap();
+            roots.push((m.path.clone(), v.name));
+        }
+    }
     for (path, name) in &roots {
+        if p.module(path).is_some_and(|m| m.konan().is_some()) { continue; }
         let app = p.module(path).ok_or_else(|| format!("there is no module {path}"))?; let v = app.variants().into_iter().find(|v| v.name == *name).ok_or_else(|| format!("{path} has no variant {name}"))?;
         // Everything the target is made of, and what those modules only compile against.
         let device = devices.contains(&(path.clone(), name.clone()));
-        let is_root = all_apps.contains(&(path.clone(), name.clone()));
+        let is_root = app.kotlin.kmp.is_some() || all_apps.contains(&(path.clone(), name.clone()));
         let mut todo: Vec<&Module> = if app.kind == ModuleKind::AndroidApplication {
             p.modules.iter().filter(|m| m.is_synthetic()).chain([app]).collect()
         } else { vec![app] };
@@ -296,7 +305,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
             todo.extend(m.owner().and_then(|t| p.module(t)));
             if let Some(t) = &m.tests { todo.extend(p.module(&format!("{t}@testFixtures"))); }
-            if no_apps && is_root && !m.is_synthetic() {
+            if (no_apps || m.kotlin.kmp.is_some()) && is_root && !m.is_synthetic() {
                 todo.extend(p.module(&format!("{}@test", m.path)));
                 todo.extend(p.module(&format!("{}@testFixtures", m.path)));
             }
@@ -447,6 +456,34 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             }
         }
     }
+    // A native linker needs implementation dependencies of project libraries
+    // as well as their exported API. Resolve them in one target-specific graph.
+    let native = p.modules.iter().filter(|m| m.konan().is_some() && !m.is_synthetic());
+    let w = worlds.len();
+    let mut projects = HashMap::new();
+    for m in native {
+        let k = m.kotlin.kmp.as_ref().unwrap();
+        let v = &m.variants()[0];
+        let main = deps(p, m, v, Scope::Main, COMPILE, None);
+        let mut published = side("native", "kotlin-api", deps(p, m, v, Scope::Main, RUNTIME, None));
+        published.attributes.push((kiln_resolve::model::PLATFORM.into(), "native".into()));
+        published.attributes.push((kiln_resolve::model::NATIVE_TARGET.into(), m.konan().unwrap().into()));
+        projects.insert(Text::from(m.path.as_str()), Arc::new(Component { from: usize::MAX, variants: vec![published] }));
+        for test in [false, true] {
+            let mut all = main.clone();
+            let mut first: Vec<_> = own(m, v, COMPILE).collect();
+            if test {
+                all.extend(deps(p, m, v, Scope::Unit, COMPILE, None));
+                first.extend(own_in(m, v, Scope::Unit, COMPILE));
+            }
+            let path = format!("{}{}", k.project, if test { "@test" } else { "" });
+            jobs.push(Job { key: crate::lock::key("klib", &path, k.target), m,
+                request: Request::native(Use::Compile, m.konan().unwrap()), root: side("root", "", all),
+                app: w, first, manifests: None, on: m.dependencies.iter().collect() });
+        }
+    }
+    worlds.push(projects);
+    own_files.push(HashMap::new());
     let tools = independent_tools(p);
     if !tools.is_empty() {
         // They have nothing to do with the modules, and what the project forces for its own code is not for them.
@@ -518,7 +555,7 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             let strict = list.iter().filter(|n| n.starts_with("./") || keep.contains(*n)).cloned().collect();
             l.lists.insert(format!("strictCompile {target}"), strict);
         }
-        if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("runtime ") && !j.m.is_synthetic() { l.lists.insert(j.key.clone(), list); }
+        if let Some(k) = &j.manifests { l.lists.insert(k.clone(), man); } if !list.is_empty() || j.key.starts_with("klib ") || j.key.starts_with("runtime ") && !j.m.is_synthetic() { l.lists.insert(j.key.clone(), list); }
     }
     for (path, variant) in devices {
         match p.module(path).map(|m| m.kind) {
@@ -611,7 +648,7 @@ fn rules(p: &Project, module: Option<&Module>) -> Rules {
 /// Which applications there are to choose from.
 pub fn apps(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| m.kind == ModuleKind::AndroidApplication && !m.is_synthetic()).map(|m| m.path.as_str()).collect() }
 /// Which library modules there are to choose from.
-pub fn libraries(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && !m.is_synthetic() && !m.is_feature() && !m.is_asset_pack()).map(|m| m.path.as_str()).collect() }
+pub fn libraries(p: &Project) -> Vec<&str> { p.modules.iter().filter(|m| matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && m.konan().is_none() && !m.is_synthetic() && !m.is_feature() && !m.is_asset_pack()).map(|m| m.path.as_str()).collect() }
 
 /// Gets the files that this machine does not have yet; all of them at the same time, without reading what the repositories say about them.
 pub fn fetch<'a>(p: &Project, l: &Lock, wanted: impl Iterator<Item = &'a str>, store: &Store, offline: bool) -> Res<(usize, u64)> {

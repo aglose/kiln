@@ -26,6 +26,7 @@ impl Engine {
         self.source_sets(m, prefix)
     }
     fn source_sets(&self, m: &Module, prefix: Option<&str>) -> Vec<String> {
+        if let Some(k) = &m.kotlin.kmp { return k.sets(prefix.is_some()); }
         let mut sets = vec!["main".to_string()];
         if m.android.is_some() {
             let v = self.variant(m);
@@ -424,6 +425,13 @@ impl Engine {
     /// Both the stub and ordinary compilation need the same language, friends and plugins.
     fn kotlin_args(&self, m: &Module, at: &Path, step: &str) -> Res<(Msg, String)> {
         let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
+        if m.kotlin.kmp.is_some() {
+            let common = self.sets(m).remove(0);
+            let files: Vec<_> = self.folders_in(m, "kotlin", vec![common]).iter()
+                .flat_map(|d| list(d, &|n| n.ends_with(".kt"))).map(|p| s(&p)).collect();
+            a.push("-Xmulti-platform".into());
+            if !files.is_empty() { a.push(format!("-Xcommon-sources={}", files.join(","))); }
+        }
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
         if m.android.is_some() { a.push("-no-jdk".into()); } else { a.extend(["-jdk-home".into(), s(&self.java)]); }
         // The Android plugin adds these two by itself.
@@ -641,6 +649,8 @@ impl Engine {
         // compile the whole module if generated delegation could target local source.
         // Restoring a verified whole result never mixes source and binary
         // declarations. Keep it eligible even if partial compilation is unsafe.
+        // The expect and actual sides must be compiled in the same invocation.
+        let old = old.filter(|_| m.kotlin.kmp.is_none());
         let can_restore = old.is_some();
         // The action cache brings the classes without Kotlin's own incremental caches.
         let old = old.filter(|o| {
@@ -855,7 +865,7 @@ fn hilt_options(m: &Module) -> impl Iterator<Item = (&'static str, &'static str)
 fn joined<'a>(parts: impl IntoIterator<Item = &'a String>) -> String { parts.into_iter().fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) }) }
 /// The name Kotlin puts into its class files: that of the folder, as in Gradle.
 pub fn name(m: &Module) -> String {
-    let n = |p: &str| m.kotlin.module_name.clone().unwrap_or_else(|| p.rsplit(':').next().unwrap_or(p).to_string());
+    let n = |p: &str| m.kotlin.module_name.clone().unwrap_or_else(|| m.kotlin.kmp.as_ref().map_or(p, |k| k.project.as_str()).rsplit(':').next().unwrap_or(p).to_string());
     if let Some(t) = &m.tests { if m.android.is_some() { n(t) } else { format!("{}_test", n(t)) } }
     else if let Some(t) = &m.fixtures_of { if m.android.is_some() { n(t) } else { format!("{}_testFixtures", n(t)) } }
     else { n(&m.path) }

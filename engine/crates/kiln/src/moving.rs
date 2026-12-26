@@ -141,7 +141,7 @@ pub fn verify(root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()
         if requested != name { return Err(format!("Gradle model describes {name}, expected {requested}")); }
     }
     let dirs = included_dirs(&m);
-    let real = || p.modules.iter().filter(|x| !x.is_synthetic());
+    let real = || p.modules.iter().filter(|x| !x.is_synthetic() && x.kotlin.kmp.as_ref().is_none_or(|k| k.project == x.path));
     for module in real() {
         if !modules.iter().any(|x| x["path"] == module.path && x["kind"] != "none") {
             return Err(format!("{}: module is missing from the Gradle model", module.path));
@@ -151,6 +151,8 @@ pub fn verify(root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()
         return Err("saved model does not match the Gradle inputs. Run kiln check --gradle".into());
     }
     for (path, variant) in targets(&p, v)? {
+        // Target-specific paths are checked together in Lock::against.
+        if p.module(&path).is_some_and(|m| m.kotlin.kmp.is_some()) { continue; }
         let target = modules.iter().find(|x| x["path"] == path).ok_or_else(|| format!("missing Gradle target {path}"))?;
         if target["variant"].as_str().unwrap_or("") != variant {
             return Err(format!("{path}: Gradle target does not describe variant {variant}"));

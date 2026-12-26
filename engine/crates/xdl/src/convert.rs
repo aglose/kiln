@@ -40,7 +40,7 @@ pub(crate) const PLUGIN_ARGUMENTS: [&str; 2] = ["-Xuse-inline-scopes-numbers", "
 const COMPILER: [&str; 4] = ["kotlin.", "java", "compose.", "processorOptions"];
 
 /// The end of a plugin's class name, and Kiln's word for it. An empty word: it has no part in building the app.
-const PLUGINS: [(&str, &str); 31] = [
+const PLUGINS: [(&str, &str); 32] = [
     ("ComposeCompilerGradleSubplugin", "compose"),
     ("HiltGradlePlugin", "hilt"),
     ("RoomGradlePlugin", "room"),
@@ -62,6 +62,7 @@ const PLUGINS: [(&str, &str); 31] = [
     ("BuildMetricsPlugin", ""),
     ("KotlinBaseApiPlugin", ""),
     ("KotlinPluginWrapper", ""),
+    ("KotlinMultiplatformPluginWrapper", ""),
     ("KotlinAndroidPluginWrapper", ""),
     ("ScriptingGradleSubplugin", ""),
     ("ScriptingKotlinGradleSubplugin", ""),
@@ -87,7 +88,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
                 | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin" | "JavaTestFixturesPlugin");
         }
         if p == "com.android.build.gradle.AndroidKaptPlugin" { return true; }
-        if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin" | "DynamicFeaturePlugin" | "AssetPackPlugin") { return true; }
+        if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin" | "DynamicFeaturePlugin" | "AssetPackPlugin" | "KotlinMultiplatformAndroidPlugin") { return true; }
         if p == "app.cash.sqldelight.gradle.SqlDelightPlugin" && crate::sqldelight::model(m).is_some() { return true; }
         // A generic compiler integration does not by itself prove its Gradle
         // wrapper has no other effects. Recognize these standard wrappers
@@ -685,6 +686,43 @@ impl Names<'_> {
         let path = text(m, "path").ok_or("a module has no path")?;
         let dir = text(m, "dir").ok_or("a module has no dir")?;
         let kind = text(m, "kind").unwrap_or_default();
+        if kind == "kmpLibrary" {
+            let mut facts = vec![];
+            let k = &m["kmp"];
+            for (name, cfg) in k["targets"].as_object().ok_or("missing KMP targets")? {
+                match name.as_str() {
+                    "android" => {
+                        let namespace = text(cfg, "namespace").ok_or_else(|| format!("{path}: missing KMP Android namespace"))?;
+                        facts.push(Fact::one("android.namespace", quote(&namespace)));
+                        for field in ["compileSdk", "minSdk"] {
+                            let version = cfg[field].as_i64().ok_or_else(|| format!("{path}: missing KMP Android {field}"))?;
+                            facts.push(Fact::one(format!("android.{field}"), version.to_string()));
+                        }
+                        if let Some(java) = cfg["java"].as_i64() { facts.push(Fact::one("java", java.to_string())); }
+                    }
+                    "jvm" if cfg["java"].is_number() => facts.push(Fact::one("jvm.java", cfg["java"].to_string())),
+                    _ if cfg["framework"].is_object() => {
+                        let framework = &cfg["framework"];
+                        facts.push(Fact::one(format!("{name}.framework.baseName"), quote(&text(framework,"baseName").ok_or("missing framework name")?)));
+                        facts.push(Fact::one(format!("{name}.framework.isStatic"), (framework["isStatic"] == true).to_string()));
+                    }
+                    _ => facts.push(Fact::one(name, "{}")),
+                }
+            }
+            for feature in ["serialization","compose"] {
+                if m[feature] == true { facts.push(Fact::one(feature, "{}")); }
+            }
+            for (set, cfg) in k["sourceSets"].as_object().into_iter().flatten() {
+                let schema = Schema::kiln();
+                if !schema.scopes[schema.scope("KmpSets").unwrap()].props.iter().any(|p| &*p.name == set) { continue; }
+                for bucket in ["api","implementation","compileOnly","runtimeOnly"] {
+                    for d in list(cfg,bucket) {
+                        facts.push(Fact::of(format!("{set}.{bucket}"), self.dependency(d)?));
+                    }
+                }
+            }
+            return Ok(Module { path, dir, kind, conventions: BTreeSet::new(), facts, unknown: &[] });
+        }
         if kind == "assetPack" {
             let fact = |at: &str, key: &str| text(&m["pack"], key).map(|v| Fact::one(at, quote(&v))).ok_or_else(|| format!("{path}: Gradle does not say the {key} of the asset pack"));
             let facts = vec![fact("packName", "name")?, fact("deliveryType", "delivery")?];

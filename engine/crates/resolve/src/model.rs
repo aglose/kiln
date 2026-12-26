@@ -48,6 +48,7 @@ pub const ELEMENTS: &str = "org.gradle.libraryelements";
 pub const BUNDLING: &str = "org.gradle.dependency.bundling";
 pub const ENVIRONMENT: &str = "org.gradle.jvm.environment";
 pub const JVM: &str = "org.gradle.jvm.version";
+pub const NATIVE_TARGET: &str = "org.jetbrains.kotlin.native.target";
 pub const PLATFORM: &str = "org.jetbrains.kotlin.platform.type";
 pub const BUILD_TYPE: &str = "com.android.build.api.attributes.BuildTypeAttr";
 pub const FLAVOR: &str = "com.android.build.api.attributes.ProductFlavor:";
