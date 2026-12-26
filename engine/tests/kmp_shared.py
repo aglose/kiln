@@ -85,6 +85,10 @@ def digest(archive, target, marker):
         assert any("MetroFactory" in name for name in classes.namelist())
         assert target.encode() in classes.read("sample/PlatformKt.class")
         assert b"androidx/compose/runtime/Composer" in classes.read("sample/Screen0Kt.class")
+        # A parallel Kotlin 2.5.0 backend can report success and emit a
+        # 67-byte CommonKt facade without either method or Kotlin metadata.
+        facade = classes.read("sample/CommonKt.class")
+        assert all(symbol in facade for symbol in (b"label", b"Panel", b"Lkotlin/Metadata;")), len(facade)
         assert marker.encode() in classes.read("sample/BannerKt.class"), marker
     return hashlib.sha256(archive.read_bytes()).hexdigest()
 
@@ -100,13 +104,17 @@ def run(root, binary, label, target, args):
         if phase != "initial":
             command.append("--offline")
         start = time.monotonic()
-        # Compare parallel code generation with a serial, empty-output build.
+        # Compare the normal build with a single-thread, empty-output build.
         env = dict(os.environ, KILN_THREADS="1" if phase in ("clean", "serial") else "2")
         proc = subprocess.run(command, cwd=root, env=env, text=True, stdout=subprocess.PIPE)
         elapsed = time.monotonic() - start
         assert proc.returncode == 0, proc.stdout
         report = json.loads(proc.stdout)
-        step, = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
+        steps = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
+        if phase == "serial":
+            assert not steps, f"Changing only Kiln's thread budget recompiled Kotlin: {steps}"
+            return digest(Path(report["jar" if target == "jvm" else "aar"]), target, marker)
+        step, = steps
         assert not step["why"].startswith("restored"), step
         archive = Path(report["jar" if target == "jvm" else "aar"])
         sha = digest(archive, target, marker)
@@ -120,11 +128,10 @@ def run(root, binary, label, target, args):
         samples.append(build(i, "edit"))
     assert len({row["sha256"] for row in samples}) == len(samples), "repeated archive on a fresh edit"
     if args.check_backend and label == "candidate":
-        # Changing only the thread count must change the compiler key. An
-        # accidental fallback to serial codegen would leave no Kotlin step.
+        # The scheduling budget must not change Kotlin's backend arguments.
         subprocess.run([binary, "stop"], cwd=root, check=True)
         serial = build(samples[-1]["edit"], "serial")
-        assert serial["sha256"] == samples[-1]["sha256"], serial
+        assert serial == samples[-1]["sha256"]
     # Check every timed edit after measurement. A new server has no edit history,
     # and each clean compilation sees an empty output tree and a unique revision.
     for row in samples[2:]:
@@ -146,13 +153,13 @@ if __name__ == "__main__":
     parser.add_argument("--baseline", type=Path, help="also run this Kiln binary and compare every archive")
     parser.add_argument("--files", type=int, default=64, help="number of Compose screen sources")
     parser.add_argument("--rounds", type=int, default=3, help="fresh edits after one warmup")
-    parser.add_argument("--check-backend", action="store_true", help="require parallel compiler selection")
+    parser.add_argument("--check-backend", action="store_true", help="check compiler settings across thread budgets")
     parser.add_argument("--out", type=Path, help="write raw timings and archive hashes as JSON")
     args = parser.parse_args()
     if args.files < 1 or args.rounds < 1:
         parser.error("--files and --rounds must be positive")
     if args.check_backend and args.files < 64:
-        parser.error("use at least 64 screens for the parallel backend check")
+        parser.error("use at least 64 screens to cover the former parallel backend threshold")
     os.environ["KILN_CACHE"] = "off"
     for name in ("KILN_OUT", "CI", "KILN_REMOTE_CACHE_URL"):
         os.environ.pop(name, None)
