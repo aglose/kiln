@@ -49,32 +49,56 @@ impl Found {
     }
 }
 
-/// All files of the inputs in their order; `keep` gets the path and may give another one, or none to leave the file out.
-/// An input that does not exist is an error: the core knows which steps produced nothing.
-pub(crate) fn find(inputs: &[Input], threads: usize, keep: impl Fn(&str, bool) -> Option<String> + Sync) -> Result<Vec<Found>> {
-    // The same file named twice, as a dependency graph may do, is one input.
-    let mut seen = std::collections::HashSet::new();
-    let mut ordered: Vec<&Input> = inputs.iter().filter(|i| seen.insert(&i.path)).collect();
-    ordered.sort_by_key(|i| i.scope); // stable: within a scope the order of the caller stays
-    let all = par_map(&ordered, threads, |i| {
-        let mut out = Vec::new();
-        if i.path.is_dir() {
-            for (rel, path) in crate::walk(&i.path, &|n, _| is_tool_file(n))? {
-                if let Some(name) = keep(&rel, false) {
-                    out.push(Found { name, scope: i.scope, source: Source::File(path) });
+type Filter<'a> = &'a (dyn Fn(&str, bool) -> Option<String> + Sync);
+
+/// A jar can supply both Java resources and native libraries. Open each
+/// input once per invocation, keeping each consumer's own precedence and
+/// duplicate suppression. No archives are retained between builds.
+pub(crate) fn find<const N: usize>(groups: [(&[Input], Filter<'_>); N], threads: usize) -> Result<[Vec<Found>; N]> {
+    let mut index = std::collections::HashMap::new();
+    let mut paths: Vec<(&Path, [Option<Scope>; N])> = Vec::new();
+    let mut order: [Vec<usize>; N] = std::array::from_fn(|_| Vec::new());
+    for (group, (inputs, _)) in groups.iter().enumerate() {
+        // Deduplicate before sorting. The first mention sets the scope.
+        let mut seen = std::collections::HashSet::new();
+        let mut ordered: Vec<_> = inputs.iter().filter(|i| seen.insert(&i.path)).collect();
+        ordered.sort_by_key(|i| i.scope);
+        for input in ordered {
+            let pos = *index.entry(&input.path).or_insert_with(|| {
+                paths.push((&input.path, [None; N]));
+                paths.len() - 1
+            });
+            paths[pos].1[group] = Some(input.scope);
+            order[group].push(pos);
+        }
+    }
+    let mut all = par_map(&paths, threads, |(path, scopes)| {
+        let mut found: [Vec<Found>; N] = std::array::from_fn(|_| Vec::new());
+        if path.is_dir() {
+            for (rel, file) in crate::walk(path, &|n, _| is_tool_file(n))? {
+                for (group, scope) in scopes.iter().enumerate() {
+                    let Some(scope) = *scope else { continue };
+                    if let Some(name) = groups[group].1(&rel, false) {
+                        found[group].push(Found { name, scope, source: Source::File(file.clone()) });
+                    }
                 }
             }
         } else {
-            let zip = Arc::new(Archive::open(&i.path)?);
+            let zip = Arc::new(Archive::open(path)?);
             for (n, e) in zip.entries.iter().enumerate().filter(|(_, e)| !e.is_dir()) {
-                if let Some(name) = keep(&e.name, true) {
-                    out.push(Found { name, scope: i.scope, source: Source::Zip(zip.clone(), n) });
+                for (group, scope) in scopes.iter().enumerate() {
+                    let Some(scope) = *scope else { continue };
+                    if let Some(name) = groups[group].1(&e.name, true) {
+                        found[group].push(Found { name, scope, source: Source::Zip(zip.clone(), n) });
+                    }
                 }
             }
         }
-        Ok(out)
+        Ok(found)
     })?;
-    Ok(all.into_iter().flatten().collect())
+    Ok(std::array::from_fn(|group| {
+        order[group].iter().flat_map(|&pos| std::mem::take(&mut all[pos][group])).collect()
+    }))
 }
 
 /// Files of editors and version control that Gradle never copies.
@@ -93,10 +117,17 @@ fn is_tool_file(n: &str) -> bool {
 
 /// Merges the java resources of an app. For an APK the rules must include [`crate::packaging::APK_EXCLUDES`].
 pub fn merge(inputs: &[Input], rules: &Rules, no_compress: &[String], threads: usize) -> Result<Merged<Entry>> {
-    let found = find(inputs, threads, |name, _| {
-        let lower = name.to_ascii_lowercase();
-        (!lower.ends_with(".class") && !lower.ends_with(".so")).then(|| name.to_string())
-    })?;
+    let [found] = find([(inputs, &keep)], threads)?;
+    merge_found(found, rules, no_compress)
+}
+
+pub(crate) fn keep(name: &str, _: bool) -> Option<String> {
+    // Avoid allocating a lowercase path for every class in the dependency graph.
+    let excluded = name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("class") || ext.eq_ignore_ascii_case("so"));
+    (!excluded).then(|| name.to_string())
+}
+
+pub(crate) fn merge_found(found: Vec<Found>, rules: &Rules, no_compress: &[String]) -> Result<Merged<Entry>> {
     let mut by_name: BTreeMap<String, Vec<Found>> = BTreeMap::new();
     for f in found {
         by_name.entry(f.name.clone()).or_default().push(f);
