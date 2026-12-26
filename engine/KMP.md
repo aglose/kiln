@@ -145,6 +145,18 @@ KotlinConf sets `gc=cms` and `smallBinary=true` under that prefix.
 Changing either setting invalidates the link and keeps the compiled KLIBs.
 Other `kotlin.native.binary.*` properties are not forwarded.
 
+## JVM and Android undo
+
+The warm server keeps complete Kotlin results for eligible production KMP
+libraries. On an exact undo or redo, the Kotlin step reports
+`restored previous Kotlin outputs`. A new shared edit still compiles
+the whole target so Kotlin can check related `expect` and `actual`
+declarations together. An active custom compiler plugin, a source
+processor, a custom build step or additional files written by Compose
+can prevent reuse. A plugin configured only for tests stays out of the
+production invocation. See [the shared memory budget](DESIGN.md) and
+[the archive comparison](tests/kmp_incremental.py).
+
 ## Native compiler reuse
 
 The project server keeps a Kotlin/Native compiler JVM warm for KLIB
@@ -197,6 +209,23 @@ a `composeResources` directory alongside the KLIB or framework. Copy its
 contents into the app bundle. This directory includes project dependencies.
 Kiln does not collect external native libraries' resources or modify Xcode
 projects.
+
+Kiln copies raw files, drawables and fonts in 64 KiB chunks. To check
+peak memory on macOS, run this from the repository root with 256 MiB of
+temporary space available. The test writes and verifies a 128 MiB file
+one block at a time. Without the environment variable it uses 192 KiB.
+
+```sh
+KILN_COMPOSE_STRESS=1 cargo test --manifest-path engine/Cargo.toml --locked -j 2 -p kiln --bin kiln \
+  --config 'target."cfg(unix)".runner="/usr/bin/time -l"' \
+  compose_resources::tests::raw_asset_streaming -- --exact
+```
+
+On Apple silicon the test binary used 10,436,608 bytes of peak resident
+memory. The runner excludes compilation. In a separate debug harness
+calling just the generator with the same asset, peak RSS fell from
+136,167,424 to 1,966,080 bytes across three runs per version. All six
+copies matched the input. Application packaging has separate memory costs.
 
 The KMP Android target defaults to generating an Android R class for
 compatibility with existing Kiln builds. Set `androidResources false`

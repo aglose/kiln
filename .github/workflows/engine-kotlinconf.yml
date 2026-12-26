@@ -8,11 +8,18 @@ on:
       - 'engine/benchmarks/kotlinconf/jvm-fourway.json'
       - 'engine/tests/headless.sh'
       - 'engine/tests/d8_metadata.py'
+      - 'engine/tests/duckduckgo_build.py'
+      - 'engine/tests/duckduckgo_profile.py'
       - 'engine/tests/install_sdk.py'
       - 'engine/crates/kiln/src/compose*.rs'
+      - 'engine/crates/kiln/src/compile.rs'
+      - 'engine/crates/kiln/src/engine.rs'
       - 'engine/crates/kiln/src/kmp.rs'
+      - 'engine/crates/kiln/src/kotlin_history.rs'
+      - 'engine/crates/kiln/src/lock.rs'
       - 'engine/crates/kiln/src/package.rs'
       - 'engine/worker/src/kiln/D8Tool.java'
+      - 'engine/worker/src/kiln/Kotlin.java'
   workflow_dispatch:
 permissions: { contents: read }
 concurrency:
@@ -61,6 +68,11 @@ jobs:
         run: |
           python3 -u engine/tests/kotlinconf_android.py kotlinconf \
             --export-apk "$RUNNER_TEMP/kiln.apk" --out "$RUNNER_TEMP/kotlinconf-android.json"
+      - name: Profile Kotlin edits and verify offline APK reproducibility
+        run: |
+          export PATH="$PWD/engine/target/release:$PATH"
+          python3 -u engine/tests/kotlinconf_memory.py kotlinconf --check-reuse --clean-all \
+            --out "$RUNNER_TEMP/kotlinconf-memory.json"
       - name: Exercise both fresh installs on one headless emulator
         run: |
           bash engine/tests/headless.sh python3 -u engine/tests/kotlinconf_launch.py \
@@ -69,5 +81,7 @@ jobs:
         if: always()
         with:
           name: kotlinconf-android
-          path: ${{ runner.temp }}/kotlinconf-android.json
+          path: |
+            ${{ runner.temp }}/kotlinconf-android.json
+            ${{ runner.temp }}/kotlinconf-memory.json
           if-no-files-found: warn
