@@ -1,0 +1,102 @@
+name: Three-app CI comparison
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/engine-ci-apps.yml'
+      - 'engine/tests/ci_apps.py'
+      - 'engine/tests/test_ci_apps.py'
+permissions: { contents: read }
+concurrency:
+  group: ci-apps-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  compare:
+    name: Paired signed APK jobs for ${{ matrix.app }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: duckduckgo
+            repository: duckduckgo/Android
+            revision: ab60c8c98e1cb9a130389416463ecaf555cec655
+          - app: kotlinconf
+            repository: JetBrains/kotlinconf-app
+            revision: 2e543d696f2916d1de652fd6df1772d370f7c65d
+          - app: nowinandroid
+            repository: android/nowinandroid
+            revision: 2982e63cb691ad49cd009aab43dc206fee6699c2
+    env:
+      GRADLE_OPTS: -Dorg.gradle.workers.max=3
+      ORG_GRADLE_PROJECT_useProprietaryFont: 'false'
+      KILN_THREADS: '3'
+      KILN_HEAP: 6g
+      CMAKE_BUILD_PARALLEL_LEVEL: '3'
+      APP: ${{ matrix.app }}
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@v6
+        with:
+          repository: ${{ matrix.repository }}
+          ref: ${{ matrix.revision }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Check the benchmark and provision the runner
+        run: |
+          python3 -m unittest discover -s engine/tests -p test_ci_apps.py
+          case "$APP" in
+            duckduckgo) packages=('cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358') ;;
+            kotlinconf) packages=('platforms;android-37.2') ;;
+            nowinandroid) packages=('platforms;android-37.0') ;;
+          esac
+          python3 engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' "${packages[@]}"
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+          df -h .
+      - name: Compare fresh checkouts and check each edit against a clean APK
+        run: python3 -u engine/tests/ci_apps.py "$APP" upstream results
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: ci-${{ matrix.app }}
+          path: results/*.json
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 14
+
+  summary:
+    name: Evaluate the 75% target on all three apps
+    needs: compare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: ci-*
+          path: results
+      - name: Publish medians and the slowest relative result
+        shell: bash
+        run: |
+          python3 - <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          import json
+          print("## Signed APK jobs on provisioned runners\n")
+          print("| App | Gradle | Kiln | Time saved | Throughput |")
+          print("|---|---:|---:|---:|---:|")
+          savings = []
+          for app in ("duckduckgo", "kotlinconf", "nowinandroid"):
+              report = json.loads(Path(f"results/ci-{app}/result.json").read_text())
+              times = report["median_seconds"]
+              gradle, kiln = times["gradle"], times["kiln"]
+              saved = 1 - kiln / gradle
+              savings.append(saved)
+              print(f"| {app} | {gradle:.2f}s | {kiln:.2f}s | {saved:.1%} | {gradle/kiln:.2f}× |")
+          verdict = "met" if min(savings) >= .75 else "missed"
+          print(f"\n**75% target {verdict}.** Lowest per-app saving {min(savings):.1%}.")
+          print("\nTwo paired edits per app with warm local caches. Now in Android has accepted import gaps.")
+          PY

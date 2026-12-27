@@ -61,6 +61,18 @@ Both production import checks retry HTTP 429 responses after 60 seconds and agai
 
 The DuckDuckGo job repeats the comparison for `playDebug`, `playRelease`, `fdroidRelease` and `internalDebug`. Pass `--variant` with one of those names to reproduce a single comparison. Use a fresh checkout per variant. DuckDuckGo disables `fdroidDebug` in Gradle.
 
+### Compare three Android build jobs
+
+Run [Three-app CI comparison](../.github/workflows/engine-ci-apps.yml) manually or change its benchmark files in a PR. Each app gets a separate Ubuntu runner. [The driver](tests/ci_apps.py) pins DuckDuckGo Play debug, KotlinConf debug and Now in Android demo debug. It prepares the original and migrated sources in disposable directories. Only this pinned Now in Android experiment accepts import gaps. Its artifact includes the differences and class path order warnings in `import.json`. That result cannot establish strict migration support.
+
+On each runner the wrapper primes dependencies and both tools populate their local caches. Two distinct log messages added to the activity's Kotlin body simulate consecutive pull requests. Gradle goes first for the first edit and Kiln first for the second. Each timed job starts by copying a fresh local source tree to the same path. It applies the edit, builds offline, verifies the signature, alignment, package and edit in DEX, then stages and hashes the APK. Gradle gets its build and configuration caches, including DuckDuckGo's project-local build cache. Kiln gets its action cache. Neither gets a previous APK, compiler process or working tree.
+
+The step summary and `result.json` give the timings. For each app, divide median Kiln elapsed time by median Gradle elapsed time. The target requires a ratio of 0.25 or below **on every app**. Two pairs are a screening measurement. Repeat on independent runners before treating a small difference as reliable. Passing the job means the comparisons succeeded. The summary reports a missed speed target separately.
+
+After each pair the driver compares APK identities, decoded manifests, resources and app class names, then checks Kiln's APK byte for byte against a fresh build with its action cache off. The class comparison excludes D8 external synthetic helpers. The report records reordered manifest siblings in Now in Android and a trailing space in DuckDuckGo's LeakCanary about string if present. KotlinConf also checks the non-DEX payloads. These checks do not prove equivalent method bodies or runtime behavior.
+
+This measures the signed APK job on a provisioned runner with warm local caches. Checkout over the network, provisioning, one-time migration, cache seeding, cross-tool comparisons, independent rebuilds, test suites and artifact upload are outside the timed interval. The workflow publishes only JSON reports.
+
 ### Build and test DuckDuckGo
 
 The same job builds two disposable migrations of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.
