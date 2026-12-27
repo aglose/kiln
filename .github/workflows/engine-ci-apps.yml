@@ -58,8 +58,21 @@ jobs:
           cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
           df -h .
+      # Reuse only public downloads from the main-branch Engine at scale job.
+      - uses: actions/cache/restore@v5
+        if: matrix.app == 'duckduckgo'
+        with:
+          path: |
+            ${{ runner.temp }}/ddg-gradle/wrapper/dists
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/files-*
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/metadata-*
+          key: ddg-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ matrix.revision }}
       - name: Compare fresh checkouts and check each edit against a clean APK
-        run: python3 -u engine/tests/ci_apps.py "$APP" upstream results
+        run: |
+          if [[ "$APP" == duckduckgo ]]; then
+            export CI_APPS_GRADLE_HOME="$RUNNER_TEMP/ddg-gradle"
+          fi
+          python3 -u engine/tests/ci_apps.py "$APP" upstream results
       - uses: actions/upload-artifact@v7
         if: ${{ !cancelled() }}
         with:

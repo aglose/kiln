@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from subprocess import CalledProcessError, CompletedProcess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -9,6 +10,30 @@ import ci_apps as ci
 
 
 class AppComparison(unittest.TestCase):
+    def test_only_rate_limited_online_warmup_retries(self):
+        app = ci.APPS["kotlinconf"]
+        limited = CompletedProcess(["gradlew"], 1, "Received status code 429 from server: Too Many Requests")
+        failed = CompletedProcess(["gradlew"], 1, "Compilation failed")
+        success = CompletedProcess(["gradlew"], 0, "> Task :compile FROM-CACHE")
+        with TemporaryDirectory() as tmp, patch("builtins.print"):
+            project = Path(tmp)
+            apk = project / "app/androidApp/build/outputs/apk/debug/test.apk"
+            apk.parent.mkdir(parents=True)
+            apk.touch()
+            with patch.object(ci.subprocess, "run", side_effect=[limited, success]) as run, \
+                    patch.object(ci.time, "sleep") as sleep:
+                path, stats = ci.gradle_build(app, project, offline=False)
+                self.assertEqual((path, stats["restored"]), (apk, 1))
+                self.assertEqual(run.call_args_list[0], run.call_args_list[1])
+                sleep.assert_called_once_with(60)
+            for offline, error, count in [(True, limited, 1), (False, failed, 1), (False, limited, 3)]:
+                with patch.object(ci.subprocess, "run", return_value=error) as run, \
+                        patch.object(ci.time, "sleep") as sleep:
+                    with self.assertRaises(CalledProcessError):
+                        ci.gradle_build(app, project, offline)
+                    self.assertEqual(run.call_count, count)
+                    self.assertEqual(sleep.call_count, count - 1)
+
     def test_two_fresh_edits_in_opposite_orders_and_clean_control(self):
         with TemporaryDirectory() as tmp, patch.object(ci, "clone"), patch.object(ci, "prepare"), \
                 patch.object(ci.shutil, "which", return_value=__file__), \

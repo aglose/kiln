@@ -100,10 +100,16 @@ def gradle_build(app, project, offline):
         cache.rename(project / "build-cache")
     if offline:
         args.append("--offline")
-    result = subprocess.run(args, cwd=project, stdout=subprocess.PIPE, text=True)
-    if result.returncode:
-        print(result.stdout[-3000:])
-        result.check_returncode()
+    # Only the untimed online warmup downloads dependencies. Never retry a sample.
+    for delay in (60, 120, None):
+        result = subprocess.run(args, cwd=project, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if not result.returncode:
+            break
+        if offline or delay is None or "Received status code 429 from server" not in result.stdout:
+            print(result.stdout[-3000:])
+            result.check_returncode()
+        print(f"Gradle warmup rate limited. Retrying in {delay}s.", flush=True)
+        time.sleep(delay)
     if app == APPS["duckduckgo"]:
         (project / "build-cache").rename(cache)
     folder = project.joinpath(*app.module.split(":")[1:]) / "build/outputs/apk"
@@ -299,7 +305,8 @@ if __name__ == "__main__":
     args.output.mkdir()
     with tempfile.TemporaryDirectory(prefix="ci-app-") as tmp:
         root = Path(tmp).resolve()
-        os.environ.update(CI="true", KILN_STORE=str(root / "store"), GRADLE_USER_HOME=str(root / "gradle-home"))
+        home = os.environ.get("CI_APPS_GRADLE_HOME", str(root / "gradle-home"))
+        os.environ.update(CI="true", KILN_STORE=str(root / "store"), GRADLE_USER_HOME=home)
         for key in ("KILN_OUT", "KILN_REMOTE_CACHE_URL"):
             os.environ.pop(key, None)
         benchmark(args.name, args.source.resolve(), root, args.output.resolve())
