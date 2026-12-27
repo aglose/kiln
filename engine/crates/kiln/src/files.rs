@@ -27,11 +27,19 @@ pub fn remove(d: &Path) -> Result<(), String> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub struct Stamp { time: i128, size: u64, node: u64 }
-fn stamp(m: &fs::Metadata) -> Stamp { Stamp { time: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128, size: m.size(), node: m.ino() } }
+pub struct Stamp { time: i128, changed: i128, size: u64, node: u64 }
+fn stamp(m: &fs::Metadata) -> Stamp {
+    // In-place copies can preserve mtime and size. The inode change time
+    // still advances, so a previous content hash cannot satisfy that edit.
+    Stamp {
+        time: m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128,
+        changed: m.ctime() as i128 * 1_000_000_000 + m.ctime_nsec() as i128,
+        size: m.size(), node: m.ino(),
+    }
+}
 pub fn stamp_of(p: &Path) -> Option<Stamp> { fs::metadata(p).ok().map(|m| stamp(&m)) }
 
-/// Hashes of files, remembered as long as time, size and number of the file stay the same.
+/// Hashes of files, remembered while modification time, change time, size and inode stay the same.
 ///
 /// A compiler opens a source after its hash was taken. So for each file of the project (`root` without `out`) the first look in a build is noted, and `moved` says at the end which ones
 /// changed since: what was made from them may be neither the old nor the new state.
@@ -114,6 +122,25 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn in_place_edit_preserving_mtime_invalidates_cached_hash() {
+        let root = std::env::temp_dir().join(unique());
+        let path = root.join("Common.kt");
+        let hashes = Hashes::new(&root, &root.join("out"));
+        write(&path, b"old").unwrap();
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        // Let the file age past the threshold for caching its first hash.
+        std::thread::sleep(Duration::from_millis(40));
+        let before = hashes.of(&path).unwrap();
+        assert!(hashes.known.lock().unwrap().contains_key(&path));
+        fs::write(&path, b"new").unwrap();
+        fs::File::options().write(true).open(&path).unwrap().set_modified(mtime).unwrap();
+        assert!(!hashes.still(&path));
+        hashes.fresh();
+        assert_ne!(hashes.of(&path).unwrap(), before);
+        remove(&root).unwrap();
+    }
+
     #[test] fn a_changed_file_has_a_new_hash() {
         let d = std::env::temp_dir().join(format!("kiln-files-{}", std::process::id())); let f = d.join("a/b"); let h = Hashes::default();
         write(&f, b"1").unwrap(); let a = h.of(&f).unwrap(); assert!(!put(&f, b"1").unwrap()); assert!(put(&f, b"2").unwrap()); assert_ne!(a, h.of(&f).unwrap());

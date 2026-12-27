@@ -13,6 +13,8 @@ use std::{
     sync::Arc,
 };
 
+pub mod edit;
+
 // Per result, independent of the number of libraries or variants. Larger
 // results still use Kotlin's normal incremental compiler.
 const LIMIT: u64 = 64 << 20;
@@ -30,23 +32,29 @@ struct ResultFiles {
     key: String,
     size: u64,
     files: BTreeMap<PathBuf, Arc<Vec<u8>>>,
+    source: Option<edit::Source>,
 }
 
 /// Include the ordered request (tools, options, sources, output locations and
 /// class path) and full source and dependency content, not just ABI snapshots.
 /// Only the delta relative to the preceding compilation differs on undo.
 pub fn key(r: &Rec, request: &Msg) -> String {
+    inputs(r, request, None)
+}
+
+fn inputs(r: &Rec, request: &Msg, edited: Option<&str>) -> String {
     let args = request
         .0
         .iter()
         .filter(|(k, _)| !matches!(k.as_str(), "modified" | "removed" | "changes" | "libs-same"))
         .flat_map(|(k, v)| [k, v]);
     hash(
-        [&r.key]
-            .into_iter()
-            .chain(args)
-            .chain(r.files.iter().flat_map(|(p, h)| [p, h]))
-            .chain(r.saw.iter().flat_map(|(p, v)| [p, &v.all])),
+        std::iter::once(r.key.as_str())
+            .chain(args.map(String::as_str))
+            .chain(r.files.iter().flat_map(|(p, h)| {
+                [p.as_str(), if Some(p.as_str()) == edited { "" } else { h.as_str() }]
+            }))
+            .chain(r.saw.iter().flat_map(|(p, v)| [p.as_str(), v.all.as_str()])),
     )
 }
 
@@ -55,17 +63,18 @@ pub fn key(r: &Rec, request: &Msg) -> String {
 fn visit(
     at: &Path,
     path: &Path,
-    f: &mut impl FnMut(&Path, u64) -> io::Result<()>,
+    f: &mut impl FnMut(&Path, &fs::Metadata) -> io::Result<()>,
 ) -> io::Result<()> {
     let full = at.join(path);
     let meta = fs::symlink_metadata(&full)?;
     if meta.is_dir() {
+        f(path, &meta)?;
         for entry in fs::read_dir(full)? {
             visit(at, &path.join(entry?.file_name()), f)?;
         }
         Ok(())
     } else if meta.is_file() {
-        f(path, meta.len())
+        f(path, &meta)
     } else {
         Err(io::Error::other("unexpected Kotlin output"))
     }
@@ -86,7 +95,11 @@ impl ResultFiles {
             if part == "ic" && !incremental {
                 continue;
             }
-            visit(at, Path::new(part), &mut |path, size| {
+            visit(at, Path::new(part), &mut |path, meta| {
+                if meta.is_dir() {
+                    return Ok(());
+                }
+                let size = meta.len();
                 left = left
                     .checked_sub(size + 128 + path.as_os_str().len() as u64)
                     .ok_or_else(|| io::Error::other("Kotlin result too large"))?;
@@ -117,6 +130,7 @@ impl ResultFiles {
             key,
             size: LIMIT - left,
             files,
+            source: None,
         })
     }
 
@@ -126,8 +140,18 @@ impl ResultFiles {
         for part in PARTS {
             let dir = Path::new(part);
             let mut stale = Vec::new();
-            if visit(at, dir, &mut |path, _| {
-                if !self.files.contains_key(path) {
+            if visit(at, dir, &mut |path, meta| {
+                // A partial tree can have a directory where a saved file
+                // belongs. Remove that directory before publishing the file.
+                // In path order a directory is immediately followed by
+                // its descendants. Drop obsolete packages and IC roots too.
+                let keep = if meta.is_dir() {
+                    self.files.range(path.to_owned()..).next()
+                        .is_some_and(|(file, _)| file != path && file.starts_with(path))
+                } else {
+                    self.files.contains_key(path)
+                };
+                if !keep {
                     stale.push(at.join(path));
                 }
                 Ok(())
@@ -158,12 +182,17 @@ impl History {
         }
     }
 
-    pub fn remember(&mut self, at: &Path, key: String, incremental: bool) {
+    pub fn remember(&mut self, at: &Path, key: String, incremental: bool, source: Option<edit::Source>) {
         self.recent.retain(|r| r.key != key);
-        if let Ok(result) = ResultFiles::read(at, key, incremental, |size| {
-            self.reserve(size);
+        let extra = source.as_ref().map_or(0, edit::Source::size);
+        if let Ok(mut result) = ResultFiles::read(at, key, incremental, |size| {
+            self.reserve((size + extra).min(LIMIT));
             self.recent.back()
         }) {
+            if result.size + extra <= LIMIT {
+                result.size += extra;
+                result.source = source;
+            }
             self.recent.push_back(result);
         }
     }
@@ -237,10 +266,10 @@ mod tests {
             }
         };
         save(b"first");
-        h.remember(&at, "first".into(), true);
+        h.remember(&at, "first".into(), true, None);
         save(b"second");
         put(&at.join("kotlin/Extra.class"), b"extra").unwrap();
-        h.remember(&at, "second".into(), true);
+        h.remember(&at, "second".into(), true, None);
         assert!(!h.restore(&at, "other").unwrap());
         remove(&at.join("ic")).unwrap();
         remove(&at.join("names")).unwrap();
@@ -265,13 +294,13 @@ mod tests {
             for path in ["kotlin/A.class", "ic/cache", "names"] {
                 put(&dir.join(path), key.as_bytes()).unwrap();
             }
-            h.remember(&dir, key, true);
+            h.remember(&dir, key, true, None);
         }
         let dir = at.join("module0");
         put(&dir.join("kotlin/A.class"), b"edited").unwrap();
         assert!(h.restore(&dir, "module0").unwrap());
         assert_eq!(fs::read(dir.join("kotlin/A.class")).unwrap(), b"module0");
-        h.remember(&dir, "extra".into(), true);
+        h.remember(&dir, "extra".into(), true, None);
         assert_eq!(h.recent.len(), ENTRIES);
         assert!(!h.restore(&at.join("module1"), "module1").unwrap());
         // Model two maximum-size entries without allocating 128 MiB.
@@ -287,15 +316,37 @@ mod tests {
         let at = std::env::temp_dir().join(unique());
         let mut history = History::default();
         put(&at.join("kotlin/A.class"), b"original").unwrap();
-        history.remember(&at, "missing".into(), false);
+        history.remember(&at, "missing".into(), false, None);
         assert!(history.recent.is_empty());
         put(&at.join("names"), b"lookups").unwrap();
-        history.remember(&at, "full".into(), false);
+        history.remember(&at, "full".into(), false, None);
         put(&at.join("kotlin/A.class"), b"changed").unwrap();
+        put(&at.join("kotlin/stale/Extra.class"), b"stale").unwrap();
         put(&at.join("ic/last-build.bin"), b"stale").unwrap();
         assert!(history.restore(&at, "full").unwrap());
         assert_eq!(fs::read(at.join("kotlin/A.class")).unwrap(), b"original");
-        assert!(!at.join("ic/last-build.bin").exists());
+        assert!(!at.join("ic").exists());
+        assert!(!at.join("kotlin/stale").exists());
+        remove(&at).unwrap();
+    }
+
+    #[test]
+    fn whole_target_restore_replaces_conflicting_directories() {
+        let at = std::env::temp_dir().join(unique());
+        let mut history = History::default();
+        let class = at.join("kotlin/sample/A.class");
+        let names = at.join("names");
+        put(&class, b"original").unwrap();
+        put(&names, b"lookups").unwrap();
+        history.remember(&at, "full".into(), false, None);
+
+        remove(&class).unwrap();
+        remove(&names).unwrap();
+        fs::create_dir(&class).unwrap();
+        put(&names.join("partial"), b"stale").unwrap();
+        assert!(history.restore(&at, "full").unwrap());
+        assert_eq!(fs::read(class).unwrap(), b"original");
+        assert_eq!(fs::read(names).unwrap(), b"lookups");
         remove(&at).unwrap();
     }
 
@@ -309,7 +360,7 @@ mod tests {
         for revision in ["first", "other"] {
             put(&at.join(edited), revision.as_bytes()).unwrap();
             put(&at.join("names"), revision.as_bytes()).unwrap();
-            history.remember(&at, revision.into(), false);
+            history.remember(&at, revision.into(), false, None);
         }
         let (a, b) = (&history.recent[0], &history.recent[1]);
         assert_eq!(a.size, b.size);

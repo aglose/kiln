@@ -206,11 +206,80 @@ fn body(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
             b'=' if typed => return expression(s, i),
             b'=' | b'}' | b'{' | b';' => return None,
             // The next declaration has begun, so this function has no body.
-            c if is_word(c) => { let e = word(s, i); if params && matches!(&s[i..e], b"fun" | b"val" | b"var" | b"class" | b"interface" | b"object") { return None; } last = s[e - 1]; i = e; }
+            c if is_word(c) => { let e = word(s, i); if params && matches!(&s[i..e], b"fun" | b"val" | b"var" | b"class" | b"interface" | b"object" | b"init" | b"constructor") { return None; } last = s[e - 1]; i = e; }
             _ => i += 1,
         }
     }
     None
+}
+
+/// The *only* edit must be the contents of one ordinary quoted string in
+/// a non-inline function body. Keep the quotes, declarations and every
+/// other token, including whitespace, identical. No interpolation or escapes.
+pub fn string_edit(old: &str, new: &str) -> Option<(String, String)> {
+    if old == new || ["inline", "const", "expect", "actual", "${", "\"\"\"", "`"].iter().any(|s| old.contains(s)) {
+        return None;
+    }
+    let plain = |s: &str| !s.is_empty() && s.bytes().all(|b| (32..=126).contains(&b) && !matches!(b, b'$' | b'\\' | b'"'));
+    let bytes = old.as_bytes();
+    let changed = bytes.iter().zip(new.bytes()).position(|(&a, b)| a != b)?;
+    let mut i = 0;
+    while i <= changed {
+        if let Some(end) = skip(bytes, i) {
+            if bytes[i] == b'"' && i < changed && changed < end && bytes.get(end - 1) == Some(&b'"') {
+                let before = old.get(i + 1..end - 1)?;
+                let after = new.strip_prefix(&old[..i + 1])?.strip_suffix(&old[end - 1..])?;
+                if plain(before) && plain(after) && kotlin(bytes) == kotlin(new.as_bytes()) {
+                    return Some((before.into(), after.into()));
+                }
+                return None;
+            }
+            i = end;
+        } else { i += 1; }
+    }
+    None
+}
+
+/// Compare two actual compiler outputs. Only a CONSTANT_Utf8 used as a
+/// CONSTANT_String may change. Kotlin also uses strings as recipes for
+/// invokedynamic concatenation, with U+0001 placeholders for operands.
+/// All indices, instructions, annotations and debug data must match.
+pub fn only_string_changed(old: &[u8], new: &[u8], before: &str, after: &str) -> bool {
+    fn check(old: &[u8], new: &[u8], before: &[u8], after: &[u8]) -> Option<bool> {
+        let mut r = R { b: old, i: 8 };
+        let n = usize::from(r.u2().ok()?);
+        let mut i = 1;
+        while i < n {
+            match r.u1().ok()? {
+                1 => {
+                    let start = r.i;
+                    let len = r.u2().ok()? as usize;
+                    let text = r.take(len).ok()?;
+                    let left = text.iter().take_while(|b| **b == 1).count();
+                    let right = text.iter().rev().take_while(|b| **b == 1).count();
+                    if len == left + before.len() + right && &text[left..len - right] == before
+                        && old[..start] == *new.get(..start)? && i + 1 < n {
+                        let mut next = R { b: new, i: start };
+                        let size = next.u2().ok()? as usize;
+                        let candidate = next.take(size).ok()?;
+                        if size == left + after.len() + right && &candidate[left..size - right] == after
+                            && candidate[..left] == text[..left] && candidate[size - right..] == text[len - right..]
+                            && old[r.i..] == new[next.i..] {
+                            return Some(r.u1().ok()? == 8 && usize::from(r.u2().ok()?) == i);
+                        }
+                    }
+                }
+                3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => { r.take(4).ok()?; }
+                5 | 6 => { r.take(8).ok()?; i += 1; }
+                7 | 8 | 16 | 19 | 20 => { r.take(2).ok()?; }
+                15 => { r.take(3).ok()?; }
+                _ => return None,
+            }
+            i += 1;
+        }
+        None
+    }
+    check(old, new, before.as_bytes(), after.as_bytes()) == Some(true)
 }
 
 /// A class file without code, debug information and private members. None for classes that nothing outside their method can name.
@@ -337,6 +406,65 @@ impl<'a> R<'a> {
 #[cfg(test)]
 mod tests {
     use super::kotlin as k;
+    #[test]
+    fn strings_must_be_the_only_edit_in_an_ordinary_function_body() {
+        use super::string_edit;
+        for src in [
+            r#"fun show() { render(a + "old" + b) }"#,
+            r#"fun show(): String = "old""#,
+            r#"fun show() { f { s -> render("old", s) } }"#,
+        ] {
+            let new = src.replace("old", "new label");
+            assert_eq!(string_edit(src, &new), Some(("old".into(), "new label".into())));
+            assert!(string_edit(src, &format!("{new} ")).is_none());
+            assert!(string_edit(src, &src.replace("old", "$ref")).is_none());
+            assert!(string_edit(src, &src.replace("old", "new\\n")).is_none());
+            assert!(string_edit(src, &src.replace("old", "new\" + onlyOnJvm() + \"")).is_none());
+        }
+        for src in [
+            r#"inline fun show() { render("old") }"#,
+            r#"fun show() { render("old", "old") }"#,
+            r#"fun show() { render("old $who") }"#,
+            r#"fun show() { render("""old""") }"#,
+            r#"fun show() { /* "old" */ }"#,
+            r#"fun show(x: String = "old") { render(x) }"#,
+            r#"const val LABEL = "old""#,
+            r#"@Deprecated("old") fun show() {}"#,
+            r#"actual fun show() { render("old") }"#,
+            "abstract class C { abstract fun items(): List<String>\ninit { println(\"old\") } }",
+            "abstract class C { abstract fun items(): List<String>\nconstructor() { println(\"old\") } }",
+        ] {
+            assert!(string_edit(src, &src.replace("old", "new")).is_none(), "{src}");
+        }
+    }
+
+    #[test]
+    fn only_a_single_runtime_string_constant_can_change() {
+        use super::only_string_changed;
+        // Class header and constant-pool entries, followed by opaque bytes.
+        let class = |text: &[u8], tag: u8, tail: u8| {
+            let mut bytes = b"\xca\xfe\xba\xbe\0\0\0=\0\x03\x01".to_vec();
+            bytes.extend((text.len() as u16).to_be_bytes());
+            bytes.extend(text);
+            bytes.extend([tag, 0, 1, tail]);
+            bytes
+        };
+        for (a, b) in [("old", "new label"), ("\x01old\x01", "\x01new label\x01")] {
+            let first = class(a.as_bytes(), 8, 0);
+            let second = class(b.as_bytes(), 8, 0);
+            assert!(only_string_changed(&first, &second, "old", "new label"));
+            for k in 0..second.len() {
+                assert!(!only_string_changed(&first, &second[..k], "old", "new label"));
+            }
+            for (tag, tail) in [(7, 0), (8, 1)] {
+                assert!(!only_string_changed(&first, &class(b.as_bytes(), tag, tail), "old", "new label"));
+            }
+        }
+        let first = class(b"old", 7, 0);
+        let second = class(b"new", 7, 0);
+        assert!(!only_string_changed(&first, &second, "old", "new"));
+    }
+
     #[test]
     fn only_simple_imported_delegates_and_typed_lazy_properties_are_classified() {
         use super::delegated_types;

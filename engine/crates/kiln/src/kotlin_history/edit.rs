@@ -1,0 +1,240 @@
+//! An isolated Kotlin compile for edits to string literals in function bodies.
+//! The previous whole-target build is the authority for resolution. The
+//! isolated compiler may see extra platform declarations on its class path,
+//! so never accept a changed reference, instruction or declaration from it.
+use super::{inputs, History};
+use crate::{
+    engine::{hash, s, Engine, Rec, Res},
+    files::{err, put, remove, unique},
+    shape,
+    worker::Msg,
+};
+use std::{fs, path::Path};
+
+/// Only retain the file just edited, and only on a whole compilation.
+/// An edit elsewhere must first go through the whole compiler again.
+pub struct Source {
+    path: String,
+    text: String,
+    context: String,
+}
+
+impl Source {
+    pub fn read(path: &str, r: &Rec, q: &Msg, jars: &[String]) -> Option<Self> {
+        if fs::metadata(path).ok()?.len() > 64 << 10 {
+            return None;
+        }
+        let text = fs::read_to_string(path).ok()?;
+        if &blake3::hash(text.as_bytes()).to_hex()[..32] != r.files.get(path)? {
+            return None;
+        }
+        // Same evidence as undo, except for the one file we compare in full.
+        let request = inputs(r, q, Some(path));
+        let context = hash(std::iter::once(&request).chain(jars));
+        Some(Self {
+            path: path.into(),
+            text,
+            context,
+        })
+    }
+
+    pub(super) fn size(&self) -> u64 {
+        (self.text.len() + self.path.len() + self.context.len() + 128) as u64
+    }
+}
+
+impl History {
+    /// Materialize the trusted class path and the original name lookups.
+    /// A previous isolated result can be undone, but never seeds a new edit.
+    fn prepare(&mut self, at: &Path, next: &Source) -> Res<Option<(String, String, String)>> {
+        let Some((index, change)) = self
+            .recent
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(i, result)| {
+                let source = result.source.as_ref()?;
+                if source.context != next.context || source.path != next.path {
+                    return None;
+                }
+                Some((i, shape::string_edit(&source.text, &next.text)?))
+            })
+        else {
+            return Ok(None);
+        };
+        let result = self.recent.remove(index).unwrap();
+        result.restore(at)?;
+        let session = result.key.clone();
+        self.recent.push_back(result);
+        Ok(Some((session, change.0, change.1)))
+    }
+}
+
+impl Engine {
+    /// Try in a fresh destination. A diagnostic, an unexpected file or an
+    /// unrecognized class difference means we need the full compiler and
+    /// its diagnostics. Never publish the partial .kotlin_module or lookups.
+    pub fn kotlin_string_edit(&self, at: &Path, q: &Msg, source: &Source) -> Res<Option<Msg>> {
+        let Some((session, before, after)) =
+            self.kotlin_history.lock().unwrap().prepare(at, source)?
+        else {
+            return Ok(None);
+        };
+        let classes = at.join("kotlin");
+        let worker = self.worker()?;
+        let temp = at.join(format!(".edit-{}", unique()));
+        fs::create_dir(&temp).map_err(err(&temp))?;
+        let mut single = q.clone();
+        // The whole compiler has already linked expect/actual declarations.
+        // This file has neither. Compile it against the linked JVM classes
+        // without creating a second frontend session for the common fragment.
+        single.0.retain(|(k, v)| match k.as_str() {
+            "source" | "out" | "names" => false,
+            "arg" => {
+                !matches!(v.as_str(), "-Xmulti-platform" | "-Xexpect-actual-classes")
+                    && !v.starts_with("-Xcommon-sources=")
+            }
+            _ => true,
+        });
+        let single = single
+            .with("source", &source.path)
+            .with("out", s(&temp))
+            .with("lib", s(&classes))
+            .with("edit-session", &session)
+            .with("arg", format!("-Xfriend-paths={}", classes.display()));
+        let trial = worker.call(single);
+        let replacement = if trial.is_ok_and(|a| a.notes.is_empty()) {
+            checked_class(&temp, &classes, &before, &after)
+        } else {
+            None
+        };
+        remove(&temp)?;
+        let Some((dest, bytes)) = replacement else {
+            return Ok(None);
+        };
+        put(&dest, &bytes)?;
+        // Keep the snapshot on the exact same compiler loader. Other
+        // modules can have Metro in the lock even when this one does not.
+        Ok(Some(
+            Msg::default()
+                .all("compiler", q.list("compiler"))
+                .all("plugin", q.list("plugin"))
+                .with("edit-session", session),
+        ))
+    }
+}
+
+fn checked_class(
+    temp: &Path,
+    classes: &Path,
+    before: &str,
+    after: &str,
+) -> Option<(std::path::PathBuf, Vec<u8>)> {
+    let mut class = None;
+    super::visit(temp, Path::new(""), &mut |path, meta| {
+        if meta.is_file() {
+            if path.starts_with("META-INF")
+                && path.extension().is_some_and(|x| x == "kotlin_module")
+            {
+                return Ok(());
+            }
+            if !path.extension().is_some_and(|x| x == "class") || class.is_some() {
+                return Err(std::io::Error::other("unexpected Kotlin edit output"));
+            }
+            class = Some(path.to_owned());
+        }
+        Ok(())
+    })
+    .ok()?;
+    let name = class?;
+    let dest = classes.join(&name);
+    let old = fs::read(&dest).ok()?;
+    let new = fs::read(temp.join(name)).ok()?;
+    // A Utf8 entry can be shared between a runtime string and e.g. a
+    // declaration name. Check what other classes see as well as the bytes.
+    if !shape::only_string_changed(&old, &new, before, after)
+        || shape::class(&old).ok()?? != shape::class(&new).ok()??
+    {
+        return None;
+    }
+    Some((dest, new))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Ver;
+
+    #[test]
+    fn input_key_excludes_only_the_edited_source_digest() {
+        let root = std::env::temp_dir().join(unique());
+        let path = root.join("Label.kt");
+        let name = s(&path);
+        let mut r = Rec {
+            key: "compiler".into(),
+            files: [
+                (name.clone(), String::new()),
+                ("Other.kt".into(), "a".into()),
+            ]
+            .into(),
+            saw: vec![(
+                ":model kotlin".into(),
+                Ver {
+                    all: "original".into(),
+                    ..Default::default()
+                },
+            )],
+            ..Default::default()
+        };
+        let q = Msg::step("kotlin")
+            .with("source", &name)
+            .with("source", "Other.kt");
+        let jars = ["a".into(), "b".into()];
+        let write = |r: &mut Rec, text: &str| {
+            put(&path, text.as_bytes()).unwrap();
+            r.files.insert(
+                name.clone(),
+                blake3::hash(text.as_bytes()).to_hex()[..32].into(),
+            );
+        };
+        write(&mut r, "first");
+        let context = Source::read(&name, &r, &q, &jars).unwrap().context;
+        let original = super::super::key(&r, &q);
+        write(&mut r, "second");
+        let current = |r: &Rec| Source::read(&name, r, &q, &jars).unwrap().context;
+        assert_eq!(context, current(&r));
+        assert_ne!(original, super::super::key(&r, &q));
+        assert_ne!(
+            context,
+            Source::read(&name, &r, &q, &["b".into(), "a".into()])
+                .unwrap()
+                .context
+        );
+        assert_ne!(
+            context,
+            Source::read(
+                &name,
+                &r,
+                &q.clone().with("plugin-option", "changed"),
+                &jars
+            )
+            .unwrap()
+            .context
+        );
+        for change in ["compiler", "other", "dependency", "membership"] {
+            let mut modified = r.clone();
+            match change {
+                "compiler" => modified.key.push('2'),
+                "other" => modified.files.get_mut("Other.kt").unwrap().push('2'),
+                "dependency" => modified.saw[0].1.all.push('2'),
+                _ => {
+                    modified.files.remove("Other.kt");
+                }
+            }
+            assert_ne!(context, current(&modified));
+        }
+        fs::write(&path, b"stale").unwrap();
+        assert!(Source::read(&name, &r, &q, &jars).is_none());
+        remove(&root).unwrap();
+    }
+}

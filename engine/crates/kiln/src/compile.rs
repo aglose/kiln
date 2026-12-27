@@ -757,7 +757,9 @@ impl Engine {
         });
         let mut r = Rec { key, files, saw: c.saw.clone(), ..Default::default() };
         let busy = at.join("compiling");
-        let old = self.rec(&step).filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
+        let previous = self.rec(&step);
+        let missing_record = previous.is_none();
+        let old = previous.filter(|o| o.key == r.key && out.is_dir() && !busy.exists());
         let mut reason = (!intact && old.is_some()).then(|| "missing or damaged Kotlin ABI jar or snapshot".to_string());
         let old = old.filter(|_| intact);
         // A third-party plugin can inspect other sources or class bodies without
@@ -817,7 +819,23 @@ impl Engine {
         // compile the whole module if generated delegation could target local source.
         // Restoring a verified whole result never mixes source and binary
         // declarations. Keep it eligible even if partial compilation is unsafe.
-        let can_restore = old.is_some();
+        // A failed whole-target KMP compile forgets the step but leaves the
+        // last output version. An exact history hit replaces classes and names
+        // together, without trusting any files left by the failed compiler.
+        let can_restore = old.is_some() || (!incremental && missing_record && !emit
+            && !busy.exists() && self.ver(&step).is_some());
+        // Consider one existing, ordinary common source. Keep the standard
+        // source sets, known tool versions and whole-target compiler only.
+        let edited = match modified.as_slice() {
+            [file] if !incremental && !emit && removed.is_empty()
+                && old.as_ref().is_some_and(|o| o.files.contains_key(file) && o.saw == r.saw)
+                && self.sets(m).len() == 2 && m.sources.is_empty()
+                && !self.kotlin_preload(m, "kotlin").is_empty()
+                && Path::new(file).starts_with(self.p.root.join(&m.dir).join("src/commonMain/kotlin"))
+                && file.ends_with(".kt") && !file.contains([',', ':'])
+                && !out.to_string_lossy().contains([',', ':']) => Some(file.clone()),
+            _ => None,
+        };
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
         // Only pass known changes for eligible sources with the same file
         // membership, snapshots and intact compiler state.
@@ -866,12 +884,14 @@ impl Engine {
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && (app || kmp)
             && !q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
+        let mut source = None;
         let key = if remember {
             let request = crate::kotlin_history::key(&r, &q);
             // For IC the ordered snapshot paths already identify the jars.
             // A full compile still needs their bytes in the undo key.
             Some(if incremental { request } else {
                 let jars = c.libs.iter().map(|f| self.content(f)).collect::<Res<Vec<_>>>()?;
+                source = edited.and_then(|file| crate::kotlin_history::edit::Source::read(&file, &r, &q, &jars));
                 hash(std::iter::once(request).chain(jars))
             })
         } else { None };
@@ -881,26 +901,33 @@ impl Engine {
         let restored = if let Some(key) = key.as_ref().filter(|_| can_restore) {
             self.kotlin_history.lock().unwrap().restore(&at, key)?
         } else { false };
-        // An exact restore removes stale outputs and keeps identical classes
-        // in place. Only clear the trees before a fresh compile or cache hit.
-        if old.is_none() && !restored {
-            for d in ["kotlin", "ic", "names"] { remove(&at.join(d))?; }
-        }
+        if old.is_none() && !restored { remove(&at.join("ic"))?; }
         // Neither look up nor keep what a partial compile makes: only a complete one is the same everywhere.
         let action = if old.is_none() && !restored { self.kotlin_action(m, &q, &c, &src, &r)? } else { None };
         let cached = self.recall(&step, action.as_ref(), &at, &["kotlin", "names"])?;
+        let mut edit_tools = None;
+        if let Some(input) = source.as_ref().filter(|_| !restored && !cached) {
+            edit_tools = self.kotlin_string_edit(&at, &q, input)?;
+        }
         if restored {
             why = "restored previous Kotlin outputs".into();
         } else if cached {
             why = crate::cache::RESTORED.into();
+        } else if edit_tools.is_some() {
+            why = "KMP string edit, compiled one file".into();
+            source = None;
         } else {
+            if old.is_none() {
+                for d in ["kotlin", "names"] { remove(&at.join(d))?; }
+            }
             let e = self.call(q);
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
+            if !a.notes.is_empty() { source = None; }
             self.keep(&step, action.as_ref(), &at, &["kotlin", "names"], src.iter().chain(&c.jars).map(PathBuf::as_path), a.notes.into_iter().map(|n| n.text));
         }
         self.new_names(&m.path);
-        let tools = self.kotlin_tools()?;
+        let tools = match edit_tools { Some(tools) => tools, None => self.kotlin_tools()? };
         if emit {
             self.invalidate_output(&step);
             self.call(tools.clone().with("step", "abi").with("entry", s(&out)).with("out", s(&abi)))?;
@@ -909,9 +936,10 @@ impl Engine {
             self.look(&step, &out, &tools)?;
         }
         remove(&busy)?;
-        // Only a complete KMP compilation is a reference for a future undo.
+        // A verified edit is complete enough for exact undo. Only the whole
+        // compiler can provide a reference for a new string edit.
         if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none())) {
-            self.kotlin_history.lock().unwrap().remember(&at, key, incremental);
+            self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source);
         }
         if let Some((sources, _)) = fixed {
             if let Some(cache) = self.kmp_ic_digest(&at) { r.gives = vec![sources, cache]; }
