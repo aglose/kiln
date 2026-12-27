@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -42,6 +43,27 @@ class KotlinConfChecks(unittest.TestCase):
         (shared / "kotlin/Main.class").write_bytes(b"edited")
         self.assertNotEqual(evidence(a)["classes"], evidence(b)["classes"])
 
+    def test_summary_excludes_initial_undo_and_clean_builds(self):
+        edit = dict(label="edit 1", seconds=2.5, peak_rss_kib=2048,
+                    compilers={":app:shared kotlin": {"seconds": 2.1}},
+                    dex_seconds=0.2, apk_seconds=0.1)
+        rows = [dict(label="initial"), edit, dict(label="undo 1"),
+                dict(edit, label="edit 2", seconds=1.5), dict(label="clean edit 1")]
+        out, markdown = self.root / "results.json", self.root / "summary.md"
+        markdown.write_text("Previous step\n")
+        with patch.dict(memory.os.environ), patch.object(memory.shutil, "which", return_value=__file__), \
+                patch.object(memory.subprocess, "check_output", return_value="java 21"), \
+                patch.object(memory.platform, "platform", return_value="test"), patch.object(memory, "migrate"), \
+                patch.object(memory, "profile", return_value=rows):
+            memory.main([str(self.root), "--out", str(out), "--summary", str(markdown)])
+        self.assertEqual(json.loads(out.read_text())["samples"], rows)
+        summary = markdown.read_text(encoding="utf-8")
+        self.assertTrue(summary.startswith("Previous step\n"))
+        self.assertIn("| edit 1 | 2500 | 2100 | 200 | 100 | 2.0 |", summary)
+        self.assertIn("| Median | 2000 | 2100 | 200 | 100 |", summary)
+        self.assertNotIn("undo", summary)
+        self.assertNotIn("clean", summary)
+
     def test_memory_profile_checks_each_clean_apk_and_warm_reuse(self):
         source = self.root / memory.SOURCE
         asset = self.root / memory.ASSET
@@ -60,11 +82,17 @@ class KotlinConfChecks(unittest.TestCase):
                     state.replace(out / "old")
                     state.touch()
             message = source.read_bytes()
+            shared = out / "debug/app/shared"
+            (shared / "kotlin").mkdir(parents=True, exist_ok=True)
+            (shared / "kotlin/Main.class").write_bytes(b"stale" if bad == "classes" and label == "undo 1" else message)
+            (shared / "names").write_bytes(b"stale" if bad == "lookups" and label == "clean edit 2" else message)
             with ZipFile(out / "debug.apk", "w") as apk:
                 apk.writestr(PAYLOAD, asset.read_bytes())
                 apk.writestr("classes.dex", message)
-            step = {":app:shared kotlin": dict(restored=label.startswith("undo") and bad != "restore")}
+            step = {":app:shared kotlin": dict(restored=(label.startswith("undo") and bad != "restore")
+                                                   or (label == "edit 1" and bad == "history"))}
             return dict(label=label, peak_rss_kib=1, ran=int(label != "unchanged"), compilers=step,
+                        _seconds={":app:shared dex": 0.2, memory.APP + " apk": 0.1},
                         sha256="other" if label == bad else message.hex(), _layout=({}, None), _steps=[])
 
         def run():
@@ -73,8 +101,13 @@ class KotlinConfChecks(unittest.TestCase):
 
         with patch.object(memory.subprocess, "run"), patch.object(memory, "measure", measure), \
                 patch.object(memory, "server", lambda root, out: nullcontext((None, {"KILN_OUT": out}))):
-            self.assertEqual([row["label"] for row in run()][-2:], ["clean edit 1", "clean edit 2"])
-            for bad, cause in [("state", "rewrote"), ("restore", "restore"), ("clean edit 1", "APK mismatch")]:
+            rows = run()
+            self.assertEqual((rows[2]["dex_seconds"], rows[2]["apk_seconds"]), (0.2, 0.1))
+            self.assertNotIn("dex_seconds", rows[1])
+            self.assertEqual([row["label"] for row in rows][-2:], ["clean edit 1", "clean edit 2"])
+            for bad, cause in [("state", "rewrote"), ("restore", "restore"), ("clean edit 1", "APK mismatch"),
+                               ("classes", "Different shared classes"), ("lookups", "Different shared lookups"),
+                               ("history", "Unexpected history hit")]:
                 with self.assertRaisesRegex((AssertionError, ValueError), cause):
                     run()
 
