@@ -635,6 +635,16 @@ impl Actions {
 
 /// The file with the names that a Kotlin module looked up. It lists sources by their whole path.
 const NAMES: &str = "names";
+// Virtual entry in a compile action. Never interpret a cached filename as
+// the destination of a shared snapshot. Match the worker's content address.
+const SNAPSHOT: &str = "kotlin.snapshot";
+fn snapshot_name(bytes: &[u8]) -> String {
+    format!("{}.snap", &digest(bytes)[..32])
+}
+
+pub struct Restored {
+    pub snapshot: Option<String>,
+}
 fn rename(b: &[u8], to: impl Fn(&str) -> Option<String>) -> Option<Vec<u8>> {
     let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
     while i < b.len() {
@@ -724,12 +734,16 @@ impl Engine {
         Some(())
     }
 
-    /// Puts what an earlier execution wrote into `outs` below `at`. False: the step has to run.
-    pub fn recall(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str]) -> Res<bool> {
-        let Some(out) = a.and_then(|a| self.actions.find(step, a, &|n| self.note(n))) else { return Ok(false) };
+    /// Puts what an earlier execution wrote into `outs` below `at`. None: the step has to run.
+    pub fn recall(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str]) -> Res<Option<Restored>> {
+        let Some(a) = a else { return Ok(None) };
+        let Some(mut out) = self.actions.find(step, a, &|n| self.note(n)) else { return Ok(None) };
+        let snapshot = if matches!(a.kind, "kotlin" | "javac") {
+            out.files.iter().position(|(name, _)| name == SNAPSHOT).map(|i| out.files.swap_remove(i).1)
+        } else { None };
         let mine = |p: &str| outs.iter().any(|o| p.strip_prefix(o).is_some_and(|r| r.is_empty() || r.starts_with('/')));
         if !out.files.iter().map(|f| &f.0).chain(&out.dirs).all(|p| mine(p)) {
-            return Ok(false);
+            return Ok(None);
         }
         for o in outs {
             remove(&at.join(o))?;
@@ -751,14 +765,22 @@ impl Engine {
             for o in outs {
                 remove(&at.join(o))?;
             }
-            return Ok(false);
+            return Ok(None);
         }
         self.notes.lock().unwrap().extend(out.notes.into_iter().map(|n| self.local(n)));
-        Ok(true)
+        // The manifest and all file checksums were verified before restore.
+        // Publish atomically only after the class tree has been written. On
+        // a miss or write failure Kotlin can always snapshot that tree.
+        let snapshot = snapshot.and_then(|bytes| {
+            let path = self.dir.join("snapshots").join(snapshot_name(&bytes));
+            files::write(&path, &bytes).ok()?;
+            path.into_os_string().into_string().ok()
+        });
+        Ok(Some(Restored { snapshot }))
     }
     /// Keeps what a complete, successful execution left. `inputs`: files that somebody may have changed meanwhile, in
     /// which case the result may belong to neither the old nor the new content.
-    pub fn keep<'a>(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str], inputs: impl IntoIterator<Item = &'a Path>, notes: impl IntoIterator<Item = String>) {
+    pub fn keep<'a>(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str], snapshot: Option<&str>, inputs: impl IntoIterator<Item = &'a Path>, notes: impl IntoIterator<Item = String>) {
         let Some(a) = a else { return };
         let read = || -> Option<Output> {
             let mut out = Output::default();
@@ -781,6 +803,12 @@ impl Engine {
                     plain(&name).then_some(())?;
                     out.files.push((name, data));
                 }
+            }
+            if let Some(path) = snapshot {
+                let bytes = fs::read(path).ok()?;
+                // Don't cache a partial or externally modified snapshot.
+                (Path::new(path).file_name()?.to_str()? == snapshot_name(&bytes)).then_some(())?;
+                out.files.push((SNAPSHOT.into(), bytes));
             }
             out.notes.extend(notes.into_iter().map(|n| self.anywhere(&n)));
             Some(out)

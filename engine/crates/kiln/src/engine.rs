@@ -380,9 +380,9 @@ impl Engine {
     /// Take Kotlin's authoritative snapshot once, on the original bytecode.
     /// Stubbing never changes the lookup evidence for full-class consumers.
     /// Only Kotlin sees this version, so the processor index can run later.
-    pub fn look_abi(&self, out: &str, jar: &Path, classes: &Path, kotlin: &Msg) -> Res {
+    pub fn look_abi(&self, out: &str, jar: &Path, classes: &Path, kotlin: &Msg, snapshot: Option<String>) -> Res {
         let all = self.hashes.of(jar)?.to_hex()[..32].to_string();
-        let snap = self.snapshot(classes, kotlin)?;
+        let snap = match snapshot { Some(s) => s, None => self.snapshot(classes, kotlin)? };
         self.saved.lock().unwrap().outs.insert(out.into(), Ver { all, snap, classes: String::new() });
         Ok(())
     }

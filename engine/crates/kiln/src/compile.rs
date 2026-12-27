@@ -904,7 +904,10 @@ impl Engine {
         if old.is_none() && !restored { remove(&at.join("ic"))?; }
         // Neither look up nor keep what a partial compile makes: only a complete one is the same everywhere.
         let action = if old.is_none() && !restored { self.kotlin_action(m, &q, &c, &src, &r)? } else { None };
-        let cached = self.recall(&step, action.as_ref(), &at, &["kotlin", "names"])?;
+        let hit = self.recall(&step, action.as_ref(), &at, &["kotlin", "names"])?;
+        let cached = hit.is_some();
+        let snapshot = hit.and_then(|h| h.snapshot);
+        let mut cache_notes = None;
         let mut edit_tools = None;
         if let Some(input) = source.as_ref().filter(|_| !restored && !cached) {
             edit_tools = self.kotlin_string_edit(&at, &q, input)?;
@@ -924,16 +927,23 @@ impl Engine {
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
             if !a.notes.is_empty() { source = None; }
-            self.keep(&step, action.as_ref(), &at, &["kotlin", "names"], src.iter().chain(&c.jars).map(PathBuf::as_path), a.notes.into_iter().map(|n| n.text));
+            cache_notes = Some(a.notes);
         }
         self.new_names(&m.path);
         let tools = match edit_tools { Some(tools) => tools, None => self.kotlin_tools()? };
         if emit {
             self.invalidate_output(&step);
             self.call(tools.clone().with("step", "abi").with("entry", s(&out)).with("out", s(&abi)))?;
-            self.look_abi(&abi_id, &abi, &out, &tools)?;
+            self.look_abi(&abi_id, &abi, &out, &tools, snapshot)?;
         } else {
-            self.look(&step, &out, &tools)?;
+            self.index(&step, &out, &tools, snapshot)?;
+        }
+        if let (Some(action), Some(notes)) = (action.as_ref(), cache_notes) {
+            // Save the original classes and their authoritative member snapshot
+            // together, including when an ABI jar is published for consumers.
+            let version = self.ver(if emit { &abi_id } else { &step });
+            self.keep(&step, Some(action), &at, &["kotlin", "names"], version.as_ref().map(|v| v.snap.as_str()),
+                src.iter().chain(&c.jars).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
         }
         remove(&busy)?;
         // A verified edit is complete enough for exact undo. Only the whole
@@ -965,6 +975,8 @@ impl Engine {
     }
     fn javac_action(&self, args: &[String], c: &Path_, src: &[PathBuf], r: &Rec) -> Option<crate::cache::Action> {
         let mut k = self.jvm_action("javac")?;
+        // The classpath snapshot bundled with javac output is Kotlin's.
+        k.add("tools", ["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| self.tool_sum(t)));
         k.add("arg", args.iter().map(|a| self.portable(a)).collect::<Option<Vec<_>>>()?);
         self.sources_and_libraries(k, c, src, r, |v| v.classes.clone())
     }
@@ -1027,11 +1039,22 @@ impl Engine {
             for f in &apt { q = q.with("processor", s(f)); }
         }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
-        if self.recall(&step, action.as_ref(), &at, &["javac"])? { why = crate::cache::RESTORED.into(); } else {
+        let (snapshot, notes) = if let Some(hit) = self.recall(&step, action.as_ref(), &at, &["javac"])? {
+            why = crate::cache::RESTORED.into();
+            (hit.snapshot, None)
+        } else {
             let done = self.call(q).map_err(|error| self.compile_error(m, error))?;
-            self.keep(&step, action.as_ref(), &at, &["javac"], src.iter().chain(&c.jars).map(PathBuf::as_path), done.notes.into_iter().map(|n| n.text));
+            (None, Some(done.notes))
+        };
+        self.hide_binding(m, &out)?;
+        let tools = self.kotlin_tools()?;
+        let version = self.index(&step, &out, &tools, snapshot)?;
+        if let Some(notes) = notes {
+            self.keep(&step, action.as_ref(), &at, &["javac"], version.as_ref().map(|v| v.snap.as_str()),
+                src.iter().chain(&c.jars).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
         }
-        self.hide_binding(m, &out)?; let tools = self.kotlin_tools()?; self.look(&step, &out, &tools)?; self.look(&format!("{} binding-classes", m.path), &at.join("binding-classes"), &tools)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+        self.look(&format!("{} binding-classes", m.path), &at.join("binding-classes"), &tools)?;
+        self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
 
     /// The component of an application: Hilt collects its marker classes from everywhere, and Dagger writes the code that puts everything together.

@@ -249,10 +249,11 @@ libraries with two source sets and known bundled plugins. The source must
 be an existing `commonMain/kotlin` file of at most 64 KiB. The remaining
 sources, compiler inputs and dependencies must match the saved build.
 
-The compiler must produce one class that differs only in the expected
-runtime string. Kiln keeps the complete module metadata and name lookups,
-then takes a new Kotlin snapshot. A diagnostic, an additional class or a
-different instruction triggers a full build. Changes to declarations,
+Exactly one emitted class may change, and only in the expected runtime
+string. Every other emitted class, including nested classes, must match
+the whole build byte for byte. Kiln keeps the complete module metadata and
+name lookups, then takes a new Kotlin snapshot. A diagnostic, a new class
+or a different instruction triggers a full build. Changes to declarations,
 inline functions, string templates and escaped strings also take the full
 path. A failed attempt can cost more than going straight to a full build.
 
@@ -264,6 +265,10 @@ edits** per session. The backend check above uses 64 screens.
 ```sh
 python3 -Bu engine/tests/kmp_edit_sessions.py /path/to/before/kiln /path/to/after/kiln --out results.json
 ```
+
+Use `--mixed` to add a class and a nested data class to the edited Compose
+file. Use `--screens 64` to measure a larger module. The report records which
+edits compiled in isolation.
 
 Each session starts a new server, builds the fixture and makes one warmup
 edit. The timer covers the CLI call through JSON parsing. The benchmark
@@ -289,6 +294,15 @@ independent pairs). The local build compiled one file on 496
 edits and the full target on the 16 edits immediately following errors.
 All 64 distinct revisions matched the clean references. These timings
 cover string edits in this fixture. They exclude app packaging and launch.
+
+With `--mixed --screens 64 --pairs 2`, the [larger fixture](benchmarks/kmp-mixed-edits.json)
+gave a median of 393.6 ms on `7597560` and 97.6 ms with sibling verification
+across 128 edits per binary. The median fell 75.2%. The two 64-edit
+sessions together went from 53.03 s to 14.62 s of successful CLI calls
+(72.4% less time). The new path compiled one file for 124 edits. Four
+edits following injected errors required a whole build. The median worker
+RSS sample fell from 931 to 747 MiB. The host was shared, and two pairs
+give limited evidence about timing variability.
 
 ### Undo and redo
 

@@ -97,31 +97,66 @@ def say(msg):
 
 # ---- the saved setup
 
-def _home_parts(home):
-    """Names of downloaded modules and prepared jars. A saved setup points at these files, so it is only used where they all exist."""
+def _home_parts(home, modules=None, versions=None):
+    """Names of downloaded modules and prepared jars, optionally limited to the saved setup."""
     out = set()
     mods = home / "caches/modules-2/files-2.1"
-    for g in (os.scandir(mods) if mods.is_dir() else []):
-        if g.is_dir():
-            for m in os.scandir(g.path):
-                if m.is_dir():
-                    out.update(f"m/{g.name}/{m.name}/{v.name}" for v in os.scandir(m.path))
-    for v in (home / "caches").glob("*/transforms"):
-        if v.parent.name[:1].isdigit():
-            out.update(f"t/{v.parent.name}/{t.name}" for t in os.scandir(v) if len(t.name) == 32)
+    # Match exact names from the parent directories even on case-insensitive volumes.
+    if (modules is None or modules) and mods.is_dir():
+        with os.scandir(mods) as groups:
+            for g in groups:
+                if (modules is None or g.name in modules) and g.is_dir():
+                    with os.scandir(g.path) as artifacts:
+                        for m in artifacts:
+                            if (modules is None or m.name in modules[g.name]) and m.is_dir():
+                                out.update(f"m/{g.name}/{m.name}/{v}" for v in os.listdir(m.path))
+    if versions is None or versions:
+        for v in (home / "caches").glob("*/transforms"):
+            if v.parent.name[:1].isdigit() and (versions is None or v.parent.name in versions):
+                out.update(f"t/{v.parent.name}/{t}" for t in os.listdir(v) if len(t) == 32)
     return out
 
 
-def _blank_scripts(root):
-    """Build scripts without any code. Gradle (8.14 and 9.9 at least) does not notice when code is added to one later, so Kiln has to."""
-    out = []
-    for f in (git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.gradle", "*.gradle.kts", ok=True) or "").split("\0"):
-        try:
-            if f and not re.sub(r"//[^\n]*|/\*.*?\*/", "", (Path(root) / f).read_text(errors="replace"), flags=re.S).strip():
-                out.append(f)
-        except OSError:
-            pass
-    return sorted(out)
+def _missing_home_parts(home, needs):
+    """Skip cache directories unrelated to the saved command's Gradle home."""
+    modules, versions = {}, set()
+    for item in needs:
+        parts = item.split("/")
+        if len(parts) == 4 and parts[0] == "m":
+            modules.setdefault(parts[1], set()).add(parts[2])
+        elif len(parts) == 3 and parts[0] == "t":
+            versions.add(parts[1])
+    try:
+        return set(needs) - _home_parts(home, modules, versions)
+    except OSError:
+        return set(needs)
+
+
+_COMMENTS = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+
+
+def _is_blank_script(path):
+    try:
+        return not _COMMENTS.sub("", path.read_text(errors="replace")).strip()
+    except OSError:
+        return False
+
+
+def _blank_scripts(root, only=None):
+    """Gradle may miss code added to an empty script. On restore, only previously blank scripts matter."""
+    if only is not None and not only:
+        return []
+    # Ask git for the same names on save and restore. A removed or newly
+    # ignored file must invalidate the setup even when it still exists.
+    names = git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard",
+                "--", "*.gradle", "*.gradle.kts", ok=True) or ""
+    return sorted(f for f in names.split("\0") if f and (only is None or f in only)
+                  and _is_blank_script(Path(root) / f))
+
+
+def _filled_blank_scripts(root, blank):
+    saved = set(blank)
+    return sorted(saved.difference(_blank_scripts(root, saved)))
 
 
 def _empty_folders(root, until):
@@ -203,10 +238,10 @@ def restore(root, job, store):
     for what, was, now in (("project", meta["root"], str(root)), ("Gradle user home", meta["home"], str(user_home()))):
         if was != now:
             return f"the {what} was at {was} and is now at {now}; the paths must match"
-    filled = sorted(set(meta["blank"]) - set(_blank_scripts(root)))
+    filled = _filled_blank_scripts(root, meta["blank"])
     if filled:
         return f"{filled[0]} was empty before and is not now, which Gradle would miss"
-    gone = set(meta["needs"]) - _home_parts(user_home())
+    gone = _missing_home_parts(user_home(), meta["needs"])
     if gone:
         return f"{len(gone)} of the files it needs are not in the Gradle user home here, such as {sorted(gone)[0]}"
     top = Path(meta["top"])

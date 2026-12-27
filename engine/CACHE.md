@@ -18,8 +18,8 @@ No absolute path is part of a key or of a stored result. A path that lies in non
 | Step | Kept | Runs without the cache |
 |---|---|---|
 | Resources | aapt2's compiled files of a module | When the build only compiles the few files of an edit |
-| Kotlin | Classes and the names the compiler looked up | Incremental compilation, compiler plugins from the build file, Compose reports or metrics, extra arguments that could read or write a file |
-| Java | Classes | Annotation processors, data binding |
+| Kotlin | Classes, names the compiler looked up and the classpath snapshot | Incremental compilation, compiler plugins from the build file, Compose reports or metrics, extra arguments that could read or write a file |
+| Java | Classes and the classpath snapshot | Annotation processors, data binding |
 | Dex | The dex files of a module, per class and joined | Incremental dexing |
 | [Declared generators](STEPS.md) | Their declared outputs | Steps without `cache true`, APK checks |
 
@@ -27,7 +27,31 @@ KSP, kapt and Hilt's aggregation always run, because a processor may read anythi
 
 Only complete, successful steps are kept. If an input changes while a step runs, its result is not kept. If two executions with the same key give different files, Kiln removes the entry and says so. Compiler warnings are stored with a result and shown again when it is restored.
 
+Kotlin takes a snapshot of each compiled class tree to track what downstream
+code can see. Both compiler actions include the Kotlin toolchain in their
+keys. A cache hit restores the snapshot under its content hash in the new
+workspace, so a library can avoid starting the JVM entirely. If the snapshot
+is absent, Kiln asks Kotlin to compute it from the restored classes.
+
 `kiln build --steps` shows `restored from the action cache` for a restored step, and `restored verified generator outputs` for a declared generator. Restored Kotlin classes come without the compiler's own incremental state, so the first edit in such a module compiles the whole module.
+
+### Measuring CI restores
+
+Use a locked project with dependencies already available offline. The
+[restore benchmark](tests/ci_restore.py) makes one uncached reference build,
+primes each binary separately, then alternates the binaries in fresh output
+directories. Each measured run must restore a compiler action. The script
+checks all artifact hashes against the reference, including the priming runs.
+
+```sh
+python3 -Bu engine/tests/ci_restore.py BEFORE AFTER PROJECT :core --target jvm --out results.json
+```
+
+On a shared M4 Pro with JBR 21, four pairs of [KotlinConf core JVM builds](benchmarks/kotlinconf-core/ci-restore.json)
+had median wall times of 269.8 ms on `7597560` and 72.4 ms with snapshot
+reuse. All four measured restores avoided starting the compiler JVM.
+This measures a local cache hit. Downloads, remote transfer, Android
+packaging and test execution are outside this measurement.
 
 ## Commands
 

@@ -228,7 +228,7 @@ The server can undo Kotlin compilations for Metro applications and eligible KMP 
 
 For [shared string edits](KMP.md#repeated-edits-to-a-shared-string), a successful whole compilation without warnings can also retain one changed source within the same budget. Kiln compares that file directly and checks every other input against the whole compilation. It restores the saved classes and name lookups under the compilation marker. The edited source has no `expect` or `actual` declarations. Kotlin compiles it as a JVM file in a temporary directory, with the same plugins and the original linked classes on the class path.
 
-Those classes can make a platform declaration visible to the isolated compiler. Kiln therefore requires a single compiler-produced class with the same declarations and a single runtime string change. All other bytes, including the instructions and constant pool indices, must match. The partial module metadata is discarded. Only a full compilation can serve as the reference for another edit. A verified edit can be restored on an exact undo.
+Those classes can make a platform declaration visible to the isolated compiler. Kiln requires exactly one changed class with the same declarations and a single runtime string change. All other bytes, including the instructions, constant pool indices and any other emitted classes, must match the whole build. The partial module metadata is discarded. Only a full compilation can serve as the reference for another edit. A verified edit can be restored on an exact undo.
 
 The worker retains at most one Kotlin build session for those edits. Access is exclusive and keyed by the whole compilation and toolchain. A different key, a failed operation or an ordinary compilation or snapshot closes the session. Concurrent ordinary operations still use separate sessions. Kotlin computes the new output snapshot for every changed class tree.
 
@@ -534,6 +534,8 @@ testDependencies {
 For variants with Android test configurations, `kiln import` compares and locks the test compile and runtime class paths. With older imports or hand-written files, run `kiln device-test :app --variant demoDebug --assemble-only` once to add them to `kiln.lock`. Subsequent builds can use `--locked`. The test compiler resolves the app and runner dependencies together. The test runtime uses versions pinned by the target and omits libraries the app already packages.
 
 The test APK defaults to the application ID plus `.test`. Override `applicationId`, `namespace` or `runnerArguments` in `testing.device`. Flavors can set `testApplicationId`, `testRunner` and `runnerArguments`. Each argument overrides the corresponding default by name. For example, `runnerArguments [size: "small"]` selects small tests with AndroidJUnitRunner. An explicit `--only` replaces the configured `class` argument.
+
+Instrumentation sources inherit the target's Metro compiler settings. If the target enables `BuildConfig`, the test module generates its own class in the test namespace with the test application ID and the configured fields.
 
 `kiln device-test :app --variant demoDebug --device SERIAL` installs both APKs and runs instrumentation every time. Omit the serial for adb's default device. Use `--only 'demo.sample.VariantTest#target'` to select one method or repeat `--only` with class names. The raw transcript and JUnit XML go in `.kiln/<variant>/app@androidTest/results/`. A failed test, an empty suite or an incomplete run returns a nonzero exit status. Use `--json` for counts, failures and paths.
 

@@ -130,7 +130,10 @@ fn checked_class(
     before: &str,
     after: &str,
 ) -> Option<(std::path::PathBuf, Vec<u8>)> {
-    let mut class = None;
+    // A file can contain both top-level functions and classes. Compare every
+    // emitted class with the restored whole build, including generated siblings.
+    // Only one may differ, and a new output has no reference to compare against.
+    let mut changed = None;
     super::visit(temp, Path::new(""), &mut |path, meta| {
         if meta.is_file() {
             if path.starts_with("META-INF")
@@ -138,18 +141,23 @@ fn checked_class(
             {
                 return Ok(());
             }
-            if !path.extension().is_some_and(|x| x == "class") || class.is_some() {
+            if !path.extension().is_some_and(|x| x == "class") {
                 return Err(std::io::Error::other("unexpected Kotlin edit output"));
             }
-            class = Some(path.to_owned());
+            let dest = classes.join(path);
+            let old = fs::read(&dest)?;
+            let new = fs::read(temp.join(path))?;
+            if old != new {
+                if changed.is_some() {
+                    return Err(std::io::Error::other("multiple changed Kotlin classes"));
+                }
+                changed = Some((dest, old, new));
+            }
         }
         Ok(())
     })
     .ok()?;
-    let name = class?;
-    let dest = classes.join(&name);
-    let old = fs::read(&dest).ok()?;
-    let new = fs::read(temp.join(name)).ok()?;
+    let (dest, old, new) = changed?;
     // A Utf8 entry can be shared between a runtime string and e.g. a
     // declaration name. Check what other classes see as well as the bytes.
     if !shape::only_string_changed(&old, &new, before, after)
@@ -164,6 +172,45 @@ fn checked_class(
 mod tests {
     use super::*;
     use crate::engine::Ver;
+
+    #[test]
+    fn a_string_edit_requires_every_other_output_to_match() {
+        // Minimal class with a single CONSTANT_String and no members.
+        let class = |name: u8, value: &[u8; 3]| {
+            let mut bytes = b"\xca\xfe\xba\xbe\0\0\0=\0\x07\x01\0\x01".to_vec();
+            bytes.push(name);
+            bytes.extend(b"\x07\0\x01\x01\0\x10java/lang/Object\x07\0\x03");
+            bytes.extend(b"\x01\0\x03");
+            bytes.extend(value);
+            bytes.extend(b"\x08\0\x05\0\x21\0\x02\0\x04");
+            bytes.extend([0; 8]); // interfaces, fields, methods, attributes
+            bytes
+        };
+        let root = std::env::temp_dir().join(unique());
+        let whole = root.join("whole");
+        let trial = root.join("trial");
+        let check = || checked_class(&trial, &whole, "old", "new");
+        for dir in [&whole, &trial] {
+            put(&dir.join("A.class"), &class(b'A', b"old")).unwrap();
+            put(&dir.join("B.class"), &class(b'B', b"old")).unwrap();
+        }
+        assert!(check().is_none());
+        let new = class(b'A', b"new");
+        put(&trial.join("A.class"), &new).unwrap();
+        assert_eq!(check(), Some((whole.join("A.class"), new)));
+        // Even two otherwise valid string changes are ambiguous.
+        put(&trial.join("B.class"), &class(b'B', b"new")).unwrap();
+        assert!(check().is_none());
+        put(&trial.join("B.class"), &class(b'B', b"old")).unwrap();
+        put(&trial.join("C.class"), &class(b'C', b"old")).unwrap();
+        assert!(check().is_none());
+        remove(&trial.join("C.class")).unwrap();
+        for dir in [&whole, &trial] {
+            put(&dir.join("extra.txt"), b"same").unwrap();
+        }
+        assert!(check().is_none());
+        remove(&root).unwrap();
+    }
 
     #[test]
     fn input_key_excludes_only_the_edited_source_digest() {

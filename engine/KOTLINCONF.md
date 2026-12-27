@@ -406,6 +406,37 @@ Kiln produced 29,205 in 186 files and a 53,857,520-byte APK. The inventory
 differences were D8-generated helpers, seven unique to Gradle and 122 to
 Kiln.
 
+### Fresh edits in a mixed Compose file
+
+The [signed APK measurements](benchmarks/kotlinconf/mixed-edits.json)
+compare `7597560` with sibling verification. Each fresh session built the
+five-module migration at revision `2e543d6`, changed the preview title in
+`MainHeader.kt` from `Schedule` to `Agenda00` to warm up, then changed it
+to `Agenda01` through `Agenda08`. The file also declares an enum. The
+final edit started from the original source and inserted an optional
+`titleSuffix: String = ""` parameter before `endContent`.
+
+| Median CLI wall time | Before | After | Runs per binary |
+|---|---:|---:|---:|
+| Signed debug APK from empty outputs | 33.03 s | 24.41 s | 2 |
+| Fresh preview title edit to signed APK | 3.713 s | 0.532 s | 16 |
+| Public signature edit to signed APK | 13.85 s | 9.68 s | 2 |
+
+All 16 measured title edits compiled one file with sibling verification.
+The previous binary compiled the module for all 16. The signature edit
+compiled both UI components and the shared caller in both builds.
+Matching revisions had identical signed APKs, Kotlin class tree hashes
+and snapshot hashes across the four sessions. The final title edit also
+matched a separate empty-output build with the original binary.
+
+The runs alternated order across two pairs on a shared M4 Pro with JBR 21,
+one Kiln thread, two JVM processors, a 2560 MiB heap and the action cache
+disabled. Disk pressure interrupted an additional session after its clean
+build. The raw data retains that result outside the pairs. Host load
+varied, especially during the baseline sessions. The 85.7% reduction is
+specific to the repeated title edit. The clean and signature changes
+have too few samples to attribute their timing differences to this path.
+
 ### Android 16 launch check
 
 Both signed debug APKs passed on a fresh headless Pixel 6 AVD on Apple

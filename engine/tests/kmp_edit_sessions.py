@@ -47,8 +47,11 @@ def session(root, binary):
             shutil.rmtree(out)
 
 
-def run(root, binaries, pairs):
-    banner = fixture(root, 12)
+def run(root, binaries, pairs, screens=12, mixed=False):
+    banner = fixture(root, screens)
+    source = BANNER
+    if mixed:
+        source += '\nclass BannerStyle { data class Color(val name: String) }\n'
     subprocess.run([binaries["after"], "lock", "--offline"], cwd=root, check=True)
     cmd = ["build", ":shared", "--target", "jvm", "--locked", "--offline"]
     out = root / ".kiln"
@@ -56,7 +59,7 @@ def run(root, binaries, pairs):
 
     def build(i):
         marker = f"revision-{i:03d}"
-        banner.write_text(BANNER.replace("revision-000", marker))
+        banner.write_text(source.replace("revision-000", marker))
         start = time.monotonic()
         report = kmp.kiln(root, *cmd)
         elapsed = (time.monotonic() - start) * 1000
@@ -72,7 +75,7 @@ def run(root, binaries, pairs):
         hashes = dict(jar=digest(Path(report["jar"]), "jvm", marker),
                       snapshot=sha(snap), lookups=sha(names))
         assert evidence.setdefault(i, hashes) == hashes, (i, hashes, evidence[i])
-        return round(elapsed, 2), round(rss, 1)
+        return round(elapsed, 2), round(rss, 1), "KMP string edit" in step["why"]
 
     sessions = []
     for pair in range(pairs):
@@ -81,11 +84,12 @@ def run(root, binaries, pairs):
             with session(root, binaries[label]) as workers:
                 build(0)
                 build(1)
-                times, memory = [], []
+                times, memory, isolated = [], [], []
                 for i in range(2, 66):
-                    ms, rss = build(i)
+                    ms, rss, single = build(i)
                     times.append(ms)
                     memory.append(rss)
+                    isolated.append(single)
                     if i - 1 in (8, 32, 64):
                         tag = f"unresolvedAfterEdit{i - 1}"
                         valid = banner.read_text()
@@ -93,7 +97,7 @@ def run(root, binaries, pairs):
                         error = kmp.kiln(root, *cmd, ok=False)
                         assert tag in str(error) and "unresolved reference" in str(error).lower(), error
                         banner.write_text(valid)
-                sessions.append(dict(binary=label, cli_ms=times, rss_mib=memory))
+                sessions.append(dict(binary=label, cli_ms=times, rss_mib=memory, isolated=isolated))
                 print(f"Pair {pair + 1}, {label} median {median(times):.2f} ms", flush=True)
 
     # One empty-output reference per distinct edit. Restart the baseline
@@ -105,7 +109,7 @@ def run(root, binaries, pairs):
                 if out.exists():
                     shutil.rmtree(out)
                 build(i)
-    return dict(sessions=sessions, sha256_by_revision=evidence)
+    return dict(screens=screens, mixed=mixed, sessions=sessions, sha256_by_revision=evidence)
 
 
 if __name__ == "__main__":
@@ -113,6 +117,8 @@ if __name__ == "__main__":
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--pairs", type=int, choices=(2, 4, 8), default=8)
+    parser.add_argument("--screens", type=int, choices=(12, 64), default=12)
+    parser.add_argument("--mixed", action="store_true", help="Include unchanged sibling classes in the edited file")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     binaries = {k: getattr(args, k).resolve(strict=True) for k in ("before", "after")}
@@ -121,7 +127,7 @@ if __name__ == "__main__":
     for key in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
         os.environ.pop(key, None)
     with TemporaryDirectory(prefix="kiln-edit-sessions-") as tmp:
-        data = run(Path(tmp).resolve() / "app", binaries, args.pairs)
+        data = run(Path(tmp).resolve() / "app", binaries, args.pairs, args.screens, args.mixed)
     data["binaries"] = {label: sha(path) for label, path in binaries.items()}
     for label in binaries:
         times = [ms for row in data["sessions"] if row["binary"] == label for ms in row["cli_ms"]]

@@ -28,10 +28,17 @@ def without_metro(root):
     # agree with the whole compiler when its own loader omits Metro.
     label = root / "peer/src/commonMain/kotlin/Label.kt"
     def build(value, fast=False):
-        write(label.parent, label.name, f'package sample\nfun label(): String = "{value}"\n')
+        # Change a member while the top-level facade stays byte-identical.
+        write(label.parent, label.name, f'''package sample
+class Label {{ fun text(): String = "{value}" }}
+fun label(): String = Label().text()
+''')
         report = kiln(root, "build", ":peer", "--target", "jvm", "--locked", "--offline")
         step, = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
         assert ("KMP string edit" in step["why"]) == fast, step
+        with ZipFile(report["jar"]) as jar:
+            assert value.encode() in jar.read("sample/Label.class")
+            assert "sample/LabelKt.class" in jar.namelist()
         state, = Path(os.environ.get("KILN_OUT", root / ".kiln")).glob("*/state.json")
         snapshot = Path(json.loads(state.read_text())["outs"][step["step"]]["snap"])
         return Path(report["jar"]).read_bytes(), snapshot.read_bytes()
@@ -145,6 +152,15 @@ def check(root):
     error = kiln(root, *command, "--offline", ok=False)
     assert "syntax error" in str(error).lower(), error
     clean("golden-brown", build("golden-brown"))
+
+    # Change the facade in a mixed Compose file. All other classes emitted
+    # from that file must agree with the whole build, including nested types.
+    source += '\nclass BannerStyle { data class Color(val name: String) }\n'
+    build("silver-brown")
+    mixed = build("orange-brown", fast=True)
+    assert (classes / "BannerStyle.class").is_file()
+    assert (classes / "BannerStyle$Color.class").is_file()
+    clean("orange-brown", mixed)
 
     # A new literal can share a constant-pool entry with an existing one.
     # The isolated class then has different indices. Fall back to the whole

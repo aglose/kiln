@@ -178,11 +178,11 @@ impl Engine {
         for f in list(&flat, &|_| true) { if !want.contains(&f) { remove(&f)?; } }
         // Only a whole folder is worth looking up: compiling the few files of an edit takes no longer.
         let action = if old.is_none() && !jobs.is_empty() { self.resources_action(crunch, pseudo, &sets, &r) } else { None };
-        if self.recall(&step, action.as_ref(), &at, &["res"])? && jobs.iter().all(|(f, to)| to.join(f.flat_name()).is_file()) {
+        if self.recall(&step, action.as_ref(), &at, &["res"])?.is_some() && jobs.iter().all(|(f, to)| to.join(f.flat_name()).is_file()) {
             why = crate::cache::RESTORED.into();
         } else if !jobs.is_empty() {
             android(self.aapt()?.compile_named_resources(&jobs, crunch, pseudo, |p| self.resource_name(p))).map_err(|e| self.name_layouts(m, self.local(e)))?;
-            self.keep(&step, action.as_ref(), &at, &["res"], jobs.iter().map(|j| j.0.path.as_path()), []);
+            self.keep(&step, action.as_ref(), &at, &["res"], None, jobs.iter().map(|j| j.0.path.as_path()), []);
         }
         let table = Table::of_files(&parsed); put(&txt, table.to_text().as_bytes())?; put(&jar, &android(rclass::compile_jar(&a.namespace, &table, false))?)?; self.tables.lock().unwrap().insert(m.path.clone(), Arc::new(table));
         self.look(&format!("{} R.jar", m.path), &jar, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
@@ -576,11 +576,11 @@ impl Engine {
                 action = Some(k.done());
             }
         }
-        if self.recall(&step, action.as_ref(), &at, &parts)? { self.done(&step, r); self.worked(&step, t, crate::cache::RESTORED); return Ok(()); }
+        if self.recall(&step, action.as_ref(), &at, &parts)?.is_some() { self.done(&step, r); self.worked(&step, t, crate::cache::RESTORED); return Ok(()); }
         let mut notes = vec![];
         for d in &folders { q = q.with("in", s(d)); } fs::create_dir_all(&each).map_err(err(&each))?; if !r.files.is_empty() { notes.extend(self.call(q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2"))?.notes); }
         if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; notes.extend(self.call(q.with("in", s(&each)).with("out", s(&out)))?.notes); }
-        self.keep(&step, action.as_ref(), &at, &parts, [], notes.into_iter().map(|n| n.text));
+        self.keep(&step, action.as_ref(), &at, &parts, None, [], notes.into_iter().map(|n| n.text));
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// Who extends what in the modules around one.
