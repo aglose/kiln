@@ -149,25 +149,45 @@ Other `kotlin.native.binary.*` properties are not forwarded.
 
 For a plain Kotlin 2.5.0 library, Kiln can pass changes confined to existing
 `src/jvmMain/kotlin` or `src/androidMain/kotlin` files to Kotlin's incremental
-compiler. The build reports `KMP platform-only changes`. Kotlin decides
-which callers need to be recompiled. Kiln checks the source list, ordered
+compiler. The build reports `KMP platform-only changes`.
+
+When **every** input is a Kotlin file under `src/commonMain/kotlin` and the
+target has only the standard common and platform source sets, Kiln can
+also pass edits to existing shared files to the incremental compiler.
+This path reports `KMP common-only changes`. It excludes paired declarations,
+plugins, generators, delegated interfaces and JVM package overrides.
+Adding a single platform file disables this path. Otherwise an old platform
+class could make an illegal reference in common code compile successfully.
+
+For both paths Kotlin decides which callers need recompilation.
+Kiln checks the source list, ordered
 classpath snapshots, dependency versions, compiler cache, lookup records
 and previous classes first. A missing or changed cache forces a full build.
 
-Shared sources, files containing `expect` or `actual`, delegated interfaces,
-plugins and generated code can all require a whole-target compile.
+Shared edits in mixed targets, files containing `expect` or `actual`,
+delegated interfaces, plugins and generated code can all require a
+whole-target compile.
 Eligible Kotlin 2.5.0 targets that always compile in full, including the
 KotlinConf shared library, still record Kotlin name lookups but skip the
 unused incremental compiler cache and its input snapshots. Kiln continues
 to snapshot the output for dependent modules.
 
-Run the [platform edit checks](tests/kmp_leaf.py) with a JDK 21 installation
+Kiln leaves the Kotlin backend thread count at the project's setting.
+In a mixed Compose library, Kotlin 2.5.0 with `-Xbackend-threads=2`
+occasionally produced a 67-byte `CommonKt.class` with no methods and
+reported success. A retry on compiler errors cannot catch this.
+`KILN_THREADS` still controls how many independent steps Kiln can run.
+
+Run the [edit checks](tests/kmp_leaf.py) with a JDK 21 installation
 and Android SDK 36. Benchmark mode warms the server with one edit, times
 six more and verifies the final archive against a fresh offline build.
 
 ```sh
 python3 -u engine/tests/kmp_leaf.py
+python3 -u engine/tests/kmp_leaf.py --common-only
 python3 -u engine/tests/kmp_leaf.py --benchmark
+python3 -u engine/tests/kmp_leaf.py --common-only --benchmark
+python3 -u engine/tests/kmp_shared.py --check-backend
 ```
 
 On 26 December 2026 the [48 timed edits](benchmarks/kmp-platform-edits.json)
@@ -187,14 +207,46 @@ on every edit. Other builds ran concurrently, and the first JVM baseline
 was particularly variable. These times exclude shared-source edits, APK
 packaging and application launch.
 
+### Edits to libraries with only common sources
+
+The [common-only runs](benchmarks/kmp-common-edits.json) used the same
+machine, heap and thread settings as the platform tests above. The
+fixture puts the edited function, caller and 120 extra data classes in
+`commonMain`. The table combines two runs in opposite order, for twelve
+timed edits per binary per target. Values are median CLI milliseconds
+from the recorded samples, each rounded to the nearest millisecond.
+
+| Target | Baseline `21b4348` | Updated |
+|---|---:|---:|
+| JVM JAR | 379 | 107.5 |
+| Android AAR | 384.5 | 107 |
+
+The updated builds left the control class untouched on every edit. The
+archive hashes matched the baseline throughout and the final revision
+matched a clean build in each run. This synthetic test excludes Compose,
+application packaging and launch. Other workloads shared the machine.
+
+### Shared Compose edits
+
+The [Compose fixture](tests/kmp_shared.py) edits a common composable called
+by 64 screens. It includes Metro, serialization and platform implementations
+of common declarations. The [JAR and AAR results](benchmarks/kmp-shared-compose.json)
+matched `21b4348` on the initial build, warmup and three fresh edits per
+target. Each timed archive also matched a fresh serial build. Later repeated
+runs exposed the missing methods described above. The test now checks the
+methods and metadata in every archive. It also verifies that changing only
+the Kiln thread budget leaves the compilation up to date. Other tests ran concurrently,
+so use this run to check output parity. See the [KotlinConf APK comparison](KOTLINCONF.md#compare-fresh-kotlin-edits)
+for alternating timings on an application.
+
 ### Undo and redo
 
 The warm server keeps complete Kotlin results for eligible production KMP
 libraries. Only results from full KMP compilations enter this history.
 On a matching undo or redo, the Kotlin step reports
-`restored previous Kotlin outputs`. A new shared edit still compiles
-the whole target so Kotlin can check related `expect` and `actual`
-declarations together. An active custom compiler plugin, a source
+`restored previous Kotlin outputs`. A new shared edit in a mixed library
+still compiles the whole target so Kotlin can check related `expect` and
+`actual` declarations together. An active custom compiler plugin, a source
 processor, a custom build step or additional files written by Compose
 can prevent reuse. A plugin configured only for tests stays out of the
 production invocation. See [the shared memory budget](DESIGN.md) and

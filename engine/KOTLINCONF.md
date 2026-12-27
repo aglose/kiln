@@ -289,13 +289,44 @@ Each change replaces a message in shared Kotlin with a fresh string.
 The runner checks the string in DEX, the shared asset, all shared class
 files, Kotlin lookup records and the entire signed APK after each pair.
 Only the root path of generated lookup sources is normalized. A history
-hit fails the comparison. Use a warm dependency store and the same
-signing key. Allow enough RAM for both workers.
+hit fails the comparison. After both servers stop, a clean offline build
+of the final revision checks the same APK, classes and lookup records.
+Use a warm dependency store and the same signing key. Allow enough RAM
+for both workers.
 
 ```sh
 python3 -u engine/tests/kotlinconf_edits.py "$ref" "$before/bin/kiln" "$after/bin/kiln" \
-  --rounds 6 --out /tmp/edits.json
+  --rounds 8 --out /tmp/edits.json
 ```
+
+**Historical experiment.** The measured update enabled two Kotlin backend
+threads. Kiln removed that override after [a separate Compose test](KMP.md#jvm-and-android-edits)
+found missing methods in successful compilations. These timings apply only
+to the binaries measured here.
+
+The [paired Android results](benchmarks/kotlinconf/android-shared-edits.json)
+compare `21b4348` with `e896e8f` on an M4 Pro with JBR 21.0.6, two Kiln
+threads and the default worker heap. These are eight new edits per binary
+on 26 December 2026. The first build and final clean check are excluded.
+
+| Metric | Baseline | Updated |
+|---|---:|---:|
+| Median edit to signed debug APK | 2,435 ms | 2,211 ms |
+| Median shared Kotlin step | 2,254 ms | 2,025 ms |
+| Highest sampled server tree RSS during edits | 2,635.9 MiB | 2,749.3 MiB |
+
+The updated build finished first in all eight pairs. Median wall time
+fell 9.2% and the largest RSS sample rose 113.4 MiB. The machine was
+shared with other workloads. The one-minute load average ranged from
+5.4 to 6.1 at edit start. RSS sampling can miss short peaks or count
+shared pages more than once.
+
+This mixed Compose library still needs full Kotlin compilation. The
+updated build uses two JVM code generation threads and reuses class
+descriptions for unchanged output bytes. The comparison measures those
+changes together. All nine pairs including the initial build matched
+on signed APK bytes, shared classes and normalized lookups. The final
+clean build matched all three as well.
 
 ### Local application checks on 26 December 2026
 

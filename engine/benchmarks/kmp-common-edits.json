@@ -1,0 +1,143 @@
+{
+  "date": "2026-12-26",
+  "machine": "Apple M4 Pro, macOS arm64, JBR 21.0.6",
+  "threads": 2,
+  "heap": "1g",
+  "base": "21b4348",
+  "before": "35555667b17d2db1048db7548145965fc4fe247783adc2cf64297a607cf3f3ec",
+  "after": "b7df0eba5ce0c387febdce3b537d9c4b4736fd4faf0125f40b76ef0f9da24ddb",
+  "command": "python3 -Bu engine/tests/kmp_leaf.py --common-only --benchmark",
+  "timing": "CLI milliseconds rounded individually. One warmup and six timed changes per target. The machine was shared with other workloads.",
+  "results": {
+    "jvm": {
+      "archive_sha256_including_warmup": [
+        "174cd058736c5ee5c5010c002802374131b9885ae2c2d6f893dba967730ed168",
+        "75be4b5c5e08d4d3fc2906b12c8c4a16caa590aac47f17ca5707049058af572f",
+        "cd7a6de73e9a3aa30d33f166c2c09df2177b273a3f6cdff83cd8c408aac4ba09",
+        "70f964ca25f96df70f1be318ff551361457dc1731ff985dc7052ed7a4f3af852",
+        "76cea09b542f88401c88e42f4d0bea7792d06a20068492024d593c00afbacf59",
+        "de94210421b4fe551fa1bcd48f366c99a2db4a778541d077603b68c2d174f8a8",
+        "e225a4344a8ffe1fcf94bffdbb179131338908379ebc92b9a3377f8d0361bbd4"
+      ],
+      "runs_in_order": [
+        {
+          "binary": "before",
+          "control_class_untouched": false,
+          "cli_ms": [
+            517,
+            498,
+            411,
+            350,
+            325,
+            343
+          ],
+          "final_clean_match": true
+        },
+        {
+          "binary": "after",
+          "control_class_untouched": true,
+          "cli_ms": [
+            142,
+            124,
+            111,
+            102,
+            99,
+            97
+          ],
+          "final_clean_match": true
+        },
+        {
+          "binary": "after",
+          "control_class_untouched": true,
+          "cli_ms": [
+            144,
+            124,
+            110,
+            105,
+            100,
+            97
+          ],
+          "final_clean_match": true
+        },
+        {
+          "binary": "before",
+          "control_class_untouched": false,
+          "cli_ms": [
+            539,
+            495,
+            396,
+            354,
+            362,
+            325
+          ],
+          "final_clean_match": true
+        }
+      ]
+    },
+    "android": {
+      "archive_sha256_including_warmup": [
+        "c64252a85c8f792202c2cbfc0e269a44ee1f6f24db2ce08fc03d4437adddc562",
+        "85587a2ad73665819041b417203445a5c77e2862f94fe9c69da3f3aa36a67fec",
+        "2fb55e3559d594d9abbc237f83956f3c926556e470d610fcad0f2aa938eaf83a",
+        "80ab62c32ef0811a5a6d44403ad3f3d641da7c68c4f50fb040afd7d4d5728f85",
+        "0baedf2a189dd189fe3ecce15ea59c913c46a72b37be0db647329b595cdf58b1",
+        "d2ad8450179ef48206fd6733f53d4dfa9d94094efa95ca2afdedb865bdb72867",
+        "c998d8b35fd40af171f1da57f8fa78883e513b7945ddbca121b3c4ee27bf91d0"
+      ],
+      "runs_in_order": [
+        {
+          "binary": "before",
+          "control_class_untouched": false,
+          "cli_ms": [
+            523,
+            487,
+            393,
+            349,
+            353,
+            343
+          ],
+          "final_clean_match": true
+        },
+        {
+          "binary": "after",
+          "control_class_untouched": true,
+          "cli_ms": [
+            133,
+            122,
+            118,
+            104,
+            104,
+            93
+          ],
+          "final_clean_match": true
+        },
+        {
+          "binary": "after",
+          "control_class_untouched": true,
+          "cli_ms": [
+            129,
+            114,
+            110,
+            95,
+            100,
+            92
+          ],
+          "final_clean_match": true
+        },
+        {
+          "binary": "before",
+          "control_class_untouched": false,
+          "cli_ms": [
+            525,
+            527,
+            415,
+            376,
+            358,
+            327
+          ],
+          "final_clean_match": true
+        }
+      ]
+    }
+  }
+}
