@@ -5,6 +5,7 @@ import java.nio.file.*;
 import java.util.function.UnaryOperator;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import org.jetbrains.kotlin.buildtools.api.*;
 import kiln.Worker.*;
 
@@ -27,6 +28,52 @@ final class Kotlin {
             public void info(String m) { } public void debug(String m) { } public void lifecycle(String m) { }
         };
     }
+    // Closing a session clears Kotlin's JDK and jar indexes. Keep at most
+    // one session across isolated edits against the same whole compilation.
+    // A regular operation, another toolchain or changed inputs close it
+    // before the compiler can read a different jar under the same path.
+    private static final ReentrantReadWriteLock sessions = new ReentrantReadWriteLock();
+    private static KotlinToolchains owner;
+    private static String anchor;
+    private static KotlinToolchains.BuildSession retained;
+    private static synchronized void discard() throws Exception {
+        var old = retained;
+        retained = null;
+        owner = null;
+        anchor = null;
+        if (old != null) old.close();
+    }
+    private interface Operation {
+        void run(KotlinToolchains.BuildSession session) throws Exception;
+    }
+    private static void execute(KotlinToolchains kt, Msg in, Operation op) throws Exception {
+        var key = in.opt("edit-session", null);
+        if (key != null && sessions.writeLock().tryLock()) {
+            try {
+                if (owner != kt || !key.equals(anchor)) {
+                    discard();
+                    retained = kt.createBuildSession();
+                    anchor = key;
+                    owner = kt;
+                }
+                op.run(retained);
+            } catch (Exception | Error e) {
+                discard();
+                throw e;
+            } finally {
+                sessions.writeLock().unlock();
+            }
+        } else {
+            // Ordinary compilations and snapshots can still run together.
+            sessions.readLock().lock();
+            try {
+                discard();
+                try (var session = kt.createBuildSession()) { op.run(session); }
+            } finally {
+                sessions.readLock().unlock();
+            }
+        }
+    }
     /** With `ic`, compiles only what the changed files and changed classes of the libraries reach. `changes` is `known` (then `modified` and `removed` are complete) or `unknown` (then everything is compiled). */
     static void compile(Msg in, Msg out, Log log) throws Exception {
         var kt = chain(in); var dest = Path.of(in.one("out")); Files.createDirectories(dest);
@@ -39,10 +86,10 @@ final class Kotlin {
         for (var p : in.all("plugin-option")) { args.add("-P"); args.add("plugin:" + p); }
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
         var names = in.m.containsKey("names") ? new Names() : null; var op = Calls.compile(kt, in, dest, args, names);
-        try (var session = kt.createBuildSession()) {
+        execute(kt, in, session -> {
             var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
-        }
+        });
         if (names != null) { var all = new HashSet<String>(in.all("source")); names.save(Path.of(in.one("names")), in.m.containsKey("ic") && in.one("changes").equals("known"), all); }
     }
     // Reuse the compiler's loaded metadata parser and shaded ASM. The worker
@@ -103,7 +150,7 @@ final class Kotlin {
     /** Save Kotlin's own classpath snapshot and return its content-addressed path. */
     static void snapshot(Msg in, Msg out, Log log) throws Exception {
         var kt = chain(in); var op = Calls.snapshot(kt, in);
-        try (var session = kt.createBuildSession()) {
+        execute(kt, in, session -> {
             var s = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             // Named after its content: Kotlin remembers these files by name and would not notice a new content.
             var dir = Path.of(in.one("to"));
@@ -123,6 +170,6 @@ final class Kotlin {
             } finally {
                 Files.deleteIfExists(tmp);
             }
-        }
+        });
     }
 }

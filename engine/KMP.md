@@ -167,7 +167,7 @@ and previous classes first. A missing or changed cache forces a full build.
 Shared edits in mixed targets, files containing `expect` or `actual`,
 delegated interfaces, plugins and generated code can all require a
 whole-target compile.
-Eligible Kotlin 2.5.0 targets that always compile in full, including the
+Eligible Kotlin 2.5.0 targets that normally compile in full, including the
 KotlinConf shared library, still record Kotlin name lookups but skip the
 unused incremental compiler cache and its input snapshots. Kiln continues
 to snapshot the output for dependent modules.
@@ -188,6 +188,7 @@ python3 -u engine/tests/kmp_leaf.py --common-only
 python3 -u engine/tests/kmp_leaf.py --benchmark
 python3 -u engine/tests/kmp_leaf.py --common-only --benchmark
 python3 -u engine/tests/kmp_shared.py --check-backend
+python3 -u engine/tests/kmp_string_edits.py
 ```
 
 On 26 December 2026 the [48 timed edits](benchmarks/kmp-platform-edits.json)
@@ -239,14 +240,66 @@ the Kiln thread budget leaves the compilation up to date. Other tests ran concur
 so use this run to check output parity. See the [KotlinConf APK comparison](KOTLINCONF.md#compare-fresh-kotlin-edits)
 for alternating timings on an application.
 
+### Repeated edits to a shared string
+
+After a full build of an edited file, the warm server can compile just that
+file for a subsequent change to one plain string in a function body. Look
+for `KMP string edit, compiled one file`. This covers standard Kotlin 2.5.0
+libraries with two source sets and known bundled plugins. The source must
+be an existing `commonMain/kotlin` file of at most 64 KiB. The remaining
+sources, compiler inputs and dependencies must match the saved build.
+
+The compiler must produce one class that differs only in the expected
+runtime string. Kiln keeps the complete module metadata and name lookups,
+then takes a new Kotlin snapshot. A diagnostic, an additional class or a
+different instruction triggers a full build. Changes to declarations,
+inline functions, string templates and escaped strings also take the full
+path. A failed attempt can cost more than going straight to a full build.
+
+To compare two release binaries, first run the shared Compose test above
+to populate the local dependency store. The [session benchmark](tests/kmp_edit_sessions.py)
+works offline and runs one worker at a time. It uses **12 screens and 64
+edits** per session. The backend check above uses 64 screens.
+
+```sh
+python3 -Bu engine/tests/kmp_edit_sessions.py /path/to/before/kiln /path/to/after/kiln --out results.json
+```
+
+Each session starts a new server, builds the fixture and makes one warmup
+edit. The timer covers the CLI call through JSON parsing. The benchmark
+injects an unresolved reference after edits 8, 32 and 64. The failed
+commands are outside the timings. The next successful edits, including
+any full recompilation, stay in the sample. It checks each JAR, snapshot
+and lookup record against an empty-output build at the same path.
+
+The [26 December run](benchmarks/kmp-string-edits.json) used release
+binaries on a shared M4 Pro with JBR 21.0.6, one Kiln thread, one JVM
+processor and a 640 MiB heap. Eight pairs balanced which binary ran first.
+Each column represents 512 fresh edits.
+
+| Measure | Merged main `d8a383f` | Local build |
+|---|---:|---:|
+| Median CLI time per edit | 165.5 ms | 79.1 ms |
+| Mean time for 64 successful edits | 11.82 s | 5.68 s |
+| Median worker RSS sampled after each edit | 846 MiB | 671 MiB |
+
+The pooled median fell 52.2%. The geometric mean of the eight within-pair
+time ratios implies a 51.8% reduction (95% interval 50.4–53.2%, assuming
+independent pairs). The local build compiled one file on 496
+edits and the full target on the 16 edits immediately following errors.
+All 64 distinct revisions matched the clean references. These timings
+cover string edits in this fixture. They exclude app packaging and launch.
+
 ### Undo and redo
 
 The warm server keeps complete Kotlin results for eligible production KMP
-libraries. Only results from full KMP compilations enter this history.
+libraries. Full compilations and verified string edits can both be undone.
 On a matching undo or redo, the Kotlin step reports
-`restored previous Kotlin outputs`. A new shared edit in a mixed library
-still compiles the whole target so Kotlin can check related `expect` and
-`actual` declarations together. An active custom compiler plugin, a source
+`restored previous Kotlin outputs`. For whole-target Kotlin 2.5.0 builds,
+this also works after a compilation error when the restored inputs exactly
+match a saved result. Kiln restores the classes and dependency lookups
+together. Changes to related `expect` and `actual` declarations still
+compile the whole target. An active custom compiler plugin, a source
 processor, a custom build step or additional files written by Compose
 can prevent reuse. A plugin configured only for tests stays out of the
 production invocation. See [the shared memory budget](DESIGN.md) and

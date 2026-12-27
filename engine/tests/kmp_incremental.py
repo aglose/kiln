@@ -133,12 +133,35 @@ def check(root):
         source.write_text(original)
         common.write_text(COMMON)
         assert product(name) == baseline
-        common.write_text(COMMON.replace("expect fun platform(): String", "expect fun platform(): Int"))
-        error = build(name, ok=False)
-        assert "actual" in str(error).lower(), error
+        invalid = COMMON.replace("expect fun platform(): String", "expect fun platform(): Int")
+        common.write_text(invalid)
+        for _ in range(2):
+            error = build(name, ok=False)
+            assert "actual" in str(error).lower(), error
+        # A failed compiler can leave partial outputs. The repair must replace
+        # them and recover the exact lookup evidence from the successful build.
+        stale = write(lookups.parent, "kotlin/sample/Stale.class", "partial")
+        lookups.write_bytes(b"partial")
+        common.write_text(COMMON)
+        assert product(name, restored=True) == baseline
+        assert not stale.exists() and lookups.read_bytes() == original_names
+        print(f"{name} invalid expect/actual pair failed twice and undo restored the baseline.")
+
+        common.write_text(invalid)
+        build(name, ok=False)
+        # A compiler interrupted while writing must still force a full rebuild.
+        (lookups.parent / "compiling").touch()
         common.write_text(COMMON)
         assert product(name) == baseline
-        print(f"{name} invalid expect/actual pair failed and repair restored the baseline.")
+
+        common.write_text(invalid)
+        build(name, ok=False)
+        common.write_text(COMMON.replace(" common", " new repair"))
+        repaired = product(name)
+        assert repaired != baseline and clean(name) == repaired
+        common.write_text(COMMON)
+        assert product(name) == baseline
+        print(f"{name} unseen repair compiled and matched a clean build.")
 
         # Introducing a class in an intermediate fragment changes the request.
         extra = write(root, "shared/src/nonWebMain/kotlin/Extra.kt", "package sample\nclass Extra")

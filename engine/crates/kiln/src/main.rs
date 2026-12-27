@@ -279,7 +279,15 @@ fn with_tests(p: &mut kiln_xdl::project::Project) {
 /// One command at a time may write to a project. Ends with the value or this process.
 fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     let d = engine::out_dir(root); fs::create_dir_all(&d).map_err(files::err(&d))?; let g = d.join(".gitignore"); if !g.exists() { files::write(&g, b"*\n")?; } let g = d.join("lock"); let guard = fs::File::create(&g).map_err(files::err(&g))?;
-    if let Err(fs::TryLockError::WouldBlock) = guard.try_lock() { out('e', "waiting for another build of this project"); guard.lock().map_err(files::err(&g))?; } Ok(guard)
+    match guard.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            out('e', "waiting for another build of this project");
+            guard.lock().map_err(files::err(&g))?;
+        }
+        Err(fs::TryLockError::Error(e)) => return Err(files::err(&g)(e)),
+    }
+    Ok(guard)
 }
 /// How a command was asked for.
 #[derive(Default, Clone)] struct How { target: Option<String>, klib: bool, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
@@ -721,6 +729,23 @@ impl std::fmt::Display for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unsupported_project_lock_is_an_error() {
+        if std::env::var_os("KILN_OUT").is_some() { return; }
+        let root = std::env::temp_dir().join(files::unique());
+        let dir = engine::out_dir(&root);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        // macOS accepts opening a FIFO for writing but rejects flock on it.
+        assert!(std::process::Command::new("mkfifo").arg(&path).status().unwrap().success());
+        let _reader = fs::File::options().read(true).write(true).open(&path).unwrap();
+        let out: Out = Arc::new(|_, _| panic!("unexpected lock contention"));
+        let error = alone(&root, &out).unwrap_err();
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        files::remove(&root).unwrap();
+    }
+
     #[test]
     fn warm_engine_updates_source_sets_when_variant_keeps_its_name() {
         // This test owns only its temporary project, never an external output directory.
