@@ -111,6 +111,29 @@ class KotlinConfChecks(unittest.TestCase):
                 with self.assertRaisesRegex((AssertionError, ValueError), cause):
                     run()
 
+    def test_mixed_header_requires_an_isolated_edit_and_a_matching_clean_apk(self):
+        source = self.root / memory.HEADER
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'"Schedule"')
+        bad = None
+
+        def build(root, *args, env):
+            apk = Path(env["KILN_OUT"]) / "app.apk"
+            text = source.read_bytes()
+            fresh = not apk.exists()
+            apk.write_bytes(b"bad" if fresh and bad == "parity" else text)
+            isolated = not fresh and bad != "fallback" and text == b'"Agenda01"'
+            step = dict(step=":app:ui-components kotlin", why="KMP string edit" if isolated else "full")
+            return dict(apk=str(apk), signed=True, steps=[step])
+
+        with patch.object(memory, "kiln", build), \
+                patch.object(memory, "server", lambda root, out: nullcontext((None, {"KILN_OUT": out}))):
+            self.assertEqual(len(memory.mixed_edits(self.root)), 4)
+            for bad, cause in [("fallback", "isolated edit"), ("parity", "clean build")]:
+                with self.assertRaisesRegex(ValueError, cause):
+                    memory.mixed_edits(self.root)
+                self.assertEqual(source.read_bytes(), b'"Schedule"')
+
     def test_destination_must_be_new_and_outside_the_source(self):
         source = self.root / "source"
         source.mkdir()

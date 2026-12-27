@@ -9,12 +9,16 @@ import shutil
 from statistics import median
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 
+from duckduckgo_build import kiln
 from duckduckgo_profile import measure, require_same_apk, server, sha256
 from kotlinconf_core import REVISION
 from kotlinconf_edits import evidence
 from kotlinconf_migrate import migrate
 from kotlinconf_profile import APP, ASSET, MESSAGE, SOURCE, verify
+
+HEADER = "app/ui-components/src/commonMain/kotlin/org/jetbrains/kotlinconf/ui/components/MainHeader.kt"
 
 
 def compare(baseline, report):
@@ -113,7 +117,46 @@ def profile(root, rounds, check_reuse, clean_all):
         label = "clean " + edited["label"] if clean_all else "clean final edit"
         with TemporaryDirectory(dir=root.parent) as out, server(root, out) as clean:
             require_same_outputs(edited, build(clean, label, text))
+    source.write_bytes(original)
     return samples
+
+
+def mixed_edits(root):
+    """Check an edit inside a Compose lambda in a file that also declares an enum."""
+    source = root / HEADER
+    original = source.read_bytes()
+    marker = b'"Schedule"'
+    if original.count(marker) != 1:
+        raise ValueError("MainHeader preview changed")
+    samples = []
+
+    def build(session, label):
+        start = time.monotonic()
+        data = kiln(root, "debug", "build", APP, "--offline", "--locked", env=session[1])
+        seconds = time.monotonic() - start
+        step, = [s for s in data["steps"] if s["step"] == ":app:ui-components kotlin"]
+        if not data["signed"]:
+            raise ValueError(f"Unsigned APK for {label}")
+        digest = sha256(root / data["apk"])
+        samples.append(dict(label=label, seconds=seconds, sha256=digest, why=step["why"]))
+        print(f"{label} in {seconds:.3f}s, {step['why']}", flush=True)
+        return digest
+
+    try:
+        with TemporaryDirectory(dir=root.parent) as out, server(root, out) as warm:
+            initial = build(warm, "initial")
+            source.write_bytes(original.replace(marker, b'"Agenda00"'))
+            first = build(warm, "warmup")
+            source.write_bytes(original.replace(marker, b'"Agenda01"'))
+            edited = build(warm, "mixed edit")
+            if len({initial, first, edited}) != 3 or "KMP string edit" not in samples[-1]["why"]:
+                raise ValueError("Expected a fresh isolated edit in MainHeader.kt")
+        with TemporaryDirectory(dir=root.parent) as out, server(root, out) as clean:
+            if build(clean, "clean mixed edit") != edited:
+                raise ValueError("The edited KotlinConf APK differs from a clean build")
+        return samples
+    finally:
+        source.write_bytes(original)
 
 
 def main(argv=None):
@@ -124,6 +167,7 @@ def main(argv=None):
     parser.add_argument("--summary", type=Path, help="append a Markdown table of fresh edits")
     parser.add_argument("--baseline", type=Path, help="compare with a profile using the same debug signing key")
     parser.add_argument("--check-reuse", action="store_true", help="require state reuse and warm undo restoration")
+    parser.add_argument("--check-mixed", action="store_true", help="check a mixed Compose file against a clean APK")
     parser.add_argument("--clean-all", action="store_true", help="repeat every edit in a new server and output tree")
     args = parser.parse_args(argv)
     os.environ.update(KILN_CACHE="off", KILN_THREADS="2")
@@ -140,6 +184,8 @@ def main(argv=None):
         report = dict(revision=REVISION, platform=platform.platform(), kiln_sha256=sha256(Path(binary)),
                       java=version.splitlines()[0], threads=2, heap_override=os.getenv("KILN_HEAP"),
                       samples=profile(root, args.rounds, args.check_reuse, args.clean_all))
+        if args.check_mixed:
+            report["mixed"] = mixed_edits(root)
     if args.baseline:
         compare(json.loads(args.baseline.read_text()), report)
     args.out.parent.mkdir(parents=True, exist_ok=True)

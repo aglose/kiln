@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/engine-kotlinconf.yml'
       - 'engine/tests/*kotlinconf*.py'
+      - 'engine/tests/ci_restore.py'
       - 'engine/tests/kotlinconf_fourway/**'
       - 'engine/benchmarks/kotlinconf/jvm-fourway.json'
       - 'engine/tests/headless.sh'
@@ -13,9 +14,11 @@ on:
       - 'engine/tests/install_sdk.py'
       - 'engine/crates/kiln/src/compose*.rs'
       - 'engine/crates/kiln/src/compile.rs'
+      - 'engine/crates/kiln/src/cache.rs'
       - 'engine/crates/kiln/src/engine.rs'
       - 'engine/crates/kiln/src/kmp.rs'
       - 'engine/crates/kiln/src/kotlin_history.rs'
+      - 'engine/crates/kiln/src/kotlin_history/**'
       - 'engine/crates/kiln/src/lock.rs'
       - 'engine/crates/kiln/src/package.rs'
       - 'engine/worker/src/kiln/D8Tool.java'
@@ -71,8 +74,16 @@ jobs:
       - name: Profile Kotlin edits and verify offline APK reproducibility
         run: |
           export PATH="$PWD/engine/target/release:$PATH"
-          python3 -u engine/tests/kotlinconf_memory.py kotlinconf --check-reuse --clean-all \
+          python3 -u engine/tests/kotlinconf_memory.py kotlinconf --check-reuse --check-mixed --clean-all \
             --out "$RUNNER_TEMP/kotlinconf-memory.json" --summary "$GITHUB_STEP_SUMMARY"
+      - name: Compare the signed APK from a fresh cache restore with an uncached build
+        run: |
+          export PATH="$PWD/engine/target/release:$PATH" KILN_THREADS=2
+          project="$RUNNER_TEMP/kotlinconf-restore"
+          python3 engine/tests/kotlinconf_migrate.py kotlinconf "$project"
+          (cd "$project" && kiln lock :app:androidApp --variant debug --offline)
+          python3 -u engine/tests/ci_restore.py "$(command -v kiln)" "$project" :app:androidApp \
+            --variant debug --pairs 1 --out "$RUNNER_TEMP/kotlinconf-restore.json"
       - name: Exercise both fresh installs on one headless emulator
         run: |
           bash engine/tests/headless.sh python3 -u engine/tests/kotlinconf_launch.py \
@@ -84,4 +95,5 @@ jobs:
           path: |
             ${{ runner.temp }}/kotlinconf-android.json
             ${{ runner.temp }}/kotlinconf-memory.json
+            ${{ runner.temp }}/kotlinconf-restore.json
           if-no-files-found: warn

@@ -138,6 +138,40 @@ def differ(a, b):
     return sorted(n for n in a.keys() | b.keys() if a.get(n) != b.get(n))
 
 
+def check_snapshots(work, base, source):
+    """A complete Kotlin + javac hit needs no compiler process in a fresh workspace."""
+    m = Machine(work / "snapshots", base)
+
+    def snapshots(root):
+        state, = (root / ".kiln").glob("*/state.json")
+        versions = json.loads(state.read_text())["outs"]
+        result = {}
+        for step in (":core kotlin", ":core javac"):
+            path = Path(versions[step]["snap"])
+            assert path.parent == state.parent / "snapshots"
+            checksum = sha256(path)
+            assert path.name == checksum[:32] + ".snap"
+            result[step] = checksum
+        return result
+
+    first = m.copy(source, "first")
+    cold, jar = m.library(first, *FLAGS)
+    assert not restored(cold) and list((first / ".kiln").rglob("worker.pid"))
+    second = m.copy(source, "second workspace")
+    warm, same = m.library(second, *FLAGS)
+    assert same == jar and restored(warm) == {":core kotlin", ":core javac"}, warm["steps"]
+    assert not list((second / ".kiln").rglob("worker.pid"))
+    assert snapshots(first) == snapshots(second)
+    # A changed public API must replace the restored snapshot.
+    src = second / "core/src/main/kotlin/Core.kt"
+    src.write_text(src.read_text().replace("number() = 7", "number() = 7L"))
+    _, changed = m.library(second, *FLAGS)
+    assert snapshots(second)[":core kotlin"] != snapshots(first)[":core kotlin"]
+    clean = m.copy(second, "reference")
+    _, reference = m.library(clean, *FLAGS, KILN_CACHE="off")
+    assert changed == reference and snapshots(second) == snapshots(clean)
+
+
 def check_workspaces(work, base, source):
     m = Machine(work / "local", base)
     first = m.copy(source, "first")
@@ -452,7 +486,7 @@ if __name__ == "__main__":
     os.environ["CI"] = "1"
     # Several builds run side by side.
     os.environ.update(KILN_THREADS="4", KILN_HEAP="1g")
-    checks = [check_remote, check_edits, check_workspaces, check_eviction, check_damage, check_secrets]
+    checks = [check_remote, check_edits, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets]
     # Names on the command line choose some of them.
     checks = [c for c in checks if not sys.argv[1:] or c.__name__.removeprefix("check_") in sys.argv[1:]]
     with tempfile.TemporaryDirectory() as folder:

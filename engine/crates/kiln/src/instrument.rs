@@ -208,12 +208,14 @@ fn tests(m: &Module, variant: &Variant) -> Res<Module> {
     t.testing = a.device_for(variant, &m.testing);
     let namespace = t.testing.test_namespace.clone().unwrap_or_else(|| format!("{}.test", a.namespace));
     if namespace == a.namespace || !valid_name(&namespace) { return Err("invalid or conflicting test namespace".into()); }
+    // Generate the enabled BuildConfig with the same variant fields in the
+    // test namespace. Engine::app_id supplies the test ID and omits versions.
     a.namespace = namespace;
-    a.build_config = None;
     t.kotlin.module_name = Some(format!("{}_androidTest", crate::compile::name(m)));
     t.dependencies.retain(|d| d.scope == Scope::Device);
     t.features = Features { compose: m.features.compose.clone(), kotlin_serialization: m.features.kotlin_serialization,
-        parcelize: m.features.parcelize, compiler_plugins: m.features.compiler_plugins.clone(), ..Default::default() };
+        parcelize: m.features.parcelize, metro: m.features.metro.clone(),
+        compiler_plugins: m.features.compiler_plugins.clone(), ..Default::default() };
     Ok(t)
 }
 
@@ -791,6 +793,40 @@ mod checks {
             format!("{passed}{END}").replace("numtests=1", "numtests=2"), format!("{START}{passed}{END}")] {
             assert!(parse(&log).is_err(), "{log}");
         }
+    }
+
+    #[test]
+    fn android_test_inherits_metro_options_and_enabled_build_config() {
+        let root = std::env::temp_dir().join(format!("kiln-inst-{}", files::unique()));
+        let w = |p: &str, t: &str| files::write(&root.join(p), t.as_bytes()).unwrap();
+        w("kiln.xdl", r#"project {
+  name "instrument"
+  tools { kotlin "2.4.21" }
+  defaults [Android { compileSdk 36, minSdk 24 }]
+}
+"#);
+        w("app/kiln.xdl", r#"androidApplication {
+  applicationId "a.app"
+  namespace "a.browser"
+  buildConfig [EXAMPLE: true]
+  metro { version "1.6.0", options ["interop-include-javax-annotations": "true"] }
+}
+"#);
+        w("lib/kiln.xdl", r#"androidLibrary { namespace "a.lib" }"#);
+        let p = kiln_xdl::load(&root, &[]).unwrap();
+        let app = p.module(":app").unwrap();
+        let test = tests(app, &app.variants()[0]).unwrap();
+        assert!(app.features.metro.is_some());
+        assert_eq!(test.features.metro, app.features.metro);
+        let android = test.android.unwrap();
+        assert_eq!(android.namespace, "a.browser.test");
+        assert_eq!(android.build_config.unwrap()[0].name, "EXAMPLE");
+
+        let lib = p.module(":lib").unwrap();
+        let plain = tests(lib, &lib.variants()[0]).unwrap();
+        assert!(plain.features.metro.is_none());
+        assert!(plain.android.unwrap().build_config.is_none());
+        files::remove(&root).unwrap();
     }
 
     #[test]

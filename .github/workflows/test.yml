@@ -32,6 +32,9 @@ jobs:
           unzip -q gradle.zip -d "$RUNNER_TEMP" && rm gradle.zip
           python3 tests/run.py ${{ matrix.part }} "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
 
+      - name: Verify saved setup eligibility and Gradle home restoration
+        if: matrix.gradle == '9.9.4' && matrix.part == '--main'
+        run: python3 tests/test_ci_fastpath.py
       - name: Check cross-project Android task detection
         if: matrix.gradle == '9.9.4' && matrix.part == '--main'
         run: python3 engine/tests/import_work.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
@@ -145,6 +148,8 @@ jobs:
         run: python3 -u engine/tests/kmp_string_edits.py
       - name: Verify Metro application undo, redo and changed dependencies against clean APKs
         run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/metro_edits.py --files 8 --rounds 1 --check-steps
+      - name: Verify Metro and BuildConfig in instrumentation APKs against a clean rebuild
+        run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/device_metro.py
 
   native-worker:
     name: Kotlin/Native compiler reuse and clean KLIB parity

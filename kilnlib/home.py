@@ -102,36 +102,47 @@ class _All:
             d = d[self.f.write(d):]
 
 
-def _real_dir(p):
-    return os.path.isdir(p) and not os.path.islink(p)
-
-
-def _move(src, to):
-    """Rename, so that nothing is ever there by half; restore.js has checked that it is the same disk. Never into `to`, as shutil.move does with a folder."""
-    if _real_dir(src):  # it can only be moved when it can be written to
-        was = os.lstat(src); os.chmod(src, stat.S_IMODE(was.st_mode) | 0o700); os.rename(src, to); os.chmod(to, stat.S_IMODE(was.st_mode))
-    else:
+def _move(src, to, is_dir):
+    """Rename on the same disk. A read-only directory needs write access during the move."""
+    mode = stat.S_IMODE(os.lstat(src).st_mode) if is_dir else None
+    if mode is None or (mode & 0o700) == 0o700:
         os.rename(src, to)
+        return
+    os.chmod(src, mode | 0o700)
+    try:
+        os.rename(src, to)
+    except OSError:
+        os.chmod(src, mode)
+        raise
+    os.chmod(to, mode)
 
 
 def put(src, dst, keep=False, skip=None):
     """Move what is in `src` to `dst`. Folders that are on both sides are merged. Files are replaced, as actions/cache does, or left alone with `keep`.
     A folder that was there keeps its own permissions."""
-    os.chmod(src, stat.S_IMODE(os.stat(src).st_mode) | 0o700); was = os.stat(dst)
+    sm = stat.S_IMODE(os.stat(src).st_mode)
+    if (sm & 0o700) != 0o700:
+        os.chmod(src, sm | 0o700)
+    was = os.stat(dst)
     shut = was.st_uid == os.getuid() and not os.access(dst, os.W_OK)  # a folder that nobody is meant to write to, from an earlier restore
     if shut:
         os.chmod(dst, stat.S_IMODE(was.st_mode) | 0o700)
     try:
-        for name in sorted(os.listdir(src)):
-            a, b = os.path.join(src, name), os.path.join(dst, name)
-            if name == skip:
-                continue
-            if _real_dir(a) and os.path.isdir(b):
+        with os.scandir(src) as it:
+            entries = sorted((e.name, e.path, e.is_dir(follow_symlinks=False)) for e in it if e.name != skip)
+        for name, a, a_dir in entries:
+            b = os.path.join(dst, name)
+            try:
+                b_st = os.lstat(b)
+            except FileNotFoundError:
+                b_st = None
+            if b_st is None:
+                _move(a, b, a_dir)
+            elif a_dir and (stat.S_ISDIR(b_st.st_mode) or (stat.S_ISLNK(b_st.st_mode) and os.path.isdir(b))):
                 put(a, b, keep)
-            elif not os.path.lexists(b):
-                _move(a, b)
             elif not keep:
-                os.rmdir(b) if _real_dir(b) else os.unlink(b); _move(a, b)
+                os.rmdir(b) if stat.S_ISDIR(b_st.st_mode) else os.unlink(b)
+                _move(a, b, a_dir)
     finally:
         if shut:
             os.chmod(dst, stat.S_IMODE(was.st_mode))
