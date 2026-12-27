@@ -79,7 +79,7 @@ pub fn known(providers: &[&str]) -> bool {
         })
 }
 
-fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>> {
+pub fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     for (file, digest) in &r.files {
         let cached = old

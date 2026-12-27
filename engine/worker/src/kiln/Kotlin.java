@@ -19,6 +19,21 @@ final class Kotlin {
         var jars = new ArrayList<>(in.all("compiler")); for (var p : in.all("plugin")) if (!jars.contains(p)) jars.add(p);
         return CHAINS.computeIfAbsent(jars, k -> KotlinToolchains.loadImplementation(Worker.loader(k, SharedApiClassesClassLoader.newInstance())));
     }
+    /** Reuse any already-loaded compiler toolchain for plugin-free operations (snapshot, diff, ABI). */
+    static KotlinToolchains anyChain(Msg in) {
+        var exact = new ArrayList<>(in.all("compiler")); for (var p : in.all("plugin")) if (!exact.contains(p)) exact.add(p);
+        var hit = CHAINS.get(exact);
+        if (hit != null) return hit;
+        if (in.opt("edit-session", null) == null) {
+            var base = in.all("base");
+            if (!base.isEmpty()) {
+                for (var e : CHAINS.entrySet()) {
+                    if (e.getKey().containsAll(base)) return e.getValue();
+                }
+            }
+        }
+        return chain(in);
+    }
     static KotlinLogger logger(Log log) {
         return new KotlinLogger() {
             public boolean isDebugEnabled() { return false; }
@@ -107,7 +122,7 @@ final class Kotlin {
     /** Read the complete output, including unchanged files left by IC. Only
      * one class at a time is in memory. Publish the sorted jar atomically. */
     static void abi(Msg in, Msg out, Log log) throws Exception {
-        var strip = ABI.computeIfAbsent(chain(in).getClass().getClassLoader(), Kotlin::abiWriter);
+        var strip = ABI.computeIfAbsent(anyChain(in).getClass().getClassLoader(), Kotlin::abiWriter);
         var root = Path.of(in.one("entry"));
         try (var jar = new ClassFiles.Jar(Path.of(in.one("out"))); var files = Files.walk(root)) {
             for (var f : files.filter(Files::isRegularFile).sorted().toList()) {
@@ -149,7 +164,7 @@ final class Kotlin {
     }
     /** Save Kotlin's own classpath snapshot and return its content-addressed path. */
     static void snapshot(Msg in, Msg out, Log log) throws Exception {
-        var kt = chain(in); var op = Calls.snapshot(kt, in);
+        var kt = anyChain(in); var op = Calls.snapshot(kt, in);
         execute(kt, in, session -> {
             var s = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             // Named after its content: Kotlin remembers these files by name and would not notice a new content.

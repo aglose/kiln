@@ -22,8 +22,8 @@ FLAGS = ("--locked", "--offline")
 TOKEN = "hunter2-token"
 # What the fixture has of each kind of action.
 EXPECTED = {
-    ":core kotlin", ":core javac", ":core dex", ":ui resources", ":ui kotlin", ":ui javac", ":ui dex",
-    ":app resources", ":app kotlin", ":app dex", ":app step config",
+    ":core kotlin", ":core javac", ":core dex", ":ui resources", ":ui manifest", ":ui kotlin", ":ui javac", ":ui dex",
+    ":app resources", ":app manifest", ":app link", ":app R dex", ":app kotlin", ":app dex", ":app step config",
 }
 
 
@@ -296,7 +296,9 @@ def check_eviction(work, base, source):
     on_disk = lambda: sum(p.stat().st_size for p in m.entries() + m.blobs())
     full = m.run(work, "cache", "status")
     assert full["entries"] == len(EXPECTED) == len(m.entries()) and full["bytes"] == on_disk(), (full, on_disk())
-    assert {k: v["entries"] for k, v in full["kinds"].items()} == {"aapt2": 2, "dex": 3, "javac": 2, "kotlin": 3, "wasm": 1}
+    assert {k: v["entries"] for k, v in full["kinds"].items()} == {
+        "aapt2": 2, "dex": 3, "javac": 2, "kotlin": 3, "link": 1, "manifest": 2, "rdex": 1, "wasm": 1,
+    }
     # The oldest goes first, whole entries only.
     order = m.entries()
     for age, p in enumerate(order):

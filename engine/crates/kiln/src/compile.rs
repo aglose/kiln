@@ -110,22 +110,17 @@ impl Engine {
         Ok(m)
     }
 
-    /// Snapshots, ABI extraction and change analysis use the same class path.
+    /// Snapshots, ABI extraction and change analysis use any compatible loaded
+    /// Kotlin toolchain (matching `base`), falling back to the pooled classpath
+    /// when known-safe or the base compiler otherwise, without dragging Metro
+    /// into non-Metro builds.
     pub fn kotlin_tools(&self) -> Res<Msg> {
-        self.kotlin_compiler(&["compose", "serialization", "parcelize", "metro"])
+        let mut m = self.kotlin_compiler(self.kotlin_pool_plugins())?;
+        for f in self.tool("kotlin")? { m = m.with("base", s(&f)); }
+        Ok(m)
     }
 
-    /// A separate compiler for each subset of the bundled plugins retains a
-    /// copy of the compiler classes and caches per combination. Only pool the
-    /// tool class paths tested with plugins enabled and disabled in one JVM.
-    /// To inspect a new lock, evaluate the following before the guards below:
-    /// `["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| (t, self.tool_sum(t)))`.
-    /// These cover the ordered checksums, so a republished tool stays isolated.
-    fn kotlin_preload(&self, m: &Module, step: &str) -> &'static [&'static str] {
-        if step != "kotlin" || m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some())
-            || m.kotlin.arguments.iter().any(|a| !harmless(a) && a != "-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin") {
-            return &[];
-        }
+    fn kotlin_pool_plugins(&self) -> &'static [&'static str] {
         // Compose, Serialization, Parcelize and Metro, in that order. Metro
         // bundles classes also in Kotlin's dependencies, so keep Metro in
         // the loader key only for modules which actually enable it.
@@ -142,6 +137,20 @@ impl Engine {
             if self.lock.parts(tool).next().is_some() && self.tool_sum(tool) != sum { return &[]; }
         }
         &["compose", "serialization", "parcelize"]
+    }
+
+    /// A separate compiler for each subset of the bundled plugins retains a
+    /// copy of the compiler classes and caches per combination. Only pool the
+    /// tool class paths tested with plugins enabled and disabled in one JVM.
+    /// To inspect a new lock, evaluate the following before the guards below:
+    /// `["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| (t, self.tool_sum(t)))`.
+    /// These cover the ordered checksums, so a republished tool stays isolated.
+    fn kotlin_preload(&self, m: &Module, step: &str) -> &'static [&'static str] {
+        if step != "kotlin" || m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some())
+            || m.kotlin.arguments.iter().any(|a| !harmless(a)) {
+            return &[];
+        }
+        self.kotlin_pool_plugins()
     }
 
     /// Only Kotlin, Java and the snapshots they use see the opt-in subset.
@@ -215,9 +224,18 @@ impl Engine {
     }
     /// Kotlin's description of a jar from outside.
     pub fn library_snapshot(&self, jar: &Path) -> Res<PathBuf> {
-        let key = hash([self.content(jar)?, self.tool_sum("kotlin")]);
+        let id = self.immutable_store_jar_key(jar).map(Ok).unwrap_or_else(|| self.content(jar))?;
+        let key = hash([id, self.tool_sum("kotlin")]);
         let d = self.shared_step(&format!("{} snapshot", jar.display()), "snapshots", &key, |d| { let mut m = Msg::step("snapshot"); m.0.extend(self.kotlin_tools()?.0); let a = self.call(m.with("entry", s(jar)).with("to", s(d)))?; let f = PathBuf::from(a.msg.get("file").ok_or("the snapshot step gave no file")?); fs::rename(&f, d.join(format!("{key}.snap"))).map_err(err(&f)) })?;
         Ok(d.join(format!("{key}.snap")))
+    }
+    /// Immutable JARs under `$KILN_STORE/{files,aar,library-r}` already carry their verified content hash in their path.
+    fn immutable_store_jar_key(&self, jar: &Path) -> Option<String> {
+        let rel = jar.strip_prefix(&self.store.dir).ok()?.to_str()?;
+        if rel.starts_with("files/") || rel.starts_with("aar/") || rel.starts_with("library-r/") {
+            return Some(format!("store:{rel}"));
+        }
+        None
     }
 
     /// What needs no compiler: BuildConfig and the classes of protobuf.
@@ -249,16 +267,35 @@ impl Engine {
         if m.features.sql_delight.is_none() { gone.push(("sqldelight", at.join("sqldelight"))); }
         for (step, d) in gone { if d.exists() { self.forget(&format!("{} {step}", m.path))?; remove(&d)?; } }
         if let Some(p) = &m.features.protobuf {
+            let step = format!("{} proto", m.path);
             let roots = self.folders(m, "proto"); let files: Vec<PathBuf> = roots.iter().flat_map(|r| list(r, &|n| n.ends_with(".proto"))).collect(); let h = self.hashed(&files, |f| self.content(f))?; let (j, k) = (at.join("proto-java"), at.join("proto-kotlin"));
             let key = hash(h.iter().flat_map(|(a, b)| [a.clone(), b.clone()]).chain([self.tool_sum("protoc"), format!("{} {}", p.lite, p.kotlin)]));
-            self.keyed(&format!("{} proto", m.path), key, &[&j], || {
-                // From Gradle's cache it comes without the right to be run.
-                let f = self.tool("protoc")?.remove(0); let exe = self.shared("protoc", &self.tool_sum("protoc"), |d| { use std::os::unix::fs::PermissionsExt; let t = d.join("protoc"); fs::copy(&f, &t).map_err(err(&f))?; fs::set_permissions(&t, fs::Permissions::from_mode(0o755)).map_err(err(&t)) })?.join("protoc");
-                for d in [&j, &k] { remove(d)?; fs::create_dir_all(d).map_err(err(d))?; }
-                let lite = if p.lite { "lite:" } else { "" }; let mut c = std::process::Command::new(&exe); c.arg(format!("--java_out={lite}{}", j.display())); if p.kotlin { c.arg(format!("--kotlin_out={lite}{}", k.display())); }
-                let o = c.args(roots.iter().map(|r| format!("-I{}", r.display()))).args(&files).output().map_err(|e| format!("cannot run protoc: {e}"))?;
-                if o.status.success() { Ok(vec![]) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_string()) }
-            })?;
+            if self.rec(&step).is_some_and(|r| r.key == key) && j.exists() { return Ok(()); }
+            let why = if self.rec(&step).is_some() { "something it reads changed" } else { "first time" };
+            self.forget(&step)?; let t = Instant::now();
+            let action = (|| -> Option<crate::cache::Action> {
+                let mut ak = self.action("proto")?;
+                ak.add("tool", [self.tool_sum("protoc"), p.lite.to_string(), p.kotlin.to_string()]);
+                let proots: Vec<String> = roots.iter().map(|r| self.portable(&s(r))).collect::<Option<_>>()?;
+                ak.add("roots", proots);
+                self.add_files(&mut ak, "protos", h.iter().map(|(a, b)| (a.as_str(), b.as_str())))?;
+                Some(ak.done())
+            })();
+            let outs = ["proto-java", "proto-kotlin"];
+            if self.recall(&step, action.as_ref(), &at, &outs)?.is_some() && j.exists() {
+                self.done(&step, Rec { key, ..Default::default() });
+                self.worked(&step, t, crate::cache::RESTORED);
+                return Ok(());
+            }
+            // From Gradle's cache it comes without the right to be run.
+            let f = self.tool("protoc")?.remove(0); let exe = self.shared("protoc", &self.tool_sum("protoc"), |d| { use std::os::unix::fs::PermissionsExt; let t = d.join("protoc"); fs::copy(&f, &t).map_err(err(&f))?; fs::set_permissions(&t, fs::Permissions::from_mode(0o755)).map_err(err(&t)) })?.join("protoc");
+            for d in [&j, &k] { remove(d)?; fs::create_dir_all(d).map_err(err(d))?; }
+            let lite = if p.lite { "lite:" } else { "" }; let mut c = std::process::Command::new(&exe); c.arg(format!("--java_out={lite}{}", j.display())); if p.kotlin { c.arg(format!("--kotlin_out={lite}{}", k.display())); }
+            let o = c.args(roots.iter().map(|r| format!("-I{}", r.display()))).args(&files).output().map_err(|e| format!("cannot run protoc: {e}"))?;
+            if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().to_string()); }
+            self.keep(&step, action.as_ref(), &at, &outs, None, files.iter().map(PathBuf::as_path), []);
+            self.done(&step, Rec { key, ..Default::default() });
+            self.worked(&step, t, why);
         }
         Ok(())
     }
@@ -430,20 +467,84 @@ impl Engine {
         let t = Instant::now();
         self.forget(&step)?;
         let restored = self.rotate_ksp(&at, dirs, valid, &mut r)?;
-        let known = if restored {
-            valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::known)
-        } else {
-            if let Some((_, to)) = &schemas { fs::create_dir_all(to).map_err(err(to))?; }
-            let answer = self.call(q)?;
-            fs::create_dir_all(&out).map_err(err(&out))?;
-            !self.libs("processors", m).iter().any(|n| n.starts_with(':'))
-                && ksp::known(&answer.msg.list("provider").collect::<Vec<_>>())
+        let external_only = !self.libs("processors", m).iter().any(|n| n.starts_with(':'));
+        let ksp_base_key = |kind: &'static str| -> Option<crate::cache::Key> {
+            let mut ak = self.jvm_action(kind)?;
+            ak.add("tool", [self.tool_sum("worker")]);
+            let mut psums = Vec::with_capacity(sums.len());
+            for item in &sums {
+                psums.push(self.portable(item)?);
+            }
+            ak.add("processors", psums);
+            ak.add("config", [name(m), version.into(), jvm(m), m.android.is_some().to_string(), schemas.is_some().to_string()]);
+            let mut popts = vec![];
+            for (a, b) in &o {
+                if a == "room.internal.schemaInput" || a == "room.internal.schemaOutput" { continue; }
+                popts.push(self.portable(&format!("{a}={b}"))?);
+            }
+            ak.add("options", popts);
+            let mut proots = vec![];
+            for jr in roots.iter().filter(|jr| src.iter().any(|f| f.starts_with(jr))) {
+                proots.push(self.portable(&s(jr))?);
+            }
+            ak.add("java_roots", proots);
+            ak.add("libraries", [&c.key]);
+            for f in c.libs.iter().filter(|f| f.ends_with("core-lambda-stubs.jar")) { ak.add("stubs", [self.content(f).ok()?]); }
+            ak.add("modules", r.saw.iter().flat_map(|(id, v)| [id.clone(), v.all.clone()]));
+            Some(ak)
         };
+        let exact_action = if !restored {
+            ksp_base_key("ksp").and_then(|mut ak| {
+                self.add_files(&mut ak, "files", r.files.iter().map(|(a, b)| (a.as_str(), b.as_str())))?;
+                Some(ak.done())
+            })
+        } else { None };
+        let build_decl_action = || {
+            external_only.then(|| {
+                ksp::declarations(&r, valid).ok().and_then(|decls| {
+                    let mut ak = ksp_base_key("kspdecl")?;
+                    self.add_files(&mut ak, "declarations", decls.iter().map(|(a, b)| (a.as_str(), b.as_str())))?;
+                    Some(ak.done())
+                })
+            }).flatten()
+        };
+        let mut cached = false;
+        let known;
+        let mut notes = None;
+        let mut decl_action = None;
+        if restored {
+            known = valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::known);
+        } else if self.recall(&step, exact_action.as_ref(), &at, dirs)?.is_some() {
+            cached = true;
+            known = external_only;
+        } else {
+            decl_action = build_decl_action();
+            if self.recall(&step, decl_action.as_ref(), &at, dirs)?.is_some() {
+                cached = true;
+                known = true;
+            } else {
+                if let Some((_, to)) = &schemas { fs::create_dir_all(to).map_err(err(to))?; }
+                let answer = self.call(q)?;
+                fs::create_dir_all(&out).map_err(err(&out))?;
+                known = external_only
+                    && ksp::known(&answer.msg.list("provider").collect::<Vec<_>>());
+                notes = Some(answer.notes);
+            }
+        }
         // Room's schemas are part of the project: people commit them.
         if let Some((from, to)) = &schemas { for f in json(to) { let t = from.join(below(&f, to)); if put(&t, &fs::read(&f).map_err(err(&f))?)? { self.hashes.mine(&t); r.files.insert(s(&t), self.content(&t)?); } } }
+        if let Some(notes) = notes {
+            let note_texts: Vec<String> = notes.into_iter().map(|n| n.text).collect();
+            let ksp_inputs = || r.files.keys().map(Path::new).chain(c.jars.iter().map(PathBuf::as_path));
+            self.keep(&step, exact_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts.clone());
+            if known {
+                self.keep(&step, decl_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts);
+            }
+        }
         self.finish_ksp(&at, dirs, &mut r, known)?;
         self.done(&step, r);
         if restored { self.worked(&step, t, "restored previous KSP outputs"); }
+        else if cached { self.worked(&step, t, crate::cache::RESTORED); }
         else { self.worked(&step, t, why); }
         Ok(())
     }
@@ -657,7 +758,7 @@ impl Engine {
         let id = format!("{} kotlin", m.path);
         if self.ver(&id).is_none() {
             let abi = self.ver(&format!("{} abi.jar", m.path)).ok_or_else(|| format!("{id} missing ABI snapshot"))?;
-            self.index(&id, &self.at(&m.path).join("kotlin"), &Msg::default(), Some(abi.snap))?
+            self.index(&id, &self.at(&m.path).join("kotlin"), &Msg::default(), Some(abi.snap), None)?
                 .ok_or_else(|| format!("{id} missing class output"))?;
         }
         Ok(())
@@ -793,24 +894,42 @@ impl Engine {
                 reason = Some(evidence);
             }
         }
+        let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         let kmp = self.standard_kmp(m);
         let source_ic = kmp && self.kmp_source_ic(m);
-        // On Kotlin 2.5 we can collect the same lookup evidence for a
-        // whole KMP compilation without maintaining unused JVM IC caches.
-        let incremental = source_ic || !kmp || self.p.kotlin_version != "2.5.0";
-        if incremental {
-            // Only an actual compile needs the ordered snapshots. Avoid rebuilding
-            // paths for every pair of jars and project outputs on a large class path.
+        // On Kotlin 2.5+ we can collect complete lookup evidence (`names`)
+        // without enabling JVM IC. Earlier Kotlin versions only populate
+        // LOOKUP_TRACKER under IC, so keep IC on for them (restored modules
+        // still skip library snapshots entirely).
+        let has_ic = old.is_some() && at.join("ic").is_dir();
+        let can_seed = self.cache_enabled() && !kmp && !emit && src.len() >= 100;
+        let non_ic_lookups = kotlin_at_least(&self.p.kotlin_version, 2, 5);
+        let incremental = if non_ic_lookups {
+            (stays || has_ic || can_seed) && (source_ic || !kmp)
+        } else {
+            true
+        };
+        let fill_snapshots = |r: &mut Rec| -> Res {
+            if !incremental || !r.compiled.is_empty() { return Ok(()); }
             let mut project = BTreeMap::new();
             for (id, version) in &r.saw {
                 project.entry(self.at_of(id)).or_insert(&version.snap);
             }
+            let external: Vec<&PathBuf> = c.jars.iter().filter(|jar| !project.contains_key(*jar)).collect();
+            let snaps: Vec<String> = kiln_android::par_map(&external, self.threads.clamp(1, 8), |jar| {
+                self.library_snapshot(jar).map(|p| s(&p)).map_err(kiln_android::Error::new)
+            }).map_err(|e| e.to_string())?;
+            let mut ext_iter = snaps.into_iter();
             for jar in &c.jars {
                 r.compiled.push(match project.get(jar) {
                     Some(snap) => (*snap).clone(),
-                    None => s(&self.library_snapshot(jar)?),
+                    None => ext_iter.next().unwrap(),
                 });
             }
+            Ok(())
+        };
+        if old.is_some() {
+            fill_snapshots(&mut r)?;
         }
         // Kotlin can emit delegated methods in a different order when the
         // interface comes from a previous class file instead of source. In
@@ -871,7 +990,45 @@ impl Engine {
         };
         if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; }
         self.begin(&step)?;
-        let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now(); let same = old.as_ref().is_some_and(|o| o.compiled == r.compiled);
+        let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
+        // Check exact action cache before seeding or finalizing incremental request flags.
+        // `kotlin_action` only reads `plugin`, `arg`, and `plugin-option` from `q`.
+        let action = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r)? } else { None };
+        let seed_key = (can_seed && incremental).then(|| {
+            hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), self.tool_sum("kotlin"), s(&self.java)])
+        });
+        fs::create_dir_all(&at).map_err(err(&at))?;
+        fs::write(&busy, b"").map_err(err(&busy))?;
+        let mut old = old;
+        let mut seeded = false;
+        let mut hit = if old.is_none() { self.recall(&step, action.as_ref(), &at, &["kotlin", "names"])? } else { None };
+        if hit.is_none() {
+            fill_snapshots(&mut r)?;
+        }
+        if hit.is_none() && old.is_none() {
+            if let Some(sk) = &seed_key {
+                if let Some((seed_dir, seed)) = self.peek_seed("kotlin", sk) {
+                    if seed.key == r.key && seed.saw == r.saw && seed.compiled == r.compiled && seed.files != r.files
+                        && seed_dir.join("ic").is_dir() && seed_dir.join("kotlin").is_dir()
+                    {
+                        let seed_mod: Vec<String> = r.files.iter().filter(|(f, h)| seed.files.get(*f) != Some(*h)).map(|(f, _)| f.clone()).collect();
+                        let seed_rem: Vec<String> = seed.files.keys().filter(|f| !r.files.contains_key(*f)).cloned().collect();
+                        let total_changed = seed_mod.len() + seed_rem.len();
+                        if total_changed > 0 && total_changed * 4 <= r.files.len()
+                            && !ksp::may_delegate(&at.join("ksp"), &seed, &r, &c.jars)?
+                            && self.restore_seed(&seed_dir, &at, &["kotlin", "names", "ic"]).is_ok()
+                        {
+                            modified = seed_mod;
+                            removed = seed_rem;
+                            why = format!("incremental Kotlin from local seed ({total_changed} changed files)");
+                            old = Some(seed);
+                            seeded = true;
+                        }
+                    }
+                }
+            }
+        }
+        let same = old.as_ref().is_some_and(|o| o.compiled == r.compiled);
         for (k, l) in [("modified", &modified), ("removed", &removed), ("snapshot", &r.compiled)] { q = q.all(k, l.iter().map(String::as_str)); }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
         if incremental { q = q.with("ic", s(&at.join("ic"))); }
@@ -895,23 +1052,23 @@ impl Engine {
                 hash(std::iter::once(request).chain(jars))
             })
         } else { None };
-        // If this process dies while the compiler writes, nothing here can be trusted. After an error in the sources the compiler puts the old classes back.
-        fs::create_dir_all(&at).map_err(err(&at))?;
-        fs::write(&busy, b"").map_err(err(&busy))?;
-        let restored = if let Some(key) = key.as_ref().filter(|_| can_restore) {
-            self.kotlin_history.lock().unwrap().restore(&at, key)?
+        let restored = if hit.is_none() && !seeded {
+            if let Some(key) = key.as_ref().filter(|_| can_restore) {
+                self.kotlin_history.lock().unwrap().restore(&at, key)?
+            } else { false }
         } else { false };
-        if old.is_none() && !restored { remove(&at.join("ic"))?; }
-        // Neither look up nor keep what a partial compile makes: only a complete one is the same everywhere.
-        let action = if old.is_none() && !restored { self.kotlin_action(m, &q, &c, &src, &r)? } else { None };
-        let hit = self.recall(&step, action.as_ref(), &at, &["kotlin", "names"])?;
+        if old.is_none() && !restored && hit.is_none() { remove(&at.join("ic"))?; }
         let cached = hit.is_some();
-        let snapshot = hit.and_then(|h| h.snapshot);
+        let (snapshot, restored_classes) = match hit.take() {
+            Some(h) => (h.snapshot, h.classes),
+            None => (None, None),
+        };
         let mut cache_notes = None;
         let mut edit_tools = None;
         if let Some(input) = source.as_ref().filter(|_| !restored && !cached) {
             edit_tools = self.kotlin_string_edit(&at, &q, input)?;
         }
+        let mut compile_tools = None;
         if restored {
             why = "restored previous Kotlin outputs".into();
         } else if cached {
@@ -923,6 +1080,7 @@ impl Engine {
             if old.is_none() {
                 for d in ["kotlin", "names"] { remove(&at.join(d))?; }
             }
+            compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
             let e = self.call(q);
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
@@ -930,20 +1088,25 @@ impl Engine {
             cache_notes = Some(a.notes);
         }
         self.new_names(&m.path);
-        let tools = match edit_tools { Some(tools) => tools, None => self.kotlin_tools()? };
+        let tools = match edit_tools.or(compile_tools) { Some(tools) => tools, None => self.kotlin_tools()? };
         if emit {
             self.invalidate_output(&step);
             self.call(tools.clone().with("step", "abi").with("entry", s(&out)).with("out", s(&abi)))?;
             self.look_abi(&abi_id, &abi, &out, &tools, snapshot)?;
         } else {
-            self.index(&step, &out, &tools, snapshot)?;
+            self.index(&step, &out, &tools, snapshot, restored_classes)?;
         }
-        if let (Some(action), Some(notes)) = (action.as_ref(), cache_notes) {
+        if let (Some(action), Some(notes)) = (action.as_ref().filter(|_| !seeded), cache_notes) {
             // Save the original classes and their authoritative member snapshot
             // together, including when an ABI jar is published for consumers.
             let version = self.ver(if emit { &abi_id } else { &step });
-            self.keep(&step, Some(action), &at, &["kotlin", "names"], version.as_ref().map(|v| v.snap.as_str()),
+            self.keep(&step, Some(action), &at, &["kotlin", "names"], version.as_ref(),
                 src.iter().chain(&c.jars).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
+        }
+        if old.is_none() && !restored && !cached && !seeded && incremental && at.join("ic").is_dir() {
+            if let Some(sk) = &seed_key {
+                self.save_seed("kotlin", sk, &at, &["kotlin", "names", "ic"], &r);
+            }
         }
         remove(&busy)?;
         // A verified edit is complete enough for exact undo. Only the whole
@@ -959,7 +1122,8 @@ impl Engine {
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
     fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec) -> Res<Option<crate::cache::Action>> {
         let reports = q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
-        if reports || !m.features.compiler_plugins.is_empty() || !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok(None); }
+        let custom_plugins = m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some());
+        if reports || custom_plugins || !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok(None); }
         let mut stability = vec![];
         for f in m.features.compose.iter().flat_map(|c| &c.stability_files) { stability.push(self.content(&self.p.root.join(f))?); }
         let Some(mut k) = self.jvm_action("kotlin") else { return Ok(None) };
@@ -1039,18 +1203,18 @@ impl Engine {
             for f in &apt { q = q.with("processor", s(f)); }
         }
         for f in &src { q = q.with("source", s(f)); } for j in &c.jars { q = q.with("lib", s(j)); }
-        let (snapshot, notes) = if let Some(hit) = self.recall(&step, action.as_ref(), &at, &["javac"])? {
+        let (snapshot, restored_classes, notes) = if let Some(hit) = self.recall(&step, action.as_ref(), &at, &["javac"])? {
             why = crate::cache::RESTORED.into();
-            (hit.snapshot, None)
+            (hit.snapshot, hit.classes, None)
         } else {
             let done = self.call(q).map_err(|error| self.compile_error(m, error))?;
-            (None, Some(done.notes))
+            (None, None, Some(done.notes))
         };
         self.hide_binding(m, &out)?;
         let tools = self.kotlin_tools()?;
-        let version = self.index(&step, &out, &tools, snapshot)?;
+        let version = self.index(&step, &out, &tools, snapshot, restored_classes)?;
         if let Some(notes) = notes {
-            self.keep(&step, action.as_ref(), &at, &["javac"], version.as_ref().map(|v| v.snap.as_str()),
+            self.keep(&step, action.as_ref(), &at, &["javac"], version.as_ref(),
                 src.iter().chain(&c.jars).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
         }
         self.look(&format!("{} binding-classes", m.path), &at.join("binding-classes"), &tools)?;
@@ -1066,7 +1230,7 @@ impl Engine {
         if m.tests.is_some() && !self.own(m, &["kotlin", "javac"])?.iter().any(|c| c.keys().any(|n| n.starts_with(HILT[1]))) { if out.exists() { self.forget(&step)?; for d in [&out, &src, &at.join("hilt-generated")] { remove(d)?; } } return Ok(()); }
         // The component of the application is on the class path of its tests, and tells Hilt that it is done.
         if let Some(d) = m.tests.as_ref().map(|t| self.at(t).join("hilt")).filter(|d| d.is_dir()) { c.key = hash(self.hashes.tree(&d)?.iter().map(|f| f.1.to_hex().to_string()).chain([c.key.clone()])); c.jars.push(d); }
-        let (processors, sums) = self.processors(m)?; let mark = hash(&sums); let key = hash(a.iter().cloned().chain(sums).chain([c.key.clone(), self.tool_sum("hilt")])); let r = Rec { key, saw: c.saw.clone(), ..Default::default() };
+        let (processors, sums) = self.processors(m)?; let mark = hash(&sums); let key = hash(a.iter().cloned().chain(sums.iter().cloned()).chain([c.key.clone(), self.tool_sum("hilt")])); let r = Rec { key, saw: c.saw.clone(), ..Default::default() };
         let last = self.rec(&step); if let Some(old) = last.clone().filter(|o| o.key == r.key && out.is_dir()) {
             if old.saw == r.saw { return Ok(()); }
             let cs = self.changed_classes(&old.saw, &r.saw)?; let mark = |c: &str| HILT.iter().any(|h| c.starts_with(h)); let mut go = cs.iter().any(|c| mark(c));
@@ -1076,10 +1240,51 @@ impl Engine {
             }
             if !go { self.done(&step, r); return Ok(()); }
         }
-        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?; remove(&out)?; let mut q = Msg::step("hilt-aggregate").with("out", s(&src)); for f in self.tool("hilt")? { q = q.with("tool", s(&f)); } for j in c.jars.iter().filter(|j| !self.is_boot(j)) { q = q.with("in", s(j)); } self.call(q)?;
+        let why = self.why(last.as_ref().filter(|o| o.key == r.key), &r); let t = Instant::now(); self.forget(&step)?;
+        let hilt_outs = ["hilt", "hilt-source", "hilt-generated"];
+        let action = if !self.libs("processors", m).iter().any(|n| n.starts_with(':')) {
+            (|| -> Option<crate::cache::Action> {
+                let mut ak = self.jvm_action("hilt")?;
+                ak.add("tool", [self.tool_sum("hilt"), self.tool_sum("worker")]);
+                ak.add("processors", sums.iter().map(String::as_str));
+                let pargs: Vec<String> = a.iter().map(|x| self.portable(x)).collect::<Option<_>>()?;
+                ak.add("args", pargs);
+                ak.add("libraries", [&c.key]);
+                for f in c.libs.iter().filter(|f| f.ends_with("core-lambda-stubs.jar")) { ak.add("stubs", [self.content(f).ok()?]); }
+                // Key on exact bytes of Hilt marker classes plus declaration-only class shapes
+                // (excluding `mentioned`, which contains method-body string literals).
+                let mut mod_sigs = vec![];
+                let mut marker_bytes = vec![];
+                for (id, v) in &r.saw {
+                    mod_sigs.push(id.clone());
+                    let dir = self.at_of(id);
+                    let classes = self.classes(v).ok()?;
+                    for (cname, cls) in classes.iter() {
+                        if HILT.iter().any(|h| cname.starts_with(h)) {
+                            let file = dir.join(format!("{cname}.class"));
+                            marker_bytes.push(format!("{id}:{cname}"));
+                            marker_bytes.push(self.hashes.of(&file).ok()?.to_hex().to_string());
+                        }
+                        mod_sigs.push(format!("{cname}\t{}\t{}\t{}", cls.shape, cls.declared.join(","), cls.supers.join(",")));
+                    }
+                }
+                ak.add("markers", marker_bytes);
+                ak.add("shapes", mod_sigs);
+                Some(ak.done())
+            })()
+        } else { None };
+        if self.recall(&step, action.as_ref(), &at, &hilt_outs)?.is_some() && out.is_dir() {
+            self.done(&step, r);
+            self.worked(&step, t, crate::cache::RESTORED);
+            return Ok(());
+        }
+        remove(&out)?; remove(&src)?; let mut q = Msg::step("hilt-aggregate").with("out", s(&src)); for f in self.tool("hilt")? { q = q.with("tool", s(&f)); } for j in c.jars.iter().filter(|j| !self.is_boot(j)) { q = q.with("in", s(j)); } let agg = self.call(q)?;
         let mut q = Msg::step("javac").all("arg", a.iter().map(String::as_str)).with("out", s(&out)).with("gen", s(&at.join("hilt-generated"))); remove(&at.join("hilt-generated"))?;
         for f in list(&src, &|n| n.ends_with(".java")) { q = q.with("source", s(&f)); } for j in &c.jars { q = q.with("lib", s(j)); } for f in &processors { q = q.with("processor", s(f)); } q = q.with("processor-mark", &mark);
-        self.call(q)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+        let done = self.call(q)?;
+        let notes = agg.notes.into_iter().chain(done.notes).map(|n| n.text);
+        self.keep(&step, action.as_ref(), &at, &hilt_outs, None, c.jars.iter().map(PathBuf::as_path), notes);
+        self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
@@ -1120,11 +1325,34 @@ fn common_kotlin_files_keep_source_root_order_even_with_overlapping_roots() {
     remove(&dir).unwrap();
 }
 
+/// Whether a Kotlin version string is at least `major.minor`.
+fn kotlin_at_least(version: &str, major: u32, minor: u32) -> bool {
+    let mut parts = version.split(['.', '-']);
+    let Some(a) = parts.next().and_then(|p| p.parse::<u32>().ok()) else { return false };
+    let Some(b) = parts.next().and_then(|p| p.parse::<u32>().ok()) else { return false };
+    (a, b) >= (major, minor)
+}
+
 /// Whether an argument from a build file only changes what the compiler does with what it was given. Some write a report or read a file.
 fn harmless(arg: &str) -> bool {
+    if arg == "-progressive" { return true; }
+    if let Some(order) = arg.strip_prefix("-Xcompiler-plugin-order=") {
+        return !order.is_empty() && order.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-,>".contains(&b));
+    }
     let t = arg.to_ascii_lowercase();
     t.starts_with("-x") && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_=+.:,*".contains(&b))
         && !["dump", "report", "profile", "plugin", "path", "file", "dir", "root", "output", "script"].iter().any(|w| t.contains(w))
+}
+
+#[test]
+fn harmless_allows_plugin_order_and_progressive_but_rejects_paths() {
+    assert!(harmless("-progressive"));
+    assert!(harmless("-Xcompiler-plugin-order=org.jetbrains.kotlinx.serialization>androidx.compose.compiler.plugins.kotlin"));
+    assert!(harmless("-Xno-param-assertions"));
+    assert!(!harmless("-Xcompiler-plugin-order="));
+    assert!(!harmless("-Xcompiler-plugin-order=a/b"));
+    assert!(!harmless("-Xplugin=/tmp/p.jar"));
+    assert!(!harmless("-Xdump-perf=perf.txt"));
 }
 
 /// A class path in order.

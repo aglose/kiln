@@ -149,18 +149,37 @@ fn decode(bytes: &[u8], key: &str) -> Option<(Head, Manifest)> {
         && m.files.iter().all(|f| plain(&f.0) && is_digest(&f.2) && seen.insert(f.0.as_str()));
     good.then_some((head, m))
 }
-/// The files of a result, if every one of them is what the manifest says.
-fn unpack(head: &Head, m: Manifest, blob: &[u8]) -> Option<Output> {
-    (blob.len() as u64 == head.size && digest(blob) == head.blob).then_some(())?;
-    let mut at = 0;
+/// A verified blob and the byte slices of its files, without copying every file into a second `Vec<u8>`.
+struct Verified {
+    blob: Vec<u8>,
+    files: Vec<(String, std::ops::Range<usize>)>,
+    dirs: Vec<String>,
+    notes: Vec<String>,
+}
+impl Verified {
+    fn into_output(self) -> Output {
+        let files = self.files.into_iter().map(|(p, r)| (p, self.blob[r].to_vec())).collect();
+        Output { files, dirs: self.dirs, notes: self.notes }
+    }
+    fn matches(&self, out: &Output) -> bool {
+        self.dirs == out.dirs
+            && self.files.len() == out.files.len()
+            && self.files.iter().zip(&out.files).all(|((p, r), (op, od))| p == op && &self.blob[r.clone()] == od.as_slice())
+    }
+}
+/// Checks a blob against its manifest without cloning every entry.
+fn verify(head: &Head, m: Manifest, blob: Vec<u8>) -> Option<Verified> {
+    (blob.len() as u64 == head.size && digest(&blob) == head.blob).then_some(())?;
+    let mut at: usize = 0;
     let mut files = Vec::with_capacity(m.files.len());
     for (path, size, sum) in m.files {
-        let data = blob.get(at..at + size as usize)?;
+        let end = at.checked_add(size as usize)?;
+        let data = blob.get(at..end)?;
         (digest(data) == sum).then_some(())?;
-        at += size as usize;
-        files.push((path, data.to_vec()));
+        files.push((path, at..end));
+        at = end;
     }
-    Some(Output { files, dirs: m.dirs, notes: m.notes })
+    Some(Verified { blob, files, dirs: m.dirs, notes: m.notes })
 }
 
 // --- on this machine
@@ -169,7 +188,7 @@ pub struct Cas {
     dir: PathBuf,
 }
 enum Found {
-    Hit(Output),
+    Hit(Verified),
     Miss,
     /// It was there and has been removed.
     Damaged,
@@ -249,8 +268,8 @@ impl Cas {
         self.write(&self.blob(sum), blob)?;
         self.write(&self.manifest(key), manifest)
     }
-    /// The two files of an entry, both checked.
-    fn read(&self, key: &str) -> Result<(Vec<u8>, Vec<u8>, Output), Found> {
+    /// The two files of an entry, both checked without duplicating file payloads in memory.
+    fn read(&self, key: &str) -> Result<(Vec<u8>, Verified), Found> {
         let _lock = self.shared().map_err(|_| Found::Miss)?;
         let at = self.manifest(key);
         let raw = match read_limited(&at, MAX_MANIFEST) {
@@ -262,10 +281,9 @@ impl Cas {
         let whole = decode(&raw, key).and_then(|(head, m)| {
             let from = blob_at.insert(self.blob(&head.blob));
             let blob = read_limited(from, MAX_BLOB).ok()?;
-            let out = unpack(&head, m, &blob)?;
-            Some((blob, out))
+            verify(&head, m, blob)
         });
-        let Some((blob, out)) = whole else {
+        let Some(out) = whole else {
             for f in [Some(at), blob_at].into_iter().flatten() {
                 let _ = remove(&f);
             }
@@ -275,10 +293,10 @@ impl Cas {
         for f in [Some(at), blob_at].into_iter().flatten() {
             let _ = fs::File::options().write(true).open(f).and_then(|f| f.set_modified(SystemTime::now()));
         }
-        Ok((raw, blob, out))
+        Ok((raw, out))
     }
     fn get(&self, key: &str) -> Found {
-        self.read(key).map_or_else(|f| f, |r| Found::Hit(r.2))
+        self.read(key).map_or_else(|f| f, |r| Found::Hit(r.1))
     }
 
     fn scan(&self) -> Scan {
@@ -552,7 +570,7 @@ impl Actions {
         self.settings().remote.filter(|r| !r.down.load(Ordering::Relaxed))
     }
     /// What an earlier execution of this action left, here or on the server.
-    fn find(&self, step: &str, a: &Action, note: &dyn Fn(String)) -> Option<Output> {
+    fn find(&self, step: &str, a: &Action, note: &dyn Fn(String)) -> Option<Verified> {
         match self.cas.get(&a.key) {
             Found::Hit(o) => return Some(o),
             Found::Miss => {}
@@ -570,13 +588,13 @@ impl Actions {
         };
         let good = decode(&m, &a.key).and_then(|(head, list)| {
             let sum = head.blob.clone();
-            Some((sum, unpack(&head, list, &blob)?))
+            Some((sum, verify(&head, list, blob)?))
         });
         let Some((sum, out)) = good else {
             note(format!("the remote action cache has damaged data for {step}, which was not used"));
             return None;
         };
-        if let Err(e) = self.cas.put(&a.key, &m, &sum, &blob) {
+        if let Err(e) = self.cas.put(&a.key, &m, &sum, &out.blob) {
             note(format!("cannot write the action cache: {e}"));
         }
         Some(out)
@@ -588,7 +606,7 @@ impl Actions {
         let kept = encode(a, out).and_then(|(m, blob)| {
             // Somebody else did the same at the same time. If the result is another one, neither may be reused.
             if let Found::Hit(old) = self.cas.get(&a.key) {
-                if (&old.files, &old.dirs) != (&out.files, &out.dirs) {
+                if !old.matches(out) {
                     remove(&self.cas.manifest(&a.key))?;
                     note(format!("{step} gave two different results for the same input, so the action cache does not keep it"));
                     return Ok(false);
@@ -613,8 +631,8 @@ impl Actions {
                 if r.down.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let Ok((m, blob, _)) = self.cas.read(key) else { return Ok(()) };
-                let sent = r.put(&format!("cas/{}", digest(&blob)), &blob).and_then(|()| r.put(&format!("ac/{key}"), &m));
+                let Ok((m, out)) = self.cas.read(key) else { return Ok(()) };
+                let sent = r.put(&format!("cas/{}", digest(&out.blob)), &out.blob).and_then(|()| r.put(&format!("ac/{key}"), &m));
                 if let Err(e) = sent {
                     if !r.down.swap(true, Ordering::Relaxed) {
                         note(format!("cannot write to the remote action cache: {e}"));
@@ -635,15 +653,18 @@ impl Actions {
 
 /// The file with the names that a Kotlin module looked up. It lists sources by their whole path.
 const NAMES: &str = "names";
-// Virtual entry in a compile action. Never interpret a cached filename as
-// the destination of a shared snapshot. Match the worker's content address.
+// Virtual entries in a compile action. Never interpret cached filenames as
+// destinations of shared metadata. Match the engine's content addresses.
 const SNAPSHOT: &str = "kotlin.snapshot";
+const CLASSES: &str = "kiln.classes";
 fn snapshot_name(bytes: &[u8]) -> String {
     format!("{}.snap", &digest(bytes)[..32])
 }
 
 pub struct Restored {
     pub snapshot: Option<String>,
+    /// `(Ver.all, Ver.classes)` when the compiler class index was restored alongside the class tree.
+    pub classes: Option<(String, String)>,
 }
 fn rename(b: &[u8], to: impl Fn(&str) -> Option<String>) -> Option<Vec<u8>> {
     let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
@@ -738,9 +759,11 @@ impl Engine {
     pub fn recall(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str]) -> Res<Option<Restored>> {
         let Some(a) = a else { return Ok(None) };
         let Some(mut out) = self.actions.find(step, a, &|n| self.note(n)) else { return Ok(None) };
-        let snapshot = if matches!(a.kind, "kotlin" | "javac") {
-            out.files.iter().position(|(name, _)| name == SNAPSHOT).map(|i| out.files.swap_remove(i).1)
-        } else { None };
+        let (snapshot_range, classes_range) = if matches!(a.kind, "kotlin" | "javac") {
+            let snap = out.files.iter().position(|(name, _)| name == SNAPSHOT).map(|i| out.files.swap_remove(i).1);
+            let cls = out.files.iter().position(|(name, _)| name == CLASSES).map(|i| out.files.swap_remove(i).1);
+            (snap, cls)
+        } else { (None, None) };
         let mine = |p: &str| outs.iter().any(|o| p.strip_prefix(o).is_some_and(|r| r.is_empty() || r.starts_with('/')));
         if !out.files.iter().map(|f| &f.0).chain(&out.dirs).all(|p| mine(p)) {
             return Ok(None);
@@ -748,15 +771,32 @@ impl Engine {
         for o in outs {
             remove(&at.join(o))?;
         }
-        let write = || -> Res {
+        let class_prefix = classes_range.as_ref().and_then(|_| outs.first().map(|o| format!("{o}/")));
+        let mut class_tree: Vec<(String, blake3::Hash)> = vec![];
+        let mut write = || -> Res {
+            let mut made_dirs = std::collections::HashSet::new();
             for d in &out.dirs {
-                fs::create_dir_all(at.join(d)).map_err(err(at))?;
+                let dir = at.join(d);
+                fs::create_dir_all(&dir).map_err(err(at))?;
+                made_dirs.insert(dir);
             }
-            for (p, data) in &out.files {
+            for (p, range) in &out.files {
+                let data = &out.blob[range.clone()];
                 let to = at.join(p);
                 let made = if p == NAMES { rename(data, |n| Some(self.local(n.into()))) } else { None };
-                fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
-                fs::write(&to, made.as_deref().unwrap_or(data)).map_err(err(&to))?;
+                let parent = to.parent().unwrap();
+                if made_dirs.insert(parent.to_path_buf()) {
+                    fs::create_dir_all(parent).map_err(err(&to))?;
+                }
+                let bytes = made.as_deref().unwrap_or(data);
+                fs::write(&to, bytes).map_err(err(&to))?;
+                if let Some(prefix) = &class_prefix {
+                    if let Some(rel) = p.strip_prefix(prefix) {
+                        if !rel.split('/').any(|seg| seg.starts_with('.')) {
+                            class_tree.push((rel.to_string(), blake3::hash(bytes)));
+                        }
+                    }
+                }
             }
             Ok(())
         };
@@ -771,16 +811,29 @@ impl Engine {
         // The manifest and all file checksums were verified before restore.
         // Publish atomically only after the class tree has been written. On
         // a miss or write failure Kotlin can always snapshot that tree.
-        let snapshot = snapshot.and_then(|bytes| {
-            let path = self.dir.join("snapshots").join(snapshot_name(&bytes));
-            files::write(&path, &bytes).ok()?;
+        let snapshot = snapshot_range.and_then(|range| {
+            let bytes = &out.blob[range];
+            let path = self.dir.join("snapshots").join(snapshot_name(bytes));
+            files::write(&path, bytes).ok()?;
             path.into_os_string().into_string().ok()
         });
-        Ok(Some(Restored { snapshot }))
+        let classes = classes_range.and_then(|range| {
+            let bytes = &out.blob[range];
+            let text = std::str::from_utf8(bytes).ok()?;
+            let id = crate::engine::hash([text]);
+            let f = self.dir.join("classes").join(&id);
+            if !f.is_file() {
+                files::write(&f, bytes).ok()?;
+            }
+            class_tree.sort_by(|a, b| Path::new(&a.0).cmp(Path::new(&b.0)));
+            let all = crate::engine::hash(class_tree.iter().flat_map(|(n, h)| [n.as_bytes(), h.as_bytes().as_slice()]));
+            Some((all, id))
+        });
+        Ok(Some(Restored { snapshot, classes }))
     }
     /// Keeps what a complete, successful execution left. `inputs`: files that somebody may have changed meanwhile, in
     /// which case the result may belong to neither the old nor the new content.
-    pub fn keep<'a>(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str], snapshot: Option<&str>, inputs: impl IntoIterator<Item = &'a Path>, notes: impl IntoIterator<Item = String>) {
+    pub fn keep<'a>(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str], version: Option<&crate::engine::Ver>, inputs: impl IntoIterator<Item = &'a Path>, notes: impl IntoIterator<Item = String>) {
         let Some(a) = a else { return };
         let read = || -> Option<Output> {
             let mut out = Output::default();
@@ -804,11 +857,19 @@ impl Engine {
                     out.files.push((name, data));
                 }
             }
-            if let Some(path) = snapshot {
-                let bytes = fs::read(path).ok()?;
-                // Don't cache a partial or externally modified snapshot.
-                (Path::new(path).file_name()?.to_str()? == snapshot_name(&bytes)).then_some(())?;
-                out.files.push((SNAPSHOT.into(), bytes));
+            if let Some(v) = version {
+                if !v.snap.is_empty() {
+                    let bytes = fs::read(&v.snap).ok()?;
+                    // Don't cache a partial or externally modified snapshot.
+                    (Path::new(&v.snap).file_name()?.to_str()? == snapshot_name(&bytes)).then_some(())?;
+                    out.files.push((SNAPSHOT.into(), bytes));
+                }
+                if !v.classes.is_empty() {
+                    let bytes = fs::read(self.dir.join("classes").join(&v.classes)).ok()?;
+                    let text = std::str::from_utf8(&bytes).ok()?;
+                    (crate::engine::hash([text]) == v.classes).then_some(())?;
+                    out.files.push((CLASSES.into(), bytes));
+                }
             }
             out.notes.extend(notes.into_iter().map(|n| self.anywhere(&n)));
             Some(out)
@@ -820,7 +881,7 @@ impl Engine {
     }
     /// The same for a result that never was a file. True if it was found.
     pub fn cached(&self, step: &str, a: &Action, run: impl FnOnce() -> Res<Output>, good: impl Fn(&Output) -> bool) -> Res<(Output, bool)> {
-        if let Some(o) = self.actions.find(step, a, &|n| self.note(n)).filter(good) {
+        if let Some(o) = self.actions.find(step, a, &|n| self.note(n)).map(Verified::into_output).filter(good) {
             return Ok((o, true));
         }
         let o = run()?;
@@ -829,6 +890,87 @@ impl Engine {
     }
     pub fn finish_actions(&self) {
         self.actions.finish(self.threads, &|n| self.note(n));
+    }
+    pub fn cache_enabled(&self) -> bool {
+        self.actions.settings().on
+    }
+    /// Local incremental seed folder inside the store, never uploaded and off when `KILN_CACHE=off`.
+    pub fn seed_dir(&self, kind: &str, key: &str) -> Option<PathBuf> {
+        self.cache_enabled().then(|| {
+            let full = crate::engine::hash([SCHEMA, kind, &self.actions.program, key]);
+            self.store.dir.join("seeds").join(kind).join(full)
+        })
+    }
+    /// Copies `parts` from `from` into `to` using parallel workers.
+    fn copy_parts(&self, from: &Path, to: &Path, parts: &[&str]) -> Res {
+        let mut pairs: Vec<(PathBuf, PathBuf)> = vec![];
+        let mut dirs: Vec<PathBuf> = vec![];
+        for p in parts {
+            let src = from.join(p);
+            let dst = to.join(p);
+            let Ok(meta) = fs::symlink_metadata(&src) else { continue };
+            if meta.is_dir() {
+                dirs.push(dst.clone());
+                for f in files::list_all(&src) {
+                    let rel = f.strip_prefix(&src).map_err(|e| e.to_string())?;
+                    let target = dst.join(rel);
+                    if let Some(parent) = target.parent() {
+                        dirs.push(parent.to_path_buf());
+                    }
+                    pairs.push((f, target));
+                }
+            } else if meta.is_file() {
+                if let Some(parent) = dst.parent() {
+                    dirs.push(parent.to_path_buf());
+                }
+                pairs.push((src, dst));
+            }
+        }
+        dirs.sort();
+        dirs.dedup();
+        for d in dirs {
+            fs::create_dir_all(&d).map_err(err(&d))?;
+        }
+        kiln_android::par_map(&pairs, self.threads.clamp(1, 8), |(src, dst)| {
+            fs::copy(src, dst).map(|_| ()).map_err(|e| kiln_android::Error::new(format!("{}: {e}", dst.display())))
+        }).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    /// Saves a verified whole-module incremental seed atomically in `$KILN_STORE/seeds/`.
+    pub fn save_seed(&self, kind: &str, key: &str, at: &Path, parts: &[&str], rec: &crate::engine::Rec) {
+        let Some(dest) = self.seed_dir(kind, key) else { return };
+        if dest.is_dir() { return; }
+        let tmp = self.store.dir.join("seeds").join("tmp").join(unique());
+        let ok = (|| -> Res {
+            fs::create_dir_all(&tmp).map_err(err(&tmp))?;
+            self.copy_parts(at, &tmp, parts)?;
+            let meta = serde_json::to_vec(rec).map_err(|e| e.to_string())?;
+            fs::write(tmp.join("rec.json"), meta).map_err(err(&tmp))?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(err(parent))?;
+            }
+            if let Err(e) = fs::rename(&tmp, &dest) {
+                if !dest.is_dir() { return Err(err(&dest)(e)); }
+            }
+            Ok(())
+        })();
+        if ok.is_err() {
+            let _ = remove(&tmp);
+        }
+    }
+    /// Reads the metadata of a local incremental seed, if present and intact.
+    pub fn peek_seed(&self, kind: &str, key: &str) -> Option<(PathBuf, crate::engine::Rec)> {
+        let dir = self.seed_dir(kind, key)?;
+        let bytes = fs::read(dir.join("rec.json")).ok()?;
+        let rec: crate::engine::Rec = serde_json::from_slice(&bytes).ok()?;
+        Some((dir, rec))
+    }
+    /// Restores a local incremental seed's files into `at`.
+    pub fn restore_seed(&self, seed_dir: &Path, at: &Path, parts: &[&str]) -> Res {
+        for p in parts {
+            remove(&at.join(p))?;
+        }
+        self.copy_parts(seed_dir, at, parts)
     }
 }
 
@@ -944,7 +1086,7 @@ mod tests {
         ];
         for d in damage {
             put(&c, 1, &output("text"));
-            assert!(matches!(c.get(&key), Found::Hit(o) if o == output("text")));
+            assert!(matches!(c.get(&key), Found::Hit(o) if o.matches(&output("text"))));
             d();
             assert!(matches!(c.get(&key), Found::Damaged));
             assert!(matches!(c.get(&key), Found::Miss) && !c.manifest(&key).exists());
