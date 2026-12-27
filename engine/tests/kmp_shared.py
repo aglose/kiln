@@ -111,17 +111,22 @@ def run(root, binary, label, target, args):
         assert proc.returncode == 0, proc.stdout
         report = json.loads(proc.stdout)
         steps = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
-        if phase == "serial":
-            assert not steps, f"Changing only Kiln's thread budget recompiled Kotlin: {steps}"
-            return digest(Path(report["jar" if target == "jvm" else "aar"]), target, marker)
-        step, = steps
-        assert not step["why"].startswith("restored"), step
         archive = Path(report["jar" if target == "jvm" else "aar"])
         sha = digest(archive, target, marker)
+        state, = (root / ".kiln").glob("*/state.json")
+        outputs = json.loads(state.read_text())["outs"]
+        snapshot, = [Path(v["snap"]) for name, v in outputs.items() if name.endswith(" kotlin")]
+        snap_sha = hashlib.sha256(snapshot.read_bytes()).hexdigest()
+        assert snapshot.name == snap_sha[:32] + ".snap", snapshot
+        if phase == "serial":
+            assert not steps, f"Changing only Kiln's thread budget recompiled Kotlin: {steps}"
+            return dict(sha256=sha, snapshot_sha256=snap_sha)
+        step, = steps
+        assert not step["why"].startswith("restored"), step
         print(f"{label} {target} {phase} {marker} {elapsed:.3f}s total "
               f'{step["seconds"]:.3f}s Kotlin  {step["why"]}  sha256={sha}', flush=True)
         return dict(phase=phase, edit=index, seconds=elapsed, kotlin_seconds=step["seconds"],
-                    why=step["why"], sha256=sha)
+                    why=step["why"], sha256=sha, snapshot_sha256=snap_sha)
 
     samples = [build(0, "initial"), build(1, "warmup")]
     for i in range(2, args.rounds + 2):
@@ -131,14 +136,16 @@ def run(root, binary, label, target, args):
         # The scheduling budget must not change Kotlin's backend arguments.
         subprocess.run([binary, "stop"], cwd=root, check=True)
         serial = build(samples[-1]["edit"], "serial")
-        assert serial == samples[-1]["sha256"]
+        for key in ("sha256", "snapshot_sha256"):
+            assert serial[key] == samples[-1][key], serial
     # Check every timed edit after measurement. A new server has no edit history,
     # and each clean compilation sees an empty output tree and a unique revision.
     for row in samples[2:]:
         subprocess.run([binary, "stop"], cwd=root, check=True)
         shutil.rmtree(root / ".kiln")
         clean = build(row["edit"], "clean")
-        assert row["sha256"] == clean["sha256"], (target, row, clean)
+        for key in ("sha256", "snapshot_sha256"):
+            assert row[key] == clean[key], (target, row, clean)
         row["clean_sha256"] = clean["sha256"]
     cli = median(s["seconds"] for s in samples[2:])
     kotlin = median(s["kotlin_seconds"] for s in samples[2:])
@@ -177,7 +184,8 @@ if __name__ == "__main__":
                     subprocess.run([binary, "stop"], cwd=root, check=True)
         if args.baseline:
             for before, after in zip(runs["baseline"], runs["candidate"]):
-                assert before["sha256"] == after["sha256"], (target, before, after)
+                for key in ("sha256", "snapshot_sha256"):
+                    assert before[key] == after[key], (target, before, after)
             print(f"{target} all baseline and candidate archives match")
     if args.out:
         hashes = {label: hashlib.sha256(path.read_bytes()).hexdigest() for label, path in bins.items()}

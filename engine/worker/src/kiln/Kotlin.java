@@ -6,8 +6,6 @@ import java.util.function.UnaryOperator;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jetbrains.kotlin.buildtools.api.*;
-import org.jetbrains.kotlin.buildtools.api.jvm.*;
-import org.jetbrains.kotlin.buildtools.api.jvm.operations.*;
 import kiln.Worker.*;
 
 /** Kotlin through its own Build Tools API, in the version the project uses. */
@@ -102,17 +100,29 @@ final class Kotlin {
         }
         if (!apt.all("source").isEmpty()) Javac.run(apt, out, log);
     }
-    /** What others can see of a jar or class folder: the folder `to` receives Kotlin's own description of it as `file`, `abi` is a hash of it. */
+    /** Save Kotlin's own classpath snapshot and return its content-addressed path. */
     static void snapshot(Msg in, Msg out, Log log) throws Exception {
         var kt = chain(in); var op = Calls.snapshot(kt, in);
         try (var session = kt.createBuildSession()) {
             var s = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             // Named after its content: Kotlin remembers these files by name and would not notice a new content.
-            var dir = Path.of(in.one("to")); Files.createDirectories(dir); var tmp = Files.createTempFile(dir, "new", null); s.saveSnapshot(tmp.toFile());
-            var sum = java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(tmp)); var to = dir.resolve(HexFormat.of().formatHex(sum, 0, 16) + ".snap"); Files.move(tmp, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE); out.put("file", to.toString());
-            long h = 1469598103934665603L;
-            for (var e : new TreeMap<>(s.getClassSnapshots()).entrySet()) if (e.getValue() instanceof AccessibleClassSnapshot a) { h = (h ^ e.getKey().hashCode()) * 1099511628211L; h = (h ^ a.getClassAbiHash()) * 1099511628211L; h ^= h >>> 29; }
-            out.put("abi", Long.toHexString(h));
+            var dir = Path.of(in.one("to"));
+            Files.createDirectories(dir);
+            var tmp = Files.createTempFile(dir, "new", null);
+            try {
+                s.saveSnapshot(tmp.toFile());
+                // Only the saved file is consumed. Stream it without copying the
+                // entire snapshot or materializing a second map of all classes.
+                var digest = java.security.MessageDigest.getInstance("SHA-256");
+                try (var sink = new java.security.DigestOutputStream(java.io.OutputStream.nullOutputStream(), digest)) {
+                    Files.copy(tmp, sink);
+                }
+                var to = dir.resolve(HexFormat.of().formatHex(digest.digest(), 0, 16) + ".snap");
+                Files.move(tmp, to, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                out.put("file", to.toString());
+            } finally {
+                Files.deleteIfExists(tmp);
+            }
         }
     }
 }
