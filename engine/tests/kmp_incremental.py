@@ -97,7 +97,15 @@ def check(root):
         return product(name)
 
     for name, source in actual.items():
+        if (root / ".kiln").exists():
+            subprocess.run([KILN, "stop"], cwd=root, check=True)
+            shutil.rmtree(root / ".kiln")
         baseline = product(name, offline=False)
+        # Plugin-bearing modules always compile whole targets. Preserve the
+        # dependency lookups needed on the next build without building an IC graph.
+        lookups, = (root / ".kiln").rglob("names")
+        assert lookups.stat().st_size and not (lookups.parent / "ic").exists()
+        original_names = lookups.read_bytes()
         original = source.read_text()
         change = COMMON.replace(" common", " changed")
         common.write_text(change)
@@ -105,6 +113,7 @@ def check(root):
         assert edited != baseline
         common.write_text(COMMON)
         assert product(name, restored=True) == baseline
+        assert lookups.read_bytes() == original_names
         common.write_text(change)
         assert product(name, restored=True) == edited
         assert clean(name) == edited

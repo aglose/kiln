@@ -145,10 +145,53 @@ KotlinConf sets `gc=cms` and `smallBinary=true` under that prefix.
 Changing either setting invalidates the link and keeps the compiled KLIBs.
 Other `kotlin.native.binary.*` properties are not forwarded.
 
-## JVM and Android undo
+## JVM and Android edits
+
+For a plain Kotlin 2.5.0 library, Kiln can pass changes confined to existing
+`src/jvmMain/kotlin` or `src/androidMain/kotlin` files to Kotlin's incremental
+compiler. The build reports `KMP platform-only changes`. Kotlin decides
+which callers need to be recompiled. Kiln checks the source list, ordered
+classpath snapshots, dependency versions, compiler cache, lookup records
+and previous classes first. A missing or changed cache forces a full build.
+
+Shared sources, files containing `expect` or `actual`, delegated interfaces,
+plugins and generated code can all require a whole-target compile.
+Eligible Kotlin 2.5.0 targets that always compile in full, including the
+KotlinConf shared library, still record Kotlin name lookups but skip the
+unused incremental compiler cache and its input snapshots. Kiln continues
+to snapshot the output for dependent modules.
+
+Run the [platform edit checks](tests/kmp_leaf.py) with a JDK 21 installation
+and Android SDK 36. Benchmark mode warms the server with one edit, times
+six more and verifies the final archive against a fresh offline build.
+
+```sh
+python3 -u engine/tests/kmp_leaf.py
+python3 -u engine/tests/kmp_leaf.py --benchmark
+```
+
+On 26 December 2026 the [48 timed edits](benchmarks/kmp-platform-edits.json)
+used release builds, JBR 21.0.6, a 1 GiB heap and two Kiln threads on an
+M4 Pro. The baseline was `0f7de3a`. Each cell gives median CLI milliseconds
+for six new method-body edits in a synthetic library with 120 extra data
+classes. The second run reversed the order of the two binaries.
+
+| Target | Baseline | Updated | Baseline repeat | Updated repeat |
+|---|---:|---:|---:|---:|
+| JVM JAR | 1,325.5 | 197.5 | 583 | 143.5 |
+| Android AAR | 455 | 128.5 | 471.5 | 196.5 |
+
+For each target all four runs produced the same sequence of archive
+hashes. Only the updated builds left the unrelated control class untouched
+on every edit. Other builds ran concurrently, and the first JVM baseline
+was particularly variable. These times exclude shared-source edits, APK
+packaging and application launch.
+
+### Undo and redo
 
 The warm server keeps complete Kotlin results for eligible production KMP
-libraries. On an exact undo or redo, the Kotlin step reports
+libraries. Only results from full KMP compilations enter this history.
+On a matching undo or redo, the Kotlin step reports
 `restored previous Kotlin outputs`. A new shared edit still compiles
 the whole target so Kotlin can check related `expect` and `actual`
 declarations together. An active custom compiler plugin, a source

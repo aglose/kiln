@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Verify that plain platform edits compile just the changed KMP sources."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import statistics
+import subprocess
+from tempfile import TemporaryDirectory
+import time
+
+from kmp import KILN, kiln, write
+
+
+def check(root, target, benchmark):
+    write(root, "kiln.xdl", 'project { name "leaf", tools { kotlin "2.5.0" } }')
+    # Cover both the two-set compiler arguments and explicit fragment DAGs.
+    config = 'jvm { java 21 }' if target == "jvm" else '''android { namespace "demo.leaf", compileSdk 36, minSdk 28 }
+  customSourceSets [sharedMain: { dependsOn ["commonMain"] }]
+  androidMain { dependsOn ["commonMain", "sharedMain"] }'''
+    write(root, "lib/kiln.xdl", f"kmpLibrary {{\n  {config}\n}}")
+    common = write(root, "lib/src/commonMain/kotlin/Common.kt",
+                   'package sample\nexpect fun platform(): String\nfun shared() = platform()')
+    if target == "android":
+        common = write(root, "lib/src/sharedMain/kotlin/Shared.kt",
+                       'package sample\nfun inherited() = shared()')
+    leaf = root / f"lib/src/{target}Main/kotlin"
+    actual = write(leaf, "Platform.kt", 'package sample\nactual fun platform() = "device"')
+    edit = write(leaf, "Edit.kt", 'package sample\nfun value() = shared() + "original"')
+    write(leaf, "Caller.kt", 'package sample\nfun caller() = value()')
+    write(leaf, "Control.kt", 'package sample\nclass Control')
+    if benchmark:
+        for i in range(120):
+            write(leaf, f"Row{i}.kt", f'package sample\ndata class Row{i}(val id: Int, val text: String)')
+    subprocess.run([KILN, "lock"], cwd=root, check=True)
+
+    def build(mode=None, offline=True, ok=True, times=None):
+        start = time.monotonic()
+        result = kiln(root, "build", ":lib", "--target", target, "--locked",
+                      *(["--offline"] if offline else []), ok=ok)
+        if times is not None:
+            times.append(time.monotonic() - start)
+        if not ok:
+            assert "actual" in str(result).lower(), result
+            return
+        step, = [s for s in result["steps"] if s["step"].endswith(" kotlin")]
+        if mode is not None:
+            assert mode in step["why"], step
+        print(target, step["why"], f'{step["seconds"]:.3f}s')
+        return hashlib.sha256(Path(result["jar" if target == "jvm" else "aar"]).read_bytes()).digest()
+
+    def clean(expected):
+        subprocess.run([KILN, "stop"], cwd=root, check=True)
+        shutil.rmtree(root / ".kiln")
+        assert build() == expected, f"{target} incremental and clean archives differ"
+
+    def stamp(name):
+        path, = (root / ".kiln").rglob(name)
+        s = path.stat()
+        return s.st_ino, s.st_mtime_ns
+
+    partial = "KMP platform-only changes"
+    full = "full compilation for Kotlin Multiplatform"
+    initial = build(offline=False)
+    if benchmark:
+        times = []
+        seen = {initial}
+        for i in range(7):
+            old = stamp("Control.class")
+            edit.write_text(f'package sample\nfun value() = shared() + "edited {i}"')
+            result = build(times=times if i else None)
+            assert result not in seen
+            seen.add(result)
+            elapsed = f"{times[-1]:.3f}s" if i else "warmup"
+            print(f"{elapsed} untouched={old == stamp('Control.class')} sha256={result.hex()}")
+        clean(result)
+        print(f"{target} median {statistics.median(times):.3f}s over six edits, final clean parity passed")
+        return
+    untouched = stamp("Control.class")
+    previous = stamp("EditKt.class")
+    before = edit.read_text()
+    after = before.replace("original", "edited")
+    edit.write_text(after)
+    changed = build(partial)
+    assert changed != initial and stamp("EditKt.class") != previous
+    assert stamp("Control.class") == untouched, "compiler rewrote an unrelated class"
+    # Only the complete baseline is safe to use as a history entry.
+    edit.write_text(before)
+    assert build("restored previous Kotlin outputs") == initial
+    edit.write_text(after)
+    assert build(partial) == changed
+    clean(changed)
+
+    # Kotlin has to recompile the unchanged caller of a function that changes type.
+    caller = stamp("CallerKt.class")
+    edit.write_text('package sample\nfun value() = 42')
+    abi = build(partial)
+    assert abi != changed and stamp("CallerKt.class") != caller
+    clean(abi)
+
+    common.write_text(common.read_text() + '\nfun added() = 9')
+    shared = build(full)
+    assert shared != abi
+    actual.write_text('package sample\nactual fun platform() = 3')
+    build(ok=False)
+    actual.write_text('package sample\nactual fun platform() = "repaired"')
+    repaired = build()
+    assert repaired != shared
+
+    # An incomplete cache, lookup index or class tree must force a full build.
+    for value, file in enumerate(("last-build.bin", "names", "Control.class"), 43):
+        lost, = (root / ".kiln").rglob(file)
+        lost.unlink()
+        edit.write_text(f'package sample\nfun value() = {value}')
+        recovered = build(full)
+        assert recovered != repaired and lost.is_file()
+    clean(recovered)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", choices=["jvm", "android"])
+    parser.add_argument("--benchmark", action="store_true", help="time six fresh edits alongside 120 classes")
+    args = parser.parse_args()
+    os.environ["KILN_CACHE"] = "off"
+    os.environ.pop("KILN_OUT", None)
+    os.environ.pop("CI", None)
+    for name in ([args.target] if args.target else ["jvm", "android"]):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            try:
+                check(root, name, args.benchmark)
+            finally:
+                subprocess.run([KILN, "stop"], cwd=root)
