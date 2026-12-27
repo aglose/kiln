@@ -110,10 +110,15 @@ def _home_parts(home, modules=None, versions=None):
                         for m in artifacts:
                             if (modules is None or m.name in modules[g.name]) and m.is_dir():
                                 out.update(f"m/{g.name}/{m.name}/{v}" for v in os.listdir(m.path))
-    if versions is None or versions:
-        for v in (home / "caches").glob("*/transforms"):
-            if v.parent.name[:1].isdigit() and (versions is None or v.parent.name in versions):
-                out.update(f"t/{v.parent.name}/{t}" for t in os.listdir(v) if len(t) == 32)
+    caches = home / "caches"
+    if (versions is None or versions) and caches.is_dir():
+        # A */transforms glob can enumerate every version before we filter it.
+        for version in caches.iterdir():
+            if not version.name[:1].isdigit() or (versions is not None and version.name not in versions):
+                continue
+            transforms = version / "transforms"
+            if transforms.is_dir():
+                out.update(f"t/{version.name}/{t}" for t in os.listdir(transforms) if len(t) == 32)
     return out
 
 
