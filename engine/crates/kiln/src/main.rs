@@ -634,7 +634,8 @@ fn build_libraries(root: &Path, mut p: kiln_xdl::project::Project, anchor: Strin
 }
 /// An engine that knows this project as it is now, in this variant: the one from last time if it can still be used.
 fn engine<'e>(p: kiln_xdl::project::Project, l: Lock, v: kiln_xdl::project::Variant, app: &str, held: &'e mut Option<Engine>) -> Result<&'e mut Engine, String> {
-    if held.as_ref().is_none_or(|e| e.v.name != v.name || !e.usable(&l)) { *held = None; return Ok(held.insert(Engine::open(p, l, v, app, Arc::new(files::Store::open()))?)); }
+    // A build type and a flavor/build type combination can share a name but select different source sets.
+    if held.as_ref().is_none_or(|e| e.v != v || !e.usable(&l)) { *held = None; return Ok(held.insert(Engine::open(p, l, v, app, Arc::new(files::Store::open()))?)); }
     let e = held.as_mut().unwrap(); e.again(p, l, app)?; Ok(e)
 }
 fn many(n: usize, what: &str) -> String { format!("{n} {what}{}", if n == 1 { "" } else { "s" }) }
@@ -720,6 +721,27 @@ impl std::fmt::Display for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn warm_engine_updates_source_sets_when_variant_keeps_its_name() {
+        // This test owns only its temporary project, never an external output directory.
+        if std::env::var_os("KILN_OUT").is_some() { return; }
+        let root = std::env::temp_dir().join(format!("kiln-variant-{}", files::unique()));
+        files::write(&root.join("kiln.xdl"), b"project { name \"variants\", tools { kotlin \"2.3.0\" } }\n").unwrap();
+        let mut held = None;
+        for (config, sets) in [
+            ("buildTypes [demoDebug: {}]", vec!["main", "demoDebug"]),
+            ("flavors [demo: { dimension :tier }]", vec!["main", "demo", "debug", "demoDebug"]),
+        ] {
+            let module = format!("androidLibrary {{ namespace \"com.example.ui\", compileSdk 36, minSdk 24, {config} }}\n");
+            files::write(&root.join("ui/kiln.xdl"), module.as_bytes()).unwrap();
+            let p = kiln_xdl::load(&root, &[]).unwrap();
+            let v = p.module(":ui").unwrap().variants().into_iter().find(|v| v.name == "demoDebug").unwrap();
+            let e = engine(p, Lock::default(), v, ":ui", &mut held).unwrap();
+            assert_eq!(e.sets(e.p.module(":ui").unwrap()), sets);
+        }
+        files::remove(&root).unwrap();
+    }
+
     #[test] fn takes_messages_apart() {
         let t = |m: &str| Problem::of(Path::new("/p"), m).to_string();
         assert_eq!(t("file:///p/a/B.kt:59:38 Type: wrong"), "a/B.kt:59:38: Type: wrong"); assert_eq!(t("file:///p/a/B.java:7 no"), "a/B.java:7: no"); assert_eq!(t("file:///q/B.kt no"), "/q/B.kt: no"); assert_eq!(t("something else"), "something else");

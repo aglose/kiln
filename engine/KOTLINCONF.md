@@ -237,6 +237,50 @@ shared string edit spent 3.095 seconds compiling the shared module,
 0.146 seconds on D8 and 0.076 seconds packaging. The Kotlin compiler
 currently processes the entire KMP module after a source change.
 
+### Server memory and undo
+
+The [offline profile](tests/kotlinconf_memory.py) builds the five-module
+migration with two Kiln threads, a warm dependency store and no action
+cache. Each run starts a new server with empty project outputs. It checks
+the signed APK and the DEX string after every edit, undoes each change
+and reproduces the final edit from scratch on a second server. The
+[Android CI job](../.github/workflows/engine-kotlinconf.yml) adds
+`--clean-all` to repeat **every** edit from scratch. CI also verifies
+that the unchanged build leaves the saved state file untouched and that
+each undo restores the shared Kotlin outputs. It uploads timings and
+memory samples without enforcing a machine-specific time limit.
+
+After the Android comparison has populated the store, put the release
+binary to measure first on `PATH`. Use the same debug signing key and
+the same JDK for both runs.
+
+```sh
+PATH="$before/bin:$PATH" python3 -u engine/tests/kotlinconf_memory.py "$ref" --out /tmp/before.json
+PATH="$after/bin:$PATH" python3 -u engine/tests/kotlinconf_memory.py "$ref" \
+  --baseline /tmp/before.json --check-reuse --out /tmp/after.json
+```
+
+These four runs used JBR 21.0.6 on the same 12-core Mac on 26 December
+2026. The original binary was built from `3b9d622`. Times are milliseconds.
+Initial and unchanged each have one sample per run. Edit and undo show
+the medians of four changes to `MapHandler.kt` and four reversions.
+Peak RSS sums the server and its children every 250 ms. Shared pages
+can count twice and short spikes can be missed.
+
+| Run in order | Host load | Initial | Unchanged | New edit | Undo | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| [Original](benchmarks/kotlinconf/android-memory-before.json) | 4.6–6.3 | 20,945 | 52 | 3,563.5 | 2,867.0 | 2,680.5 |
+| [Updated under load](benchmarks/kotlinconf/android-memory-after.json) | 33.1–36.9 | 36,320 | 86 | 4,951.5 | 375.5 | 2,191.3 |
+| [Original repeat](benchmarks/kotlinconf/android-memory-before-repeat.json) | 15.7–26.6 | 22,461 | 64 | 3,078.0 | 2,891.0 | 2,718.6 |
+| [Updated repeat](benchmarks/kotlinconf/android-memory-after-repeat.json) | 10.9–14.2 | 17,652 | 51 | 3,083.5 | 272.0 | 2,438.7 |
+
+All 11 signed APK hashes matched across runs. Both updated runs restored
+the shared classes on all four undos. New shared edits still compile the
+whole target. Other builds were running on the Mac, especially during
+the first updated run. Host load is the range of one-minute averages at
+build start. Memory pressure and varying CPU availability limit what these
+runs can establish about peak memory or speed on a new edit.
+
 ### Local application checks on 26 December 2026
 
 These reports came from successive development builds on Apple silicon.

@@ -6,6 +6,7 @@ use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::{BufRead, BufReader, Write},
     path::Path,
 };
 
@@ -242,6 +243,36 @@ pub(super) fn children(dir: &Path) -> Res<Vec<String>> {
     Ok(names)
 }
 
+/// Copy an unmodified payload with bounded memory. As in files::write, only
+/// publish a complete file. Neither executable bits nor links come from src.
+pub(super) fn copy_payload(src: &Path, dest: &Path, mut inspect: impl FnMut(&[u8])) -> Res {
+    let mut input =
+        BufReader::with_capacity(64 * 1024, fs::File::open(src).map_err(files::err(src))?);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(files::err(parent))?;
+    }
+    let tmp = dest.with_file_name(format!(".{}.new", files::unique()));
+    let mut output = fs::File::create_new(&tmp).map_err(files::err(&tmp))?;
+    let result = (|| {
+        loop {
+            let bytes = input.fill_buf().map_err(files::err(src))?;
+            if bytes.is_empty() {
+                break;
+            }
+            inspect(bytes);
+            output.write_all(bytes).map_err(files::err(&tmp))?;
+            let len = bytes.len();
+            input.consume(len);
+        }
+        drop(output);
+        fs::rename(&tmp, dest).map_err(files::err(dest))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
 fn copy_files(src: &Path, dest: &Path) -> Res {
     for name in children(src)? {
         let path = src.join(&name);
@@ -249,7 +280,7 @@ fn copy_files(src: &Path, dest: &Path) -> Res {
         if path.is_dir() {
             copy_files(&path, &out)?;
         } else {
-            files::write(&out, &fs::read(&path).map_err(files::err(&path))?)?;
+            copy_payload(&path, &out, |_| {})?;
         }
     }
     Ok(())
@@ -294,13 +325,15 @@ fn prepare(src: &Path, root: &Path, set: &str) -> Res<Resources> {
                     .map_err(|e| format!("{}: {e}", file.display()))?;
                 files::write(&root.join(path), data.as_bytes())?;
             } else {
-                let bytes = fs::read(&file).map_err(files::err(&file))?;
-                // JVM Arrays.hashCode(byte[]) treats bytes as signed.
-                let hash = bytes.iter().fold(1i32, |h, &b| {
-                    h.wrapping_mul(31).wrapping_add(b as i8 as i32)
-                });
                 let path = format!("{dir}/{name}");
-                files::write(&root.join(&path), &bytes)?;
+                // JVM Arrays.hashCode(byte[]) treats bytes as signed. Carry
+                // the accumulator across chunks of the file being shipped.
+                let mut hash = 1i32;
+                copy_payload(&file, &root.join(&path), |bytes| {
+                    hash = bytes.iter().fold(hash, |h, &b| {
+                        h.wrapping_mul(31).wrapping_add(b as i8 as i32)
+                    });
+                })?;
                 let stem = name
                     .rsplit_once('.')
                     .map_or(name.as_str(), |(stem, _)| stem);
@@ -421,6 +454,67 @@ pub fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_asset_streaming() {
+        use std::io::Read;
+
+        // Keep both the fixture and its verifier bounded when profiling RSS.
+        let blocks = if std::env::var("KILN_COMPOSE_STRESS").as_deref() == Ok("1") {
+            2048
+        } else {
+            3
+        };
+        let block: Vec<u8> = (0..=255).cycle().take(64 * 1024).collect();
+        let tmp = std::env::temp_dir().join(files::unique());
+        let src = tmp.join("src");
+        let out = tmp.join("out");
+        fs::create_dir_all(src.join("files")).unwrap();
+        let mut input = fs::File::create(src.join("files/blob")).unwrap();
+        for _ in 0..blocks {
+            input.write_all(&block).unwrap();
+        }
+        drop(input);
+        generate(&src, &out, "test.pkg", "Res", true, true).unwrap();
+        let path = out.join("resources/composeResources/test.pkg/files/blob");
+        let mut output = fs::File::open(path).unwrap();
+        let mut actual = vec![0; block.len()];
+        for index in 0..blocks {
+            output.read_exact(&mut actual).unwrap();
+            assert!(actual == block, "raw asset differs in block {index}");
+        }
+        assert_eq!(output.read(&mut actual).unwrap(), 0);
+        files::remove(&tmp).unwrap();
+    }
+
+    #[test]
+    fn binary_resource_hash_and_bytes_span_multiple_reads() {
+        let tmp = std::env::temp_dir().join(files::unique());
+        let src = tmp.join("src");
+        let out = tmp.join("out");
+        let bytes: Vec<u8> = (0..=255).cycle().take(131_075).collect();
+        files::write(&src.join("drawable/icon.png"), &bytes).unwrap();
+        files::write(&src.join("font/empty.ttf"), &[]).unwrap();
+        let entries = prepare(&src, &out, "commonMain").unwrap();
+        // java.util.Arrays.hashCode of the repeating signed byte sequence.
+        assert_eq!(entries.0["drawable"]["icon"][0].hash, 580_875_392);
+        assert_eq!(entries.0["font"]["empty"][0].hash, 1);
+        assert_eq!(fs::read(out.join("drawable/icon.png")).unwrap(), bytes);
+        assert!(fs::read(out.join("font/empty.ttf")).unwrap().is_empty());
+        files::remove(&tmp).unwrap();
+    }
+
+    #[test]
+    fn failed_resource_copy_preserves_destination_and_removes_temporary_file() {
+        let tmp = std::env::temp_dir().join(files::unique());
+        let dest = tmp.join("out/icon");
+        files::write(&dest, b"original").unwrap();
+        // A directory cannot supply a stream of file bytes.
+        assert!(copy_payload(&tmp, &dest, |_| {}).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), b"original");
+        assert_eq!(files::list_all(&tmp), vec![dest]);
+        files::remove(&tmp).unwrap();
+    }
 
     #[test]
     fn compose_value_records_keep_file_offsets_and_escapes() {

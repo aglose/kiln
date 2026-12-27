@@ -1,0 +1,196 @@
+{
+  "revision": "2e543d696f2916d1de652fd6df1772d370f7c65d",
+  "platform": "macOS-26.1-arm64-arm-64bit",
+  "kiln_sha256": "cd4c615bc7172ef272d2c6f835acb5ab8e0e1f9f5e3eefac47ded5184c10f56a",
+  "samples": [
+    {
+      "load_1min": 4.60498046875,
+      "label": "initial",
+      "seconds": 20.945,
+      "peak_rss_kib": 2324192,
+      "sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a",
+      "ran": 19,
+      "compilers": {
+        ":core kotlin": {
+          "seconds": 3.315443515777588,
+          "restored": false,
+          "delegation_fallback": false
+        },
+        ":app:ui-components kotlin": {
+          "seconds": 7.2591729164123535,
+          "restored": false,
+          "delegation_fallback": false
+        },
+        ":app:shared kotlin": {
+          "seconds": 9.704386711120605,
+          "restored": false,
+          "delegation_fallback": false
+        },
+        ":app:androidApp kotlin": {
+          "seconds": 3.483875274658203,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 6.0986328125,
+      "label": "unchanged",
+      "seconds": 0.052,
+      "peak_rss_kib": 2346528,
+      "sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a",
+      "ran": 0,
+      "compilers": {}
+    },
+    {
+      "load_1min": 6.0986328125,
+      "label": "edit 1",
+      "seconds": 4.261,
+      "peak_rss_kib": 2394864,
+      "sha256": "418cd4abf137ff207c618de8743c3f4d1a667677cf228dc304b5607bc29893bc",
+      "ran": 3,
+      "compilers": {
+        ":app:shared kotlin": {
+          "seconds": 4.028466701507568,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 6.25048828125,
+      "label": "undo 1",
+      "seconds": 3.373,
+      "peak_rss_kib": 2502240,
+      "sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a",
+      "ran": 3,
+      "compilers": {
+        ":app:shared kotlin": {
+          "seconds": 3.1648659706115723,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 6.25048828125,
+      "label": "edit 2",
+      "seconds": 3.364,
+      "peak_rss_kib": 2732656,
+      "sha256": "43fcf7938fcf58eba3feed561353fa2e8b0d7666f99eec6ae54954fdaa54bc1f",
+      "ran": 3,
+      "compilers": {
+        ":app:shared kotlin": {
+          "seconds": 3.168614149093628,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 5.98974609375,
+      "label": "undo 2",
+      "seconds": 2.935,
+      "peak_rss_kib": 2722320,
+      "sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a",
+      "ran": 3,
+      "compilers": {
+        ":app:shared kotlin": {
+          "seconds": 2.733772039413452,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 5.669921875,
+      "label": "edit 3",
+      "seconds": 2.82,
+      "peak_rss_kib": 2726896,
+      "sha256": "4174bb8b294f62cbcd54121653cb65495cdf21de117f222d53f669f159e03a9a",
+      "ran": 3,
+      "compilers": {
+        ":app:shared kotlin": {
+          "seconds": 2.631751775741577,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 5.669921875,
+      "label": "undo 3",
+      "seconds": 2.799,
+      "peak_rss_kib": 2744784,
+      "sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a",
+      "ran": 3,
+      "compilers": {
+        ":app:shared kotlin": {
+          "seconds": 2.5882906913757324,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 5.6162109375,
+      "label": "edit 4",
+      "seconds": 3.763,
+      "peak_rss_kib": 2538848,
+      "sha256": "714fc034c2b3b0dee3f33a2e2469bbf21ad09f611fae38cb25157712948cc043",
+      "ran": 3,
+      "compilers": {
+        ":app:shared kotlin": {
+          "seconds": 3.513742685317993,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 5.40625,
+      "label": "undo 4",
+      "seconds": 2.693,
+      "peak_rss_kib": 2702464,
+      "sha256": "89259d500ba961b21b5d36990ae41e8cffb298fdd71711632453e9cef066ff9a",
+      "ran": 3,
+      "compilers": {
+        ":app:shared kotlin": {
+          "seconds": 2.5085833072662354,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    },
+    {
+      "load_1min": 5.40625,
+      "label": "clean final edit",
+      "seconds": 21.335,
+      "peak_rss_kib": 2322432,
+      "sha256": "714fc034c2b3b0dee3f33a2e2469bbf21ad09f611fae38cb25157712948cc043",
+      "ran": 19,
+      "compilers": {
+        ":core kotlin": {
+          "seconds": 3.2279622554779053,
+          "restored": false,
+          "delegation_fallback": false
+        },
+        ":app:ui-components kotlin": {
+          "seconds": 7.080866813659668,
+          "restored": false,
+          "delegation_fallback": false
+        },
+        ":app:shared kotlin": {
+          "seconds": 10.082036018371582,
+          "restored": false,
+          "delegation_fallback": false
+        },
+        ":app:androidApp kotlin": {
+          "seconds": 3.6619887351989746,
+          "restored": false,
+          "delegation_fallback": false
+        }
+      }
+    }
+  ]
+}

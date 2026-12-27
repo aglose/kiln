@@ -1,5 +1,5 @@
 //! A Metro graph can cost as much to compile on undo as on the original edit.
-//! Keep the last two successful app compilations in the warm server. Kotlin's
+//! Keep recent app and KMP compilations in the warm server. Kotlin's
 //! incremental caches and lookup tracker must go back with the class files.
 use crate::{
     engine::{hash, Rec, Res},
@@ -7,7 +7,7 @@ use crate::{
     worker::Msg,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
 };
@@ -15,16 +15,19 @@ use std::{
 // Per result, independent of the number of libraries or variants. Larger
 // results still use Kotlin's normal incremental compiler.
 const LIMIT: u64 = 64 << 20;
+// Keep the original two-result budget across all modules and targets.
+const BUDGET: u64 = 2 * LIMIT;
+const ENTRIES: usize = 8;
 const PARTS: [&str; 3] = ["kotlin", "ic", "names"];
 
 #[derive(Default)]
 pub struct History {
-    current: Option<ResultFiles>,
-    previous: Option<ResultFiles>,
+    recent: VecDeque<ResultFiles>,
 }
 
 struct ResultFiles {
     key: String,
+    size: u64,
     files: BTreeMap<PathBuf, Vec<u8>>,
 }
 
@@ -68,7 +71,7 @@ fn visit(
 }
 
 impl ResultFiles {
-    fn read(at: &Path, key: String) -> io::Result<Self> {
+    fn read(at: &Path, key: String, reserve: impl FnOnce(u64)) -> io::Result<Self> {
         let mut paths = vec![];
         let mut left = LIMIT;
         for part in PARTS {
@@ -82,6 +85,7 @@ impl ResultFiles {
         }
         // Check the size before reading any contents. A large application that
         // exceeds the limit should not pay for a partial copy on every edit.
+        reserve(LIMIT - left);
         let mut files = BTreeMap::new();
         for (path, size) in paths {
             let data = fs::read(at.join(&path))?;
@@ -90,7 +94,11 @@ impl ResultFiles {
             }
             files.insert(path, data);
         }
-        Ok(Self { key, files })
+        Ok(Self {
+            key,
+            size: LIMIT - left,
+            files,
+        })
     }
 
     fn restore(&self, at: &Path) -> Res {
@@ -124,17 +132,27 @@ impl ResultFiles {
 }
 
 impl History {
+    fn reserve(&mut self, size: u64) {
+        let mut total = size + self.recent.iter().map(|r| r.size).sum::<u64>();
+        while self.recent.len() >= ENTRIES || total > BUDGET {
+            total -= self.recent.pop_front().unwrap().size;
+        }
+    }
+
     pub fn remember(&mut self, at: &Path, key: String) {
-        self.previous = self.current.take();
-        self.current = ResultFiles::read(at, key).ok();
+        self.recent.retain(|r| r.key != key);
+        if let Ok(result) = ResultFiles::read(at, key, |size| self.reserve(size)) {
+            self.recent.push_back(result);
+        }
     }
 
     pub fn restore(&mut self, at: &Path, key: &str) -> Res<bool> {
-        let Some(previous) = self.previous.as_ref().filter(|p| p.key == key) else {
+        let Some(index) = self.recent.iter().position(|r| r.key == key) else {
             return Ok(false);
         };
-        previous.restore(at)?;
-        std::mem::swap(&mut self.current, &mut self.previous);
+        let result = self.recent.remove(index).unwrap();
+        result.restore(at)?;
+        self.recent.push_back(result);
         Ok(true)
     }
 }
@@ -216,19 +234,51 @@ mod tests {
     }
 
     #[test]
+    fn targets_share_a_bounded_history_and_hits_refresh_recency() {
+        let at = std::env::temp_dir().join(unique());
+        let mut h = History::default();
+        for n in 0..ENTRIES {
+            let key = format!("module{n}");
+            let dir = at.join(&key);
+            for path in ["kotlin/A.class", "ic/cache", "names"] {
+                put(&dir.join(path), key.as_bytes()).unwrap();
+            }
+            h.remember(&dir, key);
+        }
+        let dir = at.join("module0");
+        put(&dir.join("kotlin/A.class"), b"edited").unwrap();
+        assert!(h.restore(&dir, "module0").unwrap());
+        assert_eq!(fs::read(dir.join("kotlin/A.class")).unwrap(), b"module0");
+        h.remember(&dir, "extra".into());
+        assert_eq!(h.recent.len(), ENTRIES);
+        assert!(!h.restore(&at.join("module1"), "module1").unwrap());
+        // Model two maximum-size entries without allocating 128 MiB.
+        h.recent.back_mut().unwrap().size = LIMIT;
+        h.reserve(LIMIT);
+        assert_eq!(h.recent.len(), 1);
+        assert_eq!(h.recent[0].key, "extra");
+        remove(&at).unwrap();
+    }
+
+    #[test]
     fn incomplete_linked_or_oversize_outputs_are_not_saved() {
         let at = std::env::temp_dir().join(unique());
         put(&at.join("kotlin/A.class"), b"ok").unwrap();
         put(&at.join("ic/cache"), b"ok").unwrap();
-        assert!(ResultFiles::read(&at, String::new()).is_err());
+        let read = || {
+            ResultFiles::read(&at, String::new(), |_| {
+                panic!("invalid results must not evict anything")
+            })
+        };
+        assert!(read().is_err());
         std::os::unix::fs::symlink("ic/cache", at.join("names")).unwrap();
-        assert!(ResultFiles::read(&at, String::new()).is_err());
+        assert!(read().is_err());
         remove(&at.join("names")).unwrap();
         fs::File::create(at.join("names"))
             .unwrap()
             .set_len(LIMIT)
             .unwrap();
-        assert!(ResultFiles::read(&at, String::new()).is_err());
+        assert!(read().is_err());
         remove(&at).unwrap();
     }
 }
