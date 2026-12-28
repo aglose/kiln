@@ -59,6 +59,10 @@ impl Engine {
         dirs
     }
     fn folders_in(&self, m: &Module, kind: &str, sets: Vec<String>) -> Vec<PathBuf> {
+        self.declared_folders(m, kind, sets).into_iter().filter(|d| d.is_dir()).collect()
+    }
+    /// Source set locations in declaration order, including folders that are currently absent.
+    pub fn declared_folders(&self, m: &Module, kind: &str, sets: Vec<String>) -> Vec<PathBuf> {
         let dir = self.p.root.join(&m.dir);
         let mut dirs = vec![];
         let generated = kind == "kotlin" && m.features.compose_resources.is_some();
@@ -77,7 +81,7 @@ impl Engine {
                 dirs.push(crate::files::plain(&dir.join(d)));
             }
         }
-        dirs.into_iter().filter(|d| d.is_dir()).collect()
+        dirs
     }
     pub fn test_sources(&self, m: &Module) -> BTreeSet<PathBuf> {
         let mut sources = BTreeSet::new();

@@ -219,6 +219,7 @@ def resources(config, project, store):
     own = [d for d in config["projectAssetDirs"] if d.startswith("src/")]
     return {
         **{k: config[k] for k in ("mainPackage", "targetSdkVersion", "resourcePackageNames")},
+        "sourceRes": [d for d in config["projectResourceDirs"] if d.startswith("src/")],
         "res": [tree_hashes(project / d) for d in config["projectResourceDirs"] if (project / d).is_dir() and "generated" not in d],
         "modules": list(dict.fromkeys(module(d) for d in config["moduleResourceDirs"])),
         "aars": [tree_hashes(store / d) for d in config["aarExplodedDirs"]],

@@ -90,8 +90,10 @@ impl Engine {
         let near = |d: &Path| relative(&self.p.root, &dir, d);
         let mut c = Config { main_package: a.namespace.clone(), target_sdk_version: m.testing.target_sdk.unwrap_or(a.compile_sdk).to_string(), ..Default::default() };
         c.resource_package_names.push(a.namespace.clone());
-        for d in self.folders(m, "res").into_iter().chain(self.generated_res(m)?) { folder(&d, &mut k)?; c.project_resource_dirs.push(near(&d)); }
-        for d in self.folders(m, "assets") { folder(&d, &mut k)?; c.project_asset_dirs.push(near(&d)); }
+        // Gradle keeps the library's own declared locations even after the last file is deleted.
+        let declared = |kind, generated| self.declared_folders(m, kind, self.sets(m)).into_iter().chain(self.step_dirs(m, generated));
+        for d in declared("res", "generatedResources").chain(self.generated_res(m)?) { folder(&d, &mut k)?; c.project_resource_dirs.push(near(&d)); }
+        for d in declared("assets", "generatedAssets") { folder(&d, &mut k)?; c.project_asset_dirs.push(near(&d)); }
         // Android's plugin merges the folders of a module, and the strongest file wins.
         let mut layers = vec![];
         let store = |d: &Path| s(d.strip_prefix(&self.store.dir).unwrap_or(d));
