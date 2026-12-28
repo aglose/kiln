@@ -1,6 +1,7 @@
 """Paired hosted Android builds from fresh source trees and populated local caches."""
 import argparse
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -129,6 +130,7 @@ def kiln_build(app, project, offline, clean):
     restored = sum(s["why"] == "restored from the action cache" for s in steps)
     slowest = sorted(steps, key=lambda s: s["seconds"], reverse=True)[:5]
     return apk, dict(restored=restored,
+                     seeded=[(s["step"], s["why"]) for s in steps if "from local seed" in s["why"]],
                      app_ksp=[(s["why"], s["seconds"]) for s in steps if s["step"] == ":app ksp"],
                      slowest=[(s["step"], s["seconds"]) for s in slowest])
 
@@ -162,15 +164,54 @@ def run(app, template, tool, project, phase, marker):
         apk, stats = kiln_build(app, project, bool(marker), phase == "clean")
     built = time.monotonic()
     identity = verify(apk, app, marker)
-    staged = project.parent / (tool + ".apk")
+    staged = project.parent / ("clean.apk" if phase == "clean" else tool + ".apk")
     shutil.copyfile(apk, staged)
     digest = sha(staged)
     end = time.monotonic()
     row = dict(phase=phase, tool=tool, marker=marker, identity=identity, sha256=digest,
                seconds=end-start, checkout=ready-start, build=built-ready, verify_stage=end-built, **stats)
     print(json.dumps(row), flush=True)
+    # Keep diagnostics outside the measured interval and the next checkout.
+    if tool == "kiln" and marker:
+        state, = (project / ".kiln").glob("*/state.json")
+        dex = {str(p.relative_to(state.parent)): sha(p)
+               for p in state.parent.glob("**/dex/classes*.dex")}
+        (project.parent / f"{phase}-dex.json").write_text(json.dumps(dex))
+        state.replace(project.parent / f"{phase}-state.json")
     shutil.rmtree(project)
     return row
+
+
+def clean_differences(work):
+    """Localize a byte mismatch without uploading APKs or raw compiler state."""
+    def entries(path):
+        with ZipFile(path) as archive:
+            result = {}
+            for info in archive.infolist():
+                with archive.open(info) as stream:
+                    digest = hashlib.sha256()
+                    for block in iter(lambda: stream.read(1 << 20), b""):
+                        digest.update(block)
+                result.setdefault(info.filename, []).append(digest.hexdigest())
+            return result, archive.namelist()
+
+    def inputs(phase):
+        state = json.loads((work / f"{phase}-state.json").read_text())
+        classes = {f"{step}/{name}": value for step, rec in state["steps"].items()
+                   if step.endswith(" dex") for name, value in rec.get("files", {}).items()}
+        dex = json.loads((work / f"{phase}-dex.json").read_text())
+        return classes, dex
+
+    def changes(left, right):
+        names = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
+        return {"count": len(names), "examples": names[:30]}
+
+    measured, order = entries(work / "kiln.apk")
+    clean, clean_order = entries(work / "clean.apk")
+    before, dex = inputs("measure")
+    after, clean_dex = inputs("clean")
+    return dict(entries=changes(measured, clean), order_changed=order != clean_order,
+                dex_inputs=changes(before, after), module_dex=changes(dex, clean_dex))
 
 
 def check_hilt_invalidation(template, project):
@@ -302,8 +343,12 @@ def benchmark(name, source, work, output):
         report["comparisons"].append(comparison)
         if number:
             clean = build("kiln", "clean", marker)
-            if clean["restored"] or clean["sha256"] != results["kiln"]["sha256"]:
-                raise ValueError(f"Failed independent clean build comparison for {marker}")
+            if clean["restored"]:
+                raise ValueError(f"Unexpected cache hits in independent clean build for {marker}")
+            if clean["sha256"] != results["kiln"]["sha256"]:
+                diff = clean_differences(work)
+                (output / "mismatch.json").write_text(json.dumps(dict(marker=marker, **diff), indent=2) + "\n")
+                raise ValueError(f"Failed independent clean build comparison for {marker}: {diff}")
     if name == "nowinandroid":
         check_hilt_invalidation(templates["kiln"], project)
     report.update(summarize(report["runs"]))

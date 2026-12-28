@@ -50,7 +50,7 @@ class AppComparison(unittest.TestCase):
                             seconds=1000 if phase != "measure" else (20 if tool == "gradle" else 5),
                             sha256="stale" if bad else marker, restored=int(failure != tool and phase == "measure"))
 
-            with patch.object(ci, "run", fake):
+            with patch.object(ci, "run", fake), patch.object(ci, "clean_differences", return_value={}):
                 ci.benchmark("kotlinconf", work, work, work)
                 report = json.loads((work / "result.json").read_text())
                 self.assertEqual([t for t, p, m in calls if p == "measure"], ["gradle", "kiln", "kiln", "gradle"])
@@ -62,6 +62,57 @@ class AppComparison(unittest.TestCase):
                                          ("kiln", "kiln build cache")]:
                     with self.assertRaisesRegex(ValueError, message):
                         ci.benchmark("kotlinconf", work, work, work)
+
+            self.assertEqual(json.loads((work / "mismatch.json").read_text())["marker"], "KilnCiEdit1")
+
+    def test_clean_run_keeps_measured_apk_and_evidence_after_checkout_removal(self):
+        with TemporaryDirectory() as tmp, patch.object(ci, "edit"), patch.object(ci, "verify", return_value="identity"), patch("builtins.print"):
+            work = Path(tmp)
+            template = work / "template"
+            template.mkdir()
+            app = ci.APPS["duckduckgo"]
+
+            def build(app, project, offline, clean):
+                variant = project / ".kiln" / app.variant
+                dex = variant / "app/dex/classes.dex"
+                dex.parent.mkdir(parents=True)
+                dex.write_text(str(clean))
+                (variant / "state.json").write_text('{"steps": {}}')
+                apk = variant / "app.apk"
+                with ZipFile(apk, "w") as z:
+                    z.write(dex, "classes.dex")
+                return apk, {}
+
+            with patch.object(ci, "kiln_build", build):
+                for phase in ("measure", "clean"):
+                    ci.run(app, template, "kiln", work / "checkout", phase, "KilnCiEdit1")
+                    self.assertFalse((work / "checkout").exists())
+            diff = ci.clean_differences(work)
+            self.assertEqual(diff["entries"]["examples"], ["classes.dex"])
+            self.assertEqual(diff["module_dex"]["count"], 1)
+            self.assertEqual(diff["dex_inputs"]["count"], 0)
+
+    def test_clean_differences_separate_class_inputs_from_dex_and_packaging(self):
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            for phase, apk in [("measure", "kiln.apk"), ("clean", "clean.apk")]:
+                state = {"steps": {":app dex": {"files": {"A.class": phase}}, ":empty dex": {}}}
+                (work / f"{phase}-state.json").write_text(json.dumps(state))
+                (work / f"{phase}-dex.json").write_text(json.dumps({"app/dex/classes.dex": phase}))
+                with ZipFile(work / apk, "w") as z:
+                    z.writestr("classes.dex", phase)
+                    z.writestr("res/same", "same")
+            diff = ci.clean_differences(work)
+            self.assertEqual(diff["entries"]["examples"], ["classes.dex"])
+            self.assertEqual(diff["dex_inputs"]["examples"], [":app dex/A.class"])
+            self.assertEqual(diff["module_dex"]["examples"], ["app/dex/classes.dex"])
+            self.assertFalse(diff["order_changed"])
+            with ZipFile(work / "clean.apk", "w") as z:
+                z.writestr("res/same", "same")
+                z.writestr("classes.dex", "measure")
+            diff = ci.clean_differences(work)
+            self.assertEqual(diff["entries"]["count"], 0)
+            self.assertTrue(diff["order_changed"])
 
     def test_edit_rejects_stale_checkout(self):
         with TemporaryDirectory() as tmp:
