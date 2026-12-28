@@ -295,6 +295,24 @@ def builtinAction = { t, wrapper ->
   def source = action.protectionDomain.codeSource?.location
   owner != null && source != null && source == owner.class.protectionDomain.codeSource?.location
 }
+def rawClass = { obj -> obj.class.name.endsWith("_Decorated") ? obj.class.superclass : obj.class }
+def fromPlugin = { t, plugin ->
+  if (t == null || plugin == null) return false
+  def tLoc = attempt { rawClass(t).protectionDomain?.codeSource?.location }
+  def pLoc = attempt { rawClass(plugin).protectionDomain?.codeSource?.location }
+  tLoc != null && tLoc == pLoc
+}
+def composeResourceTasks = [
+  "org.jetbrains.compose.resources.XmlValuesConverterTask",
+  "org.jetbrains.compose.resources.CopyNonXmlValueResourcesTask",
+  "org.jetbrains.compose.resources.PrepareComposeResourcesTask",
+  "org.jetbrains.compose.resources.GenerateResClassTask",
+  "org.jetbrains.compose.resources.GenerateResourceAccessorsTask",
+  "org.jetbrains.compose.resources.GenerateExpectResourceCollectorsTask",
+  "org.jetbrains.compose.resources.GenerateActualResourceCollectorsTask",
+  "org.jetbrains.compose.resources.CopyResourcesToAndroidAssetsTask",
+  "org.jetbrains.compose.resources.AssembleTargetResourcesTask",
+] as Set
 def extraWork = { p, v ->
   def variant = cap(v)
   def android = p.extensions.findByName("android") != null
@@ -311,10 +329,19 @@ def extraWork = { p, v ->
     if (!checkedTasks.add(t.project.buildTreePath + ":" + t.name)) continue
     checkedTaskTypes.add(t.class.name)
     if (!t.enabled) {
-      def cls = t.class.name.replace("_Decorated", "")
+      def cls = rawClass(t).name
       // KGP disables the legacy process<Target>MainResources task when the
-      // target's own <target>ProcessResources task is wired instead.
-      if (!(cls == "org.gradle.language.jvm.tasks.ProcessResources" && t.project.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform") && t.name ==~ /process.+MainResources/))
+      // target's own <target>ProcessResources task is wired and enabled instead.
+      def disabledLegacyKmpResources = cls == "org.gradle.language.jvm.tasks.ProcessResources" &&
+        t.project.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform") &&
+        (attempt {
+          t.project.extensions.findByName("kotlin")?.targets?.any { tgt ->
+            tgt.platformType.toString() == "jvm" &&
+              t.name == "process${cap(tgt.name)}MainResources" &&
+              t.project.tasks.findByName("${tgt.name}ProcessResources")?.enabled == true
+          }
+        } == true)
+      if (!disabledLegacyKmpResources)
         result << "disabled task ${t.path}".toString()
     }
     if (t.name ==~ /transform.*ClassesWithAsm/ || t.class.name.contains(".AsmClassesTransform")) result << "bytecode instrumentation in ${t.path}".toString()
@@ -337,14 +364,16 @@ def extraWork = { p, v ->
     def assetHook = (t.name ==~ /(pre.*Build|merge.*Assets|generate.*Assets|package.*)/)
     ((before ?: []) + (after ?: [])).each { dep ->
       if (dep.project.gradle == p.gradle && !checkedTasks.contains(dep.project.buildTreePath + ":" + dep.name)) todo.addLast(dep)
-      def type = dep.class.name.replace("_Decorated", "")
+      def type = rawClass(dep).name
       if (type.startsWith("com.android.build.") || type.startsWith("org.jetbrains.kotlin.") ||
           type.startsWith("com.google.devtools.ksp.") || type.startsWith("com.google.protobuf.gradle.") ||
-          type in ["androidx.room.gradle.RoomSchemaCopyTask", "androidx.room3.gradle.RoomSchemaCopyTask",
-                   "androidx.room3.gradle.RoomSimpleCopyTask", "org.jetbrains.compose.RuntimeLibrariesCompatibilityCheck",
+          type in ["androidx.room.gradle.RoomSchemaCopyTask",
                    "org.gradle.api.tasks.compile.JavaCompile", "org.gradle.api.tasks.bundling.Jar",
                    "org.gradle.language.jvm.tasks.ProcessResources", "org.gradle.api.tasks.compile.GroovyCompile"]) return
-      if (type.startsWith("org.jetbrains.compose.resources.") && dep.project.plugins.hasPlugin("org.jetbrains.compose")) return
+      if (type in ["androidx.room3.gradle.RoomSchemaCopyTask", "androidx.room3.gradle.RoomSimpleCopyTask"] &&
+          fromPlugin(dep, dep.project.plugins.findPlugin("androidx.room3"))) return
+      if ((type == "org.jetbrains.compose.RuntimeLibrariesCompatibilityCheck" || type in composeResourceTasks) &&
+          fromPlugin(dep, dep.project.plugins.findPlugin("org.jetbrains.compose"))) return
       if (type == "org.gradle.api.DefaultTask" && dep.actions.empty) return
       if (assetHook && dep.project.gradle == p.gradle && before?.contains(dep)) {
         def copy = attempt { inspectAssetCopy(dep) }
@@ -983,33 +1012,100 @@ def licensee = { p, v ->
 // with no resource directories) and the standard tasks.
 def composeResources = { p, kmp ->
   def dirs = p.file("src").listFiles()?.findAll { new File(it, "composeResources").isDirectory() }*.name ?: []
-  if (!p.plugins.hasPlugin("org.jetbrains.compose")) {
+  def composePlugin = p.plugins.findPlugin("org.jetbrains.compose")
+  if (composePlugin == null) {
     if (dirs) kmp.gaps << "Compose Multiplatform resources without org.jetbrains.compose"
     return
   }
   def compose = p.extensions.getByName("compose")
   def res = compose.extensions.getByName("resources")
   def desktop = compose.extensions.getByName("desktop")
-  if (desktop.'get_isJvmApplicationInitialized$compose'() || desktop.'get_isNativeApplicationInitialized$compose'())
+  if (desktop.'get_isJvmApplicationInitialized$compose'() || desktop.'get_isNativeApplicationInitialized$compose'()) {
     kmp.gaps << "Compose desktop application"
-  if (compose.kotlinCompilerPlugin.orNull || compose.kotlinCompilerPluginArgs.get())
+    return
+  }
+  if (compose.kotlinCompilerPlugin.orNull || compose.kotlinCompilerPluginArgs.get()) {
     kmp.gaps << "Compose custom compiler settings"
-  if (res.generateResClass == res.never && !dirs && res.'getCustomResourceDirectories$compose'().isEmpty()) {
-    def bad = p.tasks.findAll { it.class.name.replace("_Decorated", "").startsWith("org.jetbrains.compose.resources.") }.any { t ->
-      !t.enabled || t.actions*.class*.name != ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] ||
-        !t.finalizedBy.getDependencies(t).empty ||
-        !t.taskDependencies.getDependencies(t).every { dep ->
-          dep.project == p && (dep.class.name.startsWith("org.jetbrains.compose.resources.") || dep.class.name.startsWith("org.jetbrains.kotlin."))
-        }
+    return
+  }
+  def standard = { t, type ->
+    if (t == null) return false
+    def predicates = ["Task is enabled"]
+    if (type.startsWith("Generate")) predicates << "Task satisfies onlyIf spec"
+    rawClass(t).name == "org.jetbrains.compose.resources.${type}Task" && fromPlugin(t, composePlugin) &&
+      t.enabled && t.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] &&
+      t.onlyIf.specs*.description == predicates && t.finalizedBy.getDependencies(t).empty &&
+      t.taskDependencies.getDependencies(t).every { dep ->
+        dep.project == p && rawClass(dep).name in composeResourceTasks && fromPlugin(dep, composePlugin)
+      }
+  }
+  def compatCheck = { set ->
+    def ct = p.tasks.findByName("check${cap(set)}ComposeLibrariesCompatibility")
+    if (ct == null) return true
+    rawClass(ct).name == "org.jetbrains.compose.RuntimeLibrariesCompatibilityCheck" && fromPlugin(ct, composePlugin) &&
+      ct.enabled && ct.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] &&
+      ct.onlyIf.specs*.description == ["Task is enabled", "Task satisfies onlyIf spec"] &&
+      ct.taskDependencies.getDependencies(ct).empty && ct.finalizedBy.getDependencies(ct).empty
+  }
+  def base = p.file("build/generated/compose/resourceGenerator")
+  def prepared = { set -> new File(base, "preparedResources/$set/composeResources") }
+  def preparation = { set ->
+    def input = p.file("src/$set/composeResources")
+    def xml = p.tasks.findByName("convertXmlValueResourcesFor" + cap(set))
+    def copy = p.tasks.findByName("copyNonXmlValueResourcesFor" + cap(set))
+    def prepare = p.tasks.findByName("prepareComposeResourcesTaskFor" + cap(set))
+    standard(xml, "XmlValuesConverter") && xml.fileSuffix.get() == set && standard(copy, "CopyNonXmlValueResources") &&
+      standard(prepare, "PrepareComposeResources") && prepare.outputDir.get().asFile == prepared(set) &&
+      [xml, copy].every { t -> t.originalResourcesDir.get().asFile == input &&
+        t.outputDir.get().asFile == prepared(set) && t.taskDependencies.getDependencies(t).empty }
+  }
+  def sets = kmp.sourceSets.keySet().findAll { it.endsWith("Main") }
+  def inputs = sets.collect(prepared)
+  def customDirs = attempt { res.'getCustomResourceDirectories$compose'() }
+  if (customDirs == null) {
+    kmp.gaps << "Compose Multiplatform resource directories"
+    return
+  }
+  if (res.generateResClass == res.never && dirs.isEmpty() && customDirs.isEmpty()) {
+    def genKotlin = new File(base, "kotlin").toPath().toAbsolutePath().normalize()
+    def hasGenKotlinDirs = kmp.sourceSets.values().any { ss ->
+      (ss.dirs ?: []).any { d -> new File(d).toPath().toAbsolutePath().normalize().startsWith(genKotlin) }
     }
-    if (bad) {
+    def tasksOk = !hasGenKotlinDirs && sets.every(preparation) &&
+      standard(p.tasks.findByName("generateComposeResClass"), "GenerateResClass") &&
+      standard(p.tasks.findByName("generateExpectResourceCollectorsForCommonMain"), "GenerateExpectResourceCollectors") &&
+      sets.every { set ->
+        def acc = p.tasks.findByName("generateResourceAccessorsFor" + cap(set))
+        standard(acc, "GenerateResourceAccessors") && acc.resDir.get() == prepared(set) && acc.sourceSetName.get() == set
+      } &&
+      kmp.targets.keySet().every { target ->
+        def targetName = kmp.targets[target].targetName ?: target
+        def set = targetName + "Main"
+        def android = target == "android"
+        def t = p.tasks.findByName(android ? "copyAndroidMainComposeResourcesToAndroidAssets" : "assemble${cap(set)}Resources")
+        def packagingOk = true
+        if (t != null) {
+          def sources = android ? t.from.get().files : t.resourceDirectories.files
+          def output = android ? p.file("build/generated/assets/" + t.name) : new File(base, "assembledResources/" + set)
+          // With Android resources disabled the plugin registers a copy
+          // task but AGP never supplies an assets output directory.
+          def unusedOutput = android && kmp.targets.android.androidResources == false && !t.outputDirectory.isPresent()
+          packagingOk = standard(t, android ? "CopyResourcesToAndroidAssets" : "AssembleTargetResources") &&
+            inputs.containsAll(sources) && (unusedOutput || t.outputDirectory.get().asFile == output)
+        } else if ((android && kmp.targets.android.androidResources == true) || target == "jvm") {
+          packagingOk = false
+        }
+        packagingOk && compatCheck(set) &&
+          standard(p.tasks.findByName("generateActualResourceCollectorsFor" + cap(set)), "GenerateActualResourceCollectors")
+      }
+    if (!tasksOk) {
       kmp.gaps << "Compose Multiplatform resource task settings"
     } else {
       kmp.composeResourcesDisabled = [:]
     }
     return
   }
-  if (dirs != ["commonMain"] || !res.'getCustomResourceDirectories$compose'().isEmpty()) {
+  if (dirs != ["commonMain"] || !customDirs.isEmpty()) {
     kmp.gaps << "Compose Multiplatform resource directories (expected only src/commonMain/composeResources)"
     return
   }
@@ -1026,55 +1122,35 @@ def composeResources = { p, kmp ->
     kmp.gaps << "Compose resource generation (requires components-resources:1.12.0 or 1.13.0 in commonMain and an enabled Res class)"
     return
   }
-  def standard = { t, type ->
-    def predicates = ["Task is enabled"]
-    if (type.startsWith("Generate")) predicates << "Task satisfies onlyIf spec"
-    t.class.name.replace("_Decorated", "") == "org.jetbrains.compose.resources.${type}Task" &&
-      t.enabled && t.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] &&
-      t.onlyIf.specs*.description == predicates && t.finalizedBy.getDependencies(t).empty &&
-      t.taskDependencies.getDependencies(t).every { dep ->
-        dep.project == p && dep.class.name.startsWith("org.jetbrains.compose.resources.")
-      }
-  }
-  def base = p.file("build/generated/compose/resourceGenerator")
   def packaging = new File("composeResources", res.packageOfResClass)
   def generator = { name, type, set, dir ->
-    def t = p.tasks.getByName(name)
+    def t = p.tasks.findByName(name)
     def code = new File(base, "kotlin/" + dir)
     standard(t, type) && t.packageName.get() == res.packageOfResClass &&
       t.resClassName.get() == res.nameOfResClass && t.makeAccessorsPublic.get() == res.publicResClass &&
       t.codeDir.get().asFile == code && kmp.sourceSets[set].dirs.contains(code.path)
   }
-  def prepared = { set -> new File(base, "preparedResources/$set/composeResources") }
-  def preparation = { set ->
-    def input = p.file("src/$set/composeResources")
-    def xml = p.tasks.getByName("convertXmlValueResourcesFor" + cap(set))
-    def copy = p.tasks.getByName("copyNonXmlValueResourcesFor" + cap(set))
-    def prepare = p.tasks.getByName("prepareComposeResourcesTaskFor" + cap(set))
-    standard(xml, "XmlValuesConverter") && xml.fileSuffix.get() == set && standard(copy, "CopyNonXmlValueResources") &&
-      standard(prepare, "PrepareComposeResources") && prepare.outputDir.get().asFile == prepared(set) &&
-      [xml, copy].every { t -> t.originalResourcesDir.get().asFile == input &&
-        t.outputDir.get().asFile == prepared(set) && t.taskDependencies.getDependencies(t).empty }
+  def accessorsOk = sets.every { set ->
+    def acc = p.tasks.findByName("generateResourceAccessorsFor" + cap(set))
+    acc != null && generator(acc.name, "GenerateResourceAccessors", set, set + "ResourceAccessors") &&
+      acc.packagingDir.get() == packaging && !acc.disableResourceContentHashGeneration.get() &&
+      acc.resDir.get() == prepared(set) && acc.sourceSetName.get() == set
   }
-  def accessors = p.tasks.getByName("generateResourceAccessorsForCommonMain")
   if (!generator("generateComposeResClass", "GenerateResClass", "commonMain", "commonResClass") ||
       p.tasks.generateComposeResClass.packagingDir.get() != packaging ||
-      !generator(accessors.name, "GenerateResourceAccessors", "commonMain", "commonMainResourceAccessors") ||
-      accessors.packagingDir.get() != packaging || accessors.disableResourceContentHashGeneration.get() ||
-      accessors.resDir.get() != prepared("commonMain") || accessors.sourceSetName.get() != "commonMain" ||
+      !accessorsOk ||
       !generator("generateExpectResourceCollectorsForCommonMain", "GenerateExpectResourceCollectors", "commonMain", "commonMainResourceCollectors")) {
     kmp.gaps << "Compose Multiplatform resource task settings"
     return
   }
-  def sets = kmp.sourceSets.keySet().findAll { it.endsWith("Main") }
-  def inputs = sets.collect(prepared)
   if (!sets.every(preparation) || !kmp.targets.keySet().every { target ->
     def targetName = kmp.targets[target].targetName ?: target
     def set = targetName + "Main"
     def android = target == "android"
+    def ios = target in ["iosArm64", "iosSimulatorArm64"]
     def t = p.tasks.findByName(android ? "copyAndroidMainComposeResourcesToAndroidAssets" : "assemble${cap(set)}Resources")
-    // Compose 1.12/1.13 registers assemble<Target>MainResources for JVM targets; iOS targets
-    // package resources from preparedResources during Xcode sync or framework bundling.
+    // Compose 1.12/1.13 registers assemble<Target>MainResources for JVM/desktop/other targets;
+    // iOS targets package resources from preparedResources during Xcode sync or framework bundling.
     def packagingOk = true
     if (t != null) {
       def sources = android ? t.from.get().files : t.resourceDirectories.files
@@ -1082,15 +1158,138 @@ def composeResources = { p, kmp ->
       packagingOk = standard(t, android ? "CopyResourcesToAndroidAssets" : "AssembleTargetResources") &&
         sources.contains(prepared("commonMain")) && inputs.containsAll(sources) &&
         t.relativeResourcePlacement.get() == packaging && t.outputDirectory.get().asFile == output
-    } else if (android || target == "jvm") {
+    } else if (!ios) {
       packagingOk = false
     }
-    packagingOk && generator("generateActualResourceCollectorsFor" + cap(set), "GenerateActualResourceCollectors", set, set + "ResourceCollectors")
+    packagingOk && compatCheck(set) &&
+      generator("generateActualResourceCollectorsFor" + cap(set), "GenerateActualResourceCollectors", set, set + "ResourceCollectors")
   }) {
     kmp.gaps << "Compose Multiplatform resource preparation or packaging"
     return
   }
   kmp.composeResources = [packageOfResClass: res.packageOfResClass, nameOfResClass: res.nameOfResClass, publicResClass: res.publicResClass]
+}
+
+// Extract verified Compose Desktop JVM application settings and verify that
+// JVM-only Compose resource tasks are standard and unused (no composeResources).
+def composeDesktopApp = { p ->
+  def composePlugin = p.plugins.findPlugin("org.jetbrains.compose")
+  if (composePlugin == null) return null
+  def compose = p.extensions.findByName("compose")
+  def desktop = compose?.extensions?.findByName("desktop")
+  def res = compose?.extensions?.findByName("resources")
+  if (desktop == null || res == null) return null
+  if (attempt { desktop.'get_isJvmApplicationInitialized$compose'() } != true) return null
+  if (attempt { desktop.'get_isNativeApplicationInitialized$compose'() } == true) return null
+  if (attempt { compose.kotlinCompilerPlugin.orNull } || attempt { compose.kotlinCompilerPluginArgs.get() }) return null
+  def app = desktop.application
+  def mainClass = attempt { app.mainClass }?.trim()
+  if (!mainClass) return null
+  def resDirs = p.file("src").listFiles()?.findAll { new File(it, "composeResources").isDirectory() }*.name ?: []
+  def customRes = attempt { res.'getCustomResourceDirectories$compose'() }
+  def compatTask = p.tasks.findByName("checkMainComposeLibrariesCompatibility")
+  def compatOk = compatTask == null || (
+    rawClass(compatTask).name == "org.jetbrains.compose.RuntimeLibrariesCompatibilityCheck" &&
+      fromPlugin(compatTask, composePlugin) && compatTask.enabled &&
+      compatTask.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] &&
+      compatTask.onlyIf.specs*.description == ["Task is enabled"] &&
+      compatTask.taskDependencies.getDependencies(compatTask).empty && compatTask.finalizedBy.getDependencies(compatTask).empty
+  )
+  def resUnused = resDirs.isEmpty() && customRes != null && customRes.isEmpty() &&
+    attempt { res.generateResClass != res.always } == true && compatOk &&
+    ["convertXmlValueResourcesForMain", "copyNonXmlValueResourcesForMain", "prepareComposeResourcesTaskForMain",
+     "generateComposeResClass", "generateResourceAccessorsForMain", "generateActualResourceCollectorsForMain",
+     "assembleMainResources"].every { tn ->
+      def t = p.tasks.findByName(tn)
+      if (t == null) return false
+      def cls = rawClass(t).name
+      def predicates = ["Task is enabled"]
+      if (cls.startsWith("org.jetbrains.compose.resources.Generate")) predicates << "Task satisfies onlyIf spec"
+      cls in composeResourceTasks && fromPlugin(t, composePlugin) && t.enabled &&
+        t.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] &&
+        t.onlyIf.specs*.description == predicates && t.finalizedBy.getDependencies(t).empty &&
+        t.taskDependencies.getDependencies(t).every { dep ->
+          dep.project == p && rawClass(dep).name in composeResourceTasks && fromPlugin(dep, composePlugin)
+        }
+    }
+  if (!resUnused) return null
+  def projPath = p.projectDir.toPath().toAbsolutePath().normalize()
+  def relProj = { File f ->
+    def fp = f.toPath().toAbsolutePath().normalize()
+    fp.startsWith(projPath) ? projPath.relativize(fp).toString() : fp.toString()
+  }
+  def dist = app.nativeDistributions
+  def da = [mainClass: mainClass, composeResourcesUnused: true]
+  def jvmArgs = attempt { app.jvmArgs?.toList() }?.findAll()
+  if (jvmArgs) da.jvmArgs = jvmArgs
+  ["packageName", "packageVersion", "description", "vendor"].each { field ->
+    def val = attempt { dist."$field" }?.toString()
+    if (val) da[field] = val
+  }
+  def appResDir = attempt { dist.appResourcesRootDir.orNull?.asFile }
+  if (appResDir != null) da.appResourcesRootDir = relProj(appResDir)
+  def modules = attempt { dist.modules?.toList() }?.findAll()
+  if (modules) da.modules = modules
+  def mac = [:]
+  ["bundleID", "dockName", "appCategory", "minimumSystemVersion"].each { field ->
+    def val = attempt { dist.macOS."$field" }?.toString()
+    if (val) mac[field] = val
+  }
+  def macIcon = attempt { dist.macOS.iconFile.orNull?.asFile }
+  if (macIcon != null) mac.iconFile = relProj(macIcon)
+  def plistXml = attempt { dist.macOS.'getInfoPlistSettings$compose'().extraKeysRawXml }
+  if (plistXml) mac.infoPlistExtraXml = plistXml
+  if (mac) da.macOS = mac
+  ["linux", "windows"].each { plat ->
+    def icon = attempt { dist."$plat".iconFile.orNull?.asFile }
+    if (icon != null) da[plat] = [iconFile: relProj(icon)]
+  }
+  def prep = p.tasks.findByName("prepareAppResources")
+  if (prep != null && appResDir != null) {
+    def appResPath = appResDir.toPath().toAbsolutePath().normalize()
+    def helpers = []
+    def deps = attempt { prep.taskDependencies.getDependencies(prep) } ?: []
+    deps.sort { it.name }.each { dep ->
+      if (!(dep instanceof org.gradle.api.tasks.Exec)) return
+      def cmd = attempt { dep.commandLine?.collect { it.toString() } } ?: []
+      if (cmd.size() < 5 || cmd[0] != "xcrun" || cmd[1] != "swiftc") return
+      def ins = attempt { dep.inputs.files.files.toList() } ?: []
+      def outs = attempt { dep.outputs.files.files.toList() } ?: []
+      if (ins.size() != 1 || outs.size() != 1) return
+      def srcFile = ins[0].toPath().toAbsolutePath().normalize()
+      def outFile = outs[0].toPath().toAbsolutePath().normalize()
+      if (!srcFile.startsWith(projPath) || !outFile.startsWith(appResPath)) return
+      def kind = "executable", moduleName = null, targetOs = "macos", minOs = null, optimize = false
+      def extraArgs = []
+      def i = 2
+      while (i < cmd.size()) {
+        def arg = cmd[i]
+        if (arg == "-O") { optimize = true; i++ }
+        else if (arg == "-emit-library") { kind = "dylib"; i++ }
+        else if (arg == "-module-name" && i + 1 < cmd.size()) { moduleName = cmd[i + 1]; i += 2 }
+        else if (arg == "-target" && i + 1 < cmd.size()) {
+          def tm = cmd[i + 1] =~ /^(?:arm64|x86_64)-apple-macos([0-9]+(?:\.[0-9]+)?)$/
+          if (tm.matches()) { targetOs = "macos"; minOs = tm.group(1) }
+          else extraArgs.addAll([arg, cmd[i + 1]])
+          i += 2
+        } else if (arg == "-o" && i + 1 < cmd.size() && attempt { new File(cmd[i + 1]).toPath().toAbsolutePath().normalize() } == outFile) {
+          i += 2
+        } else if (attempt { new File(arg).toPath().toAbsolutePath().normalize() } == srcFile) {
+          i++
+        } else {
+          extraArgs << arg; i++
+        }
+      }
+      def entry = [source: projPath.relativize(srcFile).toString(), output: appResPath.relativize(outFile).toString(),
+                   kind: kind, targetOs: targetOs, optimize: optimize]
+      if (moduleName) entry.moduleName = moduleName
+      if (minOs) entry.minOsVersion = minOs
+      if (extraArgs) entry.args = extraArgs
+      helpers << entry
+    }
+    if (helpers) da.nativeHelpers = helpers
+  }
+  da
 }
 
 def describe = { p ->
@@ -1125,7 +1324,11 @@ def describe = { p ->
     kotlin.targets.each { t ->
       def platform = t.platformType.toString(), name = t.name
       if (platform == "common") return
-      def logical = (platform == "jvm" && name != "android") ? "jvm" : name
+      if (platform == "jvm" && name == "android") {
+        gaps << "KMP target $name ($platform)".toString()
+        return
+      }
+      def logical = platform == "jvm" ? "jvm" : name
       if (!(logical in ["android", "jvm", "macosArm64", "iosSimulatorArm64", "iosArm64", "linuxX64"])) {
         gaps << "KMP target $name ($platform)".toString()
         return
@@ -1161,6 +1364,36 @@ def describe = { p ->
         }.unique()
         if (frameworks) cfg.framework = frameworks.first()
         if (frameworks.size() > 1) gaps << "KMP multiple framework settings for $name".toString()
+        def testMods = [] as Set
+        attempt {
+          t.binaries.findAll { it.outputKind.toString().equalsIgnoreCase("test") }.each { bin ->
+            def args = attempt { bin.linkTaskProvider.get().toolOptions.freeCompilerArgs.get() } ?: []
+            args.each { arg ->
+              if (arg.startsWith("-Xinclude=")) {
+                def incPath = new File(arg.substring("-Xinclude=".length())).toPath().toAbsolutePath().normalize()
+                def owner = p.rootProject.allprojects.find { other ->
+                  other != p && incPath.startsWith(other.layout.buildDirectory.asFile.get().toPath().toAbsolutePath().normalize())
+                }
+                if (owner != null) testMods << owner.buildTreePath
+              }
+            }
+          }
+        }
+        if (testMods) cfg.testModules = testMods.toList().sort()
+        def suites = [:]
+        attempt {
+          t.testRuns.findAll { it.name != "test" }.each { run ->
+            def execTask = attempt { run.executionTask.get() }
+            if (execTask == null) return
+            def inc = attempt { execTask.filter.includePatterns.toList().sort() } ?: []
+            def exc = attempt { execTask.filter.excludePatterns.toList().sort() } ?: []
+            def entry = [:]
+            if (inc) entry.includeTests = inc
+            if (exc) entry.excludeTests = exc
+            suites[run.name] = entry
+          }
+        }
+        if (suites) cfg.testSuites = suites
       }
       if (logical == "android") {
         if (!legacy && !androidKmp) gaps << "unrecognized KMP Android plugin"
@@ -1239,6 +1472,7 @@ def describe = { p ->
     }
     // Map per-target declared KSP dependencies (`kspAndroid`, `kspDesktop`, `kspIosArm64`, ...)
     // onto each target's main source set.
+    if (deps["kspCommonMainMetadata"]) gaps << "KMP commonMain KSP metadata"
     targetNames.each { logical, actualName ->
       def kspDeps = []
       ["ksp${cap(actualName)}", "ksp${cap(actualName)}Main", "ksp"].unique().each { cfgName ->
@@ -1253,12 +1487,14 @@ def describe = { p ->
     def room3Ext = p.extensions.findByName("room3")
     def roomExt = room3Ext ?: p.extensions.findByName("room")
     if (roomExt != null) {
-      def schemaDir = attempt {
+      def schemaDirs = attempt {
         def cfgs = room3Ext != null ? room3Ext.'getSchemaConfigurations$room3_gradle_plugin'() : roomExt.'getSchemaConfigurations$room_gradle_plugin'()
-        def dir = cfgs?.findResult { sc -> attempt { sc.copyTask.get().schemaDirectory.get().asFile } ?: attempt { sc.schemaDirectory.get().asFile } }
-        dir ? rel(p.projectDir, dir) : null
-      }
-      if (schemaDir == null) {
+        cfgs?.collect { sc -> attempt { sc.copyTask.get().schemaDirectory.get().asFile } ?: attempt { sc.schemaDirectory.get().asFile } }
+          ?.findAll()?.collect { rel(p.projectDir, it) }?.unique()
+      } ?: []
+      if (schemaDirs.size() > 1) gaps << "multiple Room schema directories"
+      def schemaDir = schemaDirs.size() == 1 ? schemaDirs[0] : null
+      if (schemaDir == null && schemaDirs.isEmpty()) {
         schemaDir = attempt {
           p.tasks.findAll { it.class.name.replace("_Decorated", "").endsWith(".KspAATask") }.findResult { kt ->
             kt.commandLineArgumentProviders.get().findResult { ap ->
@@ -1492,6 +1728,10 @@ def describe = { p ->
     def tfSet = attempt { p.sourceSets.findByName("testFixtures") }
     if (tfSet != null) {
       m.sourceSets.testFixtures = [java: tfSet.java.srcDirs*.path, kotlin: attempt { tfSet.kotlin.srcDirs*.path }, resources: tfSet.resources.srcDirs*.path]
+    }
+    if (p.plugins.hasPlugin("org.jetbrains.compose")) {
+      def da = attempt { composeDesktopApp(p) }
+      if (da) m.desktopApplication = da
     }
   }
   def hasFixtures = a != null ? (attempt { a.testFixtures.enable } == true) : p.plugins.hasPlugin("java-test-fixtures")
@@ -1794,19 +2034,20 @@ if (gradle.parent == null) {
           if (plugin.class.name.startsWith(pkg) && jarHash(plugin) == hash) hashes[plugin.class.name] = hash
         }
       } }
-      // Compose Stability Analyzer (0.15.0): inactive when traceAll is off and
-      // no stabilityCheck/stabilityDump task is wired into the selected build.
+      // Compose Stability Analyzer (0.15.0): inactive only when traceAll is
+      // verified off (fail closed if unreadable) and no stabilityCheck/Dump task
+      // is wired into the selected build.
       attempt {
         if (p.plugins.hasPlugin("com.github.skydoves.compose.stability.analyzer") &&
             !checkedTaskTypes.any { it.startsWith("com.skydoves.compose.stability.gradle.") } &&
             !names.any { it ==~ /(?i).*stability(Check|Dump).*/ }) {
           def ext = p.extensions.findByName("composeStabilityAnalyzer")
-          def traceAll = attempt { ext.traceAll.enabled.getOrElse(false) } == true
-          if (!traceAll) {
+          def traceAllEnabled = ext != null ? attempt { ext.traceAll.enabled.orNull } : null
+          if (traceAllEnabled == Boolean.FALSE) {
             def hash = fingerprint(p, "com.github.skydoves.compose.stability.analyzer")
             if (hash != null) {
               p.plugins.each { plugin ->
-                if (plugin.class.name.startsWith("com.skydoves.compose.stability.gradle.") && jarHash(plugin) == hash)
+                if (rawClass(plugin).name.startsWith("com.skydoves.compose.stability.gradle.") && jarHash(plugin) == hash)
                   hashes[plugin.class.name] = hash
               }
             }
@@ -1814,20 +2055,70 @@ if (gradle.parent == null) {
         }
       }
       // Compose Hot Reload 1.2.0 (bundled with Compose Multiplatform 1.12.0):
-      // inactive when no hot-reload task is wired and dev/*Dev source sets have
-      // no user Kotlin/Java files. Newer releases (e.g. 1.3.0) stay unverified.
+      // inactive only when no hot-reload task is wired, dev/*Dev source sets
+      // hold no user source/resource files, and dev/hot-reload configurations
+      // contain only plugin-injected entries. Newer releases stay unverified.
       attempt {
-        def hrPlugin = p.plugins.find { it.class.name.replace("_Decorated", "") == "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin" }
+        def hrPlugin = p.plugins.find { rawClass(it).name == "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin" }
         if (hrPlugin != null &&
-            !checkedTaskTypes.any { it.startsWith("org.jetbrains.compose.reload.gradle.") }) {
+            !checkedTaskTypes.any { it.startsWith("org.jetbrains.compose.reload.") } &&
+            !names.any { it ==~ /(?i).*(hotReload|hotRun|devRun).*/ }) {
           def hash = jarHash(hrPlugin)
-          def hasDevSources = new File(p.projectDir, "src").listFiles()?.any { d ->
-            if (!(d.name == "dev" || d.name.endsWith("Dev"))) return false
+          def buildPath = p.layout.buildDirectory.asFile.get().toPath().toAbsolutePath().normalize()
+          def composeGenPath = buildPath.resolve("generated/compose/resourceGenerator")
+          def dirHasFiles = { File dir ->
+            if (dir == null || !dir.isDirectory()) return false
+            def dp = dir.toPath().toAbsolutePath().normalize()
+            if (dp.startsWith(composeGenPath)) return false
             def any = false
-            d.eachFileRecurse { f -> if (f.isFile() && f.name ==~ /.*\.(kt|java)/) any = true }
+            dir.eachFileRecurse { f -> if (f.isFile()) any = true }
             any
-          } == true
-          if (hash == "b9555001f2dc3a0ba579a9b4cd2043e1e40f474afdb598f542b538c74be26f23" && !hasDevSources) {
+          }
+          def hasDevSources = (new File(p.projectDir, "src").listFiles()?.any { d ->
+            (d.name == "dev" || d.name.endsWith("Dev")) && dirHasFiles(d)
+          } == true)
+          def allowedDevDep = { d ->
+            if (d instanceof org.gradle.api.artifacts.FileCollectionDependency) {
+              def fs = attempt { d.files.files }
+              return fs != null && fs.every { f -> f.toPath().toAbsolutePath().normalize().startsWith(buildPath) }
+            }
+            if (!(d instanceof org.gradle.api.artifacts.ExternalModuleDependency)) return false
+            def g = d.group ?: "", n = d.name ?: ""
+            g == "org.jetbrains.compose.hot-reload" ||
+              (g == "org.jetbrains.compose.desktop" && n.startsWith("desktop-jvm-")) ||
+              (g == "dev.zacsweers.metro" && n == "runtime" && p.plugins.hasPlugin("dev.zacsweers.metro"))
+          }
+          def devSetsOk = true
+          def kmpExt = p.extensions.findByName("kotlin")
+          if (p.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform") && kmpExt != null) {
+            def jvmTargetNames = kmpExt.targets.findAll { it.platformType.toString() == "jvm" }*.name as Set
+            kmpExt.sourceSets.findAll { it.name == "dev" || it.name.endsWith("Dev") }.each { ss ->
+              def ownerTarget = ss.name.endsWith("Dev") ? ss.name.dropRight(3) : ""
+              if (!(ownerTarget in jvmTargetNames) || !ss.dependsOn.empty) devSetsOk = false
+              if (ss.kotlin.srcDirs.any(dirHasFiles) || (attempt { ss.resources.srcDirs.any(dirHasFiles) } != false)) devSetsOk = false
+              ["Api", "Implementation", "CompileOnly", "RuntimeOnly"].each { bucket ->
+                def cfg = p.configurations.findByName(ss.name + bucket)
+                if (cfg != null && !cfg.dependencies.every(allowedDevDep)) devSetsOk = false
+              }
+            }
+          } else if (p.extensions.findByName("android") == null && p.extensions.findByName("java") != null) {
+            def devSet = attempt { p.sourceSets.findByName("dev") }
+            if (devSet != null) {
+              def javaDirs = attempt { devSet.java.srcDirs }
+              def kotlinDirs = attempt { devSet.kotlin.srcDirs }
+              def resDirs = attempt { devSet.resources.srcDirs }
+              if (javaDirs == null || resDirs == null ||
+                  (p.plugins.hasPlugin("org.jetbrains.kotlin.jvm") && kotlinDirs == null) ||
+                  (javaDirs + (kotlinDirs ?: []) + resDirs).any(dirHasFiles)) devSetsOk = false
+            }
+            ["devApi", "devCompileOnly", "devImplementation", "devRuntimeOnly", "composeHotReloadMcp", "composeHotReloadRuntime"].each { cn ->
+              def cfg = p.configurations.findByName(cn)
+              if (cfg != null && !cfg.dependencies.every(allowedDevDep)) devSetsOk = false
+            }
+          } else {
+            devSetsOk = false
+          }
+          if (hash == "b9555001f2dc3a0ba579a9b4cd2043e1e40f474afdb598f542b538c74be26f23" && !hasDevSources && devSetsOk) {
             hashes[hrPlugin.class.name] = hash
           }
         }
@@ -1839,6 +2130,7 @@ if (gradle.parent == null) {
       if (proj != null) {
         if (m.kmp?.composeResources) m.kmp.composeResources.plugin = attempt { fingerprint(proj, "org.jetbrains.compose") }
         if (m.kmp?.composeResourcesDisabled != null) m.kmp.composeResourcesDisabled.plugin = attempt { fingerprint(proj, "org.jetbrains.compose") }
+        if (m.desktopApplication) m.desktopApplication.plugin = attempt { fingerprint(proj, "org.jetbrains.compose") }
         def hashes = inactiveTools(proj)
         if (hashes) m.inactiveTools = hashes
       }

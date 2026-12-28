@@ -295,6 +295,18 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
 
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     let generated = base.join("build/generated");
+    // The JVM Compose plugin registers these roots even when no resources
+    // are generated. Fail closed on any file or unexpected directory.
+    if let Some(app) = &m.features.desktop_application {
+        if x["desktopApplication"]["composeResourcesUnused"] == true
+            && x["desktopApplication"]["mainClass"] == app.main_class
+            && m.features.compose_resources.is_none()
+            && kiln_xdl::convert::compose_desktop_verified(x)
+            && ["assembledResources/Main", "kotlin/commonResClass", "kotlin/mainResourceAccessors",
+                "kotlin/mainResourceCollectors"].iter().any(|s|
+                    d == generated.join("compose/resourceGenerator").join(s))
+            && !holds_files(d) { return true; }
+    }
     d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
         || d.starts_with(generated.join("data_binding_base_class_source_out")) && (m.features.view_binding.is_some() || m.features.data_binding.is_some())
         || d.starts_with(generated.join("data_binding_trigger")) && m.features.data_binding.is_some()
@@ -437,8 +449,8 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
         // An inactive Hot Reload compilation belongs to the JVM target
         // only. Never treat an Android dev flavor as a tooling source set.
         let hot_reload = "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin";
-        let inactive_dev = model["targets"]["jvm"]["targetName"].as_str()
-            .is_some_and(|t| name == &format!("{t}Dev"))
+        let inactive_dev = model["targets"]["jvm"].is_object()
+            && name == &format!("{}Dev", model["targets"]["jvm"]["targetName"].as_str().unwrap_or("jvm"))
             && words(&x["plugins"]).contains(&hot_reload)
             && separate_tool(hot_reload).is_some_and(|(hash, _)| x["inactiveTools"][hot_reload] == hash)
             && words(&cfg["dependsOn"]).is_empty()
@@ -473,6 +485,17 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
             let dir_path = files::plain(Path::new(dir));
             if matches_rel(&dir_path, &format!("src/{name}/resources")) || declared_dir(name, "resources", &dir_path) {
                 continue;
+            }
+            if let Some(target) = name.strip_suffix("Main").filter(|_| verified) {
+                let jvm = &model["targets"]["jvm"];
+                if jvm.is_object() && target == jvm["targetName"].as_str().unwrap_or("jvm")
+                    && matches_rel(&dir_path, &format!("build/generated/compose/resourceGenerator/assembledResources/{name}")) {
+                    continue;
+                }
+                if matches!(target, "iosArm64" | "iosSimulatorArm64") && model["targets"][target].is_object()
+                    && matches_rel(&dir_path, &format!("build/kotlin-multiplatform-resources/aggregated-resources/{target}")) {
+                    continue;
+                }
             }
             if holds_files(Path::new(dir)) { out.push(format!("custom KMP resource directory {dir}")); }
         }
@@ -1312,6 +1335,28 @@ mod tests {
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
         merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); merge(&mut m, serde_json::from_str(&top.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
     }
+    #[test]
+    fn desktop_compose_only_accepts_verified_empty_generator_roots() {
+        let root = std::env::temp_dir().join(format!("kiln-desktop-{}", crate::files::unique()));
+        let base = root.join("app");
+        crate::files::write(&root.join("kiln.xdl"), br#"project { name "x", tools { kotlin "2.4.21" } }"#).unwrap();
+        crate::files::write(&base.join("kiln.xdl"), br#"jvmLibrary { java 21, desktopApplication { mainClass "sample.Main" } }"#).unwrap();
+        let p = kiln_xdl::load(&root, &[]).unwrap();
+        let module = p.module(":app").unwrap();
+        let mut x = serde_json::json!({"kind":"jvmLibrary", "plugins":["org.jetbrains.compose.ComposePlugin"],
+            "desktopApplication":{"mainClass":"sample.Main", "composeResourcesUnused":true,
+                "plugin":"f5aad07e997ee6268bd23aceeb22ac8e7b945c135045c442a65a701aeeebd437"}});
+        let dir = base.join("build/generated/compose/resourceGenerator/kotlin/commonResClass");
+        assert!(generated(&x, module, &base, &dir));
+        assert!(!generated(&x, module, &base, &dir.join("nested")));
+        crate::files::write(&dir.join("Extra.kt"), b"class Extra").unwrap();
+        assert!(!generated(&x, module, &base, &dir));
+        crate::files::remove(&dir).unwrap();
+        x["desktopApplication"]["plugin"] = "unknown".into();
+        assert!(!generated(&x, module, &base, &dir));
+        crate::files::remove(&root).unwrap();
+    }
+
     #[test]
     fn ktlint_and_detekt_are_known_only_where_kiln_checks_the_same() {
         let ours = r#"ktlint { version "1.7.1", ruleSets ["a:rules:1"] }
