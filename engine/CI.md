@@ -123,9 +123,23 @@ python3 -B engine/tests/homesafe.py "$HOMESAFE"
 The gate clones committed HEAD locally. Uncommitted work and ignored files
 stay out of the clone. Where required, add `--services "$SERVICES_JSON"`
 with a trusted local file. Keep it and the build outputs off public runners.
-A strict import and offline model check must pass before comparing the
-Gradle and Kiln debug APKs. The comparison checks structure. Device behavior
-and release signing still need separate verification.
+Under `KILN_STRICT_IMPORT=1`, it runs `kiln import --android-only` and
+`kiln check --android-only --offline --model .kiln/gradle.json` so the
+migration comparison is scoped to the Android build without non-Android KMP
+targets. Both checks must pass with zero gaps, zero class path order
+differences, and an unchanged `kiln.lock` before comparing the Gradle and
+Kiln debug APKs.
+
+Both builds use the project’s debug signing configuration and an isolated
+`ANDROID_USER_HOME` in the temporary workspace. The
+comparison verifies 16 KiB `zipalign`, `apksigner` signers, debug package
+identity and launchable activity, decoded `AndroidManifest.xml`, normalized
+`resources.arsc`, DEX class names (excluding only D8 `$$ExternalSynthetic` helpers
+with the synthetic access flag), non-DEX entry inventory and compression, and payloads (falling back
+to decoded binary XML under `res/`). Failures report only fixed labels and
+counts so private paths, module names, and credentials never reach logs.
+The comparison checks structure. Device behavior and release signing still
+need separate verification.
 
 The public Android migration workflow runs synthetic tests of the gate.
 It never checks out HomeSafe. A green workflow alone does not qualify the app

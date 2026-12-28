@@ -93,16 +93,25 @@ def classpath = { p, name, kind = "android-classes-jar" ->
         { a, b -> a.raised != b.raised ? (a.raised ? b : a) : (a.to <= b.to ? a : b) })
     }
   }
-  def seen = [] as Set; def queue = new ArrayDeque([[c.incoming.resolutionResult.root, null]])
-  seen << [c.incoming.resolutionResult.root.id, name.toLowerCase().contains("testfixtures")]
+  def root = c.incoming.resolutionResult.root
+  def seen = [] as Set; def queue = new ArrayDeque([[root, null]])
+  def expanded = [] as Set
+  def rootFixtures = name.toLowerCase().contains("testfixtures")
+  seen << [root.id, rootFixtures]
   while (queue) {
     def (n, rv) = queue.poll()
-    def deps = (rv != null ? attempt { n.getDependenciesForVariant(rv) } : null) ?: n.dependencies
+    def deps = rv != null ? attempt { n.getDependenciesForVariant(rv) } : null
+    if (deps == null) deps = n.dependencies
     deps.each { d ->
       if (d instanceof UnresolvedDependencyResult) { order << [unresolved: d.attempted.displayName, why: String.valueOf(d.failure.message)]; return }
       def s = d.selected; def tf = isFixturesVariant(d.resolvedVariant)
-      if (d.constraint || !seen.add([s.id, tf])) return
-      queue << [s, d.resolvedVariant]
+      if (d.constraint) return
+      // Multiple variants can contribute different edges to the same artifact.
+      // In particular, kotlin-test's framework capability brings in the JUnit
+      // adapter separately from its JVM JAR. Visit each selected variant once,
+      // while still emitting each component and its test fixtures only once.
+      if ((s.id != root.id || tf != rootFixtures) && expanded.add([s.id, d.resolvedVariant])) queue << [s, d.resolvedVariant]
+      if (!seen.add([s.id, tf])) return
       if (s.id instanceof ModuleComponentIdentifier) {
         def repo = attempt { s.repositoryName }
         if (repo) resolvedAt.computeIfAbsent(repo, { new java.util.concurrent.ConcurrentSkipListSet() }).add(componentName(s.id))

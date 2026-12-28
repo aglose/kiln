@@ -66,13 +66,13 @@ def add_application(gradle, kiln):
     (dest / "kiln.xdl").write_text(APP_XDL)
 
 
-def dex_classes(archive):
+def dex_classes(archive, *, synthetic=None, version=b"039", required=b"Lorg/jetbrains/kotlinconf/android/MainActivity;"):
     """Read class_def descriptors independently of the D8 multidex partition."""
     classes = set()
     dex = [n for n in archive.namelist() if re.fullmatch(r"classes[0-9]*\.dex", n)]
     for name in dex:
         data = archive.read(name)
-        if data[:8] != b"dex\n039\0":
+        if data[:8] != b"dex\n" + version + b"\0":
             raise ValueError(f"Unexpected DEX format in {name}")
         # The descriptor is string_ids[type_ids[class_defs[i].class_idx]].
         def word(pos):
@@ -88,9 +88,11 @@ def dex_classes(archive):
             descriptor = data[offset:data.index(b"\0", offset)]
             if descriptor in classes:
                 raise ValueError(f"Duplicate DEX class {descriptor!r}")
+            if synthetic is not None and word(pos + 4) & 0x1000:  # ACC_SYNTHETIC
+                synthetic.add(descriptor)
             classes.add(descriptor)
-    if b"Lorg/jetbrains/kotlinconf/android/MainActivity;" not in classes:
-        raise ValueError("Missing KotlinConf launcher")
+    if required not in classes:
+        raise ValueError(f"Missing DEX class {required!r}")
     return len(dex), classes
 
 

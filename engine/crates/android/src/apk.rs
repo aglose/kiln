@@ -232,7 +232,9 @@ const JAVA_RESOURCE: u8 = 1;
 // AGP keeps Java resources deflated in release APKs even when the deflate
 // header costs more than it saves (notably the AndroidX version files).
 fn deflate_java(e: &Entry, level: u32) -> bool {
-    !e.stored && level == RELEASE_LEVEL && matches!(e.source, Source::Zip(..)) && rank(&e.name).0 == JAVA_RESOURCE
+    // AndroidX version markers stay deflated in debug APKs too.
+    let version = e.name.starts_with("META-INF/") && e.name.ends_with(".version");
+    !e.stored && (level == RELEASE_LEVEL || version) && matches!(e.source, Source::Zip(..)) && rank(&e.name).0 == JAVA_RESOURCE
 }
 
 /// What changes rarely comes first.
@@ -755,7 +757,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ks = dir.join("debug.keystore");
         let signer = crate::sign::debug_signer(&ks).unwrap();
+        let jar = dir.join("library.jar");
+        let marker = "META-INF/androidx.sample.version";
+        std::fs::write(&jar, crate::zip::stored(&[(marker.into(), b"1.0.0".to_vec())]).unwrap()).unwrap();
+        let source = Source::Zip(Arc::new(Archive::open(&jar).unwrap()), 0);
         let common = vec![
+            Entry { name: marker.into(), source, stored: false },
             Entry { name: "AndroidManifest.xml".into(), source: Source::Bytes(b"<manifest/>".to_vec()), stored: false },
             Entry { name: "resources.arsc".into(), source: Source::Bytes(b"arsc-data".to_vec()), stored: true },
             Entry { name: "classes.dex".into(), source: Source::Bytes(b"dex-payload".repeat(200)), stored: false },
@@ -781,6 +788,7 @@ mod tests {
             let z = Archive::open(path).unwrap();
             let libs: Vec<&str> = z.entries.iter().filter(|e| e.name.starts_with("lib/")).map(|e| e.name.as_str()).collect();
             assert_eq!(libs, expected_libs);
+            assert_eq!(z.entries.iter().find(|e| e.name == marker).unwrap().method, DEFLATED);
             for e in &z.entries {
                 if e.name.starts_with("lib/") && e.name.ends_with(".so") {
                     assert_eq!(z.data_offset(e).unwrap() % 16384, 0, "{} not 16KB aligned", e.name);

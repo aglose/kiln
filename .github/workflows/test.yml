@@ -111,6 +111,7 @@ jobs:
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.2'
           python3 -u engine/tests/kmp.py
           python3 -u engine/tests/kmp_hierarchy.py
+          python3 -u engine/tests/android_only.py
       - name: Verify KMP Room 3 schema and clean Android and JVM artifacts
         run: python3 -u engine/tests/kmp_ksp.py
 

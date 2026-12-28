@@ -1,7 +1,8 @@
 """Private Android readiness gate. Only use on a trusted HomeSafe checkout.
 
 Run python3 engine/tests/homesafe.py SOURCE with the engine kiln in PATH,
-JAVA_HOME, ANDROID_HOME and SDK Build Tools 36.0.0. Checks committed HEAD.
+JAVA_HOME, ANDROID_HOME and SDK Build Tools 36.0.0. Checks committed HEAD
+using --android-only for Kiln import and offline model verification.
 Optionally supply --services PATH for a local google-services.json. No release
 credentials are needed. --import-only also permits --variant release.
 Only the debug gate builds APKs. It checks structural parity, not runtime behavior.
@@ -21,58 +22,170 @@ from zipfile import ZipFile
 from duckduckgo_release import xml_without_lines
 from kotlinconf_android import dex_classes
 
+SYNTHETIC_DEX = re.compile(rb".+\$\$ExternalSynthetic[A-Za-z]+\d+;")
+
 
 class Blocked(Exception):
     """Only fixed messages and counts may reach the CI log."""
 
 
 def run(root, env, args, stage):
-    result = subprocess.run(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        result = subprocess.run(args, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise Blocked(f"{stage}: executable not found") from None
     if result.returncode:
-        raise Blocked(stage)
+        raise Blocked(f"{stage} (exit={result.returncode})")
     return result.stdout
 
 
 def checkout(source, dest, env, services):
+    if not source.is_dir():
+        raise Blocked("source checkout not found")
     # A local clone excludes ignored credentials, uncommitted edits and outputs.
     run(source, env, ["git", "clone", "--quiet", "--local", "--shared", "--", str(source), str(dest)], "clone")
-    if any((dest / name).exists() for name in ("kiln.lock", "kiln.xdl", ".kiln", "local.credentials.properties",
-                                              "keystore.properties", "local.properties")):
+    if (any((dest / name).exists() for name in ("kiln.lock", "kiln.xdl", ".kiln", "local.credentials.properties",
+                                                "keystore.properties", "local.properties"))
+            or any(dest.rglob("kiln.xdl"))):
         raise Blocked("expected a fresh Gradle checkout")
-    if services:
-        with (dest / "androidApp/google-services.json").open("xb") as out:
+    if services is not None:
+        if not services.is_file():
+            raise Blocked("missing services file")
+        target = dest / "androidApp/google-services.json"
+        if not target.parent.is_dir():
+            raise Blocked("missing androidApp directory")
+        if target.exists():
+            raise Blocked("services file already tracked in checkout")
+        with target.open("xb") as out:
             out.write(services.read_bytes())
 
 
+def classify_message(message):
+    for needle, label in (
+        ("unknown option", "cli"),
+        ("outside the Android import", "android-scope"),
+        ("no Android targets", "android-scope"),
+        ("Android import needs", "android-scope"),
+        ("check scope differs", "android-scope"),
+        ("devCompileOnly", "hot-reload"),
+        ("Compose", "compose"),
+        ("Room", "room"),
+        ("Metro", "metro"),
+        ("KMP", "multiplatform"),
+        ("KSP", "processor"),
+        ("kapt", "processor"),
+        ("processor", "processor"),
+        ("Kiln cannot verify Gradle's", "gradle-task"),
+        ("source or generated directory", "sources"),
+        ("source set", "sources"),
+        ("signing", "signing"),
+        ("keystore", "signing"),
+        ("plugin", "plugin"),
+        ("class path", "classpath"),
+        ("kiln.lock", "lock"),
+        ("KILN_STRICT_IMPORT", "strict-import"),
+        ("Gradle failed", "gradle"),
+        ("repository", "repository"),
+        ("dependency", "dependency"),
+        ("variant", "variant"),
+    ):
+        if needle in message:
+            return label
+    return "other"
+
+
+def classify_step(step):
+    lower = step.lower()
+    for needle, label in (
+        ("ksp", "ksp"),
+        ("compose", "compose"),
+        ("manifest", "manifest"),
+        ("aapt", "resources"),
+        ("resource", "resources"),
+        ("kotlin", "kotlin"),
+        ("javac", "java"),
+        ("java", "java"),
+        ("d8", "dex"),
+        ("dex", "dex"),
+        ("r8", "r8"),
+        ("package", "package"),
+        ("apk", "package"),
+        ("sign", "sign"),
+    ):
+        if needle in lower:
+            return label
+    return "other"
+
+
 def kiln(root, env, stage, variant, *args):
-    result = subprocess.run(["kiln", stage, *args, "--variant", variant, "--json"], cwd=root,
-                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        result = subprocess.run(["kiln", stage, *args, "--variant", variant, "--json"], cwd=root,
+                                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise Blocked(f"{stage}: executable not found") from None
     try:
         report = json.loads(result.stdout)
     except ValueError:
-        raise Blocked(f"{stage}: no valid JSON report") from None
-    if result.returncode or report.get("ok") is not True or report.get("gaps") or report.get("order"):
+        raise Blocked(f"{stage}: no valid JSON report (exit={result.returncode})") from None
+    if not isinstance(report, dict):
+        raise Blocked(f"{stage}: no valid JSON report (exit={result.returncode})")
+    gaps = report.get("gaps")
+    order = report.get("order")
+    if result.returncode or report.get("ok") is not True or gaps or order:
         counts = Counter()
-        for item in report.get("errors", []):
-            message = item["message"]
-            if message.startswith(("Kiln would build", "Say it in", "Kiln differs from")):
+        failed_steps = Counter()
+        for item in report.get("errors") or ():
+            message = item.get("message", "") if isinstance(item, dict) else ""
+            if message.startswith(("Kiln would build", "Say it in", "Kiln differs from",
+                                   "Android-only import differs from")):
                 continue
-            for needle, label in (("devCompileOnly", "hot-reload"), ("Compose", "compose"),
-                                  ("KMP", "multiplatform"), ("KSP", "processor"),
-                                  ("plugin", "plugin"), ("class path", "classpath"),
-                                  ("Gradle failed", "gradle")):
-                if needle in message:
-                    counts[label] += 1
-                    break
-            else:
-                counts["other"] += 1
-        raise Blocked(f"{stage}: gaps={len(report.get('gaps', []))} order={len(report.get('order', []))} "
-                      f"errors={dict(counts)}")
-    if stage in ("import", "check") and (report.get("variant") != variant or report.get("gaps") != []
-                                        or report.get("order") != []):
+            counts[classify_message(message)] += 1
+        for item in report.get("failed") or ():
+            if not isinstance(item, dict):
+                failed_steps["other"] += 1
+                continue
+            failed_steps[classify_step(str(item.get("step", "")))] += 1
+            for err in item.get("errors") or ():
+                message = err.get("message", "") if isinstance(err, dict) else ""
+                counts[classify_message(message)] += 1
+        if not counts and isinstance(gaps, list):
+            for gap in gaps:
+                counts[classify_message(str(gap))] += 1
+        gap_count = len(gaps) if isinstance(gaps, list) else 0
+        order_count = len(order) if isinstance(order, list) else 0
+        detail = f"{stage}: gaps={gap_count} order={order_count} errors={dict(counts)}"
+        if failed_steps:
+            detail += f" failed={dict(failed_steps)}"
+        raise Blocked(detail)
+    if stage in ("import", "check") and (report.get("variant") != variant or gaps != [] or order != []):
         raise Blocked(f"{stage}: incomplete comparison")
     return report
+
+
+def normalize_resources(data):
+    lines = data.splitlines()
+    # Enum/flag symbols are emitted from a map. Keep IDs, values and duplicates,
+    # and never reorder arrays, styles, configurations or other resource data.
+    for i, line in enumerate(lines):
+        if re.match(rb"^      \([^)]*\) \(attr\) ", line):
+            end = i + 1
+            while end < len(lines) and lines[end].startswith(b"        "):
+                end += 1
+            lines[i + 1:end] = sorted(lines[i + 1:end])
+    return b"\n".join(lines)
+
+
+def entry_bucket(name):
+    if name.startswith("res/"):
+        return "res"
+    if name.startswith("assets/"):
+        return "assets"
+    if name.startswith("lib/"):
+        return "lib"
+    if name.startswith("META-INF/"):
+        return "META-INF"
+    return "other"
 
 
 def inventory(archive, activity):
@@ -80,71 +193,157 @@ def inventory(archive, activity):
     if len(names) != len(set(names)) or "classes.dex" not in names:
         raise Blocked("duplicate APK entries or missing DEX")
     with archive.open("classes.dex") as stream:
-        version = stream.read(8)[4:7]
-    _, classes = dex_classes(archive, version=version, required=activity)
+        header = stream.read(8)
+    if len(header) != 8 or not header.startswith(b"dex\n") or header[7:8] != b"\0":
+        raise Blocked("invalid DEX header")
+    version = header[4:7]
+    try:
+        synthetic = set()
+        _, classes = dex_classes(archive, version=version, required=activity, synthetic=synthetic)
+    except ValueError as e:
+        text = str(e)
+        if text.startswith("Missing DEX class"):
+            raise Blocked("missing launcher activity in DEX") from None
+        if text.startswith("Duplicate DEX class"):
+            raise Blocked("duplicate class in DEX") from None
+        raise Blocked("invalid DEX inventory") from None
     entries = {n: archive.getinfo(n).compress_type for n in names
                if not re.fullmatch(r"classes[0-9]*\.dex|META-INF/[^/]+\.(?:SF|RSA|DSA|EC)", n)}
-    return entries, classes
+    return version, entries, classes - {c for c in synthetic if SYNTHETIC_DEX.fullmatch(c)}
 
 
 def compare(reference, candidate, env):
-    tools = Path(env["ANDROID_HOME"]) / "build-tools/36.0.0"
+    sdk = env.get("ANDROID_HOME") or env.get("ANDROID_SDK_ROOT")
+    if not sdk:
+        raise Blocked("ANDROID_HOME is not set")
+    tools = Path(sdk) / "build-tools/36.0.0"
+
+    def tool(apk, *args):
+        return run(apk.parent, env, [tools / args[0], *args[1:]], args[0])
+
+    def xml_tree(apk, name):
+        tree = tool(apk, "aapt2", "dump", "xmltree", apk, "--file", name)
+        if not re.search(rb"^ *E: ", tree, re.M):
+            raise Blocked("incomplete APK inspection")
+        return re.sub(rb"^( *[NE]: .*) \(line=\d+\)$", rb"\1", tree, flags=re.M)
 
     def inspect(apk):
-        def tool(*args):
-            return run(apk.parent, env, [tools / args[0], *args[1:]], args[0])
-        tool("zipalign", "-c", "-P", "16", "4", apk)
-        certs = tool("apksigner", "verify", "--print-certs", apk)
+        tool(apk, "zipalign", "-c", "-P", "16", "4", apk)
+        certs = tool(apk, "apksigner", "verify", "--print-certs", apk)
         signers = re.findall(rb"^Signer #\d+ certificate SHA-256 digest: ([a-f0-9]{64})$", certs, re.M)
-        badging = tool("aapt2", "dump", "badging", apk)
-        package = re.search(rb"^package: name='([\w.]+)\.debug'", badging)
-        if not package or not signers:
-            raise Blocked("missing debug identity")
-        manifest = tool("aapt2", "dump", "xmltree", apk, "--file", "AndroidManifest.xml")
-        manifest = re.sub(rb"^( *[NE]: .*) \(line=\d+\)$", rb"\1", manifest, flags=re.M)
-        resources = tool("aapt2", "dump", "resources", apk)
+        badging = tool(apk, "aapt2", "dump", "badging", apk)
+        package = re.search(rb"^package: name='([\w.]+)\.debug'", badging, re.M)
+        if not package:
+            raise Blocked("missing debug package identity")
+        if not signers:
+            raise Blocked("missing APK signer")
+        launcher_match = re.search(rb"^launchable-activity: name='([\w.$]+)'", badging, re.M)
+        launcher = launcher_match[1] if launcher_match else None
+        if launcher and launcher.startswith(b"."):
+            launcher = package[1] + b".debug" + launcher
+        manifest = xml_tree(apk, "AndroidManifest.xml")
+        resources = normalize_resources(tool(apk, "aapt2", "dump", "resources", apk))
         if b"E: manifest" not in manifest or b"resource 0x" not in resources:
             raise Blocked("incomplete APK inspection")
-        return package[1], signers, manifest, resources
+        return package[1], launcher, signers, manifest, resources
 
-    identity = inspect(reference)
-    if identity != inspect(candidate):
-        raise Blocked("package, signer, manifest or resources differ")
-    activity = b"L" + identity[0].replace(b".", b"/") + b"/MainActivity;"
+    ref_id = inspect(reference)
+    cand_id = inspect(candidate)
+    diffs = [label for label, a, b in zip(("package", "launcher", "signer", "manifest", "resources"), ref_id, cand_id)
+             if a != b]
+    if diffs:
+        verb = "differs" if len(diffs) == 1 and diffs[0] != "resources" else "differ"
+        raise Blocked(f"APK {', '.join(diffs)} {verb}")
+    launcher = ref_id[1]
+    activity = (b"L" + launcher.replace(b".", b"/") + b";"
+                if launcher else b"L" + ref_id[0].replace(b".", b"/") + b"/MainActivity;")
     with ZipFile(reference) as left, ZipFile(candidate) as right:
-        entries, classes = inventory(left, activity)
-        if (entries, classes) != inventory(right, activity):
-            raise Blocked("APK entry inventory, compression or DEX classes differ")
-        for name in entries:
+        left_version, left_entries, left_classes = inventory(left, activity)
+        right_version, right_entries, right_classes = inventory(right, activity)
+        if left_version != right_version:
+            raise Blocked("DEX version differs")
+        only_left = left_entries.keys() - right_entries.keys()
+        only_right = right_entries.keys() - left_entries.keys()
+        if only_left or only_right:
+            raise Blocked(
+                f"APK entry inventory differs (only_gradle={dict(Counter(entry_bucket(n) for n in only_left))} "
+                f"only_kiln={dict(Counter(entry_bucket(n) for n in only_right))})"
+            )
+        comp_diffs = [n for n in left_entries if left_entries[n] != right_entries[n]]
+        if comp_diffs:
+            raise Blocked(
+                f"APK entry compression differs ({dict(Counter(entry_bucket(n) for n in comp_diffs))})"
+            )
+        unexpected_left = left_classes - right_classes
+        unexpected_right = right_classes - left_classes
+        if unexpected_left or unexpected_right:
+            raise Blocked(f"DEX classes differ (only_gradle={len(unexpected_left)} only_kiln={len(unexpected_right)})")
+        payload_diffs = Counter()
+        for name in left_entries:
             if name in ("resources.arsc", "AndroidManifest.xml", "META-INF/MANIFEST.MF"):
                 continue
             a, b = left.read(name), right.read(name)
             if a == b:
                 continue
-            if name.startswith("res/") and xml_without_lines(a) is not None and xml_without_lines(a) == xml_without_lines(b):
-                continue
-            raise Blocked("APK payload differs")
+            if name.startswith("res/"):
+                norm_a = xml_without_lines(a)
+                if norm_a is not None and norm_a == xml_without_lines(b):
+                    continue
+                if a.startswith(b"\x03\x00\x08\x00") and b.startswith(b"\x03\x00\x08\x00"):
+                    if xml_tree(reference, name) == xml_tree(candidate, name):
+                        continue
+            payload_diffs[entry_bucket(name)] += 1
+        if payload_diffs:
+            raise Blocked(f"APK payload differs ({dict(payload_diffs)})")
 
 
 def gate(source, work, variant, services, import_only):
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "LANG", "TMPDIR") if k in os.environ}
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR")
+           if k in os.environ}
+    if "ANDROID_HOME" not in env and "ANDROID_SDK_ROOT" in env:
+        env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"]
+    if "JAVA_HOME" in env:
+        java_bin = str(Path(env["JAVA_HOME"]) / "bin")
+        path_entries = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
+        if path_entries[:1] != [java_bin]:
+            env["PATH"] = os.pathsep.join([java_bin, *path_entries]) if path_entries else java_bin
+    android_home = work / "android-home"
+    android_home.mkdir(parents=True, exist_ok=True)
     env.update(KILN_STRICT_IMPORT="1", KILN_STORE=str(work / "store"), KILN_CACHE="off",
-               GRADLE_USER_HOME=str(work / "gradle-home"), GRADLE_OPTS="-Dorg.gradle.daemon=false")
+               ANDROID_USER_HOME=str(android_home), GRADLE_USER_HOME=str(work / "gradle-home"),
+               GRADLE_OPTS="-Dorg.gradle.daemon=false")
     project, reference = work / "project", work / "reference"
     checkout(source, project, env, services)
     if not import_only:
         shutil.copytree(project, reference, symlinks=True)
-    kiln(project, env, "import", variant)
-    kiln(project, env, "check", variant, "--offline", "--model", ".kiln/gradle.json")
+    kiln(project, env, "import", variant, "--android-only")
+    lock_file = project / "kiln.lock"
+    if (not (project / "kiln.xdl").is_file() or not lock_file.is_file()
+            or not (project / ".kiln/gradle.json").is_file() or (project / ".kiln/import-pending").exists()):
+        raise Blocked("import: missing generated files or pending import marker")
+    lock_bytes = lock_file.read_bytes()
+    if b"[import scope]\nandroid\n" not in lock_bytes:
+        raise Blocked("import: missing android-only scope in kiln.lock")
+    kiln(project, env, "check", variant, "--android-only", "--offline", "--model", ".kiln/gradle.json")
+    if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
+        raise Blocked("check: kiln.lock changed")
     if import_only:
         return
-    run(reference, env, ["./gradlew", "--no-scan", ":androidApp:assembleDebug"], "Gradle assembly")
-    apks = list((reference / "androidApp/build/outputs/apk/debug").glob("*.apk"))
+    run(reference, env, ["./gradlew", "--no-daemon", "--no-scan", ":androidApp:assembleDebug"], "Gradle assembly")
+    apks = sorted((reference / "androidApp/build/outputs/apk/debug").glob("*.apk"))
     if len(apks) != 1:
-        raise Blocked("expected one Gradle debug APK")
+        raise Blocked(f"expected one Gradle debug APK (found {len(apks)})")
     report = kiln(project, env, "build", variant, ":androidApp", "--once", "--locked")
-    apk = (project / report["apk"]).resolve(strict=True)
-    if not report["signed"] or not apk.is_relative_to(project.resolve()):
+    if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
+        raise Blocked("build: kiln.lock changed")
+    apk_rel = report.get("apk")
+    if report.get("signed") is not True or not isinstance(apk_rel, str):
+        raise Blocked("invalid Kiln APK output")
+    try:
+        apk = (project / apk_rel).resolve(strict=True)
+    except OSError:
+        raise Blocked("invalid Kiln APK output") from None
+    if not apk.is_file() or not apk.is_relative_to(project.resolve()):
         raise Blocked("invalid Kiln APK output")
     compare(apks[0], apk, env)
 
@@ -158,14 +357,16 @@ def main():
     args = parser.parse_args()
     if args.variant != "debug" and not args.import_only:
         parser.error("release requires --import-only")
+    services = args.services.resolve() if args.services else None
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            gate(args.source.resolve(), Path(tmp).resolve(), args.variant, args.services, args.import_only)
+            gate(args.source.resolve(), Path(tmp).resolve(), args.variant, services, args.import_only)
     except Blocked as e:
         sys.exit(f"Blocked: {e}")
     except Exception as e:
         sys.exit(f"Readiness check failed ({type(e).__name__})")
-    print("Strict import passed" if args.import_only else "Strict import and structural debug APK comparison passed")
+    print("Strict Android-only import passed" if args.import_only
+          else "Strict Android-only import and structural debug APK comparison passed")
 
 
 if __name__ == "__main__":
