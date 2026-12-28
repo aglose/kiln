@@ -4,16 +4,22 @@ Qualifies a Kiln-built release Android App Bundle (.aab) against a Gradle
 reference release AAB using fail-closed static checks:
 - Release identity (package, versionCode, versionName, SDK levels, non-debug
   package and manifest, launchable activities, normalized manifest XML,
-  resources.pb package IDs, and BundleConfig.pb semantics).
+  resources.pb package IDs and normalized resource tables, and BundleConfig.pb
+  semantics).
 - JAR signing verification via jarsigner, complete MANIFEST.MF strong-digest
   coverage, leaf signing certificate SHA-256 pinning via keytool against an
   explicit expected fingerprint, and rejection of Android debug certificates.
-- Release payload, DEX header/version integrity, native.pb/assets.pb
-  consistency, ABI inventory, and byte-for-byte native .so parity.
-- R8 shrinking/obfuscation evidence: embedded r8.json, embedded proguard.map
-  (including Compose stack trace entries and class-set parity), and external
-  R8 report directories (binding mapping.txt to proguard.map, normalized
-  configuration.txt rules, and seeds.txt when present).
+- Release payload, ZIP compression parity, DEX header/version/class integrity
+  (including manifest component survival), deobfuscated META-INF/services
+  parity, baseline profile DEX binding, dependencies.pb digest-bearing library
+  parity, native.pb/assets.pb consistency, ABI inventory, and byte-for-byte
+  native .so parity.
+- R8 shrinking/obfuscation evidence: embedded r8.json (including optimization,
+  resource shrinking, startup/DEX layout optimization, and DEX checksum
+  binding), embedded proguard.map (including Compose stack trace entries, kept
+  unobfuscated classes, and full class-set parity with redacted breakdown), and
+  external R8 report directories (binding mapping.txt to proguard.map,
+  normalized configuration.txt rules, and seeds.txt when present).
 
 Failure messages report only fixed labels, standard ABI names, and counts so
 private paths, package names, class names, and credentials never reach logs.
@@ -41,6 +47,7 @@ import struct
 import sys
 import tempfile
 from zipfile import BadZipFile, ZipFile
+import zlib
 
 from homesafe import Blocked, checkout, kiln, run
 
@@ -53,6 +60,7 @@ HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 COLON_HEX64_RE = re.compile(r"^[0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}$")
 MODULE_DEX_RE = re.compile(r"^([^/]+)/dex/classes(?:[2-9]|[1-9][0-9]+)?\.dex$")
 MODULE_LIB_RE = re.compile(r"^([^/]+)/lib/([^/]+)/[^/]+\.so$")
+MODULE_SERVICE_RE = re.compile(r"^([^/]+)/root/META-INF/services/([^/]+)$")
 SIG_SF_RE = re.compile(r"^META-INF/([^/]+)\.SF$", re.IGNORECASE)
 SIG_BLOCK_RE = re.compile(r"^META-INF/([^/]+)\.(?:RSA|DSA|EC)$", re.IGNORECASE)
 DEBUG_CERT_RE = re.compile(r"\bCN\s*=\s*[^,\n]*?\bDebug\b", re.IGNORECASE)
@@ -60,6 +68,14 @@ SHA256_LINE_RE = re.compile(
     r"^\s*SHA-?256\s*:\s*([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}|[0-9a-fA-F]{64})\s*$",
     re.MULTILINE,
 )
+
+FRAMEWORK_COMPONENT_PREFIXES = ("android.", "com.android.internal.")
+STANDARD_RESOURCE_TYPES = frozenset({
+    "anim", "animator", "array", "attr", "^attr-private", "bool", "color",
+    "dimen", "drawable", "font", "fraction", "id", "integer", "interpolator",
+    "layout", "menu", "mipmap", "navigation", "plurals", "raw", "string",
+    "style", "styleable", "transition", "xml",
+})
 
 ABI_ENUM_TO_NAME = {
     1: "armeabi",
@@ -79,6 +95,7 @@ PROGUARD_MAP_ENTRY = "BUNDLE-METADATA/com.android.tools.build.obfuscation/progua
 PROFILE_ENTRY = "BUNDLE-METADATA/com.android.tools.build.profiles/baseline.prof"
 PROFILE_META_ENTRY = "BUNDLE-METADATA/com.android.tools.build.profiles/baseline.profm"
 APP_METADATA_ENTRY = "BUNDLE-METADATA/com.android.tools.build.gradle/app-metadata.properties"
+DEPENDENCIES_ENTRY = "BUNDLE-METADATA/com.android.tools.build.libraries/dependencies.pb"
 DEBUG_SYMBOLS_PREFIX = "BUNDLE-METADATA/com.android.tools.build.debugsymbols/"
 
 # Only match actionable JDK jarsigner warnings/errors (never loose words that
@@ -429,6 +446,35 @@ def parse_manifest_identity(data):
         raise Blocked("release manifest has android:testOnly=true")
 
     launchers = set()
+    components = {
+        "application": set(),
+        "activity": set(),
+        "service": set(),
+        "receiver": set(),
+        "provider": set(),
+        "activity_alias_target": set(),
+    }
+    app_name = _attr_str(app_attrs, ANDROID_NS, "name")
+    if app_name:
+        resolved = _resolve_component(package, app_name)
+        if not resolved.startswith(FRAMEWORK_COMPONENT_PREFIXES):
+            components["application"].add(resolved)
+
+    for tag in ("activity", "service", "receiver", "provider"):
+        for comp in _child_elements(app, tag):
+            comp_name = _attr_str(_attr_map(comp), ANDROID_NS, "name")
+            if comp_name:
+                resolved = _resolve_component(package, comp_name)
+                if not resolved.startswith(FRAMEWORK_COMPONENT_PREFIXES):
+                    components[tag].add(resolved)
+
+    for comp in _child_elements(app, "activity-alias"):
+        target_name = _attr_str(_attr_map(comp), ANDROID_NS, "targetActivity")
+        if target_name:
+            resolved = _resolve_component(package, target_name)
+            if not resolved.startswith(FRAMEWORK_COMPONENT_PREFIXES):
+                components["activity_alias_target"].add(resolved)
+
     for tag in ("activity", "activity-alias"):
         for comp in _child_elements(app, tag):
             comp_name = _attr_str(_attr_map(comp), ANDROID_NS, "name")
@@ -449,16 +495,117 @@ def parse_manifest_identity(data):
         "min_sdk": min_sdk,
         "target_sdk": target_sdk,
         "launchers": tuple(sorted(launchers)),
+        "components": {tag: tuple(sorted(names)) for tag, names in components.items()},
         "tree": root,
     }
 
 
-def parse_resources_package_ids(data):
-    packages = {}
+def _norm_res_ref(data):
+    # Strip aapt2 compile-time Reference fields 6 (type_flags) and 7 (allow_raw).
+    return tuple((f, w, v) for f, w, v in _proto_fields(data) if f not in (6, 7))
+
+
+def _norm_res_item(data):
+    out = []
+    for f, w, v in _proto_fields(data):
+        if f == 1 and w == 2:
+            out.append((f, w, _norm_res_ref(v)))
+        else:
+            out.append((f, w, v))
+    return tuple(out)
+
+
+def _norm_res_compound_entry(data, ref_fields, item_fields):
+    out = []
+    for f, w, v in _proto_fields(data):
+        if f in (1, 2):  # Source, comment
+            continue
+        if f in ref_fields and w == 2:
+            out.append((f, w, _norm_res_ref(v)))
+        elif f in item_fields and w == 2:
+            out.append((f, w, _norm_res_item(v)))
+        else:
+            out.append((f, w, v))
+    return tuple(out)
+
+
+def _norm_res_compound(data):
+    out = []
+    for f, w, v in _proto_fields(data):
+        if w != 2:
+            out.append((f, w, v))
+            continue
+        if f == 1:  # Attribute: 4=repeated Symbol (emitted in map order by aapt2)
+            a_fields, syms = [], []
+            for af, aw, av in _proto_fields(v):
+                if af == 4 and aw == 2:
+                    syms.append(_norm_res_compound_entry(av, {3}, set()))
+                else:
+                    a_fields.append((af, aw, av))
+            syms.sort()
+            out.append((f, w, (tuple(a_fields), tuple(syms))))
+        elif f == 2:  # Style: 1=parent(Ref), 2=parent_source, 3=repeated Entry
+            s_fields = []
+            for sf, sw, sv in _proto_fields(v):
+                if sf == 2:
+                    continue
+                if sf == 1 and sw == 2:
+                    s_fields.append((sf, sw, _norm_res_ref(sv)))
+                elif sf == 3 and sw == 2:
+                    s_fields.append((sf, sw, _norm_res_compound_entry(sv, {3}, {4})))
+                else:
+                    s_fields.append((sf, sw, sv))
+            out.append((f, w, tuple(s_fields)))
+        elif f == 3:  # Styleable: 1=repeated Entry (3=attr Ref)
+            items = [
+                (sf, sw, _norm_res_compound_entry(sv, {3}, set())) if sf == 1 and sw == 2 else (sf, sw, sv)
+                for sf, sw, sv in _proto_fields(v)
+            ]
+            out.append((f, w, tuple(items)))
+        elif f == 4:  # Array: 1=repeated Element (3=item Item)
+            items = [
+                (sf, sw, _norm_res_compound_entry(sv, set(), {3})) if sf == 1 and sw == 2 else (sf, sw, sv)
+                for sf, sw, sv in _proto_fields(v)
+            ]
+            out.append((f, w, tuple(items)))
+        elif f == 5:  # Plural: 1=repeated Entry (4=item Item)
+            items = [
+                (sf, sw, _norm_res_compound_entry(sv, set(), {4})) if sf == 1 and sw == 2 else (sf, sw, sv)
+                for sf, sw, sv in _proto_fields(v)
+            ]
+            out.append((f, w, tuple(items)))
+        else:
+            out.append((f, w, v))
+    return tuple(out)
+
+
+def _norm_res_value(data):
+    out = []
+    for f, w, v in _proto_fields(data):
+        if f in (1, 2):  # Source, comment
+            continue
+        if f == 4 and w == 2:
+            out.append((f, w, _norm_res_item(v)))
+        elif f == 5 and w == 2:
+            out.append((f, w, _norm_res_compound(v)))
+        else:
+            out.append((f, w, v))
+    return tuple(out)
+
+
+def _norm_res_strip_source_comment(data, skip=(1, 2)):
+    return tuple((f, w, v) for f, w, v in _proto_fields(data) if f not in skip)
+
+
+def parse_resources_table(data):
+    """Parse aapt.pb.ResourceTable into (package_ids, normalized_table)."""
+    package_ids = {}
+    table = {}
     for field_num, wire_type, val in _proto_fields(data):
         if field_num != 2 or wire_type != 2:
             continue
         pkg_id = pkg_name = None
+        types = {}
         for p_num, p_wire, p_val in _proto_fields(val):
             if p_num == 1 and p_wire == 2:
                 for id_num, id_wire, id_val in _proto_fields(p_val):
@@ -466,14 +613,103 @@ def parse_resources_package_ids(data):
                         pkg_id = int(id_val)
             elif p_num == 2 and p_wire == 2:
                 pkg_name = _decode_utf8(p_val)
+            elif p_num == 3 and p_wire == 2:
+                type_id = type_name = None
+                entries = {}
+                for t_num, t_wire, t_val in _proto_fields(p_val):
+                    if t_num == 1 and t_wire == 2:
+                        for tid_num, tid_wire, tid_val in _proto_fields(t_val):
+                            if tid_num == 1 and tid_wire == 0:
+                                type_id = int(tid_val)
+                    elif t_num == 2 and t_wire == 2:
+                        type_name = _decode_utf8(t_val)
+                    elif t_num == 3 and t_wire == 2:
+                        entry_id = 0
+                        entry_name = ""
+                        visibility = None
+                        config_values = []
+                        extras = []
+                        for e_num, e_wire, e_val in _proto_fields(t_val):
+                            if e_num == 1 and e_wire == 2:
+                                entry_id = 0
+                                for eid_num, eid_wire, eid_val in _proto_fields(e_val):
+                                    if eid_num == 1 and eid_wire == 0:
+                                        entry_id = int(eid_val)
+                            elif e_num == 2 and e_wire == 2:
+                                entry_name = _decode_utf8(e_val)
+                            elif e_num == 3 and e_wire == 2:
+                                visibility = _norm_res_strip_source_comment(e_val, skip=(2, 3))
+                            elif e_num in (4, 5) and e_wire == 2:
+                                extras.append((e_num, _norm_res_strip_source_comment(e_val, skip=(1, 2))))
+                            elif e_num == 6 and e_wire == 2:
+                                cv = tuple(
+                                    (c_num, c_wire, _norm_res_value(c_val)) if c_num == 2 and c_wire == 2 else (c_num, c_wire, c_val)
+                                    for c_num, c_wire, c_val in _proto_fields(e_val)
+                                )
+                                config_values.append(cv)
+                            elif e_num == 7 and e_wire == 2:
+                                extras.append((e_num, _norm_res_strip_source_comment(e_val, skip=(1,))))
+                            else:
+                                extras.append((e_num, e_wire, e_val))
+                        key = (entry_id, entry_name)
+                        if key in entries:
+                            raise Blocked("duplicate resource entry in resources.pb")
+                        entries[key] = (visibility, tuple(config_values), tuple(extras))
+                if type_id is None or not type_name:
+                    raise Blocked("malformed resources.pb type entry")
+                if type_name in types:
+                    raise Blocked("duplicate type entry in resources.pb")
+                types[type_name] = (type_id, entries)
         if pkg_name is None or pkg_id is None:
             raise Blocked("malformed resources.pb package entry")
-        if pkg_name in packages:
+        if pkg_name in package_ids:
             raise Blocked("duplicate package entry in resources.pb")
-        packages[pkg_name] = pkg_id
-    if not packages:
+        package_ids[pkg_name] = pkg_id
+        table[pkg_name] = (pkg_id, types)
+    if not package_ids:
         raise Blocked("empty resources.pb package table")
-    return packages
+    return package_ids, table
+
+
+def parse_resources_package_ids(data):
+    package_ids, _ = parse_resources_table(data)
+    return package_ids
+
+
+def parse_dependencies_pb(data, side):
+    """Parse AppDependencies protobuf into digest-bearing Maven libs and metadata-only count."""
+    digest_libs = {}
+    metadata_only = 0
+    for field_num, wire_type, val in _proto_fields(data):
+        if field_num != 1 or wire_type != 2:
+            continue
+        group = artifact = version = None
+        digest = None
+        for l_num, l_wire, l_val in _proto_fields(val):
+            if l_num == 1 and l_wire == 2:
+                for m_num, m_wire, m_val in _proto_fields(l_val):
+                    if m_num == 1 and m_wire == 2:
+                        group = _decode_utf8(m_val)
+                    elif m_num == 2 and m_wire == 2:
+                        artifact = _decode_utf8(m_val)
+                    elif m_num == 5 and m_wire == 2:
+                        version = _decode_utf8(m_val)
+            elif l_num == 2 and l_wire == 2:
+                for d_num, d_wire, d_val in _proto_fields(l_val):
+                    if d_num == 1 and d_wire == 2:
+                        if len(d_val) != 32:
+                            raise Blocked(f"invalid SHA-256 library digest in {side} dependencies.pb")
+                        digest = d_val.hex()
+        if digest is None:
+            metadata_only += 1
+            continue
+        if not group or not artifact or not version:
+            raise Blocked(f"malformed Maven library entry in {side} dependencies.pb")
+        coord = (group, artifact, version)
+        if coord in digest_libs and digest_libs[coord] != digest:
+            raise Blocked(f"conflicting library digest in {side} dependencies.pb")
+        digest_libs[coord] = digest
+    return digest_libs, metadata_only
 
 
 def parse_bundle_config(data):
@@ -702,17 +938,81 @@ def _is_signature_entry(name):
     )
 
 
-def _validate_dex_bytes(data, side):
+def _read_uleb128(data, pos, side):
+    value = 0
+    shift = 0
+    length = len(data)
+    for _ in range(5):
+        if pos >= length:
+            raise Blocked(f"corrupted DEX structure in {side} AAB")
+        byte = data[pos]
+        pos += 1
+        value |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return value, pos
+        shift += 7
+    raise Blocked(f"corrupted DEX structure in {side} AAB")
+
+
+def _parse_dex_bytes(data, side):
     if len(data) < 0x70 or not data.startswith(b"dex\n") or data[7:8] != b"\0":
         raise Blocked(f"invalid DEX header in {side} AAB")
     version = data[4:7]
     if not version.isdigit():
         raise Blocked(f"invalid DEX version in {side} AAB")
     file_size, header_size = struct.unpack_from("<II", data, 32)
-    class_defs_size, = struct.unpack_from("<I", data, 96)
+    string_ids_size, string_ids_off, type_ids_size, type_ids_off = struct.unpack_from("<IIII", data, 56)
+    method_ids_size, = struct.unpack_from("<I", data, 88)
+    class_defs_size, class_defs_off = struct.unpack_from("<II", data, 96)
     if file_size != len(data) or header_size != 0x70 or class_defs_size == 0:
         raise Blocked(f"corrupted DEX structure in {side} AAB")
-    return version.decode("ascii"), class_defs_size
+    if (
+        string_ids_off + string_ids_size * 4 > file_size
+        or type_ids_off + type_ids_size * 4 > file_size
+        or class_defs_off + class_defs_size * 32 > file_size
+    ):
+        raise Blocked(f"corrupted DEX structure in {side} AAB")
+
+    classes = set()
+    for idx in range(class_defs_size):
+        type_idx, = struct.unpack_from("<I", data, class_defs_off + idx * 32)
+        if type_idx >= type_ids_size:
+            raise Blocked(f"corrupted DEX structure in {side} AAB")
+        desc_idx, = struct.unpack_from("<I", data, type_ids_off + type_idx * 4)
+        if desc_idx >= string_ids_size:
+            raise Blocked(f"corrupted DEX structure in {side} AAB")
+        str_off, = struct.unpack_from("<I", data, string_ids_off + desc_idx * 4)
+        if str_off >= file_size:
+            raise Blocked(f"corrupted DEX structure in {side} AAB")
+        _, start = _read_uleb128(data, str_off, side)
+        end = data.find(b"\0", start)
+        if end < 0:
+            raise Blocked(f"corrupted DEX structure in {side} AAB")
+        try:
+            desc = data[start:end].decode("utf-8")
+        except UnicodeDecodeError:
+            raise Blocked(f"corrupted DEX structure in {side} AAB") from None
+        if not (desc.startswith("L") and desc.endswith(";") and len(desc) > 2):
+            raise Blocked(f"corrupted DEX structure in {side} AAB")
+        cls_name = desc[1:-1].replace("/", ".")
+        if cls_name in classes:
+            raise Blocked(f"duplicate class definition in {side} DEX")
+        classes.add(cls_name)
+
+    return {
+        "version": version.decode("ascii"),
+        "class_defs_size": class_defs_size,
+        "method_ids_size": method_ids_size,
+        "size": file_size,
+        "crc32": zlib.crc32(data) & 0xFFFFFFFF,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "classes": frozenset(classes),
+    }
+
+
+def _validate_dex_bytes(data, side):
+    parsed = _parse_dex_bytes(data, side)
+    return parsed["version"], parsed["class_defs_size"]
 
 
 def _payload_bucket(name):
@@ -725,7 +1025,23 @@ def _payload_bucket(name):
     return "other"
 
 
-def parse_r8_json(raw, side):
+def _compression_bucket(name):
+    if name == "BundleConfig.pb" or name.startswith("BUNDLE-METADATA/"):
+        return "metadata"
+    if MODULE_DEX_RE.fullmatch(name):
+        return "dex"
+    if MODULE_SERVICE_RE.fullmatch(name):
+        return "services"
+    parts = name.split("/")
+    if len(parts) >= 2:
+        if parts[1] in ("manifest", "resources.pb", "native.pb", "assets.pb"):
+            return "pb"
+        if parts[1] in ("res", "assets", "lib", "root"):
+            return parts[1]
+    return "other"
+
+
+def parse_r8_json_details(raw, side):
     try:
         data = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -742,36 +1058,268 @@ def parse_r8_json(raw, side):
         raise Blocked(f"{side} r8.json reports debug mode enabled")
     if options.get("isShrinkingEnabled") is not True:
         raise Blocked(f"{side} r8.json does not confirm shrinking enabled")
-    return {
+
+    min_api_raw = options.get("minApiLevel")
+    min_api = str(min_api_raw) if min_api_raw is not None else None
+    keep_attrs_raw = options.get("keepAttributes")
+    if keep_attrs_raw is not None and not isinstance(keep_attrs_raw, dict):
+        raise Blocked(f"invalid keepAttributes in {side} r8.json")
+    keep_attributes = (
+        tuple(sorted((str(k), bool(v)) for k, v in keep_attrs_raw.items()))
+        if isinstance(keep_attrs_raw, dict)
+        else None
+    )
+
+    res_opt = data.get("resourceOptimization")
+    if res_opt is not None and not isinstance(res_opt, dict):
+        raise Blocked(f"invalid resourceOptimization in {side} r8.json")
+    optimized_resource_shrinking = (
+        res_opt.get("isOptimizedShrinkingEnabled") if isinstance(res_opt, dict) else None
+    )
+
+    startup_opt = data.get("startupOptimization")
+    if startup_opt is not None and not isinstance(startup_opt, dict):
+        raise Blocked(f"invalid startupOptimization in {side} r8.json")
+    dex_layout_optimization = (
+        bool(startup_opt.get("isDexLayoutOptimizationEnabled", False))
+        if isinstance(startup_opt, dict)
+        else False
+    )
+    profile_guided_optimization = (
+        bool(startup_opt.get("isProfileGuidedOptimizationEnabled", False))
+        if isinstance(startup_opt, dict)
+        else False
+    )
+
+    dex_file_fingerprints = None
+    startup_dex = False
+    if "dexFiles" in data:
+        dex_files = data["dexFiles"]
+        if not isinstance(dex_files, list) or not dex_files:
+            raise Blocked(f"invalid dexFiles in {side} r8.json")
+        dex_file_fingerprints = Counter()
+        for entry in dex_files:
+            if not isinstance(entry, dict):
+                raise Blocked(f"invalid dexFiles entry in {side} r8.json")
+            size = entry.get("sizeInBytes")
+            checksum = entry.get("checksum")
+            if (
+                isinstance(size, bool)
+                or not isinstance(size, int)
+                or size < 0x70
+                or not isinstance(checksum, str)
+                or not HEX64_RE.fullmatch(checksum)
+            ):
+                raise Blocked(f"invalid dexFiles checksum in {side} r8.json")
+            dex_file_fingerprints[(size, checksum.lower())] += 1
+            if entry.get("startup") is True:
+                startup_dex = True
+
+    meta = {
         "version": version.strip(),
-        "min_api": options.get("minApiLevel"),
+        "min_api": min_api,
         "shrinking": options.get("isShrinkingEnabled"),
         "obfuscation": options.get("isObfuscationEnabled"),
-        "optimization": options.get("isOptimizationEnabled"),
+        "optimization": options.get("isOptimizationsEnabled", options.get("isOptimizationEnabled")),
         "access_modification": options.get("isAccessModificationEnabled"),
         "proguard_compat": options.get("isProGuardCompatibilityModeEnabled"),
+        "repackage_classes": options.get("isRepackageClassesEnabled"),
+        "flatten_package_hierarchy": options.get("isFlattenPackageHierarchyEnabled"),
+        "proto_lite_optimization": options.get("isProtoLiteOptimizationEnabled"),
+        "keep_attributes": keep_attributes,
+        "optimized_resource_shrinking": optimized_resource_shrinking,
+        "dex_layout_optimization": dex_layout_optimization,
+        "profile_guided_optimization": profile_guided_optimization,
+        "startup_dex": startup_dex,
     }
+    return meta, dex_file_fingerprints
 
 
-def parse_proguard_map(raw, side):
+def parse_r8_json(raw, side):
+    meta, _ = parse_r8_json_details(raw, side)
+    return meta
+
+
+def parse_proguard_map_details(raw, side):
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise Blocked(f"invalid UTF-8 in {side} proguard.map") from None
-    classes, compose, in_compose = set(), Counter(), False
+    classes = set()
+    compose = Counter()
+    obf_to_orig = {}
+    orig_to_obf = {}
+    synth_classes = set()
+    inlined_classes = set()
+    current_orig = None
+    in_compose = False
+    seen_member = False
+
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
         if not line.startswith(" ") and " -> " in line and line.rstrip().endswith(":"):
-            original = line.split(" -> ", 1)[0].strip()
-            if original:
+            original, obfuscated = line.rstrip()[:-1].split(" -> ", 1)
+            original, obfuscated = original.strip(), obfuscated.strip()
+            if original and obfuscated:
                 classes.add(original)
+                orig_to_obf[original] = obfuscated
+                if obfuscated in obf_to_orig and obf_to_orig[obfuscated] != original:
+                    raise Blocked(f"ambiguous obfuscated class mapping in {side} proguard.map")
+                obf_to_orig[obfuscated] = original
+                if "$$ExternalSynthetic" in original:
+                    synth_classes.add(original)
+            current_orig = original or None
             in_compose = line.strip() == "ComposeStackTrace -> $$compose:"
-        elif in_compose and line.startswith(" ") and " -> " in line:
-            compose[line.strip()] += 1
+            seen_member = False
+        elif current_orig is not None:
+            if line.startswith("    #"):
+                if (
+                    not seen_member
+                    and not line.startswith("      ")
+                    and '"com.android.tools.r8.synthesized"' in line
+                ):
+                    synth_classes.add(current_orig)
+            elif line.startswith(" ") and " -> " in line:
+                seen_member = True
+                if in_compose:
+                    compose[line.strip()] += 1
+                else:
+                    left = line.split(" -> ", 1)[0].strip()
+                    if "(" in left:
+                        before_paren = left.split("(", 1)[0]
+                        if " " in before_paren:
+                            member_ref = before_paren.rsplit(" ", 1)[1]
+                            if "." in member_ref:
+                                inlined_classes.add(member_ref.rsplit(".", 1)[0])
     if not classes:
         raise Blocked(f"empty or invalid R8 proguard.map in {side} AAB")
-    return classes, compose
+    kept_classes = {
+        orig
+        for orig, obf in orig_to_obf.items()
+        if orig == obf and orig not in synth_classes and orig != "ComposeStackTrace"
+    }
+    return {
+        "classes": classes,
+        "compose": compose,
+        "obf_to_orig": obf_to_orig,
+        "orig_to_obf": orig_to_obf,
+        "synth_classes": synth_classes,
+        "kept_classes": kept_classes,
+        "inlined_classes": inlined_classes,
+    }
+
+
+def parse_proguard_map(raw, side):
+    details = parse_proguard_map_details(raw, side)
+    return details["classes"], details["compose"]
+
+
+def validate_baseline_profile(prof_bytes, profm_bytes, base_dex_meta, side):
+    if (
+        len(prof_bytes) < 8
+        or not prof_bytes.startswith(b"pro\0")
+        or not prof_bytes[4:7].isdigit()
+        or prof_bytes[7:8] != b"\0"
+    ):
+        raise Blocked(f"invalid baseline profile header in {side} AAB")
+    if (
+        len(profm_bytes) < 8
+        or not profm_bytes.startswith(b"prm\0")
+        or not profm_bytes[4:7].isdigit()
+        or profm_bytes[7:8] != b"\0"
+    ):
+        raise Blocked(f"invalid baseline profile header in {side} AAB")
+
+    if prof_bytes[4:8] == b"010\0":
+        if len(prof_bytes) < 17:
+            raise Blocked(f"corrupted baseline profile payload in {side} AAB")
+        num_dex, uncomp_size, comp_size = struct.unpack_from("<BII", prof_bytes, 8)
+        if num_dex == 0 or 17 + comp_size != len(prof_bytes):
+            raise Blocked(f"corrupted baseline profile payload in {side} AAB")
+        try:
+            body = zlib.decompress(prof_bytes[17:])
+        except zlib.error:
+            raise Blocked(f"corrupted baseline profile payload in {side} AAB") from None
+        if len(body) != uncomp_size:
+            raise Blocked(f"corrupted baseline profile payload in {side} AAB")
+        off = 0
+        prof_dex = {}
+        for _ in range(num_dex):
+            if off + 16 > len(body):
+                raise Blocked(f"corrupted baseline profile payload in {side} AAB")
+            pk_sz, _type_cnt, _hot_sz, dex_crc32, num_mids = struct.unpack_from("<HHIII", body, off)
+            off += 16
+            if off + pk_sz > len(body):
+                raise Blocked(f"corrupted baseline profile payload in {side} AAB")
+            pk = _decode_utf8(body[off:off + pk_sz])
+            off += pk_sz
+            if pk in prof_dex:
+                raise Blocked(f"duplicate DEX entry in {side} baseline profile")
+            prof_dex[pk] = (dex_crc32, num_mids)
+        expected_dex = {
+            dex_name: (info["crc32"], info["method_ids_size"])
+            for dex_name, info in base_dex_meta.items()
+        }
+        if prof_dex != expected_dex:
+            raise Blocked(f"baseline profile does not match DEX checksums in {side} AAB")
+
+    if profm_bytes[4:8] == b"002\0":
+        if len(profm_bytes) < 18:
+            raise Blocked(f"corrupted baseline profile metadata in {side} AAB")
+        num_dex, uncomp_size, comp_size = struct.unpack_from("<HII", profm_bytes, 8)
+        if num_dex != len(base_dex_meta) or 18 + comp_size != len(profm_bytes):
+            raise Blocked(f"corrupted baseline profile metadata in {side} AAB")
+        try:
+            body = zlib.decompress(profm_bytes[18:])
+        except zlib.error:
+            raise Blocked(f"corrupted baseline profile metadata in {side} AAB") from None
+        if len(body) != uncomp_size:
+            raise Blocked(f"corrupted baseline profile metadata in {side} AAB")
+
+
+def _parse_app_metadata(raw, side):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Blocked(f"invalid UTF-8 in {side} app-metadata.properties") from None
+    props = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#", "!")):
+            continue
+        if "=" not in stripped:
+            raise Blocked(f"malformed app-metadata.properties in {side} AAB")
+        key, val = stripped.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise Blocked(f"malformed app-metadata.properties in {side} AAB")
+        props[key] = val.strip()
+    if not props:
+        raise Blocked(f"empty app-metadata.properties in {side} AAB")
+    return props
+
+
+def _parse_service_loader_entry(raw_iface, raw_bytes, obf_to_orig, mod_dex_classes, side):
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Blocked(f"invalid UTF-8 in {side} service loader entry") from None
+    providers = []
+    for line in text.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        if cleaned not in mod_dex_classes:
+            raise Blocked(f"service loader provider missing from {side} DEX")
+        orig_impl = obf_to_orig.get(cleaned, cleaned)
+        impl_obf = cleaned in obf_to_orig and obf_to_orig[cleaned] != cleaned
+        providers.append((orig_impl, impl_obf))
+    if not providers:
+        raise Blocked(f"empty service loader entry in {side} AAB")
+    orig_iface = obf_to_orig.get(raw_iface, raw_iface)
+    iface_obf = raw_iface in obf_to_orig and obf_to_orig[raw_iface] != raw_iface
+    return orig_iface, (iface_obf, tuple(sorted(providers)))
 
 
 def parse_r8_configuration(path, side):
@@ -839,7 +1387,9 @@ def inspect_aab(aab, side):
             identity = parse_manifest_identity(archive.read("base/manifest/AndroidManifest.xml"))
 
             manifests = {"base": identity["tree"]}
-            resource_packages = {"base": parse_resources_package_ids(archive.read("base/resources.pb"))}
+            base_res_pkgs, base_res_table = parse_resources_table(archive.read("base/resources.pb"))
+            resource_packages = {"base": base_res_pkgs}
+            resource_tables = {"base": base_res_table}
             for mod in modules:
                 if mod == "base":
                     continue
@@ -849,23 +1399,43 @@ def inspect_aab(aab, side):
                 manifests[mod] = parse_xml_root(archive.read(m_entry))
                 r_entry = f"{mod}/resources.pb"
                 if r_entry in name_set:
-                    resource_packages[mod] = parse_resources_package_ids(archive.read(r_entry))
+                    mod_res_pkgs, mod_res_table = parse_resources_table(archive.read(r_entry))
+                    resource_packages[mod] = mod_res_pkgs
+                    resource_tables[mod] = mod_res_table
 
             dex_versions, dex_counts, dex_classes_total = set(), Counter(), 0
+            dex_classes_by_mod = {mod: set() for mod in modules}
+            base_dex_meta = {}
             for name in file_names:
                 parts = name.split("/")
                 if len(parts) >= 2 and parts[0] in modules and parts[1] == "dex":
                     m = MODULE_DEX_RE.fullmatch(name)
                     if not m:
                         raise Blocked(f"unexpected DEX entry layout in {side} AAB")
-                    ver, class_count = _validate_dex_bytes(archive.read(name), side)
-                    dex_versions.add(ver)
-                    dex_counts[m.group(1)] += 1
-                    dex_classes_total += class_count
+                    mod = m.group(1)
+                    dex_info = _parse_dex_bytes(archive.read(name), side)
+                    dex_versions.add(dex_info["version"])
+                    dex_counts[mod] += 1
+                    dex_classes_total += dex_info["class_defs_size"]
+                    overlap = dex_classes_by_mod[mod] & dex_info["classes"]
+                    if overlap:
+                        raise Blocked(f"duplicate class definition across {side} DEX files")
+                    dex_classes_by_mod[mod].update(dex_info["classes"])
+                    if mod == "base":
+                        base_dex_meta[name[len("base/dex/"):]] = dex_info
             if "base/dex/classes.dex" not in name_set or dex_counts["base"] < 1:
                 raise Blocked(f"missing base DEX in {side} AAB")
             if len(dex_versions) != 1:
                 raise Blocked(f"inconsistent DEX versions in {side} AAB")
+
+            missing_components = {}
+            base_dex_classes = dex_classes_by_mod["base"]
+            for tag, cls_names in identity["components"].items():
+                missing_count = sum(1 for cls_name in cls_names if cls_name not in base_dex_classes)
+                if missing_count:
+                    missing_components[tag] = missing_count
+            if missing_components:
+                raise Blocked(f"missing manifest component classes in {side} DEX ({missing_components})")
 
             native_hashes, abis, native_pb_by_mod, assets_pb_by_mod = {}, set(), {}, {}
             for mod in modules:
@@ -917,23 +1487,41 @@ def inspect_aab(aab, side):
                 raise Blocked(f"{side} AAB contains d8.json instead of r8.json")
             if R8_METADATA_ENTRY not in name_set:
                 raise Blocked(f"missing R8 metadata (r8.json) in {side} AAB")
-            r8_meta = parse_r8_json(archive.read(R8_METADATA_ENTRY), side)
+            r8_meta, r8_dex_fps = parse_r8_json_details(archive.read(R8_METADATA_ENTRY), side)
+            if r8_dex_fps is not None:
+                actual_dex_fps = Counter((info["size"], info["sha256"]) for info in base_dex_meta.values())
+                if r8_dex_fps != actual_dex_fps:
+                    raise Blocked(f"{side} r8.json dexFiles does not match AAB DEX payload")
 
             if PROGUARD_MAP_ENTRY not in name_set:
                 raise Blocked(f"missing R8 proguard.map in {side} AAB")
             proguard_map_bytes = archive.read(PROGUARD_MAP_ENTRY)
-            r8_classes, compose_map = parse_proguard_map(proguard_map_bytes, side)
+            pg_details = parse_proguard_map_details(proguard_map_bytes, side)
 
             has_profile = PROFILE_ENTRY in name_set
             if has_profile != (PROFILE_META_ENTRY in name_set):
                 raise Blocked(f"incomplete baseline profile metadata in {side} AAB")
             if has_profile:
-                if not archive.read(PROFILE_ENTRY).startswith(b"pro\0") or not archive.read(PROFILE_META_ENTRY).startswith(b"prm\0"):
-                    raise Blocked(f"invalid baseline profile header in {side} AAB")
+                validate_baseline_profile(
+                    archive.read(PROFILE_ENTRY),
+                    archive.read(PROFILE_META_ENTRY),
+                    base_dex_meta,
+                    side,
+                )
 
             has_app_metadata = APP_METADATA_ENTRY in name_set
-            if has_app_metadata and not archive.read(APP_METADATA_ENTRY).strip():
-                raise Blocked(f"empty app-metadata.properties in {side} AAB")
+            app_metadata = (
+                _parse_app_metadata(archive.read(APP_METADATA_ENTRY), side)
+                if has_app_metadata
+                else None
+            )
+
+            has_dependencies = DEPENDENCIES_ENTRY in name_set
+            dependencies_digest_libs, dependencies_metadata_only = (
+                parse_dependencies_pb(archive.read(DEPENDENCIES_ENTRY), side)
+                if has_dependencies
+                else ({}, 0)
+            )
 
             debug_symbols = {
                 n: hashlib.sha256(archive.read(n)).hexdigest()
@@ -942,10 +1530,32 @@ def inspect_aab(aab, side):
             }
 
             payload_entries = {}
+            services = {}
+            compress_types = {}
             for name in file_names:
+                if _is_signature_entry(name):
+                    continue
+                ctype = archive.getinfo(name).compress_type
+                svc_match = MODULE_SERVICE_RE.fullmatch(name)
+                if svc_match:
+                    mod, raw_iface = svc_match.group(1), svc_match.group(2)
+                    orig_iface, svc_val = _parse_service_loader_entry(
+                        raw_iface,
+                        archive.read(name),
+                        pg_details["obf_to_orig"],
+                        dex_classes_by_mod.get(mod, set()),
+                        side,
+                    )
+                    svc_key = (mod, orig_iface)
+                    if svc_key in services:
+                        raise Blocked(f"duplicate deobfuscated service loader entry in {side} AAB")
+                    services[svc_key] = svc_val
+                    compress_types[("service", mod, orig_iface)] = (ctype, "services")
+                    continue
+                if not MODULE_DEX_RE.fullmatch(name):
+                    compress_types[("entry", name)] = (ctype, _compression_bucket(name))
                 if (
-                    _is_signature_entry(name)
-                    or name == "BundleConfig.pb"
+                    name == "BundleConfig.pb"
                     or name.startswith("BUNDLE-METADATA/")
                     or MODULE_DEX_RE.fullmatch(name)
                 ):
@@ -962,6 +1572,7 @@ def inspect_aab(aab, side):
                 "identity": identity,
                 "manifests": manifests,
                 "resource_packages": resource_packages,
+                "resource_tables": resource_tables,
                 "dex_version": next(iter(dex_versions)),
                 "dex_files": sum(dex_counts.values()),
                 "dex_class_defs": dex_classes_total,
@@ -970,12 +1581,21 @@ def inspect_aab(aab, side):
                 "native_pb": native_pb_by_mod,
                 "assets_pb": assets_pb_by_mod,
                 "payload_entries": payload_entries,
+                "services": services,
+                "compress_types": compress_types,
                 "r8_meta": r8_meta,
                 "proguard_map_bytes": proguard_map_bytes,
-                "r8_classes": r8_classes,
-                "compose_map": compose_map,
+                "r8_classes": pg_details["classes"],
+                "r8_kept_classes": pg_details["kept_classes"],
+                "r8_synth_classes": pg_details["synth_classes"],
+                "r8_inlined_classes": pg_details["inlined_classes"],
+                "compose_map": pg_details["compose"],
                 "has_profile": has_profile,
                 "has_app_metadata": has_app_metadata,
+                "app_metadata": app_metadata,
+                "has_dependencies": has_dependencies,
+                "dependencies_digest_libs": dependencies_digest_libs,
+                "dependencies_metadata_only": dependencies_metadata_only,
                 "debug_symbols": debug_symbols,
             }
     except BadZipFile:
@@ -993,6 +1613,367 @@ def _try_parse_proto_xml(data):
         return parse_xml_root(data)
     except Blocked:
         return None
+
+
+def _diff_resource_tables(ref_tables, cand_tables):
+    """Return redacted per-resource-type diff counts across all modules."""
+    diffs = {}
+    for mod in sorted(ref_tables.keys() | cand_tables.keys()):
+        left_mod = ref_tables.get(mod, {})
+        right_mod = cand_tables.get(mod, {})
+        for pkg in sorted(left_mod.keys() | right_mod.keys()):
+            left_types = left_mod.get(pkg, (None, {}))[1]
+            right_types = right_mod.get(pkg, (None, {}))[1]
+            for type_name in sorted(left_types.keys() | right_types.keys()):
+                label = type_name if type_name in STANDARD_RESOURCE_TYPES else "other"
+                ltid, lentries = left_types.get(type_name, (None, {}))
+                rtid, rentries = right_types.get(type_name, (None, {}))
+                only_l = len(lentries.keys() - rentries.keys())
+                only_r = len(rentries.keys() - lentries.keys())
+                changed = sum(1 for k in (lentries.keys() & rentries.keys()) if lentries[k] != rentries[k])
+                if ltid != rtid or only_l or only_r or changed:
+                    prev = diffs.get(label, [0, 0, 0, False])
+                    prev[0] += only_l
+                    prev[1] += only_r
+                    prev[2] += changed
+                    prev[3] = prev[3] or (ltid != rtid)
+                    diffs[label] = prev
+    return diffs
+
+
+def _format_resource_table_diff(diffs):
+    parts = []
+    for label in sorted(diffs):
+        only_l, only_r, changed, tid_diff = diffs[label]
+        items = []
+        if tid_diff:
+            items.append("type_id")
+        if only_l:
+            items.append(f"only_gradle={only_l}")
+        if only_r:
+            items.append(f"only_kiln={only_r}")
+        if changed:
+            items.append(f"changed={changed}")
+        parts.append(f"{label}:{'/'.join(items)}")
+    return f"AAB resource table differs ({', '.join(parts)})"
+
+
+def _format_r8_class_diff(ref, cand):
+    only_ref_cls = ref["r8_classes"] - cand["r8_classes"]
+    only_cand_cls = cand["r8_classes"] - ref["r8_classes"]
+    synth_ref = len(only_ref_cls & ref["r8_synth_classes"])
+    synth_cand = len(only_cand_cls & cand["r8_synth_classes"])
+    real_ref = only_ref_cls - ref["r8_synth_classes"]
+    real_cand = only_cand_cls - cand["r8_synth_classes"]
+    merged_ref = len(real_ref & cand["r8_inlined_classes"])
+    merged_cand = len(real_cand & ref["r8_inlined_classes"])
+    unmerged_ref = len(real_ref - cand["r8_inlined_classes"])
+    unmerged_cand = len(real_cand - ref["r8_inlined_classes"])
+    return (
+        f"R8 mapping classes differ (only_gradle={len(only_ref_cls)} only_kiln={len(only_cand_cls)}; "
+        f"synth={synth_ref}/{synth_cand} merged={merged_ref}/{merged_cand} "
+        f"unmerged={unmerged_ref}/{unmerged_cand})"
+    )
+
+
+def _collect_aab_diffs(
+    ref,
+    cand,
+    *,
+    expected_package=None,
+    expected_version_code=None,
+    expected_version_name=None,
+    expected_abi_set=None,
+    include_r8_meta=True,
+    include_r8_map=True,
+):
+    findings = []
+
+    def add(category, message):
+        findings.append({"category": category, "message": message})
+
+    # Identity & manifest checks
+    id_diffs = [
+        field
+        for field in ("package", "version_code", "version_name", "min_sdk", "target_sdk", "launchers")
+        if ref["identity"][field] != cand["identity"][field]
+    ]
+    if id_diffs:
+        add("identity", f"AAB identity differs ({', '.join(id_diffs)})")
+    if expected_package is not None and ref["identity"]["package"] != expected_package:
+        add("identity", "AAB package does not match expected package")
+    if expected_version_code is not None and ref["identity"]["version_code"] != expected_version_code:
+        add("identity", "AAB versionCode does not match expected versionCode")
+    if expected_version_name is not None and ref["identity"]["version_name"] != expected_version_name:
+        add("identity", "AAB versionName does not match expected versionName")
+
+    if ref["modules"] != cand["modules"]:
+        add("modules", f"AAB module inventory differs (gradle={len(ref['modules'])} kiln={len(cand['modules'])})")
+    if ref["manifests"] != cand["manifests"]:
+        add("manifest", "AAB decoded manifest differs")
+    if ref["resource_packages"] != cand["resource_packages"]:
+        add("resources", "AAB resource package table differs")
+    else:
+        res_diffs = _diff_resource_tables(ref["resource_tables"], cand["resource_tables"])
+        if res_diffs:
+            add("resources", _format_resource_table_diff(res_diffs))
+    if ref["bundle_config"] != cand["bundle_config"]:
+        add("bundle_config", "AAB BundleConfig.pb semantics differ")
+    if ref["dex_version"] != cand["dex_version"]:
+        add("dex", "AAB DEX version differs")
+
+    # ABI & native library checks
+    if ref["abis"] != cand["abis"]:
+        add(
+            "abi",
+            f"AAB ABIs differ (only_gradle={sorted(ref['abis'] - cand['abis'])} "
+            f"only_kiln={sorted(cand['abis'] - ref['abis'])})",
+        )
+    if expected_abi_set is not None and ref["abis"] != expected_abi_set:
+        add(
+            "abi",
+            f"AAB ABIs do not match expected (missing={sorted(expected_abi_set - ref['abis'])} "
+            f"extra={sorted(ref['abis'] - expected_abi_set)})",
+        )
+    if ref["native_pb"] != cand["native_pb"]:
+        add("native", "AAB native.pb metadata differs")
+    if ref["native_hashes"].keys() != cand["native_hashes"].keys():
+        add(
+            "native",
+            f"AAB native library inventory differs ("
+            f"only_gradle={len(ref['native_hashes'].keys() - cand['native_hashes'].keys())} "
+            f"only_kiln={len(cand['native_hashes'].keys() - ref['native_hashes'].keys())})",
+        )
+    else:
+        native_diffs = sum(1 for k, v in ref["native_hashes"].items() if cand["native_hashes"][k] != v)
+        if native_diffs:
+            add("native", f"AAB native library payload differs (count={native_diffs})")
+
+    # Non-DEX release payload & metadata checks
+    if ref["assets_pb"] != cand["assets_pb"]:
+        add("assets", "AAB assets.pb metadata differs")
+
+    only_ref_svcs = ref["services"].keys() - cand["services"].keys()
+    only_cand_svcs = cand["services"].keys() - ref["services"].keys()
+    if only_ref_svcs or only_cand_svcs:
+        add(
+            "services",
+            f"AAB service loader inventory differs (only_gradle={len(only_ref_svcs)} only_kiln={len(only_cand_svcs)})",
+        )
+    else:
+        svc_diffs = sum(1 for k, v in ref["services"].items() if cand["services"][k] != v)
+        if svc_diffs:
+            add("services", f"AAB service loader entries differ (count={svc_diffs})")
+
+    only_ref_entries = ref["payload_entries"].keys() - cand["payload_entries"].keys()
+    only_cand_entries = cand["payload_entries"].keys() - ref["payload_entries"].keys()
+    if only_ref_entries or only_cand_entries:
+        add(
+            "payload",
+            f"AAB payload inventory differs ("
+            f"only_gradle={dict(Counter(_payload_bucket(n) for n in only_ref_entries))} "
+            f"only_kiln={dict(Counter(_payload_bucket(n) for n in only_cand_entries))})",
+        )
+    else:
+        payload_diffs = Counter()
+        for name, left in ref["payload_entries"].items():
+            if name.endswith(("/native.pb", "/assets.pb")):
+                continue
+            right = cand["payload_entries"][name]
+            if left == right:
+                continue
+            parts = name.split("/")
+            if len(parts) >= 2 and parts[1] == "res":
+                xml_left = _try_parse_proto_xml(left)
+                if xml_left is not None and xml_left == _try_parse_proto_xml(right):
+                    continue
+            payload_diffs[_payload_bucket(name)] += 1
+        if payload_diffs:
+            add("payload", f"AAB payload differs ({dict(payload_diffs)})")
+
+    comp_diffs = Counter()
+    for key in ref["compress_types"].keys() & cand["compress_types"].keys():
+        l_type, bucket = ref["compress_types"][key]
+        r_type, _ = cand["compress_types"][key]
+        if l_type != r_type:
+            comp_diffs[bucket] += 1
+    if comp_diffs:
+        add("compression", f"AAB ZIP compression differs ({dict(comp_diffs)})")
+
+    if ref["has_profile"] != cand["has_profile"]:
+        add("profile", "AAB baseline profile presence differs")
+    if ref["has_app_metadata"] != cand["has_app_metadata"]:
+        add("app_metadata", "AAB app-metadata.properties presence differs")
+    elif ref["app_metadata"] != cand["app_metadata"]:
+        add("app_metadata", "AAB app-metadata.properties differs")
+
+    if ref["has_dependencies"] != cand["has_dependencies"]:
+        add("dependencies", "AAB dependencies.pb presence differs")
+    elif ref["has_dependencies"]:
+        r_libs, c_libs = ref["dependencies_digest_libs"], cand["dependencies_digest_libs"]
+        if r_libs.keys() != c_libs.keys():
+            add(
+                "dependencies",
+                f"AAB dependencies.pb libraries differ ("
+                f"only_gradle={len(r_libs.keys() - c_libs.keys())} "
+                f"only_kiln={len(c_libs.keys() - r_libs.keys())})",
+            )
+        else:
+            dig_diffs = sum(1 for k, v in r_libs.items() if c_libs[k] != v)
+            if dig_diffs:
+                add("dependencies", f"AAB dependencies.pb library digests differ (count={dig_diffs})")
+
+    if ref["debug_symbols"].keys() != cand["debug_symbols"].keys():
+        add(
+            "debug_symbols",
+            f"AAB native debug symbols inventory differs ("
+            f"only_gradle={len(ref['debug_symbols'].keys() - cand['debug_symbols'].keys())} "
+            f"only_kiln={len(cand['debug_symbols'].keys() - ref['debug_symbols'].keys())})",
+        )
+    else:
+        sym_diffs = sum(1 for k, v in ref["debug_symbols"].items() if cand["debug_symbols"][k] != v)
+        if sym_diffs:
+            add("debug_symbols", f"AAB native debug symbols payload differs (count={sym_diffs})")
+
+    if include_r8_meta and ref["r8_meta"] != cand["r8_meta"]:
+        changed = [k for k in ref["r8_meta"] if ref["r8_meta"][k] != cand["r8_meta"][k]]
+        add("r8_metadata", f"R8 build metadata differs ({', '.join(changed)})")
+
+    if include_r8_map:
+        if ref["compose_map"] != cand["compose_map"]:
+            only_ref, only_cand = _compare_counter(ref["compose_map"], cand["compose_map"])
+            add(
+                "r8_compose",
+                f"R8 Compose stack trace entries differ (only_gradle={only_ref} only_kiln={only_cand})",
+            )
+        only_ref_kept = ref["r8_kept_classes"] - cand["r8_kept_classes"]
+        only_cand_kept = cand["r8_kept_classes"] - ref["r8_kept_classes"]
+        if only_ref_kept or only_cand_kept:
+            add(
+                "r8_kept_classes",
+                f"R8 kept unobfuscated classes differ (only_gradle={len(only_ref_kept)} only_kiln={len(only_cand_kept)})",
+            )
+        if ref["r8_classes"] != cand["r8_classes"]:
+            add("r8_classes", _format_r8_class_diff(ref, cand))
+
+    return findings
+
+
+def _check_signing_structure_only(aab, side):
+    """Lightweight read-only ZIP manifest digest check for diagnostics mode (not qualification)."""
+    try:
+        with ZipFile(aab) as archive:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise Blocked(f"duplicate ZIP entries in {side} AAB")
+            if "META-INF/MANIFEST.MF" not in names:
+                return f"missing META-INF/MANIFEST.MF in {side} AAB"
+            sf_stems, block_stems, payload_entries = set(), set(), []
+            for name in names:
+                if name == "META-INF/MANIFEST.MF" or name.endswith("/"):
+                    continue
+                sf = SIG_SF_RE.fullmatch(name)
+                if sf:
+                    sf_stems.add(sf.group(1).upper())
+                    continue
+                blk = SIG_BLOCK_RE.fullmatch(name)
+                if blk:
+                    block_stems.add(blk.group(1).upper())
+                    continue
+                payload_entries.append(name)
+            if not sf_stems or not block_stems or sf_stems != block_stems:
+                return f"missing or mismatched JAR signature entries in {side} AAB"
+            manifest_digests = parse_manifest_digests(archive.read("META-INF/MANIFEST.MF"))
+            missing = sum(1 for n in payload_entries if n not in manifest_digests)
+            if missing:
+                return f"unsigned manifest entries in {side} AAB (count={missing})"
+            weak = sum(1 for n in payload_entries if not manifest_digests[n])
+            if weak:
+                return f"weak or missing strong digest in {side} AAB manifest (count={weak})"
+            return None
+    except BadZipFile:
+        raise Blocked(f"invalid ZIP archive for {side} AAB") from None
+    except OSError:
+        raise Blocked(f"unreadable {side} AAB") from None
+
+
+def diagnose_aabs(
+    reference_aab,
+    candidate_aab,
+    *,
+    expected_package=None,
+    expected_version_code=None,
+    expected_version_name=None,
+    expected_abis=None,
+):
+    """Collect all redacted static AAB parity diffs in one read-only pass (diagnostics only)."""
+    expected_abi_set = normalize_expected_abis(expected_abis)
+    validate_expected_identity(expected_package, expected_version_code, expected_version_name)
+    ref_path, cand_path = Path(reference_aab), Path(candidate_aab)
+    if not ref_path.is_file():
+        raise Blocked("missing reference AAB")
+    if not cand_path.is_file():
+        raise Blocked("missing candidate AAB")
+
+    findings = []
+    for side, path in (("reference", ref_path), ("candidate", cand_path)):
+        sig_issue = _check_signing_structure_only(path, side)
+        if sig_issue:
+            findings.append({"category": "signing_structure", "message": sig_issue})
+
+    ref = inspect_aab(ref_path, "reference")
+    cand = inspect_aab(cand_path, "candidate")
+    findings.extend(
+        _collect_aab_diffs(
+            ref,
+            cand,
+            expected_package=expected_package,
+            expected_version_code=expected_version_code,
+            expected_version_name=expected_version_name,
+            expected_abi_set=expected_abi_set,
+            include_r8_meta=True,
+            include_r8_map=True,
+        )
+    )
+
+    notes = []
+    if ref["dependencies_metadata_only"] != cand["dependencies_metadata_only"]:
+        notes.append(
+            f"dependencies.pb metadata-only (non-digest) entries differ "
+            f"(gradle={ref['dependencies_metadata_only']} kiln={cand['dependencies_metadata_only']})"
+        )
+
+    return {
+        "ok": not findings,
+        "scope": "static-aab-diagnostics-only",
+        "authorizes_qualification": False,
+        "findings": findings,
+        "notes": notes,
+        "summary": {
+            "modules": len(ref["modules"]),
+            "abis": sorted(ref["abis"]),
+            "native_libraries": len(ref["native_hashes"]),
+            "payload_entries": len(ref["payload_entries"]),
+            "services": len(ref["services"]),
+            "dex_version": ref["dex_version"],
+            "gradle_dex_files": ref["dex_files"],
+            "kiln_dex_files": cand["dex_files"],
+            "gradle_dex_class_defs": ref["dex_class_defs"],
+            "kiln_dex_class_defs": cand["dex_class_defs"],
+            "gradle_r8_classes": len(ref["r8_classes"]),
+            "kiln_r8_classes": len(cand["r8_classes"]),
+            "gradle_r8_kept_classes": len(ref["r8_kept_classes"]),
+            "kiln_r8_kept_classes": len(cand["r8_kept_classes"]),
+            "gradle_r8_compose_entries": sum(ref["compose_map"].values()),
+            "kiln_r8_compose_entries": sum(cand["compose_map"].values()),
+            "dependencies_with_digest": len(ref["dependencies_digest_libs"]),
+            "gradle_dependencies_metadata_only": ref["dependencies_metadata_only"],
+            "kiln_dependencies_metadata_only": cand["dependencies_metadata_only"],
+            "baseline_profile_present": ref["has_profile"],
+            "debug_symbols": len(ref["debug_symbols"]),
+        },
+        "unverified_limits": list(UNVERIFIED_RUNTIME_LIMITS),
+    }
 
 
 def qualify(
@@ -1036,101 +2017,21 @@ def qualify(
     ref = inspect_aab(ref_path, "reference")
     cand = inspect_aab(cand_path, "candidate")
 
-    # 3. Identity & manifest checks
-    id_diffs = [
-        field
-        for field in ("package", "version_code", "version_name", "min_sdk", "target_sdk", "launchers")
-        if ref["identity"][field] != cand["identity"][field]
-    ]
-    if id_diffs:
-        raise Blocked(f"AAB identity differs ({', '.join(id_diffs)})")
-    if expected_package is not None and ref["identity"]["package"] != expected_package:
-        raise Blocked("AAB package does not match expected package")
-    if expected_version_code is not None and ref["identity"]["version_code"] != expected_version_code:
-        raise Blocked("AAB versionCode does not match expected versionCode")
-    if expected_version_name is not None and ref["identity"]["version_name"] != expected_version_name:
-        raise Blocked("AAB versionName does not match expected versionName")
+    # 3-5. Identity, manifest, resources, ABI, payload, services, profiles, dependencies, r8.json
+    findings = _collect_aab_diffs(
+        ref,
+        cand,
+        expected_package=expected_package,
+        expected_version_code=expected_version_code,
+        expected_version_name=expected_version_name,
+        expected_abi_set=expected_abi_set,
+        include_r8_meta=True,
+        include_r8_map=False,
+    )
+    if findings:
+        raise Blocked(findings[0]["message"])
 
-    if ref["modules"] != cand["modules"]:
-        raise Blocked(f"AAB module inventory differs (gradle={len(ref['modules'])} kiln={len(cand['modules'])})")
-    if ref["manifests"] != cand["manifests"]:
-        raise Blocked("AAB decoded manifest differs")
-    if ref["resource_packages"] != cand["resource_packages"]:
-        raise Blocked("AAB resource package table differs")
-    if ref["bundle_config"] != cand["bundle_config"]:
-        raise Blocked("AAB BundleConfig.pb semantics differ")
-    if ref["dex_version"] != cand["dex_version"]:
-        raise Blocked("AAB DEX version differs")
-
-    # 4. ABI & native library checks
-    if ref["abis"] != cand["abis"]:
-        raise Blocked(
-            f"AAB ABIs differ (only_gradle={sorted(ref['abis'] - cand['abis'])} "
-            f"only_kiln={sorted(cand['abis'] - ref['abis'])})"
-        )
-    if expected_abi_set is not None and ref["abis"] != expected_abi_set:
-        raise Blocked(
-            f"AAB ABIs do not match expected (missing={sorted(expected_abi_set - ref['abis'])} "
-            f"extra={sorted(ref['abis'] - expected_abi_set)})"
-        )
-    if ref["native_pb"] != cand["native_pb"]:
-        raise Blocked("AAB native.pb metadata differs")
-    if ref["native_hashes"].keys() != cand["native_hashes"].keys():
-        raise Blocked(
-            f"AAB native library inventory differs ("
-            f"only_gradle={len(ref['native_hashes'].keys() - cand['native_hashes'].keys())} "
-            f"only_kiln={len(cand['native_hashes'].keys() - ref['native_hashes'].keys())})"
-        )
-    native_diffs = sum(1 for k, v in ref["native_hashes"].items() if cand["native_hashes"][k] != v)
-    if native_diffs:
-        raise Blocked(f"AAB native library payload differs (count={native_diffs})")
-
-    # 5. Non-DEX release payload & metadata checks
-    if ref["assets_pb"] != cand["assets_pb"]:
-        raise Blocked("AAB assets.pb metadata differs")
-    only_ref_entries = ref["payload_entries"].keys() - cand["payload_entries"].keys()
-    only_cand_entries = cand["payload_entries"].keys() - ref["payload_entries"].keys()
-    if only_ref_entries or only_cand_entries:
-        raise Blocked(
-            f"AAB payload inventory differs ("
-            f"only_gradle={dict(Counter(_payload_bucket(n) for n in only_ref_entries))} "
-            f"only_kiln={dict(Counter(_payload_bucket(n) for n in only_cand_entries))})"
-        )
-    payload_diffs = Counter()
-    for name, left in ref["payload_entries"].items():
-        if name.endswith(("/native.pb", "/assets.pb")):
-            continue
-        right = cand["payload_entries"][name]
-        if left == right:
-            continue
-        parts = name.split("/")
-        if len(parts) >= 2 and parts[1] == "res":
-            xml_left = _try_parse_proto_xml(left)
-            if xml_left is not None and xml_left == _try_parse_proto_xml(right):
-                continue
-        payload_diffs[_payload_bucket(name)] += 1
-    if payload_diffs:
-        raise Blocked(f"AAB payload differs ({dict(payload_diffs)})")
-
-    if ref["has_profile"] != cand["has_profile"]:
-        raise Blocked("AAB baseline profile presence differs")
-    if ref["has_app_metadata"] != cand["has_app_metadata"]:
-        raise Blocked("AAB app-metadata.properties presence differs")
-    if ref["debug_symbols"].keys() != cand["debug_symbols"].keys():
-        raise Blocked(
-            f"AAB native debug symbols inventory differs ("
-            f"only_gradle={len(ref['debug_symbols'].keys() - cand['debug_symbols'].keys())} "
-            f"only_kiln={len(cand['debug_symbols'].keys() - ref['debug_symbols'].keys())})"
-        )
-    sym_diffs = sum(1 for k, v in ref["debug_symbols"].items() if cand["debug_symbols"][k] != v)
-    if sym_diffs:
-        raise Blocked(f"AAB native debug symbols payload differs (count={sym_diffs})")
-
-    # 6. R8 shrinking & obfuscation evidence
-    if ref["r8_meta"] != cand["r8_meta"]:
-        changed = [k for k in ref["r8_meta"] if ref["r8_meta"][k] != cand["r8_meta"][k]]
-        raise Blocked(f"R8 build metadata differs ({', '.join(changed)})")
-
+    # 6. External R8 reports & embedded proguard.map parity
     ref_map_path, ref_cfg_path, ref_seeds_path = _locate_r8_reports(reference_r8, "reference")
     cand_map_path, cand_cfg_path, cand_seeds_path = _locate_r8_reports(candidate_r8, "candidate")
 
@@ -1156,14 +2057,14 @@ def qualify(
             raise Blocked(f"R8 seeds differ (only_gradle={only_ref} only_kiln={only_cand})")
         seeds_count = sum(ref_seeds.values())
 
-    if ref["compose_map"] != cand["compose_map"]:
-        only_ref, only_cand = _compare_counter(ref["compose_map"], cand["compose_map"])
-        raise Blocked(f"R8 Compose stack trace entries differ (only_gradle={only_ref} only_kiln={only_cand})")
-
-    only_ref_cls = ref["r8_classes"] - cand["r8_classes"]
-    only_cand_cls = cand["r8_classes"] - ref["r8_classes"]
-    if only_ref_cls or only_cand_cls:
-        raise Blocked(f"R8 mapping classes differ (only_gradle={len(only_ref_cls)} only_kiln={len(only_cand_cls)})")
+    r8_map_findings = _collect_aab_diffs(
+        ref,
+        cand,
+        include_r8_meta=False,
+        include_r8_map=True,
+    )
+    if r8_map_findings:
+        raise Blocked(r8_map_findings[0]["message"])
 
     return {
         "ok": True,
@@ -1177,13 +2078,16 @@ def qualify(
             "abis": sorted(ref["abis"]),
             "native_libraries": len(ref["native_hashes"]),
             "payload_entries": len(ref["payload_entries"]),
+            "services": len(ref["services"]),
             "dex_version": ref["dex_version"],
             "gradle_dex_files": ref["dex_files"],
             "kiln_dex_files": cand["dex_files"],
             "r8_rules": sum(ref_rules.values()),
             "r8_mapped_classes": len(ref["r8_classes"]),
+            "r8_kept_classes": len(ref["r8_kept_classes"]),
             "r8_compose_entries": sum(ref["compose_map"].values()),
             "r8_seeds": seeds_count,
+            "dependencies_with_digest": len(ref["dependencies_digest_libs"]),
             "baseline_profile_present": ref["has_profile"],
             "debug_symbols": len(ref["debug_symbols"]),
         },
@@ -1292,6 +2196,17 @@ def gate(
     )
 
 
+def _add_common_expected_args(parser):
+    parser.add_argument("--expected-package", help="Optional expected Android release applicationId.")
+    parser.add_argument("--expected-version-code", type=int, help="Optional expected Android versionCode.")
+    parser.add_argument("--expected-version-name", help="Optional expected Android versionName.")
+    parser.add_argument(
+        "--expected-abis",
+        help="Optional comma-separated exact list of expected ABIs (e.g. arm64-v8a,armeabi-v7a).",
+    )
+    parser.add_argument("--json", action="store_true", help="Emit structured JSON report.")
+
+
 def _add_qualification_args(parser):
     fp_group = parser.add_mutually_exclusive_group(required=True)
     fp_group.add_argument(
@@ -1303,14 +2218,7 @@ def _add_qualification_args(parser):
         type=Path,
         help="File containing the single expected release signing certificate SHA-256 fingerprint.",
     )
-    parser.add_argument("--expected-package", help="Optional expected Android release applicationId.")
-    parser.add_argument("--expected-version-code", type=int, help="Optional expected Android versionCode.")
-    parser.add_argument("--expected-version-name", help="Optional expected Android versionName.")
-    parser.add_argument(
-        "--expected-abis",
-        help="Optional comma-separated exact list of expected ABIs (e.g. arm64-v8a,armeabi-v7a).",
-    )
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON report.")
+    _add_common_expected_args(parser)
 
 
 def _format_human_summary(result):
@@ -1320,14 +2228,42 @@ def _format_human_summary(result):
         (
             f"Verified: identity=ok signing=pinned-non-debug modules={checks['modules']} "
             f"abis={','.join(checks['abis']) or 'none'} native_libs={checks['native_libraries']} "
-            f"payload={checks['payload_entries']} dex_ver={checks['dex_version']} "
+            f"payload={checks['payload_entries']} services={checks['services']} "
+            f"dex_ver={checks['dex_version']} "
             f"dex_files=(gradle={checks['gradle_dex_files']},kiln={checks['kiln_dex_files']}) "
             f"r8_rules={checks['r8_rules']} r8_classes={checks['r8_mapped_classes']} "
-            f"r8_compose={checks['r8_compose_entries']} r8_seeds={checks['r8_seeds']}"
+            f"r8_kept={checks['r8_kept_classes']} r8_compose={checks['r8_compose_entries']} "
+            f"r8_seeds={checks['r8_seeds']} deps={checks['dependencies_with_digest']}"
         ),
         "Unverified runtime limits:",
     ]
     lines.extend(f"- {limit}" for limit in result["unverified_limits"])
+    return "\n".join(lines)
+
+
+def _format_diagnostics_summary(result):
+    summary = result["summary"]
+    status = "no static AAB parity differences found" if result["ok"] else f"{len(result['findings'])} static AAB parity difference(s) found"
+    lines = [
+        f"Static release AAB diagnostics (not a qualification gate): {status}",
+        (
+            f"Summary: modules={summary['modules']} abis={','.join(summary['abis']) or 'none'} "
+            f"native_libs={summary['native_libraries']} payload={summary['payload_entries']} "
+            f"services={summary['services']} dex_ver={summary['dex_version']} "
+            f"dex_files=(gradle={summary['gradle_dex_files']},kiln={summary['kiln_dex_files']}) "
+            f"dex_classes=(gradle={summary['gradle_dex_class_defs']},kiln={summary['kiln_dex_class_defs']}) "
+            f"r8_classes=(gradle={summary['gradle_r8_classes']},kiln={summary['kiln_r8_classes']}) "
+            f"r8_kept=(gradle={summary['gradle_r8_kept_classes']},kiln={summary['kiln_r8_kept_classes']}) "
+            f"r8_compose=(gradle={summary['gradle_r8_compose_entries']},kiln={summary['kiln_r8_compose_entries']}) "
+            f"deps={summary['dependencies_with_digest']}"
+        ),
+    ]
+    if result["findings"]:
+        lines.append("Findings:")
+        lines.extend(f"- [{item['category']}] {item['message']}" for item in result["findings"])
+    if result["notes"]:
+        lines.append("Notes:")
+        lines.extend(f"- {note}" for note in result["notes"])
     return "\n".join(lines)
 
 
@@ -1355,6 +2291,14 @@ def main(argv=None):
     )
     _add_qualification_args(cmp_parser)
 
+    diag_parser = subparsers.add_parser(
+        "diagnose",
+        help="Read-only static parity diagnostics on two AABs (reports all redacted diffs; does not qualify).",
+    )
+    diag_parser.add_argument("--reference", type=Path, required=True, help="Gradle reference release .aab")
+    diag_parser.add_argument("--candidate", type=Path, required=True, help="Kiln candidate release .aab")
+    _add_common_expected_args(diag_parser)
+
     gate_parser = subparsers.add_parser(
         "gate",
         help="Clone committed HEAD, run strict Android-only release import/check/build, and qualify the AAB.",
@@ -1365,6 +2309,7 @@ def main(argv=None):
     _add_qualification_args(gate_parser)
 
     args = parser.parse_args(argv)
+    scope = "static-aab-diagnostics-only" if args.command == "diagnose" else "static-aab-qualification"
     try:
         if args.command == "compare":
             result = qualify(
@@ -1376,6 +2321,15 @@ def main(argv=None):
                 ),
                 reference_r8=args.reference_r8.resolve(),
                 candidate_r8=args.candidate_r8.resolve(),
+                expected_package=args.expected_package,
+                expected_version_code=args.expected_version_code,
+                expected_version_name=args.expected_version_name,
+                expected_abis=args.expected_abis,
+            )
+        elif args.command == "diagnose":
+            result = diagnose_aabs(
+                args.reference.resolve(),
+                args.candidate.resolve(),
                 expected_package=args.expected_package,
                 expected_version_code=args.expected_version_code,
                 expected_version_name=args.expected_version_name,
@@ -1402,7 +2356,7 @@ def main(argv=None):
         if args.json:
             print(json.dumps({
                 "ok": False,
-                "scope": "static-aab-qualification",
+                "scope": scope,
                 "error": str(exc),
                 "unverified_limits": list(UNVERIFIED_RUNTIME_LIMITS),
             }))
@@ -1412,12 +2366,21 @@ def main(argv=None):
         if args.json:
             print(json.dumps({
                 "ok": False,
-                "scope": "static-aab-qualification",
+                "scope": scope,
                 "error": f"Release qualification failed ({type(exc).__name__})",
                 "unverified_limits": list(UNVERIFIED_RUNTIME_LIMITS),
             }))
             sys.exit(1)
         sys.exit(f"Release qualification failed ({type(exc).__name__})")
+
+    if args.command == "diagnose":
+        if args.json:
+            print(json.dumps(result))
+        else:
+            print(_format_diagnostics_summary(result))
+        if not result["ok"]:
+            sys.exit(1)
+        return
 
     if args.json:
         print(json.dumps(result))
