@@ -53,7 +53,7 @@ final class Names implements CompilerLookupTracker {
      * `before` and `after`: snapshot files of all modules. Answers `name` (hash) for the test above and `class` (binary name) for what a code generator can see.
      */
     static void changes(Msg in, Msg out, Log log) throws Exception {
-        var l = Kotlin.chain(in).getClass().getClassLoader(); var api = API.computeIfAbsent(l, Diff::new);
+        var l = Kotlin.anyChain(in).getClass().getClassLoader(); var api = API.computeIfAbsent(l, Diff::new);
         var before = api.load(in.files("before")); var after = api.load(in.files("after"));
         var set = api.compute.invoke(api.computer, after, before, api.reporter);
         var names = new TreeSet<Long>(); var classes = new TreeSet<String>();

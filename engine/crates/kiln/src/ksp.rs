@@ -79,7 +79,34 @@ pub fn known(providers: &[&str]) -> bool {
         })
 }
 
-fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>> {
+// Hilt 2.59 registers several providers together. Only allow the reviewed
+// set with both pinned compiler jars and the full dependency key. This does
+// not opt Hilt into the weaker warm classpath-reachability shortcut.
+const HILT_PROVIDERS: &[&str] = &[
+    "dagger.hilt.android.processor.internal.androidentrypoint.KspAndroidEntryPointProcessor$Provider",
+    "dagger.hilt.android.processor.internal.bindvalue.KspBindValueProcessor$Provider",
+    "dagger.hilt.android.processor.internal.customtestapplication.KspCustomTestApplicationProcessor$Provider",
+    "dagger.hilt.android.processor.internal.viewmodel.KspViewModelProcessor$Provider",
+    "dagger.hilt.processor.internal.aggregateddeps.KspAggregatedDepsProcessor$Provider",
+    "dagger.hilt.processor.internal.aliasof.KspAliasOfProcessor$Provider",
+    "dagger.hilt.processor.internal.definecomponent.KspDefineComponentProcessor$Provider",
+    "dagger.hilt.processor.internal.earlyentrypoint.KspEarlyEntryPointProcessor$Provider",
+    "dagger.hilt.processor.internal.generatesrootinput.KspGeneratesRootInputProcessor$Provider",
+    "dagger.hilt.processor.internal.originatingelement.KspOriginatingElementProcessor$Provider",
+    "dagger.hilt.processor.internal.root.KspComponentTreeDepsProcessor$Provider",
+    "dagger.hilt.processor.internal.root.KspRootProcessor$Provider",
+    "dagger.hilt.processor.internal.uninstallmodules.KspUninstallModulesProcessor$Provider",
+    "dagger.internal.codegen.KspComponentProcessor$Provider",
+];
+
+pub fn hilt_declarations(providers: &[&str], hilt: &str, dagger: &str) -> bool {
+    hilt == "f706cb7645564df66e5a0fbf772efb38861dc813c252eafebf556d8ff2405aab"
+        && dagger == "6a0a2ec75e775ff8cdcd84c8b0bfa975730bf000c24d6178f1662a27b94a098e"
+        && providers.len() == HILT_PROVIDERS.len()
+        && HILT_PROVIDERS.iter().all(|p| providers.contains(p))
+}
+
+pub fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     for (file, digest) in &r.files {
         let cached = old
@@ -232,6 +259,19 @@ mod tests {
         inputs.files.insert(crate::engine::s(&generated), blake3::hash(local).to_hex()[..32].to_string());
         assert!(may_delegate(&output, &inputs, &inputs, &[]).unwrap());
         files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn hilt_requires_both_pins_and_all_reviewed_providers() {
+        let hilt = "f706cb7645564df66e5a0fbf772efb38861dc813c252eafebf556d8ff2405aab";
+        let dagger = "6a0a2ec75e775ff8cdcd84c8b0bfa975730bf000c24d6178f1662a27b94a098e";
+        assert!(hilt_declarations(HILT_PROVIDERS, hilt, dagger));
+        assert!(!hilt_declarations(HILT_PROVIDERS, "", dagger));
+        assert!(!hilt_declarations(HILT_PROVIDERS, hilt, ""));
+        let mut changed = HILT_PROVIDERS.to_vec();
+        changed[0] = "custom.BodyReader";
+        assert!(!hilt_declarations(&changed, hilt, dagger));
+        assert!(!known(HILT_PROVIDERS));
     }
 
     #[test]

@@ -189,7 +189,33 @@ impl Engine {
             self.keep(&step, action.as_ref(), &at, &["res"], None, jobs.iter().map(|j| j.0.path.as_path()), []);
         }
         let table = Table::of_files(&parsed); put(&txt, table.to_text().as_bytes())?; put(&jar, &android(rclass::compile_jar(&a.namespace, &table, false))?)?; self.tables.lock().unwrap().insert(m.path.clone(), Arc::new(table));
-        self.look(&format!("{} R.jar", m.path), &jar, &self.kotlin_tools()?)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+        let (snap, classes) = self.r_jar_index(&jar)?;
+        self.index(&format!("{} R.jar", m.path), &jar, &Msg::default(), Some(snap), classes)?; self.done(&step, r); self.worked(&step, t, why); Ok(())
+    }
+    /// Member-level Kotlin snapshot and class index of a generated `R.jar`, shared across builds in the store.
+    fn r_jar_index(&self, jar: &Path) -> Res<(String, Option<(String, String)>)> {
+        let all = self.hashes.of(jar)?.to_hex()[..32].to_string();
+        let key = hash([&all, &self.tool_sum("kotlin")]);
+        let d = self.shared("r-snapshots", &key, |d| {
+            let mut m = Msg::step("snapshot");
+            m.0.extend(self.kotlin_tools()?.0);
+            let a = self.call(m.with("entry", s(jar)).with("to", s(d)).with("members", "true"))?;
+            let file = PathBuf::from(a.msg.get("file").ok_or("the snapshot step gave no file")?);
+            let name = file.file_name().and_then(|n| n.to_str()).ok_or("invalid snapshot filename")?;
+            fs::write(d.join("name"), name.as_bytes()).map_err(err(d))?;
+            let text = self.describe_jar_classes(jar)?;
+            fs::write(d.join("classes"), text.as_bytes()).map_err(err(d))?;
+            Ok(())
+        })?;
+        let name = fs::read_to_string(d.join("name")).map_err(err(&d))?;
+        let snap = s(&d.join(name.trim()));
+        let classes = fs::read_to_string(d.join("classes")).ok().and_then(|text| {
+            let id = hash([&text]);
+            let f = self.dir.join("classes").join(&id);
+            if !f.is_file() { crate::files::write(&f, text.as_bytes()).ok()?; }
+            Some((all, id))
+        });
+        Ok((snap, classes))
     }
     /// aapt2 writes the names of the files into what it compiles, so a file without a portable name is never kept.
     fn resources_action(&self, crunch: bool, pseudo: bool, sets: &[Vec<ResFile>], r: &Rec) -> Option<crate::cache::Action> {
@@ -255,7 +281,44 @@ impl Engine {
         }
         let mut k: Vec<String> = q.0.iter().map(|x| x.1.clone()).collect(); for f in &files { k.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() }); } k.push(self.tool_sum("manifest"));
         let mut outs = vec![out.as_path()]; if base.is_some() { outs.push(&for_base); }
-        self.keyed(&format!("{} manifest", m.path), hash(k), &outs, || { for f in self.tool("manifest")? { q = q.with("tool", s(&f)); } self.call(q).map(|_| vec![]) })?; Ok(())
+        let step = format!("{} manifest", m.path);
+        let key = hash(k);
+        if self.rec(&step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(()); }
+        let why = if self.rec(&step).is_some() { "something it reads changed" } else { "first time" };
+        self.forget(&step)?; let t = Instant::now();
+        let at = self.at(&m.path);
+        let out_names: Vec<&str> = if base.is_some() { vec!["AndroidManifest.xml", "AndroidManifest-for-app.xml"] } else { vec!["AndroidManifest.xml"] };
+        let action = (|| -> Option<crate::cache::Action> {
+            let mut ak = self.jvm_action("manifest")?;
+            ak.add("tool", [self.tool_sum("manifest"), self.tool_sum("worker")]);
+            for (tag, val) in &q.0 {
+                match tag.as_str() {
+                    "main" | "out" | "overlay" | "dep" | "forBase" => {}
+                    "placeholder" => { ak.add("placeholder", [self.portable(val)?]); }
+                    _ => { ak.add(tag, [val.as_str()]); }
+                }
+            }
+            for dep in q.list("dep") {
+                if let Some((name, _)) = dep.split_once('\t') { ak.add("dep", [name]); }
+            }
+            let mut file_hashes = Vec::with_capacity(files.len());
+            for f in &files {
+                file_hashes.push(if f.is_file() { self.hashes.of(f).ok()?.to_hex().to_string() } else { "none".into() });
+            }
+            ak.add("files", file_hashes);
+            Some(ak.done())
+        })();
+        if self.recall(&step, action.as_ref(), &at, &out_names)?.is_some() && outs.iter().all(|o| o.exists()) {
+            self.done(&step, Rec { key, ..Default::default() });
+            self.worked(&step, t, crate::cache::RESTORED);
+            return Ok(());
+        }
+        for f in self.tool("manifest")? { q = q.with("tool", s(&f)); }
+        let answer = self.call(q)?;
+        self.keep(&step, action.as_ref(), &at, &out_names, None, files.iter().filter(|f| f.is_file()).map(PathBuf::as_path), answer.notes.into_iter().map(|n| n.text));
+        self.done(&step, Rec { key, ..Default::default() });
+        self.worked(&step, t, why);
+        Ok(())
     }
     /// Whether this application enables `generateLocaleConfig` or still has stale generated outputs to clean.
     pub fn has_locale_config(&self, app: &Module) -> bool {
@@ -369,11 +432,67 @@ impl Engine {
         let final_fields = !self.property("android.nonFinalResIds", true)?;
         k.push(final_fields.to_string());
         let mut made: Vec<&Path> = vec![&ap, &txt, &jar]; made.extend(rules.as_deref());
-        self.keyed(&step, hash(k), &made, || {
-            let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) }; let done = android(self.aapt()?.link(&l)).map_err(|e| mods.iter().fold(self.name_layouts(m, self.local(e)), |e, x| self.name_layouts(x, e)))?; self.notes.lock().unwrap().extend(done.warnings.into_iter().map(|w| self.local(w)));
-            let mut all = android(Table::read(&txt))?; if split.is_some() { all.fill_from(&android(Table::read(&self.at(&owner.path).join("R-all.txt")))?); } let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
-            put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, final_fields))?)?; Ok(vec![])
-        })?; Ok(())
+        let key = hash(k);
+        if self.rec(&step).is_some_and(|r| r.key == key) && made.iter().all(|o| o.exists()) { return Ok(()); }
+        let why = if self.rec(&step).is_some() { "something it reads changed" } else { "first time" };
+        self.forget(&step)?; let t = Instant::now();
+        let mut out_names = vec!["linked.ap_", "R-all.txt", "R-all.jar"];
+        if rules.is_some() { out_names.push("aapt-rules.txt"); }
+        let action = (|| -> Option<crate::cache::Action> {
+            let mut ak = self.action("link")?;
+            ak.add("tool", [self.tool_sum("aapt2"), self.hashes.of(&sdk.boot).ok()?.to_hex().to_string()]);
+            ak.add("manifest", [self.hashes.of(&man).ok()?.to_hex().to_string()]);
+            ak.add("config", [
+                format!("{:?} {:?}", pk.no_compress, pk.locales),
+                format!("{proto} {}", rules.is_some()),
+                final_fields.to_string(),
+                m.tests.is_none().to_string(),
+                a.namespace.clone(),
+            ]);
+            if let Some((base, id)) = &split {
+                ak.add("split", [
+                    self.hashes.of(base).ok()?.to_hex().to_string(),
+                    id.to_string(),
+                    self.hashes.of(&self.at(&owner.path).join("R-all.txt")).ok()?.to_hex().to_string(),
+                ]);
+            }
+            ak.add("libs", libs.iter().map(|l| self.sum(l)));
+            let mut mod_tables = vec![];
+            if m.tests.is_none() {
+                mod_tables.push(a.namespace.clone());
+                mod_tables.push(self.hashes.of(&at.join("R.txt")).ok()?.to_hex().to_string());
+            }
+            for x in &mods {
+                if let Some(y) = &x.android {
+                    mod_tables.push(y.namespace.clone());
+                    if y.android_resources && (x.fixtures_of.is_none() || x.fixtures_android_resources()) {
+                        mod_tables.push(self.hashes.of(&self.at(&x.path).join("R.txt")).ok()?.to_hex().to_string());
+                    }
+                }
+            }
+            ak.add("mods", mod_tables);
+            let mut layer_hashes = Vec::with_capacity(layers.len());
+            for layer in &layers {
+                layer_hashes.push(self.hashes.of(layer).ok()?.to_hex().to_string());
+            }
+            ak.add("layers", layer_hashes);
+            Some(ak.done())
+        })();
+        if self.recall(&step, action.as_ref(), &at, &out_names)?.is_some() && made.iter().all(|o| o.exists()) {
+            self.done(&step, Rec { key, ..Default::default() });
+            self.worked(&step, t, crate::cache::RESTORED);
+            return Ok(());
+        }
+        let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) };
+        let done = android(self.aapt()?.link(&l)).map_err(|e| mods.iter().fold(self.name_layouts(m, self.local(e)), |e, x| self.name_layouts(x, e)))?;
+        let warnings: Vec<String> = done.warnings.into_iter().map(|w| self.local(w)).collect();
+        self.notes.lock().unwrap().extend(warnings.iter().cloned());
+        let mut all = android(Table::read(&txt))?; if split.is_some() { all.fill_from(&android(Table::read(&self.at(&owner.path).join("R-all.txt")))?); } let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
+        put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, final_fields))?)?;
+        self.keep(&step, action.as_ref(), &at, &out_names, None, [&man].into_iter().chain(layers.iter()).map(PathBuf::as_path), warnings);
+        self.done(&step, Rec { key, ..Default::default() });
+        self.worked(&step, t, why);
+        Ok(())
     }
 
     /// The names of the resources of modules and libraries, with the package of each.
@@ -564,27 +683,57 @@ impl Engine {
         let old = self.rec(&step).filter(|o| o.key == r.key && each.is_dir() && (!joined || out.is_dir()) &&
             if o.files.is_empty() { r.files.is_empty() } else { !r.files.is_empty() && (!joined || graph.is_file()) });
         if old.as_ref().is_some_and(|o| o.files == r.files) { return Ok(()); }
-        let why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?; let whole = old.is_none() || !joined;
-        // An application for users is made in one piece in the end, so there is nothing to gain from doing single classes, and what they leave behind would stay.
-        if let Some(o) = old.as_ref().filter(|_| joined) { for n in o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>() { if o.files.get(n) != r.files.get(n) { q = q.with("changed", n.as_str()); } } } else { remove(&each)?; remove(&graph)?; remove(&out)?; }
-        if looks { for x in below { for d in self.class_folders(x) { q = q.with("classpath", s(&d)); } } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
-        let mut action = None; let parts = ["dex-classes", "dex", "dex-graph"];
-        if whole && !r.files.is_empty() {
+        let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?;
+        let parts = ["dex-classes", "dex", "dex-graph"];
+        let mut action = None;
+        let mut seed_key = None;
+        if (old.is_none() || !joined) && !r.files.is_empty() {
             if let Some(mut k) = self.jvm_action("dex") {
                 k.add("request", [&request, &joined.to_string(), q.get("together").unwrap_or("")]);
                 if looks {
                     k.add("around", [self.hierarchy(below)?].into_iter().chain(libs.iter().map(|l| self.sum(l))));
                     for f in &self.sdk(self.a(app)?)?.full { k.add("boot", [self.hashes.of(f)?.to_hex().as_str()]); }
                 }
+                if joined && r.files.len() >= 100 {
+                    let mut seed = k.clone();
+                    seed.add("module", [&m.path]);
+                    seed_key = Some(seed.done().key);
+                }
                 for d in &folders { k.add("classes", self.hashes.tree(d)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])); }
                 action = Some(k.done());
             }
         }
         if self.recall(&step, action.as_ref(), &at, &parts)?.is_some() { self.done(&step, r); self.worked(&step, t, crate::cache::RESTORED); return Ok(()); }
+        let mut old = old;
+        let mut seeded = false;
+        if old.is_none() {
+            if let Some(sk) = &seed_key {
+                if let Some((seed_dir, seed, tree)) = self.peek_seed("dex", sk) {
+                    let changed_count = seed.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>()
+                        .into_iter().filter(|n| seed.files.get(*n) != r.files.get(*n)).count();
+                    if changed_count > 0 && changed_count * 4 <= r.files.len()
+                        && seed_dir.join("dex-classes").is_dir() && seed_dir.join("dex-graph").is_file()
+                        && self.restore_seed(&seed_dir, &at, &parts, &tree)
+                    {
+                        why = format!("incremental dex from local seed ({changed_count} changed classes)");
+                        old = Some(seed);
+                        seeded = true;
+                    }
+                }
+            }
+        }
+        // An application for users is made in one piece in the end, so there is nothing to gain from doing single classes, and what they leave behind would stay.
+        if let Some(o) = old.as_ref().filter(|_| joined) { for n in o.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>() { if o.files.get(n) != r.files.get(n) { q = q.with("changed", n.as_str()); } } } else { remove(&each)?; remove(&graph)?; remove(&out)?; }
+        if looks { for x in below { for d in self.class_folders(x) { q = q.with("classpath", s(&d)); } } for l in &libs { for j in &self.library(l)?.0 { q = q.with("classpath", s(j)); } } }
         let mut notes = vec![];
         for d in &folders { q = q.with("in", s(d)); } fs::create_dir_all(&each).map_err(err(&each))?; if !r.files.is_empty() { notes.extend(self.call(q.with("out", s(&each)).with("graph", s(&graph)).with("globals", self.globals(app, &each)).with("perClass", "true").with("threads", "2"))?.notes); }
         if joined { fs::create_dir_all(&out).map_err(err(&out))?; } if joined && !r.files.is_empty() { let (q, _) = self.d8("dex-merge", app)?; notes.extend(self.call(q.with("in", s(&each)).with("out", s(&out)))?.notes); }
         self.keep(&step, action.as_ref(), &at, &parts, None, [], notes.into_iter().map(|n| n.text));
+        if old.is_none() && !seeded {
+            if let Some(sk) = &seed_key {
+                self.save_seed("dex", sk, &at, &parts, &r);
+            }
+        }
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// Who extends what in the modules around one.
@@ -594,8 +743,32 @@ impl Engine {
     pub fn supers(&self, v: &crate::engine::Ver) -> Res<String> { Ok(hash(self.classes(v)?.iter().flat_map(|(n, c)| [n.clone(), c.supers.join(",")]))) }
     /// The classes R of an application, or those that a feature of it brings along.
     pub fn r_dex(&self, app: &Module, of: &Module) -> Res {
+        let step = format!("{} R dex", of.path);
         let at = self.at(&of.path); let jar = at.join("R-all.jar"); let out = at.join("dex-R"); let (mut q, k) = self.dex_request(app, false)?; let h = self.hashes.of(&jar)?.to_hex().to_string();
-        self.keyed(&format!("{} R dex", of.path), hash([k, h]), &[&out], || { if app.features.firebase_performance { q = q.with("classpath", s(&jar)); } self.call(q.with("in", s(&jar)).with("globals", self.globals(app, &out)).with("out", s(&out))).map(|_| vec![]) })?; Ok(())
+        let key = hash([&k, &h]);
+        if self.rec(&step).is_some_and(|r| r.key == key) && out.exists() { return Ok(()); }
+        let why = if self.rec(&step).is_some() { "something it reads changed" } else { "first time" };
+        self.forget(&step)?; let t = Instant::now();
+        let action = (|| -> Option<crate::cache::Action> {
+            let mut ak = self.jvm_action("rdex")?;
+            ak.add("request", [&k, &h, &app.features.firebase_performance.to_string()]);
+            if app.features.firebase_performance {
+                for f in &self.sdk(self.a(app).ok()?).ok()?.full { ak.add("boot", [self.hashes.of(f).ok()?.to_hex().as_str()]); }
+            }
+            Some(ak.done())
+        })();
+        if self.recall(&step, action.as_ref(), &at, &["dex-R"])?.is_some() && out.exists() {
+            self.done(&step, Rec { key, ..Default::default() });
+            self.worked(&step, t, crate::cache::RESTORED);
+            return Ok(());
+        }
+        remove(&out)?;
+        if app.features.firebase_performance { q = q.with("classpath", s(&jar)); }
+        let answer = self.call(q.with("in", s(&jar)).with("globals", self.globals(app, &out)).with("out", s(&out)))?;
+        self.keep(&step, action.as_ref(), &at, &["dex-R"], None, [jar.as_path()], answer.notes.into_iter().map(|n| n.text));
+        self.done(&step, Rec { key, ..Default::default() });
+        self.worked(&step, t, why);
+        Ok(())
     }
 
     /// Where files that are no classes and native libraries come from, and a hash of all of the first kind.

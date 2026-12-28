@@ -22,8 +22,8 @@ FLAGS = ("--locked", "--offline")
 TOKEN = "hunter2-token"
 # What the fixture has of each kind of action.
 EXPECTED = {
-    ":core kotlin", ":core javac", ":core dex", ":ui resources", ":ui kotlin", ":ui javac", ":ui dex",
-    ":app resources", ":app kotlin", ":app dex", ":app step config",
+    ":core kotlin", ":core javac", ":core dex", ":ui resources", ":ui manifest", ":ui kotlin", ":ui javac", ":ui dex",
+    ":app resources", ":app manifest", ":app link", ":app R dex", ":app kotlin", ":app dex", ":app step config",
 }
 
 
@@ -296,7 +296,9 @@ def check_eviction(work, base, source):
     on_disk = lambda: sum(p.stat().st_size for p in m.entries() + m.blobs())
     full = m.run(work, "cache", "status")
     assert full["entries"] == len(EXPECTED) == len(m.entries()) and full["bytes"] == on_disk(), (full, on_disk())
-    assert {k: v["entries"] for k, v in full["kinds"].items()} == {"aapt2": 2, "dex": 3, "javac": 2, "kotlin": 3, "wasm": 1}
+    assert {k: v["entries"] for k, v in full["kinds"].items()} == {
+        "aapt2": 2, "dex": 3, "javac": 2, "kotlin": 3, "link": 1, "manifest": 2, "rdex": 1, "wasm": 1,
+    }
     # The oldest goes first, whole entries only.
     order = m.entries()
     for age, p in enumerate(order):
@@ -460,6 +462,28 @@ def sha256_of(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def check_seeds(work, base, source):
+    """Fresh output directories must never trust damaged Kotlin or D8 state."""
+    machine = Machine(work / "seeds", base)
+    root = machine.copy(source, "project")
+    for i in range(105):
+        write(root, f"app/src/main/kotlin/C{i}.kt", f"package sample.app\nclass C{i} {{ fun number() = {i} }}\n")
+    machine.build(root)
+    for i in (1, 2):
+        shutil.rmtree(root / ".kiln")
+        write(root, "app/src/main/kotlin/C0.kt", f"package sample.app\nclass C0 {{ fun number() = {i} }}\n")
+        if i == 2:
+            for kind, folder in [("kotlin", "kotlin"), ("dex", "dex-classes")]:
+                seed, = (machine.store / "seeds" / kind).iterdir()
+                victim = next(f for f in (seed / folder).rglob("*") if f.is_file() and "C50" in f.name)
+                victim.unlink()
+        report, apk = machine.build(root)
+        seeded = {s["step"] for s in report["steps"] if "from local seed" in s["why"]}
+        assert seeded == ({":app kotlin", ":app dex"} if i == 1 else set()), report["steps"]
+        shutil.rmtree(root / ".kiln")
+        assert machine.build(root, KILN_CACHE="off")[1] == apk, "Seeded and clean APKs differ"
+
+
 def check_secrets(work, base, source):
     """The process that stays gets the token, but no tool that it starts, and no build file."""
     with server(auth=f"Bearer {TOKEN}") as s:
@@ -486,7 +510,7 @@ if __name__ == "__main__":
     os.environ["CI"] = "1"
     # Several builds run side by side.
     os.environ.update(KILN_THREADS="4", KILN_HEAP="1g")
-    checks = [check_remote, check_edits, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets]
+    checks = [check_remote, check_edits, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets, check_seeds]
     # Names on the command line choose some of them.
     checks = [c for c in checks if not sys.argv[1:] or c.__name__.removeprefix("check_") in sys.argv[1:]]
     with tempfile.TemporaryDirectory() as folder:

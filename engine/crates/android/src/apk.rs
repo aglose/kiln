@@ -534,12 +534,36 @@ fn finish(out: &mut Out, olds: &[Old], known: &[Vec<u8>], o: &Options) -> Result
     let alg = signer.alg;
     let starts: Vec<u64> = (known.len() as u64..entries_end.div_ceil(CHUNK)).map(|c| c * CHUNK).collect();
     let (file, path) = (out.file, out.path);
-    // One buffer per thread would be nicer than one per piece, but the hash takes far longer than the allocation.
-    let new = par_map(&starts, o.threads, |&at| {
-        let mut b = vec![0; CHUNK.min(entries_end - at) as usize];
-        file.read_exact_at(&mut b, at).at(path)?;
-        Ok(alg.chunk(&b))
-    })?;
+    // Reuse one 1 MiB buffer per worker thread instead of allocating per chunk.
+    let new = if starts.is_empty() {
+        vec![]
+    } else {
+        let workers = o.threads.clamp(1, starts.len());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Vec<u8>>>> = (0..starts.len()).map(|_| Mutex::new(None)).collect();
+        let failed: Mutex<Option<Error>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut buf = vec![0u8; CHUNK as usize];
+                    loop {
+                        if failed.lock().unwrap().is_some() { return; }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= starts.len() { return; }
+                        let at = starts[i];
+                        let len = CHUNK.min(entries_end - at) as usize;
+                        if let Err(e) = file.read_exact_at(&mut buf[..len], at).at(path) {
+                            *failed.lock().unwrap() = Some(e);
+                            return;
+                        }
+                        *slots[i].lock().unwrap() = Some(alg.chunk(&buf[..len]));
+                    }
+                });
+            }
+        });
+        if let Some(e) = failed.into_inner().unwrap() { return Err(e); }
+        slots.into_iter().map(|slot| slot.into_inner().unwrap().unwrap()).collect()
+    };
     let mut digests = [known, &new].concat();
     let full = (entries_end / CHUNK) as usize;
     let keep = digests[..full].to_vec();

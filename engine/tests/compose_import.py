@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from zipfile import ZipFile
 
 from kmp import KILN, kiln, write
@@ -56,8 +57,21 @@ import sample.generated.resources.*
 fun greeting() = UiRes.string.hello
 """)
     # Populate the real generated source directories before strict import.
-    subprocess.run(["./gradlew", ":shared:jvmJar", ":shared:generateActualResourceCollectorsForAndroidMain",
-                    "--no-configuration-cache", "-q"], cwd=root, check=True)
+    cmd = ["./gradlew", ":shared:jvmJar", ":shared:generateActualResourceCollectorsForAndroidMain",
+           "--no-configuration-cache", "-q"]
+    for delay in (30, 60, None):
+        done = subprocess.run(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if not done.returncode:
+            break
+        transient = any(t in done.stdout for t in (
+            "Received status code 429", "was not found in any of the following sources", "Could not resolve",
+            "Read timed out", "Connection reset",
+        ))
+        if delay is None or not transient:
+            print(done.stdout[-3000:], flush=True)
+            done.check_returncode()
+        print(f"Gradle plugin/dependency resolution failed transiently; retrying in {delay}s.", flush=True)
+        time.sleep(delay)
     expected = resources(next((root / "shared/build/libs").glob("*.jar")))
     assert set(expected) == {"composeResources/sample.generated.resources/" + path
                              for path in ("values/strings.commonMain.cvr", "files/sample.txt")}, expected

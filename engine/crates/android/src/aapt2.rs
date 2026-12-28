@@ -27,6 +27,21 @@ pub fn unpack(jar: &Path, store: &Path) -> Result<PathBuf> {
     Ok(exe)
 }
 
+// A concurrent fork can briefly hold a writable descriptor to the newly
+// unpacked binary even after rename. Only retry a failed exec, never a
+// daemon handshake or a resource command that might already have run.
+fn retry_busy<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for ms in [1, 2, 4, 8, 16, 32, 64, 128] {
+        match spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+            }
+            result => return result,
+        }
+    }
+    spawn()
+}
+
 struct Daemon {
     child: Child,
     stdin: ChildStdin,
@@ -35,12 +50,13 @@ struct Daemon {
 
 impl Daemon {
     fn start(exe: &Path) -> Result<Daemon> {
-        let mut child = own_pipes_only(&mut Command::new(exe))
+        let mut command = Command::new(exe);
+        own_pipes_only(&mut command)
             .arg("m")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = retry_busy(|| command.spawn())
             .map_err(|e| Error::at(exe, format!("cannot start aapt2: {e}")))?;
         let mut stdout = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
@@ -462,6 +478,43 @@ mod tests {
             let e = check_name(&file(f, n)).unwrap_err();
             assert!(e.0.starts_with(&format!("res/{f}/{n}: ")), "{e}");
         }
+    }
+
+    #[test]
+    fn only_busy_executables_are_retried_and_retries_are_bounded() {
+        use std::io::ErrorKind::{ExecutableFileBusy, PermissionDenied};
+        let mut attempts = 0;
+        let result = retry_busy(|| {
+            attempts += 1;
+            if attempts < 3 { Err(ExecutableFileBusy.into()) } else { Ok(42) }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, 3);
+        for (kind, expected) in [(PermissionDenied, 1), (ExecutableFileBusy, 9)] {
+            let mut attempts = 0;
+            let error = retry_busy::<()>(|| { attempts += 1; Err(kind.into()) }).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_recovers_when_a_writer_releases_the_program() {
+        let exe = temp_beside(&std::env::current_exe().unwrap());
+        std::fs::copy("/bin/true", &exe).unwrap();
+        let mut writer = Some(std::fs::OpenOptions::new().write(true).open(&exe).unwrap());
+        let mut command = Command::new(&exe);
+        let mut attempts = 0;
+        let mut child = retry_busy(|| {
+            attempts += 1;
+            let result = command.spawn();
+            drop(writer.take());
+            result
+        }).unwrap();
+        assert!(child.wait().unwrap().success());
+        std::fs::remove_file(exe).unwrap();
+        assert!(attempts >= 2);
     }
 
     #[test]

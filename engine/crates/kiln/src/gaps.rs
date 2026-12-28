@@ -80,11 +80,37 @@ fn versions_resolved(model: &Value) -> bool {
     })
 }
 
+// Element X 608f229d, Gradle 9.9.4. The precompiled scripts and their
+// helpers share one JAR. They configure ordinary Android/JVM, Compose,
+// dependency and test settings. Verify those separately as for other builds.
+const ELEMENT_JAR: &str = "e1fac7689d2e006630740f0c12c5d5d6cfc1ab99a815e042c207b88c0a1f4fe1";
+const ELEMENT_COMMON: &str = "Io_element_androidCommonPlugin";
+fn element_convention(model: &Value, class: &str) -> bool {
+    let evidence = &model["elementConventions"];
+    if evidence[class] != ELEMENT_JAR || evidence[ELEMENT_COMMON] != ELEMENT_JAR ||
+        !words(&model["plugins"]).contains(&ELEMENT_COMMON) { return false; }
+    match class {
+        ELEMENT_COMMON => true,
+        "Io_element_androidRootPlugin" => model["variant"] == "fdroidDebug" && model["gradle"] == "9.9.4",
+        "Io_element_androidComposeApplicationPlugin" => model["kind"] == "androidApplication",
+        "Io_element_androidComposeLibraryPlugin" | "Io_element_androidLibraryPlugin" => model["kind"] == "androidLibrary",
+        "Io_element_jvmLibraryPlugin" => model["kind"] == "jvmLibrary",
+        _ => false,
+    }
+}
+
 // Conversion infers features from the short class name. Do not let a
 // same-named convention plugin stand in for a compiler integration.
 fn unknown_plugins(model: &Value, advice: &mut Vec<String>) -> Vec<String> {
     let mut unknown = kiln_xdl::convert::unknown_plugins(model);
     for plugin in words(&model["plugins"]) {
+        if plugin.starts_with("Io_element_") && element_convention(model, plugin) {
+            if let Some(i) = unknown.iter().position(|u| u == plugin) {
+                unknown.remove(i);
+                let note = "Element X fdroidDebug conventions were imported. Keep Gradle for quality checks, coverage and screenshots.";
+                if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
+            }
+        }
         let Some((package, name)) = plugin.trim_end_matches("_Decorated").rsplit_once('.') else { continue };
         if let Some((hash, note)) = separate_tool(plugin) {
             if model["inactiveTools"][plugin] == hash {
@@ -199,6 +225,17 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
         }
         if path != ":" {
             let mut unknown = unknown_plugins(x, &mut advice);
+            if words(&x["plugins"]).contains(&"app.cash.paparazzi.gradle.PaparazziPlugin") {
+                if let Some(v) = x["variant"].as_str().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric())) {
+                    let v = kiln_xdl::project::upper(v);
+                    if x["paparazziResources"] == format!("preparePaparazzi{v}Resources") {
+                        if let Some(i) = unknown.iter().position(|s| s == "PaparazziPlugin") {
+                            unknown.remove(i);
+                            out.push(format!("{path}: test{v}UnitTest requires preparePaparazzi{v}Resources. Kiln cannot prepare Paparazzi resources, even with screenshot classes excluded"));
+                        }
+                    }
+                }
+            }
             if licensee {
                 if let Some(i) = unknown.iter().position(|s| s == "LicenseePlugin") { unknown.remove(i); }
             }
@@ -1153,6 +1190,38 @@ fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn element_requires_reviewed_common_and_matching_module() {
+        let library = "Io_element_androidComposeLibraryPlugin";
+        let mut m = serde_json::json!({
+            "kind": "androidLibrary", "plugins": [ELEMENT_COMMON, library, "app.cash.paparazzi.gradle.PaparazziPlugin"],
+            "elementConventions": {(ELEMENT_COMMON): ELEMENT_JAR, (library): ELEMENT_JAR}
+        });
+        let mut advice = vec![];
+        assert_eq!(unknown_plugins(&m, &mut advice), ["PaparazziPlugin"]);
+        assert_eq!(advice.len(), 1);
+        m["kind"] = "jvmLibrary".into();
+        assert_eq!(unknown_plugins(&m, &mut vec![]), [library, "PaparazziPlugin"]);
+        m["kind"] = "androidLibrary".into();
+        for bad in [Value::Null, "other".into()] {
+            m["elementConventions"][ELEMENT_COMMON] = bad;
+            assert_eq!(unknown_plugins(&m, &mut vec![]), [ELEMENT_COMMON, library, "PaparazziPlugin"]);
+        }
+    }
+
+    #[test]
+    fn paparazzi_stays_blocking_with_or_without_a_resource_task() {
+        let observed = gaps(r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"],"paparazziResources":"preparePaparazziDebugResources"}"#);
+        assert_eq!(observed, [":app: testDebugUnitTest requires preparePaparazziDebugResources. Kiln cannot prepare Paparazzi resources, even with screenshot classes excluded"]);
+        for missing in [
+            r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"]}"#,
+            r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"],"paparazziResources":"preparePaparazziReleaseResources"}"#,
+            r#"{"plugins":["other.PaparazziPlugin"],"paparazziResources":"preparePaparazziDebugResources"}"#,
+        ] {
+            assert_eq!(gaps(missing), ["the plugin PaparazziPlugin (:app): Kiln does not know what it does"]);
+        }
+    }
+
     #[test]
     fn compiler_plugin_wrappers_require_matching_gradle_evidence() {
         let wrapper = "org.jetbrains.kotlin.allopen.gradle.AllOpenGradleSubplugin";

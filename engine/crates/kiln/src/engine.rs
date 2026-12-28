@@ -329,11 +329,27 @@ impl Engine {
     }
     /// Looks at a class folder or jar after a step wrote it, and remembers its version. `None` if it is not there.
     pub fn look(&self, out: &str, path: &Path, kotlin: &Msg) -> Res<Option<Ver>> {
-        self.index(out, path, kotlin, None)
+        self.index(out, path, kotlin, None, None)
     }
 
-    pub fn index(&self, out: &str, path: &Path, kotlin: &Msg, snapshot: Option<String>) -> Res<Option<Ver>> {
+    pub fn describe_jar_classes(&self, path: &Path) -> Res<String> {
+        let mut text = String::new();
+        let a = android(Archive::open(path))?;
+        for e in a.entries.iter().filter(|e| e.name.ends_with(".class")) {
+            text.push_str(&describe_class(&android(a.read(e))?)?);
+        }
+        Ok(text)
+    }
+
+    pub fn index(&self, out: &str, path: &Path, kotlin: &Msg, snapshot: Option<String>, restored: Option<(String, String)>) -> Res<Option<Ver>> {
         if !path.exists() { self.saved.lock().unwrap().outs.remove(out); return Ok(None); }
+        if let (Some(snap), Some((all, id))) = (snapshot.as_ref(), restored) {
+            if Path::new(snap).is_file() && self.dir.join("classes").join(&id).is_file() {
+                let v = Ver { all, snap: snap.clone(), classes: id };
+                self.saved.lock().unwrap().outs.insert(out.into(), v.clone());
+                return Ok(Some(v));
+            }
+        }
         let mut tree = vec![];
         let all = if path.is_dir() {
             for file in crate::files::list(path, &|_| true) {

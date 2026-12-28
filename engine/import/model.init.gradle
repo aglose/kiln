@@ -1770,6 +1770,14 @@ def describe = { p ->
       engines: attempt { ["includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
       forkEvery: attempt { run.forkEvery }, environmentChanged: attempt { run.environment != System.getenv() },
       heap: attempt { run.maxHeapSize }, arguments: attempt { run.jvmArgs.findAll { !it.contains(p.rootDir.path) } }, properties: attempt { (run.systemProperties.findAll { k, x -> k != "java.awt.headless" && x != null } + (p.plugins.any { it.class.name.contains("Roborazzi") } ? p.providers.gradlePropertiesPrefixedBy("roborazzi.").get() : [:])).collectEntries { k, x -> [k as String, x as String] }.findAll { k, x -> !x.contains(p.rootDir.path) } }, forks: attempt { run.maxParallelForks }, platform: attempt { run.testFramework.class.name.contains("JUnitPlatform") }]
+    // Paparazzi configures ordinary unit tests even when screenshot
+    // classes are filtered out. Record an observed edge, never infer it.
+    if (run != null && a && p.plugins.hasPlugin("app.cash.paparazzi")) {
+      m.paparazziResources = attempt {
+        def prepare = p.tasks.getByName("preparePaparazzi${cap(v)}Resources")
+        run.taskDependencies.getDependencies(run).contains(prepare) ? prepare.name : null
+      }
+    }
     m.testCompile = classpath(p, "${u}CompileClasspath"); m.testRuntime = classpath(p, "${u}RuntimeClasspath")
     def testKsp = a ? "ksp${cap(v)}UnitTestKotlinProcessorClasspath".toString() : "kspTestKotlinProcessorClasspath"
     m.testProcessors = classpath(p, testKsp, "jar")
@@ -2135,8 +2143,31 @@ if (gradle.parent == null) {
       }
       hashes
     }
+    // These conventions share one precompiled script JAR, including their
+    // helpers. Only attest to the ordinary fdroidDebug configuration. Keep
+    // independent tool, task, compiler, test and dependency checks enabled.
+    def elementConventions = { p ->
+      if (V != "fdroidDebug" || !p.plugins.hasPlugin("io.element.android-common") ||
+          gradle.gradleVersion != "9.9.4" || p.extensions.extraProperties.get("isEnterpriseBuild") != false ||
+          ["allWarningsAsErrors", "composeCompilerReports", "composeCompilerMetrics", "koverInstrumentation"].any {
+            p.providers.gradleProperty(it).orNull?.toBoolean()
+          } || gradle.startParameter.taskNames.any { it ==~ /(?i).*(paparazzi|kover).*/ } ||
+          !p.tasks.names.contains("detektFull") ||
+          (p.plugins.hasPlugin("org.jetbrains.kotlinx.kover") &&
+           p.extensions.getByName("kover").currentProject.instrumentation.disabledForAll.orNull != true)) return null
+      def result = [:]
+      ["android-common", "android-root", "android-compose-application", "android-compose-library",
+       "android-library", "jvm-library"].each { suffix ->
+        def plugin = p.plugins.findPlugin("io.element." + suffix)
+        if (plugin != null) result[plugin.class.name] = jarHash(plugin)
+      }
+      result
+    }
+    def rootConventions = attempt { elementConventions(root) }
     mods.each { m ->
       def proj = projectsByPath[m.path]
+      def conventions = attempt { elementConventions(proj) }
+      if (conventions) m.elementConventions = conventions
       if (proj != null) {
         if (m.kmp?.composeResources) m.kmp.composeResources.plugin = attempt { fingerprint(proj, "org.jetbrains.compose") }
         if (m.kmp?.composeResourcesDisabled != null) m.kmp.composeResourcesDisabled.plugin = attempt { fingerprint(proj, "org.jetbrains.compose") }
@@ -2164,7 +2195,7 @@ if (gradle.parent == null) {
         }
       }
     }
-    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, userHome: System.getProperty("user.home"), name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, inactiveTools: inactiveTools(root), includedDirs: includedDirs.toList(), staticTools: described.find { it.path == ":" }?.staticTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
+    out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, userHome: System.getProperty("user.home"), name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, elementConventions: rootConventions, inactiveTools: inactiveTools(root), includedDirs: includedDirs.toList(), staticTools: described.find { it.path == ":" }?.staticTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
   }
 } else if (gradle.parent.ext.has("kilnRegister")) {
   gradle.beforeProject { p -> gradle.parent.ext.kilnRegister.call(p) }

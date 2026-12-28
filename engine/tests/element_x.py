@@ -3,9 +3,11 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+from zipfile import ZipFile
 
 from import_ci import import_variant, refused
 
@@ -15,24 +17,13 @@ VARIANT = "fdroidDebug"
 
 
 def diagnostics(messages):
-    # Long plugin messages list every module that applied the same plugin.
-    plugins = """Io_element_androidCommonPlugin Io_element_androidComposeApplicationPlugin
-        Io_element_androidComposeLibraryPlugin Io_element_androidLibraryPlugin
-        Io_element_androidRootPlugin Io_element_jvmLibraryPlugin
-        PaparazziPlugin"""
-    expected = set(plugins.split())
-    if not messages or messages[0] != "Kiln would build something else than Gradle here:":
-        raise AssertionError("Comparison did not run\n" + "\n".join(messages[:12])[:2400])
-    if not messages[-1].startswith("Say it in the build files"):
-        raise AssertionError("Incomplete comparison result")
-    actual = []
-    for message in messages[1:-1]:
-        match = re.fullmatch(r"- the plugin (\w+) \(.+\): Kiln does not know what it does", message)
-        actual.append(match[1] if match else message)
-    if Counter(actual) != Counter(expected):
-        added = list((Counter(actual) - Counter(expected)).elements())
-        missing = sorted(expected - set(actual))
-        raise AssertionError(f"Unexpected diagnostics: {added}\nMissing diagnostics: {missing}"[:2400])
+    expected = [
+        "Kiln would build something else than Gradle here:",
+        "- :libraries:compound, :tests:uitests: testDebugUnitTest requires preparePaparazziDebugResources. "
+        "Kiln cannot prepare Paparazzi resources, even with screenshot classes excluded",
+    ]
+    if messages[:-1] != expected or not messages[-1].startswith("Say it in the build files"):
+        raise AssertionError("Unexpected Element X import result\n" + "\n".join(messages[:12])[:2400])
 
 
 def compare(root, messages):
@@ -42,6 +33,16 @@ def compare(root, messages):
     expected = {"androidApplication": 1, "androidLibrary": 264, "jvmLibrary": 5, "none": 92}
     if model["variant"] != VARIANT or Counter(m["kind"] for m in modules) != expected:
         raise AssertionError("Element X variant or module graph changed")
+    evidence = Counter(name for m in [model, *modules] for name in m.get("elementConventions", {}))
+    assert evidence == {
+        "Io_element_androidCommonPlugin": 273, "Io_element_androidRootPlugin": 1,
+        "Io_element_androidLibraryPlugin": 125, "Io_element_androidComposeLibraryPlugin": 139,
+        "Io_element_androidComposeApplicationPlugin": 1, "Io_element_jvmLibraryPlugin": 3,
+    }, evidence
+    for path in (":libraries:compound", ":tests:uitests"):
+        module = next(m for m in modules if m["path"] == path)
+        assert module["paparazziResources"] == "preparePaparazziDebugResources"
+        assert "**/screenshot/**" in module["testRun"]["excludeClasses"]
     app = next(m for m in modules if m["path"] == ":app")
     login = next(m for m in modules if m["path"] == ":features:login:impl")
     matrix = next(m for m in modules if m["path"] == ":libraries:matrix:api")
@@ -129,14 +130,73 @@ def compare(root, messages):
             raise AssertionError(f"{field} order differs from Gradle")
     if "last import did not pass" not in refused(root, "build", "--locked", "--offline")[0]:
         raise AssertionError("The import refusal did not block the build")
-    print("270 modules, 465 ordered runtime entries, 7 known diagnostics, build blocked")
+    print("270 modules, 465 ordered runtime entries, 6 reviewed conventions, Paparazzi still required, build blocked")
 
 
-def verify_tasks(root):
+def reference_apks(root):
+    """Compare the Gradle deliverables with the imported split and license model."""
+    model = json.loads((root / ".kiln/gradle.json").read_text())
+    app = next(m for m in model["modules"] if m["path"] == ":app")
+    android = app["android"]
+    offsets = android["splits"]["abi"]["versionCodeOffsets"]
+    expected = {**offsets, "universal": 0}
+    tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+    folder = root / "app/build/outputs/apk/fdroid/debug"
+    packages = set()
+    for apk in sorted(folder.glob("*.apk")):
+        subprocess.run([tools / "apksigner", "verify", apk], check=True)
+        subprocess.run([tools / "zipalign", "-c", "4", apk], check=True)
+        badging = subprocess.check_output([tools / "aapt2", "dump", "badging", apk], text=True)
+        package = re.search(r"^package: name='([^']+)' versionCode='(\d+)'", badging)
+        if not package:
+            raise ValueError(f"Missing package identity in {apk.name}")
+        packages.add(package[1])
+        with ZipFile(apk) as archive:
+            abi_set = {n.split("/")[1] for n in archive.namelist() if n.startswith("lib/") and n.endswith(".so")}
+            if abi_set == set(offsets):
+                abi = "universal"
+            elif len(abi_set) == 1:
+                abi, = abi_set
+            else:
+                raise ValueError(f"Unexpected native libraries in {apk.name}: {abi_set}")
+            if abi not in expected or int(package[2]) != android["versionCode"] + expected.pop(abi):
+                raise ValueError(f"Duplicate or invalid split {abi} in {apk.name}")
+            data = archive.read("assets/licensee-artifacts.json")
+            if hashlib.sha256(data).hexdigest() != app["licensee"]["sha256"]:
+                raise ValueError(f"Licensee payload changed in {apk.name}")
+            if "classes.dex" not in archive.namelist():
+                raise ValueError(f"Missing bytecode in {apk.name}")
+        print(f"Verified signed Gradle APK {apk.name} ({abi}, {package[2]})")
+    if expected or packages != {app["effective"]["applicationId"]}:
+        raise ValueError(f"Missing splits {sorted(expected)} or unexpected app IDs {sorted(packages)}")
+
+
+def verify_test_resources(root):
+    # Gradle transform directory hashes and iteration order are machine-specific.
+    for module, package, counts in [
+        ("libraries/compound", "io.element.android.compound", (58, 2, 0, 34, 2, 0)),
+        ("tests/uitests", "ui", (292, 2, 189, 93, 191, 5)),
+    ]:
+        config = json.loads((root / module / "build/intermediates/paparazzi/debug/resources.json").read_bytes())
+        fields = ("resourcePackageNames", "projectResourceDirs", "moduleResourceDirs",
+                  "aarExplodedDirs", "projectAssetDirs", "aarAssetDirs")
+        assert config["mainPackage"] == config["resourcePackageNames"][0] == package
+        assert str(config["targetSdkVersion"]) == "37"
+        assert tuple(len(config[key]) for key in fields) == counts, module
+        print(f"{module}: verified Paparazzi resource inputs for {package}")
+
+
+def verify_tasks(root, build_apks=False):
     # Optional live reference run on the pinned checkout, separate from import.
     # Screenshot classes are excluded, but ordinary test tasks still use Paparazzi.
     probe = root / ".kiln/audit.gradle"
     probe.write_text("""\
+// A requested task containing "paparazzi" changes test selection in Element X.
+gradle.projectsEvaluated {
+    if (gradle.parent == null) gradle.rootProject.tasks.register("kilnAuditResources") {
+        dependsOn(":libraries:compound:preparePaparazziDebugResources", ":tests:uitests:preparePaparazziDebugResources")
+    }
+}
 gradle.taskGraph.whenReady {
     if (gradle.parent != null) return
     def root = gradle.rootProject
@@ -153,9 +213,20 @@ gradle.taskGraph.whenReady {
     }
 }
 """)
-    subprocess.run(["./gradlew", "-q", "--no-configuration-cache", "--no-configure-on-demand",
+    # AGP schedules one packaging worker per ABI plus the universal APK.
+    # Avoid packaging several copies of the native SDK at once. A fresh
+    # reference job has no subsequent build to consume local cache entries.
+    assembly = [
+        "--max-workers=1", "--no-build-cache", "-Pkotlin.compiler.execution.strategy=in-process",
+        ":app:assembleFdroidDebug",
+    ] if build_apks else []
+    subprocess.run(["./gradlew", "-q", "--stacktrace", "--no-configuration-cache", "--no-configure-on-demand",
                     "-Dorg.gradle.unsafe.isolated-projects=false", "-I", str(probe),
-                    ":app:copyFdroidDebugLicenseeReportToAssets"], cwd=root, check=True)
+                    ":app:copyFdroidDebugLicenseeReportToAssets", ":kilnAuditResources",
+                    *assembly], cwd=root, check=True)
+    verify_test_resources(root)
+    if build_apks:
+        reference_apks(root)
     build = root / "app/build"
     report = (build / "reports/licensee/androidFdroidDebug/artifacts.json").read_bytes()
     assert report == (build / "generated/assets/copyFdroidDebugLicenseeReportToAssets/licensee-artifacts.json").read_bytes()
@@ -175,7 +246,7 @@ def check(root):
     advice = []
     compare(root, import_variant(root, VARIANT, advice))
     assert sorted(note.split()[0] for note in advice) == [
-        "Dependency-Check", "Detekt", "Firebase", "Gradle", "Kover", "Licensee", "Module", "ktlint-gradle",
+        "Dependency-Check", "Detekt", "Element", "Firebase", "Gradle", "Kover", "Licensee", "Module", "ktlint-gradle",
     ], advice
 
 
@@ -183,7 +254,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("project", type=Path)
     parser.add_argument("--verify-tasks", action="store_true", help="also run the pinned Licensee task and inspect unit test wiring")
+    parser.add_argument("--reference-apks", action="store_true", help="also check Gradle APKs against the imported model")
     args = parser.parse_args()
     check(args.project.resolve())
-    if args.verify_tasks:
-        verify_tasks(args.project.resolve())
+    if args.verify_tasks or args.reference_apks:
+        verify_tasks(args.project.resolve(), args.reference_apks)
