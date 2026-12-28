@@ -1424,7 +1424,14 @@ def describe = { p ->
             gaps << "KMP Android compile SDK platform"
           }
           if (t.compilations.findByName("hostTest") != null) cfg.hostTest = true
-          if (t.compilations.findByName("deviceTest") != null) cfg.deviceTest = true
+          def deviceCompilation = t.compilations.findByName("deviceTest")
+          if (deviceCompilation != null) {
+            cfg.deviceTest = true
+            cfg.deviceRunner = attempt { deviceCompilation.instrumentationRunner }
+            if (!cfg.deviceRunner) gaps << "KMP Android device test runner"
+            def args = attempt { deviceCompilation.instrumentationRunnerArguments }
+            if (args == null || !args.isEmpty()) gaps << "KMP Android device test runner arguments"
+          }
         }
         cfg.minSdk = legacy ? a.defaultConfig.minSdk : t.minSdk
         m.agp = attempt { t.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
@@ -1679,6 +1686,15 @@ def describe = { p ->
       if (aliases) m.android.standardDebugAliases = aliases
     }
     v = variantOf(a); m.effective = effective(p, a, app, testMod, feature, hasAndroidTest, v, holders, resourcesOf); m.android.constantsInEffect = constants(m.effective?.buildConfigFields); m.variant = v; m.agp = attempt { a.class.classLoader.loadClass("com.android.Version").getField("ANDROID_GRADLE_PLUGIN_VERSION").get(null) }
+    // The baseline profile plugin can leave dexLayoutOptimization unset.
+    // Read the effective R8 input for this variant, including AGP defaults.
+    if (app && p.plugins.hasPlugin("androidx.baselineprofile")) {
+      def shrink = p.tasks.findByName("minify${cap(v)}WithR8".toString())
+      if (shrink != null) {
+        def enabled = attempt { shrink.inputProfileForDexStartupOptimization.isPresent() }
+        if (enabled != null) m.android.dexLayoutOptimization = enabled
+      }
+    }
     if (app) attempt { gitFields(p, m.android.constantsInEffect) }
     if (app) {
       def code = attempt { universalCode(p, m) }
