@@ -31,6 +31,10 @@ class PrivateAction(unittest.TestCase):
                 result = run(**change)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("install_sdk", result.stdout)
+            device = run(MODE="device")
+            self.assertEqual(device.returncode, 0, device.stderr)
+            self.assertEqual(device.stdout.splitlines()[-1],
+                             "-B|tests/homesafe_device.py|private tree|--apksim-image|ghcr.io/aglose/apksim:0.95.0|--verify-app-apk|")
             for mode, flags in [("debug", ""), ("debug-lint", "--lint|"),
                                 ("release-import", "--variant|release|--import-only|")]:
                 result = run(MODE=mode)

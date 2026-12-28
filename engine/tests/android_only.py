@@ -51,7 +51,10 @@ kotlin { jvm("desktop") }
 }
 kotlin {
     jvm("desktop")
-    android { namespace = 'sample.shared'; compileSdk = 36; minSdk = 24 }
+    android {
+        namespace = 'sample.shared'; compileSdk = 36; minSdk = 24
+        withDeviceTestBuilder { sourceSetTreeName = 'test' }
+    }
     iosSimulatorArm64()
     sourceSets {
         commonMain { dependencies { implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2' } }
@@ -90,6 +93,9 @@ kotlin {
     assert targets["jvm"]["targetName"] == "desktop"
 
     lock = (root / "kiln.lock").read_bytes()
+    assert targets["android"]["deviceTest"] is True
+    for kind in ("compile", "runtime"):
+        assert f"[{kind} :shared@androidTest debug]".encode() in lock
     saved = ("--model", model, "--offline")
     verified = kiln(root, "check", *scoped, *saved)
     assert verified["gaps"] == verified["order"] == [], verified

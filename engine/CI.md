@@ -165,7 +165,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: [debug-lint, release-import]
+        check: [debug-lint, device, release-import]
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -189,3 +189,42 @@ existing Greenlight job until the private comparison and handoff both pass.
 
 The `release-import` job verifies the release dependency model only. A
 successful import says nothing about the signing identity or runtime.
+
+### Headless device tests
+
+The private `device` job runs the app end-to-end tests and Android device
+suites declared by the KMP libraries. It pairs each Gradle APK with its own
+test APK and does the same for Kiln. The debug import locks the declared KMP
+device dependencies before assembly. For a local run with a trusted apksim
+installation, use the instrument driver that ships with it.
+
+```sh
+python3 -B engine/tests/homesafe_device.py "$HOMESAFE" --verify-app-apk \
+  --instrument-script "$APKSIM_HOME/scripts/instrument.py" --report "$PRIVATE_RESULTS/device.json"
+```
+
+Both runners use `--headless --no-network` to keep the simulator off screen
+and limit the app to the local fake server. The Linux job pins the same
+apksim 0.95.0 image as the reference workflow. A timeout or shared failure
+blocks qualification even if both tools report the same failing test.
+The simulator check does not establish parity on a physical device.
+
+### Release review
+
+Use the private runner's prebuilt bundles and R8 evidence. Supply the independently
+trusted upload certificate fingerprint (SHA-256), never a private key or password.
+
+```sh
+python3 -B engine/tests/homesafe_release.py compare \
+  --reference "$GRADLE_AAB" --candidate "$KILN_AAB" \
+  --reference-r8 "$GRADLE_MAPPING_DIR" --candidate-r8 "$KILN_RELEASE_MODULE_DIR" \
+  --expected-cert-sha256-file "$UPLOAD_CERT_FINGERPRINT"
+```
+
+The Gradle directory is normally `androidApp/build/outputs/mapping/release`
+and the Kiln directory is `.kiln/release/androidApp`. Keep both with the
+matching build outputs. Debug fallback signing cannot qualify a release.
+Investigate differences in kept classes even when the R8 configurations
+agree. Static bundle checks cannot establish runtime behavior. Keep the
+current release job until a signed build has also passed installation,
+launch, push delivery and the app's release journeys on trusted devices.

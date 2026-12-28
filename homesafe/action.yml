@@ -2,7 +2,7 @@ name: HomeSafe Android migration check
 description: Compare a trusted private Gradle checkout with a fresh Android-only Kiln import
 inputs:
   check:
-    description: Choose debug, debug-lint, or release-import
+    description: Choose debug, debug-lint, device, or release-import
     default: debug
 runs:
   using: composite
@@ -21,9 +21,14 @@ runs:
           echo 'Use manual dispatch in a private repository on Linux.'
           exit 1
         fi
+        driver=tests/homesafe.py
         case "$MODE" in
           debug) set -- ;;
           debug-lint) set -- --lint ;;
+          device)
+            driver=tests/homesafe_device.py
+            set -- --apksim-image ghcr.io/aglose/apksim:0.95.0 --verify-app-apk
+            ;;
           release-import) set -- --variant release --import-only ;;
           *) echo 'Unknown Android gate'; exit 1 ;;
         esac
@@ -31,4 +36,4 @@ runs:
         python3 tests/install_sdk.py 'platforms;android-37.0' 'platforms;android-36' 'build-tools;36.0.0' 'cmdline-tools;24.0'
         cargo build --target-dir target --locked --release -j 2 -p kiln
         export PATH="$PWD/target/release:$PATH"
-        python3 -B tests/homesafe.py "$GITHUB_WORKSPACE" "$@"
+        python3 -B "$driver" "$GITHUB_WORKSPACE" "$@"

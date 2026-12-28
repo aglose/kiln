@@ -235,7 +235,12 @@ fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, 
     pending.lists.insert("import".into(), vec!["pending".into()]);
     let mut how = how.clone();
     for x in m["modules"].as_array().into_iter().flatten() {
-        if x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() || x["kind"] == "androidTest" {
+        // KMP exposes its device compilation on the Android target, not
+        // as a top-level androidTest classpath. Lock it during scoped debug
+        // import so CI can assemble every suite without rewriting the lock.
+        let kmp_device = android_only && v == "debug" && x["kind"] == "kmpLibrary"
+            && x["kmp"]["targets"]["android"]["deviceTest"] == true;
+        if kmp_device || x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() || x["kind"] == "androidTest" {
             if let Some(path) = x["path"].as_str() {
                 let mv = x["variant"].as_str().unwrap_or(&v).to_string();
                 how.instrument.insert((path.to_string(), mv));
