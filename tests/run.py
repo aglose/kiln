@@ -273,7 +273,12 @@ class Check:
             env.update(HOME=str(h), GITHUB_WORKSPACE=str(ws), ACTIONS_RESULTS_URL=f"http://127.0.0.1:{srv.server_port}/", ACTIONS_RUNTIME_TOKEN="tok", ACTIONS_CACHE_SERVICE_V2="true", TANDOOR_PATH="~/.gradle", TANDOOR_KEY=key, TANDOOR_RESTORE_KEYS="other-\ng-", TANDOOR_LATER=later, OUT=str(out)); env.update(e)
             r = subprocess.run(["node", "-e", f"const w = (k, v) => require('fs').appendFileSync(process.env.OUT, k + '=' + v + '\\n'); require('{TANDOOR.parent}/scripts/restore.js')({{ core: {{ info: console.log, setSecret: () => 0, setOutput: w, exportVariable: w }} }}).then(r => console.log('=' + r))"], env=env, capture_output=True, text=True, timeout=60)
             r.all = r.stdout + r.stderr; r.ok = r.stdout.strip().endswith("=true"); r.out = dict(x.split("=", 1) for x in out.read_text().splitlines()); return r
-        same = lambda: src.is_dir() and {str(p.relative_to(src)): p.read_bytes() for p in src.rglob("*") if p.is_file() and "link" not in p.parts} == files and os.readlink(src / "caches/link") == "ü" and (src / "caches/ü/empty").stat().st_mtime == 1e9
+        # macOS tar can emit decomposed Unicode for both names and link targets.
+        # Keep byte-for-byte path assertions on filesystems where these are distinct.
+        import unicodedata
+        def spelling(name):
+            return unicodedata.normalize("NFC", name) if sys.platform == "darwin" else name
+        same = lambda: src.is_dir() and {spelling(str(p.relative_to(src))): p.read_bytes() for p in src.rglob("*") if p.is_file() and "link" not in p.parts} == files and spelling(os.readlink(src / "caches/link")) == "ü" and (src / "caches/ü/empty").stat().st_mtime == 1e9
         clean = lambda: not list(h.glob(".tandoor-home-*"))
         r = go("flaky"); self.ok("fast restore, with a server that often says no", r.ok and same() and clean() and r.out == {"matched": "g-1", "hit": "true"} and "hunter9" not in r.all, r.all)
         w(src / "init.d/x.gradle", "mine"); w(src / "caches/ü/empty", "old"); (src / "caches/link").unlink(); r = go(key="g-2", keep=True); mine = (src / "init.d/x.gradle").read_text() == "mine"; shutil.rmtree(src / "init.d"); self.ok("into a folder that has files, by a restore key", r.ok and mine and same() and r.out["hit"] == "false", r.all)
