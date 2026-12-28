@@ -957,6 +957,28 @@ def staticTools = { p ->
   out ?: null
 }
 
+// Only the standard release generator with a single module-root input is
+// modeled here. Never serialize Firebase data or run the task to inspect it.
+def googleServicesRelease = { p, m ->
+  def plugin = p.plugins.findPlugin("com.google.gms.google-services")
+  def t = p.tasks.getByName("processReleaseGoogleServices")
+  if (rawClass(plugin).name != "com.google.gms.googleservices.GoogleServicesPlugin" ||
+      rawClass(t).name != "com.google.gms.googleservices.GoogleServicesTask" || !fromPlugin(t, plugin)) return false
+  def jar = new File(rawClass(t).protectionDomain.codeSource.location.toURI())
+  // com.google.gms:google-services:4.6.0
+  if (java.security.MessageDigest.getInstance("SHA-256").digest(jar.bytes).encodeHex().toString() !=
+      "9371829d9cd6abd85a3449d8979fbde97fd299fabeff359e464666fc8588de2e") return false
+  t.enabled && t.onlyIf.specs*.description == ["Task is enabled"] &&
+    t.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] &&
+    t.actions[0].displayName == "Execute action" && t.finalizedBy.getDependencies(t).empty &&
+    t.taskDependencies.getDependencies(t).empty && !t.debugBuild.get() &&
+    t.applicationId.get() == m.effective.applicationId && m.effective.sets == ["main", "release"] &&
+    t.outputDirectory.get().asFile == p.layout.buildDirectory.dir("generated/res/processReleaseGoogleServices").get().asFile &&
+    t.googleServicesJsonFiles.get().findAll { it.isFile() }.toList() == [p.file("google-services.json")] &&
+    !m.effective.sets.any { p.file("src/$it/google-services.json").exists() } &&
+    !t.appCheckConfigFiles.getOrElse([]).any { it.exists() }
+}
+
 // Licensee resolves more than runtime files (notably Kotlin multiplatform
 // metadata). Inspect its normalized POM inputs and policy without executing
 // either Gradle task or reading a possibly stale report from build/.
@@ -1810,6 +1832,8 @@ def describe = { p ->
     if (sql) m.sqlDelight = sql
   }
   if (m.kind == "androidApplication") {
+    if (v == "release" && p.plugins.hasPlugin("com.google.gms.google-services") &&
+        attempt { googleServicesRelease(p, m) } == true) m.verifiedGoogleServicesRelease = true
     def data = attempt { licensee(p, v) }
     if (data) m.licensee = data
   }
