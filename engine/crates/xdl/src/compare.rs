@@ -1,7 +1,7 @@
 //! Compares what the build files say with what Gradle knows, module by module and value by value. Nothing is passed
 //! over: a value that is only on one side is a line in the result, with a reason where one is known.
 
-use crate::convert::{internal, metro_runtime, EXCLUDES, MERGES, PLUGIN_ARGUMENTS};
+use crate::convert::{internal, is_hot_reload_dev, metro_runtime, EXCLUDES, MERGES, PLUGIN_ARGUMENTS};
 use crate::outside::Given;
 use crate::project::{Android, Module, Metro, ModuleKind, On, Project};
 use serde_json::Value as Json;
@@ -96,7 +96,7 @@ impl Compare<'_> {
 
     fn dependencies(&mut self, t: &Json, root: &str) {
         let mut theirs = vec![];
-        for (c, all) in t["declared"].as_object().into_iter().flatten().filter(|c| !internal(c.0)) {
+        for (c, all) in t["declared"].as_object().into_iter().flatten().filter(|c| !internal(c.0) && !is_hot_reload_dev(t, c.0)) {
             for d in all.as_array().into_iter().flatten() {
                 if c == "androidTestUtil" {
                     if let Some(files) = crate::convert::device_helper_files(root, &self.m.dir, &d["files"]) {
@@ -221,7 +221,9 @@ impl Compare<'_> {
                 ]);
             }
             if let Some(r) = &m.features.room {
-                ours.push(format!("room.generateKotlin={}", r.generate_kotlin));
+                if r.version < 3 {
+                    ours.push(format!("room.generateKotlin={}", r.generate_kotlin));
+                }
                 ours.extend(r.schema_directory.iter().map(|d| format!("room.internal.schemaInput={root}/{d}")));
             }
             let mut theirs: BTreeSet<String> = tasks["ksp"]["options"].as_object().into_iter().flatten().map(|(k, v)| {

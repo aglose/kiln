@@ -250,6 +250,8 @@ record Fixtures {
 
 /// Tests on this computer, in `src/test`.
 record UnitTests {
+  /// Keep kotlin-test without automatically requesting a JUnit or TestNG adapter.
+  kotlinTestWithoutFramework: Bool = false
   /// Run only processors from testDependencies.unit.ksp for unit tests.
   separateKsp: Bool = false
   /// Use only testDependencies.unit.kapt, as Android's built-in kapt does.
@@ -300,7 +302,7 @@ record DeviceTests {
   runner: String?
   /// Switches the animations of the system off while they run.
   animationsDisabled: Bool = false
-  /// Run each application test in isolation with AndroidJUnitRunner and the verified AndroidX Orchestrator 1.5.0 helper.
+  /// Run each application test in isolation with AndroidJUnitRunner and a verified AndroidX Orchestrator helper.
   orchestrator: Bool = false
   /// Helper APKs installed before instrumentation: prebuilt files relative to this module, Maven APK coordinates, or application modules.
   helpers: [DeviceHelper]?
@@ -892,6 +894,8 @@ extension Room with Feature for Module {
     schemaDirectory: String?
     /// Generates Kotlin and not Java.
     generateKotlin: Bool = true
+    /// Room major version (2 for androidx.room, 3 for androidx.room3).
+    version: Int = 2
   }
 }
 
@@ -1172,6 +1176,10 @@ trait KmpTargets {
 record KmpAndroid with Android {
   /// Set false for a KMP Android library without Android resources or an R class.
   androidResources: Bool = true
+  /// Use AGP 9's androidHostTest source set for JVM unit tests instead of androidUnitTest.
+  hostTest: Bool = false
+  /// Enable AGP 9's androidDeviceTest source set.
+  deviceTest: Bool = false
   /// Required resource prefix.
   resourcePrefix: ResourcePrefix?
   /// Shrinker rules for the consuming application.
@@ -1184,6 +1192,8 @@ record KmpAndroid with Android {
 record KmpJvm {
   /// Overrides the module's Java version.
   java: Int?
+  /// Custom JVM target name (for example "desktop" for jvm("desktop")). Defaults to "jvm".
+  name: String?
 }
 
 /// Linux native library.
@@ -1193,6 +1203,18 @@ record KmpLinux {}
 record KmpApple {
   /// Also link an Apple framework.
   framework: AppleFramework?
+  /// Extra KMP library modules whose test KLIBs are linked into a combined simulator test binary.
+  testModules: [Symbol]?
+  /// Named filtered test suites executed against the combined test binary.
+  testSuites: [String: NativeTestSuite]?
+}
+
+/// Filtered test suite executed against a native test binary.
+record NativeTestSuite {
+  /// Gradle test name patterns to include.
+  includeTests: [String]?
+  /// Gradle test name patterns to exclude.
+  excludeTests: [String]?
 }
 
 /// Framework settings for one target.
@@ -1201,6 +1223,8 @@ record AppleFramework {
   baseName: String
   /// Link statically instead of producing a dynamic library.
   isStatic: Bool = false
+  /// Modules or libraries exported into the framework's public Objective-C/Swift API.
+  export: [Notation]?
 }
 
 /// Dependency declarations for the default source hierarchy.
@@ -1217,9 +1241,13 @@ trait KmpSets {
   /// Dependencies of src/jvmTest/kotlin.
   jvmTest: KmpSet?
   /// Dependencies of src/androidMain/kotlin.
-  androidMain: KmpSet?
+  androidMain: KmpAndroidMain?
   /// Dependencies of src/androidUnitTest/kotlin.
   androidUnitTest: KmpSet?
+  /// Dependencies of src/androidHostTest/kotlin (AGP 9 KMP library).
+  androidHostTest: KmpSet?
+  /// Dependencies of src/androidDeviceTest/kotlin (AGP 9 KMP library).
+  androidDeviceTest: KmpSet?
   /// Dependencies of src/nativeMain/kotlin.
   nativeMain: KmpSet?
   /// Dependencies of src/nativeTest/kotlin.
@@ -1254,10 +1282,89 @@ trait KmpSets {
   linuxX64Test: KmpSet?
 }
 
+/// Android KMP allows adding tooling to the local runtime without exporting it.
+record KmpAndroidMain with DependencyBuckets {
+  /// Direct parent sets, replacing the default parents when specified.
+  dependsOn: [String]?
+  /// Libraries and projects visible to this source set.
+  dependencies: Dependencies?
+  /// Visible only on this target's runtime classpath (androidRuntimeClasspath).
+  runtimeClasspath: [Dependency]?
+}
+
 /// Dependencies may be written directly or under dependencies.
 record KmpSet with DependencyBuckets {
   /// Direct parent sets, replacing the default parents when specified.
   dependsOn: [String]?
   /// Libraries and projects visible to this source set.
   dependencies: Dependencies?
+}
+
+/// Compose Desktop / JVM desktop application packaging and launch settings.
+extension DesktopApplication for JvmLibrary {
+  desktopApplication {
+    /// Fully qualified JVM entry point class (e.g. "com.example.MainKt").
+    mainClass: String
+    /// JVM arguments passed when launching or packaging the application.
+    jvmArgs: [String]?
+    /// Display / bundle name of the packaged application.
+    packageName: String?
+    /// Application version string (e.g. "1.0.0").
+    packageVersion: String?
+    /// Human-readable description for installers.
+    description: String?
+    /// Vendor / publisher name.
+    vendor: String?
+    /// JDK modules included via jlink/jpackage.
+    modules: [String]?
+    /// Module-relative directory holding platform app resources (e.g. "build/appResources").
+    appResourcesRootDir: String?
+    /// macOS bundle settings.
+    macOS: DesktopMacOs?
+    /// Linux bundle settings.
+    linux: DesktopPlatform?
+    /// Windows bundle settings.
+    windows: DesktopPlatform?
+    /// Native host helpers compiled into appResources before launch/packaging.
+    nativeHelpers: [NativeHelper]?
+  }
+}
+
+record DesktopMacOs {
+  /// macOS CFBundleIdentifier.
+  bundleID: String?
+  /// macOS dock name.
+  dockName: String?
+  /// macOS LSApplicationCategoryType.
+  appCategory: String?
+  /// Minimum macOS version (e.g. "12.0").
+  minimumSystemVersion: String?
+  /// Module-relative path to the .icns icon file.
+  iconFile: String?
+  /// Extra raw XML entries merged into Info.plist.
+  infoPlistExtraXml: String?
+}
+
+record DesktopPlatform {
+  /// Module-relative path to the platform icon file.
+  iconFile: String?
+}
+
+record NativeHelper {
+  /// Module-relative path to the native source file (e.g. "macos/OwnerCheck.swift").
+  source: String
+  /// Output path relative to appResourcesRootDir (e.g. "macos-arm64/HomeSafe").
+  output: String
+  /// Output kind: "executable" or "dylib".
+  kind: String = "executable"
+  /// Optional Swift/native module name (for dylibs).
+  moduleName: String?
+  /// Target host OS ("macos", "linux", "windows").
+  targetOs: String = "macos"
+  /// Minimum target OS version (e.g. "12").
+  minOsVersion: String?
+  /// Compile with optimizations enabled (-O).
+  optimize: Bool = true
+  /// Additional compiler arguments.
+  args: [String]?
 }

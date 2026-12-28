@@ -69,7 +69,7 @@ kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offlin
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
       build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
-      --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator:1.5.0 helper and AndroidJUnitRunner
+      --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator helper (1.5.0 or 1.6.1) and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
 kiln test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see

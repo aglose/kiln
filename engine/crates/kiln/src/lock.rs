@@ -47,7 +47,12 @@ pub fn detekt_classpath(d: &Detekt) -> Option<String> { (!d.classpath.is_empty()
 
 /// The version of the Android tools whose behaviour the steps follow; `{tools}` is how its own libraries count.
 fn versions(plugin: AndroidPlugin) -> [(&'static str, &'static str); 3] {
-    let tools = match plugin { AndroidPlugin::V9_3_2 => "32.3.2", AndroidPlugin::V9_3_3 => "32.3.3", AndroidPlugin::V9_5_3 => "32.5.3" };
+    let tools = match plugin {
+        AndroidPlugin::V9_3_2 => "32.3.2",
+        AndroidPlugin::V9_3_3 => "32.3.3",
+        AndroidPlugin::V9_5_3 => "32.5.3",
+        AndroidPlugin::V9_6_0Alpha08 => "32.6.0-alpha08",
+    };
     [("{agp}", plugin.version()), ("{tools}", tools), ("{perf}", "2.0.2")]
 }
 /// Pin both hosts so a lock written on macOS can build on Linux and vice versa.
@@ -62,6 +67,10 @@ fn aapt2(plugin: AndroidPlugin) -> (&'static str, [(&'static str, &'static str);
         AndroidPlugin::V9_5_3 => ("9.5.3-16666295", [
             ("linux", "fa1014cb1431622d292ef55ba870e75882ea19987bec541698b912f446a2d08f"),
             ("osx", "a43df4c45549e8a877a8d61b130ee255669eec8a36064f2fc8cd58206457f2a3"),
+        ]),
+        AndroidPlugin::V9_6_0Alpha08 => ("9.6.0-alpha08-16953823", [
+            ("linux", "28dfb52bb58fbd7cb916ece1a3db3374b505b039a9a22a2e56944bac105e1628"),
+            ("osx", "86afb71b53d8f385be9ffe66d3779d3945d2d5fc499198e3d6ddbfc692925d8a"),
         ]),
     }
 }
@@ -209,7 +218,15 @@ impl Lock {
         for (tool, parts) in TOOLS {
             if !has_android && matches!(*tool, "d8" | "manifest") { continue; }
             if *tool == "d8" {
-                if let Some(version) = &p.android_builder {
+                let version = p.android_builder.as_deref().unwrap_or(p.android_plugin.version());
+                if let Some(r8) = standalone_r8(p) {
+                    // This AGP no longer bundles D8/L8 in builder. Use the
+                    // standalone R8 version selected by its Gradle plugin.
+                    want.push((tool.to_string(), vec![format!("com.android.tools.build:builder:{version}"),
+                        r8.into()]));
+                    continue;
+                }
+                if p.android_builder.is_some() {
                     want.push((tool.to_string(), vec![format!("com.android.tools.build:builder:{version}")]));
                     continue;
                 }
@@ -292,6 +309,10 @@ impl Lock {
             let path = x["path"].as_str().unwrap_or("");
             let v = x["variant"].as_str().unwrap_or("");
             if let Some(targets) = x["kmp"]["targets"].as_object() {
+                let variantless_android = x["plugins"].as_array().is_some_and(|p| {
+                    p.iter().any(|s| s.as_str().is_some_and(|s| s.ends_with(".KotlinMultiplatformAndroidPlugin")))
+                        && !p.iter().any(|s| s.as_str().is_some_and(|s| s.ends_with(".LibraryPlugin")))
+                });
                 for (target, cfg) in targets {
                     let native = !matches!(target.as_str(), "android" | "jvm");
                     let name = if target == "jvm" && targets.contains_key("android") { format!("{path}@jvm") } else { path.into() };
@@ -299,12 +320,12 @@ impl Lock {
                     if !cfg["compile"].is_array() || !native && !cfg["runtime"].is_array() {
                         out.push(format!("{path}: missing Gradle class path for {target}"));
                     }
-                    paths.push((cfg, name.clone(), variant, native));
+                    paths.push((cfg, name.clone(), variant, native, variantless_android && target == "android"));
                     aliases.insert(format!("{path}@{target}"), path);
                 }
-            } else { paths.push((x, path.to_string(), v, false)); }
+            } else { paths.push((x, path.to_string(), v, false, false)); }
         }
-        for (x, name, v, native) in paths {
+        for (x, name, v, native, variantless_android) in paths {
             let path = name.as_str();
             // Older Gradle snapshots could select a disabled flavor and
             // serialize null instead of a classpath. Empty arrays are valid.
@@ -316,17 +337,20 @@ impl Lock {
                 ("testFixturesCompile", "compile"), ("testFixturesRuntime", "runtime"), ("testFixturesProcessors", "processors"), ("testFixturesApt", "apt"),
                 ("deviceCompile", "compile"), ("deviceRuntime", "runtime"), ("deviceApt", "apt")] {
                 let Some(a) = x[theirs].as_array() else { continue };
-                let ours = if native { "klib" } else { ours };
+                let ours = if native && ours != "processors" { "klib" } else { ours };
                 let device = theirs.starts_with("device");
                 let fixtures = theirs.starts_with("testFixtures");
                 let unit = theirs.starts_with("test") && !fixtures;
                 let test = if device { format!("{path}@androidTest") } else if fixtures { format!("{path}@testFixtures") } else { format!("{path}@test") };
                 let path = if device || fixtures || unit { &test } else { path };
-                if (native || x.get("path").is_none()) && !self.lists.contains_key(&key(ours, path, v)) {
-                    out.push(format!("{path}: missing {ours} {v} class path in kiln.lock"));
+                let lock_v = if variantless_android && ours == "runtime" && !self.lists.contains_key(&key(ours, path, v)) && self.lists.contains_key(&key(ours, path, "debug")) {
+                    "debug"
+                } else { v };
+                if (native || x.get("path").is_none()) && !self.lists.contains_key(&key(ours, path, lock_v)) {
+                    out.push(format!("{path}: missing {ours} {lock_v} class path in kiln.lock"));
                 }
                 let none = vec![];
-                let Some(mine) = self.lists.get(&key(ours, path, v)).or((device || fixtures || unit || matches!(ours, "apt" | "kapt") || x["includedRoot"].is_string()).then_some(&none)) else { continue };
+                let Some(mine) = self.lists.get(&key(ours, path, lock_v)).or((device || fixtures || unit || matches!(ours, "apt" | "kapt") || x["includedRoot"].is_string()).then_some(&none)) else { continue };
                 // Gradle resolves the test runtime with its target. Compare only
                 // what would remain after removing the target's exact components.
                 let standalone_target = (theirs == "runtime" && x["kind"] == "androidTest" && x["android"]["selfInstrumenting"] != true).then(|| {
@@ -389,6 +413,10 @@ pub fn agent(m: &Module, build_type: &str) -> Option<String> { m.features.covera
 /// Whether a variant is for users: not for debugging, or perhaps shrunk.
 pub fn for_users(m: &Module, variant: &str) -> bool { m.variants().into_iter().find(|v| v.name == variant).and_then(|v| m.android.as_ref()?.build_types.iter().find(|b| b.name == v.build_type)).is_some_and(|b| !b.debuggable || b.minify.is_some()) }
 fn short(l: &[String]) -> String { blake3::hash(l.join("\n").as_bytes()).to_hex()[..16].to_string() }
+fn standalone_r8(p: &Project) -> Option<&'static str> {
+    (p.android_builder.as_deref().unwrap_or(p.android_plugin.version()) == "9.6.0-alpha08")
+        .then_some("com.android.tools:r8:9.6.0-alpha16")
+}
 /// What counts for all modules. A new Kiln with other tools counts too.
 fn whole(p: &Project) -> String {
     let versions = versions(p.android_plugin);
@@ -396,6 +424,7 @@ fn whole(p: &Project) -> String {
     let has_android = p.modules.iter().any(|m| m.android.is_some());
     let r: Vec<_> = p.repositories.iter().map(|r| (&r.at, &r.only, &r.except, r.exclusive)).collect(); let mut inputs = vec![format!("{:?} {:?} {r:?} {:?} {:?} {:?} {versions:?} {aapt2:?} {TOOLS:?}", p.kotlin_version, p.ksp_version, PROTOC, p.force, p.replace)]; inputs.extend(p.android_builder.iter().cloned());
     if !has_android { inputs.push("jvm-only".into()); }
+    else if let Some(r8) = standalone_r8(p) { inputs.push(r8.into()); }
     inputs.extend(p.repositories.iter().enumerate().filter_map(|(i, r)| r.module_directory.as_ref().map(|d| format!("moduleDirectory {i} {d}"))));
     if !p.metadata_rules.is_empty() { inputs.push(format!("metadataRules {:?}", p.metadata_rules)); }
     if compose_mapping(p) { inputs.push(format!("compose-mapping {:?}", compose_mapping_parts(&p.kotlin_version))); }
@@ -404,10 +433,18 @@ fn whole(p: &Project) -> String {
 /// A short hash of what a module declares that can change a class path.
 fn declared(m: &Module) -> String {
     let mut l: Vec<String> = m.dependencies.iter().map(|d| format!("{:?} {} {:?} {} {:?} {}", d.scope, d.configuration(), d.on, d.test_fixtures, d.exclude, d.transitive)).collect();
-    if let Some(k) = &m.kotlin.kmp { l.push(format!("kmp {}", k.target)); }
+    if let Some(k) = &m.kotlin.kmp {
+        l.push(format!("kmp {}", k.target));
+        if k.target_name != k.target { l.push(format!("kmp-name {}", k.target_name)); }
+        if k.host_test { l.push("kmp-host-test".into()); }
+        if k.device_test { l.push("kmp-device-test".into()); }
+        if !k.framework_exports.is_empty() { l.push(format!("kmp-exports {:?}", k.framework_exports)); }
+        if !k.test_modules.is_empty() { l.push(format!("kmp-test-modules {:?}", k.test_modules)); }
+    }
     if m.dir != m.owner().unwrap_or(&m.path).trim_start_matches(':').replace(':', "/") { l.push(format!("directory {}", m.dir)); }
     if let Some(f) = &m.testing.fixtures { l.push(format!("fixtures {} {}", f.enabled, f.android_resources)); }
     if !m.replace.is_empty() { l.push(format!("replace {:?}", m.replace)); }
+    if m.tests.is_some() && m.testing.kotlin_test_without_framework { l.push("kotlin-test without framework".into()); }
     if m.testing.separate_kapt { l.push("separate kapt".into()); }
     if m.features.strict_deps { l.push("strictDeps".into()); }
     if m.tests.is_some() && !m.testing.jvm_environments.is_empty() { l.push(format!("environments {:?}", m.testing.jvm_environments)); }
@@ -419,7 +456,7 @@ fn declared(m: &Module) -> String {
         l.push(format!("{:?} {:?} {:?} {:?} {}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>(), a.tested_app, a.self_instrumenting));
         for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); }
     } else { l.push(m.java.to_string()); }
-    if m.testing.orchestrator { l.push("androidx test orchestrator".into()); }
+    if m.testing.orchestrator { l.push("androidx test orchestrator all variants".into()); }
     let locked_helpers: Vec<_> = m.testing.helpers.iter().filter(|h| !matches!(h, kiln_xdl::project::On::File(_))).collect();
     if !locked_helpers.is_empty() { l.push(format!("helpers {locked_helpers:?}")); }
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
@@ -699,4 +736,34 @@ fn kapt_paths_are_checked_in_order_for_both_compilations() {
     assert_eq!(errors.len(), 2);
     assert!(errors.iter().any(|e| e.contains(":app@test") && e.contains("order")));
     assert!(warnings.is_empty());
+}
+
+#[test]
+fn agp_9_6_0_alpha08_versions_and_variantless_kmp_android_runtime() {
+    let p = AndroidPlugin::parse("9.6.0-alpha08").unwrap();
+    assert_eq!(versions(p)[0], ("{agp}", "9.6.0-alpha08"));
+    assert_eq!(versions(p)[1], ("{tools}", "32.6.0-alpha08"));
+    let (aapt_ver, bins) = aapt2(p);
+    assert_eq!(aapt_ver, "9.6.0-alpha08-16953823");
+    assert_eq!(bins.len(), 2);
+
+    // Variantless AGP 9 KMP Android libraries reuse debug runtime lock under --variant release,
+    // and native KMP targets compare KSP processors under `processors`, not `klib`.
+    let mut lock = Lock::default();
+    lock.libraries.insert("androidx.room3:room3-compiler:3.0.3".into(), vec![Entry {
+        file: "room3-compiler-3.0.3.jar".into(), sum: "00".into(), from: "google".into(), at: None,
+    }]);
+    lock.lists.insert(key("compile", ":db", "release"), vec![]);
+    lock.lists.insert(key("runtime", ":db", "debug"), vec![]);
+    lock.lists.insert(key("klib", ":db", "iosArm64"), vec![]);
+    lock.lists.insert(key("processors", ":db", "iosArm64"), vec!["androidx.room3:room3-compiler:3.0.3".into()]);
+    let model = serde_json::json!({"modules": [{
+        "path": ":db", "variant": "release",
+        "plugins": ["com.android.build.gradle.api.KotlinMultiplatformAndroidPlugin"],
+        "kmp": {"targets": {
+            "android": {"compile": [], "runtime": []},
+            "iosArm64": {"compile": [], "processors": [{"lib": "androidx.room3:room3-compiler:3.0.3", "files": ["room3-compiler-3.0.3.jar"]}]}
+        }}
+    }]});
+    assert_eq!(lock.against(&model), (vec![], vec![]));
 }

@@ -645,7 +645,7 @@ mod tests {
         let root = std::env::temp_dir().join(crate::files::unique());
         std::fs::create_dir_all(&root).unwrap();
         let dep = |target: &str| Dependency {
-            scope: Scope::Main, bucket: Bucket::Implementation, only: None,
+            source_set: None, scope: Scope::Main, bucket: Bucket::Implementation, only: None,
             on: On::Module(target.into()), test_fixtures: false, exclude: vec![], transitive: true, artifact: None,
             from: Place { file: Arc::from("kiln.xdl"), line: 1, order: (0, 0) }, via: None,
         };

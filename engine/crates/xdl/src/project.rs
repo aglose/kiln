@@ -177,9 +177,30 @@ pub struct PrefabModule {
 pub struct Kmp {
     pub project: String,
     pub target: &'static str,
+    /// Gradle target name (e.g. "desktop" for `jvm("desktop")`, otherwise same as `target`).
+    pub target_name: String,
     pub konan: Option<&'static str>,
     pub framework: Option<(String, bool)>,
+    /// Modules or libraries exported into an Apple framework's public API.
+    pub framework_exports: Vec<On>,
+    /// Use AGP 9's `androidHostTest` source set instead of `androidUnitTest`.
+    pub host_test: bool,
+    /// Enable AGP 9's `androidDeviceTest` source set.
+    pub device_test: bool,
+    /// AGP device tests inherit commonTest independently from host tests.
+    pub device_hierarchy: Option<KmpHierarchy>,
+    /// Extra KMP library modules whose test KLIBs are linked into a combined simulator test binary.
+    pub test_modules: Vec<String>,
+    /// Named filtered test suites executed against the combined test binary.
+    pub test_suites: BTreeMap<String, NativeTestSuite>,
     hierarchy: [KmpHierarchy; 2],
+}
+
+/// Filtered test suite executed against a native test binary.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeTestSuite {
+    pub include_tests: Vec<String>,
+    pub exclude_tests: Vec<String>,
 }
 
 /// The graph is scoped to one compilation. Siblings may share ancestors,
@@ -201,17 +222,28 @@ impl Kmp {
 
     /// Defaults apply to a source set only when dependsOn is omitted.
     pub fn standard(target: &str, test: bool) -> Vec<String> {
-        let mut names = vec!["common"];
+        Self::standard_for(target, target, false, test)
+    }
+
+    /// Defaults for a target with an optional custom name (e.g. `jvm("desktop")`) or AGP 9 `androidHostTest`.
+    pub fn standard_for(target: &str, target_name: &str, host_test: bool, test: bool) -> Vec<String> {
+        let mut names = vec!["common".to_string()];
         if !matches!(target, "jvm" | "android") {
-            names.push("native");
-            if target != "linuxX64" { names.push("apple"); }
-            if target.starts_with("ios") { names.push("ios"); }
-            if target.starts_with("macos") { names.push("macos"); }
+            names.push("native".into());
+            if target != "linuxX64" { names.push("apple".into()); }
+            if target.starts_with("ios") { names.push("ios".into()); }
+            if target.starts_with("macos") { names.push("macos".into()); }
         }
-        names.push(target);
-        names.into_iter().map(|n| format!("{n}{}", match (test,n) {
-            (true,"android") => "UnitTest", (true,_) => "Test", _ => "Main",
-        })).collect()
+        names.push(target_name.to_string());
+        names.into_iter().map(|n| {
+            let suffix = match (test, target, n.as_str()) {
+                (true, "android", "android") if host_test => "HostTest",
+                (true, "android", "android") => "UnitTest",
+                (true, _, _) => "Test",
+                (false, _, _) => "Main",
+            };
+            format!("{n}{suffix}")
+        }).collect()
     }
 
     pub fn standard_set(name: &str) -> bool {
@@ -220,7 +252,23 @@ impl Kmp {
     }
 
     pub fn resolve(target: &str, test: bool, overrides: &BTreeMap<String, Vec<String>>) -> Result<KmpHierarchy, String> {
-        let defaults = Self::standard(target, test);
+        Self::resolve_for(target, target, false, test, overrides)
+    }
+
+    pub fn resolve_for(target: &str, target_name: &str, host_test: bool, test: bool, overrides: &BTreeMap<String, Vec<String>>) -> Result<KmpHierarchy, String> {
+        Self::resolve_graph(target, test, Self::standard_for(target, target_name, host_test, test), overrides)
+    }
+
+    pub fn resolve_device(overrides: &BTreeMap<String, Vec<String>>) -> Result<KmpHierarchy, String> {
+        Self::resolve_graph("android", true, vec!["commonTest".into(), "androidDeviceTest".into()], overrides)
+    }
+
+    /// Switch only the synthetic instrumentation module to the device graph.
+    pub fn use_device_test_hierarchy(&mut self) {
+        if let Some(graph) = &self.device_hierarchy { self.hierarchy[1].clone_from(graph); }
+    }
+
+    fn resolve_graph(target: &str, test: bool, defaults: Vec<String>, overrides: &BTreeMap<String, Vec<String>>) -> Result<KmpHierarchy, String> {
         let common = &defaults[0];
         let mut graph = KmpHierarchy::default();
         let mut path = std::collections::BTreeSet::new();
@@ -314,6 +362,7 @@ pub struct Fixtures {
 
 #[derive(Clone, Debug, Default)]
 pub struct Testing {
+    pub kotlin_test_without_framework: bool,
     pub separate_ksp: bool,
     pub separate_kapt: bool,
     pub jvm_environments: Vec<(String, String)>,
@@ -656,6 +705,51 @@ pub struct Features {
     pub detekt: Option<Detekt>,
     /// The module is an `assetPack`: it has assets and nothing to compile.
     pub asset_pack: Option<AssetPack>,
+    /// Compose Desktop / JVM desktop application settings.
+    pub desktop_application: Option<DesktopApplication>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopApplication {
+    pub main_class: String,
+    pub jvm_args: Vec<String>,
+    pub package_name: Option<String>,
+    pub package_version: Option<String>,
+    pub description: Option<String>,
+    pub vendor: Option<String>,
+    pub modules: Vec<String>,
+    pub app_resources_root_dir: Option<String>,
+    pub mac_os: Option<DesktopMacOs>,
+    pub linux: Option<DesktopPlatform>,
+    pub windows: Option<DesktopPlatform>,
+    pub native_helpers: Vec<NativeHelper>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopMacOs {
+    pub bundle_id: Option<String>,
+    pub dock_name: Option<String>,
+    pub app_category: Option<String>,
+    pub minimum_system_version: Option<String>,
+    pub icon_file: Option<String>,
+    pub info_plist_extra_xml: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopPlatform {
+    pub icon_file: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativeHelper {
+    pub source: String,
+    pub output: String,
+    pub kind: String,
+    pub module_name: Option<String>,
+    pub target_os: String,
+    pub min_os_version: Option<String>,
+    pub optimize: bool,
+    pub args: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -726,13 +820,13 @@ pub struct SqlDelight {
 
 /// Only versions with a matching set of tools and pinned AAPT2 binaries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AndroidPlugin { #[default] V9_3_2, V9_3_3, V9_5_3 }
+pub enum AndroidPlugin { #[default] V9_3_2, V9_3_3, V9_5_3, V9_6_0Alpha08 }
 impl AndroidPlugin {
     pub fn parse(version: &str) -> Option<Self> {
-        [Self::V9_3_2, Self::V9_3_3, Self::V9_5_3].into_iter().find(|p| p.version() == version)
+        [Self::V9_3_2, Self::V9_3_3, Self::V9_5_3, Self::V9_6_0Alpha08].into_iter().find(|p| p.version() == version)
     }
     pub const fn version(self) -> &'static str {
-        match self { Self::V9_3_2 => "9.3.2", Self::V9_3_3 => "9.3.3", Self::V9_5_3 => "9.5.3" }
+        match self { Self::V9_3_2 => "9.3.2", Self::V9_3_3 => "9.3.3", Self::V9_5_3 => "9.5.3", Self::V9_6_0Alpha08 => "9.6.0-alpha08" }
     }
 }
 pub const ANDROID_PLUGIN: &str = AndroidPlugin::V9_3_2.version();
@@ -785,11 +879,13 @@ impl Metro {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Room {
     /// Relative to the module's folder.
     pub schema_directory: Option<String>,
     pub generate_kotlin: bool,
+    /// Room major version (2 for androidx.room, 3 for androidx.room3).
+    pub version: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -839,6 +935,8 @@ pub enum Bucket {
     CompileOnly,
     CompileOnlyApi,
     RuntimeOnly,
+    /// A direct dependency of the Android KMP runtime classpath, invisible to consumers.
+    RuntimeClasspath,
     Ksp,
     Kapt,
     AnnotationProcessor,
@@ -857,6 +955,8 @@ const BUCKETS: [(&str, Bucket); 8] = [
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Dependency {
+    /// The KMP source set that declared this dependency, before target expansion.
+    pub source_set: Option<String>,
     pub scope: Scope,
     pub bucket: Bucket,
     /// The flavor, build type or full variant it is only for.
@@ -907,7 +1007,15 @@ impl std::fmt::Display for Place {
 impl Dependency {
     /// The configuration that Gradle has for it, such as `testDemoImplementation` or `kspTest`.
     pub fn configuration(&self) -> String {
+        if self.bucket == Bucket::RuntimeClasspath { return "androidRuntimeClasspath".into(); }
         let bucket = BUCKETS.iter().find(|b| b.1 == self.bucket).map_or("", |b| b.0);
+        if let Some(set) = &self.source_set {
+            return if matches!(self.bucket, Bucket::Ksp | Bucket::Kapt) {
+                format!("{bucket}{}", upper(set.strip_suffix("Main").unwrap_or(set)))
+            } else {
+                format!("{set}{}", upper(bucket))
+            };
+        }
         let scope = match self.scope {
             Scope::Main => "",
             Scope::Unit => "test",
@@ -1408,7 +1516,7 @@ impl<'a> Evaluated<'a> {
                 let version = b.version(t, "androidPlugin")?;
                 let plugin = AndroidPlugin::parse(&version);
                 if plugin.is_none() {
-                    b.error(b.get(t, "androidPlugin")?.at, format!("unsupported Android plugin {version}"), "use 9.3.2, 9.3.3 or 9.5.3");
+                    b.error(b.get(t, "androidPlugin")?.at, format!("unsupported Android plugin {version}"), "use 9.3.2, 9.3.3, 9.5.3 or 9.6.0-alpha08");
                 }
                 plugin
             }).unwrap_or_default(),
@@ -1436,6 +1544,9 @@ impl<'a> Evaluated<'a> {
                         }
                     }
                 }
+                let jvm_leaf_name = b.rec(r, "jvm")
+                    .or_else(|| b.rec(r, "targets").and_then(|t| b.rec(t, "jvm")))
+                    .and_then(|cfg| b.text(cfg, "name"));
                 for (name, item) in b.map(r, "customSourceSets") {
                     let Val::Rec(set) = &item.val else { continue };
                     if Kmp::standard_set(&name) || !(name.ends_with("Main") || name.ends_with("Test"))
@@ -1443,7 +1554,11 @@ impl<'a> Evaluated<'a> {
                         b.error(item.at, format!("invalid custom KMP source set {name}"), "use a new identifier ending in Main or Test");
                         continue;
                     }
-                    overrides.insert(name, b.texts(See(set), "dependsOn"));
+                    let is_custom_jvm_leaf = jvm_leaf_name.as_deref()
+                        .is_some_and(|n| name == format!("{n}Main") || name == format!("{n}Test"));
+                    if b.get(See(set), "dependsOn").is_some() || !is_custom_jvm_leaf {
+                        overrides.insert(name, b.texts(See(set), "dependsOn"));
+                    }
                 }
                 for (target, konan) in [("android", None), ("jvm", None), ("macosArm64", Some("macos_arm64")),
                     ("iosSimulatorArm64", Some("ios_simulator_arm64")), ("iosArm64", Some("ios_arm64")), ("linuxX64", Some("linux_x64"))] {
@@ -1453,20 +1568,53 @@ impl<'a> Evaluated<'a> {
                         b.error(rec.at, format!("duplicate KMP target {target}"), "declare the target once");
                     }
                     let Some(cfg) = direct.or(grouped) else { continue };
+                    let target_name = if target == "jvm" {
+                        match b.text(cfg, "name") {
+                            Some(name) => {
+                                let reserved = matches!(name.as_str(), "common" | "android" | "native" | "apple" | "ios" | "macos" | "macosArm64" | "iosSimulatorArm64" | "iosArm64" | "linuxX64");
+                                if name.is_empty() || reserved || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') || name.as_bytes()[0].is_ascii_digit() {
+                                    b.error(b.get(cfg, "name").map_or(cfg.0.at, |i| i.at), format!("invalid KMP JVM target name {name}"), "use an identifier such as desktop");
+                                    target.to_string()
+                                } else { name }
+                            }
+                            None => target.to_string(),
+                        }
+                    } else { target.to_string() };
+                    let host_test = target == "android" && b.flag(cfg, "hostTest");
+                    let device_test = target == "android" && b.flag(cfg, "deviceTest");
+                    let mut framework_exports = vec![];
                     let framework = if konan.is_some() && target != "linuxX64" {
                         b.rec(cfg, "framework").map(|f| {
                             let name = b.text(f, "baseName").unwrap_or_default();
                             if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') || name.as_bytes()[0].is_ascii_digit() {
                                 b.error(f.0.at, "invalid Apple framework name", "use an identifier such as Shared");
                             }
+                            framework_exports = b.notations(f, "export");
                             (name, b.flag(f, "isStatic"))
                         })
                     } else { None };
-                    let hierarchy = [false, true].map(|test| match Kmp::resolve(target, test, &overrides) {
+                    let test_modules = if konan.is_some() && target != "linuxX64" {
+                        b.modules_in(cfg, "testModules")
+                    } else { vec![] };
+                    let test_suites = if konan.is_some() && target != "linuxX64" {
+                        b.map(cfg, "testSuites").filter_map(|(name, item)| {
+                            let Val::Rec(suite) = &item.val else { return None };
+                            let suite = See(suite);
+                            Some((name, NativeTestSuite {
+                                include_tests: b.texts(suite, "includeTests"),
+                                exclude_tests: b.texts(suite, "excludeTests"),
+                            }))
+                        }).collect()
+                    } else { BTreeMap::new() };
+                    let hierarchy = [false, true].map(|test| match Kmp::resolve_for(target, &target_name, host_test, test, &overrides) {
                         Ok(graph) => { active.extend(graph.sets.iter().cloned()); graph }
                         Err(message) => { b.error(cfg.0.at, message, "check source set dependsOn entries"); KmpHierarchy::default() }
                     });
-                    targets.push(Some((Kmp { project: m.path.clone(), target, konan, framework, hierarchy }, cfg)));
+                    let device_hierarchy = device_test.then(|| match Kmp::resolve_device(&overrides) {
+                        Ok(graph) => { active.extend(graph.sets.iter().cloned()); graph }
+                        Err(message) => { b.error(cfg.0.at, message, "check device source set dependsOn entries"); KmpHierarchy::default() }
+                    });
+                    targets.push(Some((Kmp { project: m.path.clone(), target, target_name, konan, framework, framework_exports, host_test, device_test, device_hierarchy, test_modules, test_suites, hierarchy }, cfg)));
                 }
                 for name in overrides.keys().filter(|n| !active.contains(*n)) {
                     b.error(rec.at, format!("unused KMP source set {name}"), "connect the set to a declared target with dependsOn");
@@ -1506,6 +1654,25 @@ impl<'a> Evaluated<'a> {
                     path.clone_from(selected);
                 } else {
                     errors.push(Diag { file: module.file.clone(), line: d.from.line, column: 1, message: format!("{path} has no {wanted} target for {}", module.path), hint: format!("declare {wanted} in {path}") });
+                }
+            }
+            if let Some(k) = &mut module.kotlin.kmp {
+                for export in &mut k.framework_exports {
+                    let On::Module(path) = export else { continue };
+                    let Some(choices) = platforms.get(path) else { continue };
+                    if let Some(selected) = choices.get(target) {
+                        path.clone_from(selected);
+                    } else {
+                        errors.push(Diag { file: module.file.clone(), line: 1, column: 1, message: format!("{path} has no {target} target for {} framework export", module.path), hint: format!("declare {target} in {path}") });
+                    }
+                }
+                for path in &mut k.test_modules {
+                    let Some(choices) = platforms.get(path) else { continue };
+                    if let Some(selected) = choices.get(target) {
+                        path.clone_from(selected);
+                    } else {
+                        errors.push(Diag { file: module.file.clone(), line: 1, column: 1, message: format!("{path} has no {target} target for {} testModules", module.path), hint: format!("declare {target} in {path}") });
+                    }
                 }
             }
         }
@@ -1917,14 +2084,16 @@ impl<'e, 'a> Build<'e, 'a> {
     }
 
     fn buckets(&mut self, d: See<'e, 'a>, scope: Scope, only: Option<&str>, via: Option<&'static str>, out: &mut Vec<Dependency>) {
-        for (name, bucket) in BUCKETS {
+        let local = (self.e.s.scopes[d.0.scope].name.as_ref() == "KmpAndroidMain")
+            .then_some(("runtimeClasspath", Bucket::RuntimeClasspath));
+        for (name, bucket) in BUCKETS.into_iter().chain(local) {
             for i in self.items(d, name) {
                 if bucket == Bucket::Kapt && matches!(scope, Scope::Device | Scope::Fixtures) {
                     self.error(i.at, "kapt is supported for main and unit test sources only", "use dependencies or testDependencies.unit");
                     continue;
                 }
                 let mut add = |b: &mut Self, on: On, test_fixtures: bool, exclude: Vec<(String, Option<String>)>, transitive, artifact: Option<Artifact>| {
-                    let new = Dependency { scope, bucket, only: only.map(Into::into), on, test_fixtures, exclude, transitive, artifact, from: b.at(i.at), via };
+                    let new = Dependency { source_set: None, scope, bucket, only: only.map(Into::into), on, test_fixtures, exclude, transitive, artifact, from: b.at(i.at), via };
                     // A feature and the module may name the same thing; it counts once.
                     let same = |o: &Dependency| (o.scope, o.bucket, &o.only, &o.on, o.test_fixtures, &o.exclude, o.transitive, &o.artifact) == (new.scope, new.bucket, &new.only, &new.on, new.test_fixtures, &new.exclude, new.transitive, &new.artifact);
                     if !out.iter().any(same) {
@@ -2051,23 +2220,27 @@ impl<'e, 'a> Build<'e, 'a> {
         let mut deps = vec![];
         self.all_dependencies(r, None, None, &mut deps);
         if let Some((k,_)) = &target {
-            for (test, scope) in [(false, Scope::Main), (true, Scope::Unit)] {
-                for name in k.sets(test) {
-                    if !Kmp::standard_set(&name) {
-                        if let Some((_, item)) = self.map(r, "customSourceSets").find(|(n,_)| n == &name) {
-                            if let Val::Rec(set) = &item.val {
-                                self.buckets(See(set), scope, None, None, &mut deps);
-                                self.dependencies(See(set), "dependencies", scope, None, None, &mut deps);
+            let graphs = [(Scope::Main, &k.hierarchy[0]), (Scope::Unit, &k.hierarchy[1])];
+            for (scope, graph) in graphs.into_iter().chain(k.device_hierarchy.iter().map(|g| (Scope::Device, g))) {
+                for name in &graph.sets {
+                    // Deduplicate only within a set. Gradle orders declarations by
+                    // their original configurations, including inherited sets.
+                    let mut declared = vec![];
+                    if Kmp::standard_set(name) {
+                        for parent in [Some(r), self.rec(r, "sourceSets")].into_iter().flatten() {
+                            self.dependencies(parent, name, scope, None, None, &mut declared);
+                            if let Some(set) = self.rec(parent, name) {
+                                self.dependencies(set, "dependencies", scope, None, None, &mut declared);
                             }
                         }
-                        continue;
-                    }
-                    for parent in [Some(r), self.rec(r, "sourceSets")].into_iter().flatten() {
-                        self.dependencies(parent, &name, scope, None, None, &mut deps);
-                        if let Some(set) = self.rec(parent, &name) {
-                            self.dependencies(set, "dependencies", scope, None, None, &mut deps);
+                    } else if let Some((_, item)) = self.map(r, "customSourceSets").find(|(n,_)| n == name) {
+                        if let Val::Rec(set) = &item.val {
+                            self.buckets(See(set), scope, None, None, &mut declared);
+                            self.dependencies(See(set), "dependencies", scope, None, None, &mut declared);
                         }
                     }
+                    for d in &mut declared { d.source_set = Some(name.clone()); }
+                    deps.extend(declared);
                 }
             }
         }
@@ -2099,7 +2272,7 @@ impl<'e, 'a> Build<'e, 'a> {
         if self.rec(r, "kotlin").is_none_or(|k| self.flag(k, "addStdlib")) && !deps.iter().any(|d| d.scope == Scope::Main && stdlib(d)) {
             let on = On::Library(Library { group: "org.jetbrains.kotlin".into(), name: "kotlin-stdlib".into(), version: Some(kotlin.into()) });
             let from = self.at(Origin { by: By::File, pos: self.doc.blocks[0].span.start });
-            deps.push(Dependency { scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
+            deps.push(Dependency { source_set: target.as_ref().map(|_| "commonMain".into()), scope: Scope::Main, bucket: Bucket::Api, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some("kotlin") });
         }
         let features = self.features(rec, types.as_deref(), plugin);
         if features.native_code.is_none() && android.as_ref().is_some_and(|a| !a.prefab_publishing.is_empty()) {
@@ -2117,7 +2290,7 @@ impl<'e, 'a> Build<'e, 'a> {
             let on = On::Library(Library { group: group.into(), name: name.into(), version: Some(version.into()) });
             // A declaration for just one variant cannot supply the others.
             if self.flag(See(at), "addLibraries") && !deps.iter().any(|d| d.only.is_none() && !d.test_fixtures && (d.scope, d.bucket, &d.on) == (Scope::Main, bucket, &on)) {
-                deps.push(Dependency { scope: Scope::Main, bucket, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some(via) });
+                deps.push(Dependency { source_set: None, scope: Scope::Main, bucket, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: Some(via) });
             }
         };
         if let (Some(v), Some(x)) = (&features.view_binding, rec.ext(self.e.s, "viewBinding")) {
@@ -2151,7 +2324,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 let on = On::Library(Library { group: "androidx.databinding".into(), name: "databinding-compiler".into(), version: Some(b.version.clone()) });
                 let bucket = if binding_kapt && scope == Scope::Unit { Bucket::Kapt } else { Bucket::AnnotationProcessor };
                 if !deps.iter().any(|d| d.only.is_none() && !d.test_fixtures && (d.scope, d.bucket, &d.on) == (scope, bucket, &on)) {
-                    deps.push(Dependency { scope, bucket, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from: from.clone(), via: Some("dataBinding") });
+                    deps.push(Dependency { source_set: None, scope, bucket, only: None, on, test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from: from.clone(), via: Some("dataBinding") });
                 }
             }
         }
@@ -2350,6 +2523,7 @@ impl<'e, 'a> Build<'e, 'a> {
         let Some(r) = self.rec(r, "testing") else { return t };
         t.target_sdk = self.int(r, "targetSdk");
         if let Some(u) = self.rec(r, "unit") {
+            t.kotlin_test_without_framework = self.flag(u, "kotlinTestWithoutFramework");
             t.separate_kapt = self.flag(u, "separateKapt");
             t.separate_ksp = self.flag(u, "separateKsp");
             for (key, item) in self.map(u, "jvmEnvironments") {
@@ -2943,7 +3117,13 @@ impl<'e, 'a> Build<'e, 'a> {
             }),
             // A module without Android puts nothing together, so there is nothing to aggregate.
             hilt: on("hilt").map(|x| Hilt { aggregate: &*s.scopes[x.0.scope].name == "HiltAndroid" && self.flag(x, "aggregate") }),
-            room: on("room").map(|x| Room { schema_directory: self.text(x, "schemaDirectory"), generate_kotlin: self.flag(x, "generateKotlin") }),
+            room: on("room").map(|x| {
+                let version = self.int(x, "version").unwrap_or(2);
+                if !matches!(version, 2 | 3) {
+                    self.error(self.get(x, "version").map_or(x.0.at, |i| i.at), format!("unsupported Room version {version}"), "use 2 or 3");
+                }
+                Room { schema_directory: self.text(x, "schemaDirectory"), generate_kotlin: self.flag(x, "generateKotlin"), version }
+            }),
             kotlin_serialization: on("kotlinSerialization").is_some() || on("serialization").is_some(),
             parcelize: on("parcelize").is_some(),
             view_binding: on("viewBinding").map(|x| self.version(x, "version").unwrap_or_else(|| plugin.version().into())),
@@ -3021,6 +3201,56 @@ impl<'e, 'a> Build<'e, 'a> {
                 files: self.chosen(x),
             }),
             asset_pack: None,
+            desktop_application: on("desktopApplication").map(|x| {
+                let main_class = self.text(x, "mainClass").unwrap_or_default();
+                if main_class.is_empty() || main_class.chars().any(char::is_whitespace) {
+                    self.error(self.get(x, "mainClass").map_or(x.0.at, |i| i.at), "desktopApplication needs a valid mainClass", "for example \"com.example.MainKt\"");
+                }
+                let native_helpers = self.items(x, "nativeHelpers").iter().filter_map(|item| {
+                    let Val::Rec(h) = &item.val else { return None };
+                    let h = See(h);
+                    let kind = self.text(h, "kind").unwrap_or_else(|| "executable".into());
+                    if !matches!(kind.as_str(), "executable" | "dylib") {
+                        self.error(self.get(h, "kind").map_or(item.at, |i| i.at), format!("unsupported nativeHelper kind \"{kind}\""), "use \"executable\" or \"dylib\"");
+                    }
+                    let target_os = self.text(h, "targetOs").unwrap_or_else(|| "macos".into());
+                    if !matches!(target_os.as_str(), "macos" | "linux" | "windows") {
+                        self.error(self.get(h, "targetOs").map_or(item.at, |i| i.at), format!("unsupported nativeHelper targetOs \"{target_os}\""), "use \"macos\", \"linux\" or \"windows\"");
+                    }
+                    Some(NativeHelper {
+                        source: self.text(h, "source").unwrap_or_default(),
+                        output: self.text(h, "output").unwrap_or_default(),
+                        kind,
+                        module_name: self.text(h, "moduleName"),
+                        target_os,
+                        min_os_version: self.text(h, "minOsVersion"),
+                        optimize: self.flag(h, "optimize"),
+                        args: self.texts(h, "args"),
+                    })
+                }).collect();
+                let platform = |name: &str| self.rec(x, name).map(|p| DesktopPlatform { icon_file: self.text(p, "iconFile") });
+                DesktopApplication {
+                    main_class,
+                    jvm_args: self.texts(x, "jvmArgs"),
+                    package_name: self.text(x, "packageName"),
+                    package_version: self.text(x, "packageVersion"),
+                    description: self.text(x, "description"),
+                    vendor: self.text(x, "vendor"),
+                    modules: self.texts(x, "modules"),
+                    app_resources_root_dir: self.text(x, "appResourcesRootDir"),
+                    mac_os: self.rec(x, "macOS").map(|m| DesktopMacOs {
+                        bundle_id: self.text(m, "bundleID"),
+                        dock_name: self.text(m, "dockName"),
+                        app_category: self.text(m, "appCategory"),
+                        minimum_system_version: self.text(m, "minimumSystemVersion"),
+                        icon_file: self.text(m, "iconFile"),
+                        info_plist_extra_xml: self.text(m, "infoPlistExtraXml"),
+                    }),
+                    linux: platform("linux"),
+                    windows: platform("windows"),
+                    native_helpers,
+                }
+            }),
         }
     }
 }
@@ -3123,6 +3353,10 @@ mod tests {
         assert!(matches!(&p.module(":desktop").unwrap().dependencies[0].on, On::Module(n) if n == ":shared@jvm"));
         assert!(matches!(&p.module(":app").unwrap().dependencies[0].on, On::Module(n) if n == ":shared"));
         assert_eq!(p.module(":shared@jvm").unwrap().java, 11);
+        for path in [":shared", ":shared@jvm"] {
+            let stdlib = p.module(path).unwrap().dependencies.iter().find(|d| d.via == Some("kotlin")).unwrap();
+            assert_eq!(stdlib.configuration(), "commonMainApi");
+        }
         let ios = p.module(":shared@iosArm64").unwrap();
         assert_eq!(ios.konan(), Some("ios_arm64"));
         assert_eq!(ios.kotlin.kmp.as_ref().unwrap().framework, Some(("Demo".into(),true)));
@@ -3184,6 +3418,90 @@ mod tests {
             let message = shared_project(settings).unwrap_err();
             assert!(message.contains(reason), "{settings}: {message}");
         }
+    }
+
+    #[test]
+    fn kmp_custom_jvm_name_host_test_room3_exports_and_desktop_app_parse() {
+        let s = Sources::parse(Path::new("."), r#"project {
+            name "demo"
+            tools { kotlin "2.4.21", ksp "2.3.14", androidPlugin "9.6.0-alpha08" }
+        }"#.into(), None, vec![
+            ("core".into(), r#"kmpLibrary {
+                android { namespace "a.core", compileSdk 37, minSdk 33, hostTest true, deviceTest true }
+                jvm { name "desktop", java 11 }
+                iosArm64 {}
+                iosSimulatorArm64 {}
+                room { schemaDirectory "schemas", version 3 }
+                customSourceSets [
+                    desktopMain: { implementation ["a:desk:1"], ksp ["androidx.room3:room3-compiler:3.0.3"] },
+                    desktopTest: { implementation ["a:dtest:1"] }
+                ]
+                commonTest { implementation ["a:common-test:1"] }
+                androidMain { runtimeClasspath ["a:tooling:1"] }
+                androidHostTest { implementation ["a:htest:1"] }
+                androidDeviceTest { implementation ["a:devtest:1"] }
+                sources [desktopMain: { kotlin ["src/skiaMain/kotlin"] }]
+            }"#.into()),
+            ("app".into(), r#"kmpLibrary {
+                android { namespace "a.app", compileSdk 37, minSdk 33, hostTest true }
+                jvm { name "desktop" }
+                iosArm64 { framework { baseName "Shared", isStatic true, export [:projects.core] } }
+                iosSimulatorArm64 {
+                    framework { baseName "Shared", isStatic true, export [:projects.core] }
+                    testModules [:projects.core]
+                    testSuites [
+                        ui: { includeTests ["a.ui.*"], excludeTests ["a.ui.Slow*"] }
+                    ]
+                }
+                commonMain { api [:projects.core] }
+            }"#.into()),
+            ("desktopApp".into(), r#"jvmLibrary {
+                java 21
+                dependencies { implementation [:projects.app] }
+                desktopApplication {
+                    mainClass "a.desktop.MainKt"
+                    jvmArgs ["-Xmx2g"]
+                    packageName "Demo"
+                    packageVersion "1.0.0"
+                    modules ["java.desktop"]
+                    macOS { bundleID "a.demo", dockName "Demo", minimumSystemVersion "12.0", iconFile "icons/Demo.icns" }
+                    nativeHelpers [{ source "macos/Helper.swift", output "macos-arm64/Helper", kind "executable", targetOs "macos", minOsVersion "12" }]
+                }
+            }"#.into()),
+        ]).unwrap();
+        let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(p.android_plugin, AndroidPlugin::V9_6_0Alpha08);
+        let core_android = p.module(":core").unwrap();
+        assert_eq!(core_android.features.room.as_ref().unwrap().version, 3);
+        assert_eq!(core_android.kotlin.kmp.as_ref().unwrap().sets(true), ["commonTest", "androidHostTest"]);
+        let device: Vec<_> = core_android.dependencies.iter().filter(|d| d.scope == Scope::Device).map(Dependency::configuration).collect();
+        assert_eq!(device, ["commonTestImplementation", "androidDeviceTestImplementation"]);
+        let mut synthetic = core_android.kotlin.kmp.clone().unwrap();
+        synthetic.use_device_test_hierarchy();
+        assert_eq!(synthetic.sets(true), ["commonTest", "androidDeviceTest"]);
+        assert_eq!(synthetic.refines(true), ["androidDeviceTest:commonTest"]);
+        assert!(core_android.dependencies.iter().any(|d| d.bucket == Bucket::RuntimeClasspath && d.configuration() == "androidRuntimeClasspath"));
+        assert!(!core_android.unit_tests().dependencies.iter().any(|d| d.bucket == Bucket::RuntimeClasspath));
+        let core_jvm = p.module(":core@jvm").unwrap();
+        let k_jvm = core_jvm.kotlin.kmp.as_ref().unwrap();
+        assert_eq!(k_jvm.target_name, "desktop");
+        assert!(!core_jvm.dependencies.iter().any(|d| d.bucket == Bucket::RuntimeClasspath || d.scope == Scope::Device));
+        assert_eq!(k_jvm.sets(false), ["commonMain", "desktopMain"]);
+        assert_eq!(k_jvm.sets(true), ["commonTest", "desktopTest"]);
+        assert!(core_jvm.dependencies.iter().any(|d| d.configuration() == "kspDesktop"));
+        assert!(core_jvm.dependencies.iter().any(|d| d.configuration() == "desktopMainImplementation"));
+        let app_sim = p.module(":app@iosSimulatorArm64").unwrap();
+        let k_sim = app_sim.kotlin.kmp.as_ref().unwrap();
+        assert_eq!(k_sim.framework_exports, [On::Module(":core@iosSimulatorArm64".into())]);
+        assert_eq!(k_sim.test_modules, [":core@iosSimulatorArm64"]);
+        assert_eq!(k_sim.test_suites["ui"].include_tests, ["a.ui.*"]);
+        assert_eq!(k_sim.test_suites["ui"].exclude_tests, ["a.ui.Slow*"]);
+        let desktop = p.module(":desktopApp").unwrap();
+        assert!(desktop.dependencies.iter().any(|d| d.on == On::Module(":app@jvm".into())));
+        let da = desktop.features.desktop_application.as_ref().unwrap();
+        assert_eq!(da.main_class, "a.desktop.MainKt");
+        assert_eq!(da.mac_os.as_ref().unwrap().bundle_id.as_deref(), Some("a.demo"));
+        assert_eq!(da.native_helpers.len(), 1);
     }
 
     #[test]

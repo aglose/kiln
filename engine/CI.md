@@ -107,3 +107,26 @@ python3 engine/tests/element_x.py element-x
 ```
 
 The check verifies the SDK archive checksum and compares app and unit test class paths. The unit test runtime comparison checks membership because the order still differs. The app must remain blocked while the known import differences remain.
+
+## HomeSafe Android migration check
+
+Run on a trusted runner with the private checkout, its JDK and Android SDK,
+Build Tools 36.0.0 and the Kiln engine on PATH. Use a temporary runner with
+network access for the empty Gradle and Kiln caches.
+
+```sh
+python3 -B engine/tests/homesafe.py "$HOMESAFE" --import-only
+python3 -B engine/tests/homesafe.py "$HOMESAFE" --variant release --import-only
+python3 -B engine/tests/homesafe.py "$HOMESAFE"
+```
+
+The gate clones committed HEAD locally. Uncommitted work and ignored files
+stay out of the clone. Where required, add `--services "$SERVICES_JSON"`
+with a trusted local file. Keep it and the build outputs off public runners.
+A strict import and offline model check must pass before comparing the
+Gradle and Kiln debug APKs. The comparison checks structure. Device behavior
+and release signing still need separate verification.
+
+The public Android migration workflow runs synthetic tests of the gate.
+It never checks out HomeSafe. A green workflow alone does not qualify the app
+for migration.
