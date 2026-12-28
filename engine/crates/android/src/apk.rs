@@ -198,19 +198,25 @@ const PIECE: usize = 512 << 10;
 const WINDOW: usize = 64 << 20;
 
 /// Writes `out` from the entries, whose order does not matter, and signs it when requested. `out` is replaced in one step.
-pub fn write(out: &Path, mut entries: Vec<Entry>, o: &Options) -> Result<Report> {
+pub fn write(out: &Path, entries: Vec<Entry>, o: &Options) -> Result<Report> {
+    write_with_version_deflate(out, entries, o, false)
+}
+
+/// AGP 9.6 keeps Java version markers deflated even in debug APKs.
+/// Earlier packagers can store a marker when compression makes it larger.
+pub fn write_with_version_deflate(out: &Path, mut entries: Vec<Entry>, o: &Options, deflate_versions: bool) -> Result<Report> {
     if o.signer.is_some() && o.min_sdk < 24 {
         return Err(Error::at(out, format!("minSdk {} needs the APK signature v1 (JAR signing), which is not supported; it works from minSdk 24", o.min_sdk)));
     }
     entries.sort_by(|a, b| rank(&a.name).cmp(&rank(&b.name)).then_with(|| a.name.cmp(&b.name)));
     check_names(out, &entries)?;
     let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
-    let keys = par_map(&entries, o.threads, |e| key(e, o.level, started))?;
+    let keys = par_map(&entries, o.threads, |e| key(e, o.level, started, deflate_versions))?;
     let last = o.state.zip(o.signer).and_then(|(s, signer)| Last::open(out, s, signer.alg));
 
     let temp = temp_beside(out);
     let file = File::options().read(true).write(true).create_new(true).open(&temp).at(&temp)?;
-    let written = write_to(&file, &temp, &entries, &keys, last.as_ref(), o);
+    let written = write_to(&file, &temp, &entries, &keys, last.as_ref(), o, deflate_versions);
     let (report, olds, chunks) = match written.and_then(|w| std::fs::rename(&temp, out).at(out).map(|()| w)) {
         Ok(w) => w,
         Err(e) => {
@@ -231,9 +237,8 @@ const JAVA_RESOURCE: u8 = 1;
 
 // AGP keeps Java resources deflated in release APKs even when the deflate
 // header costs more than it saves (notably the AndroidX version files).
-fn deflate_java(e: &Entry, level: u32) -> bool {
-    // AndroidX version markers stay deflated in debug APKs too.
-    let version = e.name.starts_with("META-INF/") && e.name.ends_with(".version");
+fn deflate_java(e: &Entry, level: u32, deflate_versions: bool) -> bool {
+    let version = deflate_versions && e.name.starts_with("META-INF/") && e.name.ends_with(".version");
     !e.stored && (level == RELEASE_LEVEL || version) && matches!(e.source, Source::Zip(..)) && rank(&e.name).0 == JAVA_RESOURCE
 }
 
@@ -281,7 +286,7 @@ fn check_names(out: &Path, entries: &[Entry]) -> Result<()> {
 }
 
 /// Equal keys mean equal bytes in the APK. Files are told apart by their stamp, not by reading them.
-fn key(e: &Entry, level: u32, started: i128) -> Result<String> {
+fn key(e: &Entry, level: u32, started: i128, deflate_versions: bool) -> Result<String> {
     // Two writes within one tick of the file system clock leave the same stamp. So a file that changed just before
     // we look at it gets no key, and the next build reads it again.
     const TICK: i128 = 50_000_000;
@@ -304,7 +309,7 @@ fn key(e: &Entry, level: u32, started: i128) -> Result<String> {
             stamp(&a.path, &a.stamp).map(|s| format!("{}!{s}", a.entries[*i].name))
         }
     };
-    let how = if e.stored { "stored".to_string() } else if deflate_java(e, level) { format!("deflate {level}") } else { format!("level {level}") };
+    let how = if e.stored { "stored".to_string() } else if deflate_java(e, level, deflate_versions) { format!("deflate {level}") } else { format!("level {level}") };
     Ok(what.map(|w| format!("{how} {w}")).unwrap_or_default())
 }
 
@@ -375,7 +380,7 @@ impl Out<'_> {
 
 type Written = (Report, Vec<Old>, Vec<Vec<u8>>);
 
-fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: Option<&Last>, o: &Options) -> Result<Written> {
+fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: Option<&Last>, o: &Options, deflate_versions: bool) -> Result<Written> {
     let reusable = |i: usize| {
         let l = last?;
         let old = &l.entries[*l.index.get(&entries[i].name)?];
@@ -421,7 +426,7 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
             if needs_packing(e) {
                 let p = packer.take(i)?;
                 let packed: u64 = p.parts.iter().map(|x| x.len() as u64).sum();
-                if packed < p.size || deflate_java(e, o.level) {
+                if packed < p.size || deflate_java(e, o.level, deflate_versions) {
                     olds.push(place(&mut out, e, &keys[i], DEFLATED, p.crc, packed, p.size, |out| p.parts.iter().try_for_each(|x| out.put(x)))?);
                     report.packed += 1;
                     continue;
@@ -429,7 +434,7 @@ fn write_to(file: &File, temp: &Path, entries: &[Entry], keys: &[String], last: 
                 // Packing made it larger: stored like the rest below.
             }
             olds.push(match &e.source {
-                Source::Zip(a, z) if e.stored == (a.entries[*z].method == STORED) && (e.stored || deflate_java(e, o.level) || a.entries[*z].packed < a.entries[*z].size) => {
+                Source::Zip(a, z) if e.stored == (a.entries[*z].method == STORED) && (e.stored || deflate_java(e, o.level, deflate_versions) || a.entries[*z].packed < a.entries[*z].size) => {
                     let x = &a.entries[*z];
                     let at = a.data_offset(x)?;
                     place(&mut out, e, &keys[i], x.method, x.crc, x.packed, x.size, |out| out.copy(&a.file, &a.path, at, x.packed, |_| {}))?
@@ -774,7 +779,7 @@ mod tests {
         let build_one = |out: &Path, state: Option<&Path>, extra: Vec<Entry>| {
             let mut entries = common.clone();
             entries.extend(extra);
-            write(out, entries, &Options { signer: Some(&signer), min_sdk: 24, level: DEBUG_LEVEL, threads: 2, state }).unwrap()
+            write_with_version_deflate(out, entries, &Options { signer: Some(&signer), min_sdk: 24, level: DEBUG_LEVEL, threads: 2, state }, true).unwrap()
         };
 
         let arm_apk = dir.join("app-arm64-v8a-debug.apk");
@@ -801,6 +806,25 @@ mod tests {
         // Clean write without state matches incremental write with state byte-for-byte.
         let clean_arm = dir.join("clean-arm64-v8a.apk");
         build_one(&clean_arm, None, crate::native::filter_abi(&natives, "arm64-v8a"));
+        assert_eq!(std::fs::read(&arm_apk).unwrap(), std::fs::read(&clean_arm).unwrap());
+
+        // Changing the policy must invalidate even an otherwise identical
+        // entry in the previous signed APK, in both directions.
+        // A newly created jar can be too recent for a reusable stamp.
+        // Exercise the stable-stamp key independently of filesystem timing.
+        let marker_key = |level, force| key(&common[0], level, i128::MAX, force).unwrap();
+        assert_ne!(marker_key(DEBUG_LEVEL, false), marker_key(DEBUG_LEVEL, true));
+        assert_eq!(marker_key(RELEASE_LEVEL, false), marker_key(RELEASE_LEVEL, true));
+        let mut legacy = common.clone();
+        legacy.extend(crate::native::filter_abi(&natives, "arm64-v8a"));
+        let options = Options { signer: Some(&signer), min_sdk: 24, level: DEBUG_LEVEL, threads: 2, state: Some(&arm_state) };
+        write(&arm_apk, legacy.clone(), &options).unwrap();
+        let z = Archive::open(&arm_apk).unwrap();
+        assert_eq!(z.entries.iter().find(|e| e.name == marker).unwrap().method, STORED);
+        let clean_legacy = dir.join("legacy.apk");
+        write(&clean_legacy, legacy, &Options { state: None, ..options }).unwrap();
+        assert_eq!(std::fs::read(&arm_apk).unwrap(), std::fs::read(&clean_legacy).unwrap());
+        build_one(&arm_apk, Some(&arm_state), crate::native::filter_abi(&natives, "arm64-v8a"));
         assert_eq!(std::fs::read(&arm_apk).unwrap(), std::fs::read(&clean_arm).unwrap());
 
         std::fs::remove_dir_all(&dir).unwrap();

@@ -136,8 +136,12 @@ def compare(reference, apk):
             return {n: z.getinfo(n).compress_type for n in names if not re.fullmatch(r"classes[0-9]*\.dex", n)}
 
         names = entries(gradle)
-        if names != entries(kiln):
-            raise ValueError("Non-DEX entry names or compression methods differ")
+        actual = entries(kiln)
+        if names != actual:
+            changed = [(n, names.get(n), actual.get(n)) for n in sorted(names.keys() | actual.keys())
+                       if names.get(n) != actual.get(n)]
+            raise ValueError(f"Non-DEX entry names or compression methods differ ({len(changed)}). "
+                             f"First differences (name, Gradle, Kiln): {changed[:10]}")
         for name in sorted(names):
             if name in ("resources.arsc", "AndroidManifest.xml"):
                 continue  # Already compared in decoded form.
