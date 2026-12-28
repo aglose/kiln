@@ -341,6 +341,34 @@ fn lint_manifest(manifest: &Path, namespace: &str) -> Res<PathBuf> {
     Ok(file)
 }
 
+// Isolated library reports still need an application root for target-SDK
+// severity and application-only detectors. Keep the app's own components,
+// resources and backup policy out of the library's report.
+fn consumer_manifest(text: &str) -> Res<String> {
+    const ANDROID: &str = "http://schemas.android.com/apk/res/android";
+    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    let package = escape(root.attribute("package").ok_or("missing app package")?);
+    let mut out = format!(r#"<manifest xmlns:android="{ANDROID}" package="{package}">"#);
+    for node in root.children().filter(|n| n.is_element()) {
+        if node.has_tag_name("uses-sdk") {
+            out.push_str("<uses-sdk");
+            for key in ["minSdkVersion", "targetSdkVersion", "maxSdkVersion"] {
+                if let Some(value) = node.attribute((ANDROID, key)) {
+                    write!(out, r#" android:{key}="{}""#, escape(value)).unwrap();
+                }
+            }
+            out.push_str("/>");
+        } else if node.has_tag_name("uses-permission") && node.attributes().len() == 1 {
+            if let Some(name) = node.attribute((ANDROID, "name")).filter(|v| !v.is_empty() && !v.contains('$')) {
+                write!(out, r#"<uses-permission android:name="{}"/>"#, escape(name)).unwrap();
+            }
+        }
+    }
+    out.push_str("</manifest>");
+    Ok(out)
+}
+
 // An isolated library otherwise sees only its own manifest. Include the
 // consuming app's unconditional declarations when checking that app. Never
 // treat SDK-limited, flag-bearing or placeholder permissions as unconditional.
@@ -684,14 +712,32 @@ impl Engine {
         let out = at.join(if vital { "lint-vital" } else { "lint" });
         let model = out.join("project.xml");
         let path = |p: &Path| escape(&p.to_string_lossy());
-        let xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n{modules}</project>\n", path(&self.p.root), path(sdk));
+        let root = self.module(&self.app)?;
+        let mut consumer = String::new();
+        // SDK lint applies a root lint.xml to every module. Keep a library
+        // isolated when either side has its own file-based policy.
+        // SDK 24.0 recurses in ConfigurationHierarchy when a separate
+        // library has an intermediate directory below the project root.
+        // Such modules retain the standalone permission projection.
+        if matches!(report, Report::Module) && root.lint.check_dependencies
+            && Path::new(&m.dir).components().count() == 1 && Path::new(&root.dir).components().count() == 1
+            && !self.p.root.join(&root.dir).join("lint.xml").is_file() && !dir.join("lint.xml").is_file()
+            && root.kind == ModuleKind::AndroidApplication && m.kind == ModuleKind::AndroidLibrary && !m.is_feature() {
+            let manifest = self.at(&root.path).join("AndroidManifest.xml");
+            let projected = consumer_manifest(&fs::read_to_string(&manifest).map_err(err(&manifest))?)?;
+            let file = out.join("consumer.xml");
+            files::put(&file, projected.as_bytes())?;
+            let sdk = root.android.as_ref().unwrap().compile_sdk;
+            writeln!(consumer, r#"<module name="{}" dir="{}" android="true" library="false" compile-sdk-version="{sdk}"><merged-manifest file="{}"/><dep module="{}"/></module>"#,
+                escape(&root.path), path(&self.p.root.join(&root.dir)), path(&file), escape(&m.path)).unwrap();
+        }
+        let xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n{consumer}{modules}</project>\n", path(&self.p.root), path(sdk));
         files::put(&model, xml.as_bytes())?;
         let mut cmd = Command::new(tool);
         cmd.current_dir(&dir).env("JAVA_HOME", &self.java).args(["--quiet", "--text", "stdout", "--sdk-home"]).arg(sdk).arg("--project").arg(&model);
         let l = &m.lint;
         // Lint otherwise prints library paths relative to each possibly
         // different module, making an aggregate report ambiguous.
-        let root = self.module(&self.app)?;
         let root_lint = &root.lint;
         let aggregate_xml = !matches!(report, Report::Test) && root_lint.check_dependencies && root_lint.xml_report;
         if matches!(report, Report::Combined) || aggregate_xml { cmd.arg("--fullpath"); }
@@ -769,6 +815,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         assert_eq!(super::lint_manifest(&file, "demo.debug").unwrap(), file);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lint_consumer_keeps_sdk_and_permissions_without_replaying_app_findings() {
+        let xml = super::consumer_manifest(r#"<manifest package="a.b" xmlns:a="http://schemas.android.com/apk/res/android">
+            <uses-sdk a:minSdkVersion="23" a:targetSdkVersion="36"/>
+            <uses-permission a:name="granted"/>
+            <uses-permission a:name="limited" a:maxSdkVersion="28"/>
+            <application a:allowBackup="true"/>
+        </manifest>"#).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(doc.root_element().attribute("package"), Some("a.b"));
+        assert!(xml.contains("targetSdkVersion=\"36\""));
+        assert!(xml.contains("granted"));
+        assert!(!xml.contains("limited") && !xml.contains("application"));
     }
 
     #[test]
