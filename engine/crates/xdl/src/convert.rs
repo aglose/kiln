@@ -796,7 +796,10 @@ impl Names<'_> {
             let mut android_host_test = false;
             let mut android_device_test = false;
             let proj_sym = |p: &str| if p == ":" { ":projects".to_string() } else { format!(":projects{}", p.replace(':', ".")) };
+            // What a target is called unless it says otherwise.
+            let default_module = text(&k["kotlinOptions"], "moduleName").or_else(|| if path == ":" { Some(self.project_name.to_string()) } else { path.rsplit(':').next().map(String::from) });
             for (name, cfg) in k["targets"].as_object().ok_or("missing KMP targets")? {
+                let module_name = text(cfg, "moduleName").filter(|n| Some(n) != default_module.as_ref());
                 match name.as_str() {
                     "android" => {
                         let namespace = text(cfg, "namespace").ok_or_else(|| format!("{path}: missing KMP Android namespace"))?;
@@ -823,6 +826,7 @@ impl Names<'_> {
                             facts.push(Fact::one(format!("android.{field}"), version.to_string()));
                         }
                         if let Some(java) = cfg["java"].as_i64() { facts.push(Fact::one("java", java.to_string())); }
+                        if let Some(n) = &module_name { facts.push(Fact::one("android.moduleName", quote(n))); }
                     }
                     "jvm" => {
                         let mut any = false;
@@ -833,6 +837,10 @@ impl Names<'_> {
                         if let Some(tname) = text(cfg, "targetName").filter(|n| n != "jvm") {
                             jvm_name = tname.clone();
                             facts.push(Fact::one("jvm.name", quote(&tname)));
+                            any = true;
+                        }
+                        if let Some(n) = &module_name {
+                            facts.push(Fact::one("jvm.moduleName", quote(n)));
                             any = true;
                         }
                         if !any {
@@ -2196,8 +2204,8 @@ mod tests {
                     "compose": true,
                     "kmp": {
                         "targets": {
-                            "android": {"namespace": "a.shared", "compileSdk": 37, "minSdk": 33, "java": 11, "hostTest": true, "deviceTest": true, "deviceRunner": "sample.CustomRunner"},
-                            "jvm": {"targetName": "desktop", "java": 11}
+                            "android": {"namespace": "a.shared", "compileSdk": 37, "minSdk": 33, "java": 11, "moduleName": "demo:shared", "hostTest": true, "deviceTest": true, "deviceRunner": "sample.CustomRunner"},
+                            "jvm": {"targetName": "desktop", "java": 11, "moduleName": "shared"}
                         },
                         "room": {"schemaDirectory": "schemas", "version": 3},
                         "composeResourcesDisabled": {"plugin": "f5aad07e997ee6268bd23aceeb22ac8e7b945c135045c442a65a701aeeebd437"},
@@ -2256,6 +2264,9 @@ mod tests {
         assert!(!p.module(":shared").unwrap().lint.ignore_test_sources);
         assert_eq!(p.ksp_version.as_deref(), Some("2.3.14"));
         assert!(p.module(":shared").unwrap().dependencies.iter().any(|d| d.bucket == crate::project::Bucket::RuntimeClasspath));
+        // Each target keeps the name that Gradle compiles it with; the default is not written down.
+        assert_eq!(p.module(":shared").unwrap().kotlin.module_name.as_deref(), Some("demo:shared"));
+        assert_eq!(p.module(":shared@jvm").unwrap().kotlin.module_name, None);
         let desktop = p.module(":desktopApp").unwrap();
         assert_eq!(desktop.features.desktop_application.as_ref().unwrap().main_class, "a.desktop.MainKt");
         assert!(desktop.dependencies.iter().any(|d| d.on == crate::project::On::Module(":shared@jvm".into())));

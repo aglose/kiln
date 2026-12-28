@@ -1379,6 +1379,9 @@ def describe = { p ->
         if (ct != null && firstKotlinCompile == null) firstKotlinCompile = ct
         def jvm = attempt { ct.compilerOptions.jvmTarget.orNull.target }
         if (jvm) cfg.java = jvm.tokenize('.').last().toInteger()
+        // Kotlin mangles internal JVM names with it, so it reaches the bytecode.
+        cfg.moduleName = attempt { ct.compilerOptions.moduleName.orNull }
+        if (!cfg.moduleName) gaps << "unverified Kotlin module name of KMP target $name".toString()
       } else {
         if (t.compilations.any { !it.cinterops.empty }) gaps << "KMP cinterop for $name".toString()
         def frameworks = t.binaries.findAll { it.outputKind.toString().equalsIgnoreCase("framework") }.collect { fw ->

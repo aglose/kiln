@@ -1184,6 +1184,8 @@ record KmpAndroid with Android {
   deviceTest: Bool = false
   /// Instrumentation runner for this target's device tests.
   deviceRunner: String?
+  /// Name used in this target's Kotlin metadata and internal JVM member names. Overrides `kotlin.moduleName`.
+  moduleName: String?
   /// Required resource prefix.
   resourcePrefix: ResourcePrefix?
   /// Shrinker rules for the consuming application.
@@ -1198,6 +1200,8 @@ record KmpJvm {
   java: Int?
   /// Custom JVM target name (for example "desktop" for jvm("desktop")). Defaults to "jvm".
   name: String?
+  /// Name used in this target's Kotlin metadata and internal JVM member names. Overrides `kotlin.moduleName`.
+  moduleName: String?
 }
 
 /// Linux native library.

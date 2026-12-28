@@ -432,6 +432,13 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
             }
         }
         if !cfg.is_object() { out.push(format!("Gradle has no KMP target {}",k.target)); continue; }
+        if matches!(k.target, "jvm" | "android") {
+            // It is part of the names of internal members, and so of the bytecode.
+            let ours = crate::compile::name(module);
+            if cfg["moduleName"].as_str().is_some_and(|n| n != ours) {
+                out.push(format!("KMP {} Kotlin module name differs", k.target));
+            }
+        }
         if k.target == "jvm" {
             let expected_name = cfg["targetName"].as_str().unwrap_or("jvm");
             if k.target_name != expected_name {
@@ -1257,6 +1264,29 @@ mod tests {
         }
         assert!(!check(serde_json::json!({"runtimeOnly":[{"lib":"a:device:2"}]})).is_empty());
         assert!(!check(serde_json::json!({"implementation":[{"lib":"a:device:2","bom":true}]})).is_empty());
+        files::remove(&dir).unwrap();
+    }
+    #[test]
+    fn kmp_module_names_must_match_for_each_target() {
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        files::write(&dir.join("tandoor.xdl"), br#"project {
+            name "demo"
+            tools { kotlin "2.4.21", androidPlugin "9.6.0-alpha08" }
+        }"#).unwrap();
+        files::write(&dir.join("core/tandoor.xdl"), br#"kmpLibrary {
+            android { namespace "a.core", compileSdk 37, minSdk 33, moduleName "demo:core" }
+            jvm {}
+        }"#).unwrap();
+        let p = tandoor_xdl::load(&dir, &[]).unwrap();
+        let check = |android: &str, jvm: &str| {
+            let mut gaps = vec![];
+            let model = serde_json::json!({"kmp": {"targets": {"android": {"moduleName": android}, "jvm": {"moduleName": jvm}}, "sourceSets": {}, "gaps": []}});
+            kmp(&model, p.module(":core").unwrap(), &p, dir.to_str().unwrap(), &mut gaps);
+            gaps.retain(|g| g.contains("module name")); gaps
+        };
+        assert!(check("demo:core", "core").is_empty());
+        assert_eq!(check("core", "core"), ["KMP android Kotlin module name differs"]);
+        assert_eq!(check("demo:core", "demo:core"), ["KMP jvm Kotlin module name differs"]);
         files::remove(&dir).unwrap();
     }
     #[test]

@@ -2374,6 +2374,10 @@ impl<'e, 'a> Build<'e, 'a> {
         let java = target.as_ref().filter(|t| t.0.target == "jvm").and_then(|t| self.int(t.1, "java")).or_else(|| self.int(r, "java")).unwrap_or_default();
         let device_runner = target.as_ref().filter(|t| t.0.device_test)
             .and_then(|t| self.text(t.1, "deviceRunner"));
+        // Gradle names each target's compilation by itself; the native ones follow other rules.
+        if let Some(name) = target.as_ref().filter(|t| matches!(t.0.target, "jvm" | "android")).and_then(|t| self.text(t.1, "moduleName")) {
+            kotlin.module_name = Some(name);
+        }
         kotlin.kmp = target.map(|t| t.0);
         let publishing = self.rec(r, "publishing").map(|p| {
             let check_coord = |b: &mut Self, name: &str| -> Option<String> {
