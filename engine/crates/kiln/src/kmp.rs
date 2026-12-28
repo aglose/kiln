@@ -178,6 +178,11 @@ impl<'a> Native<'a> {
             return Err(format!("cyclic native dependency at {}", m.path));
         }
         let k = m.kotlin.kmp.as_ref().unwrap();
+        // Native compilation does not use the JVM KSP worker. Do not silently
+        // build a klib without the processors declared on this target.
+        if m.dependencies.iter().any(|d| d.bucket == kiln_xdl::project::Bucket::Ksp && d.scope == kiln_xdl::project::Scope::Main) {
+            return Err(format!("{}: Kotlin/Native KSP for {} is not supported", k.project, k.target));
+        }
         let cp = self.classpath(k, false)?;
         let name = k.project.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or("root");
         let file = self.dir(k).join(format!("{name}.klib"));

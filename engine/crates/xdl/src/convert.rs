@@ -83,6 +83,11 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         if !p.contains('.') { return false; }
         let name = class(p);
         if p.starts_with("org.gradle.") {
+            if matches!(p, "org.gradle.api.plugins.ApplicationPlugin" |
+                "org.gradle.api.distribution.plugins.DistributionBasePlugin" |
+                "org.gradle.api.distribution.plugins.DistributionPlugin") {
+                return m["kind"] == "jvmLibrary";
+            }
             return matches!(name.as_str(), "HelpTasksPlugin" | "SoftwareReportingTasksPlugin" | "BuildInitPlugin" | "WrapperPlugin"
                 | "LifecycleBasePlugin" | "BasePlugin" | "JvmEcosystemPlugin" | "ReportingBasePlugin" | "JvmToolchainsPlugin"
                 | "JavaBasePlugin" | "TestSuiteBasePlugin" | "JvmTestSuitePlugin" | "JavaPlugin" | "JavaLibraryPlugin" | "JavaTestFixturesPlugin");
@@ -93,7 +98,9 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         if p == COMPOSE_PLUGIN {
             // Root plugins are listed on the build, with their settings on the root module.
             let module = list(m, "modules").find(|x| x["path"] == ":").unwrap_or(m);
-            return compose_resources(module).is_some();
+            return compose_resources(module).is_some()
+                || compose_resources_disabled(module)
+                || compose_desktop_verified(module);
         }
         // A generic compiler integration does not by itself prove its Gradle
         // wrapper has no other effects. Recognize these standard wrappers
@@ -281,7 +288,10 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
         match (version, catalog.version(name)) {
             (Some(v), Ok(w)) if v == w => tools.push(format!("{name} :libs.versions.{name}")),
             (Some(v), _) => tools.push(format!("{name} {}", quote(v))),
-            _ if name == "ksp" && !all.iter().any(|m| m["declared"].as_object().is_some_and(|d| d.keys().any(|k| k.starts_with("ksp")))) => {}
+            _ if name == "ksp" && !all.iter().any(|m|
+                m["declared"].as_object().is_some_and(|d| d.keys().any(|k| k.starts_with("ksp")))
+                || m["kmp"]["sourceSets"].as_object().is_some_and(|s| s.values().any(|cfg| cfg["ksp"].as_array().is_some_and(|l| !l.is_empty())))
+            ) => {}
             _ => notes.push(format!("the version of {name} is not in the catalog; write it in `tools`")),
         }
     }
@@ -366,13 +376,25 @@ fn text(o: &Json, key: &str) -> Option<String> {
 }
 
 const COMPOSE_PLUGIN: &str = "org.jetbrains.compose.ComposePlugin";
+/// Reviewed Compose Multiplatform Gradle plugin JARs (1.13.0 and 1.12.0).
+const COMPOSE_PLUGIN_HASHES: [&str; 2] = [
+    "f949a82220be5efca5c591e1eec514a399246eeb0526ff91641bad966573f776", // 1.13.0
+    "f5aad07e997ee6268bd23aceeb22ac8e7b945c135045c442a65a701aeeebd437", // 1.12.0
+];
 
-/// Only the reviewed 1.13.0 generator with verified task inputs. Other
+fn has_compose_plugin(m: &Json) -> bool {
+    list(m, "plugins").filter_map(Json::as_str).any(|p| p.trim_end_matches("_Decorated") == COMPOSE_PLUGIN)
+}
+
+fn verified_compose_hash(hash: Option<&str>) -> bool {
+    hash.is_some_and(|h| COMPOSE_PLUGIN_HASHES.contains(&h))
+}
+
+/// Only reviewed 1.12.0/1.13.0 generators with verified task inputs. Other
 /// versions and older models retain the unknown plugin diagnostic.
 pub fn compose_resources(m: &Json) -> Option<ComposeResources> {
     let r = &m["kmp"]["composeResources"];
-    if m["kind"] != "kmpLibrary" || r["plugin"] != "f949a82220be5efca5c591e1eec514a399246eeb0526ff91641bad966573f776"
-        || !list(m, "plugins").filter_map(Json::as_str).any(|p| p.trim_end_matches("_Decorated") == COMPOSE_PLUGIN) {
+    if m["kind"] != "kmpLibrary" || !m["kmp"]["composeResourcesDisabled"].is_null() || !verified_compose_hash(r["plugin"].as_str()) || !has_compose_plugin(m) {
         return None;
     }
     Some(ComposeResources {
@@ -380,6 +402,23 @@ pub fn compose_resources(m: &Json) -> Option<ComposeResources> {
         class_name: text(r, "nameOfResClass").filter(|s| !s.is_empty())?,
         public: r["publicResClass"].as_bool()?,
     })
+}
+
+/// Reviewed Compose Multiplatform plugin with `generateResClass = never` and no
+/// `composeResources` directories.
+pub fn compose_resources_disabled(m: &Json) -> bool {
+    m["kind"] == "kmpLibrary"
+        && has_compose_plugin(m)
+        && m["kmp"]["composeResources"].is_null()
+        && verified_compose_hash(m["kmp"]["composeResourcesDisabled"]["plugin"].as_str())
+}
+
+/// Reviewed Compose Multiplatform plugin configuring a JVM desktop application.
+pub fn compose_desktop_verified(m: &Json) -> bool {
+    m["kind"] == "jvmLibrary"
+        && has_compose_plugin(m)
+        && m["desktopApplication"]["mainClass"].as_str().is_some_and(|name| !name.trim().is_empty())
+        && verified_compose_hash(m["desktopApplication"]["plugin"].as_str())
 }
 
 /// Source-set membership comes from Gradle's direct edges. Preserve diamonds
@@ -518,6 +557,35 @@ fn binding_part<'a>(kind: &str, configuration: &str, library: &'a str) -> Option
 pub(crate) fn internal(configuration: &str) -> bool {
     let starts = ["androidJacoco", "androidJdk", "androidLintTool", "kotlinBuild", "kotlinCompiler", "kotlin-extension", "kspPlugin", "kotlinKaptWorkerDependencies", "kaptClasspath_", "unified", "androidApis", "hiltAnno", "hiltComp", "protobufTools", "dokka", "sortDependencies", "assetPackFiles", "assetPackManifest"];
     starts.iter().any(|s| configuration.starts_with(s)) || configuration.ends_with("Classpath") || configuration.ends_with("ClasspathForLint") || configuration.ends_with("ReverseMetadataValues") || configuration.contains("CompilerPlugin")
+}
+
+/// Compose Hot Reload creates a `dev` compilation (`devCompileOnly`, `devImplementation`,
+/// `devRuntimeOnly`) on JVM desktop modules. Never skip these on Android modules where `dev`
+/// can be a product flavor.
+pub(crate) fn is_hot_reload_dev(m: &Json, configuration: &str) -> bool {
+    m["kind"] == "jvmLibrary"
+        && matches!(configuration, "devCompileOnly" | "devImplementation" | "devRuntimeOnly" |
+            "composeHotReloadMcp" | "composeHotReloadRuntime")
+        && list(m, "plugins").filter_map(Json::as_str).any(|p|
+            p.trim_end_matches("_Decorated") == "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin"
+                && m["inactiveTools"][p] == "b9555001f2dc3a0ba579a9b4cd2043e1e40f474afdb598f542b538c74be26f23")
+}
+
+/// Only suppress Kotlin's framework selection when both resolved paths
+/// contain the plain library and neither has an adapter. A missing test
+/// classpath or a bare useJUnit() setting does not establish that.
+pub fn kotlin_test_without_framework(m: &Json) -> bool {
+    m["kind"] == "jvmLibrary" && ["testCompile", "testRuntime"].iter().all(|path| {
+        let mut plain = false;
+        for dep in list(m, path) {
+            let Some(lib) = dep["lib"].as_str() else { continue };
+            if lib.starts_with("org.jetbrains.kotlin:kotlin-test-") { return false; }
+            if lib.strip_prefix("org.jetbrains.kotlin:kotlin-test:").is_some_and(|v| !v.is_empty()) {
+                plain = true;
+            }
+        }
+        plain
+    })
 }
 
 /// Constants for `BuildConfig`, as `import/model.init.gradle` describes them.
@@ -724,6 +792,10 @@ impl Names<'_> {
         if kind == "kmpLibrary" {
             let mut facts = vec![];
             let k = &m["kmp"];
+            let mut jvm_name = String::from("jvm");
+            let mut android_host_test = false;
+            let mut android_device_test = false;
+            let proj_sym = |p: &str| if p == ":" { ":projects".to_string() } else { format!(":projects{}", p.replace(':', ".")) };
             for (name, cfg) in k["targets"].as_object().ok_or("missing KMP targets")? {
                 match name.as_str() {
                     "android" => {
@@ -731,6 +803,14 @@ impl Names<'_> {
                         facts.push(Fact::one("android.namespace", quote(&namespace)));
                         if cfg["androidResources"] == false {
                             facts.push(Fact::one("android.androidResources", "false"));
+                        }
+                        if cfg["hostTest"] == true {
+                            android_host_test = true;
+                            facts.push(Fact::one("android.hostTest", "true"));
+                        }
+                        if cfg["deviceTest"] == true {
+                            android_device_test = true;
+                            facts.push(Fact::one("android.deviceTest", "true"));
                         }
                         if let Some(minor) = cfg["compileSdkMinor"].as_i64().filter(|v| *v != 0) {
                             facts.push(Fact::one("android.compileSdkMinor", minor.to_string()));
@@ -741,17 +821,97 @@ impl Names<'_> {
                         }
                         if let Some(java) = cfg["java"].as_i64() { facts.push(Fact::one("java", java.to_string())); }
                     }
-                    "jvm" if cfg["java"].is_number() => facts.push(Fact::one("jvm.java", cfg["java"].to_string())),
-                    _ if cfg["framework"].is_object() => {
-                        let framework = &cfg["framework"];
-                        facts.push(Fact::one(format!("{name}.framework.baseName"), quote(&text(framework,"baseName").ok_or("missing framework name")?)));
-                        facts.push(Fact::one(format!("{name}.framework.isStatic"), (framework["isStatic"] == true).to_string()));
+                    "jvm" => {
+                        let mut any = false;
+                        if let Some(java) = cfg["java"].as_i64() {
+                            facts.push(Fact::one("jvm.java", java.to_string()));
+                            any = true;
+                        }
+                        if let Some(tname) = text(cfg, "targetName").filter(|n| n != "jvm") {
+                            jvm_name = tname.clone();
+                            facts.push(Fact::one("jvm.name", quote(&tname)));
+                            any = true;
+                        }
+                        if !any {
+                            facts.push(Fact::one("jvm", "{}"));
+                        }
                     }
-                    _ => facts.push(Fact::one(name, "{}")),
+                    _ => {
+                        let mut any = false;
+                        if cfg["framework"].is_object() {
+                            let framework = &cfg["framework"];
+                            facts.push(Fact::one(format!("{name}.framework.baseName"), quote(&text(framework,"baseName").ok_or("missing framework name")?)));
+                            facts.push(Fact::one(format!("{name}.framework.isStatic"), (framework["isStatic"] == true).to_string()));
+                            for exp in list(framework, "export").filter_map(Json::as_str) {
+                                let val = if exp.starts_with(':') { proj_sym(exp) } else { self.library(exp) };
+                                facts.push(Fact::of(format!("{name}.framework.export"), val));
+                            }
+                            any = true;
+                        }
+                        for tm in list(cfg, "testModules").filter_map(Json::as_str) {
+                            facts.push(Fact::of(format!("{name}.testModules"), proj_sym(tm)));
+                            any = true;
+                        }
+                        for (suite_name, suite) in cfg["testSuites"].as_object().into_iter().flatten() {
+                            for field in ["includeTests", "excludeTests"] {
+                                for pat in list(suite, field).filter_map(Json::as_str) {
+                                    facts.push(Fact::of(format!("{name}.testSuites[{}].{field}", key(suite_name)), quote(pat)));
+                                }
+                            }
+                            if list(suite, "includeTests").next().is_none() && list(suite, "excludeTests").next().is_none() {
+                                facts.push(Fact::one(format!("{name}.testSuites[{}]", key(suite_name)), "{}"));
+                            }
+                            any = true;
+                        }
+                        if !any {
+                            facts.push(Fact::one(name, "{}"));
+                        }
+                    }
                 }
             }
             for feature in ["serialization","compose"] {
                 if m[feature] == true { facts.push(Fact::one(feature, "{}")); }
+            }
+            for file in list(k, "composeStabilityFiles").filter_map(Json::as_str) {
+                facts.push(Fact::of("compose.stabilityFiles", quote(self.relative(file))));
+            }
+            if let Some(metro) = k["metro"].as_object() {
+                if let Some(v) = metro.get("version").and_then(Json::as_str) {
+                    facts.push(Fact::one("metro.version", quote(v)));
+                }
+                for (opt, val) in metro.get("options").and_then(Json::as_object).into_iter().flatten() {
+                    if let Some(val) = val.as_str().filter(|v| !Metro::usual(opt, v)) {
+                        facts.push(Fact::one(format!("metro.options[{}]", quote(opt)), quote(val)));
+                    }
+                }
+            }
+            if let Some(room) = k["room"].as_object() {
+                facts.push(Fact::one("room", "{}"));
+                if let Some(sd) = room.get("schemaDirectory").and_then(Json::as_str) {
+                    facts.push(Fact::one("room.schemaDirectory", quote(sd)));
+                }
+                if let Some(ver) = room.get("version").and_then(Json::as_i64).filter(|v| *v != 2) {
+                    facts.push(Fact::one("room.version", ver.to_string()));
+                }
+            }
+            if let Some(ko) = k["kotlinOptions"].as_object() {
+                for arg in list(&k["kotlinOptions"], "free").filter_map(Json::as_str) {
+                    if let Some(name) = arg.strip_prefix("-opt-in=") {
+                        facts.push(Fact::of("kotlin.optIn", quote(name)));
+                    } else if !PLUGIN_ARGUMENTS.contains(&arg) {
+                        facts.push(Fact::of("kotlin.compilerArguments", quote(arg)));
+                    }
+                }
+                for o in list(&k["kotlinOptions"], "optIn").filter_map(Json::as_str) {
+                    facts.push(Fact::of("kotlin.optIn", quote(o)));
+                }
+                if ko.get("warningsAsErrors").and_then(Json::as_bool) == Some(true) {
+                    facts.push(Fact::one("kotlin.warningsAsErrors", "true"));
+                }
+                let default_module = if path == ":" { Some(self.project_name) } else { path.rsplit(':').next() };
+                if let Some(mn) = ko.get("moduleName").and_then(Json::as_str).filter(|n| Some(*n) != default_module) {
+                    facts.push(Fact::one("kotlin.moduleName", quote(mn)));
+                }
             }
             if let Some(res) = compose_resources(m) {
                 facts.push(Fact::one("composeResources.packageOfResClass", quote(&res.package)));
@@ -762,13 +922,28 @@ impl Names<'_> {
             let mut active = BTreeSet::new();
             let mut defaults = BTreeMap::new();
             for target in k["targets"].as_object().unwrap().keys() {
+                let tname = if target == "jvm" { jvm_name.as_str() } else { target.as_str() };
                 for test in [false, true] {
-                    active.extend(Kmp::resolve(target, test, &parents)?.sets);
-                    for edge in Kmp::standard(target, test).windows(2) {
+                    active.extend(Kmp::resolve_for(target, tname, android_host_test, test, &parents)?.sets);
+                    for edge in Kmp::standard_for(target, tname, android_host_test, test).windows(2) {
                         defaults.insert(edge[1].clone(), edge[0].clone());
                     }
                 }
             }
+            if android_device_test {
+                active.extend(Kmp::resolve_device(&parents)?.sets);
+                defaults.insert("androidDeviceTest".into(), "commonTest".into());
+            }
+            let mut base = std::path::PathBuf::from(self.root);
+            for part in std::path::Path::new(&dir).components() {
+                if part == std::path::Component::ParentDir { base.pop(); } else { base.push(part); }
+            }
+            let rel_to_base = |d: &std::path::Path| -> String {
+                let (mut a, mut b) = (d.components().peekable(), base.components().peekable());
+                while a.peek().is_some() && a.peek() == b.peek() { a.next(); b.next(); }
+                let up: std::path::PathBuf = b.map(|_| "..").collect();
+                up.join(a.collect::<std::path::PathBuf>()).to_string_lossy().into_owned()
+            };
             for (set, cfg) in k["sourceSets"].as_object().into_iter().flatten() {
                 if !active.contains(set) { continue; }
                 let field = if Kmp::standard_set(set) { set.clone() } else { format!("customSourceSets[{}]", key(set)) };
@@ -777,9 +952,29 @@ impl Names<'_> {
                         facts.push(Fact::one(format!("{field}.dependsOn"), format!("[{}]", names.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", "))));
                     }
                 }
-                for bucket in ["api","implementation","compileOnly","runtimeOnly"] {
+                for bucket in ["api","implementation","compileOnly","runtimeOnly","runtimeClasspath","ksp"] {
                     for d in list(cfg,bucket) {
                         facts.push(Fact::of(format!("{field}.{bucket}"), self.dependency(d)?));
+                    }
+                }
+                let usual_set = base.join("src").join(set);
+                let mut seen_src = BTreeSet::new();
+                for d in list(cfg, "dirs").filter_map(Json::as_str).map(std::path::Path::new) {
+                    if d == usual_set.join("kotlin") || d == usual_set.join("java") || d.starts_with(base.join("build")) {
+                        continue;
+                    }
+                    let rel = rel_to_base(d);
+                    if seen_src.insert(("kotlin", rel.clone())) {
+                        facts.push(Fact::of(format!("sources[{}].kotlin", key(set)), quote(&rel)));
+                    }
+                }
+                for d in list(cfg, "resourceDirs").filter_map(Json::as_str).map(std::path::Path::new) {
+                    if d == usual_set.join("resources") || d.starts_with(base.join("build")) {
+                        continue;
+                    }
+                    let rel = rel_to_base(d);
+                    if seen_src.insert(("resources", rel.clone())) {
+                        facts.push(Fact::of(format!("sources[{}].resources", key(set)), quote(&rel)));
                     }
                 }
             }
@@ -898,7 +1093,7 @@ impl Names<'_> {
         }
         let runner = text(t, "runner").filter(|r| !r.starts_with("android.test."));
         f.extend(runner.map(|r| Fact::one("testing.device.runner", quote(&r))));
-        for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["defaults"], "testing.unit.returnDefaultValues"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
+        for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["defaults"], "testing.unit.returnDefaultValues"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["lint"]["ignoreTestSources"], "lint.ignoreTestSources"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
             if on == &true && (path != "selfInstrumenting" || kind == "androidTest") {
                 f.push(Fact::one(path, "true"));
             }
@@ -909,6 +1104,7 @@ impl Names<'_> {
                 f.push(Fact::one(format!("testing.unit.jvmEnvironments[{}]", quote(key)), quote(value)));
             }
         }
+        if kotlin_test_without_framework(m) { f.push(Fact::one("testing.unit.kotlinTestWithoutFramework", "true")); }
         if m["separateTestKapt"] == true { f.push(Fact::one("testing.unit.separateKapt", "true")); }
         if m["separateTestKsp"] == true { f.push(Fact::one("testing.unit.separateKsp", "true")); }
         for field in ["includeClasses", "excludeClasses", "includeTests", "excludeTests", "includeTags", "excludeTags", "includeCategories", "excludeCategories"] {
@@ -1157,7 +1353,7 @@ impl Names<'_> {
                 if c == "protobufToolsLocator_protoc" {
                     protoc = Some(self.library(&lib));
                 }
-                if internal(c) {
+                if internal(c) || is_hot_reload_dev(m, c) {
                     continue;
                 }
                 if c == "androidTestUtil" {
@@ -1305,6 +1501,66 @@ impl Names<'_> {
                         f.push(Fact::one(format!("kotlin.kapt.{field}[{}]", quote(name)), quote(v)));
                     }
                 }
+            }
+        }
+        if list(m, "plugins").filter_map(Json::as_str).any(|p| p.trim_end_matches("_Decorated") == "androidx.room3.gradle.RoomGradlePlugin") {
+            f.push(Fact::one("room.version", "3"));
+        }
+        if kind == "jvmLibrary" && m["desktopApplication"].is_object() {
+            let da = &m["desktopApplication"];
+            if let Some(mc) = text(da, "mainClass") {
+                f.push(Fact::one("desktopApplication.mainClass", quote(&mc)));
+            }
+            for arg in list(da, "jvmArgs").filter_map(Json::as_str) {
+                f.push(Fact::of("desktopApplication.jvmArgs", quote(arg)));
+            }
+            for field in ["packageName", "packageVersion", "description", "vendor", "appResourcesRootDir"] {
+                if let Some(val) = text(da, field) {
+                    f.push(Fact::one(format!("desktopApplication.{field}"), quote(&val)));
+                }
+            }
+            for module in list(da, "modules").filter_map(Json::as_str) {
+                f.push(Fact::of("desktopApplication.modules", quote(module)));
+            }
+            if da["macOS"].is_object() {
+                for field in ["bundleID", "dockName", "appCategory", "minimumSystemVersion", "iconFile", "infoPlistExtraXml"] {
+                    if let Some(val) = text(&da["macOS"], field) {
+                        f.push(Fact::one(format!("desktopApplication.macOS.{field}"), quote(&val)));
+                    }
+                }
+            }
+            for plat in ["linux", "windows"] {
+                if let Some(icon) = text(&da[plat], "iconFile") {
+                    f.push(Fact::one(format!("desktopApplication.{plat}.iconFile"), quote(&icon)));
+                }
+            }
+            let helpers: Vec<_> = list(da, "nativeHelpers").filter_map(|h| {
+                let source = text(h, "source")?;
+                let output = text(h, "output")?;
+                let mut parts = vec![format!("source {}", quote(&source)), format!("output {}", quote(&output))];
+                if let Some(kind) = text(h, "kind").filter(|k| k != "executable") {
+                    parts.push(format!("kind {}", quote(&kind)));
+                }
+                if let Some(mn) = text(h, "moduleName") {
+                    parts.push(format!("moduleName {}", quote(&mn)));
+                }
+                if let Some(os) = text(h, "targetOs").filter(|o| o != "macos") {
+                    parts.push(format!("targetOs {}", quote(&os)));
+                }
+                if let Some(mv) = text(h, "minOsVersion") {
+                    parts.push(format!("minOsVersion {}", quote(&mv)));
+                }
+                if h["optimize"] == false {
+                    parts.push("optimize false".into());
+                }
+                let args: Vec<_> = list(h, "args").filter_map(Json::as_str).map(quote).collect();
+                if !args.is_empty() {
+                    parts.push(format!("args [{}]", args.join(", ")));
+                }
+                Some(format!("{{ {} }}", parts.join(", ")))
+            }).collect();
+            if !helpers.is_empty() {
+                f.push(Fact::one("desktopApplication.nativeHelpers", format!("[{}]", helpers.join(", "))));
             }
         }
         for (name, v) in m["tasks"]["ksp"]["options"].as_object().into_iter().flatten() {
@@ -1868,5 +2124,131 @@ mod tests {
             "file://fileserver/maven/repo",
             ":mavenCentral",
         ]);
+    }
+
+    #[test]
+    fn plain_kotlin_test_requires_both_resolved_jvm_test_classpaths() {
+        let plain = serde_json::json!({"lib": "org.jetbrains.kotlin:kotlin-test:2.4.21"});
+        let mut m = serde_json::json!({"kind": "jvmLibrary", "testCompile": [plain], "testRuntime": [plain]});
+        assert!(kotlin_test_without_framework(&m));
+        for field in ["testCompile", "testRuntime"] {
+            for adapter in ["junit", "junit5", "testng"] {
+                m[field] = serde_json::json!([plain, {"lib": format!("org.jetbrains.kotlin:kotlin-test-{adapter}:2.4.21")}]);
+                assert!(!kotlin_test_without_framework(&m));
+            }
+            m[field] = Json::Null;
+            assert!(!kotlin_test_without_framework(&m));
+            m[field] = serde_json::json!([plain]);
+        }
+        m["kind"] = "androidLibrary".into();
+        assert!(!kotlin_test_without_framework(&m));
+    }
+
+    #[test]
+    fn only_verified_jvm_hot_reload_configurations_are_ignored() {
+        let plugin = "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin";
+        let mut m = serde_json::json!({
+            "kind":"jvmLibrary", "plugins":[plugin],
+            "inactiveTools":{(plugin):"b9555001f2dc3a0ba579a9b4cd2043e1e40f474afdb598f542b538c74be26f23"}
+        });
+        for name in ["devCompileOnly", "devImplementation", "devRuntimeOnly", "composeHotReloadMcp", "composeHotReloadRuntime"] {
+            assert!(is_hot_reload_dev(&m, name));
+        }
+        assert!(!is_hot_reload_dev(&m, "composeHotReloadImplementation"));
+        assert!(!internal("composeHotReloadImplementation"));
+        m["kind"] = "androidApplication".into();
+        assert!(!is_hot_reload_dev(&m, "devImplementation"));
+        m["kind"] = "jvmLibrary".into();
+        m["inactiveTools"][plugin] = "unverified".into();
+        assert!(!is_hot_reload_dev(&m, "devCompileOnly"));
+        m["plugins"] = serde_json::json!(["org.gradle.thirdparty.ApplicationPlugin"]);
+        assert_eq!(unknown_plugins(&m), ["ApplicationPlugin"]);
+    }
+
+    #[test]
+    fn converts_agp_96_compose_112_hot_reload_and_kmp_extensions() {
+        let model = serde_json::json!({
+            "name": "demo", "root": "/tmp/demo", "variant": "debug",
+            "modules": [
+                {
+                    "path": ":app", "dir": "app", "kind": "androidApplication", "agp": "9.6.0-alpha08",
+                    "plugins": ["com.android.build.gradle.AppPlugin"],
+                    "versions": {"kotlin": "2.4.21"},
+                    "android": {"namespace": "a.app", "applicationId": "a.app", "lint": {"ignoreTestSources": true}, "compileSdk": 37, "minSdk": 33, "targetSdk": 37, "features": {}, "buildTypes": [{"name": "debug", "debuggable": true}], "flavors": [], "packaging": {}, "tests": {}},
+                    "declared": {"implementation": [{"module": ":shared"}]},
+                    "tasks": {"java": {"source": "11", "target": "11"}, "kotlin": {"free": [], "jvmTarget": "11", "optIn": [], "pluginOptions": []}}
+                },
+                {
+                    "path": ":shared", "dir": "shared", "kind": "kmpLibrary", "agp": "9.6.0-alpha08",
+                    "plugins": [
+                        "org.jetbrains.kotlin.gradle.plugin.KotlinMultiplatformPluginWrapper",
+                        "com.android.build.gradle.api.KotlinMultiplatformAndroidPlugin",
+                        "org.jetbrains.compose.ComposePlugin_Decorated",
+                        "androidx.room3.gradle.RoomGradlePlugin"
+                    ],
+                    "versions": {"kotlin": "2.4.21", "ksp": "2.3.14"},
+                    "compose": true,
+                    "kmp": {
+                        "targets": {
+                            "android": {"namespace": "a.shared", "compileSdk": 37, "minSdk": 33, "java": 11, "hostTest": true, "deviceTest": true},
+                            "jvm": {"targetName": "desktop", "java": 11}
+                        },
+                        "room": {"schemaDirectory": "schemas", "version": 3},
+                        "composeResourcesDisabled": {"plugin": "f5aad07e997ee6268bd23aceeb22ac8e7b945c135045c442a65a701aeeebd437"},
+                        "sourceSets": {
+                            "commonMain": {"dirs": ["/tmp/demo/shared/src/commonMain/kotlin"], "dependsOn": []},
+                            "commonTest": {"dirs": ["/tmp/demo/shared/src/commonTest/kotlin"], "dependsOn": []},
+                            "androidMain": {"dirs": ["/tmp/demo/shared/src/androidMain/kotlin"], "dependsOn": ["commonMain"], "runtimeClasspath": [{"lib":"a:tooling:1"}], "ksp": [{"lib": "androidx.room3:room3-compiler:3.0.3"}]},
+                            "androidHostTest": {"dirs": ["/tmp/demo/shared/src/androidHostTest/kotlin"], "dependsOn": ["commonTest"]},
+                            "androidDeviceTest": {"dirs": ["/tmp/demo/shared/src/androidDeviceTest/kotlin"], "resourceDirs": ["/tmp/demo/database/schemas"], "dependsOn": ["commonTest"]},
+                            "desktopMain": {"dirs": ["/tmp/demo/shared/src/desktopMain/kotlin", "/tmp/demo/shared/src/skiaMain/kotlin"], "dependsOn": ["commonMain"], "ksp": [{"lib": "androidx.room3:room3-compiler:3.0.3"}]},
+                            "desktopTest": {"dirs": ["/tmp/demo/shared/src/desktopTest/kotlin"], "dependsOn": ["commonTest"]}
+                        }
+                    }
+                },
+                {
+                    "path": ":desktopApp", "dir": "desktopApp", "kind": "jvmLibrary",
+                    "plugins": [
+                        "org.jetbrains.kotlin.gradle.plugin.KotlinPluginWrapper",
+                        "org.jetbrains.compose.ComposePlugin_Decorated",
+                        "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin",
+                        "org.gradle.api.plugins.ApplicationPlugin",
+                        "org.gradle.api.distribution.plugins.DistributionPlugin"
+                    ],
+                    "versions": {"kotlin": "2.4.21"},
+                    "inactiveTools": {
+                        "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin": "b9555001f2dc3a0ba579a9b4cd2043e1e40f474afdb598f542b538c74be26f23"
+                    },
+                    "desktopApplication": {
+                        "plugin": "f5aad07e997ee6268bd23aceeb22ac8e7b945c135045c442a65a701aeeebd437",
+                        "mainClass": "a.desktop.MainKt",
+                        "jvmArgs": ["-Xmx2g"]
+                    },
+                    "declared": {
+                        "implementation": [{"module": ":shared"}],
+                        "devCompileOnly": [{"files": ["/tmp/demo/desktopApp/build/classes"]}],
+                        "devImplementation": [{"lib": "org.jetbrains.compose.hot-reload:hot-reload-runtime-api:1.2.0"}],
+                        "composeHotReloadRuntime": [{"lib": "org.jetbrains.compose.hot-reload:hot-reload-runtime-jvm:1.2.0"}]
+                    },
+                    "tasks": {"java": {"source": "21", "target": "21"}, "kotlin": {"free": [], "jvmTarget": "21", "optIn": [], "pluginOptions": []}}
+                }
+            ]
+        });
+        assert!(unknown_plugins(&model["modules"][1]).is_empty(), "{:?}", unknown_plugins(&model["modules"][1]));
+        assert_eq!(unknown_plugins(&model["modules"][2]), ["ComposeHotReloadPlugin"]);
+        let done = convert(&model, &Catalog::default()).unwrap();
+        assert!(done.files[0].1.contains("androidPlugin \"9.6.0-alpha08\""), "{}", done.files[0].1);
+        assert!(done.files[0].1.contains("ksp \"2.3.14\""), "{}", done.files[0].1);
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+        let s = Sources::parse(Path::new("/tmp/demo"), done.files[0].1.clone(), None, files).unwrap();
+        let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(p.android_plugin, crate::project::AndroidPlugin::V9_6_0Alpha08);
+        assert!(p.module(":app").unwrap().lint.ignore_test_sources);
+        assert!(!p.module(":shared").unwrap().lint.ignore_test_sources);
+        assert_eq!(p.ksp_version.as_deref(), Some("2.3.14"));
+        assert!(p.module(":shared").unwrap().dependencies.iter().any(|d| d.bucket == crate::project::Bucket::RuntimeClasspath));
+        let desktop = p.module(":desktopApp").unwrap();
+        assert_eq!(desktop.features.desktop_application.as_ref().unwrap().main_class, "a.desktop.MainKt");
+        assert!(desktop.dependencies.iter().any(|d| d.on == crate::project::On::Module(":shared@jvm".into())));
     }
 }

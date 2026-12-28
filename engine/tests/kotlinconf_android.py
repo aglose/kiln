@@ -66,7 +66,7 @@ def add_application(gradle, kiln):
     (dest / "kiln.xdl").write_text(APP_XDL)
 
 
-def dex_classes(archive, *, version=b"039", required=b"Lorg/jetbrains/kotlinconf/android/MainActivity;"):
+def dex_classes(archive, *, synthetic=None, version=b"039", required=b"Lorg/jetbrains/kotlinconf/android/MainActivity;"):
     """Read class_def descriptors independently of the D8 multidex partition."""
     classes = set()
     dex = [n for n in archive.namelist() if re.fullmatch(r"classes[0-9]*\.dex", n)]
@@ -88,6 +88,8 @@ def dex_classes(archive, *, version=b"039", required=b"Lorg/jetbrains/kotlinconf
             descriptor = data[offset:data.index(b"\0", offset)]
             if descriptor in classes:
                 raise ValueError(f"Duplicate DEX class {descriptor!r}")
+            if synthetic is not None and word(pos + 4) & 0x1000:  # ACC_SYNTHETIC
+                synthetic.add(descriptor)
             classes.add(descriptor)
     if required not in classes:
         raise ValueError(f"Missing DEX class {required!r}")
@@ -134,8 +136,12 @@ def compare(reference, apk):
             return {n: z.getinfo(n).compress_type for n in names if not re.fullmatch(r"classes[0-9]*\.dex", n)}
 
         names = entries(gradle)
-        if names != entries(kiln):
-            raise ValueError("Non-DEX entry names or compression methods differ")
+        actual = entries(kiln)
+        if names != actual:
+            changed = [(n, names.get(n), actual.get(n)) for n in sorted(names.keys() | actual.keys())
+                       if names.get(n) != actual.get(n)]
+            raise ValueError(f"Non-DEX entry names or compression methods differ ({len(changed)}). "
+                             f"First differences (name, Gradle, Kiln): {changed[:10]}")
         for name in sorted(names):
             if name in ("resources.arsc", "AndroidManifest.xml"):
                 continue  # Already compared in decoded form.

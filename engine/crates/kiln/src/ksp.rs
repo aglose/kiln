@@ -278,6 +278,9 @@ mod tests {
     fn every_provider_must_be_known() {
         let room = "androidx.room.RoomKspProcessor$Provider";
         assert!(known(&[room]));
+        // Keep full input invalidation for Room 3 until its declaration
+        // and classpath shortcuts have their own parity coverage.
+        assert!(!known(&["androidx.room3.RoomProcessor$Provider"]));
         assert!(!known(&[]));
         assert!(!known(&[room, "custom.SourceReader"]));
         assert!(!known(&["androidx.room.NotRoom"]));

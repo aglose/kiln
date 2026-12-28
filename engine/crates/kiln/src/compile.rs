@@ -26,7 +26,14 @@ impl Engine {
         self.source_sets(m, prefix)
     }
     fn source_sets(&self, m: &Module, prefix: Option<&str>) -> Vec<String> {
-        if let Some(k) = &m.kotlin.kmp { return k.sets(prefix.is_some()); }
+        if let Some(k) = &m.kotlin.kmp {
+            // Android device tests have their own dependency graph. Falling
+            // back to host test sources could silently run the wrong suite.
+            if prefix == Some("androidTest") {
+                return k.device_hierarchy.as_ref().map(|h| h.sets.clone()).unwrap_or_default();
+            }
+            return k.sets(prefix.is_some());
+        }
         let mut sets = vec!["main".to_string()];
         if m.android.is_some() {
             let v = self.variant(m);
@@ -61,7 +68,7 @@ impl Engine {
                 if x == "commonMain" || x == "main" {
                     dirs.push(crate::compose::sources(&at, true));
                 }
-                if x == "main" || m.kotlin.kmp.as_ref().is_some_and(|k| x == format!("{}Main", k.target)) {
+                if x == "main" || m.kotlin.kmp.as_ref().is_some_and(|k| k.sets(false).last().map(String::as_str) == Some(x.as_str())) {
                     dirs.push(crate::compose::sources(&at, false));
                 }
             }
@@ -92,8 +99,8 @@ impl Engine {
     fn written_with_common(&self, m: &Module) -> (Vec<PathBuf>, std::ops::Range<usize>) {
         let java = self.folders(m, "java");
         if m.kotlin.kmp.is_none() { return collect_sources(java, vec![], self.folders(m, "kotlin")); }
-        let mut sets = self.sets(m).into_iter();
-        let common = self.folders_in(m, "kotlin", sets.by_ref().take(1).collect());
+        let mut sets = self.sets(m).into_iter().peekable();
+        let common = self.folders_in(m, "kotlin", sets.next_if(|set| matches!(set.as_str(), "commonMain" | "commonTest")).into_iter().collect());
         collect_sources(java, common, self.folders_in(m, "kotlin", sets.collect()))
     }
     fn hashed(&self, f: &[PathBuf], of: impl Fn(&Path) -> Res<String>) -> Res<BTreeMap<String, String>> { f.iter().map(|p| Ok((s(p), of(p)?))).collect() }
@@ -420,19 +427,33 @@ impl Engine {
     fn apt_processors(&self, m: &Module) -> Res<(Vec<PathBuf>, Vec<String>)> { self.processor_classpath(m, "apt") }
     /// Android's plugin keeps the names of parameters for Room's generator, whether the feature `room` or a plain dependency brings it. Libraries that only share its name, such as `room-compiler-processing`, do not count.
     fn java_args(&self, m: &Module) -> Vec<String> {
-        let mut a = java_args(m); if m.android.is_some() && self.libs("processors", m).iter().chain(self.libs("apt", m)).any(|l| l.starts_with("androidx.room:room-compiler:")) { a.push("-parameters".into()); } a
+        let mut a = java_args(m); if m.android.is_some() && self.libs("processors", m).iter().chain(self.libs("apt", m)).any(|l| l.starts_with("androidx.room:room-compiler:") || l.starts_with("androidx.room3:room3-compiler:")) { a.push("-parameters".into()); } a
     }
     /// Code generators. They run when what they can see changed, not when any line did.
     pub fn ksp(&self, m: &Module) -> Res {
         let step = format!("{} ksp", m.path); let at = self.at(&m.path); let out = at.join("ksp"); let g = at.join("generated");
-        let c = self.class_path(m, "compile")?; let mut src = self.written(m); src.extend(list(&g, &|n| n.ends_with(".kt") || n.ends_with(".java")));
+        let c = self.class_path(m, "compile")?;
+        let (mut src, common) = self.written_with_common(m);
+        src.extend(list(&g, &|n| n.ends_with(".kt") || n.ends_with(".java")));
         let mut files = self.hashed(&src, |f| self.content(f))?;
         let version = self.p.kotlin_version.rsplit_once('.').map_or(self.p.kotlin_version.as_str(), |v| v.0); let dir = self.p.root.join(&m.dir); let mut q = Msg::step("ksp"); let mut schemas = None;
-        for f in src.iter().filter(|f| f.extension().is_some_and(|e| e == "kt")) { q = q.with("source", s(f)); }
+        // KSP 2 concatenates sourceRoots and commonSourceRoots; keep commonMain files exclusively in common-source.
+        for (i, f) in src.iter().enumerate() {
+            if f.extension().is_some_and(|e| e == "kt") {
+                q = q.with(if m.kotlin.kmp.is_some() && common.contains(&i) { "common-source" } else { "source" }, s(f));
+            }
+        }
         let roots: Vec<PathBuf> = ["java", "kotlin"].iter().flat_map(|k| self.folders(m, k)).chain([g.join("java"), g.join("binding"), g.join("aidl"), g.join("proto-java")].into_iter().filter(|d| d.is_dir())).collect();
         for r in roots.iter().filter(|r| src.iter().any(|f| f.starts_with(r))) { q = q.with("java-root", s(r)); }
         let mut o: Vec<(String, String)> = m.processor_options.clone();
-        if let Some(r) = &m.features.room { o.push(("room.generateKotlin".into(), r.generate_kotlin.to_string())); if let Some(d) = &r.schema_directory { let (from, to) = (dir.join(d), at.join("schemas")); o.push(("room.internal.schemaInput".into(), s(&from))); o.push(("room.internal.schemaOutput".into(), s(&to))); schemas = Some((from, to)); } }
+        let is_room3 = self.libs("processors", m).iter().any(|l| l.starts_with("androidx.room3:room3-compiler:"));
+        if let Some(r) = &m.features.room {
+            if is_room3 && !r.generate_kotlin {
+                return Err(format!("{}: Room 3 requires Kotlin generation", m.path));
+            }
+            if !is_room3 { o.push(("room.generateKotlin".into(), r.generate_kotlin.to_string())); }
+            if let Some(d) = &r.schema_directory { let (from, to) = (dir.join(d), at.join("schemas")); o.push(("room.internal.schemaInput".into(), s(&from))); o.push(("room.internal.schemaOutput".into(), s(&to))); schemas = Some((from, to)); }
+        }
         // Room reads the schemas of earlier versions, and writes that of the present one.
         let json = |f: &Path| list(f, &|n| n.ends_with(".json")); if let Some((from, _)) = &schemas { files.extend(self.hashed(&json(from), |f| self.content(f))?); }
         if m.features.hilt.is_some() && m.android.is_some() { o.extend(hilt_options(m).map(|(a, b)| (a.into(), b.into()))); }
@@ -616,7 +637,7 @@ impl Engine {
                 }).collect::<Vec<_>>();
                 a.push(format!("-Xfragments={}", sets.join(",")));
                 a.push(format!("-Xfragment-sources={}", fragments.join(",")));
-                a.push(format!("-Xfragment-refines={}", k.refines(m.tests.is_some()).join(",")));
+                a.push(format!("-Xfragment-refines={}", k.refines(m.tests.is_some() || crate::instrument::target(m).is_some()).join(",")));
             }
         }
         a.extend(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))); a.extend(m.kotlin.arguments.iter().cloned()); if m.kotlin.warnings_as_errors.as_ref().map(|w| self.p.outside.switch(w)).transpose()?.unwrap_or(false) { a.push("-Werror".into()); }
@@ -804,9 +825,8 @@ impl Engine {
     /// Fingerprint every source that must stay unchanged. An actual
     /// declaration disappearing matters just as much as a new one.
     fn kmp_fixed_sources(&self, m: &Module, r: &Rec) -> Option<(String, &'static str)> {
-        let target = m.kotlin.kmp.as_ref()?.target;
+        let leaf = m.kotlin.kmp.as_ref()?.sets(false).pop()?;
         let src = self.p.root.join(&m.dir).join("src");
-        let leaf = format!("{target}Main");
         let common = src.join("commonMain/kotlin");
         // Only the standard two-set invocation uses -Xcommon-sources alone.
         // With even one platform source, a partial common compile can resolve

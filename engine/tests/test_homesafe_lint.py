@@ -1,0 +1,49 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+
+from homesafe_lint import check_lint, findings
+
+
+class LintParity(unittest.TestCase):
+    def test_isolated_baseline_totals_match_combined_report(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def summary(name, message):
+                path = root / name
+                path.write_text(f'<issues><issue id="LintBaseline" severity="Hint" message="{message}"/></issues>')
+                return path
+            expected = findings(root, [summary("app", "124 errors, 42 warnings and 3 hints were filtered out")])
+            actual = findings(root, [summary("lib1", "120 errors and 40 warnings were filtered out"),
+                                     summary("lib2", "4 errors, 2 warnings and 3 hints were filtered out")])
+            self.assertEqual(expected, actual)
+
+    def test_baseline_and_dependency_findings_are_part_of_parity(self):
+        with TemporaryDirectory() as tmp:
+            ref, app = Path(tmp) / "ref", Path(tmp) / "app"
+            gradle = ref / "androidApp/build/reports/lint-results-debug.xml"
+            kiln = app / ".kiln/debug/androidApp/lint/results.xml"
+            for root, report in ((ref, gradle), (app, kiln)):
+                report.parent.mkdir(parents=True)
+                (root / "androidApp").mkdir(exist_ok=True)
+                (root / "androidApp/lint-baseline.xml").write_text("<issues/>")
+                report.write_text(f"""<issues>
+                  <issue id="LintBaseline" severity="Hint" message="2 warnings were filtered out"/>
+                  <issue id="Rule" severity="Warning"><location file="{root}/lib/src/File.kt" line="5"/></issue>
+                </issues>""")
+
+            def check():
+                check_lint(ref, app, {}, lambda *a: None,
+                           lambda *a: {"reports": [{"ok": True, "files": [str(kiln)]}]}, RuntimeError)
+
+            check()
+            xml = kiln.read_text()
+            for old, new in (("2 warnings", "1 warning"), ("Rule", "Other"), ("lib/", "other/"),
+                             ('line="5"', 'line="6"'), ("Warning", "Error"), ("LintBaseline", "Other")):
+                kiln.write_text(xml.replace(old, new))
+                with self.assertRaisesRegex(RuntimeError, "lint:"):
+                    check()
+            kiln.write_text(xml)
+            (app / "androidApp/lint-baseline.xml").write_text("changed")
+            with self.assertRaisesRegex(RuntimeError, "baseline changed"):
+                check()

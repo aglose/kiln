@@ -11,6 +11,24 @@ Status, 24 December 2026: debug builds need no Gradle at all, on a machine that 
 - **Gradle is used to move over, and to check** that both give the same app. Never for a build.
 - Kiln writes to `.kiln/`, never to `build/`, so it does not disturb Gradle.
 
+## Android-only Gradle comparison
+
+In a fresh checkout use `kiln import --android-only --variant debug` to
+migrate Android independently of desktop and native targets. This keeps
+ordinary JVM modules such as test servers, Android applications and libraries,
+and the common and intermediate source sets inherited by Android main,
+host tests and device tests. It excludes verified desktop applications and
+non-Android KMP targets. An Android dependency on an excluded module blocks
+import. Gradle must still be able to configure the original project.
+
+Use `kiln check --android-only --model .kiln/gradle.json --offline` to verify
+the lock or `kiln check --android-only --gradle --variant debug` to query
+Gradle again. The saved model remains complete. The lock records the scope
+and tracks excluded modules’ Gradle scripts because they can affect Android.
+The scoped import rejects classpath order differences and cannot be combined
+with `--accept-gaps`. Build and test the resulting XDL normally. To change
+scope use a fresh checkout, since import preserves existing XDL.
+
 ## The build file
 
 The language is [XDL](https://github.com/gradle/xdl), the open data language that replaced Declarative Gradle's own on 17 December 2026. Kiln has its own parser in Rust and its own schema, published as a real `kiln.xdls`. Files are named `kiln.xdl`, so a project can keep its Gradle files while it tries Kiln.

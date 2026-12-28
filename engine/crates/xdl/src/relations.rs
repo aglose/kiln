@@ -96,7 +96,7 @@ fn parts(p: &Project, out: &mut Vec<Diag>) {
             }
             // The app's variant decides which one of the feature is taken, as for a library.
             let from = Place { file: m.file.as_str().into(), line: 1, order: (2, Default::default()) };
-            pair(m, f, &Dependency { scope: Scope::Main, bucket: Bucket::Implementation, only: None, on: On::Module(path.clone()), test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: None }, out);
+            pair(m, f, &Dependency { source_set: None, scope: Scope::Main, bucket: Bucket::Implementation, only: None, on: On::Module(path.clone()), test_fixtures: false, exclude: vec![], transitive: true, artifact: None, from, via: None }, out);
         }
         for path in &a.asset_packs {
             let Some(pack) = p.module(path) else { continue };
