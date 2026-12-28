@@ -27,7 +27,7 @@ If a Gradle script reads other tracked project files, list them in `gradle/kiln-
 
 The [compiler plugin fixture](tests/compiler_plugins.py) compares AllOpen and NoArg against Gradle. For [custom compiler plugins](COMPILER_PLUGINS.md), strict import checks the ordered options and locked JAR bytes again after relocking. For [Maven publication](PUBLISHING.md), CI compares local output with authenticated uploads to a loopback server. Keep actual publication credentials in a separate trusted job.
 
-For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) (which runs `device.py --suite all` on Android 14 and 16 to cover both core and extended helper/library/standalone suites) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. For test helpers, declare local APKs (`androidTestUtil(files(...))`), Maven APK coordinates, or project applications (`androidTestUtil(project(":helper"))`) before import, or repeat `--helper-apk fixtures/helper.apk` on the command line. For application tests with the pinned AndroidX 1.5.0 pair, import [AndroidX Test Orchestrator](ORCHESTRATOR.md) from Gradle or pass `--orchestrator` at assembly and execution. Library `src/androidTest` and standalone `com.android.test` modules are also supported. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run `kiln check-style --locked` for projects with `ktlint` or `detekt` blocks, and keep [Gradle static checks](STATIC_CHECKS.md) for Spotless or custom Gradle checks.
+For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) (which runs `device.py --suite all` on Android 14 and 16 to cover both core and extended helper/library/standalone suites) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. For test helpers, declare local APKs (`androidTestUtil(files(...))`), Maven APK coordinates, or project applications (`androidTestUtil(project(":helper"))`) before import, or repeat `--helper-apk fixtures/helper.apk` on the command line. For application tests with the pinned AndroidX pairs in [the orchestrator guide](ORCHESTRATOR.md), import [AndroidX Test Orchestrator](ORCHESTRATOR.md) from Gradle or pass `--orchestrator` at assembly and execution. Library `src/androidTest` and standalone `com.android.test` modules are also supported. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run `kiln check-style --locked` for projects with `ktlint` or `detekt` blocks, and keep [Gradle static checks](STATIC_CHECKS.md) for Spotless or custom Gradle checks.
 
 For projects with `lint.checkDependencies`, collect the app report alongside any isolated module reports produced for libraries with separate baselines, `lint.xml`, custom rule JARs, or differing policies/formats. [The comparison fixture](tests/lint_compare.py) runs Gradle lint and SDK lint on an app, a dynamic feature, compatible libraries and an isolated library. Run `python3 engine/tests/lint_compare.py /path/to/gradle-9.9.4` with JDK 21, Android platform 36 and the SDK command-line tools installed. It compares detector, severity, file and line. Gradle build-script diagnostics are logged separately.
 
@@ -107,3 +107,128 @@ python3 engine/tests/element_x.py element-x
 ```
 
 The check verifies the SDK archive checksum and compares app and unit test class paths. The unit test runtime comparison checks membership because the order still differs. The app must remain blocked while the known import differences remain.
+
+## HomeSafe Android migration check
+
+Run on a trusted runner with the private checkout, its JDK and Android SDK,
+Build Tools 36.0.0 and the Kiln engine on PATH. Use a temporary runner with
+network access for the empty Gradle and Kiln caches.
+
+```sh
+python3 -B engine/tests/homesafe.py "$HOMESAFE" --import-only
+python3 -B engine/tests/homesafe.py "$HOMESAFE" --variant release --import-only
+python3 -B engine/tests/homesafe.py "$HOMESAFE"
+```
+
+The gate clones committed HEAD locally. Uncommitted work and ignored files
+stay out of the clone. Where required, add `--services "$SERVICES_JSON"`
+with a trusted local file. Keep it and the build outputs off public runners.
+Under `KILN_STRICT_IMPORT=1`, it runs `kiln import --android-only` and
+`kiln check --android-only --offline --model .kiln/gradle.json` so the
+migration comparison is scoped to the Android build without non-Android KMP
+targets. Both checks must pass with zero gaps, zero class path order
+differences, and an unchanged `kiln.lock` before comparing the Gradle and
+Kiln debug APKs.
+
+Both builds use the project’s debug signing configuration and an isolated
+`ANDROID_USER_HOME` in the temporary workspace. The
+comparison verifies 16 KiB `zipalign`, `apksigner` signers, debug package
+identity and launchable activity, decoded `AndroidManifest.xml`, normalized
+`resources.arsc`, DEX class names (excluding only D8 `$$ExternalSynthetic` helpers
+with the synthetic access flag), non-DEX entry inventory and compression, and payloads (falling back
+to decoded binary XML under `res/`). Failures report only fixed labels and
+counts so private paths, module names, and credentials never reach logs.
+The comparison checks structure. Device behavior and release signing still
+need separate verification.
+
+The public Android migration workflow runs synthetic tests of the gate.
+It never checks out HomeSafe. A green workflow alone does not qualify the app
+for migration.
+
+### Private Linux runner
+
+Install this workflow in the **private application repository**. Replace
+`REVIEWED_KILN_SHA` with a reviewed 40-character Kiln commit. Dispatch it on
+a trusted revision of the app. Each job gets a separate runner, Gradle home,
+Android user home and Kiln store. The action builds the pinned engine and
+installs SDK packages. It does not upload reports, use production credentials
+or publish an app.
+
+```yaml
+name: Android migration comparison
+on: workflow_dispatch
+permissions: { contents: read }
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [debug-lint, device, release-import]
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: zulu, java-version: '21' }
+      - uses: aglose/kiln/homesafe@REVIEWED_KILN_SHA
+        with:
+          check: ${{ matrix.check }}
+```
+
+The default `debug` check also runs Gradle's Android host tests and JVM
+server tests and forces a fresh Kiln test run. Each test must match by
+module, class, method and multiplicity. Failed or skipped cases, missing
+reports and changes to the lock block migration. For `debug-lint`, add
+`--lint` to the local debug command above. This compares both full lint
+runs before Greenlight filters the checks. It checks detector, severity,
+source locations and filtered baseline totals across module reports.
+The SDK may report a baseline entry as fixed in one module because another
+module owns it. The comparison omits those informational hints. Keep the
+existing Greenlight job until the private comparison and handoff both pass.
+
+The `release-import` job verifies the release dependency model only. A
+successful import says nothing about the signing identity or runtime.
+
+### Headless device tests
+
+The private `device` job runs the app end-to-end tests and Android device
+suites declared by the KMP libraries. It pairs each Gradle APK with its own
+test APK and does the same for Kiln. The debug import locks the declared KMP
+device dependencies before assembly. Full suite discovery checks the fresh
+reference checkout for explicit `withDeviceTestBuilder` calls, so a missing
+module cannot silently drop its declared suite from both builds. This check
+does not cover suites registered only through convention plugins.
+For a local run with a trusted apksim
+installation, use the instrument driver that ships with it.
+
+```sh
+python3 -B engine/tests/homesafe_device.py "$HOMESAFE" --verify-app-apk \
+  --instrument-script "$APKSIM_HOME/scripts/instrument.py" --report "$PRIVATE_RESULTS/device.json"
+```
+
+Both runners use `--headless --no-network` to keep the simulator off screen
+and limit the app to the local fake server. The Linux job pins the same
+apksim 0.95.0 image as the reference workflow. A timeout or shared failure
+blocks qualification even if both tools report the same failing test.
+The simulator check does not establish parity on a physical device.
+
+### Release review
+
+Use the private runner's prebuilt bundles and R8 evidence. Supply the independently
+trusted upload certificate fingerprint (SHA-256), never a private key or password.
+
+```sh
+python3 -B engine/tests/homesafe_release.py compare \
+  --reference "$GRADLE_AAB" --candidate "$KILN_AAB" \
+  --reference-r8 "$GRADLE_MAPPING_DIR" --candidate-r8 "$KILN_RELEASE_MODULE_DIR" \
+  --expected-cert-sha256-file "$UPLOAD_CERT_FINGERPRINT"
+```
+
+The Gradle directory is normally `androidApp/build/outputs/mapping/release`
+and the Kiln directory is `.kiln/release/androidApp`. Keep both with the
+matching build outputs. Debug fallback signing cannot qualify a release.
+Investigate differences in kept classes even when the R8 configurations
+agree. Static bundle checks cannot establish runtime behavior. Keep the
+current release job until a signed build has also passed installation,
+launch, push delivery and the app's release journeys on trusted devices.

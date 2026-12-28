@@ -13,7 +13,7 @@ final class Ksp implements Step {
     @Override public void run(Msg in, Msg out, Log log) throws Exception {
         var api = Ksp.class.getClassLoader(); var procs = Worker.loader(in.all("processor"), in.opt("processor-mark", ""), api); var o = new File(in.one("out"));
         var b = new KSPJvmConfig.Builder();
-        b.moduleName = in.one("module"); b.setSourceRoots(in.files("source")); b.setJavaSourceRoots(in.files("java-root")); b.setCommonSourceRoots(List.of());
+        b.moduleName = in.one("module"); b.setSourceRoots(in.files("source")); b.setJavaSourceRoots(in.files("java-root")); b.setCommonSourceRoots(in.files("common-source"));
         b.setLibraries(in.files("lib")); b.setFriends(List.of()); b.projectBaseDir = new File(in.one("project")); b.outputBaseDir = o; b.cachesDir = new File(in.one("cache"));
         b.classOutputDir = new File(o, "classes"); b.kotlinOutputDir = new File(o, "kotlin"); b.javaOutputDir = new File(o, "java"); b.resourceOutputDir = new File(o, "resources");
         b.languageVersion = in.one("language"); b.apiVersion = in.one("api"); b.jvmTarget = in.one("jvm-target"); b.setJvmDefaultMode(in.opt("jvm-default", "enable"));

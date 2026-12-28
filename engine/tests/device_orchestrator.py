@@ -109,6 +109,11 @@ dependencies {
     config.unlink()
     (root / "kiln.xdl").unlink()
     reject("testOptions.execution", "import", "--offline")
+    script.write_text(original)
+    for file in (config, root / "kiln.xdl"):
+        file.unlink(missing_ok=True)
+    release = kiln("import", "--variant", "release")
+    assert release["gaps"] == release["order"] == [], release
     print("Verified Gradle Orchestrator import, automatic assembly and unsupported execution refusal", flush=True)
 
 
@@ -210,6 +215,20 @@ public class IsolationTest {
     assert hashes(kiln(*locked, "--assemble-only")) == after
     assert lock.read_text() == original
     print("Verified Orchestrator helper lock, refusals and clean APK parity", flush=True)
+
+    if not args.device:
+        # AGP 9.6 uses standalone R8. Force fresh dexing with the new tool lock.
+        tools = root / "kiln.xdl"
+        tools.write_text(tools.read_text().replace("tools {", 'tools { androidPlugin "9.6.0-alpha08",'))
+        shutil.rmtree(root / ".kiln")
+        config.write_text(project.replace("orchestrator:1.5.0", "orchestrator:1.6.1"))
+        newer = kiln(*command, "--assemble-only")
+        assert sorted(Path(path).name for path in newer["helperApks"]) == [
+            "orchestrator-1.6.1.apk", "test-services-1.6.0.apk"], newer
+        expected = hashes(newer)
+        shutil.rmtree(root / ".kiln")
+        assert hashes(kiln(*locked, "--assemble-only")) == expected
+        print("Verified Orchestrator 1.6.1 and test-services 1.6.0 offline", flush=True)
 
     if args.device:
         run = [*locked, "--device", args.device]

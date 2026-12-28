@@ -35,7 +35,7 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
                 // Kotlin's plugin gives its own libraries its version when nobody names one.
                 if l.version.is_none() && l.group == "org.jetbrains.kotlin" && !bom { slot.1.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(&p.kotlin_version), constraint: true, ..Default::default() }); }
                 // In a module without Android its plugin also asks for the part that fits what runs the tests.
-                if m.tests.is_some() && (m.android.is_none() || m.kotlin.kmp.is_some()) && l.group == "org.jetbrains.kotlin" && l.name == "kotlin-test" {
+                if m.tests.is_some() && !m.testing.kotlin_test_without_framework && (m.android.is_none() || m.kotlin.kmp.is_some()) && l.group == "org.jetbrains.kotlin" && l.name == "kotlin-test" {
                     let part = if m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.group == "org.junit.jupiter")) { "junit5" } else { "junit" };
                     slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: version.clone(), capabilities: vec![(l.group.as_str().into(), format!("kotlin-test-framework-{part}").as_str().into())], ..Default::default() });
                 }
@@ -322,7 +322,14 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
         own_files.push(used.iter().map(|(n, (m, v))| (n.to_string(), own(m, v, RUNTIME).collect::<Vec<_>>())).filter(|x| !x.1.is_empty()).collect());
         for (m, v) in used.values() {
             let id = |k: &str| crate::lock::key(k, &m.path, &v.name); let m: &Module = m; let on = |b: &[Bucket]| m.dependencies.iter().filter(|d| (d.scope == Scope::Main || m.is_synthetic()) && b.contains(&d.bucket)).collect::<Vec<_>>();
-            let request = |u: Use| match &m.android { None => Request::jvm(u, m.java as u32), Some(a) => { let mut f: Vec<(String, String)> = a.dimensions().iter().zip(&v.flavors).map(|(d, f)| (d.to_string(), f.clone())).collect(); f.sort(); Request::android(u, &v.build_type, &f) } };
+            let request = |u: Use| match &m.android { None => Request::jvm(u, m.java as u32), Some(a) => { let mut f: Vec<(String, String)> = a.dimensions().iter().zip(&v.flavors).map(|(d, f)| (d.to_string(), f.clone())).collect(); f.sort();
+                let mut request = Request::android(u, &v.build_type, &f);
+                // AGP's KMP Android target has no BuildTypeAttr. The consuming
+                // Android application still requests its own debug/release variant.
+                if m.kotlin.kmp.is_some() && m.kind == ModuleKind::AndroidLibrary {
+                    request.attributes.retain(|(key, _)| &**key != kiln_resolve::model::BUILD_TYPE);
+                }
+                request } };
             // With Android the tests reach what the module needs at run time through the module, and only for compiling they have it for themselves, too.
             // Tests see their module (and its testFixtures, if present) as dependencies that nobody writes down.
             let own_modules = |kind: &str| -> Vec<(String, Dep)> {
@@ -410,10 +417,13 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                     }
                 } else if is_root && matches!(m.kind, ModuleKind::AndroidLibrary | ModuleKind::JvmLibrary) && seen.insert(id("runtime")) {
                     let manifests = m.android.is_some().then(|| id("manifests"));
+                    // Direct androidRuntimeClasspath additions are private to
+                    // this resolution. Do not publish them through RUNTIME.
+                    let local = [Bucket::Api, Bucket::Implementation, Bucket::RuntimeOnly, Bucket::RuntimeClasspath];
                     jobs.push(Job {
                         key: id("runtime"), m, request: request(Use::Runtime),
-                        root: side("root", "", deps(p, m, v, Scope::Main, RUNTIME, parcelize(m, v, "Runtime"))),
-                        app: w, first: own(m, v, RUNTIME).collect(), manifests, on: on(RUNTIME),
+                        root: side("root", "", deps(p, m, v, Scope::Main, &local, parcelize(m, v, "Runtime"))),
+                        app: w, first: own(m, v, &local).collect(), manifests, on: on(&local),
                     });
                 }
                 if device && m.kind == ModuleKind::AndroidLibrary {
@@ -441,7 +451,10 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
                         }
                     }
                 }
-                if device {
+                // Gradle resolves androidTestUtil independently of whether
+                // this variant has an instrumented test component. Import
+                // verifies both APK hashes even on a release-only graph.
+                if device || m.testing.orchestrator {
                     let hdeps = helper_deps(m);
                     if !hdeps.is_empty() {
                         let test = if m.kind == ModuleKind::AndroidTest { m.path.clone() } else { format!("{path}@androidTest") };

@@ -27,14 +27,45 @@ fn ask_gradle(root: &Path, to: &Path, how: &How, out: &Out) -> Res<()> {
     Err(format!("Gradle failed, and without it Kiln cannot see what the project is:\n{}", l.iter().filter(|l| !l.trim().is_empty()).take(25).copied().collect::<Vec<_>>().join("\n")))
 }
 
-pub fn import(model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<()> {
+// Keep the original full model on disk. Excluded modules can still influence
+// Gradle configuration, so their build scripts remain part of the input stamp.
+fn scope_model(m: &mut Value) -> Res<()> {
+    let mut dirs = included_dirs(m);
+    let modules: Vec<_> = m["modules"].as_array().ok_or("missing modules")?.iter()
+        .filter(|x| x["kind"] != "none").filter_map(|x| x["dir"].as_str().map(String::from)).collect();
+    crate::android_only::project(m)?;
+    for dir in modules {
+        if !m["modules"].as_array().unwrap().iter().any(|x| x["dir"] == dir) && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    m["includedDirs"] = dirs.into();
+    Ok(())
+}
+
+pub fn import(android_only: bool, model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<()> {
     let root = match model { Some(_) => crate::root().or_else(|_| gradle_root())?, None => gradle_root()? }; let _guard = crate::alone(&root, out)?;
+    // Import never overwrites XDL. Switching graphs in place could leave
+    // excluded targets available with no comparison for them.
+    if root.join(FILE).exists() {
+        if let Some(lock) = crate::read_lock(&root)? {
+            if lock.list("import").len() == 2 && android_only != (lock.list("import scope") == ["android"]) {
+                return Err("import scope differs from kiln.lock. Use a fresh Gradle checkout to change scope".into());
+            }
+        }
+    }
     let file = match model { Some(m) => m.to_path_buf(), None => { let f = crate::engine::out_dir(&root).join("gradle.json"); ask_gradle(&root, &f, how, out)?; f } };
     let mut m: Value = serde_json::from_slice(&fs::read(&file).map_err(files::err(&file))?).map_err(|e| format!("{}: {e}", file.display()))?;
     if model.is_none() {
         let dirs = included_dirs(&m);
         m["gradleInputs"] = inputs(&root, m["modules"].as_array().into_iter().flatten().filter(|x| x["kind"] != "none").filter_map(|x| x["dir"].as_str()).chain(dirs.iter().map(String::as_str)))?.into();
         files::write(&file, &serde_json::to_vec(&m).map_err(|e| e.to_string())?)?;
+    }
+    if android_only {
+        scope_model(&mut m)?;
+        if let Some(v) = &how.variant {
+            if m["variant"] != *v { return Err(format!("expected Gradle model for variant {v}")); }
+        }
     }
     // A failed first comparison leaves editable files. Never let a build auto-lock them
     // as though the user had written them by hand, even if kiln.lock is removed.
@@ -48,7 +79,7 @@ pub fn import(model: Option<&Path>, accept: bool, how: &How, out: &Out) -> Res<(
         for (f, t) in done.files.iter().rev() { files::write(&root.join(f), t.as_bytes())?; }
         say(format!("wrote {} build files, all named {FILE}", done.files.len())); if !done.notes.is_empty() { say(format!("Worth a look:\n{}", list(&together(&done.notes)))); }
     }
-    compare(&root, &m, accept, how, out)?;
+    compare(&root, &m, accept, android_only, how, out)?;
     files::remove(&root.join(PENDING))
 }
 /// What is the same in many modules is said once: `:a, :b and 5 more: text`.
@@ -114,7 +145,7 @@ fn differences(m: &Value, p: &Project, l: &Lock, more: Vec<String>) -> (Vec<Stri
 
 /// Compare against the lock as committed. Never start an import, resolve a new
 /// lock, replace the saved model or approve a previously refused comparison.
-pub fn verify(root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()> {
+pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()> {
     let _guard = crate::alone(root, out)?;
     let l = crate::read_lock(root)?.ok_or("kiln check needs an existing kiln.lock to compare with Gradle")?;
     check(root, &l)?;
@@ -124,7 +155,10 @@ pub fn verify(root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()
     let read = |file: &Path| -> Res<Value> {
         serde_json::from_slice(&fs::read(file).map_err(files::err(file))?).map_err(|e| format!("{}: {e}", file.display()))
     };
-    let m = if let Some(file) = model {
+    if android_only != (l.list("import scope") == ["android"]) {
+        return Err("check scope differs from kiln.lock. Use the same --android-only setting as import".into());
+    }
+    let mut m = if let Some(file) = model {
         read(file)?
     } else {
         let dir = crate::engine::out_dir(root).join(format!("check-{}", files::unique()));
@@ -134,6 +168,7 @@ pub fn verify(root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()
         files::remove(&dir)?;
         result?
     };
+    if android_only { scope_model(&mut m)?; }
     let modules = m["modules"].as_array().filter(|a| !a.is_empty()).ok_or("missing Gradle modules")?;
     let v = m["variant"].as_str().ok_or("missing Gradle variant")?;
     let name = if v.is_empty() { "main" } else { v };
@@ -189,14 +224,23 @@ pub fn verify(root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()
 }
 
 /// What Kiln would build against what Gradle did.
-fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()> {
+fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, out: &Out) -> Res<()> {
     let mut p = load(root)?; crate::with_tests(&mut p); let v = m["variant"].as_str().unwrap_or("").to_string();
+    if android_only && p.modules.iter().any(|x| x.features.desktop_application.is_some() ||
+        x.kotlin.kmp.as_ref().is_some_and(|k| k.target != "android")) {
+        return Err("existing XDL contains non-Android targets. Import in a fresh checkout".into());
+    }
     let targets = targets(&p, &v)?;
     let mut pending = Lock::default();
     pending.lists.insert("import".into(), vec!["pending".into()]);
     let mut how = how.clone();
     for x in m["modules"].as_array().into_iter().flatten() {
-        if x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() || x["kind"] == "androidTest" {
+        // KMP exposes its device compilation on the Android target, not
+        // as a top-level androidTest classpath. Lock it during scoped debug
+        // import so CI can assemble every suite without rewriting the lock.
+        let kmp_device = android_only && v == "debug" && x["kind"] == "kmpLibrary"
+            && x["kmp"]["targets"]["android"]["deviceTest"] == true;
+        if kmp_device || x["deviceCompile"].is_array() || x["deviceRuntime"].is_array() || x["kind"] == "androidTest" {
             if let Some(path) = x["path"].as_str() {
                 let mv = x["variant"].as_str().unwrap_or(&v).to_string();
                 how.instrument.insert((path.to_string(), mv));
@@ -217,12 +261,17 @@ fn compare(root: &Path, m: &Value, accept: bool, how: &How, out: &Out) -> Res<()
         // Keep the inspected metadata available even if another gap blocks import.
         files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     }
-    let (gaps, advice) = differences(m, &p, &l, more);
+    let (mut gaps, advice) = differences(m, &p, &l, more);
+    if android_only {
+        l.lists.insert("import scope".into(), vec!["android".into()]);
+        gaps.extend(order.iter().map(|item| format!("different class path order: {item}")));
+        if !how.json { out('o', "Android-only comparison. Desktop and native targets are outside this import."); }
+    }
     if !how.json { for note in &advice { out('o', note); } }
     if !how.json && !order.is_empty() { out('o', &format!("In another order than Gradle's, which only matters if two libraries have the same class:\n{}", list(&order))); }
     if gaps.is_empty() && !how.json { out('o', if order.is_empty() { "Kiln takes the same as Gradle: every class path has the same libraries, versions, files and order" } else { "Kiln takes the same as Gradle: every class path has the same libraries, versions and files" }); }
     else if !accept && !gaps.is_empty() {
-        let message = format!("Kiln would build something else than Gradle here:\n{}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --model .kiln/gradle.json --accept-gaps`; then every build names these differences.", list(&gaps));
+        let message = if android_only { format!("Android-only import differs from Gradle:\n{}", list(&gaps)) } else { format!("Kiln would build something else than Gradle here:\n{}\nSay it in the build files where Kiln has words for it. To go on anyway: `kiln import --model .kiln/gradle.json --accept-gaps`; then every build names these differences.", list(&gaps)) };
         if !how.json || advice.is_empty() { return Err(message); }
         let errors = crate::Problem::all(root, &message).iter().map(crate::Problem::json).collect::<Vec<_>>();
         out('o', &serde_json::json!({"ok":false, "errors":errors, "advice":advice}).to_string());

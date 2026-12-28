@@ -1,3 +1,4 @@
+mod android_only;
 mod bsp;
 mod build;
 mod cache;
@@ -69,7 +70,7 @@ kiln run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offlin
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
 kiln device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
       build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
-      --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator:1.5.0 helper and AndroidJUnitRunner
+      --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator helper (1.5.0 or 1.6.1) and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
 kiln test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
@@ -91,10 +92,11 @@ kiln edit MODULE [--dry-run] [--expect HASH] OPERATIONS
       change a build file by operations, a JSON list such as [{\"op\":\"add\",\"path\":\"dependencies.implementation\",\"value\":\":libs.junit\"}].
       Nothing is written if the result has an error
 kiln fmt [--check] FILE...  bring build files into the usual form
-kiln import [--variant NAME] [--accept-gaps]
+kiln import [--android-only] [--variant NAME] [--accept-gaps]
       move a Gradle project over: run its Gradle once, write the build files that are not there yet and kiln.lock, and
       compare everything with what Gradle does. Changes nothing of Gradle's. Fails when Kiln would build something else;
       with --accept-gaps it writes the differences into kiln.lock instead, and every build names them.
+      --android-only imports the Android graph. Repeat it on check --gradle or check --model.
       --model FILE takes what an earlier run saw, such as .kiln/gradle.json, and does not start Gradle
 kiln cache status [--json]  what the action cache holds, and how much room it takes
 kiln cache gc [--max-bytes N | --max-mb N] [--json]
@@ -137,10 +139,15 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             if targets.contains(name) { return Err(format!("duplicate target {name}")); }
             targets.push(name.clone());
         }
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "android-only" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("gradle") && plain != ["check"] { return Err("--gradle is for kiln check".into()); }
     if opt.contains_key("model") && plain != ["check"] && plain != ["import"] { return Err("--model is for kiln check or import".into()); }
     if opt.contains_key("gradle") && opt.contains_key("model") { return Err("choose either --gradle or --model".into()); }
+    let android_only = opt.contains_key("android-only");
+    if android_only && plain != ["import"] && !(plain == ["check"] && (opt.contains_key("model") || opt.contains_key("gradle"))) {
+        return Err("--android-only requires import or check with --gradle or --model".into());
+    }
+    if android_only && opt.contains_key("accept-gaps") { return Err("--android-only requires a strict comparison".into()); }
     if opt.contains_key("accept-gaps") && plain != ["import"] { return Err("--accept-gaps is for kiln import".into()); }
     if opt.contains_key("vital") && plain.first() != Some(&"lint") { return Err("--vital is for kiln lint".into()); }
     if opt.contains_key("fix") && plain.first() != Some(&"check-style") { return Err("--fix is for kiln check-style".into()); }
@@ -185,7 +192,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         ["shape", ref f @ ..] => { for f in f { out('o', &fs::read(f).map_or("-".into(), |b| shape::kotlin(&b).to_hex().to_string())); } Ok(()) }
         ["cache", "status"] => cache::status(how.json, out),
         ["cache", "gc"] => cache::gc(opt.get("max-bytes"), opt.get("max-mb"), how.json, out),
-        ["import"] => moving::import(opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
+        ["import"] => moving::import(android_only, opt.get("model").map(Path::new), opt.contains_key("accept-gaps"), &how, out),
         ["publish", ref m @ ..] if m.len() < 2 => {
             let args = publish::PublishArgs {
                 module: pick_module(m)?,
@@ -210,7 +217,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             why::run(&root()?, &module, how.variant.as_deref(), how.json, out)
         }
         ["check"] if opt.contains_key("gradle") || opt.contains_key("model") =>
-            moving::verify(&root()?, opt.get("model").map(Path::new), &how, out),
+            moving::verify(android_only, &root()?, opt.get("model").map(Path::new), &how, out),
         ["check"] => edit::check(&root()?, opt.contains_key("json"), out),
         ["show", ref m @ ..] if m.len() < 2 => edit::show(&root()?, pick_module(m)?.as_deref(), opt.contains_key("json"), out),
         ["fmt", ref f @ ..] if !f.is_empty() => edit::fmt(f, opt.contains_key("check")),
@@ -306,7 +313,7 @@ fn write_lock(root: &Path, p: &mut kiln_xdl::project::Project, old: &Lock, apps:
     let t = std::time::Instant::now(); let store = files::Store::open(); let r = solve::open(p, &store, how.offline)?; let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let mut devices = instrument::locked_targets(old, p);
     devices.extend(how.instrument.iter().cloned());
-    let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import", "included builds"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } p.modules.retain(|m| before.contains(&m.path));
+    let mut l = solve::solve(p, &apps, &devices, &r, &store, threads)?; for k in ["gaps", "import", "included builds", "import scope"] { if let Some(g) = old.lists.get(k) { l.lists.insert(k.into(), g.clone()); } } p.modules.retain(|m| before.contains(&m.path));
     files::put(&root.join(lock::FILE), l.text().as_bytes())?; let (n, b) = r.requests(); if !how.json { out('o', &format!("wrote {} with {} libraries in {:.2} s ({n} requests, {:.1} MB)", lock::FILE, l.libraries.len(), t.elapsed().as_secs_f32(), b as f32 / 1e6)); } Ok(l)
 }
 fn read_lock(root: &Path) -> Result<Option<Lock>, String> { let f = root.join(lock::FILE); match fs::read_to_string(&f) { Ok(t) => Lock::parse(&t).map(Some), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(format!("{}: {e}", f.display())) } }

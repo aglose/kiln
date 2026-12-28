@@ -37,6 +37,12 @@ fn separate_tool(class: &str) -> Option<(&'static str, &'static str)> {
         "kotlinx.kover.gradle.plugin.KoverGradlePlugin" =>
             ("617753b30fab53058713a9cda39a021ac523abcb0daee9ca0980c74926d069f4",
              "Kover 0.9.11 instrumentation was disabled at import. Keep Gradle for coverage."),
+        "com.skydoves.compose.stability.gradle.StabilityAnalyzerGradlePlugin" =>
+            ("93b9df0e8500eb929d725869fff9be993e34e4eed8bd8a2fee64dce6408b029c",
+             "Compose Stability Analyzer 0.15.0 runs separately. Keep Gradle for stabilityCheck and stabilityDump."),
+        "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin" =>
+            ("b9555001f2dc3a0ba579a9b4cd2043e1e40f474afdb598f542b538c74be26f23",
+             "Compose Hot Reload 1.2.0 runs separately. Keep Gradle for hot reload sessions."),
         _ => return None,
     })
 }
@@ -218,7 +224,7 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             l.push("Gradle test-only compiler plugin scope could not be verified".into());
         }
         if x["kind"] == "kmpLibrary" {
-            kmp(x, m, p, &mut l);
+            kmp(x, m, p, root, &mut l);
         } else {
             settings(x, m, p, root, &mut jars, &mut l);
             module(x, m, p, root, model["userHome"].as_str().map(Path::new), &mut l);
@@ -289,6 +295,18 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
 
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     let generated = base.join("build/generated");
+    // The JVM Compose plugin registers these roots even when no resources
+    // are generated. Fail closed on any file or unexpected directory.
+    if let Some(app) = &m.features.desktop_application {
+        if x["desktopApplication"]["composeResourcesUnused"] == true
+            && x["desktopApplication"]["mainClass"] == app.main_class
+            && m.features.compose_resources.is_none()
+            && kiln_xdl::convert::compose_desktop_verified(x)
+            && ["assembledResources/Main", "kotlin/commonResClass", "kotlin/mainResourceAccessors",
+                "kotlin/mainResourceCollectors"].iter().any(|s|
+                    d == generated.join("compose/resourceGenerator").join(s))
+            && !holds_files(d) { return true; }
+    }
     d.starts_with(generated.join("source/buildConfig")) && x["android"]["features"]["buildConfig"] == true
         || d.starts_with(generated.join("data_binding_base_class_source_out")) && (m.features.view_binding.is_some() || m.features.data_binding.is_some())
         || d.starts_with(generated.join("data_binding_trigger")) && m.features.data_binding.is_some()
@@ -304,7 +322,7 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
 }
 
 /// `user_home` is the Java `user.home` that Gradle reported. It may differ from `$HOME`.
-fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
+fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     let model = &x["kmp"];
     let parents = match kiln_xdl::convert::kmp_parents(model) {
         Ok(p) => p,
@@ -313,23 +331,52 @@ fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
     out.extend(words(&model["gaps"]).into_iter().map(|g| format!("unsupported {g}")));
     let mut sets = BTreeSet::new();
     let mut names = BTreeSet::new();
+    let mut target_names = BTreeSet::new();
+    let mut ksp_dirs = BTreeSet::new();
     for module in p.modules.iter().filter(|n| !n.is_synthetic()) {
         let Some(k) = module.kotlin.kmp.as_ref().filter(|k| k.project == m.path) else { continue };
         let cfg = &model["targets"][k.target];
         names.insert(k.target);
+        target_names.insert(k.target_name.clone());
         sets.extend(k.sets(false));
         sets.extend(k.sets(true));
+        if k.device_test {
+            match kiln_xdl::project::Kmp::resolve_device(&parents) {
+                Ok(graph) if Some(&graph) == k.device_hierarchy.as_ref() => sets.extend(graph.sets),
+                _ => out.push("KMP Android device test source set hierarchy differs".into()),
+            }
+        }
+        if module.dependencies.iter().any(|d| d.bucket == kiln_xdl::project::Bucket::Ksp) {
+            for suffix in ["Main", "Test"] {
+                let set = format!("{}{suffix}", k.target_name);
+                for language in ["java", "kotlin"] {
+                    ksp_dirs.insert((set.clone(), std::path::PathBuf::from(&k.target_name).join(&set).join(language)));
+                }
+            }
+        }
         for test in [false, true] {
-            match kiln_xdl::project::Kmp::resolve(k.target, test, &parents) {
+            match kiln_xdl::project::Kmp::resolve_for(k.target, &k.target_name, k.host_test, test, &parents) {
                 Ok(h) if h.edges == k.refines(test) && h.sets == k.sets(test) => {}
                 Ok(_) => out.push(format!("KMP {} {} source set hierarchy differs", k.target, if test { "test" } else { "main" })),
                 Err(e) => out.push(e),
             }
         }
         if !cfg.is_object() { out.push(format!("Gradle has no KMP target {}",k.target)); continue; }
+        if k.target == "jvm" {
+            let expected_name = cfg["targetName"].as_str().unwrap_or("jvm");
+            if k.target_name != expected_name {
+                out.push(format!("KMP JVM target name differs ({} vs {expected_name})", k.target_name));
+            }
+        }
         if let Some(a) = &module.android {
             if cfg["androidResources"].as_bool().unwrap_or(true) != a.android_resources {
                 out.push("KMP Android resource setting differs".into());
+            }
+            if cfg["hostTest"].as_bool().unwrap_or(false) != k.host_test {
+                out.push("KMP Android hostTest setting differs".into());
+            }
+            if cfg["deviceTest"].as_bool().unwrap_or(false) != k.device_test {
+                out.push("KMP Android deviceTest setting differs".into());
             }
             if cfg["namespace"] != a.namespace || cfg["compileSdk"] != a.compile_sdk || cfg["compileSdkMinor"].as_i64().unwrap_or(0) != a.compile_sdk_minor.unwrap_or(0) || cfg["minSdk"] != a.min_sdk {
                 out.push("KMP Android namespace or SDK differs".into());
@@ -338,6 +385,25 @@ fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
         if cfg["java"].as_i64().is_some_and(|v| v != module.java) { out.push(format!("{} JVM target differs",k.target)); }
         let framework = cfg["framework"]["baseName"].as_str().map(|name| (name.to_owned(),cfg["framework"]["isStatic"] == true));
         if k.framework != framework { out.push(format!("{} framework settings differ", k.target)); }
+        if let Some(exports) = cfg["framework"]["export"].as_array() {
+            let theirs: Vec<&str> = exports.iter().filter_map(Value::as_str).collect();
+            let ours: Vec<String> = k.framework_exports.iter().map(|on| match on {
+                On::Module(path) => p.module(path).map_or_else(|| path.clone(), |m| m.project_path().to_string()),
+                On::Library(l) => l.to_string(),
+                On::Platform(l) => l.to_string(),
+                On::File(f) => f.clone(),
+            }).collect();
+            if theirs.len() != ours.len() || theirs.iter().zip(&ours).any(|(a, b)| a != b) {
+                out.push(format!("{} framework exports differ", k.target));
+            }
+        }
+        if let Some(tms) = cfg["testModules"].as_array() {
+            let theirs: BTreeSet<&str> = tms.iter().filter_map(Value::as_str).collect();
+            let ours: BTreeSet<String> = k.test_modules.iter().map(|path| p.module(path).map_or_else(|| path.clone(), |m| m.project_path().to_string())).collect();
+            if theirs.len() != ours.len() || theirs.iter().any(|t| !ours.contains(*t)) {
+                out.push(format!("{} testModules differ", k.target));
+            }
+        }
     }
     for name in model["targets"].as_object().into_iter().flat_map(|t| t.keys()) {
         if !names.contains(name.as_str()) { out.push(format!("missing KMP target {name}")); }
@@ -345,29 +411,93 @@ fn kmp(x: &Value, m: &Module, p: &Project, out: &mut Vec<String>) {
     if (x["serialization"] == true) != m.features.kotlin_serialization || (x["compose"] == true) != m.features.compose.is_some() {
         out.push("KMP compiler plugins differ".into());
     }
+    if model["metro"].is_object() != m.features.metro.is_some()
+        || model["metro"]["version"].as_str().is_some_and(|v| m.features.metro.as_ref().is_none_or(|o| o.version != v)) {
+        out.push("KMP Metro settings differ".into());
+    }
+    if model["room"].is_object() != m.features.room.is_some()
+        || model["room"]["schemaDirectory"].as_str().is_some_and(|d| m.features.room.as_ref().and_then(|r| r.schema_directory.as_deref()) != Some(d))
+        || model["room"]["version"].as_i64().is_some_and(|v| m.features.room.as_ref().is_none_or(|r| r.version != v)) {
+        out.push("KMP Room settings differ".into());
+    }
     let resources = kiln_xdl::convert::compose_resources(x);
+    let disabled = kiln_xdl::convert::compose_resources_disabled(x);
     let verified = resources.is_some() && resources == m.features.compose_resources;
-    if !verified && (!model["composeResources"].is_null() || m.features.compose_resources.is_some()) {
+    let disabled_ok = disabled && m.features.compose_resources.is_none();
+    if !verified && !disabled_ok && (!model["composeResources"].is_null() || m.features.compose_resources.is_some()) {
         out.push("KMP Compose resource settings differ or could not be verified".into());
     }
     if x["versions"]["kotlin"] != p.kotlin_version { out.push("KMP Kotlin version differs".into()); }
-    let generated = p.root.join(&m.dir).join("build/generated/compose/resourceGenerator/kotlin");
+    let base_root = if root.is_empty() { p.root.join(&m.dir) } else { files::plain(&Path::new(root).join(&m.dir)) };
+    let base_proj = files::plain(&p.root.join(&m.dir));
+    let matches_rel = |dir: &Path, rel: &str| {
+        let d = files::plain(dir);
+        d == files::plain(&base_root.join(rel)) || d == files::plain(&base_proj.join(rel))
+    };
+    let declared_dir = |set: &str, kind: &str, dir: &Path| {
+        m.sources.iter().filter(|s| s.0 == set).flat_map(|s| &s.1)
+            .any(|(k, rel)| *k == kind && matches_rel(dir, rel))
+    };
+    let generated_root = base_root.join("build/generated/compose/resourceGenerator/kotlin");
+    let generated_proj = base_proj.join("build/generated/compose/resourceGenerator/kotlin");
+    let ksp_root = base_root.join("build/generated/ksp");
+    let ksp_proj = base_proj.join("build/generated/ksp");
     for (name,cfg) in model["sourceSets"].as_object().into_iter().flatten() {
-        let usual = p.root.join(&m.dir).join("src").join(name).join("kotlin");
-        let used = ["api","implementation","compileOnly","runtimeOnly"].iter().any(|b| cfg[*b].is_array());
-        if !sets.contains(name) && (used || holds_files(&usual)) { out.push(format!("unsupported KMP source set {name}")); }
+        let usual = base_root.join("src").join(name).join("kotlin");
+        let usual_proj = base_proj.join("src").join(name).join("kotlin");
+        let used = ["api","implementation","compileOnly","runtimeOnly","ksp"].iter().any(|b| cfg[*b].is_array());
+        // An inactive Hot Reload compilation belongs to the JVM target
+        // only. Never treat an Android dev flavor as a tooling source set.
+        let hot_reload = "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin";
+        let inactive_dev = model["targets"]["jvm"].is_object()
+            && name == &format!("{}Dev", model["targets"]["jvm"]["targetName"].as_str().unwrap_or("jvm"))
+            && words(&x["plugins"]).contains(&hot_reload)
+            && separate_tool(hot_reload).is_some_and(|(hash, _)| x["inactiveTools"][hot_reload] == hash)
+            && words(&cfg["dependsOn"]).is_empty()
+            && !holds_files(&usual) && !holds_files(&usual_proj);
+        if !sets.contains(name) && !inactive_dev && (used || holds_files(&usual) || holds_files(&usual_proj)) {
+            out.push(format!("unsupported KMP source set {name}"));
+        }
         for dir in words(&cfg["dirs"]) {
+            let dir_path = files::plain(Path::new(dir));
+            if matches_rel(&dir_path, &format!("src/{name}/kotlin"))
+                || matches_rel(&dir_path, &format!("src/{name}/java"))
+                || declared_dir(name, "kotlin", &dir_path) {
+                continue;
+            }
             // Cover only the outputs verified for this source set, never
             // arbitrary Kotlin under build/generated or another set's output.
             if verified {
-                let dir = Path::new(dir);
-                if name == "commonMain" && (dir == generated.join("commonResClass") || dir == generated.join("commonMainResourceAccessors")) {
+                let is_gen = |suffix: &str| dir_path == generated_root.join(suffix) || dir_path == generated_proj.join(suffix);
+                if name == "commonMain" && (is_gen("commonResClass") || is_gen("commonMainResourceAccessors")) {
                     continue;
                 }
-                if (name == "commonMain" || name.strip_suffix("Main").is_some_and(|t| names.contains(t)))
-                    && dir == generated.join(format!("{name}ResourceCollectors")) { continue; }
+                if (name == "commonMain" || name.strip_suffix("Main").is_some_and(|t| names.contains(t) || target_names.contains(t)))
+                    && (is_gen(&format!("{name}ResourceCollectors")) || is_gen(&format!("{name}ResourceAccessors"))) {
+                    continue;
+                }
             }
-            if Path::new(dir) != usual && holds_files(Path::new(dir)) { out.push(format!("custom KMP source directory {dir}")); }
+            if [&ksp_root, &ksp_proj].iter().any(|base| dir_path.strip_prefix(base).is_ok_and(|rel|
+                ksp_dirs.contains(&(name.clone(), rel.to_owned())))) { continue; }
+            if holds_files(Path::new(dir)) { out.push(format!("custom KMP source directory {dir}")); }
+        }
+        for dir in words(&cfg["resourceDirs"]) {
+            let dir_path = files::plain(Path::new(dir));
+            if matches_rel(&dir_path, &format!("src/{name}/resources")) || declared_dir(name, "resources", &dir_path) {
+                continue;
+            }
+            if let Some(target) = name.strip_suffix("Main").filter(|_| verified) {
+                let jvm = &model["targets"]["jvm"];
+                if jvm.is_object() && target == jvm["targetName"].as_str().unwrap_or("jvm")
+                    && matches_rel(&dir_path, &format!("build/generated/compose/resourceGenerator/assembledResources/{name}")) {
+                    continue;
+                }
+                if matches!(target, "iosArm64" | "iosSimulatorArm64") && model["targets"][target].is_object()
+                    && matches_rel(&dir_path, &format!("build/kotlin-multiplatform-resources/aggregated-resources/{target}")) {
+                    continue;
+                }
+            }
+            if holds_files(Path::new(dir)) { out.push(format!("custom KMP resource directory {dir}")); }
         }
     }
 }
@@ -849,6 +979,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
     check("unit test JVM environment constraints", x["unsupportedTestEnvironment"] == true ||
         x["testEnvironments"].as_object().map_or(0, |e| e.len()) != t.jvm_environments.len() ||
         t.jvm_environments.iter().any(|(k,v)| x["testEnvironments"][k] != *v));
+    check("Kotlin test framework selection", kiln_xdl::convert::kotlin_test_without_framework(x) != t.kotlin_test_without_framework);
     check("unit test kapt inheritance", x["separateTestKapt"].as_bool().is_some_and(|b| b != t.separate_kapt));
     check("unit test KSP inheritance", x["separateTestKsp"].as_bool().is_some_and(|b| b != t.separate_ksp));
     if run.is_object() {
@@ -1204,6 +1335,28 @@ mod tests {
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
         merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); merge(&mut m, serde_json::from_str(&top.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = kiln_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
     }
+    #[test]
+    fn desktop_compose_only_accepts_verified_empty_generator_roots() {
+        let root = std::env::temp_dir().join(format!("kiln-desktop-{}", crate::files::unique()));
+        let base = root.join("app");
+        crate::files::write(&root.join("kiln.xdl"), br#"project { name "x", tools { kotlin "2.4.21" } }"#).unwrap();
+        crate::files::write(&base.join("kiln.xdl"), br#"jvmLibrary { java 21, desktopApplication { mainClass "sample.Main" } }"#).unwrap();
+        let p = kiln_xdl::load(&root, &[]).unwrap();
+        let module = p.module(":app").unwrap();
+        let mut x = serde_json::json!({"kind":"jvmLibrary", "plugins":["org.jetbrains.compose.ComposePlugin"],
+            "desktopApplication":{"mainClass":"sample.Main", "composeResourcesUnused":true,
+                "plugin":"f5aad07e997ee6268bd23aceeb22ac8e7b945c135045c442a65a701aeeebd437"}});
+        let dir = base.join("build/generated/compose/resourceGenerator/kotlin/commonResClass");
+        assert!(generated(&x, module, &base, &dir));
+        assert!(!generated(&x, module, &base, &dir.join("nested")));
+        crate::files::write(&dir.join("Extra.kt"), b"class Extra").unwrap();
+        assert!(!generated(&x, module, &base, &dir));
+        crate::files::remove(&dir).unwrap();
+        x["desktopApplication"]["plugin"] = "unknown".into();
+        assert!(!generated(&x, module, &base, &dir));
+        crate::files::remove(&root).unwrap();
+    }
+
     #[test]
     fn ktlint_and_detekt_are_known_only_where_kiln_checks_the_same() {
         let ours = r#"ktlint { version "1.7.1", ruleSets ["a:rules:1"] }
@@ -1816,5 +1969,30 @@ mod tests {
             let g = gaps(&m);
             assert!(g.iter().any(|x| x.contains("kapt processor path")), "{cfg}: {g:?}");
         }
+    }
+
+    #[test]
+    fn stability_analyzer_hot_reload_and_google_services_edges() {
+        let sa = "com.skydoves.compose.stability.gradle.StabilityAnalyzerGradlePlugin";
+        let hr = "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin";
+        let sa_hash = separate_tool(sa).unwrap().0;
+        let hr_hash = separate_tool(hr).unwrap().0;
+        let mut model = serde_json::json!({
+            "plugins": [sa, hr],
+            "inactiveTools": {(sa): sa_hash, (hr): hr_hash},
+        });
+        let mut advice = vec![];
+        assert!(unknown_plugins(&model, &mut advice).is_empty());
+        assert_eq!(advice.len(), 2);
+        assert!(advice[0].contains("Compose Stability Analyzer 0.15.0"));
+        assert!(advice[1].contains("Compose Hot Reload 1.2.0"));
+        // Reject unreviewed 1.3.0 hot-reload hash.
+        model["inactiveTools"][hr] = "abb183dc8ac26d6576bdc4c0e658ef3d33b09c861909fa07b0ef518b7da45611".into();
+        assert_eq!(unknown_plugins(&model, &mut vec![]), ["ComposeHotReloadPlugin"]);
+
+        // A task name and the feature alone cannot prove the task actions are safe.
+        let gs = r#"{"plugins":["com.google.gms.googleservices.GoogleServicesPlugin"],"extraWork":["task :app:processDebugGoogleServices wired to :app:extractDeepLinksDebug","task :app:processDebugGoogleServices wired to :app:mapDebugSourceSetPaths","task :app:processDebugGoogleServices wired to :app:mergeDebugResources","task :app:processDebugGoogleServices wired to :app:packageDebugResources"]}"#;
+        assert!(gaps_with(gs, "googleServices {}").iter().any(|g| g.contains("processDebugGoogleServices")));
+        assert!(gaps(gs).iter().any(|g| g.contains("processDebugGoogleServices")));
     }
 }

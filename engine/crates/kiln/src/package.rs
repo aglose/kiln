@@ -95,6 +95,10 @@ pub fn asset_sources(p: &Project, m: &Module, rule: &AssetCopy) -> Res<Vec<PathB
 }
 
 impl Engine {
+    fn deflate_versions(&self) -> bool {
+        matches!(self.p.android_plugin, kiln_xdl::project::AndroidPlugin::V9_6_0Alpha08)
+    }
+
     pub fn a<'a>(&self, m: &'a Module) -> Res<&'a Android> { m.android.as_ref().ok_or_else(|| format!("{} is no Android module", m.path)) }
     /// Modules and libraries of the application, a consumer before what it uses. Of a feature: those that its application has not.
     pub fn parts(&self, app: &Module) -> Res<(Vec<&Module>, Vec<&str>)> {
@@ -917,6 +921,7 @@ impl Engine {
         let apk_targets = if bundle { vec![] } else { self.apk_outputs(app)? };
         let (mods, libs) = self.parts(app)?; let out = self.product(app, bundle); let rj = at.join("R-all.jar"); let (debug, small) = (self.debuggable(app), self.minified(app)?); let ap = at.join(if bundle { if self.shrinks(app)? { "r8/resources.pb" } else { "bundle.ap_" } } else if debug && !small { "linked.ap_" } else { "small.ap_" });
         let (java, natives, mut k) = self.file_inputs(app)?; let mut classes = vec![rj.clone()]; for l in &libs { classes.extend(self.library(l)?.0.iter().cloned()); }
+        if debug && !bundle && self.deflate_versions() { k.push("deflate debug Java version markers".into()); }
         let dex = if debug && !small {
             let mut dex = vec![at.join("dex"), at.join("dex-R")]; dex.extend(mods.iter().map(|m| self.at(&m.path).join("dex"))); let all = self.libraries_dex(app)?; for l in &libs { dex.extend(self.library_dex(app, l, &all)?); } dex.extend(self.fixed_dex(app)?); dex
         } else { self.release_dex(app)? };
@@ -1075,7 +1080,7 @@ impl Engine {
                 if let Some(jar) = &apksigner {
                     self.sign_with_sdk(app, jar, jceks, target_out, entries, &options)?;
                 } else {
-                    android(apk::write(target_out, entries, &options))?;
+                    android(apk::write_with_version_deflate(target_out, entries, &options, self.deflate_versions()))?;
                 }
             }
             Ok(n.warnings)
@@ -1135,7 +1140,7 @@ impl Engine {
         let result = (|| {
             let input = work.join("input.apk");
             let signed = work.join("signed.apk");
-            android(apk::write(&input, entries, options))?;
+            android(apk::write_with_version_deflate(&input, entries, options, self.deflate_versions()))?;
             let java = self.java.join("bin/java");
             let mut signer = Command::new(&java);
             signer.arg("-jar").arg(jar).args(["sign", "--ks"]).arg(&store).arg("--ks-key-alias").arg(alias);

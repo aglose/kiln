@@ -36,29 +36,76 @@ fn is_orchestrator(l: &kiln_xdl::catalog::Library) -> bool {
     l.group == "androidx.test" && l.name == "orchestrator"
 }
 
-// ShellMain runs with the device shell's privileges. Only run the reviewed
-// Google Maven pair, even when a custom repository or local cache supplies it.
-const ORCHESTRATOR: &str = "androidx.test:orchestrator:1.5.0";
-const SERVICES: &str = "androidx.test.services:test-services:1.5.0";
-const ORCHESTRATION_APKS: [(&str, &str, &str, &str); 2] = [
-    (ORCHESTRATOR, "orchestrator-1.5.0.apk", "androidx.test.orchestrator",
-        "3c5d4cbbfcf7cc3347022639e66a3cfc233e8b770643f611d12e39463d4c8b88"),
-    (SERVICES, "test-services-1.5.0.apk", "androidx.test.services",
-        "69893d87f3682a2abf95757bfa57c062a491d34f316cb55dc99a022e9c1dbbbe"),
+// ShellMain runs with the device shell's privileges. Only run reviewed
+// Google Maven pairs, even when a custom repository or local cache supplies them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OrchestrationPair {
+    orchestrator: (&'static str, &'static str, &'static str, &'static str),
+    services: (&'static str, &'static str, &'static str, &'static str),
+}
+
+impl OrchestrationPair {
+    fn apks(self) -> [(&'static str, &'static str, &'static str, &'static str); 2] {
+        [self.orchestrator, self.services]
+    }
+}
+
+const ORCHESTRATION_PAIRS: [OrchestrationPair; 2] = [
+    OrchestrationPair {
+        orchestrator: ("androidx.test:orchestrator:1.5.0", "orchestrator-1.5.0.apk", "androidx.test.orchestrator",
+            "3c5d4cbbfcf7cc3347022639e66a3cfc233e8b770643f611d12e39463d4c8b88"),
+        services: ("androidx.test.services:test-services:1.5.0", "test-services-1.5.0.apk", "androidx.test.services",
+            "69893d87f3682a2abf95757bfa57c062a491d34f316cb55dc99a022e9c1dbbbe"),
+    },
+    OrchestrationPair {
+        orchestrator: ("androidx.test:orchestrator:1.6.1", "orchestrator-1.6.1.apk", "androidx.test.orchestrator",
+            "0a8aa1f18da0613d863be7be26e2a5c8de2f6892660b86577848a122ff7df6c5"),
+        services: ("androidx.test.services:test-services:1.6.0", "test-services-1.6.0.apk", "androidx.test.services",
+            "3369693a0d79965888e674f0d05a3474d647ff46c4a62a5c8ea410a0126a20bf"),
+    },
 ];
+
+fn pair_for_orchestrator(coord: &str) -> Option<OrchestrationPair> {
+    ORCHESTRATION_PAIRS.into_iter().find(|p| p.orchestrator.0 == coord)
+}
+
+fn supported_orchestrators() -> String {
+    ORCHESTRATION_PAIRS.iter().map(|p| p.orchestrator.0).collect::<Vec<_>>().join(" or ")
+}
+
+fn supported_services() -> String {
+    ORCHESTRATION_PAIRS.iter().map(|p| p.services.0).collect::<Vec<_>>().join(" or ")
+}
 
 pub(crate) fn declares_orchestrator(m: &Module) -> bool {
     m.testing.helpers.iter().any(|h| matches!(h, On::Library(l) if is_orchestrator(l)))
 }
 
 pub(crate) fn check_helper_versions(m: &Module) -> Res {
+    let mut selected: Option<OrchestrationPair> = None;
     for h in &m.testing.helpers {
         let On::Library(l) = h else { continue };
-        if is_orchestrator(l) && l.to_string() != ORCHESTRATOR {
-            return Err(format!("Android Test Orchestrator requires {ORCHESTRATOR}"));
+        if is_orchestrator(l) {
+            let coord = l.to_string();
+            let pair = pair_for_orchestrator(&coord)
+                .ok_or_else(|| format!("Android Test Orchestrator requires {}", supported_orchestrators()))?;
+            if selected.is_some_and(|prev| prev != pair) {
+                return Err(format!("Android Test Orchestrator requires a single consistent version ({})", supported_orchestrators()));
+            }
+            selected = Some(pair);
         }
-        if l.group == "androidx.test.services" && l.name == "test-services" && l.to_string() != SERVICES {
-            return Err(format!("Android Test Orchestrator requires {SERVICES}"));
+    }
+    for h in &m.testing.helpers {
+        let On::Library(l) = h else { continue };
+        if l.group == "androidx.test.services" && l.name == "test-services" {
+            let coord = l.to_string();
+            if let Some(pair) = selected {
+                if coord != pair.services.0 {
+                    return Err(format!("Android Test Orchestrator {} requires {}", pair.orchestrator.0, pair.services.0));
+                }
+            } else if !ORCHESTRATION_PAIRS.iter().any(|p| p.services.0 == coord) {
+                return Err(format!("Android Test Orchestrator requires {}", supported_services()));
+            }
         }
     }
     Ok(())
@@ -80,7 +127,7 @@ fn check_execution(enabled: bool, kind: ModuleKind, test: &Module) -> Res {
         return Err("--orchestrator requires application androidTest with androidx.test.runner.AndroidJUnitRunner".into());
     }
     if helper.is_none() || declared.next().is_some() {
-        return Err(format!("--orchestrator requires exactly one {ORCHESTRATOR} in testing.device.helpers"));
+        return Err(format!("--orchestrator requires exactly one {} in testing.device.helpers", supported_orchestrators()));
     }
     check_helper_versions(test)?;
     for (key, _) in &test.testing.runner_arguments {
@@ -93,22 +140,31 @@ fn check_execution(enabled: bool, kind: ModuleKind, test: &Module) -> Res {
     Ok(())
 }
 
-fn check_orchestration_lock(lock: &Lock, helpers: &[String], enabled: bool) -> Res {
-    for (coord, file, _, digest) in ORCHESTRATION_APKS {
+fn check_orchestration_lock(lock: &Lock, helpers: &[String], enabled: bool) -> Res<Option<OrchestrationPair>> {
+    let mut orch_matches = helpers.iter().filter(|id| id.strip_prefix("androidx.test:orchestrator").is_some_and(|rest| rest.starts_with(':')));
+    if !enabled {
+        if orch_matches.next().is_some() {
+            return Err("unexpected Android Test Orchestrator in locked helpers. Declare it directly and use --orchestrator".into());
+        }
+        return Ok(None);
+    }
+    let Some(orch_id) = orch_matches.next() else {
+        return Err(format!("--orchestrator requires exactly one verified {} APK in this variant's locked helpers", supported_orchestrators()));
+    };
+    if orch_matches.next().is_some() {
+        return Err(format!("--orchestrator requires exactly one verified {} APK in this variant's locked helpers", supported_orchestrators()));
+    }
+    let pair = pair_for_orchestrator(orch_id)
+        .ok_or_else(|| format!("--orchestrator requires exactly one verified {} APK in this variant's locked helpers", supported_orchestrators()))?;
+    for (coord, file, _, digest) in pair.apks() {
         let prefix = coord.rsplit_once(':').unwrap().0;
         let mut matches = helpers.iter().filter(|id| id.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(':')));
-        if !enabled {
-            if coord == ORCHESTRATOR && matches.next().is_some() {
-                return Err("unexpected Android Test Orchestrator in locked helpers. Declare it directly and use --orchestrator".into());
-            }
-            continue;
-        }
         if matches.next().is_none_or(|id| id != coord) || matches.next().is_some()
             || !matches!(lock.libraries.get(coord).map(Vec::as_slice), Some([e]) if e.file == file && e.sum == digest) {
             return Err(format!("--orchestrator requires exactly one verified {coord} APK in this variant's locked helpers"));
         }
     }
-    Ok(())
+    Ok(Some(pair))
 }
 
 /// Use the same runner and lock checks at import and execution, including
@@ -117,8 +173,9 @@ pub(crate) fn check_import(m: &Module, variant: &str, lock: &Lock, apks: &serde_
     let v = m.variants().into_iter().find(|v| v.name == variant).ok_or("missing Orchestrator variant")?;
     check_execution(true, m.kind, &tests(m, &v)?)?;
     let helpers = lock.list(&key("helpers", &format!("{}@androidTest", m.path), variant));
-    check_orchestration_lock(lock, helpers, true)?;
-    for (coord, file, _, digest) in ORCHESTRATION_APKS {
+    let pair = check_orchestration_lock(lock, helpers, true)?
+        .ok_or_else(|| format!("missing verified {} APK", supported_orchestrators()))?;
+    for (coord, file, _, digest) in pair.apks() {
         let prefix = coord.rsplit_once(':').unwrap().0;
         let mut entries = apks.as_array().into_iter().flatten().filter(|a|
             a["lib"].as_str().and_then(|id| id.rsplit_once(':')).is_some_and(|(name, _)| name == prefix));
@@ -195,6 +252,7 @@ pub fn select_variant(p: &Project, owner: &str, owner_v: &Variant, related: &Mod
 fn tests(m: &Module, variant: &Variant) -> Res<Module> {
     let mut t = m.clone();
     t.path.push_str("@androidTest");
+    if let Some(k) = &mut t.kotlin.kmp { k.use_device_test_hierarchy(); }
     let is_lib = m.kind == ModuleKind::AndroidLibrary;
     t.kind = ModuleKind::AndroidApplication;
     let a = t.android.as_mut().ok_or("device tests need an Android module")?;
@@ -493,7 +551,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     let how = How { instrument: BTreeSet::from([(name.clone(), variant.name.clone())]), ..how.clone() };
     let lock = crate::locked(root, &mut p, &name, &variant.name, &how, out)?;
     let helper_key = key("helpers", &test_path, &variant.name);
-    check_orchestration_lock(&lock, lock.list(&helper_key), orchestrate)?;
+    let orchestration_pair = check_orchestration_lock(&lock, lock.list(&helper_key), orchestrate)?;
     let notes = crate::moving::warnings(&p, &lock, &variant.name)?;
     let store = Arc::new(files::Store::open());
     let mut all_warnings: BTreeSet<String> = notes.into_iter().collect();
@@ -602,8 +660,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         if files.is_empty() || !files.iter().all(|f| f.extension().is_some_and(|ext| ext == "apk") && f.is_file()) {
             return Err(format!("helper dependency {coord} did not resolve to an .apk file"));
         }
-        if orchestrate {
-            if let Some((_, _, package, digest)) = ORCHESTRATION_APKS.into_iter().find(|(id, ..)| coord == id) {
+        if let Some(pair) = orchestration_pair {
+            if let Some((_, _, package, digest)) = pair.apks().into_iter().find(|(id, ..)| coord == id) {
                 if files::sha256(&files[0])? != digest { return Err(format!("checksum mismatch for {coord}")); }
                 privileged.insert(files[0].clone(), package);
             }
@@ -897,23 +955,36 @@ mod checks {
 
     #[test]
     fn orchestrator_needs_both_verified_apks_on_the_selected_helper_path() {
-        let mut lock = Lock::default();
-        for (coord, file, _, digest) in ORCHESTRATION_APKS {
-            lock.libraries.insert(coord.into(), vec![crate::lock::Entry {
+        for pair in ORCHESTRATION_PAIRS {
+            let mut lock = Lock::default();
+            for (coord, file, _, digest) in pair.apks() {
+                lock.libraries.insert(coord.into(), vec![crate::lock::Entry {
+                    file: file.into(), sum: digest.into(), from: "google".into(), at: None,
+                }]);
+            }
+            let orch = pair.orchestrator.0;
+            let services = pair.services.0;
+            let helpers = vec![services.to_string(), "g:other:1".into(), orch.into()];
+            assert_eq!(check_orchestration_lock(&lock, &helpers, true).unwrap(), Some(pair));
+            assert!(check_orchestration_lock(&lock, &helpers, false).is_err());
+            assert_eq!(check_orchestration_lock(&lock, &helpers[0..2], false).unwrap(), None);
+            for invalid in [helpers[1..].to_vec(), helpers[..2].to_vec(),
+                vec![orch.into(), services.into(), services.into()],
+                vec![orch.into(), services.into(), "androidx.test:orchestrator:1.4.2".into()]] {
+                assert!(check_orchestration_lock(&lock, &invalid, true).is_err());
+            }
+            lock.libraries.get_mut(services).unwrap()[0].sum = "0".repeat(64);
+            assert!(check_orchestration_lock(&lock, &helpers, true).is_err());
+        }
+        // Mismatched pair (1.6.1 orchestrator with 1.5.0 test-services) must be rejected.
+        let mut mixed = Lock::default();
+        for (coord, file, _, digest) in [ORCHESTRATION_PAIRS[1].orchestrator, ORCHESTRATION_PAIRS[0].services] {
+            mixed.libraries.insert(coord.into(), vec![crate::lock::Entry {
                 file: file.into(), sum: digest.into(), from: "google".into(), at: None,
             }]);
         }
-        let helpers = vec![SERVICES.to_string(), "g:other:1".into(), ORCHESTRATOR.into()];
-        assert!(check_orchestration_lock(&lock, &helpers, true).is_ok());
-        assert!(check_orchestration_lock(&lock, &helpers, false).is_err());
-        assert!(check_orchestration_lock(&lock, &helpers[0..2], false).is_ok());
-        for invalid in [helpers[1..].to_vec(), helpers[..2].to_vec(),
-            vec![ORCHESTRATOR.into(), SERVICES.into(), SERVICES.into()],
-            vec![ORCHESTRATOR.into(), SERVICES.into(), "androidx.test:orchestrator:1.4.2".into()]] {
-            assert!(check_orchestration_lock(&lock, &invalid, true).is_err());
-        }
-        lock.libraries.get_mut(SERVICES).unwrap()[0].sum = "0".repeat(64);
-        assert!(check_orchestration_lock(&lock, &helpers, true).is_err());
+        let mixed_helpers = vec![ORCHESTRATION_PAIRS[1].orchestrator.0.into(), ORCHESTRATION_PAIRS[0].services.0.into()];
+        assert!(check_orchestration_lock(&mixed, &mixed_helpers, true).is_err());
     }
 
     #[test]
