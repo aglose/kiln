@@ -236,7 +236,7 @@ On the same `demoDebug` fixture, Gradle and SDK lint both found `HardcodedText` 
 3. **Device tests, lint and static analysis.** Check larger apps, test dependencies, rule compatibility and cross-module results on CI.
 4. **Release parity and distribution.** Investigate remaining dex and resource differences. Cover crash report uploads, profile generation and publishing.
 5. **Large-app performance.** Measure Kotlin, Metro and KSP after edits, then verify any reuse against a clean build.
-6. **Broader validation.** Finish the Element X import and try Thunderbird. Check real devices, corporate networks and the remaining first-build issues.
+6. **Broader validation.** Compare Element X APKs and host tests with Gradle and try Thunderbird. Check real devices, corporate networks and the remaining first-build issues.
 
 ## Deferred for now
 
