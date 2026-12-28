@@ -30,7 +30,6 @@ import xml.etree.ElementTree as ET
 import homesafe
 from homesafe import Blocked
 
-ANDROID_LOCAL_NETWORK_API = 37
 GRANT_PERMISSIONS_MIN_VERSION = (0, 98, 0)
 FORBIDDEN_FLAGS = frozenset({
     "--window",
@@ -42,6 +41,7 @@ FORBIDDEN_FLAGS = frozenset({
 })
 TIMEOUT_PATTERN = re.compile(r"\btimed?\s*out\b|TimeoutException|TestTimedOutException", re.I)
 PERMISSION_PATTERN = re.compile(r"ACCESS_LOCAL_NETWORK|RequestPermission|grantRuntimePermission", re.I)
+EMPTY_REQUEST_LOG = re.compile(r"--- Last requests to the fake server ---\s*--- Unhandled ---")
 SEMVER_TAG_PATTERN = re.compile(r":v?(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$")
 
 
@@ -80,6 +80,7 @@ class TestCase:
     timed_out: bool = False
     synthetic: bool = False
     permission_hint: bool = False
+    empty_request_log: bool = False
 
     @property
     def test_id(self):
@@ -248,6 +249,35 @@ def _module_has_with_device_test_builder(project, rel_dir):
             except OSError:
                 return False
     return False
+
+
+def check_source_coverage(reference, suites):
+    """Catch whole modules missing from the model before either tool assembles."""
+    covered = {Path(s.project_dir) for s in suites if s.kind == "kmp" and s.project_dir}
+    missing = 0
+
+    def unreadable(_):
+        raise Blocked("discovery: cannot inspect reference build scripts") from None
+
+    # The reference is a fresh clone. Only check explicit HomeSafe DSL calls,
+    # independently of any module list or generated files from the import.
+    for directory, dirs, files in os.walk(reference, onerror=unreadable):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        base = Path(directory)
+        if base.relative_to(reference) in covered:
+            continue
+        for name in ("build.gradle.kts", "build.gradle"):
+            if name not in files:
+                continue
+            try:
+                script = (base / name).read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                unreadable(exc)
+            if re.search(r"^\s*withDeviceTestBuilder\s*[(\{]", script, re.MULTILINE):
+                missing += 1
+                break
+    if missing:
+        raise Blocked(f"discovery: unrepresented device suite declarations ({missing})")
 
 
 def _app_has_device_tests(module):
@@ -613,6 +643,7 @@ def parse_junit_xml(xml_path):
                     timed_out=bool(TIMEOUT_PATTERN.search(detail)),
                     synthetic=synthetic,
                     permission_hint=bool(PERMISSION_PATTERN.search(detail)),
+                    empty_request_log=bool(EMPTY_REQUEST_LOG.search(detail)),
                 ))
             elif skipped is not None:
                 cases.append(TestCase(classname=classname, name=name, status="skipped", synthetic=synthetic))
@@ -806,6 +837,7 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
     kiln_only_failures = 0
     gradle_only_failures = 0
     shared_timeouts = 0
+    shared_empty_logs = 0
     timeouts_gradle = 0
     timeouts_kiln = 0
     skipped_gradle = 0
@@ -834,6 +866,8 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
             details["timeouts_kiln"].append(tid)
         if g_to and k_to:
             shared_timeouts += 1
+            if all(c.empty_request_log for c in (*g_cases, *k_cases) if c.timed_out):
+                shared_empty_logs += 1
             details["shared_timeouts"].append(tid)
 
         if g_skip:
@@ -895,12 +929,12 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
         hints.append("runner-inactivity-timeout")
     if shared_timeouts > 0:
         hints.append("test-assertion-timeout")
-    if any_perm_hint or (
-        (shared_timeouts > 0 or (gradle_run.process_timed_out and kiln_run.process_timed_out))
-        and not grant_permissions
-        and (suite.target_sdk is None or suite.target_sdk >= ANDROID_LOCAL_NETWORK_API)
-    ):
-        hints.append("runtime-permission-not-granted")
+    # A target SDK and a timeout do not establish the runtime API,
+    # permission state or the cause of a missing request.
+    if shared_empty_logs:
+        hints.append("shared-timeout-empty-fake-server-log")
+    if any_perm_hint:
+        hints.append("permission-reference-with-pregrant" if grant_permissions else "permission-reference")
     if shared_failures > 0 and shared_timeouts == 0:
         hints.append("shared-suite-failure")
     if kiln_only_failures > 0:
@@ -918,6 +952,7 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
         "timeouts_gradle": timeouts_gradle,
         "timeouts_kiln": timeouts_kiln,
         "shared_timeouts": shared_timeouts,
+        "shared_empty_request_logs": shared_empty_logs,
         "skipped_gradle": skipped_gradle,
         "skipped_kiln": skipped_kiln,
         "shared_skipped": shared_skipped,
@@ -1011,6 +1046,7 @@ def qualify_pairs(pairs, runner, work, env, *, report_path=None, include_test_na
         parts = [
             f"failed_suites={len(failed)}/{len(verdicts)}",
             f"shared_failures={totals['shared_failures']}",
+            f"empty_request_logs_both={totals['shared_empty_request_logs']}",
             f"kiln_only={totals['kiln_only_failures']}",
             f"gradle_only={totals['gradle_only_failures']}",
             f"timeouts={totals['timeouts_gradle']}/{totals['timeouts_kiln']}",
@@ -1054,6 +1090,8 @@ def qualify_source(source, work, runner, *, services=None, suite_kind="all", mod
         raise Blocked("import: unreadable gradle.json") from None
 
     suites = discover_suites(project, model, suite_kind=suite_kind, modules=modules)
+    if not modules and suite_kind in ("all", "kmp"):
+        check_source_coverage(reference, suites)
     pairs = assemble_pairs(project, reference, suites, env, lock_bytes=lock_bytes, verify_app_apk=verify_app_apk)
     return qualify_pairs(pairs, runner, work, env, report_path=report_path, include_test_names=include_test_names)
 

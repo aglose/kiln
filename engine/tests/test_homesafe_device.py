@@ -235,6 +235,13 @@ class DeviceQualificationTests(unittest.TestCase):
         with self.assertRaisesRegex(hd.Blocked, "unknown requested module"):
             hd.discover_suites(project, model, modules=[":does-not-exist"])
 
+        hd.check_source_coverage(project, suites)
+        # An entirely missing module would disappear from both assembly lists.
+        partial = hd.discover_suites(project, {"modules": model["modules"][:2]})
+        with self.assertRaisesRegex(hd.Blocked, "unrepresented device suite declarations") as error:
+            hd.check_source_coverage(project, partial)
+        self.assertNotIn("mod-a", str(error.exception))
+
         # Dropping deviceTest from a module that declares withDeviceTestBuilder must fail discovery.
         model["modules"][2]["kmp"]["targets"]["android"]["deviceTest"] = False
         with self.assertRaisesRegex(hd.Blocked, "missing KMP device test targets"):
@@ -285,7 +292,7 @@ class DeviceQualificationTests(unittest.TestCase):
         self.assertNotIn("secret-e2e", report_path.read_text(encoding="utf-8"))
         self.assertNotIn("sample.E2eTest", report_path.read_text(encoding="utf-8"))
 
-    def test_fails_on_shared_failures_and_diagnoses_shared_permission_timeouts(self):
+    def test_shared_timeouts_do_not_imply_denied_permissions(self):
         pair = self.make_pair(kind="e2e", index=1, name="private-app-e2e", target_sdk=37)
         runner = self.make_runner(grant_permissions="off")
         report_path = self.root / "shared-timeout-report.json"
@@ -294,8 +301,8 @@ class DeviceQualificationTests(unittest.TestCase):
             xml_path = Path(cmd[cmd.index("--xml") + 1])
             write_xml(xml_path, [
                 ("private.AppTest", "coldLaunch", "passed", ""),
-                ("private.AppTest", "signInFlow", "failed", "Timed out after 30s waiting for shell"),
-                ("private.AppTest", "deepLinkFlow", "failed", "Timed out after 30s waiting for screen"),
+                ("private.AppTest", "signInFlow", "failed", "Timed out after 30s waiting for shell\n--- Last requests to the fake server ---\n  \n--- Unhandled ---"),
+                ("private.AppTest", "deepLinkFlow", "failed", "Timed out after 30s waiting for screen\n--- Last requests to the fake server ---\nGET private\n--- Unhandled ---"),
             ])
             return CompletedProcess(cmd, 1, b"", b"")
 
@@ -306,7 +313,8 @@ class DeviceQualificationTests(unittest.TestCase):
         message = str(error.exception)
         self.assertIn("shared_failures=2", message)
         self.assertIn("timeouts=2/2", message)
-        self.assertIn("runtime-permission-not-granted", message)
+        self.assertNotIn("permission", message)
+        self.assertIn("empty_request_logs_both=1", message)
         self.assertIn("test-assertion-timeout", message)
         # Never leak private names or messages in CI error text.
         self.assertNotIn("private", message)
@@ -317,7 +325,9 @@ class DeviceQualificationTests(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["totals"]["shared_failures"], 2)
         self.assertEqual(report["totals"]["shared_timeouts"], 2)
-        self.assertIn("runtime-permission-not-granted", report["hints"])
+        self.assertEqual(report["totals"]["shared_empty_request_logs"], 1)
+        self.assertIn("shared-timeout-empty-fake-server-log", report["hints"])
+        self.assertNotIn("private", json.dumps(report))
 
     def test_fails_on_missing_tests_multiplicity_and_expected_tests(self):
         pair = self.make_pair(kind="kmp", index=1, name="core-lib", expected_tests=("sample.T#mustRun",))

@@ -372,8 +372,17 @@ fn dependency_baselines(root: &Path, app: &Module, targets: &[&Module]) -> Res<B
     Ok(result)
 }
 
-fn disabled_checks(m: &Module, report: &Report, manifest_versioned: bool) -> Vec<String> {
+fn disabled_checks(m: &Module, report: &Report, manifest_versioned: bool, root: &Module) -> Vec<String> {
     let mut disabled = m.lint.disable.clone();
+    // Each isolated SDK invocation reads the same project wrapper. Respect
+    // the app's decision for that one project-wide check. Library source
+    // checks and standalone library invocations keep their own policy.
+    if root.kind == ModuleKind::AndroidApplication && root.lint.check_dependencies
+        && m.path != root.path && matches!(report, Report::Module)
+        && root.lint.disable.iter().any(|id| id == "GradleVersion")
+        && !disabled.iter().any(|id| id == "GradleVersion") {
+        disabled.push("GradleVersion".into());
+    }
     if !matches!(report, Report::Test) && (m.kind == ModuleKind::AndroidApplication || m.is_feature()) && manifest_versioned
         && !disabled.iter().any(|s| s == "MissingVersion") {
         disabled.push("MissingVersion".into());
@@ -574,7 +583,8 @@ impl Engine {
         let l = &m.lint;
         // Lint otherwise prints library paths relative to each possibly
         // different module, making an aggregate report ambiguous.
-        let root_lint = &self.module(&self.app)?.lint;
+        let root = self.module(&self.app)?;
+        let root_lint = &root.lint;
         let aggregate_xml = !matches!(report, Report::Test) && root_lint.check_dependencies && root_lint.xml_report;
         if matches!(report, Report::Combined) || aggregate_xml { cmd.arg("--fullpath"); }
         if offline { cmd.arg("--offline"); }
@@ -587,7 +597,7 @@ impl Engine {
         } else {
             false
         };
-        let disabled = disabled_checks(m, &report, manifest_versioned);
+        let disabled = disabled_checks(m, &report, manifest_versioned, root);
         if !disabled.is_empty() { cmd.arg("--disable").arg(disabled.join(",")); }
         if let Some(f) = &l.baseline {
             let file = dir.join(f);
@@ -694,17 +704,24 @@ mod tests {
             lint: Lint { disable, ..Default::default() }, android: None, features: Default::default(),
         };
         let lib = make(ModuleKind::AndroidLibrary, vec!["HardcodedText".into()]);
-        assert_eq!(disabled_checks(&lib, &Report::Module, false), ["HardcodedText", "UnusedResources"]);
+        assert_eq!(disabled_checks(&lib, &Report::Module, false, &lib), ["HardcodedText", "UnusedResources"]);
         // Does not duplicate when already disabled.
         let lib_dup = make(ModuleKind::AndroidLibrary, vec!["UnusedResources".into()]);
-        assert_eq!(disabled_checks(&lib_dup, &Report::Module, false), ["UnusedResources"]);
+        assert_eq!(disabled_checks(&lib_dup, &Report::Module, false, &lib_dup), ["UnusedResources"]);
         // Combined app reports keep UnusedResources enabled so cross-module resource use is checked.
         let app = make(ModuleKind::AndroidApplication, vec![]);
-        assert_eq!(disabled_checks(&app, &Report::Combined, true), ["MissingVersion"]);
-        assert_eq!(disabled_checks(&app, &Report::Module, false), Vec::<String>::new());
+        assert_eq!(disabled_checks(&app, &Report::Combined, true, &app), ["MissingVersion"]);
+        assert_eq!(disabled_checks(&app, &Report::Module, false, &app), Vec::<String>::new());
+        let mut consumer = make(ModuleKind::AndroidApplication, vec!["GradleVersion".into(), "MissingPermission".into()]);
+        consumer.path = ":consumer".into();
+        consumer.lint.check_dependencies = true;
+        assert_eq!(disabled_checks(&lib, &Report::Module, false, &consumer),
+            ["HardcodedText", "GradleVersion", "UnusedResources"]);
+        consumer.lint.check_dependencies = false;
+        assert_eq!(disabled_checks(&lib, &Report::Module, false, &consumer), ["HardcodedText", "UnusedResources"]);
         // Test-only reports do not add MissingVersion or UnusedResources.
-        assert_eq!(disabled_checks(&lib, &Report::Test, false), ["HardcodedText"]);
-        assert_eq!(disabled_checks(&app, &Report::Test, true), Vec::<String>::new());
+        assert_eq!(disabled_checks(&lib, &Report::Test, false, &lib), ["HardcodedText"]);
+        assert_eq!(disabled_checks(&app, &Report::Test, true, &app), Vec::<String>::new());
     }
 
     #[test]

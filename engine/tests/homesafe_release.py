@@ -55,7 +55,7 @@ MODULE_DEX_RE = re.compile(r"^([^/]+)/dex/classes(?:[2-9]|[1-9][0-9]+)?\.dex$")
 MODULE_LIB_RE = re.compile(r"^([^/]+)/lib/([^/]+)/[^/]+\.so$")
 SIG_SF_RE = re.compile(r"^META-INF/([^/]+)\.SF$", re.IGNORECASE)
 SIG_BLOCK_RE = re.compile(r"^META-INF/([^/]+)\.(?:RSA|DSA|EC)$", re.IGNORECASE)
-DEBUG_CERT_RE = re.compile(r"\bCN\s*=\s*Android Debug\b", re.IGNORECASE)
+DEBUG_CERT_RE = re.compile(r"\bCN\s*=\s*[^,\n]*?\bDebug\b", re.IGNORECASE)
 SHA256_LINE_RE = re.compile(
     r"^\s*SHA-?256\s*:\s*([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){31}|[0-9a-fA-F]{64})\s*$",
     re.MULTILINE,

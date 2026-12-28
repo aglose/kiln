@@ -577,6 +577,14 @@ class ReleaseQualificationTests(unittest.TestCase):
                 hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
                            reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
 
+        # A project-specific debug key must fail even if pinned by mistake.
+        with self._mock_jdk(keytool_ref=keytool_output(SYNTHETIC_FP, owner="CN=Sample Debug, O=Sample")):
+            with self.assertRaisesRegex(hr.Blocked, "signed with Android debug certificate"):
+                hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                           reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertEqual(hr.parse_keytool_signers(keytool_output(SYNTHETIC_FP, owner="CN=Release, O=Debug")),
+                         [(SYNTHETIC_FP, False)])
+
         # Multiple signers fail closed.
         two_signers = keytool_output(SYNTHETIC_FP) + "\n" + keytool_output(OTHER_FP).replace("Signer #1:", "Signer #2:")
         with self._mock_jdk(keytool_cand=two_signers):

@@ -195,7 +195,11 @@ successful import says nothing about the signing identity or runtime.
 The private `device` job runs the app end-to-end tests and Android device
 suites declared by the KMP libraries. It pairs each Gradle APK with its own
 test APK and does the same for Kiln. The debug import locks the declared KMP
-device dependencies before assembly. For a local run with a trusted apksim
+device dependencies before assembly. Full suite discovery checks the fresh
+reference checkout for explicit `withDeviceTestBuilder` calls, so a missing
+module cannot silently drop its declared suite from both builds. This check
+does not cover suites registered only through convention plugins.
+For a local run with a trusted apksim
 installation, use the instrument driver that ships with it.
 
 ```sh
