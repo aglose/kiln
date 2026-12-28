@@ -165,10 +165,10 @@ def tandoor(root, variant, *command, env=None):
         result = subprocess.run(["tandoor", *args, "--json"],
                                 cwd=root, text=True, stdout=subprocess.PIPE, env=env)
         data = json.loads(result.stdout)
-        if command != ("import",) or result.returncode != 1 or data["ok"]:
+        if command not in (("import",), ("import", "--accept-gaps")) or result.returncode != 1 or data["ok"]:
             break
         errors = [error["message"] for error in data.get("errors", [])]
-        args = retry_import(root, variant, errors, delay)
+        args = retry_import(root, variant, errors, delay, command[1:])
         if args is None:
             break
     if result.returncode or not data["ok"]:

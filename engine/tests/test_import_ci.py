@@ -57,6 +57,26 @@ class ImportRetries(unittest.TestCase):
             ["tandoor", "import", "--model", ".tandoor/gradle.json", "--json"]])
         sleep.assert_called_once_with(60)
 
+    def test_import_with_accepted_gaps_keeps_the_flag_when_retried(self):
+        report = {"ok": True, "gaps": ["known"], "order": []}
+
+        def reply(messages):
+            return subprocess.CompletedProcess([], 1, json.dumps(
+                {"ok": False, "errors": [{"message": m} for m in messages]}))
+
+        # Gradle is limited first. The restarted import then writes its files
+        # and is limited while Tandoor resolves, so it resumes from the model.
+        attempts = iter([lambda: reply(GRADLE), lambda: (self.pending(), reply(TANDOOR))[1],
+                         lambda: subprocess.CompletedProcess([], 0, json.dumps(report))])
+        with patch("subprocess.run", side_effect=lambda *a, **k: next(attempts)()) as run, \
+                patch("import_ci.time.sleep") as sleep:
+            self.assertEqual(tandoor(self.root, "demoDebug", "import", "--accept-gaps"), report)
+        self.assertEqual([c.args[0] for c in run.call_args_list], [
+            ["tandoor", "import", "--accept-gaps", "--variant", "demoDebug", "--json"],
+            ["tandoor", "import", "--accept-gaps", "--variant", "demoDebug", "--json"],
+            ["tandoor", "import", "--accept-gaps", "--model", ".tandoor/gradle.json", "--json"]])
+        self.assertEqual(sleep.call_args_list, [call(60), call(120)])
+
     def test_strict_import_exhaustion_and_non_import_failures_are_fatal(self):
         self.pending()
         for command, attempts in [("import", 3), ("build", 1)]:
