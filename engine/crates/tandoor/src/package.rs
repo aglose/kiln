@@ -119,6 +119,22 @@ impl Engine {
             let xml = android(generated::resource_values(&values))?;
             add("resValues", &[("values/gradleResValues.xml".into(), xml.into_bytes())])?;
         }
+        if let Some(rel) = self.a(m)?.about_libraries_resource.as_deref() {
+            let stem = rel.strip_prefix("raw/").and_then(|s| s.strip_suffix(".json")).unwrap_or(rel);
+            let clash = self.folders(m, "res").into_iter().any(|d| {
+                let raw = d.join("raw");
+                raw.is_dir() && list(&raw, &|_| true).into_iter().any(|f| {
+                    f.file_stem().and_then(|s| s.to_str()) == Some(stem)
+                })
+            });
+            if clash {
+                return Err(format!("{}: duplicate AboutLibraries resource '{rel}'", m.path));
+            }
+            let bytes = crate::aboutlibraries::resource(&self.lock, &self.p.root, &m.path, &self.variant(m).name, rel)?;
+            add("aboutlibraries", &[(rel.to_string(), bytes)])?;
+        } else {
+            remove(&at.join("aboutlibraries"))?;
+        }
         if m.kind != ModuleKind::AndroidApplication { return Ok(out); }
         if m.features.google_services {
             let mut places: Vec<PathBuf> = self.sets(m).iter().rev().map(|x| dir.join("src").join(x)).collect(); places.push(dir.clone());
@@ -977,8 +993,10 @@ impl Engine {
         };
 
         let mut res_dirs = self.folders(m, "res");
-        let gen_res = at.join("generated-res/resValues");
-        if gen_res.is_dir() { res_dirs.push(gen_res); }
+        for sub in ["generated-res/resValues", "generated-res/aboutlibraries"] {
+            let gen_res = at.join(sub);
+            if gen_res.is_dir() { res_dirs.push(gen_res); }
+        }
         let mut res = BTreeMap::new();
         for (i, d) in res_dirs.iter().enumerate() {
             res.extend(collect_tree(&[d.clone()], &mut k)?);

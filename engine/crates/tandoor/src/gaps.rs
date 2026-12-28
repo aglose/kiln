@@ -207,12 +207,21 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
     let has_app = p.modules.iter().any(|m| m.kind == ModuleKind::AndroidApplication);
     // Traversal records a prerequisite on the first module that reached it.
     // Only cover the exact compile edge of a verified, matching generator.
-    let generators: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
+    let mut generators: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
         let path = x["path"].as_str()?;
         let sql = tandoor_xdl::sqldelight::model(x)?;
         if p.module(path)?.features.sql_delight.as_ref()? != &sql { return None; }
         let v = tandoor_xdl::project::upper(x["variant"].as_str()?);
         Some(format!("task {path}:generate{v}{}Interface wired to {path}:compile{v}Kotlin", sql.database))
+    }).collect();
+    // A consuming app may reach a dependency's resource tasks first. Match
+    // the producer and consumer paths exactly, wherever Gradle reported them.
+    let about_modules: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
+        let path = x["path"].as_str()?;
+        let (key, rows) = crate::aboutlibraries::metadata(x, p.module(path)?, lock, &p.root)?;
+        if lock.list(&key) != rows { return None; }
+        generators.extend(crate::aboutlibraries::edges(path, x["aboutLibraries"]["taskVariant"].as_str()?));
+        Some(path)
     }).collect();
     let mut checked_agp = false;
     for x in model["modules"].as_array().into_iter().flatten() {
@@ -221,6 +230,11 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             .is_some_and(|(key, rows)| lock.list(&key) == rows);
         if licensee {
             let note = "Licensee 1.14.1 validated the locked metadata at import. Reimport to change dependencies, license policy or variant.";
+            if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
+        }
+        let about_libs = about_modules.contains(path);
+        if about_libs {
+            let note = "AboutLibraries 15.3.0 collected the locked library index at import, including any license text it downloaded. Reimport to change dependencies, definitions, license policy or variant.";
             if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
         }
         if path != ":" {
@@ -244,6 +258,14 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             if licensee {
                 if let Some(i) = unknown.iter().position(|s| s == "LicenseePlugin") { unknown.remove(i); }
             }
+            if about_libs {
+                for class in crate::aboutlibraries::PLUGINS {
+                    if words(&x["plugins"]).contains(&class) {
+                        let name = class.rsplit('.').next().unwrap();
+                        if let Some(i) = unknown.iter().position(|s| s == name) { unknown.remove(i); }
+                    }
+                }
+            }
             static_tools(x, path, p, &mut unknown, &mut tools);
             for u in unknown { plugins.entry(u).or_default().push(path); }
         } else if licensee {
@@ -256,6 +278,9 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
         let mut l = vec![];
         if m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()) && !licensee {
             l.push("Licensee asset metadata could not be verified".into());
+        }
+        if m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some()) && !about_libs {
+            l.push("AboutLibraries resource metadata could not be verified".into());
         }
         let licensee_edges = licensee.then(|| crate::licensee::edges(path, x["variant"].as_str().unwrap()));
         let google = verified_google_services_release(x, m);
@@ -369,6 +394,8 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
             && m.dependencies.iter().any(|d| d.bucket == tandoor_xdl::project::Bucket::AnnotationProcessor)
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
         || d.starts_with(generated.join("res/google-services")) && m.features.google_services
+        || x["aboutLibraries"]["taskVariant"].as_str().is_some_and(|tv| d == generated.join("aboutLibraries").join(tv).join("res"))
+            && m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some())
         || d.starts_with(generated.join("res/localeConfig")) && m.android.as_ref().is_some_and(|a| a.packaging.generate_locale_config)
 }
 

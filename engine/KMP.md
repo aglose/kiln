@@ -369,8 +369,15 @@ The JAR includes `composeResources/<package>/`. The AAR and consuming
 Android app use `assets/composeResources/<package>/`. Native builds report
 a `composeResources` directory alongside the KLIB or framework. Copy its
 contents into the app bundle. This directory includes project dependencies.
-Tandoor does not collect external native libraries' resources or modify Xcode
-projects.
+Tandoor resolves external KLIBs from the target's Kotlin API and runtime
+variants. It does not collect separate resource archives from external native
+libraries or modify Xcode projects. Keep Gradle staging for an app that needs
+those archives.
+
+Android targets with Android resources enabled can also import the
+[AboutLibraries 15.3.0 index](DESIGN.md#aboutlibraries-resources). Tandoor
+regenerates it under `res/raw` in the AAR, separately from any license list
+checked into `commonMain/composeResources`.
 
 Tandoor copies raw files, drawables and fonts in 64 KiB chunks. To check
 peak memory on macOS, run this from the repository root with 256 MiB of

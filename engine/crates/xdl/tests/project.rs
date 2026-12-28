@@ -176,6 +176,19 @@ fn modules_are_fully_evaluated() {
 }
 
 #[test]
+fn about_libraries_is_one_raw_android_json_resource() {
+    let load = |path: &str| {
+        let data = DATA.replacen('{', &format!("{{\n  aboutLibrariesResource \"{path}\""), 1);
+        errors(ROOT, &[("core/data", &data)])
+    };
+    assert_eq!(load("raw/about_libraries2.json"), "");
+    for path in ["../raw/index.json", "raw/../index.json", "raw/name.txt", "raw/1.json", "raw/.json", "raw/Name.json"] {
+        let e = load(path);
+        assert!(e.contains("invalid aboutLibrariesResource"), "{path}: {e}");
+    }
+}
+
+#[test]
 fn errors_say_what_and_where() {
     let one = |change: &[(&str, &str)]| errors(ROOT, change);
     assert_eq!(one(&[]), "");

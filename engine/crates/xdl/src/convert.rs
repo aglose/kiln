@@ -808,6 +808,9 @@ impl Names<'_> {
                         if cfg["androidResources"] == false {
                             facts.push(Fact::one("android.androidResources", "false"));
                         }
+                        if let Some(res) = text(&m["aboutLibraries"], "resource") {
+                            facts.push(Fact::one("android.aboutLibrariesResource", quote(&res)));
+                        }
                         if cfg["hostTest"] == true {
                             android_host_test = true;
                             facts.push(Fact::one("android.hostTest", "true"));
@@ -1225,6 +1228,11 @@ impl Names<'_> {
             if kind == "androidApplication" {
                 if let Some(asset) = text(&m["licensee"], "asset") {
                     f.push(Fact::one("licenseeAsset", quote(&asset)));
+                }
+            }
+            if matches!(kind.as_str(), "androidApplication" | "androidLibrary") {
+                if let Some(res) = text(&m["aboutLibraries"], "resource") {
+                    f.push(Fact::one("aboutLibrariesResource", quote(&res)));
                 }
             }
             for copy in list(m, "generatedAssets") {

@@ -437,6 +437,7 @@ pub struct Android {
     pub signing: Vec<SigningKey>,
     pub debug_keystore: Option<String>,
     pub licensee_asset: Option<String>,
+    pub about_libraries_resource: Option<String>,
     pub bundle: Bundle,
     // Of an app.
     pub keep_rules: Vec<KeepRules>,
@@ -2740,6 +2741,25 @@ impl<'e, 'a> Build<'e, 'a> {
             build_config: self.get(r, "buildConfig").is_some().then(|| self.constants(r)),
             ..Android::default()
         };
+        if let Some(res) = self.text(r, "aboutLibrariesResource") {
+            let valid = res.strip_prefix("raw/").and_then(|s| s.strip_suffix(".json")).is_some_and(|stem| {
+                !stem.is_empty()
+                    && stem.as_bytes()[0].is_ascii_lowercase()
+                    && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            });
+            if !valid {
+                let at = self.get(r, "aboutLibrariesResource").map_or(r.0.at, |i| i.at);
+                self.error(at, "invalid aboutLibrariesResource", "use a raw JSON resource path such as \"raw/aboutlibraries.json\"");
+            } else if !a.android_resources {
+                let at = self.get(r, "aboutLibrariesResource").map_or(r.0.at, |i| i.at);
+                self.error(at, "aboutLibrariesResource requires androidResources true", "enable androidResources on this Android target");
+            } else if !matches!(kind, ModuleKind::AndroidApplication | ModuleKind::AndroidLibrary) {
+                let at = self.get(r, "aboutLibrariesResource").map_or(r.0.at, |i| i.at);
+                self.error(at, "aboutLibrariesResource is only supported on Android applications and libraries", "");
+            } else {
+                a.about_libraries_resource = Some(res);
+            }
+        }
         for (name, i) in self.map(r, "flavors") {
             let Val::Rec(f) = &i.val else { continue };
             let f = See(f);

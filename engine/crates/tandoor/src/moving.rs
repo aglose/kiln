@@ -250,11 +250,18 @@ fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, 
     let mut l = write_lock(root, &mut p, &pending, targets.into_iter().collect(), &how, out)?;
     let (more, order) = l.against(m);
     let dirs = included_dirs(m);
-    if more.is_empty() && m["modules"].as_array().into_iter().flatten().any(|x| x["licensee"].is_object()) &&
+    let has_license_meta = m["modules"].as_array().into_iter().flatten().any(|x| x["licensee"].is_object() || x["aboutLibraries"].is_object());
+    if more.is_empty() && has_license_meta &&
         m["gradleInputs"] == inputs(root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(dirs.iter().map(String::as_str)))? {
         for x in m["modules"].as_array().into_iter().flatten().filter(|x| x["licensee"].is_object()) {
             let Some(module) = x["path"].as_str().and_then(|name| p.module(name)) else { continue };
             if let Some((key, rows)) = crate::licensee::metadata(x, module, &l) {
+                l.lists.insert(key, rows);
+            }
+        }
+        for x in m["modules"].as_array().into_iter().flatten().filter(|x| x["aboutLibraries"].is_object()) {
+            let Some(module) = x["path"].as_str().and_then(|name| p.module(name)) else { continue };
+            if let Some((key, rows)) = crate::aboutlibraries::metadata(x, module, &l, root) {
                 l.lists.insert(key, rows);
             }
         }
@@ -428,8 +435,12 @@ pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
 fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>> {
     let mut notes: Vec<_> = l.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")).collect();
     let licensee = p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()));
+    let about_libs = p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some()));
     if licensee && !matches!(l.list("import"), [_, stamp] if stamp != "unknown") {
         return Err("Licensee requires a current Gradle comparison. Run `tandoor import` again".into());
+    }
+    if about_libs && !matches!(l.list("import"), [_, stamp] if stamp != "unknown") {
+        return Err("AboutLibraries requires a current Gradle comparison. Run `tandoor import` again".into());
     }
     let effective_v = if v.is_empty() { "main" } else { v };
     if let [variant, stamp] = l.list("import") {
@@ -437,6 +448,7 @@ fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `tandoor import` to check them".into()); }
         else if comparison_stamp(p, l, &inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))?) != *stamp {
             if licensee { return Err("Gradle inputs for Licensee changed. Run `tandoor import` again".into()); }
+            if about_libs { return Err("Gradle inputs for AboutLibraries changed. Run `tandoor import` again".into()); }
             notes.push("Gradle build files have changed or source sets, generated assets or compiler plugin inputs differ since the comparison. Run `tandoor import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {

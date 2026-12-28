@@ -1087,6 +1087,112 @@ def licensee = { p, v ->
    artifacts: new groovy.json.JsonSlurper().parseText(json)]
 }
 
+// AboutLibraries 15.3.0. Run its own collector on the task Gradle would execute,
+// but write the index to a temporary file. Neither the task nor build/ is used.
+// Every early return leaves the plugin and its task wiring as named gaps.
+def aboutLibraries = { p, taskVariant ->
+  def plugin = p.plugins.findPlugin("com.mikepenz.aboutlibraries.plugin") ?:
+    p.plugins.findPlugin("com.mikepenz.aboutlibraries.plugin.android")
+  if (plugin == null || !(rawClass(plugin).name in ["com.mikepenz.aboutlibraries.plugin.AboutLibrariesPlugin",
+                                                    "com.mikepenz.aboutlibraries.plugin.AboutLibrariesPluginAndroid"])) return null
+  def sha = { bytes -> java.security.MessageDigest.getInstance("SHA-256").digest(bytes).encodeHex().toString() }
+  def jar = { type -> new File(type.protectionDomain.codeSource.location.toURI()) }
+  def source = jar(rawClass(plugin))
+  def hash = sha(source.bytes)
+  if (hash != "2269b1997e687ac020f4323d325863719ac20cb47a1bc0b1802788f1593dcbae") return null
+  def load = { name ->
+    def cls = rawClass(plugin).classLoader.loadClass("com.mikepenz.aboutlibraries.plugin." + name)
+    if (jar(cls) != source) throw new IllegalStateException()
+    cls
+  }
+  def variant = cap(taskVariant)
+  def task = p.tasks.findByName("prepareLibraryDefinitions${variant}")
+  if (task == null || rawClass(task) != load("AboutLibrariesTask") || task.variant.get() != taskVariant ||
+      !task.enabled || task.onlyIf.specs*.description != ["Task is enabled"] ||
+      task.actions*.class*.name != ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] ||
+      task.actions[0].displayName != "Execute action" ||
+      !task.taskDependencies.getDependencies(task).empty ||
+      !task.finalizedBy.getDependencies(task).empty) return null
+  // Metadata has a timestamp. The remote options read mutable GitHub repositories.
+  if (task.includeMetaData.get() || task.fetchRemoteLicense.get() || task.fetchRemoteFunding.get()) return null
+  def outDir = task.outputDirectory.get().asFile
+  if (outDir != p.layout.buildDirectory.dir("generated/aboutLibraries/${taskVariant}/res").get().asFile) return null
+  def resource = rel(outDir, task.outputFile.get().asFile)
+  if (!(resource ==~ /raw\/[a-z][a-z0-9_]*\.json/)) return null
+  // The resource tasks of the same variant must consume the index.
+  def consumers = ["merge${variant}Resources", "package${variant}Resources"].collect { p.tasks.findByName(it.toString()) }.findAll()
+  if (consumers.empty || !consumers.every { it.taskDependencies.getDependencies(it).contains(task) }) return null
+  // Custom definitions are inputs outside Gradle's build files. Record each
+  // one so that a later edit cannot leave an old index in the APK.
+  def config = null
+  if (task.configPath.present) {
+    def dir = task.configPath.get().asFile
+    def base = p.rootDir.toPath()
+    def path = dir.toPath().normalize()
+    if (!dir.directory || !path.startsWith(base) || path == base ||
+        path.toRealPath() != base.toRealPath().resolve(base.relativize(path))) return null
+    def files = [:] as TreeMap
+    // Files.walk does not follow links, even a cycle back to the root.
+    def regular = java.nio.file.Files.walk(path).withCloseable { stream ->
+      stream.allMatch { entry ->
+        if (java.nio.file.Files.isSymbolicLink(entry)) return false
+        def f = entry.toFile()
+        if (f.directory) return true
+        if (!f.file) return false
+        if (f.name != ".DS_Store") files[rel(p.rootDir, f)] = sha(f.bytes)
+        true
+      }
+    }
+    if (!regular) return null
+    config = [dir: rel(p.rootDir, dir), files: files]
+  }
+  // The plugin only warns about a POM it could not fetch, then leaves the
+  // library or its inherited license out. Require each POM and its parents.
+  def poms = task.'getPomFileMap$com_mikepenz_aboutlibraries_plugin_plugin'().get()
+  def known = task.'getConfigToCoordinates$com_mikepenz_aboutlibraries_plugin_plugin'().get().values().flatten()*.cacheKey() as Set
+  def readParent = load("BaseAboutLibrariesTask").getDeclaredMethod("readParent", File)
+  readParent.accessible = true
+  def parents = poms.values().collect { readParent.invoke(task, new File(it)) }.findAll()
+    .collect { "${it.first}:${it.second}:${it.third}".toString() }
+  if (!poms.keySet().containsAll(known + parents)) return null
+  def result = task.'createLibraryPostProcessor$com_mikepenz_aboutlibraries_plugin_plugin'().process()
+  // Even with both remote options off, the plugin downloads the text of SPDX
+  // licenses unless it is in offline mode, and ignores a failed download. Such
+  // an index would depend on the network at the time of this import.
+  def spdx = load("mapping.SpdxLicense").getField("Companion").get(null)
+  if (!task.offlineMode.get() && result.licenses.values().any { l ->
+        !l.content?.trim() && l.spdxId != null && spdx.'find$com_mikepenz_aboutlibraries_plugin_plugin'(l.spdxId) != null }) return null
+  // Same policy as AboutLibrariesTask.action. Only FAIL can stop the build.
+  if (task.strictMode.get().name() == "FAIL") {
+    def low = { it?.toLowerCase(Locale.ENGLISH) }
+    def allowed = task.allowedLicenses.get().collect(low) as Set
+    if (allowed.empty) return null
+    def byLicense = task.allowedLicensesMap.get().collectEntries { k, ids -> [low(k), ids] }
+    def refused = result.licenses.values().any { l ->
+      def id = low(l.spdxId != null ? l.spdxId : l.hash), name = low(l.name)
+      if (id in allowed || name in allowed || l.url && low(l.url) in allowed) return false
+      def ids = byLicense[id] != null ? byLicense[id] : byLicense[name]
+      ids == null || result.libraries.any { lib ->
+        (l.hash in lib.licenses || l.internalHash in lib.licenses) &&
+          !(lib.uniqueId in ids || lib.groupId in ids || lib.artifactId in ids)
+      }
+    }
+    if (refused || task.requireLicense.get() && result.libraries.any { it.licenses.empty }) return null
+  }
+  def pretty = task.prettyPrint.get()
+  def file = File.createTempFile("tandoor-aboutlibraries-", ".json")
+  def bytes
+  try {
+    load("model.ResultContainerKt").writeToDisk(result, file, false, task.excludeFields.get(), pretty)
+    bytes = file.bytes
+  } finally {
+    file.delete()
+  }
+  def parsed = new groovy.json.JsonSlurper().parse(bytes, "UTF-8")
+  [plugin: hash, taskVariant: taskVariant, resource: resource, prettyPrint: pretty, sha256: sha(bytes),
+   consumers: consumers*.path, config: config, libraries: parsed.libraries, licenses: parsed.licenses]
+}
+
 // Compose 1.12.0/1.13.0 can derive a package, skip generation, or read resources
 // from providers. Only model a fixed commonMain input (or disabled generation
 // with no resource directories) and the standard tasks.
@@ -1630,6 +1736,11 @@ def describe = { p ->
     ].findAll { it.value != null && !(it.value instanceof Collection && it.value.isEmpty()) }
     if (kOpts) m.kmp.kotlinOptions = kOpts
     if (!attempt { composeResources(p, m.kmp); true }) gaps << "unverified Compose Multiplatform resources"
+    if (targets.containsKey("android") && targets.android.androidResources == true) {
+      def aboutVar = legacy ? m.variant : "androidMain"
+      def about = attempt { aboutLibraries(p, aboutVar) }
+      if (about) m.aboutLibraries = about
+    }
     if (!targets) throw new GradleException("No supported KMP target in " + p.path + ": " + gaps.join(", "))
     return m
   }
@@ -1896,6 +2007,10 @@ def describe = { p ->
         attempt { googleServicesRelease(p, m) } == true) m.verifiedGoogleServicesRelease = true
     def data = attempt { licensee(p, v) }
     if (data) m.licensee = data
+  }
+  if (m.kind in ["androidApplication", "androidLibrary"]) {
+    def about = attempt { aboutLibraries(p, v) }
+    if (about) m.aboutLibraries = about
   }
   m.tasks = tasksOf(p, v)
   kaptModel(p, m, a ? v : "", m.testCompile != null)

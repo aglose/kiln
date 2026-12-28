@@ -375,6 +375,14 @@ For Licensee 1.14.1, `tandoor import` can write `licenseeAsset "app/cash/license
 
 Licensee resolves and validates the POM metadata during import. This includes modules without a runtime file and respects the project's exclusions. Tandoor keeps the normalized records in `tandoor.lock` with the runtime graph fingerprint and report checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. Import runs neither Gradle task. A new variant, changed Gradle inputs or a lock refresh requires another import. Tandoor does not run license policy checks independently.
 
+### AboutLibraries resources
+
+For AboutLibraries 15.3.0, `tandoor import` can write `aboutLibrariesResource "raw/aboutlibraries.json"` on an Android application, an Android library, or the `android` block of a KMP library. It checks the plugin JAR, the task's type, actions, conditions and dependencies, the destination, and that the selected variant's resource tasks consume it. The plugin's own collector then builds the index in memory. Import does not run the Gradle task or read its output folder.
+
+`tandoor.lock` keeps each library and license record with the class path fingerprint and the index checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. The `collect.configPath` folder must be inside the project and contain no symbolic links. Its files are recorded by checksum, so adding, removing or editing a definition requires another import. So does a new variant, a changed Gradle input or a lock refresh.
+
+Unless `offlineMode` is on, the plugin downloads SPDX license texts from the network, and it ignores a failed download. Tandoor pins the texts that import received and refuses an index with a missing one. A later Gradle build can receive a text that has changed since. Import also refuses an index if a POM or parent POM is missing. `includeMetaData`, `fetchRemoteLicense`, `fetchRemoteFunding`, a custom output outside `res/raw`, and an index that `StrictMode.FAIL` rejects remain gaps.
+
 ### ABI split versions
 
 With `versionCode 100`, the following configuration gives the universal APK code 100, the arm64 APK code 102 and the x86_64 APK code 104.

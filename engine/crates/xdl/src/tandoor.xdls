@@ -501,6 +501,8 @@ trait Android with ComposeHost {
   resValues: [String: Text]?
   /// Deterministic files or folders copied into `assets/` before packaging, by name.
   generatedAssets: [String: AssetCopy]?
+  /// Generate this raw Android resource (such as `"raw/aboutlibraries.json"`) from validated AboutLibraries metadata in tandoor.lock.
+  aboutLibrariesResource: String?
   /// What stands in the manifest for `${name}`.
   manifestPlaceholders: [String: Text]?
   /// Versions of the app that differ in content, by name. Modules must agree on the names in a dimension.
