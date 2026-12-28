@@ -722,57 +722,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tandoor"
-version = "0.0.1"
-dependencies = [
- "blake3",
- "tandoor-android",
- "tandoor-resolve",
- "tandoor-xdl",
- "roxmltree 0.21.3",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "ureq",
- "wasmi",
-]
-
-[[package]]
-name = "tandoor-android"
-version = "0.0.1"
-dependencies = [
- "crc32fast",
- "flate2",
- "libdeflater",
- "p12-keystore",
- "roxmltree 0.21.3",
- "rsa",
- "serde",
- "serde_json",
- "sha1",
- "sha2 0.11.3",
-]
-
-[[package]]
-name = "tandoor-resolve"
-version = "0.0.1"
-dependencies = [
- "roxmltree 0.20.0",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "ureq",
-]
-
-[[package]]
-name = "tandoor-xdl"
-version = "0.0.1"
-dependencies = [
- "serde_json",
- "sha2 0.10.9",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1468,6 +1417,57 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "tandoor"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "roxmltree 0.21.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tandoor-android",
+ "tandoor-resolve",
+ "tandoor-xdl",
+ "ureq",
+ "wasmi",
+]
+
+[[package]]
+name = "tandoor-android"
+version = "0.0.1"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "libdeflater",
+ "p12-keystore",
+ "roxmltree 0.21.3",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "tandoor-resolve"
+version = "0.0.1"
+dependencies = [
+ "roxmltree 0.20.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ureq",
+]
+
+[[package]]
+name = "tandoor-xdl"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
