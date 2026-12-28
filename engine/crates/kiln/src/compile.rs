@@ -915,7 +915,7 @@ impl Engine {
         // LOOKUP_TRACKER under IC, so keep IC on for them (restored modules
         // still skip library snapshots entirely).
         let has_ic = old.is_some() && at.join("ic").is_dir();
-        let can_seed = self.cache_enabled() && !kmp && !emit && src.len() >= 100;
+        let can_seed = self.cache_enabled() && !kmp && !emit && src.len() >= 100 && seed_compatible(&q);
         let non_ic_lookups = kotlin_at_least(&self.p.kotlin_version, 2, 5);
         let incremental = if non_ic_lookups {
             (stays || has_ic || can_seed) && (source_ic || !kmp)
@@ -1337,6 +1337,23 @@ fn common_kotlin_files_keep_source_root_order_even_with_overlapping_roots() {
     assert_eq!(common_sources(&files[range]), Some(format!("-Xcommon-sources={0}/res/Z.kt,{0}/common/A.kt,{0}/common/inner/C.kt", dir.display())));
     assert_eq!(common_sources(&[dir.join("common/B.java")]), None);
     remove(&dir).unwrap();
+}
+
+// A fresh workspace must not mix plugin-generated classes from a seed
+// with a partial compile. The Compose + Metro Android comparison produced
+// different bytes for an edited activity's inner class. Keep exact action
+// hits eligible, and check the actual request so built-in plugins count too.
+fn seed_compatible(request: &Msg) -> bool {
+    request.get("plugin").is_none() && request.get("plugin-option").is_none()
+}
+
+#[test]
+fn kotlin_seeds_require_a_plugin_free_request() {
+    let plain = Msg::step("kotlin").with("compiler", "compiler.jar").with("arg", "-progressive");
+    assert!(seed_compatible(&plain));
+    assert!(!seed_compatible(&plain.clone().with("plugin", "compose.jar")));
+    assert!(!seed_compatible(&plain.clone().with("plugin-option", "example:key=value")));
+    assert!(!seed_compatible(&plain.with("plugin", "compose.jar").with("plugin", "metro.jar")));
 }
 
 /// Whether a Kotlin version string is at least `major.minor`.
