@@ -31,7 +31,7 @@ runs:
           debug-lint) set -- --lint ;;
           device)
             driver=tests/homesafe_device.py
-            set -- --apksim-image ghcr.io/aglose/apksim:0.95.0 --verify-app-apk
+            set -- --apksim-image ghcr.io/aglose/apksim:0.104.0 --verify-app-apk
             ;;
           release-import) set -- --variant release --import-only ;;
           *) echo 'Unknown Android gate'; exit 1 ;;

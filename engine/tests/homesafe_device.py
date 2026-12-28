@@ -1138,7 +1138,7 @@ def parse_args(argv=None):
     runner_group.add_argument("--instrument-script", type=Path,
                               help="Path to headless apksim scripts/instrument.py on macOS")
     runner_group.add_argument("--apksim-image",
-                              help="Pinned headless apksim Linux Docker image (e.g. ghcr.io/aglose/apksim:0.95.0)")
+                              help="Pinned headless apksim Linux Docker image (e.g. ghcr.io/aglose/apksim:0.104.0)")
 
     parser.add_argument("--apksim-bin", type=Path,
                         help="Optional apksim launcher binary for --instrument-script (verified headless)")

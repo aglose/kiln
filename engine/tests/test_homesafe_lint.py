@@ -38,6 +38,11 @@ class LintParity(unittest.TestCase):
 
             check()
             xml = kiln.read_text()
+            kiln.write_text(xml.replace("2 warnings", "1 warning").replace("Check ", "Private "))
+            with self.assertRaisesRegex(RuntimeError, r"only_gradle=2 \(active=1 baseline_errors=0 baseline_warnings=1 baseline_hints=0\)") as failure:
+                check()
+            self.assertNotIn("Private", str(failure.exception))
+            self.assertNotIn(str(app), str(failure.exception))
             for old, new in (("2 warnings", "1 warning"), ("Rule", "Other"), ("lib/", "other/"),
                              ('column="2"', 'column="3"'), ("Check ", "Different "), ("Warning", "Invalid"),
                              ('line="5"', 'line="6"'), ("Warning", "Error"), ("LintBaseline", "Other")):

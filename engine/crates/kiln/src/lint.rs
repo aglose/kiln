@@ -6,6 +6,21 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBu
 
 const REGISTRY: &str = "META-INF/services/com.android.tools.lint.client.api.IssueRegistry";
 
+// A runtime-only AAR can publish consumer checks (e.g. AppCompat).
+// Keep compile-only checks and avoid loading two versions of the same
+// artifact. Local paths and project names are not Maven coordinates.
+fn lint_artifacts<'a>(compile: &'a [String], runtime: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
+    fn key(n: &str) -> (&str, &str) {
+        let (coord, classifier) = n.split_once('#').unwrap_or((n, ""));
+        let id = coord.rsplit_once(':').map(|(id, _)| id)
+            .filter(|id| !id.starts_with([':', '.']) && id.matches(':').count() == 1)
+            .unwrap_or(coord);
+        (id, classifier)
+    }
+    let mut seen: BTreeSet<_> = compile.iter().map(|n| key(n)).collect();
+    compile.iter().chain(runtime.filter(|&n| !n.starts_with(':') && seen.insert(key(n)))).collect()
+}
+
 fn same_registry(left: &Path, right: &Path) -> Res<bool> {
     let read = |p: &Path| android(Archive::open(p).and_then(|jar| jar.read_name(REGISTRY)));
     let Some(service) = read(left)? else { return Ok(false); };
@@ -209,7 +224,11 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     for n in projects { roots.push(e.module(n)?); }
     crate::solve::fetch(&e.p, &e.lock, test_libraries.into_iter(), &e.store, offline)?;
     e.fetch(&roots, offline)?;
-    crate::solve::fetch(&e.p, &e.lock, targets.iter().flat_map(|m| e.libs("lint", m).iter().map(String::as_str)), &e.store, offline)?;
+    let lint_inputs = targets.iter().flat_map(|m| {
+        let artifacts = e.lint_inputs(m);
+        e.libs("lint", m).iter().chain(artifacts.into_iter().filter(|n| !n.starts_with([':', '.']))).map(String::as_str)
+    });
+    crate::solve::fetch(&e.p, &e.lock, lint_inputs, &e.store, offline)?;
     roots.extend(&features);
     roots.extend(used);
     e.prepare_lint(app, &roots)?;
@@ -221,7 +240,7 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     if app.kind == ModuleKind::AndroidApplication && app.lint.check_dependencies {
         let rules = |m: &Module, checks: &BTreeSet<PathBuf>| {
             let mut by_artifact = BTreeMap::new();
-            for n in e.libs("compile", m) {
+            for n in e.lint_inputs(m) {
                 let Some((id, _)) = n.rsplit_once(':') else { continue; };
                 if id.starts_with(':') || id.starts_with("./") || id.matches(':').count() != 1 { continue; }
                 let file = e.dir.join("lint-checks").join(format!("{}.jar", e.sum(n)));
@@ -320,6 +339,34 @@ fn lint_manifest(manifest: &Path, namespace: &str) -> Res<PathBuf> {
     let file = manifest.with_file_name("lint-manifest").join("AndroidManifest.xml");
     files::put(&file, text.as_bytes())?;
     Ok(file)
+}
+
+// Isolated library reports still need an application root for target-SDK
+// severity and application-only detectors. Keep the app's own components,
+// resources and backup policy out of the library's report.
+fn consumer_manifest(text: &str) -> Res<String> {
+    const ANDROID: &str = "http://schemas.android.com/apk/res/android";
+    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    let package = escape(root.attribute("package").ok_or("missing app package")?);
+    let mut out = format!(r#"<manifest xmlns:android="{ANDROID}" package="{package}">"#);
+    for node in root.children().filter(|n| n.is_element()) {
+        if node.has_tag_name("uses-sdk") {
+            out.push_str("<uses-sdk");
+            for key in ["minSdkVersion", "targetSdkVersion", "maxSdkVersion"] {
+                if let Some(value) = node.attribute((ANDROID, key)) {
+                    write!(out, r#" android:{key}="{}""#, escape(value)).unwrap();
+                }
+            }
+            out.push_str("/>");
+        } else if node.has_tag_name("uses-permission") && node.attributes().len() == 1 {
+            if let Some(name) = node.attribute((ANDROID, "name")).filter(|v| !v.is_empty() && !v.contains('$')) {
+                write!(out, r#"<uses-permission android:name="{}"/>"#, escape(name)).unwrap();
+            }
+        }
+    }
+    out.push_str("</manifest>");
+    Ok(out)
 }
 
 // An isolated library otherwise sees only its own manifest. Include the
@@ -479,6 +526,14 @@ fn versioned(manifest: &str) -> bool {
 }
 
 impl Engine {
+    fn lint_inputs(&self, m: &Module) -> Vec<&String> {
+        let runtime = self.libs("runtime", m).iter().filter(|n| {
+            if n.starts_with("./") { return n.ends_with(".aar"); }
+            self.lock.libraries.get(*n).is_some_and(|entries| entries.iter().any(|e| e.file.ends_with(".aar")))
+        });
+        lint_artifacts(self.libs("compile", m), runtime)
+    }
+
     // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
     fn prepare_lint(&self, app: &Module, roots: &[&Module]) -> Res {
         let all = self.needed(roots)?;
@@ -530,7 +585,7 @@ impl Engine {
         for n in self.libs("lint", m) { jars.extend(self.lock.files(n, &self.store)?); }
         // An AAR can carry rules only for consumers. Extract these separately so existing
         // cached library directories stay usable. Never add lint.jar to the app's class path.
-        for n in self.libs("compile", m) {
+        for n in self.lint_inputs(m) {
             if n.starts_with(':') {
                 if let Some(p) = &self.module(n)?.lint.publish { jars.insert(self.lint_jar(p)?); }
                 continue;
@@ -657,14 +712,32 @@ impl Engine {
         let out = at.join(if vital { "lint-vital" } else { "lint" });
         let model = out.join("project.xml");
         let path = |p: &Path| escape(&p.to_string_lossy());
-        let xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n{modules}</project>\n", path(&self.p.root), path(sdk));
+        let root = self.module(&self.app)?;
+        let mut consumer = String::new();
+        // SDK lint applies a root lint.xml to every module. Keep a library
+        // isolated when either side has its own file-based policy.
+        // SDK 24.0 recurses in ConfigurationHierarchy when a separate
+        // library has an intermediate directory below the project root.
+        // Such modules retain the standalone permission projection.
+        if matches!(report, Report::Module) && root.lint.check_dependencies
+            && Path::new(&m.dir).components().count() == 1 && Path::new(&root.dir).components().count() == 1
+            && !self.p.root.join(&root.dir).join("lint.xml").is_file() && !dir.join("lint.xml").is_file()
+            && root.kind == ModuleKind::AndroidApplication && m.kind == ModuleKind::AndroidLibrary && !m.is_feature() {
+            let manifest = self.at(&root.path).join("AndroidManifest.xml");
+            let projected = consumer_manifest(&fs::read_to_string(&manifest).map_err(err(&manifest))?)?;
+            let file = out.join("consumer.xml");
+            files::put(&file, projected.as_bytes())?;
+            let sdk = root.android.as_ref().unwrap().compile_sdk;
+            writeln!(consumer, r#"<module name="{}" dir="{}" android="true" library="false" compile-sdk-version="{sdk}"><merged-manifest file="{}"/><dep module="{}"/></module>"#,
+                escape(&root.path), path(&self.p.root.join(&root.dir)), path(&file), escape(&m.path)).unwrap();
+        }
+        let xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n{consumer}{modules}</project>\n", path(&self.p.root), path(sdk));
         files::put(&model, xml.as_bytes())?;
         let mut cmd = Command::new(tool);
         cmd.current_dir(&dir).env("JAVA_HOME", &self.java).args(["--quiet", "--text", "stdout", "--sdk-home"]).arg(sdk).arg("--project").arg(&model);
         let l = &m.lint;
         // Lint otherwise prints library paths relative to each possibly
         // different module, making an aggregate report ambiguous.
-        let root = self.module(&self.app)?;
         let root_lint = &root.lint;
         let aggregate_xml = !matches!(report, Report::Test) && root_lint.check_dependencies && root_lint.xml_report;
         if matches!(report, Report::Combined) || aggregate_xml { cmd.arg("--fullpath"); }
@@ -708,6 +781,14 @@ mod tests {
     use super::versioned;
 
     #[test]
+    fn runtime_aar_checks_supplement_compile_checks_without_reloading_versions() {
+        let compile = [":lib", "a:b:1", "./other.aar", "a:compile:1"].map(String::from);
+        let runtime = [":runtime", "a:b:2", "./other.aar", "a:runtime:1", "./custom.aar"].map(String::from);
+        let inputs = super::lint_artifacts(&compile, runtime.iter());
+        assert_eq!(inputs, vec![&compile[0], &compile[1], &compile[2], &compile[3], &runtime[3], &runtime[4]]);
+    }
+
+    #[test]
     fn aggregate_lint_requires_matching_registry_services() {
         let dir = std::env::temp_dir().join(crate::files::unique());
         let jar = |name: &str, key: &str, value: &[u8]| {
@@ -734,6 +815,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
         assert_eq!(super::lint_manifest(&file, "demo.debug").unwrap(), file);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lint_consumer_keeps_sdk_and_permissions_without_replaying_app_findings() {
+        let xml = super::consumer_manifest(r#"<manifest package="a.b" xmlns:a="http://schemas.android.com/apk/res/android">
+            <uses-sdk a:minSdkVersion="23" a:targetSdkVersion="36"/>
+            <uses-permission a:name="granted"/>
+            <uses-permission a:name="limited" a:maxSdkVersion="28"/>
+            <application a:allowBackup="true"/>
+        </manifest>"#).unwrap();
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        assert_eq!(doc.root_element().attribute("package"), Some("a.b"));
+        assert!(xml.contains("targetSdkVersion=\"36\""));
+        assert!(xml.contains("granted"));
+        assert!(!xml.contains("limited") && !xml.contains("application"));
     }
 
     #[test]

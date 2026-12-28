@@ -358,7 +358,34 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
         || d.starts_with(generated.join("res/localeConfig")) && m.android.as_ref().is_some_and(|a| a.packaging.generate_locale_config)
 }
 
-/// `user_home` is the Java `user.home` that Gradle reported. It may differ from `$HOME`.
+// The resolved test graph can still contain an older transitive copy after a
+// direct request disappears from an existing XDL file. Compare declarations
+// in the device source set, not the resolved class path or inherited sets.
+fn kmp_device_dependencies(set: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
+    use kiln_xdl::project::{Bucket, Scope};
+    for (name, bucket) in [("api", Bucket::Api), ("implementation", Bucket::Implementation),
+                          ("compileOnly", Bucket::CompileOnly), ("runtimeOnly", Bucket::RuntimeOnly)] {
+        let Some(declared) = set.get(name) else { continue };
+        let matches = declared.as_array().is_some_and(|deps| deps.iter().all(|dep| {
+            let mut ours = m.dependencies.iter().filter(|d| d.scope == Scope::Device && d.bucket == bucket
+                && d.source_set.as_deref() == Some("androidDeviceTest") && d.test_fixtures == (dep["testFixtures"] == true));
+            if let Some(files) = dep["files"].as_array() {
+                return files.iter().all(|f| f.as_str().is_some_and(|path| {
+                    let relative = Path::new(path).strip_prefix(root).unwrap_or(Path::new(path));
+                    ours.clone().any(|d| matches!(&d.on, On::File(file) if Path::new(file) == relative))
+                }));
+            }
+            ours.any(|d| match &d.on {
+                On::Module(path) => dep["module"].as_str() == Some(p.module(path).map_or(path.as_str(), Module::project_path)),
+                On::Library(lib) | On::Platform(lib) => dep["lib"] == lib.to_string()
+                    && (dep["bom"] == true) == matches!(&d.on, On::Platform(_)),
+                On::File(_) => false,
+            })
+        }));
+        if !matches { out.push(format!("KMP androidDeviceTest {name} dependency missing or different in XDL")); }
+    }
+}
+
 fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     let model = &x["kmp"];
     let parents = match kiln_xdl::convert::kmp_parents(model) {
@@ -378,6 +405,7 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
         sets.extend(k.sets(false));
         sets.extend(k.sets(true));
         if k.device_test {
+            kmp_device_dependencies(&model["sourceSets"]["androidDeviceTest"], module, p, root, out);
             match kiln_xdl::project::Kmp::resolve_device(&parents) {
                 Ok(graph) if Some(&graph) == k.device_hierarchy.as_ref() => sets.extend(graph.sets),
                 _ => out.push("KMP Android device test source set hierarchy differs".into()),
@@ -1198,6 +1226,34 @@ fn holds_files(d: &Path) -> bool { !crate::files::list(d, &|_| true).is_empty() 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn kmp_device_test_needs_the_direct_request_in_the_right_set_and_bucket() {
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        files::write(&dir.join("kiln.xdl"), br#"project {
+            name "demo"
+            tools { kotlin "2.4.21", androidPlugin "9.6.0-alpha08" }
+        }"#).unwrap();
+        files::write(&dir.join("core/kiln.xdl"), br#"kmpLibrary {
+            android { namespace "a.core", compileSdk 37, minSdk 33, hostTest true, deviceTest true }
+            commonTest { implementation ["a:inherited:1"] }
+            androidHostTest { implementation ["a:host:1"] }
+            androidDeviceTest { implementation ["a:device:2"] }
+        }"#).unwrap();
+        let p = kiln_xdl::load(&dir, &[]).unwrap();
+        let check = |set: Value| {
+            let mut gaps = vec![];
+            kmp_device_dependencies(&set, p.module(":core").unwrap(), &p, dir.to_str().unwrap(), &mut gaps);
+            gaps
+        };
+        assert!(check(serde_json::json!({"implementation":[{"lib":"a:device:2"}]})).is_empty());
+        for lib in ["a:new:1", "a:device:3", "a:inherited:1", "a:host:1"] {
+            let gaps = check(serde_json::json!({"implementation":[{"lib":"a:device:2"},{"lib":lib}]}));
+            assert_eq!(gaps, ["KMP androidDeviceTest implementation dependency missing or different in XDL"]);
+        }
+        assert!(!check(serde_json::json!({"runtimeOnly":[{"lib":"a:device:2"}]})).is_empty());
+        assert!(!check(serde_json::json!({"implementation":[{"lib":"a:device:2","bom":true}]})).is_empty());
+        files::remove(&dir).unwrap();
+    }
     #[test]
     fn element_requires_reviewed_common_and_matching_module() {
         let library = "Io_element_androidComposeLibraryPlugin";
