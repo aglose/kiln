@@ -128,7 +128,9 @@ def kiln_build(app, project, offline, clean):
     steps = report["steps"]
     restored = sum(s["why"] == "restored from the action cache" for s in steps)
     slowest = sorted(steps, key=lambda s: s["seconds"], reverse=True)[:5]
-    return apk, dict(restored=restored, slowest=[(s["step"], s["seconds"]) for s in slowest])
+    return apk, dict(restored=restored,
+                     app_ksp=[(s["why"], s["seconds"]) for s in steps if s["step"] == ":app ksp"],
+                     slowest=[(s["step"], s["seconds"]) for s in slowest])
 
 
 def verify(apk, app, marker):
@@ -169,6 +171,28 @@ def run(app, template, tool, project, phase, marker):
     print(json.dumps(row), flush=True)
     shutil.rmtree(project)
     return row
+
+
+def check_hilt_invalidation(template, project):
+    """Untimed negative control after the paired Now in Android jobs."""
+    app = APPS["nowinandroid"]
+    digests = []
+    for clean in (False, True):
+        shutil.copytree(template, project, symlinks=True)
+        with (project / app.activity).open("a") as source:
+            source.write("\nclass KilnInjectionProbe @javax.inject.Inject constructor()\n")
+        apk, stats = kiln_build(app, project, offline=True, clean=clean)
+        verify(apk, app, "")
+        steps = stats["app_ksp"]
+        if len(steps) != 1 or "restored" in steps[0][0]:
+            raise ValueError(f"Expected KSP to run after adding an injected class: {steps}")
+        if not any((project / ".kiln").rglob("KilnInjectionProbe_Factory.java")):
+            raise ValueError("Missing generated Dagger factory")
+        digests.append(sha(apk))
+        shutil.rmtree(project)
+    if digests[0] != digests[1]:
+        raise ValueError("Injected declaration differs from independent clean build")
+    print("Verified Hilt invalidation and clean APK", digests[0], flush=True)
 
 
 def manifest_elements(text):
@@ -280,6 +304,8 @@ def benchmark(name, source, work, output):
             clean = build("kiln", "clean", marker)
             if clean["restored"] or clean["sha256"] != results["kiln"]["sha256"]:
                 raise ValueError(f"Failed independent clean build comparison for {marker}")
+    if name == "nowinandroid":
+        check_hilt_invalidation(templates["kiln"], project)
     report.update(summarize(report["runs"]))
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"CI_RESULT {name}", json.dumps(summarize(report["runs"])), flush=True)

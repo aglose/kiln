@@ -82,7 +82,15 @@ python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant playDebug
 python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant internalDebug
 ```
 
-The [fixture](tests/duckduckgo_build.py) selects the public fallback fonts and runs the original config patch task with fixed inputs. Play uses none. Internal uses two synthetic JSON files in a specified order. The fixture checks the generator script digest and output bytes before moving the files into the standard assets directory and removing that generator from the clone. The internal build supplies the ordered file names via a temporary `CONFIG_PATCHES` local property. Repeat the migration for different inputs. This recipe only covers the pinned revision.
+The [fixture](tests/duckduckgo_build.py) selects the public fallback fonts and runs the original config patch task with fixed inputs. Play uses none. Internal uses two synthetic JSON files in a specified order. The fixture verifies the generator script digest and output bytes before replacing its imperative action with a declarative copy in the clone.
+
+To keep a migrated checkout, choose a new destination outside the pinned source checkout. Supply `--patch` once per JSON file in the desired order for internal debug. Omitting it selects no patches. The clone contains the patch bytes under `privacy-config/privacy-config-internal/config-patches` and stores the selected names in `local.properties`. Use public inputs appropriate for packaging in the APK. Repeat the migration to change the selection.
+
+```sh
+python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant internalDebug \
+  --migrate-to /tmp/ddg-imported --patch first.json --patch second.json
+(cd /tmp/ddg-imported && KILN_STRICT_IMPORT=1 kiln build :app --variant internalDebug --locked)
+```
 
 Each fresh import must match Gradle’s ordered app class paths with no accepted gaps. The locked build must produce a signed, aligned APK with four native architectures and the expected assets. A second locked build runs offline and must preserve the checksum with zero executed steps. The internal build must preserve the config patch order in Gradle’s and Kiln’s generated `BuildConfig`. Editing and reverting one patch must run only packaging and restore the original APK checksum.
 
@@ -115,7 +123,7 @@ The [Element X job](../.github/workflows/engine-element.yml) runs weekly, on man
 ```sh
 git clone https://github.com/element-hq/element-x-android.git element-x
 git -C element-x checkout --detach 608f229d28723c9d22af28c4be198c80e0c5e534
-python3 engine/tests/element_x.py element-x
+python3 engine/tests/element_x.py element-x --reference-apks
 ```
 
-The check verifies the SDK archive checksum and compares app and unit test class paths. The unit test runtime comparison checks membership because the order still differs. The app must remain blocked while the known import differences remain.
+The reference run asks Gradle to build the universal and four ABI-specific APKs. It checks signatures, alignment, package IDs, native architectures, version codes and the packaged Licensee report against the import model. It also inspects Paparazzi task dependencies even where screenshot tests are excluded. The check verifies the SDK archive checksum and compares app and unit test class paths. The unit test runtime comparison checks membership because the order still differs. The app must remain blocked while the known import differences remain.

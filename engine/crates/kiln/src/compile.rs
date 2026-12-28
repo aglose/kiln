@@ -516,28 +516,41 @@ impl Engine {
             known = valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::known);
         } else if self.recall(&step, exact_action.as_ref(), &at, dirs)?.is_some() {
             cached = true;
-            known = external_only;
+            // An exact hit does not establish which KSP providers ran.
+            known = false;
         } else {
             decl_action = build_decl_action();
             if self.recall(&step, decl_action.as_ref(), &at, dirs)?.is_some() {
                 cached = true;
-                known = true;
+                // The declaration action includes every classpath input. It
+                // does not prove that future dependency changes are harmless.
+                known = false;
             } else {
                 if let Some((_, to)) = &schemas { fs::create_dir_all(to).map_err(err(to))?; }
                 let answer = self.call(q)?;
                 fs::create_dir_all(&out).map_err(err(&out))?;
-                known = external_only
-                    && ksp::known(&answer.msg.list("provider").collect::<Vec<_>>());
-                notes = Some(answer.notes);
+                let providers = answer.msg.list("provider").collect::<Vec<_>>();
+                known = external_only && ksp::known(&providers);
+                let processor_sum = |id: &str| {
+                    if !self.libs("processors", m).iter().any(|n| n == id) { return ""; }
+                    match self.lock.libraries.get(id).map(|files| files.as_slice()) {
+                        Some([file]) => file.sum.as_str(),
+                        _ => "",
+                    }
+                };
+                let hilt = external_only && m.features.hilt.is_some() && ksp::hilt_declarations(
+                    &providers, processor_sum("com.google.dagger:hilt-compiler:2.59"),
+                    processor_sum("com.google.dagger:dagger-compiler:2.59"));
+                notes = Some((answer.notes, known || hilt));
             }
         }
         // Room's schemas are part of the project: people commit them.
         if let Some((from, to)) = &schemas { for f in json(to) { let t = from.join(below(&f, to)); if put(&t, &fs::read(&f).map_err(err(&f))?)? { self.hashes.mine(&t); r.files.insert(s(&t), self.content(&t)?); } } }
-        if let Some(notes) = notes {
+        if let Some((notes, cache_declarations)) = notes {
             let note_texts: Vec<String> = notes.into_iter().map(|n| n.text).collect();
             let ksp_inputs = || r.files.keys().map(Path::new).chain(c.jars.iter().map(PathBuf::as_path));
             self.keep(&step, exact_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts.clone());
-            if known {
+            if cache_declarations {
                 self.keep(&step, decl_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts);
             }
         }
@@ -993,9 +1006,9 @@ impl Engine {
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
         // `kotlin_action` only reads `plugin`, `arg`, and `plugin-option` from `q`.
-        let action = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r)? } else { None };
-        let seed_key = (can_seed && incremental).then(|| {
-            hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), self.tool_sum("kotlin"), s(&self.java)])
+        let (action, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r)? } else { (None, String::new()) };
+        let seed_key = (can_seed && incremental && action.is_some()).then(|| {
+            hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), config])
         });
         fs::create_dir_all(&at).map_err(err(&at))?;
         fs::write(&busy, b"").map_err(err(&busy))?;
@@ -1007,7 +1020,7 @@ impl Engine {
         }
         if hit.is_none() && old.is_none() {
             if let Some(sk) = &seed_key {
-                if let Some((seed_dir, seed)) = self.peek_seed("kotlin", sk) {
+                if let Some((seed_dir, seed, tree)) = self.peek_seed("kotlin", sk) {
                     if seed.key == r.key && seed.saw == r.saw && seed.compiled == r.compiled && seed.files != r.files
                         && seed_dir.join("ic").is_dir() && seed_dir.join("kotlin").is_dir()
                     {
@@ -1016,7 +1029,7 @@ impl Engine {
                         let total_changed = seed_mod.len() + seed_rem.len();
                         if total_changed > 0 && total_changed * 4 <= r.files.len()
                             && !ksp::may_delegate(&at.join("ksp"), &seed, &r, &c.jars)?
-                            && self.restore_seed(&seed_dir, &at, &["kotlin", "names", "ic"]).is_ok()
+                            && self.restore_seed(&seed_dir, &at, &["kotlin", "names", "ic"], &tree)
                         {
                             modified = seed_mod;
                             removed = seed_rem;
@@ -1120,22 +1133,23 @@ impl Engine {
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
-    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec) -> Res<Option<crate::cache::Action>> {
+    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec) -> Res<(Option<crate::cache::Action>, String)> {
         let reports = q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
         let custom_plugins = m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some());
-        if reports || custom_plugins || !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok(None); }
+        if reports || custom_plugins || !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, String::new())); }
         let mut stability = vec![];
         for f in m.features.compose.iter().flat_map(|c| &c.stability_files) { stability.push(self.content(&self.p.root.join(f))?); }
-        let Some(mut k) = self.jvm_action("kotlin") else { return Ok(None) };
+        let Some(mut k) = self.jvm_action("kotlin") else { return Ok((None, String::new())) };
         k.add("tools", ["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| self.tool_sum(t)));
         // The place of a plugin says nothing, and the checksums above stand for its content.
         k.add("plugins", q.list("plugin").map(|p| p.rsplit('/').next().unwrap()));
         k.add("stability", stability);
         for part in ["arg", "plugin-option"] {
-            let Some(l) = q.list(part).map(|a| self.portable(a)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+            let Some(l) = q.list(part).map(|a| self.portable(a)).collect::<Option<Vec<_>>>() else { return Ok((None, String::new())) };
             k.add(part, l);
         }
-        Ok(self.sources_and_libraries(k, c, src, r, |v| v.snap.rsplit('/').next().unwrap().into()))
+        let config = k.clone().done().key;
+        Ok((self.sources_and_libraries(k, c, src, r, |v| v.snap.rsplit('/').next().unwrap().into()), config))
     }
     fn javac_action(&self, args: &[String], c: &Path_, src: &[PathBuf], r: &Rec) -> Option<crate::cache::Action> {
         let mut k = self.jvm_action("javac")?;

@@ -28,7 +28,9 @@ No absolute path is part of a key or of a stored result. A path that lies in non
 | Dex / R dex | The dex files of a module (per class and joined) and `dex-R` | Incremental dexing |
 | [Declared generators](STEPS.md) | Their declared outputs | Steps without `cache true`, APK checks |
 
-Kapt, R8 and packaging run every time they are needed. Converted external libraries and `R.jar` snapshots have their own folders in the store; large modules also keep a local incremental seed under `$KILN_STORE/seeds` when the cache is enabled so a small edit on a fresh checkout can run incremental Kotlin compilation and per-class dexing. This cache neither evicts nor uploads store-only artifacts.
+Kapt, R8 and packaging run every time they are needed. Converted external libraries and `R.jar` snapshots have their own folders in the store; large modules also keep a local incremental seed under `$KILN_STORE/seeds` when the cache is enabled so a small edit on a fresh checkout can run incremental Kotlin compilation and per-class dexing. Seed restoration verifies the record checksum, file paths, contents and empty directories. Missing files, symlinks and damaged records force a full build. Active custom Kotlin compiler plugins and compiler reports disable Kotlin seeding. This cache neither evicts nor uploads store-only artifacts.
+
+KSP exact hits alone provide no evidence that a processor ignores method bodies. The Hilt 2.59 declaration cache requires the reviewed provider set, matching Hilt and Dagger compiler checksums and the complete classpath key. A changed dependency still invalidates the entry.
 
 Only complete, successful steps are kept. If an input changes while a step runs, its result is not kept. If two executions with the same key give different files, Kiln removes the entry and says so. Compiler warnings are stored with a result and shown again when it is restored.
 

@@ -49,6 +49,19 @@ class Migration(unittest.TestCase):
         digest.start()
         self.addCleanup(digest.stop)
 
+    def test_patch_inputs_preserve_selection_and_reject_unsafe_names(self):
+        paths = []
+        for name, data in fixture.PATCHES.items():
+            path = self.module / name
+            path.write_bytes(data)
+            paths.append(path)
+        self.assertEqual(list(fixture.patch_inputs(paths).items()), list(fixture.PATCHES.items()))
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            fixture.patch_inputs([paths[0], self.module / "SECOND.json"])
+        for name in ["a'b.json", "a,b.json", "a.json\n", "a.txt"]:
+            with self.assertRaisesRegex(ValueError, "Unsupported"):
+                fixture.patch_inputs([self.module / name])
+
     def test_disabled(self):
         fixture.snapshot(self.module, {})
         self.assertFalse(self.assets.exists())

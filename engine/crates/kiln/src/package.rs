@@ -682,6 +682,7 @@ impl Engine {
         let mut why = self.why(old.as_ref(), &r); let t = Instant::now(); self.forget(&step)?;
         let parts = ["dex-classes", "dex", "dex-graph"];
         let mut action = None;
+        let mut seed_key = None;
         if (old.is_none() || !joined) && !r.files.is_empty() {
             if let Some(mut k) = self.jvm_action("dex") {
                 k.add("request", [&request, &joined.to_string(), q.get("together").unwrap_or("")]);
@@ -689,29 +690,26 @@ impl Engine {
                     k.add("around", [self.hierarchy(below)?].into_iter().chain(libs.iter().map(|l| self.sum(l))));
                     for f in &self.sdk(self.a(app)?)?.full { k.add("boot", [self.hashes.of(f)?.to_hex().as_str()]); }
                 }
+                if joined && r.files.len() >= 100 {
+                    let mut seed = k.clone();
+                    seed.add("module", [&m.path]);
+                    seed_key = Some(seed.done().key);
+                }
                 for d in &folders { k.add("classes", self.hashes.tree(d)?.into_iter().flat_map(|(n, h)| [n, h.to_hex().to_string()])); }
                 action = Some(k.done());
             }
         }
         if self.recall(&step, action.as_ref(), &at, &parts)?.is_some() { self.done(&step, r); self.worked(&step, t, crate::cache::RESTORED); return Ok(()); }
-        let seed_key = (joined && r.files.len() >= 100).then(|| {
-            let mut sk = vec![m.path.clone(), request.clone(), q.get("together").unwrap_or("").into()];
-            if looks {
-                if let Ok(h) = self.hierarchy(below) { sk.push(h); }
-                sk.extend(libs.iter().map(|l| self.sum(l)));
-            }
-            hash(sk)
-        });
         let mut old = old;
         let mut seeded = false;
         if old.is_none() {
             if let Some(sk) = &seed_key {
-                if let Some((seed_dir, seed)) = self.peek_seed("dex", sk) {
+                if let Some((seed_dir, seed, tree)) = self.peek_seed("dex", sk) {
                     let changed_count = seed.files.keys().chain(r.files.keys()).collect::<BTreeSet<_>>()
                         .into_iter().filter(|n| seed.files.get(*n) != r.files.get(*n)).count();
                     if changed_count > 0 && changed_count * 4 <= r.files.len()
                         && seed_dir.join("dex-classes").is_dir() && seed_dir.join("dex-graph").is_file()
-                        && self.restore_seed(&seed_dir, &at, &parts).is_ok()
+                        && self.restore_seed(&seed_dir, &at, &parts, &tree)
                     {
                         why = format!("incremental dex from local seed ({changed_count} changed classes)");
                         old = Some(seed);

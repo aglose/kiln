@@ -49,6 +49,7 @@ fn is_digest(t: &str) -> bool {
 // --- keys
 
 /// Collects what decides the output of an action. Every part is written with its length, so no two lists look alike.
+#[derive(Clone)]
 pub struct Key {
     kind: &'static str,
     hash: Sha256,
@@ -901,41 +902,6 @@ impl Engine {
             self.store.dir.join("seeds").join(kind).join(full)
         })
     }
-    /// Copies `parts` from `from` into `to` using parallel workers.
-    fn copy_parts(&self, from: &Path, to: &Path, parts: &[&str]) -> Res {
-        let mut pairs: Vec<(PathBuf, PathBuf)> = vec![];
-        let mut dirs: Vec<PathBuf> = vec![];
-        for p in parts {
-            let src = from.join(p);
-            let dst = to.join(p);
-            let Ok(meta) = fs::symlink_metadata(&src) else { continue };
-            if meta.is_dir() {
-                dirs.push(dst.clone());
-                for f in files::list_all(&src) {
-                    let rel = f.strip_prefix(&src).map_err(|e| e.to_string())?;
-                    let target = dst.join(rel);
-                    if let Some(parent) = target.parent() {
-                        dirs.push(parent.to_path_buf());
-                    }
-                    pairs.push((f, target));
-                }
-            } else if meta.is_file() {
-                if let Some(parent) = dst.parent() {
-                    dirs.push(parent.to_path_buf());
-                }
-                pairs.push((src, dst));
-            }
-        }
-        dirs.sort();
-        dirs.dedup();
-        for d in dirs {
-            fs::create_dir_all(&d).map_err(err(&d))?;
-        }
-        kiln_android::par_map(&pairs, self.threads.clamp(1, 8), |(src, dst)| {
-            fs::copy(src, dst).map(|_| ()).map_err(|e| kiln_android::Error::new(format!("{}: {e}", dst.display())))
-        }).map_err(|e| e.to_string())?;
-        Ok(())
-    }
     /// Saves a verified whole-module incremental seed atomically in `$KILN_STORE/seeds/`.
     pub fn save_seed(&self, kind: &str, key: &str, at: &Path, parts: &[&str], rec: &crate::engine::Rec) {
         let Some(dest) = self.seed_dir(kind, key) else { return };
@@ -943,14 +909,14 @@ impl Engine {
         let tmp = self.store.dir.join("seeds").join("tmp").join(unique());
         let ok = (|| -> Res {
             fs::create_dir_all(&tmp).map_err(err(&tmp))?;
-            self.copy_parts(at, &tmp, parts)?;
-            let meta = serde_json::to_vec(rec).map_err(|e| e.to_string())?;
+            let tree = copy_seed(at, &tmp, parts, self.threads)?;
+            let meta = seed_record(&dest, rec, &tree)?;
             fs::write(tmp.join("rec.json"), meta).map_err(err(&tmp))?;
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(err(parent))?;
             }
             if let Err(e) = fs::rename(&tmp, &dest) {
-                if !dest.is_dir() { return Err(err(&dest)(e)); }
+                return Err(err(&dest)(e));
             }
             Ok(())
         })();
@@ -959,19 +925,69 @@ impl Engine {
         }
     }
     /// Reads the metadata of a local incremental seed, if present and intact.
-    pub fn peek_seed(&self, kind: &str, key: &str) -> Option<(PathBuf, crate::engine::Rec)> {
+    pub fn peek_seed(&self, kind: &str, key: &str) -> Option<(PathBuf, crate::engine::Rec, String)> {
         let dir = self.seed_dir(kind, key)?;
-        let bytes = fs::read(dir.join("rec.json")).ok()?;
-        let rec: crate::engine::Rec = serde_json::from_slice(&bytes).ok()?;
-        Some((dir, rec))
+        let (rec, tree) = read_seed_record(&dir)?;
+        Some((dir, rec, tree))
     }
-    /// Restores a local incremental seed's files into `at`.
-    pub fn restore_seed(&self, seed_dir: &Path, at: &Path, parts: &[&str]) -> Res {
+    /// A rejected copy is a cache miss. The caller clears outputs before a full rebuild.
+    pub fn restore_seed(&self, seed_dir: &Path, at: &Path, parts: &[&str], expected: &str) -> bool {
         for p in parts {
-            remove(&at.join(p))?;
+            if remove(&at.join(p)).is_err() { return false; }
         }
-        self.copy_parts(seed_dir, at, parts)
+        copy_seed(seed_dir, at, parts, self.threads).is_ok_and(|actual| actual == expected)
     }
+}
+
+fn seed_record(dir: &Path, rec: &crate::engine::Rec, tree: &str) -> Res<Vec<u8>> {
+    let body = serde_json::to_vec(&(rec, tree)).map_err(|e| e.to_string())?;
+    let mut bytes = crate::engine::hash([dir.as_os_str().as_encoded_bytes(), &body]).into_bytes();
+    bytes.extend(body);
+    Ok(bytes)
+}
+
+fn read_seed_record(dir: &Path) -> Option<(crate::engine::Rec, String)> {
+    let bytes = fs::read(dir.join("rec.json")).ok()?;
+    let body = bytes.get(32..)?;
+    let sum = crate::engine::hash([dir.as_os_str().as_encoded_bytes(), body]);
+    if sum.as_bytes() != &bytes[..32] { return None; }
+    serde_json::from_slice(body).ok()
+}
+
+// Include hidden files and empty directories. A best-effort listing could
+// silently publish a partial compiler cache on I/O errors.
+fn copy_seed(from: &Path, to: &Path, parts: &[&str], threads: usize) -> Res<String> {
+    fn visit(src: &Path, dst: &Path, paths: &mut Vec<PathBuf>, rel: &Path) -> Res {
+        let path = src.join(rel);
+        let meta = fs::symlink_metadata(&path).map_err(err(&path))?;
+        if meta.is_dir() {
+            let dir = dst.join(rel);
+            fs::create_dir_all(&dir).map_err(err(&dir))?;
+            for child in fs::read_dir(&path).map_err(err(&path))? {
+                visit(src, dst, paths, &rel.join(child.map_err(err(&path))?.file_name()))?;
+            }
+        } else if !meta.is_file() {
+            return Err(format!("unsupported seed entry {}", path.display()));
+        }
+        paths.push(rel.to_owned());
+        Ok(())
+    }
+    let mut paths = vec![];
+    for part in parts { visit(from, to, &mut paths, Path::new(part))?; }
+    paths.sort();
+    let entries = kiln_android::par_map(&paths, threads.clamp(1, 8), |rel| {
+        let src = from.join(rel);
+        let dst = to.join(rel);
+        let mut hash = blake3::Hasher::new();
+        if !dst.is_dir() {
+            fs::copy(&src, &dst).map_err(|e| kiln_android::Error::new(e.to_string()))?;
+            hash.update(b"file");
+            fs::File::open(&dst).and_then(|f| hash.update_reader(f))
+                .map_err(|e| kiln_android::Error::new(e.to_string()))?;
+        }
+        Ok(crate::engine::hash([rel.as_os_str().as_encoded_bytes(), hash.finalize().as_bytes()]))
+    }).map_err(|e| e.to_string())?;
+    Ok(crate::engine::hash(entries))
 }
 
 // --- the command
@@ -1056,6 +1072,39 @@ mod tests {
     fn used(c: &Cas, n: u8, seconds: u64) {
         let f = fs::File::options().write(true).open(c.manifest(&action(n).key)).unwrap();
         f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+    }
+
+    #[test]
+    fn seed_integrity_covers_record_paths_and_contents() {
+        let root = std::env::temp_dir().join(format!("kiln-seed-{}", unique()));
+        let seed = root.join("seed");
+        let src = root.join("src");
+        let parts = &["kotlin", "ic", "names"];
+        fs::create_dir_all(src.join("kotlin/pkg")).unwrap();
+        fs::create_dir(src.join("ic")).unwrap();
+        fs::write(src.join("kotlin/pkg/A.class"), b"class").unwrap();
+        fs::write(src.join("names"), b"names").unwrap();
+        let tree = copy_seed(&src, &seed, parts, 2).unwrap();
+        let rec = crate::engine::Rec { key: "compile".into(), ..Default::default() };
+        let mut bytes = seed_record(&seed, &rec, &tree).unwrap();
+        fs::write(seed.join("rec.json"), &bytes).unwrap();
+        assert_eq!(read_seed_record(&seed), Some((rec, tree.clone())));
+        bytes[0] ^= 1;
+        fs::write(seed.join("rec.json"), bytes).unwrap();
+        assert!(read_seed_record(&seed).is_none());
+        let copy = || copy_seed(&seed, &root.join(unique()), parts, 1);
+        assert_eq!(copy().unwrap(), tree);
+        let class = seed.join("kotlin/pkg/A.class");
+        fs::write(&class, b"other").unwrap();
+        assert_ne!(copy().unwrap(), tree);
+        fs::remove_file(&class).unwrap();
+        assert_ne!(copy().unwrap(), tree);
+        std::os::unix::fs::symlink(src.join("names"), &class).unwrap();
+        assert!(copy().is_err());
+        fs::remove_file(&class).unwrap();
+        fs::remove_dir(seed.join("ic")).unwrap();
+        assert!(copy().is_err());
+        remove(&root).unwrap();
     }
 
     #[test]

@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -115,18 +116,39 @@ afterEvaluate {
 """)
 
 
+def patch_inputs(paths):
+    """Only names safe in the pinned Groovy literals and comma-separated BuildConfig."""
+    patches = {}
+    seen = set()
+    for path in paths:
+        if not re.fullmatch(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*\.json", path.name):
+            raise ValueError(f"Unsupported JSON patch name: {path.name}")
+        if path.name.lower() in seen:
+            raise ValueError(f"Duplicate patch name: {path.name}")
+        seen.add(path.name.lower())
+        patches[path.name] = path.read_bytes()
+    return patches
+
+
 def migrate(root, patches, targets=None):
-    paths = []
-    for name, data in patches.items():
-        path = root.parent / name
-        path.write_bytes(data)
-        paths.append(str(path))
     if targets is None:
         targets = (*COMMON_TEST_MODULES, *INTERNAL_TEST_MODULES) if patches else COMMON_TEST_MODULES
-    subprocess.run(["./gradlew", "--no-configuration-cache", "--no-scan", "--quiet",
-                    "-Pconfig_patches=" + ",".join(paths),
-                    ":privacy-config-internal:copyConfigPatches", *gradle_reference_args(targets)],
-                   cwd=root, check=True)
+    # Never write caller-supplied filenames alongside a persistent destination.
+    with tempfile.TemporaryDirectory(prefix="ddg-input-") as tmp:
+        paths = []
+        for name, data in patches.items():
+            if Path(name).name != name:
+                raise ValueError("Expected a patch basename")
+            path = Path(tmp).resolve() / name
+            if "," in str(path):
+                raise ValueError("Gradle patch paths cannot contain commas")
+            with path.open("xb") as f:
+                f.write(data)
+            paths.append(str(path))
+        subprocess.run(["./gradlew", "--no-configuration-cache", "--no-scan", "--quiet",
+                        "-Pconfig_patches=" + ",".join(paths),
+                        ":privacy-config-internal:copyConfigPatches", *gradle_reference_args(targets)],
+                       cwd=root, check=True)
     snapshot(root / MODULE, patches)
     # versioning.gradle reads this file outside conventional Gradle directories.
     with (root / "gradle/kiln-inputs.txt").open("x") as inputs:
@@ -346,9 +368,10 @@ def checkout(source, root, revision=REVISION):
     os.environ.update(KILN_STRICT_IMPORT="1", ORG_GRADLE_PROJECT_useProprietaryFont="false")
 
 
-def prepare(source, root, variant, revision=REVISION):
+def prepare(source, root, variant, revision=REVISION, *, patches=None):
     checkout(source, root, revision)
-    patches = PATCHES if variant == "internalDebug" else {}
+    if patches is None:
+        patches = PATCHES if variant == "internalDebug" else {}
     migrate(root, patches, targets=test_modules(variant))
     imported = kiln(root, variant, "import")
     assert imported["variant"] == variant and not imported["gaps"]
@@ -390,7 +413,19 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("--variant", choices=["playDebug", "internalDebug"], default="playDebug")
     parser.add_argument("--save-apk", type=Path, help="Keep the verified APK for an emulator test")
+    parser.add_argument("--migrate-to", type=Path, help="Keep a fresh strictly imported clone at a new path")
+    parser.add_argument("--patch", type=Path, action="append", default=[], help="Ordered JSON input for --migrate-to internalDebug")
     args = parser.parse_args()
+    if args.patch and (not args.migrate_to or args.variant != "internalDebug"):
+        parser.error("--patch requires --migrate-to and --variant internalDebug")
+    if args.migrate_to:
+        dest = args.migrate_to.resolve()
+        if (args.save_apk or args.migrate_to.is_symlink() or dest.exists()
+                or args.source.resolve() in dest.parents):
+            parser.error("Choose a new destination outside the source and omit --save-apk")
+        prepare(args.source.resolve(), dest, args.variant, patches=patch_inputs(args.patch))
+        print(f"Imported {args.variant} in {dest}. Build with kiln build :app --variant {args.variant} --locked")
+        raise SystemExit(0)
     with tempfile.TemporaryDirectory() as workspace:
         apk = run(args.source.resolve(), Path(workspace).resolve() / "project", args.variant)
         if args.save_apk:
