@@ -14,7 +14,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 import warnings
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
+import zlib
 
 import homesafe
 import homesafe_release as hr
@@ -114,9 +115,14 @@ def make_manifest(
     test_only=None,
     launcher=".MainActivity",
     extra_permissions=(),
+    application_name=None,
+    extra_services=(),
+    activity_aliases=(),
     line_offset=0,
 ):
     app_attrs = [_pb_attr(ANDROID_NS, "label", "Example", line=10 + line_offset)]
+    if application_name is not None:
+        app_attrs.append(_pb_attr(ANDROID_NS, "name", application_name))
     if debuggable is not None or debuggable_compiled is not None:
         app_attrs.append(
             _pb_attr(
@@ -147,6 +153,18 @@ def make_manifest(
                 line=12 + line_offset,
             )
         )
+    for svc_name in extra_services:
+        app_children.append(_pb_xml_element("service", attrs=[_pb_attr(ANDROID_NS, "name", svc_name)]))
+    for alias_name, target_activity in activity_aliases:
+        app_children.append(
+            _pb_xml_element(
+                "activity-alias",
+                attrs=[
+                    _pb_attr(ANDROID_NS, "name", alias_name),
+                    _pb_attr(ANDROID_NS, "targetActivity", target_activity),
+                ],
+            )
+        )
 
     root_children = [
         _pb_xml_element(
@@ -173,11 +191,78 @@ def make_manifest(
     return _pb_xml_element("manifest", attrs=root_attrs, children=root_children, line=1 + line_offset)
 
 
-def make_resources_pb(packages=(("org.example.release", 0x7F),)):
+def _pb_res_ref(res_id, name, *, include_compile_flags=False):
+    out = _pb_varint(2, res_id) + _pb_bytes(3, name)
+    if include_compile_flags:
+        out += _pb_varint(6, 0xFFFF) + _pb_varint(7, 1)
+    return out
+
+
+def _pb_res_entry(entry_id, name, value_bytes, *, include_source=False):
+    # EntryId with id=0 omits scalar 0 in proto3 (empty bytes) to test proto3 default handling.
+    eid = _pb_varint(1, entry_id) if entry_id else b""
+    val = bytearray()
+    if include_source:
+        val += _pb_bytes(1, _pb_varint(1, 0) + _pb_varint(2, 12))
+        val += _pb_bytes(2, "synthetic comment")
+    val += value_bytes
+    vis = _pb_varint(1, 2) + (_pb_bytes(2, _pb_varint(1, 0)) if include_source else b"")
+    cval = _pb_bytes(1, b"") + _pb_bytes(2, bytes(val))
+    return _pb_bytes(1, eid) + _pb_bytes(2, name) + _pb_bytes(3, vis) + _pb_bytes(6, cval)
+
+
+def _pb_res_string_val(text):
+    # Value.item (4) -> Item.str (3) -> String.value (1)
+    return _pb_bytes(4, _pb_bytes(3, _pb_bytes(1, text)))
+
+
+def _pb_res_ref_val(res_id, name, *, include_compile_flags=False):
+    # Value.item (4) -> Item.ref (1) -> Reference
+    return _pb_bytes(4, _pb_bytes(1, _pb_res_ref(res_id, name, include_compile_flags=include_compile_flags)))
+
+
+def _pb_res_attr_val(symbols, *, include_source=False, include_compile_flags=False):
+    # Value.compound_value (5) -> CompoundValue.attr (1) -> Attribute.symbol (4)
+    attr = bytearray(_pb_varint(1, 0x00010000))
+    for sym_id, sym_name, sym_val in symbols:
+        sym = bytearray()
+        if include_source:
+            sym += _pb_bytes(1, _pb_varint(1, 0))
+        sym += _pb_bytes(3, _pb_res_ref(sym_id, sym_name, include_compile_flags=include_compile_flags))
+        sym += _pb_varint(4, sym_val)
+        attr += _pb_bytes(4, bytes(sym))
+    return _pb_bytes(5, _pb_bytes(1, bytes(attr)))
+
+
+def make_resources_pb(packages=(("org.example.release", 0x7F),), *, types_by_pkg=None, include_source_pool=False):
     out = bytearray()
+    if include_source_pool:
+        out += _pb_bytes(1, b"synthetic-source-pool")
     for pkg_name, pkg_id in packages:
-        pkg = _pb_bytes(1, _pb_varint(1, pkg_id)) + _pb_bytes(2, pkg_name)
-        out += _pb_bytes(2, pkg)
+        pkg = bytearray(_pb_bytes(1, _pb_varint(1, pkg_id)) + _pb_bytes(2, pkg_name))
+        for type_id, type_name, entry_list in (types_by_pkg or {}).get(pkg_name, ()):
+            t_msg = bytearray(_pb_bytes(1, _pb_varint(1, type_id)) + _pb_bytes(2, type_name))
+            for entry_bytes in entry_list:
+                t_msg += _pb_bytes(3, entry_bytes)
+            pkg += _pb_bytes(3, bytes(t_msg))
+        out += _pb_bytes(2, bytes(pkg))
+    return bytes(out)
+
+
+def make_dependencies_pb(digest_libs=None, *, metadata_only=()):
+    out = bytearray()
+    libs = (
+        (("org.example.lib", "core", "1.0.0", hashlib.sha256(b"core-1.0.0").digest()),)
+        if digest_libs is None
+        else digest_libs
+    )
+    for group, artifact, version, sha256_bytes in libs:
+        maven = _pb_bytes(1, group) + _pb_bytes(2, artifact) + _pb_bytes(5, version)
+        dig = _pb_bytes(1, sha256_bytes)
+        out += _pb_bytes(1, _pb_bytes(1, maven) + _pb_bytes(2, dig))
+    for group, artifact, version in metadata_only:
+        maven = _pb_bytes(1, group) + _pb_bytes(2, artifact) + _pb_bytes(5, version)
+        out += _pb_bytes(1, _pb_bytes(1, maven))
     return bytes(out)
 
 
@@ -213,14 +298,60 @@ def make_assets_pb(dirs=("assets/config",)):
     return b"".join(_pb_bytes(1, _pb_bytes(1, d)) for d in dirs)
 
 
-def make_dex(version=b"039", class_defs_size=5, extra_bytes=b""):
-    size = 0x70 + len(extra_bytes)
-    buf = bytearray(size)
+def make_dex(
+    version=b"039",
+    classes=("org.example.release.MainActivity", "a.b"),
+    *,
+    method_ids_size=12,
+    extra_bytes=b"",
+):
+    descriptors = [f"L{cls.replace('.', '/')};".encode("utf-8") for cls in classes]
+    n = len(descriptors)
+    string_ids_off = 0x70
+    type_ids_off = string_ids_off + n * 4
+    class_defs_off = type_ids_off + n * 4
+    data_off = class_defs_off + n * 32
+
+    string_data = bytearray()
+    str_offsets = []
+    for desc in descriptors:
+        str_offsets.append(data_off + len(string_data))
+        string_data += _varint(len(desc)) + desc + b"\0"
+
+    total_size = data_off + len(string_data) + len(extra_bytes)
+    buf = bytearray(total_size)
     buf[0:8] = b"dex\n" + version + b"\0"
-    struct.pack_into("<II", buf, 32, size, 0x70)
-    struct.pack_into("<I", buf, 96, class_defs_size)
-    buf[0x70:] = extra_bytes
+    struct.pack_into("<II", buf, 32, total_size, 0x70)
+    struct.pack_into("<IIII", buf, 56, n, string_ids_off, n, type_ids_off)
+    struct.pack_into("<I", buf, 88, method_ids_size)
+    struct.pack_into("<II", buf, 96, n, class_defs_off)
+    for idx, str_off in enumerate(str_offsets):
+        struct.pack_into("<I", buf, string_ids_off + idx * 4, str_off)
+        struct.pack_into("<I", buf, type_ids_off + idx * 4, idx)
+        struct.pack_into("<I", buf, class_defs_off + idx * 32, idx)
+    buf[data_off:data_off + len(string_data)] = string_data
+    if extra_bytes:
+        buf[data_off + len(string_data):] = extra_bytes
     return bytes(buf)
+
+
+def make_baseline_profile(dex_files):
+    body = bytearray()
+    base_dex = sorted((k[len("base/dex/"):], v) for k, v in dex_files.items() if k.startswith("base/dex/"))
+    for dex_name, dex_bytes in base_dex:
+        name_bytes = dex_name.encode("utf-8")
+        method_ids_size, = struct.unpack_from("<I", dex_bytes, 88) if len(dex_bytes) >= 92 else (0,)
+        crc = zlib.crc32(dex_bytes) & 0xFFFFFFFF
+        body += struct.pack("<HHIII", len(name_bytes), 0, 0, crc, method_ids_size)
+        body += name_bytes
+    compressed = zlib.compress(bytes(body))
+    return b"pro\x00010\x00" + struct.pack("<BII", len(base_dex), len(body), len(compressed)) + compressed
+
+
+def make_baseline_profile_meta(num_dex):
+    body = b"\x00" * max(1, num_dex * 4)
+    compressed = zlib.compress(body)
+    return b"prm\x00002\x00" + struct.pack("<HII", num_dex, len(body), len(compressed)) + compressed
 
 
 def make_manifest_mf(entries, *, omit=(), weak_only=()):
@@ -283,19 +414,40 @@ def keytool_output(fp=SYNTHETIC_FP, *, owner="CN=Release Upload, O=Example, C=US
     return "\n".join(parts) + "\n"
 
 
-def default_r8_json(**overrides):
+def default_r8_json(*, dex_files=None, startup_opt=None, resource_opt=None, **overrides):
     data = {
-        "version": "8.9.35",
+        "version": "9.6.0-alpha16",
         "options": {
-            "minApiLevel": 26,
+            "minApiLevel": "26",
             "isDebugModeEnabled": False,
             "isShrinkingEnabled": True,
             "isObfuscationEnabled": True,
-            "isOptimizationEnabled": True,
+            "isOptimizationsEnabled": True,
             "isAccessModificationEnabled": True,
             "isProGuardCompatibilityModeEnabled": False,
+            "isRepackageClassesEnabled": True,
+            "isFlattenPackageHierarchyEnabled": False,
+            "isProtoLiteOptimizationEnabled": False,
+            "keepAttributes": {
+                "isSignatureKept": True,
+                "isSourceFileKept": False,
+            },
         },
+        "resourceOptimization": (
+            {"isOptimizedShrinkingEnabled": True} if resource_opt is None else resource_opt
+        ),
     }
+    if startup_opt is not None:
+        data["startupOptimization"] = startup_opt
+    if dex_files is not None:
+        entries = []
+        for idx, (_name, raw) in enumerate(sorted(dex_files.items())):
+            entries.append({
+                "checksum": hashlib.sha256(raw).hexdigest(),
+                "sizeInBytes": len(raw),
+                "startup": bool(startup_opt and startup_opt.get("isDexLayoutOptimizationEnabled") and idx == 0),
+            })
+        data["dexFiles"] = entries
     if "version" in overrides:
         data["version"] = overrides.pop("version")
     data["options"].update(overrides)
@@ -304,7 +456,7 @@ def default_r8_json(**overrides):
 
 DEFAULT_MAPPING = (
     "# compiler: R8\n"
-    "org.example.release.MainActivity -> a.a:\n"
+    "org.example.release.MainActivity -> org.example.release.MainActivity:\n"
     "org.example.release.Repo -> a.b:\n"
     "ComposeStackTrace -> $$compose:\n"
     "    1:1:void ScreenKt.Home():14:14 -> m$100\n"
@@ -342,23 +494,28 @@ def build_aab(
     proguard_map_bytes=None,
     include_proguard_map=True,
     include_profile=True,
-    profile_bytes=b"pro\x00010\x00data",
-    profile_meta_bytes=b"prm\x00002\x00meta",
+    profile_bytes=None,
+    profile_meta_bytes=None,
     include_app_metadata=True,
+    app_metadata_bytes=b"appMetadataVersion=1.1\nandroidGradlePluginVersion=9.3.2\n",
+    include_dependencies=True,
+    dependencies_bytes=None,
     debug_symbols=None,
     sig_alias="UPLOAD",
     include_sig=True,
     extra_entries=None,
+    stored_entries=(),
     omit_from_manifest=(),
     weak_manifest_entries=(),
     duplicate_entry=None,
 ):
+    resolved_dex = dex_files or {"base/dex/classes.dex": make_dex()}
     entries = {
         "BundleConfig.pb": make_bundle_config() if bundle_config is None else bundle_config,
         "base/manifest/AndroidManifest.xml": make_manifest() if manifest is None else manifest,
         "base/resources.pb": make_resources_pb() if resources_pb is None else resources_pb,
     }
-    for dex_name, dex_data in (dex_files or {"base/dex/classes.dex": make_dex()}).items():
+    for dex_name, dex_data in resolved_dex.items():
         entries[dex_name] = dex_data
     for abi in abis:
         data = native_so_bytes[abi] if isinstance(native_so_bytes, dict) else native_so_bytes
@@ -381,7 +538,9 @@ def build_aab(
     entries.update(root_map)
 
     if include_r8_json:
-        entries[hr.R8_METADATA_ENTRY] = default_r8_json() if r8_json_bytes is None else r8_json_bytes
+        entries[hr.R8_METADATA_ENTRY] = (
+            default_r8_json(dex_files=resolved_dex) if r8_json_bytes is None else r8_json_bytes
+        )
     if include_d8_json:
         entries[hr.D8_METADATA_ENTRY] = b'{"version":"8.9.35"}'
     if include_proguard_map:
@@ -389,23 +548,38 @@ def build_aab(
             DEFAULT_MAPPING.encode("utf-8") if proguard_map_bytes is None else proguard_map_bytes
         )
     if include_profile:
-        entries[hr.PROFILE_ENTRY] = profile_bytes
-        entries[hr.PROFILE_META_ENTRY] = profile_meta_bytes
+        base_dex_only = {k: v for k, v in resolved_dex.items() if k.startswith("base/dex/")}
+        entries[hr.PROFILE_ENTRY] = (
+            make_baseline_profile(base_dex_only) if profile_bytes is None else profile_bytes
+        )
+        entries[hr.PROFILE_META_ENTRY] = (
+            make_baseline_profile_meta(len(base_dex_only)) if profile_meta_bytes is None else profile_meta_bytes
+        )
     if include_app_metadata:
-        entries[hr.APP_METADATA_ENTRY] = b"appMetadataVersion=1.1\nandroidGradlePluginVersion=9.3.2\n"
+        entries[hr.APP_METADATA_ENTRY] = app_metadata_bytes
+    if include_dependencies:
+        entries[hr.DEPENDENCIES_ENTRY] = (
+            make_dependencies_pb() if dependencies_bytes is None else dependencies_bytes
+        )
     if debug_symbols:
         for rel, data in debug_symbols.items():
             entries[hr.DEBUG_SYMBOLS_PREFIX + rel] = data
     if extra_entries:
         entries.update(extra_entries)
 
-    with ZipFile(path, "w") as archive:
+    stored_set = set(stored_entries)
+    with ZipFile(path, "w", compression=ZIP_DEFLATED) as archive:
         if include_sig:
             archive.writestr("META-INF/MANIFEST.MF", make_manifest_mf(entries, omit=omit_from_manifest, weak_only=weak_manifest_entries))
             archive.writestr(f"META-INF/{sig_alias}.SF", b"Signature-Version: 1.0\r\n")
             archive.writestr(f"META-INF/{sig_alias}.RSA", b"PKCS7-SYNTHETIC")
         for name, data in sorted(entries.items()):
-            archive.writestr(name, data)
+            if name in stored_set:
+                info = ZipInfo(name)
+                info.compress_type = ZIP_STORED
+                archive.writestr(info, data)
+            else:
+                archive.writestr(name, data)
         if duplicate_entry is not None:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
@@ -439,7 +613,7 @@ class ReleaseQualificationTests(unittest.TestCase):
         ref_opts = dict(overrides.pop("ref", {}))
         cand_opts = dict(overrides.pop("cand", {}))
         ref_map = ref_opts.pop("r8_dir_mapping", DEFAULT_MAPPING)
-        cand_map = cand_opts.pop("r8_dir_mapping", DEFAULT_MAPPING.replace(" -> a.a:", " -> z.a:"))
+        cand_map = cand_opts.pop("r8_dir_mapping", DEFAULT_MAPPING.replace(" -> a.b:", " -> z.b:"))
         ref_cfg = ref_opts.pop("r8_dir_config", DEFAULT_CONFIG)
         cand_cfg = cand_opts.pop(
             "r8_dir_config",
@@ -450,8 +624,8 @@ class ReleaseQualificationTests(unittest.TestCase):
 
         ref_aab_opts = {
             "dex_files": {
-                "base/dex/classes.dex": make_dex(class_defs_size=3),
-                "base/dex/classes2.dex": make_dex(class_defs_size=2),
+                "base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity",)),
+                "base/dex/classes2.dex": make_dex(classes=("a.b",)),
             },
             "manifest": make_manifest(line_offset=1),
             "res_entries": {"base/res/layout/main.xml": _pb_xml_element("LinearLayout", line=2)},
@@ -461,11 +635,11 @@ class ReleaseQualificationTests(unittest.TestCase):
             **ref_opts,
         }
         cand_aab_opts = {
-            "dex_files": {"base/dex/classes.dex": make_dex(class_defs_size=5)},
+            "dex_files": {"base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "z.b"))},
             "manifest": make_manifest(line_offset=99),
             "res_entries": {"base/res/layout/main.xml": _pb_xml_element("LinearLayout", line=40)},
             "bundle_config": make_bundle_config(bundletool_ver="1.18.3"),
-            "proguard_map_bytes": DEFAULT_MAPPING.replace(" -> a.a:", " -> z.a:").encode("utf-8"),
+            "proguard_map_bytes": DEFAULT_MAPPING.replace(" -> a.b:", " -> z.b:").encode("utf-8"),
             **overrides,
             **cand_opts,
         }
@@ -654,8 +828,14 @@ class ReleaseQualificationTests(unittest.TestCase):
 
         # Identity mismatch reports fixed field names and never leaks private package name
         self._make_matching_pair(
-            ref={"manifest": make_manifest(package="org.private.alpha", version_code="42", version_name="2.0")},
-            cand={"manifest": make_manifest(package="org.private.beta", version_code="43", version_name="2.1")},
+            ref={
+                "manifest": make_manifest(package="org.private.alpha", version_code="42", version_name="2.0"),
+                "dex_files": {"base/dex/classes.dex": make_dex(classes=("org.private.alpha.MainActivity", "a.b"))},
+            },
+            cand={
+                "manifest": make_manifest(package="org.private.beta", version_code="43", version_name="2.1"),
+                "dex_files": {"base/dex/classes.dex": make_dex(classes=("org.private.beta.MainActivity", "z.b"))},
+            },
         )
         with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
             hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
@@ -825,8 +1005,404 @@ class ReleaseQualificationTests(unittest.TestCase):
         with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
             hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
-        self.assertEqual(str(ctx.exception), "R8 mapping classes differ (only_gradle=1 only_kiln=1)")
+        self.assertEqual(
+            str(ctx.exception),
+            "R8 mapping classes differ (only_gradle=1 only_kiln=1; synth=0/0 merged=0/0 unmerged=1/1)",
+        )
         self.assertNotIn("SecretKilnClass", str(ctx.exception))
+
+    def test_r8_startup_optimization_dex_binding_and_class_breakdown(self):
+        # Missing startupOptimization / startup DEX is reported directly via r8_metadata.
+        ref_dex = {
+            "base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity",)),
+            "base/dex/classes2.dex": make_dex(classes=("a.b",)),
+        }
+        cand_dex = {"base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "z.b"))}
+        startup_on = {"isDexLayoutOptimizationEnabled": True, "isProfileGuidedOptimizationEnabled": True}
+        self._make_matching_pair(
+            ref={
+                "dex_files": ref_dex,
+                "r8_json_bytes": default_r8_json(dex_files=ref_dex, startup_opt=startup_on),
+            },
+            cand={
+                "dex_files": cand_dex,
+                "r8_json_bytes": default_r8_json(dex_files=cand_dex, startup_opt=None),
+            },
+        )
+        with self._mock_jdk(), self.assertRaisesRegex(
+            hr.Blocked,
+            r"R8 build metadata differs \(dex_layout_optimization, profile_guided_optimization, startup_dex\)",
+        ):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # R8 9.x plural isOptimizationsEnabled and resourceOptimization diffs fail closed.
+        self._make_matching_pair(
+            cand={"r8_json_bytes": default_r8_json(dex_files=cand_dex, isOptimizationsEnabled=False)},
+        )
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"R8 build metadata differs \(optimization\)"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        self._make_matching_pair(
+            cand={"r8_json_bytes": default_r8_json(dex_files=cand_dex, resource_opt={"isOptimizedShrinkingEnabled": False})},
+        )
+        with self._mock_jdk(), self.assertRaisesRegex(
+            hr.Blocked,
+            r"R8 build metadata differs \(optimized_resource_shrinking\)",
+        ):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # r8.json dexFiles checksum mismatch against actual DEX payload fails closed.
+        stale_dex = {"base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "stale.x"))}
+        self._make_matching_pair(
+            cand={"r8_json_bytes": default_r8_json(dex_files=stale_dex)},
+        )
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, "candidate r8.json dexFiles does not match AAB DEX"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # Kept unobfuscated class drift fails closed before generic class-set diff and redacts names.
+        ref_kept = DEFAULT_MAPPING + "org.private.SecretKept -> org.private.SecretKept:\n"
+        self._make_matching_pair(
+            ref={"proguard_map_bytes": ref_kept.encode("utf-8"), "r8_dir_mapping": ref_kept},
+        )
+        with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertEqual(str(ctx.exception), "R8 kept unobfuscated classes differ (only_gradle=1 only_kiln=0)")
+        self.assertNotIn("SecretKept", str(ctx.exception))
+
+        # Actionable breakdown separates synth, horizontally merged/inlined, and unmerged classes.
+        ref_map = (
+            DEFAULT_MAPPING
+            + "org.private.SynthA -> a.s1:\n"
+            + '    # {"id":"com.android.tools.r8.synthesized"}\n'
+            + "org.private.MergedIntoKiln -> a.m1:\n"
+            + "org.private.OnlyGradleReal -> a.r1:\n"
+        )
+        cand_map = (
+            DEFAULT_MAPPING.replace(
+                "org.example.release.Repo -> a.b:\n",
+                "org.example.release.Repo -> z.b:\n"
+                "    1:1:void org.private.MergedIntoKiln.run():10:10 -> f\n",
+            )
+            + "org.private.Other$$ExternalSyntheticLambda0 -> z.s2:\n"
+        )
+        self._make_matching_pair(
+            ref={"proguard_map_bytes": ref_map.encode("utf-8"), "r8_dir_mapping": ref_map},
+            cand={"proguard_map_bytes": cand_map.encode("utf-8"), "r8_dir_mapping": cand_map},
+        )
+        with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertEqual(
+            str(ctx.exception),
+            "R8 mapping classes differ (only_gradle=3 only_kiln=1; synth=1/1 merged=1/0 unmerged=1/0)",
+        )
+        for secret in ("SynthA", "MergedIntoKiln", "OnlyGradleReal", "ExternalSyntheticLambda0"):
+            self.assertNotIn(secret, str(ctx.exception))
+
+    def test_service_loader_deobfuscation_and_dex_integrity(self):
+        ref_map = (
+            DEFAULT_MAPPING
+            + "org.private.MyService -> a.i:\n"
+            + "org.private.MyServiceImpl -> a.p:\n"
+        )
+        cand_map = (
+            DEFAULT_MAPPING.replace(" -> a.b:", " -> z.b:")
+            + "org.private.MyService -> q.i:\n"
+            + "org.private.MyServiceImpl -> q.p:\n"
+        )
+        ref_dex = {"base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "a.b", "a.i", "a.p"))}
+        cand_dex = {"base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "z.b", "q.i", "q.p"))}
+
+        # Differently obfuscated META-INF/services entries match when deobfuscated via proguard.map.
+        self._make_matching_pair(
+            ref={
+                "dex_files": ref_dex,
+                "proguard_map_bytes": ref_map.encode("utf-8"),
+                "r8_dir_mapping": ref_map,
+                "root_entries": {
+                    "base/root/META-INF/example.version": b"1.0.0\n",
+                    "base/root/META-INF/services/a.i": b"a.p\n",
+                },
+            },
+            cand={
+                "dex_files": cand_dex,
+                "proguard_map_bytes": cand_map.encode("utf-8"),
+                "r8_dir_mapping": cand_map,
+                "root_entries": {
+                    "base/root/META-INF/example.version": b"1.0.0\n",
+                    "base/root/META-INF/services/q.i": b"q.p\n",
+                },
+            },
+        )
+        with self._mock_jdk():
+            result = hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                                reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["checks"]["services"], 1)
+
+        # Missing service entry fails closed without leaking class names.
+        self._make_matching_pair(
+            ref={
+                "dex_files": ref_dex,
+                "proguard_map_bytes": ref_map.encode("utf-8"),
+                "r8_dir_mapping": ref_map,
+                "root_entries": {
+                    "base/root/META-INF/example.version": b"1.0.0\n",
+                    "base/root/META-INF/services/a.i": b"a.p\n",
+                },
+            },
+            cand={
+                "dex_files": cand_dex,
+                "proguard_map_bytes": cand_map.encode("utf-8"),
+                "r8_dir_mapping": cand_map,
+            },
+        )
+        with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertEqual(str(ctx.exception), "AAB service loader inventory differs (only_gradle=1 only_kiln=0)")
+        self.assertNotIn("MyService", str(ctx.exception))
+
+        # Provider implementation missing from DEX fails closed.
+        cand_dex_missing_provider = {
+            "base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "z.b", "q.i")),
+        }
+        self._make_matching_pair(
+            ref={
+                "dex_files": ref_dex,
+                "proguard_map_bytes": ref_map.encode("utf-8"),
+                "r8_dir_mapping": ref_map,
+                "root_entries": {"base/root/META-INF/services/a.i": b"a.p\n"},
+            },
+            cand={
+                "dex_files": cand_dex_missing_provider,
+                "proguard_map_bytes": cand_map.encode("utf-8"),
+                "r8_dir_mapping": cand_map,
+                "root_entries": {"base/root/META-INF/services/q.i": b"q.p\n"},
+            },
+        )
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, "service loader provider missing from candidate DEX"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # Provider mismatch (different deobfuscated impl) fails closed.
+        self._make_matching_pair(
+            ref={
+                "dex_files": ref_dex,
+                "proguard_map_bytes": ref_map.encode("utf-8"),
+                "r8_dir_mapping": ref_map,
+                "root_entries": {"base/root/META-INF/services/a.i": b"a.p\n"},
+            },
+            cand={
+                "dex_files": cand_dex,
+                "proguard_map_bytes": cand_map.encode("utf-8"),
+                "r8_dir_mapping": cand_map,
+                "root_entries": {"base/root/META-INF/services/q.i": b"z.b\n"},
+            },
+        )
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"service loader entries differ \(count=1\)"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+    def test_resources_pb_normalized_parity_and_fail_closed_diffs(self):
+        # Normalized resources.pb ignores source_pool, Source/comment, Reference compile flags,
+        # and unordered Attribute.Symbol emission while checking all entries and values.
+        ref_res = make_resources_pb(
+            types_by_pkg={
+                "org.example.release": [
+                    (1, "string", [_pb_res_entry(0, "app_name", _pb_res_string_val("Safe"), include_source=True)]),
+                    (2, "color", [_pb_res_entry(0, "primary", _pb_res_ref_val(0x7F020001, "color/base", include_compile_flags=True), include_source=True)]),
+                    (3, "attr", [_pb_res_entry(0, "mode", _pb_res_attr_val([(0x7F030001, "id/a", 1), (0x7F030002, "id/b", 2)], include_source=True, include_compile_flags=True), include_source=True)]),
+                ],
+            },
+            include_source_pool=True,
+        )
+        cand_res = make_resources_pb(
+            types_by_pkg={
+                "org.example.release": [
+                    (1, "string", [_pb_res_entry(0, "app_name", _pb_res_string_val("Safe"), include_source=False)]),
+                    (2, "color", [_pb_res_entry(0, "primary", _pb_res_ref_val(0x7F020001, "color/base", include_compile_flags=False), include_source=False)]),
+                    (3, "attr", [_pb_res_entry(0, "mode", _pb_res_attr_val([(0x7F030002, "id/b", 2), (0x7F030001, "id/a", 1)], include_source=False, include_compile_flags=False), include_source=False)]),
+                ],
+            },
+            include_source_pool=False,
+        )
+        self._make_matching_pair(ref={"resources_pb": ref_res}, cand={"resources_pb": cand_res})
+        with self._mock_jdk():
+            res = hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                             reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertTrue(res["ok"])
+
+        # Real resource value change & extra custom resource type fail closed with redacted labels.
+        cand_res_changed = make_resources_pb(
+            types_by_pkg={
+                "org.example.release": [
+                    (1, "string", [_pb_res_entry(0, "secret_string_key", _pb_res_string_val("SecretChanged"))]),
+                    (2, "color", [_pb_res_entry(0, "primary", _pb_res_ref_val(0x7F020001, "color/base"))]),
+                    (3, "attr", [_pb_res_entry(0, "mode", _pb_res_attr_val([(0x7F030001, "id/a", 1), (0x7F030002, "id/b", 2)]))]),
+                    (4, "privateCustomType", [_pb_res_entry(0, "x", _pb_res_string_val("v"))]),
+                ],
+            },
+        )
+        self._make_matching_pair(ref={"resources_pb": ref_res}, cand={"resources_pb": cand_res_changed})
+        with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        msg = str(ctx.exception)
+        self.assertIn("AAB resource table differs", msg)
+        self.assertIn("string:only_gradle=1/only_kiln=1", msg)
+        self.assertIn("other:type_id/only_kiln=1", msg)
+        for secret in ("secret_string_key", "SecretChanged", "privateCustomType"):
+            self.assertNotIn(secret, msg)
+
+    def test_manifest_component_survival_profile_dependencies_and_compression(self):
+        # Missing manifest service / application / activity-alias target in DEX fails closed.
+        manifest_with_svc = make_manifest(
+            application_name=".PrivateApp",
+            extra_services=(".PrivateSyncService",),
+            activity_aliases=((".LauncherAlias", ".MainActivity"),),
+        )
+        ref_dex_full = {
+            "base/dex/classes.dex": make_dex(
+                classes=(
+                    "org.example.release.MainActivity",
+                    "org.example.release.PrivateApp",
+                    "org.example.release.PrivateSyncService",
+                    "a.b",
+                )
+            )
+        }
+        cand_dex_missing_svc = {
+            "base/dex/classes.dex": make_dex(
+                classes=("org.example.release.MainActivity", "org.example.release.PrivateApp", "z.b")
+            )
+        }
+        self._make_matching_pair(
+            manifest=manifest_with_svc,
+            ref={"dex_files": ref_dex_full},
+            cand={"dex_files": cand_dex_missing_svc},
+        )
+        with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertEqual(str(ctx.exception), "missing manifest component classes in candidate DEX ({'service': 1})")
+        self.assertNotIn("PrivateSyncService", str(ctx.exception))
+
+        # Duplicate class across DEX files fails closed.
+        self._make_matching_pair(
+            cand={
+                "dex_files": {
+                    "base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "z.b")),
+                    "base/dex/classes2.dex": make_dex(classes=("z.b",)),
+                }
+            }
+        )
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, "duplicate class definition across candidate DEX"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # Baseline profile DEX CRC32 mismatch fails closed.
+        wrong_prof = make_baseline_profile({"base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "other.c"))})
+        self._make_matching_pair(cand={"profile_bytes": wrong_prof})
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, "baseline profile does not match DEX checksums"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # Baseline profile metadata DEX count mismatch fails closed.
+        self._make_matching_pair(cand={"profile_meta_bytes": make_baseline_profile_meta(2)})
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, "corrupted baseline profile metadata"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # dependencies.pb: extra metadata-only (non-digest) entries in Gradle pass when digest-bearing libs match.
+        self._make_matching_pair(
+            ref={"dependencies_bytes": make_dependencies_pb(metadata_only=(("androidx.compose.ui", "ui", "1.12.0"),))},
+            cand={"dependencies_bytes": make_dependencies_pb(metadata_only=())},
+        )
+        with self._mock_jdk():
+            res = hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                             reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["checks"]["dependencies_with_digest"], 1)
+
+        # dependencies.pb digest mismatch fails closed without leaking private coordinates.
+        self._make_matching_pair(
+            ref={"dependencies_bytes": make_dependencies_pb((("org.private.sdk", "secret-lib", "1.0", hashlib.sha256(b"a").digest()),))},
+            cand={"dependencies_bytes": make_dependencies_pb((("org.private.sdk", "secret-lib", "1.0", hashlib.sha256(b"b").digest()),))},
+        )
+        with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+        self.assertEqual(str(ctx.exception), "AAB dependencies.pb library digests differ (count=1)")
+        self.assertNotIn("secret-lib", str(ctx.exception))
+
+        # app-metadata.properties content mismatch fails closed.
+        self._make_matching_pair(
+            cand={"app_metadata_bytes": b"appMetadataVersion=1.1\nandroidGradlePluginVersion=9.4.0\n"},
+        )
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, "app-metadata.properties differs"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # ZIP compression method mismatch fails closed.
+        self._make_matching_pair(cand={"stored_entries": ("base/assets/config/flags.json",)})
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"ZIP compression differs.*'assets': 1"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+    def test_diagnose_reports_all_redacted_findings_without_weakening_qualify(self):
+        ref_dex = {
+            "base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity",)),
+            "base/dex/classes2.dex": make_dex(classes=("a.b",)),
+        }
+        cand_dex = {"base/dex/classes.dex": make_dex(classes=("org.example.release.MainActivity", "z.b"))}
+        startup_on = {"isDexLayoutOptimizationEnabled": True, "isProfileGuidedOptimizationEnabled": True}
+        cand_map = DEFAULT_MAPPING.replace("org.example.release.Repo -> a.b:", "org.private.Extra -> z.b:")
+        self._make_matching_pair(
+            ref={
+                "dex_files": ref_dex,
+                "r8_json_bytes": default_r8_json(dex_files=ref_dex, startup_opt=startup_on),
+                "dependencies_bytes": make_dependencies_pb(metadata_only=(("androidx.ui", "ui", "1.0"),)),
+            },
+            cand={
+                "dex_files": cand_dex,
+                "r8_json_bytes": default_r8_json(dex_files=cand_dex, startup_opt=None),
+                "proguard_map_bytes": cand_map.encode("utf-8"),
+                "r8_dir_mapping": cand_map,
+                "dependencies_bytes": make_dependencies_pb(metadata_only=()),
+            },
+        )
+        report = hr.diagnose_aabs(self.ref_aab, self.cand_aab)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["scope"], "static-aab-diagnostics-only")
+        self.assertFalse(report["authorizes_qualification"])
+        categories = [item["category"] for item in report["findings"]]
+        self.assertEqual(categories, ["r8_metadata", "r8_classes"])
+        self.assertIn("dex_layout_optimization, profile_guided_optimization, startup_dex", report["findings"][0]["message"])
+        self.assertIn("only_gradle=1 only_kiln=1; synth=0/0 merged=0/0 unmerged=1/1", report["findings"][1]["message"])
+        self.assertNotIn("Extra", json.dumps(report))
+        self.assertEqual(report["notes"], ["dependencies.pb metadata-only (non-digest) entries differ (gradle=1 kiln=0)"])
+
+        # CLI diagnose exits 1 when diffs exist and 0 when clean.
+        diag_argv = ["diagnose", "--reference", str(self.ref_aab), "--candidate", str(self.cand_aab), "--json"]
+        jbuf = io.StringIO()
+        with redirect_stdout(jbuf), self.assertRaises(SystemExit) as exited:
+            hr.main(diag_argv)
+        self.assertEqual(exited.exception.code, 1)
+        cli_payload = json.loads(jbuf.getvalue())
+        self.assertFalse(cli_payload["ok"])
+        self.assertFalse(cli_payload["authorizes_qualification"])
+
+        self._make_matching_pair()
+        hbuf = io.StringIO()
+        with redirect_stdout(hbuf):
+            hr.main(["diagnose", "--reference", str(self.ref_aab), "--candidate", str(self.cand_aab)])
+        self.assertIn("no static AAB parity differences found", hbuf.getvalue())
 
     def test_gate_clones_cleanly_strips_secrets_and_wires_release_qualification(self):
         # Verify checkout excludes ignored credentials and uncommitted edits.

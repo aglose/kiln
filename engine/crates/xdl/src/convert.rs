@@ -811,6 +811,9 @@ impl Names<'_> {
                         if cfg["deviceTest"] == true {
                             android_device_test = true;
                             facts.push(Fact::one("android.deviceTest", "true"));
+                            if let Some(runner) = text(cfg, "deviceRunner") {
+                                facts.push(Fact::one("android.deviceRunner", quote(&runner)));
+                            }
                         }
                         if let Some(minor) = cfg["compileSdkMinor"].as_i64().filter(|v| *v != 0) {
                             facts.push(Fact::one("android.compileSdkMinor", minor.to_string()));
@@ -1266,6 +1269,9 @@ impl Names<'_> {
             placeholders(&at(""), &x["placeholders"], &mut f);
             rules(&at(""), x, &mut f);
             flavors.push(name);
+        }
+        if features.contains("baselineProfile") && a["dexLayoutOptimization"] == true {
+            f.push(Fact::one("baselineProfile.dexLayoutOptimization", "true"));
         }
         let mut measured = vec![];
         for x in list(a, "buildTypes") {
@@ -2172,9 +2178,9 @@ mod tests {
             "modules": [
                 {
                     "path": ":app", "dir": "app", "kind": "androidApplication", "agp": "9.6.0-alpha08",
-                    "plugins": ["com.android.build.gradle.AppPlugin"],
+                    "plugins": ["com.android.build.gradle.AppPlugin", "androidx.baselineprofile.gradle.consumer.BaselineProfileConsumerPlugin"],
                     "versions": {"kotlin": "2.4.21"},
-                    "android": {"namespace": "a.app", "applicationId": "a.app", "lint": {"ignoreTestSources": true}, "compileSdk": 37, "minSdk": 33, "targetSdk": 37, "features": {}, "buildTypes": [{"name": "debug", "debuggable": true}], "flavors": [], "packaging": {}, "tests": {}},
+                    "android": {"dexLayoutOptimization": true, "namespace": "a.app", "applicationId": "a.app", "lint": {"ignoreTestSources": true}, "compileSdk": 37, "minSdk": 33, "targetSdk": 37, "features": {}, "buildTypes": [{"name": "debug", "debuggable": true}], "flavors": [], "packaging": {}, "tests": {}},
                     "declared": {"implementation": [{"module": ":shared"}]},
                     "tasks": {"java": {"source": "11", "target": "11"}, "kotlin": {"free": [], "jvmTarget": "11", "optIn": [], "pluginOptions": []}}
                 },
@@ -2190,7 +2196,7 @@ mod tests {
                     "compose": true,
                     "kmp": {
                         "targets": {
-                            "android": {"namespace": "a.shared", "compileSdk": 37, "minSdk": 33, "java": 11, "hostTest": true, "deviceTest": true},
+                            "android": {"namespace": "a.shared", "compileSdk": 37, "minSdk": 33, "java": 11, "hostTest": true, "deviceTest": true, "deviceRunner": "sample.CustomRunner"},
                             "jvm": {"targetName": "desktop", "java": 11}
                         },
                         "room": {"schemaDirectory": "schemas", "version": 3},
@@ -2243,7 +2249,10 @@ mod tests {
         let s = Sources::parse(Path::new("/tmp/demo"), done.files[0].1.clone(), None, files).unwrap();
         let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(p.android_plugin, crate::project::AndroidPlugin::V9_6_0Alpha08);
+        assert!(p.module(":app").unwrap().features.baseline_profile.as_ref().unwrap().dex_layout_optimization);
         assert!(p.module(":app").unwrap().lint.ignore_test_sources);
+        assert_eq!(p.module(":shared").unwrap().testing.runner.as_deref(), Some("sample.CustomRunner"));
+        assert!(p.module(":shared@jvm").unwrap().testing.runner.is_none());
         assert!(!p.module(":shared").unwrap().lint.ignore_test_sources);
         assert_eq!(p.ksp_version.as_deref(), Some("2.3.14"));
         assert!(p.module(":shared").unwrap().dependencies.iter().any(|d| d.bucket == crate::project::Bucket::RuntimeClasspath));

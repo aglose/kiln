@@ -28,6 +28,39 @@ final class Names implements CompilerLookupTracker {
     public void recordLookup(String file, String scope, ScopeKind kind, String name) { of.computeIfAbsent(file, k -> ConcurrentHashMap.newKeySet()).add(hash(scope, name)); }
     public void clear() { of.clear(); }
 
+    // Some compilers emit no lookups for a file that only declares enum
+    // entries or a literal String. Recognize only a closed grammar. Reject
+    // imports, interpolation, type references, annotations and nested comments.
+    static boolean literalOnly(String source) {
+        if (source.length() > 65536 || source.indexOf('$') >= 0) return false;
+        int end = source.indexOf('\n');
+        if (end < 0 || !source.substring(0, end).trim().matches("package [a-zA-Z_][a-zA-Z_0-9.]*")) return false;
+        String body = source.substring(end + 1).trim();
+        if (body.startsWith("/**")) {
+            int close = body.indexOf("*/", 3);
+            if (close < 0 || body.substring(2, close).contains("/*")) return false;
+            body = body.substring(close + 2).trim();
+        }
+        if (body.startsWith("internal ")) body = body.substring(9).trim();
+        if (body.startsWith("enum class ") && body.endsWith("}")) {
+            int brace = body.indexOf('{');
+            if (brace < 11 || !body.substring(11, brace).trim().matches("[A-Za-z_][A-Za-z0-9_]*")) return false;
+            String[] entries = body.substring(brace + 1, body.length() - 1).split(",", -1);
+            for (int i = 0; i < entries.length; i++) {
+                if (i > 0 && i == entries.length - 1 && entries[i].isBlank()) break;
+                if (!entries[i].trim().matches("[A-Za-z_][A-Za-z0-9_]*")) return false;
+            }
+            return true;
+        }
+        int equal = body.indexOf('=');
+        if (equal < 0 || !body.substring(0, equal).trim().matches("const val [A-Za-z_][A-Za-z0-9_]*")) return false;
+        String value = body.substring(equal + 1).trim();
+        int quotes = value.startsWith("\"\"\"") ? 3 : 1;
+        String delimiter = "\"".repeat(quotes);
+        return value.length() >= quotes * 2 && value.startsWith(delimiter) && value.endsWith(delimiter)
+            && !value.substring(quotes, value.length() - quotes).contains("\"");
+    }
+
     /** `merge`: only some files were compiled, so the others keep what is known about them. */
     void save(Path to, boolean merge, Set<String> sources) throws IOException {
         var all = new TreeMap<String, long[]>();
@@ -36,6 +69,20 @@ final class Names implements CompilerLookupTracker {
         all.keySet().retainAll(sources);
         // Nothing reported for a file: it may hold only comments, but that is not certain. Its count is -1, and the module then runs at every change.
         for (var f : sources) if (f.endsWith(".kt")) all.putIfAbsent(f, UNKNOWN);
+        // Revalidate even a previously empty entry on IC merge. Never turn
+        // off the conservative fallback when the tracker was entirely silent.
+        boolean tracked = all.values().stream().anyMatch(a -> a.length > 0);
+        for (var e : all.entrySet()) if (e.getValue().length == 0) {
+            e.setValue(UNKNOWN);
+            if (tracked) {
+                var path = Path.of(e.getKey());
+                try {
+                    if (Files.size(path) <= 65536 && literalOnly(Files.readString(path))) e.setValue(new long[0]);
+                } catch (IOException ignored) {
+                    // Source evidence unavailable. Keep UNKNOWN.
+                }
+            }
+        }
         var tmp = to.resolveSibling(to.getFileName() + ".new"); Files.createDirectories(to.getParent());
         try (var o = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 1 << 16))) {
             for (var e : all.entrySet()) { o.writeUTF(e.getKey()); o.writeInt(e.getValue() == UNKNOWN ? -1 : e.getValue().length); for (long x : e.getValue()) o.writeLong(x); }

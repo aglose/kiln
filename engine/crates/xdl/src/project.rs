@@ -2372,6 +2372,8 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin.module_name = Some(if project_name.is_empty() { "root".into() } else { project_name.into() });
         }
         let java = target.as_ref().filter(|t| t.0.target == "jvm").and_then(|t| self.int(t.1, "java")).or_else(|| self.int(r, "java")).unwrap_or_default();
+        let device_runner = target.as_ref().filter(|t| t.0.device_test)
+            .and_then(|t| self.text(t.1, "deviceRunner"));
         kotlin.kmp = target.map(|t| t.0);
         let publishing = self.rec(r, "publishing").map(|p| {
             let check_coord = |b: &mut Self, name: &str| -> Option<String> {
@@ -2410,7 +2412,8 @@ impl<'e, 'a> Build<'e, 'a> {
             },
             None => Lint::default(),
         };
-        let testing = self.testing(r);
+        let mut testing = self.testing(r);
+        if let Some(runner) = device_runner { testing.runner = Some(runner); }
         if kind == ModuleKind::JvmLibrary && testing.fixtures.as_ref().is_some_and(|f| f.android_resources) {
             if let Some(i) = self.rec(r, "testing").and_then(|t| self.rec(t, "fixtures")).and_then(|f| self.get(f, "androidResources")) {
                 self.error(i.at, format!("{} has no Android, so testFixtures cannot have androidResources", m.path), "remove `androidResources` or make it an androidLibrary");

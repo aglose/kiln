@@ -169,10 +169,12 @@ for migration.
 
 Install this workflow in the **private application repository**. Replace
 `REVIEWED_KILN_SHA` with a reviewed 40-character Kiln commit. Dispatch it on
-a trusted revision of the app. Each job gets a separate runner, Gradle home,
-Android user home and Kiln store. The action builds the pinned engine and
-installs SDK packages. It does not upload reports, use production credentials
-or publish an app.
+a trusted revision of the app. The action checks that the workspace HEAD
+matches the dispatch SHA before it provisions the SDK or builds the pinned
+engine. Each job gets a separate runner. The private comparison uses fresh
+`HOME` and `TMPDIR` directories, Gradle home, Android user home and Kiln store.
+The action removes its temporary directories on exit. It does not upload
+reports, use production signing credentials or publish an app.
 
 ```yaml
 name: Android migration comparison
@@ -196,13 +198,22 @@ jobs:
           check: ${{ matrix.check }}
 ```
 
+The default comparison excludes untracked files. If the reference job
+uses Firebase, prepare its test client configuration in a trusted preceding
+step and pass `services-file: ${{ runner.temp }}/google-services.json` under
+`with` alongside `check`. Supply the absolute path only. The driver copies
+that file into the disposable checkout before making the Gradle reference
+copy. The caller owns the original file and should remove it in an
+`if: always()` step. A run without the file cannot qualify Firebase behavior.
+
 The default `debug` check also runs Gradle's Android host tests and JVM
 server tests and forces a fresh Kiln test run. Each test must match by
 module, class, method and multiplicity. Failed or skipped cases, missing
 reports and changes to the lock block migration. For `debug-lint`, add
 `--lint` to the local debug command above. This compares both full lint
 runs before Greenlight filters the checks. It checks detector, severity,
-source locations and filtered baseline totals across module reports.
+message, source locations including columns, and filtered baseline totals
+across module reports.
 The SDK may report a baseline entry as fixed in one module because another
 module owns it. The comparison omits those informational hints. Keep the
 existing Greenlight job until the private comparison and handoff both pass.
@@ -227,13 +238,31 @@ python3 -B engine/tests/homesafe_device.py "$HOMESAFE" --verify-app-apk \
   --instrument-script "$APKSIM_HOME/scripts/instrument.py" --report "$PRIVATE_RESULTS/device.json"
 ```
 
-Both runners use `--headless --no-network` to keep the simulator off screen
-and limit the app to the local fake server. The Linux job pins the same
-apksim 0.95.0 image as the reference workflow. A timeout or shared failure
+Both runners use `--headless`. The macOS launcher uses `--no-network` and
+Linux uses Docker's `--network none` to allow only loopback traffic.
+For app suites that declare AndroidX Test Orchestrator, each test runs in
+isolation. Use `--e2e-mode one-process` to reproduce the older shared process.
+The Linux job pins the same apksim 0.95.0 image as the reference workflow. A timeout or shared failure
 blocks qualification even if both tools report the same failing test.
 The simulator check does not establish parity on a physical device.
 
 ### Release review
+
+Import the release variant separately. When the Android baseline profile
+plugin is applied, Kiln reads the selected R8 task's startup profile input
+to determine whether to optimize DEX layout.
+
+To diagnose differences before signing qualification, run this on a private
+runner. It compares bundle contents, startup optimization, kept classes and
+profile binding, and emits counts without naming application classes.
+
+```sh
+python3 -B engine/tests/homesafe_release.py diagnose \
+  --reference "$GRADLE_AAB" --candidate "$KILN_AAB" --json
+```
+
+Even a clean diagnostic result cannot qualify a release. It checks signing
+structure only. The following comparison verifies the signer and R8 reports.
 
 Use the private runner's prebuilt bundles and R8 evidence. Supply the independently
 trusted upload certificate fingerprint (SHA-256), never a private key or password.

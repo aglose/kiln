@@ -1182,6 +1182,8 @@ record KmpAndroid with Android {
   hostTest: Bool = false
   /// Enable AGP 9's androidDeviceTest source set.
   deviceTest: Bool = false
+  /// Instrumentation runner for this target's device tests.
+  deviceRunner: String?
   /// Required resource prefix.
   resourcePrefix: ResourcePrefix?
   /// Shrinker rules for the consuming application.

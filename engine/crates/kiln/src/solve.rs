@@ -34,9 +34,15 @@ fn deps(p: &Project, m: &Module, v: &Variant, scope: Scope, buckets: &[Bucket], 
                 let bom = matches!(d.on, On::Platform(_)); let version = l.version.as_deref().unwrap_or(""); let version = match version.strip_suffix("!!") { Some(s) => Want { strictly: s.into(), requires: s.into(), ..Default::default() }, None => Want::of(version) };
                 // Kotlin's plugin gives its own libraries its version when nobody names one.
                 if l.version.is_none() && l.group == "org.jetbrains.kotlin" && !bom { slot.1.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: Want::of(&p.kotlin_version), constraint: true, ..Default::default() }); }
-                // In a module without Android its plugin also asks for the part that fits what runs the tests.
-                if m.tests.is_some() && !m.testing.kotlin_test_without_framework && (m.android.is_none() || m.kotlin.kmp.is_some()) && l.group == "org.jetbrains.kotlin" && l.name == "kotlin-test" {
-                    let part = if m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.group == "org.junit.jupiter")) { "junit5" } else { "junit" };
+                // KMP device tests inherit commonTest independently of the
+                // host framework. AndroidJUnitRunner needs the JUnit 4 adapter.
+                let device = scope == Scope::Device && d.scope == Scope::Device
+                    && m.kotlin.kmp.as_ref().is_some_and(|k| k.device_test)
+                    && m.testing.runner.as_deref() == Some("androidx.test.runner.AndroidJUnitRunner");
+                let host = m.tests.is_some() && !m.testing.kotlin_test_without_framework
+                    && (m.android.is_none() || m.kotlin.kmp.is_some());
+                if (device || host) && l.group == "org.jetbrains.kotlin" && l.name == "kotlin-test" {
+                    let part = if !device && m.dependencies.iter().any(|d| matches!(&d.on, On::Library(l) if l.group == "org.junit.jupiter")) { "junit5" } else { "junit" };
                     slot.0.push(Dep { group: l.group.as_str().into(), name: l.name.as_str().into(), version: version.clone(), capabilities: vec![(l.group.as_str().into(), format!("kotlin-test-framework-{part}").as_str().into())], ..Default::default() });
                 }
                 let files = d.artifact.iter().map(|a| Named {
@@ -1065,6 +1071,28 @@ fn library_device_runtime_orders_metro_and_project_deps_like_gradle() {
 mod source_tool_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn kmp_device_tests_select_junit4_for_common_test_only_on_device_paths() {
+        let root = folder();
+        crate::files::write(&root.join("kiln.xdl"), br#"project { name "sample", tools { kotlin "2.4.21" } }"#).unwrap();
+        crate::files::write(&root.join("lib/kiln.xdl"), br#"kmpLibrary {
+            android { namespace "sample.lib", compileSdk 36, minSdk 26, deviceTest true,
+                      deviceRunner "androidx.test.runner.AndroidJUnitRunner" }
+            commonTest { implementation ["org.jetbrains.kotlin:kotlin-test:2.4.21"] }
+        }"#).unwrap();
+        let p = kiln_xdl::load(&root, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut m = p.module(":lib").unwrap().clone();
+        let v = m.variants().remove(0);
+        let junit = |module: &Module, scope, buckets| deps(&p, module, &v, scope, buckets, None)
+            .iter().any(|d| d.capabilities.iter().any(|(_, name)| &**name == "kotlin-test-framework-junit"));
+        assert!(junit(&m, Scope::Device, COMPILE));
+        assert!(junit(&m, Scope::Device, RUNTIME));
+        assert!(!junit(&m, Scope::Main, COMPILE));
+        m.testing.runner = None;
+        assert!(!junit(&m, Scope::Device, COMPILE));
+        crate::files::remove(&root).unwrap();
+    }
 
     fn project(root: &Path, top: &str, module: &str) -> Project {
         crate::files::write(&root.join("kiln.xdl"), format!("project {{\n  name \"x\"\n  tools {{ kotlin \"2.3.0\" }}\n  repositories [{{ url \"file://{}/repo\" }}]\n  {top}\n}}\n", root.display()).as_bytes()).unwrap();

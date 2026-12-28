@@ -4,6 +4,9 @@ inputs:
   check:
     description: Choose debug, debug-lint, device, or release-import
     default: debug
+  services-file:
+    description: Optional absolute path to a runner-local google-services.json, never the contents
+    default: ''
 runs:
   using: composite
   steps:
@@ -14,6 +17,7 @@ runs:
         PRIVATE: ${{ github.event.repository.private }}
         EVENT_NAME: ${{ github.event_name }}
         MODE: ${{ inputs.check }}
+        SERVICES_FILE: ${{ inputs.services-file }}
         KILN_CMDLINE_TOOLS: '24.0'
       run: |
         set -euo pipefail
@@ -32,8 +36,26 @@ runs:
           release-import) set -- --variant release --import-only ;;
           *) echo 'Unknown Android gate'; exit 1 ;;
         esac
+        if [[ "$(git -C "$GITHUB_WORKSPACE" rev-parse --verify HEAD 2>/dev/null)" != "$GITHUB_SHA" ]]; then
+          echo 'The application checkout must match the dispatched commit.'
+          exit 1
+        fi
+        if [[ -n "$SERVICES_FILE" ]]; then
+          if [[ "$SERVICES_FILE" != /* || ! -f "$SERVICES_FILE" || ! -r "$SERVICES_FILE" ]]; then
+            echo 'Expected a readable services file at an absolute path.'
+            exit 1
+          fi
+          set -- "$@" --services "$SERVICES_FILE"
+        fi
+        unset SERVICES_FILE
         cd "$ACTION_DIR/../engine"
         python3 tests/install_sdk.py 'platforms;android-37.0' 'platforms;android-36' 'build-tools;36.0.0' 'cmdline-tools;24.0'
         cargo build --target-dir target --locked --release -j 2 -p kiln
         export PATH="$PWD/target/release:$PATH"
+        # Keep the provisioned SDK and Rust toolchain, but give the private
+        # build a clean home even on runners with user-level caches.
+        scratch="$(mktemp -d "$RUNNER_TEMP/kiln-private.XXXXXXXX")"
+        trap 'rm -rf -- "$scratch"' EXIT
+        export HOME="$scratch/home" TMPDIR="$scratch/tmp"
+        mkdir -m 700 "$HOME" "$TMPDIR"
         python3 -B "$driver" "$GITHUB_WORKSPACE" "$@"

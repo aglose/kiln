@@ -13,7 +13,7 @@ def findings(root, reports):
             raise ValueError("Expected lint results")
         for issue in xml:
             issue_id, severity = issue.attrib["id"], issue.attrib["severity"]
-            if issue.tag != "issue" or not issue_id or not severity or severity in ("Error", "Fatal"):
+            if issue.tag != "issue" or not issue_id or severity not in ("Warning", "Information", "Hint"):
                 raise ValueError("Invalid or failing lint result")
             if issue_id == "LintBaselineFixed":
                 # Each isolated run sees only part of the app. The same unused
@@ -31,10 +31,14 @@ def findings(root, reports):
                 path = Path(location.attrib["file"])
                 if not path.is_absolute():
                     path = root / "androidApp" / path
-                locations.append((path.resolve().relative_to(root.resolve()), location.get("line")))
+                locations.append((path.resolve().relative_to(root.resolve()), location.get("line"), location.get("column")))
             if not locations:
                 raise ValueError("Unlocated lint finding")
-            result[issue_id, severity, tuple(locations)] += 1
+            # Multiple calls on one line can produce different diagnostics
+            # for the same rule. Keep the text private and normalize only
+            # the disposable checkout prefix, never source filenames.
+            message = issue.attrib["message"].replace(str(root.resolve()) + "/", "").replace(str(root.absolute()) + "/", "")
+            result[issue_id, severity, message, tuple(locations)] += 1
     if not any(key[0] == "LintBaseline" for key in result):
         raise ValueError("Expected the application lint baseline")
     return result

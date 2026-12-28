@@ -16,10 +16,38 @@ public final class AndroidTest {
     public static void main(String[] a) throws Exception {
         for (var l : Files.readAllLines(Path.of(a[0]))) jars.put(Path.of(l).getFileName().toString().replaceFirst("-[0-9][^-]*(-jre)?\\.jar$", ""), l);
         android = a[1]; work = Files.createDirectories(Path.of(a[2]));
+        test("lookup coverage", AndroidTest::lookupCoverage);
         test("transform", AndroidTest::transform); test("transform again", AndroidTest::transformAgain); test("transform a jar", AndroidTest::transformJar); test("hilt", AndroidTest::hilt);
         test("dex again", AndroidTest::dexAgain); test("dex below 24", AndroidTest::dexOld); test("globals", AndroidTest::globals); test("l8", AndroidTest::l8);
         test("library manifest", AndroidTest::libraryManifest); test("application manifest", AndroidTest::appManifest);
         System.out.println(passed + " checks passed, " + failed + " failed"); System.exit(failed == 0 ? 0 : 1);
+    }
+
+    static void lookupCoverage() throws Exception {
+        String pkg = "package test.sample\n";
+        for (String body : List.of("enum class A { B, C, }", "/** docs */ internal enum class A { B }",
+                "const val TEXT = \"ok\"", "const val TEXT = \"\"\"a\nb\"\"\""))
+            check("no external references", Names.literalOnly(pkg + body));
+        for (String body : List.of("import a.B\nenum class A { B }", "enum class A : T { B }",
+                "enum class A { B; fun f() = external() }", "const val TEXT = \"$external\"",
+                "const val TEXT = \"a\" + OTHER + \"b\"", "const val TEXT = OTHER",
+                "/** /* nested */ enum class A { B }", "@Marker enum class A { B }"))
+            check("unknown references", !Names.literalOnly(pkg + body));
+        Path file = work.resolve("Literal.kt"), saved = work.resolve("lookups");
+        Files.writeString(file, pkg + "enum class A { B }");
+        var names = new Names();
+        var sources = Set.of(file.toString(), "Tracked.kt");
+        names.save(saved, false, sources);
+        check("silent tracker", Names.load(saved).get(file.toString()) == Names.UNKNOWN);
+        names.of.put("Tracked.kt", Set.of(1L));
+        names.save(saved, false, sources);
+        check("proved empty", Names.load(saved).get(file.toString()) != Names.UNKNOWN);
+        Files.writeString(file, pkg + "fun f() = external()");
+        names.save(saved, true, sources);
+        check("recheck on merge", Names.load(saved).get(file.toString()) == Names.UNKNOWN);
+        Files.delete(file);
+        names.save(saved, true, sources);
+        check("missing source", Names.load(saved).get(file.toString()) == Names.UNKNOWN);
     }
 
     // --- transform

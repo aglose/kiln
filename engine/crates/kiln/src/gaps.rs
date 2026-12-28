@@ -415,6 +415,9 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
             if cfg["deviceTest"].as_bool().unwrap_or(false) != k.device_test {
                 out.push("KMP Android deviceTest setting differs".into());
             }
+            if k.device_test && cfg["deviceRunner"].as_str() != module.testing.runner.as_deref() {
+                out.push("KMP Android device test runner differs".into());
+            }
             if cfg["namespace"] != a.namespace || cfg["compileSdk"] != a.compile_sdk || cfg["compileSdkMinor"].as_i64().unwrap_or(0) != a.compile_sdk_minor.unwrap_or(0) || cfg["minSdk"] != a.min_sdk {
                 out.push("KMP Android namespace or SDK differs".into());
             }
@@ -652,6 +655,11 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
     for (name, ours) in [("noCompress", &k.packaging.no_compress), ("locales", &k.packaging.locales)] {
         if e[name].is_array() && words(&e[name]).into_iter().collect::<BTreeSet<_>>() != ours.iter().map(String::as_str).collect() {
             out.push(format!("{name} differ for this variant"));
+        }
+    }
+    if let Some(enabled) = x["android"]["dexLayoutOptimization"].as_bool() {
+        if m.features.baseline_profile.as_ref().is_none_or(|profile| profile.dex_layout_optimization != enabled) {
+            out.push("baselineProfile dex layout optimization differs for this variant".into());
         }
     }
     if m.is_feature() && x["deviceTests"] == true { out.push("tests on a device for a dynamic feature are not supported".into()); }

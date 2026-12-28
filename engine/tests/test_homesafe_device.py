@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 from subprocess import CompletedProcess
 import sys
@@ -36,6 +37,10 @@ def write_xml(path, cases, *, root_tag="testsuite", extra_attrs=None):
 
 class DeviceQualificationTests(unittest.TestCase):
     def setUp(self):
+        # Script fixtures model the macOS launcher even on Linux CI.
+        platform = patch.object(sys, "platform", "darwin")
+        platform.start()
+        self.addCleanup(platform.stop)
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -91,7 +96,8 @@ class DeviceQualificationTests(unittest.TestCase):
     def test_headless_enforcement_rejects_gui_flags_and_non_headless_binary(self):
         for bad in (["--window", "front"], ["--window=canvas"], ["--float-on-top"],
                     ["--no-headless"], ["--engine", "droidsim"], ["--live-network"],
-                    ["--network", "record"], ["--", "--headless"]):
+                    ["--network", "record"], ["--", "--headless"],
+                    ["--apksim", "other"], ["--apk=other"]):
             with self.assertRaises(hd.Blocked):
                 hd.verify_headless_runner(self.make_runner(extra_args=tuple(bad)))
 
@@ -104,6 +110,11 @@ class DeviceQualificationTests(unittest.TestCase):
         no_net_flag.write_text("#!/bin/sh\necho --headless only\n", encoding="utf-8")
         with self.assertRaisesRegex(hd.Blocked, "does not declare --no-network"):
             hd.verify_headless_runner(self.make_runner(apksim_bin=no_net_flag))
+
+        with patch.object(sys, "platform", "linux"):
+            with self.assertRaisesRegex(hd.Blocked, "use --apksim-image"):
+                hd.verify_headless_runner(self.make_runner())
+            hd.verify_headless_runner(hd.RunnerConfig(mode="docker", docker_image="apksim:0.95.0"))
 
         with patch.dict(os.environ, {
             "APKSIM_WINDOW": "front",
@@ -169,15 +180,39 @@ class DeviceQualificationTests(unittest.TestCase):
         cmd_docker = hd.build_instrument_command(
             docker_runner, kmp_pair.gradle_app, kmp_pair.gradle_test, xml, kmp_pair.suite,
             stage_dir=stage, grant_permissions=False)
-        self.assertEqual(cmd_docker[:4], ["docker", "run", "--rm", "-v"])
+        self.assertEqual(cmd_docker[:6], ["docker", "run", "--rm", "--network", "none", "-v"])
         self.assertIn("--entrypoint", cmd_docker)
         self.assertIn("instrument.py", cmd_docker)
-        self.assertEqual(cmd_docker[-3:], ["--", "--headless", "--no-network"])
+        self.assertEqual(cmd_docker[-2:], ["--", "--headless"])
+        self.assertNotIn("--no-network", cmd_docker)
         # Self-instrumenting KMP suite stages one test.apk passed as both app and test.
         self.assertEqual(cmd_docker[cmd_docker.index("ghcr.io/example/apksim:0.95.0") + 1:
                                     cmd_docker.index("ghcr.io/example/apksim:0.95.0") + 3],
                          ["test.apk", "test.apk"])
         self.assertTrue((stage / "test.apk").is_file())
+
+    def test_default_isolation_matches_orchestrator_without_parallel_jvms(self):
+        runner = hd.build_runner_config(hd.parse_args([
+            "source", "--instrument-script", str(self.instrument_script),
+            "--apksim-bin", str(self.root / "runner with spaces" / "apksim"),
+        ]))
+        self.assertEqual(runner.e2e_mode, "auto")
+        e2e = self.make_pair(orchestrator=True)
+        xml = self.root / "result.xml"
+
+        def command(config, pair):
+            return hd.build_instrument_command(config, pair.gradle_app, pair.gradle_test, xml, pair.suite)
+
+        cmd = command(runner, e2e)
+        self.assertEqual(cmd.count("--isolate"), 1)
+        self.assertEqual(cmd[cmd.index("-j") + 1], "1")
+        self.assertEqual(cmd[cmd.index("--prewarm") + 1], "off")
+        self.assertIn("--keep-class-errors", cmd)
+        self.assertEqual(shlex.split(cmd[cmd.index("--apksim") + 1]), [str(runner.apksim_bin)])
+        self.assertEqual(cmd[-3:], ["--", "--headless", "--no-network"])
+        self.assertNotIn("--isolate", command(runner, self.make_pair(index=2)))
+        self.assertNotIn("--isolate", command(runner, self.make_pair(kind="kmp")))
+        self.assertNotIn("--isolate", command(self.make_runner(e2e_mode="one-process"), e2e))
 
     def test_discover_suites_finds_e2e_and_kmp_and_catches_dropped_kmp_targets(self):
         project = self.root / "proj"
@@ -287,6 +322,7 @@ class DeviceQualificationTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertTrue(report["headless"])
         self.assertTrue(report["no_network"])
+        self.assertFalse(any(v["isolated"] for v in report["suites"]))
         self.assertEqual(report["totals"]["passed_both"], 3)
         # Redacted by default: private suite names must not appear in report JSON.
         self.assertNotIn("secret-e2e", report_path.read_text(encoding="utf-8"))
