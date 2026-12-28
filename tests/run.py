@@ -230,7 +230,7 @@ class Check:
         for f in ("gp", "ge", "go"): (self.t / f).write_text("")
         keep, late = late, self.t / "h/.cache/tandoor-store-any"; late.parent.mkdir(parents=True, exist_ok=True); live = late.parent / "tandoor-live"
         slow = "const fs = require('fs'), d = process.env.TO; let i = 0; const f = () => { fs.mkdirSync(d + '/c' + i, { recursive: true }); fs.writeFileSync(d + '/c' + i + '/x', ''); if (++i < 20) setTimeout(f, 100) }; f()"
-        b, _ = begin(slow); time.sleep(0.5); a = act("action.sh", TANDOOR_FETCHING="true"); code = f"import sys; sys.path.insert(0, {str(TANDOOR.parent)!r}); from tandoorlib import run; print(run.default_store('x'))"
+        b, _ = begin(slow); self.ok("a slow fetch starts in the background", b.stdout.strip() == "true", b.stdout + b.stderr); time.sleep(0.5); a = act("action.sh", TANDOOR_FETCHING="true"); code = f"import sys; sys.path.insert(0, {str(TANDOOR.parent)!r}); from tandoorlib import run; print(run.default_store('x'))"
         look = lambda: subprocess.run([sys.executable, "-c", code], env=dict(os.environ, TANDOOR_FETCH=self.env["TANDOOR_FETCH"], TANDOOR_STORE=str(live), TANDOOR_PUBLISH=str(late)), capture_output=True, text=True); p = look()
         self.ok("the step ends in the middle of unpacking: nothing is lost", a.returncode == 0 and p.stdout.strip() == str(live) and len(list(live.iterdir())) == 20 and not late.exists(), a.stdout + a.stderr + p.stdout + p.stderr)
         b, _ = begin(slow); time.sleep(0.5); a = act("key.sh", TANDOOR_FETCH=self.env["TANDOOR_FETCH"]); time.sleep(0.5); self.ok("a second step takes the place of a fetch that still runs", a.returncode == 0 and not late.exists() and "tasks=any" in (self.t / "go").read_text(), a.stdout + a.stderr)
