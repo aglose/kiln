@@ -426,7 +426,10 @@ def imperative_project(root, scripts, root_script=""):
     (root / "build.gradle").write_text("""\
 buildscript {
     repositories { google(); mavenCentral() }
-    dependencies { classpath "com.android.tools.build:gradle:9.3.2" }
+    dependencies {
+        classpath "com.android.tools.build:gradle:9.3.2"
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0"
+    }
 }
 """ + root_script, encoding="utf-8")
     for name, script in scripts.items():
