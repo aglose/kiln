@@ -252,10 +252,14 @@ def check(root, gradle):
         return {m["path"]: m for m in json.loads(model.read_text())["modules"]}
 
     def with_gradle():
+        # Paparazzi appends to the report. Element X clears it before each execution.
+        report = root / "ui/build/reports/paparazzi/debug"
+        if report.exists():
+            shutil.rmtree(report)
         found = run_gradle(":ui:testDebugUnitTest")
         config = json.loads((root / "ui/build/intermediates/paparazzi/debug/resources.json").read_text())
         home = Path(os.environ.get("GRADLE_USER_HOME", Path.home() / ".gradle"))
-        return found, (said(printed(root / "ui/build/test-results/testDebugUnitTest")), images(root / "ui/build/reports/paparazzi/debug"), resources(config, root / "ui", home))
+        return found, (said(printed(root / "ui/build/test-results/testDebugUnitTest")), images(report), resources(config, root / "ui", home))
 
     def with_tandoor(out=root / ".tandoor", *, offline=True):
         report = tandoor(root, "test", ":ui", "--locked", *(["--offline"] if offline else []), "--once", env={"TANDOOR_OUT": str(out)})
