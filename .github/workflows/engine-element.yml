@@ -18,7 +18,9 @@ jobs:
     timeout-minutes: 90
     env:
       ELEMENT_REVISION: 608f229d28723c9d22af28c4be198c80e0c5e534
-      GRADLE_OPTS: -Dorg.gradle.workers.max=4 -Dorg.gradle.parallel=false -Dorg.gradle.jvmargs=-Xmx4g
+      # Reuse the same daemon for import and assembly. Bound the combined
+      # compiler and packager heap below the pinned project's 8 GiB default.
+      GRADLE_OPTS: -Dorg.gradle.workers.max=2 -Dorg.gradle.parallel=false -Dorg.gradle.jvmargs=-Xmx6g
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -50,7 +52,17 @@ jobs:
       - name: Check import refusal and verify Gradle split APKs
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/element-gradle
-        run: python3 -u engine/tests/element_x.py element-x --reference-apks
+        run: |
+          df -h .
+          python3 -u engine/tests/element_x.py element-x --reference-apks
+      - name: Report runner capacity on failure
+        if: failure()
+        run: |
+          df -h .
+          free -h
+          du -sh "$RUNNER_TEMP/element-gradle" element-x engine/target || true
+          grep -hoE 'OutOfMemoryError|Java heap space|No space left on device|GC overhead limit exceeded' \
+            "$RUNNER_TEMP"/element-gradle/daemon/*/daemon-*.out.log | tail -20 || true
       - uses: actions/cache/save@v5
         if: github.ref == 'refs/heads/main' && steps.downloads.outputs.cache-hit != 'true'
         with:

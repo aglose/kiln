@@ -213,10 +213,17 @@ gradle.taskGraph.whenReady {
     }
 }
 """)
-    subprocess.run(["./gradlew", "-q", "--no-configuration-cache", "--no-configure-on-demand",
+    # AGP schedules one packaging worker per ABI plus the universal APK.
+    # Avoid packaging several copies of the native SDK at once. A fresh
+    # reference job has no subsequent build to consume local cache entries.
+    assembly = [
+        "--max-workers=1", "--no-build-cache", "-Pkotlin.compiler.execution.strategy=in-process",
+        ":app:assembleFdroidDebug",
+    ] if build_apks else []
+    subprocess.run(["./gradlew", "-q", "--stacktrace", "--no-configuration-cache", "--no-configure-on-demand",
                     "-Dorg.gradle.unsafe.isolated-projects=false", "-I", str(probe),
                     ":app:copyFdroidDebugLicenseeReportToAssets", ":kilnAuditResources",
-                    *([":app:assembleFdroidDebug"] if build_apks else [])], cwd=root, check=True)
+                    *assembly], cwd=root, check=True)
     verify_test_resources(root)
     if build_apks:
         reference_apks(root)
