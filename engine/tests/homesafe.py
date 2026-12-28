@@ -47,7 +47,20 @@ def checkout(source, dest, env, services):
         raise Blocked("source checkout not found")
     # A local clone excludes ignored credentials, uncommitted edits and outputs.
     run(source, env, ["git", "clone", "--quiet", "--local", "--shared", "--", str(source), str(dest)], "clone")
-    if (any((dest / name).exists() for name in ("kiln.lock", "kiln.xdl", ".kiln", "local.credentials.properties",
+    # HomeSafe can carry a debug model alongside Gradle. Reimport independently
+    # in this disposable clone, including for release, without inheriting its lock.
+    lock = dest / "kiln.lock"
+    model = dest / "kiln.xdl"
+    if lock.is_file() and model.is_file() and not lock.is_symlink() and not model.is_symlink():
+        data = lock.read_bytes()
+        if b"\n[import]\ndebug\n" in data and b"\n[import scope]\nandroid\n" in data:
+            files = list(dest.rglob("kiln.xdl"))
+            if any(path.is_symlink() or not path.is_file() for path in files):
+                raise Blocked("expected regular Android debug model files")
+            for path in files:
+                path.unlink()
+            lock.unlink()
+    if (any((dest / name).exists() or (dest / name).is_symlink() for name in ("kiln.lock", "kiln.xdl", ".kiln", "local.credentials.properties",
                                                 "keystore.properties", "local.properties"))
             or any(dest.rglob("kiln.xdl"))):
         raise Blocked("expected a fresh Gradle checkout")
