@@ -469,6 +469,7 @@ pub struct AssetCopy {
     pub from: Vec<Given<String>>,
     pub from_list: Option<Given<String>>,
     pub source_dir: Option<String>,
+    pub from_property: Option<String>,
     pub into: String,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -2637,8 +2638,9 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             let has_from = self.get(x, "from").is_some();
             let has_from_list = self.get(x, "fromList").is_some();
-            if !has_from && !has_from_list {
-                self.error(i.at, format!("generatedAssets '{name}' must specify 'from' or 'fromList'"), "add `from [\"...\"]` or `fromList { property \"...\", otherwise \"\" }`");
+            let has_from_property = self.get(x, "fromProperty").is_some();
+            if !has_from && !has_from_list && !has_from_property {
+                self.error(i.at, format!("generatedAssets '{name}' must specify 'from', 'fromList' or 'fromProperty'"), "add `from [\"...\"]`, `fromList { property \"...\", otherwise \"\" }` or `fromProperty \"...\"`");
                 continue;
             }
             let from = self.items(x, "from").iter().filter_map(|item| match &item.val {
@@ -2660,15 +2662,25 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             let flatten = self.flag(x, "flatten");
             let source_dir = self.text(x, "sourceDir");
+            let from_property = self.text(x, "fromProperty");
             if let Some(dir) = &source_dir {
                 if dir.contains(['\\', '\0', ':']) || dir.split('/').any(|p| matches!(p, "" | "." | ".." | ".tandoor" | "build")) {
                     self.error(i.at, format!("generatedAssets '{name}' has invalid sourceDir"), "use a module-relative source folder without '..' or build outputs");
                 }
-                if from_list.is_none() || has_from || !include.is_empty() || !exclude.is_empty() || flatten {
-                    self.error(i.at, format!("generatedAssets '{name}' requires fromList alone with sourceDir"), "remove from, filters and flatten");
+                if from_list.is_none() || has_from || has_from_property || !include.is_empty() || !exclude.is_empty() || flatten {
+                    self.error(i.at, format!("generatedAssets '{name}' requires fromList alone with sourceDir"), "remove from, fromProperty, filters and flatten");
                 }
             }
-            out.push((name, AssetCopy { from, from_list, source_dir, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
+            if let Some(prop) = &from_property {
+                if prop.is_empty() || !prop.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+                    let at = self.get(x, "fromProperty").map_or(i.at, |f| f.at);
+                    self.error(at, format!("generatedAssets '{name}' has invalid fromProperty"), "use a plain Gradle property name");
+                }
+                if has_from || has_from_list || source_dir.is_some() || !include.is_empty() || !exclude.is_empty() || flatten {
+                    self.error(i.at, format!("generatedAssets '{name}' requires fromProperty alone"), "remove from, fromList, sourceDir, filters and flatten");
+                }
+            }
+            out.push((name, AssetCopy { from, from_list, source_dir, from_property, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
         }
         out
     }

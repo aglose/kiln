@@ -98,6 +98,8 @@ jobs:
         run: python3 -u engine/tests/action_cache.py
       - name: Verify Gradle library, fixture, unit and device classpath ordering
         run: python3 -u engine/tests/import_order.py
+      - name: Verify Gradle import of an imperative asset generator and refusal of altered ones
+        run: python3 -u engine/tests/generated_assets.py --imperative
       - name: Verify Gradle import of AndroidX Test Orchestrator execution
         run: python3 -u engine/tests/device_orchestrator.py --gradle "$GRADLE"
       - name: Verify Build Server Protocol 2.1 server over stdio

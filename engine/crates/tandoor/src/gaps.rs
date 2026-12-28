@@ -324,6 +324,8 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
         include: Vec<String>,
         exclude: Vec<String>,
         flatten: bool,
+        #[serde(default, rename = "fromProperty")]
+        from_property: Option<String>,
     }
     let mut covered = BTreeSet::new();
     let Some(a) = &m.android else { return covered };
@@ -340,6 +342,10 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
             let name = task.name;
             let dest = files::plain(Path::new(&task.dest));
             let matches = rules.remove(name.as_str()).is_some_and(|rule| {
+                // The same files now can be another selection after the property changes.
+                if rule.from_property != task.from_property {
+                    return false;
+                }
                 let Ok(sources) = crate::package::asset_sources(p, m, rule) else { return false };
                 let mut include = rule.include.clone();
                 let mut exclude = rule.exclude.clone();
@@ -843,7 +849,11 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             .filter(|n| !mine.contains_key(n)).collect();
         for (name, c) in mine {
             let expected = &theirs[name];
-            if expected[0] != c.java_type || !constant(p, m, &v, c).is_ok_and(|v| expected[1] == v) {
+            // An empty or coincidentally equal string must not freeze a selection that Gradle follows.
+            let source = a["constantsInEffect"][name]["assetNames"].as_str();
+            let wrong_rule = source.is_some_and(|rule| !matches!(&c.value,
+                tandoor_xdl::project::ConstantValue::AssetNames(actual) if actual == rule));
+            if wrong_rule || expected[0] != c.java_type || !constant(p, m, &v, c).is_ok_and(|v| expected[1] == v) {
                 odd.insert(name);
             }
         }
@@ -2136,6 +2146,32 @@ mod tests {
         w("local.properties", "selection=PRIVATE");
         let errors = check(&model(vec![], false));
         assert!(errors.contains("generatedAssets differ") && !errors.contains("PRIVATE"), "{errors}");
+
+        // An imperative generator is matched only by the property it reads, not by the same files.
+        w("app/local.properties", &format!("selection={}", src.display()));
+        w("app/tandoor.xdl", &base_xdl(r#"generatedAssets [copyConfigPatches: { fromProperty "selection" }]"#));
+        let mut follows = model(vec![], true);
+        assert!(check(&follows).contains("generatedAssets differ"));
+        follows["modules"][0]["generatedAssets"][0]["fromProperty"] = "selection".into();
+        assert_eq!(check(&follows), "");
+        for other in [r#"fromProperty "another""#, r#"from ["patches/a.json"]"#] {
+            w("app/tandoor.xdl", &base_xdl(&format!("generatedAssets [copyConfigPatches: {{ {other} }}]\n")));
+            assert!(check(&follows).contains("generatedAssets differ"), "{other}");
+        }
+
+        let module = &mut follows["modules"][0];
+        module["android"]["features"]["buildConfig"] = true.into();
+        module["android"]["constantsInEffect"] = serde_json::json!({"FILES": {"assetNames": "copyConfigPatches"}});
+        module["effective"]["buildConfigFields"] = serde_json::json!({"FILES": ["String", "\"a.json\""]});
+        let field = |value: &str| {
+            w("app/tandoor.xdl", &base_xdl(&format!(r#"
+              generatedAssets [copyConfigPatches: {{ fromProperty "selection" }}]
+              buildConfig [FILES: {value}]
+            "#)));
+            check(&follows)
+        };
+        assert_eq!(field(r#"{ assetNames "copyConfigPatches" }"#), "");
+        assert!(field(r#""a.json""#).contains("BuildConfig"));
 
         crate::files::remove(&d).unwrap();
     }

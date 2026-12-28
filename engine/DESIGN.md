@@ -97,6 +97,14 @@ With `selected=b.json, a.json` in the project's root `local.properties`, Tandoor
 
 Gradle import sees the current inputs of a verified declarative `Copy` or `Sync`. To use a property, edit the generated XDL and repeat the comparison. The ordered paths and any `BuildConfig` field must match Gradle. Changing the selection makes the comparison stale under strict import. Editing only the file bytes requires a rebuild. An XDL rule cannot authorize a Gradle `doLast` action, even if it declares the same inputs and outputs.
 
+One imperative form is imported directly. A module's Groovy `build.gradle` can read a comma-separated list of paths from a Gradle property, or else from the module's own `local.properties`, and copy those files by name into a generated `main` assets folder in a single `doLast`. The importer never runs that action. It matches the complete source of the task and of the function that reads the property, then checks that the live action was compiled from those very lines and captured the expected folder and list. Any other statement, action, dependency or condition stays a named gap. The result is
+
+```
+generatedAssets [patches: { fromProperty "config_patches" }]
+```
+
+`fromProperty` follows Gradle's precedence: `-P`, `ORG_GRADLE_PROJECT_config_patches`, then `gradle.properties`. An empty project property still wins over `local.properties`. Paths must be absolute and ASCII, since a script resolves relative ones in the working directory of the Gradle daemon. A listed file that is missing is an error, where the Gradle action only prints a warning.
+
 ### Libraries
 
 Repositories are asked in the order of the file. One may have a login and rules:

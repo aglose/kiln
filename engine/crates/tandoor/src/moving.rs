@@ -418,8 +418,17 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
             for (name, rule) in rules {
                 let sources: Vec<_> = rule.from.iter().map(|s| p.outside.text(s).ok()).collect();
                 let list = rule.from_list.as_ref().map(|s| p.outside.text(s).ok());
+                let prop = rule.from_property.as_deref().map(|key| {
+                    let root_prop = p.outside.property(key).map(str::to_string);
+                    let mod_local = match tandoor_xdl::outside::Outside::module_local_property(&p.root, &m.dir, key) {
+                        Ok(val) => ("ok", val),
+                        Err(_) => ("err", None),
+                    };
+                    (root_prop, mod_local)
+                });
                 parts.push(serde_json::json!([m.path, kind, scope, name, rule.source_dir, sources,
-                    rule.from_list.is_some(), list, rule.into, rule.include, rule.exclude, rule.flatten]).to_string());
+                    rule.from_list.is_some(), list, rule.from_property, prop,
+                    rule.into, rule.include, rule.exclude, rule.flatten]).to_string());
             }
         }
     }
@@ -594,6 +603,20 @@ mod tests {
             assert!(err.contains("generated asset") && !err.contains("a,b"));
             assert_eq!(comparison_stamp(&p, &lock, "unknown"), "unknown");
         }
+        // A property that lists files is followed in the module's own local.properties.
+        write("app/tandoor.xdl", r#"androidLibrary {
+          namespace "a.b"
+          compileSdk 36
+          minSdk 24
+          generatedAssets [selected: { fromProperty "tandoor.test.files" }]
+        }"#);
+        let stamp = || comparison_stamp(&read(), &lock, &gradle);
+        write("app/local.properties", "tandoor.test.files=/a");
+        let before = stamp();
+        write("app/local.properties", "tandoor.test.files=/a\nunrelated=ignored");
+        assert_eq!(stamp(), before);
+        write("app/local.properties", "tandoor.test.files=/b");
+        assert_ne!(stamp(), before);
         files::remove(&root).unwrap();
     }
 

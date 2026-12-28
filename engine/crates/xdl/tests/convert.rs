@@ -241,8 +241,11 @@ fn declarative_generated_assets_round_trip() {
     let mut m = model();
     m["modules"][0]["generatedAssets"] = json!([
         {"name": "copyConfigPatches", "dest": "/p/core/data/build/generated/assets/configPatches", "from": ["/p/core/data/patches/second.json", "/p/core/data/patches/first.json"], "into": "", "include": ["**/*.json"], "exclude": ["**/draft/**"], "flatten": false},
-        {"name": "emptyCopy", "dest": "/p/core/data/build/generated/assets/empty", "from": [], "into": "", "include": [], "exclude": [], "flatten": false}
+        {"name": "emptyCopy", "dest": "/p/core/data/build/generated/assets/empty", "from": [], "into": "", "include": [], "exclude": [], "flatten": false},
+        {"name": "listed", "dest": "/p/core/data/build/generated/assets/listed", "from": ["/private/place/a.json"], "into": "", "include": [], "exclude": [], "flatten": false, "fromProperty": "items.list"}
     ]);
+    m["modules"][0]["android"]["features"]["buildConfig"] = json!(true);
+    m["modules"][0]["android"]["constants"]["LISTED"] = json!({"type": "String", "value": null, "from": null, "assetNames": "listed"});
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
     let text = file("core/data/tandoor.xdl");
@@ -253,7 +256,9 @@ fn declarative_generated_assets_round_trip() {
     let a = p.module(":core:data").unwrap().android.as_ref().unwrap();
     let v = p.module(":core:data").unwrap().variants().into_iter().next().unwrap();
     let rules = a.generated_assets_for(&v);
-    assert_eq!(rules.len(), 2);
+    assert_eq!(rules.len(), 3);
+    assert_eq!(rules["listed"].from_property.as_deref(), Some("items.list"));
+    assert!(text.contains("LISTED: { assetNames \"listed\" }") && !text.contains("/private/place"), "{text}");
     assert_eq!(rules["copyConfigPatches"].include, ["**/*.json"]);
     assert_eq!(rules["copyConfigPatches"].exclude, ["**/draft/**"]);
     assert!(rules["emptyCopy"].from.is_empty());

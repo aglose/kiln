@@ -177,6 +177,49 @@ def checkedTasks = java.util.concurrent.ConcurrentHashMap.newKeySet()
 def checkedTaskTypes = java.util.concurrent.ConcurrentHashMap.newKeySet()
 def workByModule = new java.util.concurrent.ConcurrentHashMap()
 def verifiedAssetCopies = new java.util.concurrent.ConcurrentHashMap()
+def verifiedImperativeAssetTasks = java.util.concurrent.ConcurrentHashMap.newKeySet()
+def verifiedImperativeAssetMeta = new java.util.concurrent.ConcurrentHashMap()
+def imperativeAssetInspectCache = new java.util.concurrent.ConcurrentHashMap()
+// The build script without comments, one line for each original line. Null when
+// a comment or string form is used that a line-based reading could misplace, or
+// when the script gives a name used by the recognized code another meaning.
+def cleanGroovySource = { proj ->
+  def f = proj.buildFile
+  if (f == null || f.name != "build.gradle" || !f.isFile()) return null
+  if (f.toPath().toRealPath() != proj.projectDir.toPath().toRealPath().resolve(f.name)) return null
+  def raw = f.getText("UTF-8").replace("\r\n", "\n").replace("\r", "\n")
+  def header = raw =~ /(?s)\A\s*\/\*.*?\*\//
+  def stripped = header.find() ? "\n" * header.group().count("\n") + raw.substring(header.end()) : raw
+  if (stripped.contains("/*") || stripped.contains("*/") || stripped.contains('"""') || stripped.contains("'''")) return null
+  def code = stripped.replaceAll(/(?m)^[ \t]*\/\/[^\n]*$/, "")
+  def standard = ["java.io.File", "java.util.Properties", "org.gradle.api.GradleException"]
+  def names = standard.collect { it.tokenize(".").last() }
+  for (def line : code.readLines().findAll { it =~ /^\s*import\b/ }) {
+    def m = line =~ /^\s*import\s+(?:static\s+)?([\w.]+)(?:\s+as\s+(\w+))?\s*;?\s*$/
+    if (!m.find()) return null
+    if ((m.group(2) ?: m.group(1).tokenize(".").last()) in names && !(m.group(2) == null && m.group(1) in standard)) return null
+  }
+  if (code =~ /\bmetaClass\b|\b(?:class|interface|trait|enum|record)\s+(?:File|Properties|GradleException)\b|\bprintln\s*(?:=[^=]|\([^)\n]*\)\s*\{)/) return null
+  code
+}
+// The source lines of a closure's own body, from its compiled class. Groovy
+// bundles the class reader but hides it from scripts.
+def closureLines = { closure ->
+  def bundled = groovy.lang.Closure.classLoader
+  def node = bundled.loadClass("groovyjarjarasm.asm.tree.ClassNode").getConstructor().newInstance()
+  closure.class.getResourceAsStream(closure.class.name.tokenize(".").last() + ".class").withCloseable { input ->
+    bundled.loadClass("groovyjarjarasm.asm.ClassReader").getConstructor(InputStream).newInstance(input).accept(node, 0)
+  }
+  // Gradle's instrumentation moves the body into doCall$original. The
+  // delegating doCall itself then has no source line table.
+  node.methods.findAll { it.name in ['doCall', 'doCall$original'] }.collectMany { m ->
+    m.instructions.toArray().findAll { it.class.simpleName == "LineNumberNode" }*.line
+  } as Set
+}
+def safeGroovyGString = '(?:[^"\\\\$\\n\\r]|\\$[A-Za-z_]\\w*|\\$\\{[A-Za-z_]\\w*(?:\\.(?:absolutePath|path|name))?\\})*'
+def safeGroovySingle = "[^'\\\\\\n\\r]*"
+def safeGroovyPrintln = '(?:println(?:\\s*\\(\\s*|\\s+)(?:"' + safeGroovyGString + '"|\'' + safeGroovySingle + '\')(?:\\s*\\))?\\s*)'
+def safeGroovyEx = 'throw\\s+new\\s+GradleException\\(\\s*(?:"' + safeGroovyGString + '"|\'' + safeGroovySingle + '\')\\s*\\)'
 def flattenSources
 flattenSources = { item, out ->
   if (item == null) return true
@@ -270,6 +313,244 @@ def inspectAssetCopy = { t ->
   if ((includes + excludes).any { !(it instanceof String) || it.empty || it.contains("\0") || it.contains("\\") || it.contains("[") || it.contains("{") }) return null
   [name: t.name, dest: destPath.toString(), from: files, into: "", include: includes, exclude: excludes, flatten: false]
 }
+def rawClass = { obj -> obj.class.name.endsWith("_Decorated") ? obj.class.superclass : obj.class }
+// Recognize only a strictly verified imperative Groovy doLast task that reads
+// a comma-separated file-path property (module local.properties overridden by
+// rootProject property), cleans its generated assets folder, and copies those
+// regular files verbatim by basename into a module-wide `main` assets folder.
+// A listed file that is missing, which the action skips, stays a gap.
+// Never execute the action; cross-check both build.gradle and live closure captures.
+def inspectImperativeAssetCopy = { t ->
+  def key = t.project.buildTreePath + ":" + t.name
+  if (imperativeAssetInspectCache.containsKey(key)) {
+    def cached = imperativeAssetInspectCache[key]
+    return cached == Boolean.FALSE ? null : cached
+  }
+  def fail = { imperativeAssetInspectCache[key] = Boolean.FALSE; null }
+  if (rawClass(t).name != "org.gradle.api.DefaultTask") return fail()
+  if (!t.enabled) return fail()
+  def onlyIfSpecs = attempt { t.onlyIf.specs }
+  if (onlyIfSpecs == null || onlyIfSpecs.size() != 1 || (attempt { onlyIfSpecs[0].description } ?: "") != "Task is enabled") return fail()
+  if (t.actions.size() != 1) return fail()
+  def act = t.actions[0]
+  if (act.class.name != 'org.gradle.api.internal.AbstractTask$ClosureTaskAction' ||
+      (attempt { act.displayName } ?: "") != "Execute doLast {} action") return fail()
+  def deps = attempt { t.taskDependencies.getDependencies(t) }
+  def fins = attempt { t.finalizedBy.getDependencies(t) }
+  if (deps == null || !deps.empty || fins == null || !fins.empty) return fail()
+  def proj = t.project
+  if (proj.extensions.findByName("android") == null) return fail()
+  def code = attempt { cleanGroovySource(proj) }
+  if (!code) return fail()
+  def q = { String s -> java.util.regex.Pattern.quote(s) }
+  if ((code =~ ('tasks\\.register\\(\\s*[\'"]' + q(t.name) + '[\'"]\\s*\\)')).count != 1) return fail()
+  def taskPattern = java.util.regex.Pattern.compile(
+    '(?m)^[ \\t]*tasks\\.register\\(\\s*(?<qt>[\'"])' + q(t.name) + '\\k<qt>\\s*\\)\\s*\\{\\s*' +
+      'def\\s+(?<dest>[A-Za-z_]\\w*)\\s*=\\s*layout\\.buildDirectory\\.dir\\(\\s*(?<qd>[\'"])(?<rel>[A-Za-z0-9_./-]+)\\k<qd>\\s*\\)\\.get\\(\\)\\.asFile\\s*' +
+      'def\\s+(?<list>[A-Za-z_]\\w*)\\s*=\\s*(?<helper>[A-Za-z_]\\w*)\\(\\s*\\)\\s*' +
+      '(?<body>doLast\\s*\\{\\s*' +
+        '(?:if\\s*\\(\\s*\\k<dest>\\.exists\\(\\)\\s*\\)\\s*\\{\\s*' +
+          '\\k<dest>\\.listFiles\\(\\)\\.each\\s*\\{\\s*(?<cf>[A-Za-z_]\\w*)\\s*->\\s*' +
+            'if\\s*\\(\\s*\\k<cf>\\.name\\.endsWith\\(\\s*(?<qe>[\'"])(?<ext>\\.[A-Za-z0-9_-]+)\\k<qe>\\s*\\)\\s*\\)\\s*\\{\\s*' +
+              '\\k<cf>\\.delete\\(\\)\\s*' +
+              '(?:' + safeGroovyPrintln + ')?' +
+            '\\}\\s*' +
+          '\\}\\s*' +
+          'if\\s*\\(\\s*\\k<dest>\\.listFiles\\(\\)\\.length\\s*==\\s*0\\s*\\)\\s*\\{\\s*' +
+            '\\k<dest>\\.delete\\(\\)\\s*' +
+          '\\}\\s*' +
+        '\\}\\s*)?' +
+        'if\\s*\\(\\s*\\k<list>\\s*\\)\\s*\\{\\s*' +
+          'def\\s+(?<names>[A-Za-z_]\\w*)\\s*=\\s*\\[\\s*\\]\\s*' +
+          '\\k<list>\\.split\\(\\s*(?<qc>[\'"]),\\k<qc>\\s*\\)\\.each\\s*\\{\\s*(?<item>[A-Za-z_]\\w*)\\s*->\\s*' +
+            'def\\s+(?<src>[A-Za-z_]\\w*)\\s*=\\s*new\\s+File\\(\\s*\\k<item>\\.trim\\(\\)\\s*\\)\\s*' +
+            'if\\s*\\(\\s*\\k<src>\\.exists\\(\\)\\s*\\)\\s*\\{\\s*' +
+              'def\\s+(?<fname>[A-Za-z_]\\w*)\\s*=\\s*\\k<src>\\.(?:getName\\(\\)|name)\\s*' +
+              'if\\s*\\(\\s*\\k<names>\\.contains\\(\\s*\\k<fname>\\s*\\)\\s*\\)\\s*\\{\\s*' +
+                safeGroovyEx + '\\s*' +
+              '\\}\\s*' +
+              '\\k<names>\\.add\\(\\s*\\k<fname>\\s*\\)\\s*' +
+              'if\\s*\\(\\s*!\\k<dest>\\.exists\\(\\)\\s*\\)\\s*\\{\\s*' +
+                '\\k<dest>\\.mkdirs\\(\\)\\s*' +
+              '\\}\\s*' +
+              'def\\s+(?<out>[A-Za-z_]\\w*)\\s*=\\s*new\\s+File\\(\\s*\\k<dest>\\s*,\\s*\\k<fname>\\s*\\)\\s*' +
+              '\\k<out>\\.bytes\\s*=\\s*\\k<src>\\.bytes\\s*' +
+              '(?:' + safeGroovyPrintln + ')?' +
+            '\\}(?:\\s*else\\s*\\{\\s*(?:' + safeGroovyPrintln + ')?\\})?\\s*' +
+          '\\}\\s*' +
+        '\\}\\s*' +
+      '\\})\\s*' +
+    '\\}[ \\t]*$'
+  )
+  def tm = taskPattern.matcher(code)
+  if (!tm.find() || tm.find()) return fail()
+  tm.reset(); tm.find()
+  def destVar = tm.group("dest"), relDest = tm.group("rel"), listVar = tm.group("list"), helperName = tm.group("helper"), cleanExt = tm.group("ext")
+  def bodyLines = [tm.start("body"), tm.end("body")].collect { code.substring(0, it).count("\n") + 1 }
+  if (relDest.split("/", -1).any { it.empty || it == "." || it == ".." }) return fail()
+  if ((code =~ ('\\bdef\\s+' + q(helperName) + '\\s*\\(')).count != 1) return fail()
+  def helperPattern = java.util.regex.Pattern.compile(
+    '(?m)^[ \\t]*def\\s+' + q(helperName) + '\\s*\\(\\s*\\)\\s*\\{\\s*' +
+      'def\\s+(?<val>[A-Za-z_]\\w*)\\s*=\\s*(?<q0>[\'"])\\k<q0>\\s*' +
+      'def\\s+(?<file>[A-Za-z_]\\w*)\\s*=\\s*project\\.file\\(\\s*(?<qf>[\'"])local\\.properties\\k<qf>\\s*\\)\\s*' +
+      'if\\s*\\(\\s*\\k<file>\\.exists\\(\\)\\s*\\)\\s*\\{\\s*' +
+        'def\\s+(?<props>[A-Za-z_]\\w*)\\s*=\\s*new\\s+Properties\\(\\)\\s*' +
+        '\\k<file>\\.withInputStream\\s*\\{\\s*\\k<props>\\.load\\(\\s*it\\s*\\)\\s*\\}\\s*' +
+        'if\\s*\\(\\s*\\k<props>\\.getProperty\\(\\s*(?<qp1>[\'"])(?<prop>[A-Za-z0-9_.-]+)\\k<qp1>\\s*\\)\\s*\\)\\s*\\{\\s*' +
+          '\\k<val>\\s*=\\s*\\k<props>\\.getProperty\\(\\s*(?<qp2>[\'"])\\k<prop>\\k<qp2>\\s*\\)(?:\\.toString\\(\\))?\\s*' +
+          '(?:' + safeGroovyPrintln + ')?' +
+        '\\}\\s*' +
+      '\\}\\s*' +
+      'if\\s*\\(\\s*project\\.rootProject\\.hasProperty\\(\\s*(?<qp3>[\'"])\\k<prop>\\k<qp3>\\s*\\)\\s*\\)\\s*\\{\\s*' +
+        '\\k<val>\\s*=\\s*project\\.rootProject\\.property\\(\\s*(?<qp4>[\'"])\\k<prop>\\k<qp4>\\s*\\)(?:\\.toString\\(\\))?\\s*' +
+        '(?:' + safeGroovyPrintln + ')?' +
+      '\\}\\s*' +
+      'return\\s+\\k<val>\\s*' +
+    '\\}[ \\t]*$'
+  )
+  def hm = helperPattern.matcher(code)
+  if (!hm.find() || hm.find()) return fail()
+  hm.reset(); hm.find()
+  def propName = hm.group("prop")
+  // Verify the live closure actually comes from proj.buildFile and captures only destVar & listVar.
+  def cf = act.class.getDeclaredField("closure"); cf.accessible = true
+  def closure = cf.get(act)
+  if (closure == null) return fail()
+  def scriptObj = closure.thisObject
+  if (scriptObj == null || scriptObj.class.superclass?.name != "org.gradle.api.internal.project.ProjectScript") return fail()
+  def basic = scriptObj.class
+  while (basic != null && basic.name != "org.gradle.groovy.scripts.BasicScript") basic = basic.superclass
+  if (basic == null) return fail()
+  def targetField = basic.getDeclaredField("target"); targetField.accessible = true
+  if (targetField.get(scriptObj) != proj) return fail()
+  def srcFile = attempt { scriptObj.scriptSource?.resource?.location?.file }
+  if (srcFile == null || srcFile.toPath().toRealPath() != proj.buildFile.toPath().toRealPath()) return fail()
+  // Matching text elsewhere in the script is not evidence. The action's compiled
+  // body must come from the very lines recognized above.
+  def lines = attempt { closureLines(closure) }
+  if (!lines || lines.any { it < bodyLines[0] || it > bodyLines[1] }) return fail()
+  def captured = [:]
+  closure.class.declaredFields.each { f ->
+    if (f.name.startsWith('$') || f.name.startsWith('__') || java.lang.reflect.Modifier.isStatic(f.modifiers)) return
+    f.accessible = true
+    def v = f.get(closure)
+    captured[f.name] = (v instanceof groovy.lang.Reference) ? v.get() : v
+  }
+  if (captured.keySet() != ([destVar, listVar] as Set)) return fail()
+  def expectedDest = proj.layout.buildDirectory.dir(relDest).get().asFile
+  def destPath = expectedDest.toPath().toAbsolutePath().normalize()
+  def buildDir = proj.layout.buildDirectory.asFile.get().toPath().toAbsolutePath().normalize()
+  if (!destPath.startsWith(buildDir) || destPath == buildDir) return fail()
+  if (!mainAssetDirsOf(proj).contains(destPath)) return fail()
+  if (!(captured[destVar] instanceof File) || captured[destVar].toPath().toAbsolutePath().normalize() != destPath) return fail()
+  if (expectedDest.exists()) {
+    if (java.nio.file.Files.isSymbolicLink(destPath) || !expectedDest.isDirectory()) return fail()
+    def existing = expectedDest.listFiles()
+    if (existing == null) return fail()
+    if (cleanExt) {
+      if (!existing.every { ef -> !java.nio.file.Files.isSymbolicLink(ef.toPath()) && ef.isFile() && ef.name.endsWith(cleanExt) }) return fail()
+    } else if (existing.length > 0) return fail()
+  }
+  def expectedList = ""
+  def modLocal = proj.file("local.properties")
+  if (modLocal.exists()) {
+    if (java.nio.file.Files.isSymbolicLink(modLocal.toPath()) || !modLocal.isFile()) return fail()
+    def props = new Properties()
+    modLocal.withInputStream { props.load(it) }
+    def vLocal = props.getProperty(propName)
+    if (vLocal) expectedList = vLocal.toString()
+  }
+  if (proj.rootProject.hasProperty(propName)) {
+    expectedList = proj.rootProject.property(propName).toString()
+    // hasProperty also sees extra properties and members of Project. Tandoor
+    // can follow only a Gradle property, not a value computed by a script.
+    if (attempt { proj.rootProject.providers.gradleProperty(propName).orNull } != expectedList) return fail()
+  }
+  if (!(captured[listVar] instanceof String) || captured[listVar] != expectedList) return fail()
+  def rootPath = proj.rootDir.toPath().toAbsolutePath().normalize()
+  def files = []
+  if (expectedList) {
+    def seenNames = [] as Set
+    def isIgnored = { String n ->
+      def l = n.toLowerCase(Locale.ROOT)
+      l.startsWith('.') || l.endsWith('.scc') || l.endsWith('~') || l in ['cvs', 'thumbs.db', 'picasa.ini']
+    }
+    for (def raw : expectedList.split(',', -1)) {
+      def item = raw.trim()
+      if (item.empty) return fail()
+      def f = new File(item)
+      // A relative path depends on the daemon's working directory.
+      if (!f.isAbsolute() || f.toPath().any { it.toString() == ".." }) return fail()
+      def fp = f.toPath().toAbsolutePath().normalize()
+      if (java.nio.file.Files.isSymbolicLink(fp) || !f.isFile()) return fail()
+      if (fp.startsWith(buildDir)) return fail()
+      if (fp.startsWith(rootPath)) {
+        def parts = rootPath.relativize(fp).collect { it.toString() }
+        if (parts.any { it == "build" || it == ".tandoor" }) return fail()
+      }
+      def fname = f.name
+      if (fname.empty || fname.contains('/') || fname.contains('\\') || fname.contains(':') ||
+          fname.chars().anyMatch { it < 0x20 || it == 0x7f } || fname.endsWith('.gz') || isIgnored(fname)) return fail()
+      if (!seenNames.add(fname.toLowerCase(Locale.ROOT))) return fail()
+      files << fp.toString()
+    }
+  }
+  def descriptor = [name: t.name, dest: destPath.toString(), from: files, into: "", include: [], exclude: [], flatten: false, fromProperty: propName]
+  verifiedImperativeAssetTasks.add(key)
+  // The declaration and task account for two references. Any further use
+  // must be the exact BuildConfig derivation below, even for an empty list.
+  def refs = (code =~ ('\\b' + q(helperName) + '\\b')).count
+  verifiedImperativeAssetMeta.computeIfAbsent(proj.buildTreePath, { new java.util.concurrent.ConcurrentHashMap() })[t.name] = [helper: helperName, refs: refs, files: files]
+  imperativeAssetInspectCache[key] = descriptor
+  descriptor
+}
+// Recognize a BuildConfig String field whose value is built from the exact
+// same verified property helper as an imperative asset copy task.
+def assetNameFields = { proj, androidModel, effectiveFields ->
+  def metas = verifiedImperativeAssetMeta[proj.buildTreePath]
+  if (!metas || !androidModel || !effectiveFields) return
+  def code = attempt { cleanGroovySource(proj) }
+  if (!code) return
+  def q = { String s -> java.util.regex.Pattern.quote(s) }
+  metas.each { taskName, meta ->
+    if (meta.refs != 3) return
+    def fieldPattern = java.util.regex.Pattern.compile(
+      '(?m)^[ \\t]*def\\s+(?<list>[A-Za-z_]\\w*)\\s*=\\s*' + q(meta.helper) + '\\(\\s*\\)\\s*' +
+        'def\\s+(?<names>[A-Za-z_]\\w*)\\s*=\\s*\\[\\s*\\]\\s*' +
+        'if\\s*\\(\\s*\\k<list>\\s*\\)\\s*\\{\\s*' +
+          '\\k<list>\\.split\\(\\s*(?<qc>[\'"]),\\k<qc>\\s*\\)\\.each\\s*\\{\\s*(?<item>[A-Za-z_]\\w*)\\s*->\\s*' +
+            'def\\s+(?<src>[A-Za-z_]\\w*)\\s*=\\s*new\\s+File\\(\\s*\\k<item>\\.trim\\(\\)\\s*\\)\\s*' +
+            'if\\s*\\(\\s*\\k<src>\\.exists\\(\\)\\s*\\)\\s*\\{\\s*' +
+              'def\\s+(?<fname>[A-Za-z_]\\w*)\\s*=\\s*\\k<src>\\.(?:getName\\(\\)|name)\\s*' +
+              'if\\s*\\(\\s*\\k<names>\\.contains\\(\\s*\\k<fname>\\s*\\)\\s*\\)\\s*\\{\\s*' +
+                safeGroovyEx + '\\s*' +
+              '\\}\\s*' +
+              '\\k<names>\\.add\\(\\s*\\k<fname>\\s*\\)\\s*' +
+            '\\}(?:\\s*else\\s*\\{\\s*(?:' + safeGroovyPrintln + ')?\\})?\\s*' +
+          '\\}\\s*' +
+        '\\}\\s*' +
+        'buildConfigField\\s*(?:\\(\\s*)?(?<qt>[\'"])String\\k<qt>\\s*,\\s*(?<qn>[\'"])(?<field>[A-Za-z_]\\w*)\\k<qn>\\s*,\\s*"\\\\"\\$\\{\\k<names>\\.join\\(\\s*(?<qj>[\'"]),\\k<qj>\\s*\\)\\}\\\\""(?:\\s*\\))?[ \\t]*$'
+    )
+    def fm = fieldPattern.matcher(code)
+    if (!fm.find() || fm.find()) return
+    fm.reset(); fm.find()
+    def field = fm.group("field")
+    if ((code =~ ('buildConfigField\\b[^\\n]*[\'"]' + q(field) + '[\'"]')).count != 1) return
+    def overridden = (androidModel.flavors ?: []).any { it.constants?.containsKey(field) } ||
+      (androidModel.buildTypes ?: []).any { it.constants?.containsKey(field) }
+    if (overridden) return
+    def expected = '"' + meta.files.collect { new File(it).name }.join(',') + '"'
+    def eff = effectiveFields[field]
+    def cInEffect = androidModel.constantsInEffect?[field]
+    def cDefault = androidModel.constants?[field]
+    if (eff == null || eff[0] != "String" || eff[1] != expected || cInEffect?.type != "String" || cDefault?.type != "String") return
+    [cDefault, cInEffect].each { c ->
+      c.value = null
+      c.from = null
+      c.assetNames = taskName
+    }
+  }
+}
 // Kotlin DSL, Java plugins and named actions use Gradle's TaskActionWrapper
 // even for doFirst/doLast. Its display name is user-controlled. Inspect the
 // delegate without running it and never include action names in diagnostics.
@@ -304,7 +585,6 @@ def builtinAction = { t, wrapper ->
   def source = action.protectionDomain.codeSource?.location
   owner != null && source != null && source == owner.class.protectionDomain.codeSource?.location
 }
-def rawClass = { obj -> obj.class.name.endsWith("_Decorated") ? obj.class.superclass : obj.class }
 def fromPlugin = { t, plugin ->
   if (t == null || plugin == null) return false
   def tLoc = attempt { rawClass(t).protectionDomain?.codeSource?.location }
@@ -354,7 +634,8 @@ def extraWork = { p, v ->
         result << "disabled task ${t.path}".toString()
     }
     if (t.name ==~ /transform.*ClassesWithAsm/ || t.class.name.contains(".AsmClassesTransform")) result << "bytecode instrumentation in ${t.path}".toString()
-    if (t.actions.any { a -> attempt { builtinAction(t, a) } != true })
+    def verifiedImperative = verifiedImperativeAssetTasks.contains(t.project.buildTreePath + ":" + t.name)
+    if (!verifiedImperative && t.actions.any { a -> attempt { builtinAction(t, a) } != true })
       result << "added actions on ${t.path}".toString()
     def compiler = t.class.name.replace("_Decorated", "") in ["org.gradle.api.tasks.compile.JavaCompile", "org.jetbrains.kotlin.gradle.tasks.KotlinCompile"]
     if (compiler) {
@@ -385,7 +666,7 @@ def extraWork = { p, v ->
           fromPlugin(dep, dep.project.plugins.findPlugin("org.jetbrains.compose"))) return
       if (type == "org.gradle.api.DefaultTask" && dep.actions.empty) return
       if (assetHook && dep.project.gradle == p.gradle && before?.contains(dep)) {
-        def copy = attempt { inspectAssetCopy(dep) }
+        def copy = attempt { inspectAssetCopy(dep) } ?: (dep.project == t.project ? attempt { inspectImperativeAssetCopy(dep) } : null)
         if (copy != null) {
           verifiedAssetCopies.computeIfAbsent(dep.project.buildTreePath, { new java.util.concurrent.ConcurrentHashMap() })[dep.name] = copy
           return
@@ -2016,7 +2297,17 @@ def describe = { p ->
   kaptModel(p, m, a ? v : "", m.testCompile != null)
   m.extraWork = workByModule.getOrDefault(p.buildTreePath, ["unverified task wiring for ${p.buildTreePath}".toString()])
   def assetCopies = verifiedAssetCopies[p.buildTreePath]?.values()?.toList()?.sort { it.name }
-  if (assetCopies) m.generatedAssets = assetCopies
+  if (assetCopies) {
+    m.generatedAssets = assetCopies
+    if (a != null && m.android?.features?.buildConfig == true) {
+      attempt { assetNameFields(p, m.android, m.effective?.buildConfigFields) }
+    }
+    verifiedImperativeAssetMeta[p.buildTreePath]?.each { taskName, meta ->
+      if (meta.refs != 2 && !m.android?.constantsInEffect?.values()?.any { it.assetNames == taskName }) {
+        m.extraWork = m.extraWork + ["unverified property use for ${p.path}:${taskName}".toString()]
+      }
+    }
+  }
   m.versions = [kotlin: attempt { p.extensions.findByName("kotlin")?.coreLibrariesVersion }, ksp: m.tasks.ksp?.kspJars?.findResult { def x = it =~ /symbol-processing-aa(?:-embeddable)?-(\d[^\/]*)\.jar$/; x ? x[0][1] : null }]
   m
 }

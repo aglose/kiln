@@ -498,7 +498,7 @@ fn generated_assets_parse_merge_and_validate() {
     assert!(staging_rules["shared"].flatten);
 
     for (bad, says) in [
-        (r#"generatedAssets [empty: {}]"#, "must specify 'from' or 'fromList'"),
+        (r#"generatedAssets [empty: {}]"#, "must specify 'from', 'fromList' or 'fromProperty'"),
         (r#"generatedAssets [bad: { from ["a.json"], into "../escape" }]"#, "invalid 'into'"),
         (r#"generatedAssets ["a/b": { from ["a.json"] }]"#, "invalid generatedAssets name"),
         (r#"generatedAssets [bad: { fromList "", sourceDir "../outside" }]"#, "invalid sourceDir"),
@@ -506,6 +506,11 @@ fn generated_assets_parse_merge_and_validate() {
         (r#"generatedAssets [bad: { fromList "", sourceDir "build/generated" }]"#, "invalid sourceDir"),
         (r#"generatedAssets [bad: { from [], sourceDir "cfg" }]"#, "requires fromList alone"),
         (r#"generatedAssets [bad: { fromList "", sourceDir "cfg", exclude ["*.tmp"] }]"#, "requires fromList alone"),
+        (r#"generatedAssets [bad: { fromProperty "a b" }]"#, "invalid fromProperty"),
+        (r#"generatedAssets [bad: { fromProperty "" }]"#, "invalid fromProperty"),
+        (r#"generatedAssets [bad: { fromProperty "a", from [] }]"#, "requires fromProperty alone"),
+        (r#"generatedAssets [bad: { fromProperty "a", include ["*.json"] }]"#, "requires fromProperty alone"),
+        (r#"generatedAssets [bad: { fromProperty "a", fromList "", sourceDir "cfg" }]"#, "requires fromList alone"),
     ] {
         let mod_text = format!("androidLibrary {{\n  namespace \"org.example.data\"\n  {bad}\n}}\n");
         let e = errors(ROOT, &[("core/data", &mod_text)]);

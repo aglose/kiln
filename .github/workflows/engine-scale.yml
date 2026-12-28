@@ -105,7 +105,7 @@ jobs:
         run: |
           echo "GRADLE_USER_HOME=$RUNNER_TEMP/ddg-gradle" >> "$GITHUB_ENV"
           echo "TANDOOR_STORE=$RUNNER_TEMP/ddg-store" >> "$GITHUB_ENV"
-      - name: Check Play, F-Droid and internal class paths and enforce import refusals
+      - name: Check Play, F-Droid and internal class paths and the original asset generator
         run: |
           # Share downloads, never the model, generated files or lock.
           for variant in playDebug playRelease fdroidRelease internalDebug; do

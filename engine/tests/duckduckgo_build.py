@@ -11,8 +11,7 @@ import tempfile
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from duckduckgo import compare_graph
-from import_ci import retry_import
+from duckduckgo import compare_graph, tandoor
 
 # A clean build to compare with must not come from the action cache.
 os.environ.setdefault("TANDOOR_CACHE", "off")
@@ -157,27 +156,6 @@ def migrate(root, patches, targets=None):
         # The importer keeps dynamically computed strings out of XDL.
         with (root / "local.properties").open("x") as local:
             local.write("CONFIG_PATCHES=" + ",".join(patches) + "\n")
-
-
-def tandoor(root, variant, *command, env=None):
-    args = (*command, "--variant", variant)
-    for delay in (60, 120, None):
-        result = subprocess.run(["tandoor", *args, "--json"],
-                                cwd=root, text=True, stdout=subprocess.PIPE, env=env)
-        data = json.loads(result.stdout)
-        if command not in (("import",), ("import", "--accept-gaps")) or result.returncode != 1 or data["ok"]:
-            break
-        errors = [error["message"] for error in data.get("errors", [])]
-        args = retry_import(root, variant, errors, delay, command[1:])
-        if args is None:
-            break
-    if result.returncode or not data["ok"]:
-        # Repeated per-module diagnostics can hide lint's final error.
-        detail = result.stdout
-        if len(detail) > 6000:
-            detail = detail[:3000] + "\n...\n" + detail[-3000:]
-        raise RuntimeError(f"{command[0]} failed\n{detail}")
-    return data
 
 
 def verify_apk(apk, patches):

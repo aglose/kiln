@@ -538,7 +538,7 @@ record Bundle {
 type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant | GitConstant | AssetNames
 
 record AssetNames {
-  /// Name of a generatedAssets rule with sourceDir. Its selected basenames, in order, joined with commas.
+  /// Name of a generatedAssets rule with `sourceDir` or `fromProperty`. Its selected basenames, in order, joined with commas.
   assetNames: String
 }
 
@@ -566,6 +566,8 @@ record AssetCopy {
   fromList: Text?
   /// Restrict fromList to regular filenames in this module-relative directory. No from or filters.
   sourceDir: String?
+  /// Gradle property (falling back to this module's `local.properties`) naming comma-separated regular files copied flat into `into`.
+  fromProperty: String?
   /// Subfolder inside `assets/` where the copied files are placed. Empty places them at the root of `assets/`.
   into: String = ""
   /// Keep only files matching at least one of these relative glob patterns when copying a folder.

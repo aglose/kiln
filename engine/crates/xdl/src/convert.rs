@@ -594,6 +594,10 @@ fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
     for (n, c) in all.as_object().into_iter().flatten() {
         let (ty, value) = (text(c, "type").unwrap_or_default(), c["value"].as_str());
         if ty == "String" && c["from"].is_null() && value.is_none() {
+            if let Some(rule) = c["assetNames"].as_str().filter(|s| !s.is_empty()) {
+                f.push(Fact::one(format!("{at}buildConfig[{n}]"), format!("{{ assetNames {} }}", quote(rule))));
+                continue;
+            }
             let git = match (c["git"].as_str(), &c["short"]) {
                 (Some("branch"), Json::Null) => Some("{ git :branch }".to_string()),
                 (Some("revision"), Json::Null) => Some("{ git :revision }".to_string()),
@@ -1237,8 +1241,12 @@ impl Names<'_> {
             }
             for copy in list(m, "generatedAssets") {
                 let Some(name) = text(copy, "name") else { continue };
-                let sources: Vec<String> = list(copy, "from").filter_map(Json::as_str).map(|p| quote(&in_module(p))).collect();
-                let mut parts = vec![format!("from [{}]", sources.join(", "))];
+                let mut parts = if let Some(prop) = text(copy, "fromProperty") {
+                    vec![format!("fromProperty {}", quote(&prop))]
+                } else {
+                    let sources: Vec<String> = list(copy, "from").filter_map(Json::as_str).map(|p| quote(&in_module(p))).collect();
+                    vec![format!("from [{}]", sources.join(", "))]
+                };
                 if let Some(into) = text(copy, "into").filter(|s| !s.is_empty()) {
                     parts.push(format!("into {}", quote(&into)));
                 }
