@@ -67,4 +67,12 @@ def check_lint(reference, project, env, run, kiln, Blocked):
     except (OSError, KeyError, TypeError, AttributeError, ValueError, ElementTree.ParseError):
         raise Blocked("lint: missing, invalid or failing XML evidence") from None
     if expected != actual:
-        raise Blocked(f"lint: only_gradle={sum((expected-actual).values())} only_kiln={sum((actual-expected).values())}")
+        def summary(delta):
+            # Explain baseline drift separately from live findings without
+            # exposing paths, custom rule names or diagnostic text in CI.
+            counts = [sum(n for key, n in delta.items() if key[0] == "LintBaseline" and key[2] == kind)
+                      for kind in ("error", "warning", "hint")]
+            total = sum(delta.values())
+            return (f"{total} (active={total-sum(counts)} baseline_errors={counts[0]} "
+                    f"baseline_warnings={counts[1]} baseline_hints={counts[2]})")
+        raise Blocked(f"lint: only_gradle={summary(expected-actual)} only_kiln={summary(actual-expected)}")

@@ -6,6 +6,21 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBu
 
 const REGISTRY: &str = "META-INF/services/com.android.tools.lint.client.api.IssueRegistry";
 
+// A runtime-only AAR can publish consumer checks (e.g. AppCompat).
+// Keep compile-only checks and avoid loading two versions of the same
+// artifact. Local paths and project names are not Maven coordinates.
+fn lint_artifacts<'a>(compile: &'a [String], runtime: impl Iterator<Item = &'a String>) -> Vec<&'a String> {
+    fn key(n: &str) -> (&str, &str) {
+        let (coord, classifier) = n.split_once('#').unwrap_or((n, ""));
+        let id = coord.rsplit_once(':').map(|(id, _)| id)
+            .filter(|id| !id.starts_with([':', '.']) && id.matches(':').count() == 1)
+            .unwrap_or(coord);
+        (id, classifier)
+    }
+    let mut seen: BTreeSet<_> = compile.iter().map(|n| key(n)).collect();
+    compile.iter().chain(runtime.filter(|&n| !n.starts_with(':') && seen.insert(key(n)))).collect()
+}
+
 fn same_registry(left: &Path, right: &Path) -> Res<bool> {
     let read = |p: &Path| android(Archive::open(p).and_then(|jar| jar.read_name(REGISTRY)));
     let Some(service) = read(left)? else { return Ok(false); };
@@ -209,7 +224,11 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     for n in projects { roots.push(e.module(n)?); }
     crate::solve::fetch(&e.p, &e.lock, test_libraries.into_iter(), &e.store, offline)?;
     e.fetch(&roots, offline)?;
-    crate::solve::fetch(&e.p, &e.lock, targets.iter().flat_map(|m| e.libs("lint", m).iter().map(String::as_str)), &e.store, offline)?;
+    let lint_inputs = targets.iter().flat_map(|m| {
+        let artifacts = e.lint_inputs(m);
+        e.libs("lint", m).iter().chain(artifacts.into_iter().filter(|n| !n.starts_with([':', '.']))).map(String::as_str)
+    });
+    crate::solve::fetch(&e.p, &e.lock, lint_inputs, &e.store, offline)?;
     roots.extend(&features);
     roots.extend(used);
     e.prepare_lint(app, &roots)?;
@@ -221,7 +240,7 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     if app.kind == ModuleKind::AndroidApplication && app.lint.check_dependencies {
         let rules = |m: &Module, checks: &BTreeSet<PathBuf>| {
             let mut by_artifact = BTreeMap::new();
-            for n in e.libs("compile", m) {
+            for n in e.lint_inputs(m) {
                 let Some((id, _)) = n.rsplit_once(':') else { continue; };
                 if id.starts_with(':') || id.starts_with("./") || id.matches(':').count() != 1 { continue; }
                 let file = e.dir.join("lint-checks").join(format!("{}.jar", e.sum(n)));
@@ -479,6 +498,14 @@ fn versioned(manifest: &str) -> bool {
 }
 
 impl Engine {
+    fn lint_inputs(&self, m: &Module) -> Vec<&String> {
+        let runtime = self.libs("runtime", m).iter().filter(|n| {
+            if n.starts_with("./") { return n.ends_with(".aar"); }
+            self.lock.libraries.get(*n).is_some_and(|entries| entries.iter().any(|e| e.file.ends_with(".aar")))
+        });
+        lint_artifacts(self.libs("compile", m), runtime)
+    }
+
     // No packaging, dexing, signing or shrinking. Lint must work before a release key is available.
     fn prepare_lint(&self, app: &Module, roots: &[&Module]) -> Res {
         let all = self.needed(roots)?;
@@ -530,7 +557,7 @@ impl Engine {
         for n in self.libs("lint", m) { jars.extend(self.lock.files(n, &self.store)?); }
         // An AAR can carry rules only for consumers. Extract these separately so existing
         // cached library directories stay usable. Never add lint.jar to the app's class path.
-        for n in self.libs("compile", m) {
+        for n in self.lint_inputs(m) {
             if n.starts_with(':') {
                 if let Some(p) = &self.module(n)?.lint.publish { jars.insert(self.lint_jar(p)?); }
                 continue;
@@ -706,6 +733,14 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::versioned;
+
+    #[test]
+    fn runtime_aar_checks_supplement_compile_checks_without_reloading_versions() {
+        let compile = [":lib", "a:b:1", "./other.aar", "a:compile:1"].map(String::from);
+        let runtime = [":runtime", "a:b:2", "./other.aar", "a:runtime:1", "./custom.aar"].map(String::from);
+        let inputs = super::lint_artifacts(&compile, runtime.iter());
+        assert_eq!(inputs, vec![&compile[0], &compile[1], &compile[2], &compile[3], &runtime[3], &runtime[4]]);
+    }
 
     #[test]
     fn aggregate_lint_requires_matching_registry_services() {

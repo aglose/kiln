@@ -50,7 +50,7 @@ echo
             device = run(MODE="device")
             self.assertEqual(device.returncode, 0, device.stderr)
             self.assertEqual(device.stdout.splitlines()[-1],
-                             f"-B|tests/homesafe_device.py|{project}|--apksim-image|ghcr.io/aglose/apksim:0.95.0|--verify-app-apk|")
+                             f"-B|tests/homesafe_device.py|{project}|--apksim-image|ghcr.io/aglose/apksim:0.104.0|--verify-app-apk|")
             for mode, flags in [("debug", ""), ("debug-lint", "--lint|"),
                                 ("release-import", "--variant|release|--import-only|")]:
                 result = run(MODE=mode)
