@@ -17,24 +17,13 @@ VARIANT = "fdroidDebug"
 
 
 def diagnostics(messages):
-    # Long plugin messages list every module that applied the same plugin.
-    plugins = """Io_element_androidCommonPlugin Io_element_androidComposeApplicationPlugin
-        Io_element_androidComposeLibraryPlugin Io_element_androidLibraryPlugin
-        Io_element_androidRootPlugin Io_element_jvmLibraryPlugin
-        PaparazziPlugin"""
-    expected = set(plugins.split())
-    if not messages or messages[0] != "Kiln would build something else than Gradle here:":
-        raise AssertionError("Comparison did not run\n" + "\n".join(messages[:12])[:2400])
-    if not messages[-1].startswith("Say it in the build files"):
-        raise AssertionError("Incomplete comparison result")
-    actual = []
-    for message in messages[1:-1]:
-        match = re.fullmatch(r"- the plugin (\w+) \(.+\): Kiln does not know what it does", message)
-        actual.append(match[1] if match else message)
-    if Counter(actual) != Counter(expected):
-        added = list((Counter(actual) - Counter(expected)).elements())
-        missing = sorted(expected - set(actual))
-        raise AssertionError(f"Unexpected diagnostics: {added}\nMissing diagnostics: {missing}"[:2400])
+    expected = [
+        "Kiln would build something else than Gradle here:",
+        "- :libraries:compound, :tests:uitests: testDebugUnitTest requires preparePaparazziDebugResources. "
+        "Kiln cannot prepare Paparazzi resources, even with screenshot classes excluded",
+    ]
+    if messages[:-1] != expected or not messages[-1].startswith("Say it in the build files"):
+        raise AssertionError("Unexpected Element X import result\n" + "\n".join(messages[:12])[:2400])
 
 
 def compare(root, messages):
@@ -44,6 +33,16 @@ def compare(root, messages):
     expected = {"androidApplication": 1, "androidLibrary": 264, "jvmLibrary": 5, "none": 92}
     if model["variant"] != VARIANT or Counter(m["kind"] for m in modules) != expected:
         raise AssertionError("Element X variant or module graph changed")
+    evidence = Counter(name for m in [model, *modules] for name in m.get("elementConventions", {}))
+    assert evidence == {
+        "Io_element_androidCommonPlugin": 273, "Io_element_androidRootPlugin": 1,
+        "Io_element_androidLibraryPlugin": 125, "Io_element_androidComposeLibraryPlugin": 139,
+        "Io_element_androidComposeApplicationPlugin": 1, "Io_element_jvmLibraryPlugin": 3,
+    }, evidence
+    for path in (":libraries:compound", ":tests:uitests"):
+        module = next(m for m in modules if m["path"] == path)
+        assert module["paparazziResources"] == "preparePaparazziDebugResources"
+        assert "**/screenshot/**" in module["testRun"]["excludeClasses"]
     app = next(m for m in modules if m["path"] == ":app")
     login = next(m for m in modules if m["path"] == ":features:login:impl")
     matrix = next(m for m in modules if m["path"] == ":libraries:matrix:api")
@@ -131,7 +130,7 @@ def compare(root, messages):
             raise AssertionError(f"{field} order differs from Gradle")
     if "last import did not pass" not in refused(root, "build", "--locked", "--offline")[0]:
         raise AssertionError("The import refusal did not block the build")
-    print("270 modules, 465 ordered runtime entries, 7 known diagnostics, build blocked")
+    print("270 modules, 465 ordered runtime entries, 6 reviewed conventions, Paparazzi still required, build blocked")
 
 
 def reference_apks(root):
@@ -172,11 +171,32 @@ def reference_apks(root):
         raise ValueError(f"Missing splits {sorted(expected)} or unexpected app IDs {sorted(packages)}")
 
 
+def verify_test_resources(root):
+    # Gradle transform directory hashes and iteration order are machine-specific.
+    for module, package, counts in [
+        ("libraries/compound", "io.element.android.compound", (58, 2, 0, 34, 2, 0)),
+        ("tests/uitests", "ui", (292, 2, 189, 93, 191, 5)),
+    ]:
+        config = json.loads((root / module / "build/intermediates/paparazzi/debug/resources.json").read_bytes())
+        fields = ("resourcePackageNames", "projectResourceDirs", "moduleResourceDirs",
+                  "aarExplodedDirs", "projectAssetDirs", "aarAssetDirs")
+        assert config["mainPackage"] == config["resourcePackageNames"][0] == package
+        assert str(config["targetSdkVersion"]) == "37"
+        assert tuple(len(config[key]) for key in fields) == counts, module
+        print(f"{module}: verified Paparazzi resource inputs for {package}")
+
+
 def verify_tasks(root, build_apks=False):
     # Optional live reference run on the pinned checkout, separate from import.
     # Screenshot classes are excluded, but ordinary test tasks still use Paparazzi.
     probe = root / ".kiln/audit.gradle"
     probe.write_text("""\
+// A requested task containing "paparazzi" changes test selection in Element X.
+gradle.projectsEvaluated {
+    if (gradle.parent == null) gradle.rootProject.tasks.register("kilnAuditResources") {
+        dependsOn(":libraries:compound:preparePaparazziDebugResources", ":tests:uitests:preparePaparazziDebugResources")
+    }
+}
 gradle.taskGraph.whenReady {
     if (gradle.parent != null) return
     def root = gradle.rootProject
@@ -195,8 +215,9 @@ gradle.taskGraph.whenReady {
 """)
     subprocess.run(["./gradlew", "-q", "--no-configuration-cache", "--no-configure-on-demand",
                     "-Dorg.gradle.unsafe.isolated-projects=false", "-I", str(probe),
-                    ":app:copyFdroidDebugLicenseeReportToAssets",
+                    ":app:copyFdroidDebugLicenseeReportToAssets", ":kilnAuditResources",
                     *([":app:assembleFdroidDebug"] if build_apks else [])], cwd=root, check=True)
+    verify_test_resources(root)
     if build_apks:
         reference_apks(root)
     build = root / "app/build"
@@ -218,7 +239,7 @@ def check(root):
     advice = []
     compare(root, import_variant(root, VARIANT, advice))
     assert sorted(note.split()[0] for note in advice) == [
-        "Dependency-Check", "Detekt", "Firebase", "Gradle", "Kover", "Licensee", "Module", "ktlint-gradle",
+        "Dependency-Check", "Detekt", "Element", "Firebase", "Gradle", "Kover", "Licensee", "Module", "ktlint-gradle",
     ], advice
 
 
