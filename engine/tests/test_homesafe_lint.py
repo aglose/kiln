@@ -29,7 +29,7 @@ class LintParity(unittest.TestCase):
                 (root / "androidApp/lint-baseline.xml").write_text("<issues/>")
                 report.write_text(f"""<issues>
                   <issue id="LintBaseline" severity="Hint" message="2 warnings were filtered out"/>
-                  <issue id="Rule" severity="Warning"><location file="{root}/lib/src/File.kt" line="5"/></issue>
+                  <issue id="Rule" severity="Warning" message="Check {root}/lib/src/File.kt"><location file="{root}/lib/src/File.kt" line="5" column="2"/></issue>
                 </issues>""")
 
             def check():
@@ -39,6 +39,7 @@ class LintParity(unittest.TestCase):
             check()
             xml = kiln.read_text()
             for old, new in (("2 warnings", "1 warning"), ("Rule", "Other"), ("lib/", "other/"),
+                             ('column="2"', 'column="3"'), ("Check ", "Different "), ("Warning", "Invalid"),
                              ('line="5"', 'line="6"'), ("Warning", "Error"), ("LintBaseline", "Other")):
                 kiln.write_text(xml.replace(old, new))
                 with self.assertRaisesRegex(RuntimeError, "lint:"):

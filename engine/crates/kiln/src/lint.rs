@@ -4,6 +4,14 @@ use kiln_android::zip::{self, Archive};
 use kiln_xdl::project::{Bucket, Module, ModuleKind, On, Scope};
 use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBuf}, process::Command, sync::Arc};
 
+const REGISTRY: &str = "META-INF/services/com.android.tools.lint.client.api.IssueRegistry";
+
+fn same_registry(left: &Path, right: &Path) -> Res<bool> {
+    let read = |p: &Path| android(Archive::open(p).and_then(|jar| jar.read_name(REGISTRY)));
+    let Some(service) = read(left)? else { return Ok(false); };
+    Ok(!service.is_empty() && read(right)?.as_ref() == Some(&service))
+}
+
 pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out) -> Res {
     let _guard = crate::alone(root, out)?;
     let mut p = crate::load(root)?;
@@ -207,6 +215,35 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     e.prepare_lint(app, &roots)?;
     let mut checks = BTreeMap::new();
     for &m in &targets { checks.insert(m.path.clone(), e.lint_checks(m)?); }
+    // Lint loads each registry once in an aggregate app analysis. An
+    // isolated library may otherwise load an older, incompatible copy from
+    // its own compile graph. Use the app's resolved AAR for that registry.
+    if app.kind == ModuleKind::AndroidApplication && app.lint.check_dependencies {
+        let rules = |m: &Module, checks: &BTreeSet<PathBuf>| {
+            let mut by_artifact = BTreeMap::new();
+            for n in e.libs("compile", m) {
+                let Some((id, _)) = n.rsplit_once(':') else { continue; };
+                if id.starts_with(':') || id.starts_with("./") || id.matches(':').count() != 1 { continue; }
+                let file = e.dir.join("lint-checks").join(format!("{}.jar", e.sum(n)));
+                if let Ok(jar) = file.canonicalize() {
+                    if checks.contains(&jar) { by_artifact.insert(id.to_owned(), jar); }
+                }
+            }
+            by_artifact
+        };
+        let resolved = rules(app, &checks[&app.path]);
+        for &m in &targets {
+            if m.path == app.path { continue; }
+            let local = checks.get_mut(&m.path).unwrap();
+            for (id, jar) in rules(m, local) {
+                let Some(preferred) = resolved.get(&id) else { continue; };
+                if preferred != &jar && same_registry(&jar, preferred)? {
+                    local.remove(&jar);
+                    local.insert(preferred.clone());
+                }
+            }
+        }
+    }
     // Lint needs the whole app to see base resources used only by a feature.
     // Partition targets so compatible features and libraries share the
     // app's combined invocation while modules with incompatible baselines,
@@ -338,15 +375,49 @@ fn dependency_baselines(root: &Path, app: &Module, targets: &[&Module]) -> Res<B
     let issues = doc.root_element();
     if !issues.has_tag_name("issues") || issues.attribute("format") != Some("6")
         || issues.attribute("client") != Some("gradle") || issues.attribute("dependencies") != Some("true") { return Ok(result); }
-    let mut ranges = BTreeMap::<&str, Vec<_>>::new();
+    let mut entries = BTreeMap::<&str, Vec<String>>::new();
     for issue in issues.children().filter(|n| n.has_tag_name("issue")) {
         let mut locations = issue.children().filter(|n| n.has_tag_name("location"));
-        let Some(path) = locations.next().and_then(|n| n.attribute("file")) else { continue; };
-        let path = Path::new(path);
-        if locations.next().is_some() || !path.starts_with("src")
+        let Some(attr) = locations.next().and_then(|n| n.attribute_node("file")) else { continue; };
+        if locations.next().is_some() { continue; }
+        let path = Path::new(attr.value());
+        // Some Gradle findings name a sibling's source relative to the app.
+        // Require an explicit target and a source file inside its tree. Never
+        // reinterpret a traversal within src or project it by suffix alone.
+        if path.starts_with("..") {
+            let mut relative = PathBuf::from(&app.dir);
+            let mut rest = path;
+            while let Ok(tail) = rest.strip_prefix("..") {
+                if !relative.pop() { break; }
+                rest = tail;
+            }
+            if !rest.components().all(|c| matches!(c, std::path::Component::Normal(_))) { continue; }
+            relative.push(rest);
+            let mut owners = targets.iter().filter_map(|m| {
+                let local = relative.strip_prefix(&m.dir).ok()?;
+                local.starts_with("src").then_some((m, local))
+            });
+            let Some((owner, local)) = owners.next() else { continue; };
+            if owners.next().is_some() || owner.path == app.path || owner.lint.baseline.is_some() { continue; }
+            let Ok(source) = root.join(&relative).canonicalize() else { continue; };
+            let Ok(base) = root.canonicalize() else { continue; };
+            if source != base.join(&relative) || !source.is_file() { continue; }
+            let mut entry = text[issue.range()].to_owned();
+            let value = attr.range_value();
+            let start = issue.range().start;
+            entry.replace_range(value.start - start..value.end - start,
+                &escape(&local.to_string_lossy()).replace('\'', "&apos;"));
+            entries.entry(&owner.path).or_default().push(entry);
+            continue;
+        }
+        // AGP also emits module-local build script findings. A script
+        // basename alone cannot identify its owner, even if only one of
+        // the targets still uses that particular Gradle DSL.
+        let script = matches!(attr.value(), "build.gradle" | "build.gradle.kts");
+        if (!path.starts_with("src") && !script)
             || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) { continue; }
         let mut owners: Vec<_> = targets.iter().filter(|m| root.join(&m.dir).join(path).is_file()).collect();
-        if owners.len() > 1 {
+        if owners.len() > 1 || script {
             // Many modules have src/main/AndroidManifest.xml. A literal
             // source line can distinguish them. Any uncertainty fails open
             // for diagnostics: keep the finding visible.
@@ -361,11 +432,11 @@ fn dependency_baselines(root: &Path, app: &Module, targets: &[&Module]) -> Res<B
         }
         let [owner] = owners.as_slice() else { continue; };
         if owner.path == app.path || owner.lint.baseline.is_some() { continue; }
-        ranges.entry(&owner.path).or_default().push(issue.range());
+        entries.entry(&owner.path).or_default().push(text[issue.range()].to_owned());
     }
-    for (module, entries) in ranges {
+    for (module, entries) in entries {
         let mut xml = String::from("<issues format=\"6\">\n");
-        for range in entries { xml.push_str(&text[range]); xml.push('\n'); }
+        for entry in entries { xml.push_str(&entry); xml.push('\n'); }
         xml.push_str("</issues>\n");
         result.insert(module.to_owned(), xml);
     }
@@ -541,7 +612,17 @@ impl Engine {
             }
             // A directory alone silently omits layout checks on some SDK versions.
             for d in self.folders(m, "res") {
-                for f in files::list(&d, &|_| true) { item("resource", &f); }
+                let resources = files::list(&d, &|_| true);
+                // Translation checks need the resource root to correlate locales.
+                // Keep individual layout inputs for SDKs that skip directory-only
+                // layouts, but do not feed values XML twice (duplicate findings).
+                let values = |f: &Path| f.parent().and_then(Path::file_name)
+                    .and_then(|n| n.to_str()).is_some_and(|n| n == "values" || n.starts_with("values-"));
+                let grouped = m.kotlin.kmp.is_some() && resources.iter().any(|f| values(f));
+                if grouped { item("resource", &d); }
+                for f in resources {
+                    if !grouped || !values(&f) { item("resource", &f); }
+                }
             }
             let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
             if generated.is_file() { item(r#"resource generated="true""#, &generated); }
@@ -625,6 +706,22 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::versioned;
+
+    #[test]
+    fn aggregate_lint_requires_matching_registry_services() {
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        let jar = |name: &str, key: &str, value: &[u8]| {
+            let path = dir.join(name);
+            let bytes = super::zip::stored(&[(key.into(), value.to_vec())]).unwrap();
+            crate::files::write(&path, &bytes).unwrap();
+            path
+        };
+        let local = jar("local.jar", super::REGISTRY, b"example.Registry");
+        assert!(super::same_registry(&local, &jar("app.jar", super::REGISTRY, b"example.Registry")).unwrap());
+        assert!(!super::same_registry(&local, &jar("other.jar", super::REGISTRY, b"other.Registry")).unwrap());
+        assert!(!super::same_registry(&local, &jar("none.jar", "empty", b"")).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn source_component_namespace_never_changes_the_packaged_manifest() {
@@ -805,17 +902,30 @@ mod tests {
             <issue id="WrongModule"><location file="src/Other.kt"/></issue>
             <issue id="Many"><location file="src/OnlyHere.kt"/><location file="src/Other.kt"/></issue>
             <issue id="Traversal"><location file="src/../src/OnlyHere.kt"/></issue>
+            <issue id="Sibling"><location file="../compat/src/AndroidManifest.xml" line="2"/></issue>
+            <issue id="TooFar"><location file="../../compat/src/OnlyHere.kt"/></issue>
+            <issue id="Indirect"><location file="../strict/../compat/src/OnlyHere.kt"/></issue>
+            <issue id="ExplicitBaseline"><location file="../baselined/src/Other.kt"/></issue>
+            <issue id="Script" errorLine1="unique call"><location file="build.gradle.kts"/></issue>
+            <issue id="AmbiguousScript" errorLine1="common"><location file="build.gradle.kts"/></issue>
+            <issue id="UnknownScript"><location file="build.gradle.kts"/></issue>
         </issues>"#;
         crate::files::write(&file, xml.as_bytes()).unwrap();
         crate::files::write(&root.join("compat/src/OnlyHere.kt"), b"").unwrap();
         crate::files::write(&root.join("compat/src/AndroidManifest.xml"), b"shared\nexact component").unwrap();
         crate::files::write(&root.join("strict/src/AndroidManifest.xml"), b"shared").unwrap();
+        crate::files::write(&root.join("compat/build.gradle.kts"), b"common\nunique call").unwrap();
+        crate::files::write(&root.join("strict/build.gradle.kts"), b"common").unwrap();
         crate::files::write(&root.join("baselined/src/Other.kt"), b"").unwrap();
         let projected = super::dependency_baselines(&root, &app_with_baseline, &targets).unwrap();
         assert_eq!(projected.len(), 1);
         let doc = roxmltree::Document::parse(&projected[":compat"]).unwrap();
         let ids: Vec<_> = doc.descendants().filter_map(|n| n.attribute("id")).collect();
-        assert_eq!(ids, ["UnsafeOptInUsageError", "MissingClass"]);
+        assert_eq!(ids, ["UnsafeOptInUsageError", "MissingClass", "Sibling", "Script"]);
+        let sibling = doc.descendants().find(|n| n.attribute("id") == Some("Sibling")).unwrap();
+        let location = sibling.first_element_child().unwrap();
+        assert_eq!(location.attribute("file"), Some("src/AndroidManifest.xml"));
+        assert_eq!(location.attribute("line"), Some("2"));
         crate::files::write(&file, xml.replace("true", "false").as_bytes()).unwrap();
         assert!(super::dependency_baselines(&root, &app_with_baseline, &targets).unwrap().is_empty());
 

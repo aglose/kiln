@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -112,7 +113,7 @@ class RunnerConfig:
     grant_permissions: str = "auto"  # "auto" | "on" | "off"
     test_timeout: int = 90
     suite_timeout: int = 900
-    e2e_mode: str = "one-process"  # "one-process" | "isolate"
+    e2e_mode: str = "auto"  # honor the imported orchestrator unless explicitly overridden
     kmp_shards: int = 1
     extra_args: tuple[str, ...] = ()
 
@@ -166,6 +167,10 @@ def validate_extra_args(args):
         flag = token.split("=", 1)[0]
         if flag in FORBIDDEN_FLAGS:
             raise Blocked(f"runner: forbidden non-headless flag {flag}")
+        # instrument.py accepts long-option abbreviations. A caller must not
+        # replace the launcher whose headless support we just verified.
+        if flag.startswith("--a") and "--apksim".startswith(flag):
+            raise Blocked("runner: launcher override requires --apksim-bin")
 
 
 def parse_image_version(image):
@@ -204,7 +209,7 @@ def verify_headless_runner(runner):
     validate_extra_args(runner.extra_args)
     if runner.test_timeout <= 0 or runner.suite_timeout <= 0:
         raise Blocked("runner: timeouts must be positive")
-    if runner.e2e_mode not in ("one-process", "isolate"):
+    if runner.e2e_mode not in ("auto", "one-process", "isolate"):
         raise Blocked("runner: invalid e2e mode")
     if runner.kmp_shards < 1:
         raise Blocked("runner: invalid kmp shard count")
@@ -226,6 +231,8 @@ def verify_headless_runner(runner):
             raise Blocked("runner: apksim executable does not declare --headless support")
         if b"--no-network" not in launcher:
             raise Blocked("runner: apksim executable does not declare --no-network support")
+        if sys.platform != "darwin":
+            raise Blocked("runner: use --apksim-image for loopback-only networking outside macOS")
         return
 
     if runner.mode == "docker":
@@ -506,7 +513,9 @@ def load_pairs_manifest(manifest_path, *, suite_kind="all"):
             continue
         counters[kind] += 1
         name = str(entry.get("name") or f"{kind}-{counters[kind]}")
-        instrument_args = tuple(entry.get("instrument_args") or ())
+        if not isinstance(entry.get("instrument_args", []), list):
+            raise Blocked("pairs: instrument_args must be a list")
+        instrument_args = tuple(entry.get("instrument_args", []))
         validate_extra_args(instrument_args)
         expected_tests = tuple(entry.get("expected_tests") or ())
         if any(not isinstance(t, str) or "#" not in t for t in expected_tests):
@@ -662,24 +671,38 @@ def _stage_file(src, dst):
         shutil.copy2(src, dst)
 
 
+def isolated_run(runner, suite):
+    if "--isolate" in suite.instrument_args or "--isolate" in runner.extra_args:
+        return True
+    return suite.kind == "e2e" and (
+        runner.e2e_mode == "isolate" or (runner.e2e_mode == "auto" and suite.orchestrator)
+    )
+
+
 def build_instrument_command(runner, app_apk, test_apk, xml_path, suite, *, stage_dir=None, grant_permissions=False):
     flags = ["--xml", str(xml_path), "--test-timeout", str(runner.test_timeout)]
     if grant_permissions:
         flags.append("--grant-permissions")
-    if suite.kind == "e2e" and runner.e2e_mode == "isolate" and "--isolate" not in suite.instrument_args:
-        flags.append("--isolate")
+    if isolated_run(runner, suite):
+        # A one-process runner resets app data but retains process statics.
+        # Match the orchestrator, with one JVM at a time and no standby pool.
+        # apksim otherwise silently drops initializationError during listing.
+        if "--isolate" not in suite.instrument_args and "--isolate" not in runner.extra_args:
+            flags.append("--isolate")
+        flags.extend(["-j", "1", "--prewarm", "off", "--keep-class-errors"])
     if suite.kind == "kmp" and runner.kmp_shards > 1 and "--shards" not in suite.instrument_args:
         flags.extend(["--shards", str(runner.kmp_shards)])
     flags.extend(suite.instrument_args)
     flags.extend(runner.extra_args)
-    # Explicitly force headless and loopback-only (--no-network) per AGENTS.
-    flags.extend(["--", "--headless", "--no-network"])
+    flags.extend(["--", "--headless"])
 
     if runner.mode == "script":
+        flags.append("--no-network")
         cmd = [sys.executable, str(runner.instrument_script), str(app_apk), str(test_apk), *flags]
         if runner.apksim_bin is not None:
             idx = cmd.index("--")
-            cmd[idx:idx] = ["--apksim", str(runner.apksim_bin)]
+            # instrument.py shlex-splits the launcher command itself.
+            cmd[idx:idx] = ["--apksim", shlex.quote(str(runner.apksim_bin))]
         return cmd
 
     if runner.mode == "docker":
@@ -696,8 +719,10 @@ def build_instrument_command(runner, app_apk, test_apk, xml_path, suite, *, stag
         xml_rel = xml_path.relative_to(stage_dir).as_posix()
         docker_flags = list(flags)
         docker_flags[1] = xml_rel
+        # The Linux launcher warns and ignores --no-network. Isolate the
+        # container itself so only loopback can reach the in-process server.
         return [
-            runner.docker_bin, "run", "--rm",
+            runner.docker_bin, "run", "--rm", "--network", "none",
             "-v", f"{stage_dir}:/work",
             "--entrypoint", "instrument.py",
             runner.docker_image,
@@ -732,8 +757,8 @@ def run_suite_tool(runner, suite, tool, app_apk, test_apk, out_dir, env, *, gran
             cwd=stage_dir,
             env=env,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             timeout=runner.suite_timeout,
         )
         returncode = proc.returncode
@@ -986,6 +1011,7 @@ def format_report(verdicts, *, grant_permissions, runner, include_test_names=Fal
         entry = {
             "id": v.suite.redacted_id,
             "kind": v.suite.kind,
+            "isolated": isolated_run(runner, v.suite),
             "passed": v.passed,
             "counts": v.counts,
             "reasons": list(v.reasons),
@@ -1110,7 +1136,7 @@ def parse_args(argv=None):
 
     runner_group = parser.add_mutually_exclusive_group(required=True)
     runner_group.add_argument("--instrument-script", type=Path,
-                              help="Path to headless apksim scripts/instrument.py")
+                              help="Path to headless apksim scripts/instrument.py on macOS")
     runner_group.add_argument("--apksim-image",
                               help="Pinned headless apksim Linux Docker image (e.g. ghcr.io/aglose/apksim:0.95.0)")
 
@@ -1123,8 +1149,9 @@ def parse_args(argv=None):
                         help="Per-test inactivity timeout in seconds passed to instrument.py (default: 90)")
     parser.add_argument("--suite-timeout", type=int, default=900,
                         help="Per-suite subprocess wall timeout in seconds (default: 900)")
-    parser.add_argument("--e2e-mode", choices=("one-process", "isolate"), default="one-process",
-                        help="Execution mode for E2E suite on apksim (default: one-process)")
+    parser.add_argument("--e2e-mode", choices=("auto", "one-process", "isolate"), default="auto",
+                        help="By default isolate E2E tests declaring AndroidX Test Orchestrator. "
+                             "Use one-process to reproduce a shared JVM run.")
     parser.add_argument("--kmp-shards", type=int, default=1,
                         help="Shard count for KMP device suites on apksim (default: 1)")
     parser.add_argument("--extra-arg", action="append", default=[],
