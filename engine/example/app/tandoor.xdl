@@ -1,0 +1,23 @@
+androidApplication {
+  namespace "tandoor.example"
+  applicationId "tandoor.example"
+  versionCode 1
+  versionName "1.0"
+  targetSdk 36
+
+  buildTypes [
+    debug: {}
+    release: {
+      minify true
+      shrinkResources true
+      keepRules [:androidOptimize]
+      signing :debug // so that anyone can try it; an app for users needs its own key
+    }
+  ]
+
+  compose {}
+
+  dependencies {
+    implementation [:projects.greeting, :libs.activity.compose, :libs.material3]
+  }
+}

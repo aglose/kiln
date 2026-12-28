@@ -394,7 +394,7 @@ mod tests {
     #[test]
     fn reads_values() {
         let f = values(
-            r#"<!DOCTYPE resources [<!ENTITY app "Kiln">]>
+            r#"<!DOCTYPE resources [<!ENTITY app "Tandoor">]>
 <resources xmlns:tools="http://schemas.android.com/tools">
   <string name="a.b">&app;</string>
   <item type="id" name="x"/>
@@ -461,7 +461,7 @@ mod tests {
     /// The R.txt of some AARs says 0 for every number, so only its names and their order can be used.
     #[test]
     fn reads_a_library_without_numbers() {
-        let d = std::env::temp_dir().join(format!("kiln-symbols-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("tandoor-symbols-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("R.txt");
         std::fs::write(&p, "int attr b 0x0\nint[] styleable A { 0x0, 0x0 }\nint styleable A_b 0\nint styleable A_android_a 0\n").unwrap();

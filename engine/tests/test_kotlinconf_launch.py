@@ -22,7 +22,7 @@ class Device:
     """A disposable AVD with two installs and a transiently missing UI tree."""
     def __init__(self):
         self.commands = []
-        self.name, self.api, self.installed = "kiln", "36", ""
+        self.name, self.api, self.installed = "tandoor", "36", ""
         self.install = "Success"
         self.compile = "Success"
         self.activity = launch.MAIN
@@ -65,7 +65,7 @@ class Launch(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.apks = [Path(tmp.name) / name for name in ("gradle.apk", "kiln.apk")]
+        self.apks = [Path(tmp.name) / name for name in ("gradle.apk", "tandoor.apk")]
         for path in self.apks:
             path.touch()
         self.device = Device()
@@ -91,7 +91,7 @@ class Launch(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.compare("physical")
         self.assertFalse(self.device.commands)
-        for self.device.name, self.device.api in [("other", "36"), ("kiln", "34")]:
+        for self.device.name, self.device.api in [("other", "36"), ("tandoor", "34")]:
             with self.assertRaises(ValueError):
                 self.compare()
         self.assertFalse(any(c[0] == "install" for c in self.device.commands))

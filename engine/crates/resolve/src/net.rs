@@ -23,7 +23,7 @@ impl Net {
     pub fn new(offline: bool, access: Vec<Access>) -> Net {
         // The system's certificates, because companies often add their own.
         let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier).build();
-        let c = Agent::config_builder().tls_config(tls).http_status_as_error(false).max_idle_connections_per_host(AT_ONCE).max_idle_connections(64).timeout_connect(Some(Duration::from_secs(15))).timeout_recv_response(Some(Duration::from_secs(30))).user_agent("kiln").build();
+        let c = Agent::config_builder().tls_config(tls).http_status_as_error(false).max_idle_connections_per_host(AT_ONCE).max_idle_connections(64).timeout_connect(Some(Duration::from_secs(15))).timeout_recv_response(Some(Duration::from_secs(30))).user_agent("tandoor").build();
         Net { agent: c.into(), busy: Default::default(), free: Condvar::new(), offline, requests: AtomicU32::new(0), bytes: AtomicU64::new(0), access }
     }
     /// The content, or None if the server says that there is no such file. Anything else is an error: a repository that does not answer must not look like one without the library.
@@ -41,7 +41,7 @@ impl Net {
         Err(Failure::Down(format!("{url}: {last}")))
     }
     fn once(&self, url: &str) -> Result<Reply, String> {
-        if std::env::var_os("KILN_LOG_REQUESTS").is_some() { eprintln!("GET {url}"); } self.requests.fetch_add(1, Ordering::Relaxed); let mut at = url.to_string(); let mut hops = 0;
+        if std::env::var_os("TANDOOR_LOG_REQUESTS").is_some() { eprintln!("GET {url}"); } self.requests.fetch_add(1, Ordering::Relaxed); let mut at = url.to_string(); let mut hops = 0;
         let (mut r, s) = loop {
             // A login goes to the repository it is for, and not along to where that sends us.
             let q = self.agent.get(&at); let own = self.access.iter().filter(|a| at.starts_with(&a.under)).max_by_key(|a| a.under.len());

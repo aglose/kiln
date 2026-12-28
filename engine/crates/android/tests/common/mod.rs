@@ -8,7 +8,7 @@ pub struct Dir(pub PathBuf);
 impl Dir {
     pub fn new() -> Dir {
         static N: AtomicU32 = AtomicU32::new(0);
-        let d = std::env::temp_dir().join(format!("kiln-android-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+        let d = std::env::temp_dir().join(format!("tandoor-android-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir_all(&d).unwrap();
         Dir(d)
     }
@@ -20,7 +20,7 @@ impl Dir {
     }
     pub fn zip(&self, name: &str, entries: &[(&str, &[u8])]) -> PathBuf {
         let all: Vec<(String, Vec<u8>)> = entries.iter().map(|(n, d)| (n.to_string(), d.to_vec())).collect();
-        self.file(name, kiln_android::zip::stored(&all).unwrap())
+        self.file(name, tandoor_android::zip::stored(&all).unwrap())
     }
 }
 

@@ -50,17 +50,17 @@ CORE_XDL = '''kmpLibrary {
 
 def prepare(source, work):
     # Extract the exact commit, even if the user's checkout has local changes.
-    gradle, kiln = work / "gradle", work / "kiln"
+    gradle, tandoor = work / "gradle", work / "tandoor"
     gradle.mkdir()
     archive = work / "source.zip"
     subprocess.run(["git", "-C", source, "archive", "--format=zip", "-o", archive, REVISION], check=True)
     with ZipFile(archive) as z:
         z.extractall(gradle)
     (gradle / "gradlew").chmod(0o755)
-    shutil.copytree(gradle / "core/src", kiln / "core/src")
-    (kiln / "kiln.xdl").write_text(ROOT_XDL)
-    (kiln / "core/kiln.xdl").write_text(CORE_XDL)
-    return {"gradle": gradle, "kiln": kiln}
+    shutil.copytree(gradle / "core/src", tandoor / "core/src")
+    (tandoor / "tandoor.xdl").write_text(ROOT_XDL)
+    (tandoor / "core/tandoor.xdl").write_text(CORE_XDL)
+    return {"gradle": gradle, "tandoor": tandoor}
 
 
 def digest(files):
@@ -87,13 +87,13 @@ def classes(jar, zone, version):
 
 
 def inspect(root, zone):
-    if root.name == "kiln":
-        base = root / ".kiln"
+    if root.name == "tandoor":
+        base = root / ".tandoor"
         jar = base / "debug/core@jvm/core.jar"
         aar = base / "debug/core/core-debug.aar"
         klib = base / "iosSimulatorArm64/core/core.klib"
         if list(klib.parent.glob("*.framework")):
-            raise ValueError("Kiln linked a framework during the KLIB comparison")
+            raise ValueError("Tandoor linked a framework during the KLIB comparison")
     else:
         base = root / "core/build"
         jar = base / "libs/core-jvm.jar"
@@ -165,13 +165,13 @@ def main():
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--gradle-first", action="store_true", help="reverse the engine order to check for run-order effects")
     parser.add_argument("--offline", action="store_true", help="also require offline setup and warm-up")
-    parser.add_argument("--kiln", type=Path, default=os.getenv("KILN") or shutil.which("kiln") or
-                        Path(__file__).resolve().parents[1] / "target/release/kiln")
+    parser.add_argument("--tandoor", type=Path, default=os.getenv("TANDOOR") or shutil.which("tandoor") or
+                        Path(__file__).resolve().parents[1] / "target/release/tandoor")
     args = parser.parse_args()
     if not 1 <= args.rounds <= len(ZONES):
         parser.error(f"choose 1 to {len(ZONES)} rounds")
-    env = dict(os.environ, KILN_CACHE="off")
-    for key in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+    env = dict(os.environ, TANDOOR_CACHE="off")
+    for key in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         env.pop(key, None)
     if not env.get("JAVA_HOME"):
         parser.error("set JAVA_HOME to JDK 21")
@@ -184,15 +184,15 @@ def main():
     version = subprocess.check_output([java / "java", "-version"], stderr=subprocess.STDOUT, text=True)
     if 'version "21' not in version:
         parser.error("set JAVA_HOME to JDK 21")
-    kiln = str(args.kiln.resolve())
+    tandoor = str(args.tandoor.resolve())
     result = dict(revision=REVISION, jdk=version.splitlines()[0], platform=platform.platform(),
                   cpu_count=os.cpu_count(), setup_offline=args.offline, gradle_version="9.9.1", kotlin_version="2.5.0",
-                  kiln_sha256=hashlib.sha256(Path(kiln).read_bytes()).hexdigest(), rounds=args.rounds)
+                  tandoor_sha256=hashlib.sha256(Path(tandoor).read_bytes()).hexdigest(), rounds=args.rounds)
     with TemporaryDirectory() as tmp:
         roots = prepare(args.source.resolve(), Path(tmp).resolve())
         setup = ["--offline"] if args.offline else []
-        run(roots["kiln"], [kiln, "lock", *setup], env)
-        commands = {"kiln": [kiln, "build", ":core", *TARGETS, "--locked"], "gradle": GRADLE}
+        run(roots["tandoor"], [tandoor, "lock", *setup], env)
+        commands = {"tandoor": [tandoor, "build", ":core", *TARGETS, "--locked"], "gradle": GRADLE}
         result["order"] = list(reversed(commands)) if args.gradle_first else list(commands)
         for name in result["order"]:
             command = commands[name]
@@ -203,15 +203,15 @@ def main():
                 result[name] = measure(root, [*command, "--offline"], env, ZONES[:args.rounds])
                 result[name]["command"] = [Path(command[0]).name, *command[1:], "--offline"]
             finally:
-                if name == "kiln":
-                    run(root, [kiln, "stop"], env)
-        for left, right in zip(result["kiln"]["samples"], result["gradle"]["samples"]):
+                if name == "tandoor":
+                    run(root, [tandoor, "stop"], env)
+        for left, right in zip(result["tandoor"]["samples"], result["gradle"]["samples"]):
             for key in ("class_inventory", "native_signatures"):
                 if left["sha256"][key] != right["sha256"][key]:
                     raise ValueError(f"Different {key} in {left['phase']} round {left['round']}")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=2) + "\n")
-    for name in ("kiln", "gradle"):
+    for name in ("tandoor", "gradle"):
         print(name, result[name]["median_seconds"])
 
 

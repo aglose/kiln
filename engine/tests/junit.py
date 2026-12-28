@@ -1,4 +1,4 @@
-"""Run with kiln on PATH and the Android SDK set up, as in the example CI job."""
+"""Run with tandoor on PATH and the Android SDK set up, as in the example CI job."""
 import json
 from pathlib import Path
 import shutil
@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 
 
 def run(*args, success=True):
-    result = subprocess.run(["kiln", "test", "--json", "--once", *args], cwd=root,
+    result = subprocess.run(["tandoor", "test", "--json", "--once", *args], cwd=root,
                             stdout=subprocess.PIPE, text=True)
     report = json.loads(result.stdout)
     assert (result.returncode == 0) == report["ok"] == success, report
@@ -18,11 +18,11 @@ def run(*args, success=True):
 with TemporaryDirectory() as directory:
     root = Path(directory) / "example"
     shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,
-                    ignore=shutil.ignore_patterns(".kiln", "kiln.lock"))
+                    ignore=shutil.ignore_patterns(".tandoor", "tandoor.lock"))
     module = root / "greeting"
-    build = module / "kiln.xdl"
+    build = module / "tandoor.xdl"
     build.write_text("""androidLibrary {
-  namespace "kiln.example.greeting"
+  namespace "tandoor.example.greeting"
   testing { unit { junitPlatform true } }
   testDependencies {
     unit {
@@ -62,13 +62,13 @@ class Fifth {
     # together if the launcher starts a fresh JVM for the second class.
     fifth.write_text("""import org.junit.jupiter.api.*;
 class Fifth {
-    @Test void works() { Assertions.assertNull(System.setProperty("kiln.test.marker", "set")); }
+    @Test void works() { Assertions.assertNull(System.setProperty("tandoor.test.marker", "set")); }
     @Nested class Child { @Test void nested() {} }
 }
 """)
     (fifth.parent / "Sixth.java").write_text("""public class Sixth {
     @org.junit.Test public void works() {
-        org.junit.Assert.assertNull(System.setProperty("kiln.test.marker", "set"));
+        org.junit.Assert.assertNull(System.setProperty("tandoor.test.marker", "set"));
     }
 }
 """)
@@ -87,7 +87,7 @@ class Fifth {
     # The standalone JUnit 4 runner must filter before grouping classes into JVMs.
     fifth.unlink()
     build.write_text("""androidLibrary {
-  namespace "kiln.example.greeting"
+  namespace "tandoor.example.greeting"
   testing { unit { includeClasses ["**/*.class"], excludeClasses ["Sixth.class"] } }
   testDependencies { unit { implementation [:libs.junit] } }
 }
@@ -107,7 +107,7 @@ class Fifth {
 """)
     (fifth.parent / "Sixth.java").unlink()
     junit5_base = """androidLibrary {
-  namespace "kiln.example.greeting"
+  namespace "tandoor.example.greeting"
   testing { unit { junitPlatform true, OPTIONS } }
   testDependencies {
     unit {
@@ -177,7 +177,7 @@ public class SubCategoryTest {
 }
 """)
     junit4_base = """androidLibrary {
-  namespace "kiln.example.greeting"
+  namespace "tandoor.example.greeting"
   testing { unit { OPTIONS } }
   testDependencies { unit { implementation [:libs.junit] } }
 }
@@ -207,7 +207,7 @@ public class SubCategoryTest {
     (core / "src/testFixtures/kotlin/core").mkdir(parents=True)
     (core / "src/testFixtures/resources").mkdir(parents=True)
     (core / "src/test/kotlin/core").mkdir(parents=True)
-    (core / "kiln.xdl").write_text("""jvmLibrary {
+    (core / "tandoor.xdl").write_text("""jvmLibrary {
   testing { fixtures {} }
   testDependencies {
     fixtures {
@@ -245,11 +245,11 @@ class CoreSelfTest {
 }
 """)
 
-    (module / "src/testFixtures/kotlin/kiln/example/greeting").mkdir(parents=True)
+    (module / "src/testFixtures/kotlin/tandoor/example/greeting").mkdir(parents=True)
     (module / "src/testFixtures/resources").mkdir(parents=True)
     (module / "src/testFixtures/res/values").mkdir(parents=True)
     build.write_text("""androidLibrary {
-  namespace "kiln.example.greeting"
+  namespace "tandoor.example.greeting"
   testing {
     unit { includeAndroidResources true }
     fixtures { androidResources true }
@@ -268,17 +268,17 @@ class CoreSelfTest {
   <string name="fixture_greeting">res-v1</string>
 </resources>
 """)
-    (module / "src/testFixtures/kotlin/kiln/example/greeting/GreetingFixture.kt").write_text("""package kiln.example.greeting
+    (module / "src/testFixtures/kotlin/tandoor/example/greeting/GreetingFixture.kt").write_text("""package tandoor.example.greeting
 import core.CoreFixture
-import kiln.example.greeting.testFixtures.R
+import tandoor.example.greeting.testFixtures.R
 object GreetingFixture {
     fun label(who: String): String = "fixture-v1:${CoreFixture.sample(who)}"
     fun resource(): String = GreetingFixture::class.java.getResource("/greeting-fixture.txt")!!.readText().trim()
     fun androidResId(): Int = R.string.fixture_greeting
 }
 """)
-    (module / "src/test/kotlin/kiln/example/greeting").mkdir(parents=True, exist_ok=True)
-    (module / "src/test/kotlin/kiln/example/greeting/GreetingFixtureResTest.kt").write_text("""package kiln.example.greeting
+    (module / "src/test/kotlin/tandoor/example/greeting").mkdir(parents=True, exist_ok=True)
+    (module / "src/test/kotlin/tandoor/example/greeting/GreetingFixtureResTest.kt").write_text("""package tandoor.example.greeting
 import org.junit.Assert.assertTrue
 import org.junit.Test
 class GreetingFixtureResTest {
@@ -290,7 +290,7 @@ class GreetingFixtureResTest {
     (module / "src/testFixtures/resources/greeting-fixture.txt").write_text("greet-v1\n")
 
     app = root / "app"
-    (app / "kiln.xdl").write_text((app / "kiln.xdl").read_text().rstrip()[:-1] + """
+    (app / "tandoor.xdl").write_text((app / "tandoor.xdl").read_text().rstrip()[:-1] + """
   testDependencies {
     unit {
       implementation [
@@ -301,10 +301,10 @@ class GreetingFixtureResTest {
   }
 }
 """)
-    (app / "src/test/kotlin/kiln/example").mkdir(parents=True)
-    (app / "src/test/kotlin/kiln/example/AppFixtureTest.kt").write_text("""package kiln.example
+    (app / "src/test/kotlin/tandoor/example").mkdir(parents=True)
+    (app / "src/test/kotlin/tandoor/example/AppFixtureTest.kt").write_text("""package tandoor.example
 import core.CoreFixture
-import kiln.example.greeting.GreetingFixture
+import tandoor.example.greeting.GreetingFixture
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -331,20 +331,20 @@ class AppFixtureTest {
 
     # Editing a testFixtures resource must invalidate dependent tests without recompiling.
     (module / "src/testFixtures/resources/greeting-fixture.txt").write_text("greet-v2\n")
-    (app / "src/test/kotlin/kiln/example/AppFixtureTest.kt").write_text(
-        (app / "src/test/kotlin/kiln/example/AppFixtureTest.kt").read_text().replace("greet-v1", "greet-v2")
+    (app / "src/test/kotlin/tandoor/example/AppFixtureTest.kt").write_text(
+        (app / "src/test/kotlin/tandoor/example/AppFixtureTest.kt").read_text().replace("greet-v1", "greet-v2")
     )
     tf3 = run()
     by_mod3 = {m["module"]: m for m in tf3["modules"]}
     assert not by_mod3[":app"]["same"] and by_mod3[":core"]["same"], by_mod3
 
     # Editing a testFixtures method body must recompile the fixture and re-run dependent tests.
-    (module / "src/testFixtures/kotlin/kiln/example/greeting/GreetingFixture.kt").write_text(
-        (module / "src/testFixtures/kotlin/kiln/example/greeting/GreetingFixture.kt").read_text().replace("fixture-v1", "fixture-v2")
+    (module / "src/testFixtures/kotlin/tandoor/example/greeting/GreetingFixture.kt").write_text(
+        (module / "src/testFixtures/kotlin/tandoor/example/greeting/GreetingFixture.kt").read_text().replace("fixture-v1", "fixture-v2")
     )
     assert not run(":app", success=False)["ok"]
-    (app / "src/test/kotlin/kiln/example/AppFixtureTest.kt").write_text(
-        (app / "src/test/kotlin/kiln/example/AppFixtureTest.kt").read_text().replace("fixture-v1", "fixture-v2")
+    (app / "src/test/kotlin/tandoor/example/AppFixtureTest.kt").write_text(
+        (app / "src/test/kotlin/tandoor/example/AppFixtureTest.kt").read_text().replace("fixture-v1", "fixture-v2")
     )
     tf4 = run()
     assert tf4["passed"] == 5, tf4
@@ -355,8 +355,8 @@ class AppFixtureTest {
             'fun resourceText(): String', 'fun extra(): Int = 42\n    fun resourceText(): String'
         )
     )
-    (app / "src/test/kotlin/kiln/example/AppFixtureTest.kt").write_text(
-        (app / "src/test/kotlin/kiln/example/AppFixtureTest.kt").read_text().replace(
+    (app / "src/test/kotlin/tandoor/example/AppFixtureTest.kt").write_text(
+        (app / "src/test/kotlin/tandoor/example/AppFixtureTest.kt").read_text().replace(
             'assertTrue(CoreFixture.matches("a", "a"))',
             'assertTrue(CoreFixture.matches("a", "a"))\n        assertEquals(42, CoreFixture.extra())'
         )
@@ -365,13 +365,13 @@ class AppFixtureTest {
 
     # Clean vs incremental byte-for-byte parity across testFixtures and dependent test classes.
     clean = Path(directory) / "clean"
-    shutil.copytree(root, clean, ignore=shutil.ignore_patterns(".kiln"))
-    clean_res = subprocess.run(["kiln", "test", "--json", "--once"], cwd=clean, stdout=subprocess.PIPE, text=True)
+    shutil.copytree(root, clean, ignore=shutil.ignore_patterns(".tandoor"))
+    clean_res = subprocess.run(["tandoor", "test", "--json", "--once"], cwd=clean, stdout=subprocess.PIPE, text=True)
     clean_report = json.loads(clean_res.stdout)
     assert clean_res.returncode == 0 and clean_report["ok"] and clean_report["passed"] == 5, clean_report
 
     def class_bytes(base, sub):
-        folder = base / ".kiln/debug" / sub
+        folder = base / ".tandoor/debug" / sub
         return {str(p.relative_to(folder)): p.read_bytes() for p in sorted(folder.rglob("*.class"))}
 
     for sub in ["core@testFixtures", "greeting@testFixtures", "core@test", "app@test"]:

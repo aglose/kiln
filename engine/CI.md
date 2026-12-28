@@ -1,33 +1,33 @@
-# Build and test with the Kiln engine on CI
+# Build and test with the Tandoor engine on CI
 
-Start with a project that already builds locally with the engine. For the Gradle companion and configuration cache, use the [Gradle CI recipe](../.claude/skills/kiln-ci/SKILL.md).
+Start with a project that already builds locally with the engine. For the Gradle companion and configuration cache, use the [Gradle CI recipe](../.claude/skills/tandoor-ci/SKILL.md).
 
 ## A required build job
 
-1. Install the [engine binary](BINARIES.md) from a trusted commit, or build it with `cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln` in this repository. Put the directory containing the executable on `PATH`.
+1. Install the [engine binary](BINARIES.md) from a trusted commit, or build it with `cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor` in this repository. Put the directory containing the executable on `PATH`.
 2. Pin the JDK and Android SDK packages used by the project. Set `JAVA_HOME` and `ANDROID_HOME`. The example uses JDK 17, platform 36 and build tools 36.0.0.
-3. For a Gradle migration, run `kiln import --variant debug` on a working checkout first. Resolve reported differences. Review the generated files and commit `kiln.xdl` files and `kiln.lock`. Keep the Gradle inputs available for comparison. A project written directly in XDL can start with `kiln lock`.
+3. For a Gradle migration, run `tandoor import --variant debug` on a working checkout first. Resolve reported differences. Review the generated files and commit `tandoor.xdl` files and `tandoor.lock`. Keep the Gradle inputs available for comparison. A project written directly in XDL can start with `tandoor lock`.
 4. In the project root, run each required check even if compilation had no work. Keep signing credentials and publishing in separate protected jobs.
 
 ```sh
 set -eu
 export CI=true
-export KILN_STRICT_IMPORT=1
-kiln check
-kiln build --variant debug --locked
-kiln test --variant debug --locked
-kiln lint --variant debug --locked
+export TANDOOR_STRICT_IMPORT=1
+tandoor check
+tandoor build --variant debug --locked
+tandoor test --variant debug --locked
+tandoor lint --variant debug --locked
 ```
 
 Replace `debug` with the variant used at import. `--locked` prevents automatic lock updates. Strict import mode rejects stale or unverifiable imports, previously accepted gaps and a different variant. It treats a lock with neither an import record nor gaps as handwritten. Keep import records under review. It cannot discover every input a Gradle script may read. Keep a Gradle comparison job for changes to build logic, plugins or environment.
 
-In the comparison job, run `kiln check --gradle --variant debug --json` on a trusted checkout. It executes the project’s Gradle scripts and checks the current XDL and existing lock against the selected model. Class path order differences also fail this check. Use `kiln check --model .kiln/gradle.json --variant debug` to reuse an import snapshot while its tracked Gradle inputs match. A saved model cannot detect untracked environment changes. Neither command updates XDL, the lock, the saved model or the import approval. Keep clean artifact comparisons as a separate test.
+In the comparison job, run `tandoor check --gradle --variant debug --json` on a trusted checkout. It executes the project’s Gradle scripts and checks the current XDL and existing lock against the selected model. Class path order differences also fail this check. Use `tandoor check --model .tandoor/gradle.json --variant debug` to reuse an import snapshot while its tracked Gradle inputs match. A saved model cannot detect untracked environment changes. Neither command updates XDL, the lock, the saved model or the import approval. Keep clean artifact comparisons as a separate test.
 
-If a Gradle script reads other tracked project files, list them in `gradle/kiln-inputs.txt` before importing. Use one root-relative file per line, for example `app/version/version.properties`. Blank lines and lines starting with `#` are ignored. The comparison digest includes the list and file contents. A missing file, a path outside the checkout, a directory or `local.properties` fails the check. Keep secrets out of this list. Kiln cannot discover arbitrary script reads or service calls.
+If a Gradle script reads other tracked project files, list them in `gradle/tandoor-inputs.txt` before importing. Use one root-relative file per line, for example `app/version/version.properties`. Blank lines and lines starting with `#` are ignored. The comparison digest includes the list and file contents. A missing file, a path outside the checkout, a directory or `local.properties` fails the check. Keep secrets out of this list. Tandoor cannot discover arbitrary script reads or service calls.
 
 The [compiler plugin fixture](tests/compiler_plugins.py) compares AllOpen and NoArg against Gradle. For [custom compiler plugins](COMPILER_PLUGINS.md), strict import checks the ordered options and locked JAR bytes again after relocking. For [Maven publication](PUBLISHING.md), CI compares local output with authenticated uploads to a loopback server. Keep actual publication credentials in a separate trusted job.
 
-For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) (which runs `device.py --suite all` on Android 14 and 16 to cover both core and extended helper/library/standalone suites) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. For test helpers, declare local APKs (`androidTestUtil(files(...))`), Maven APK coordinates, or project applications (`androidTestUtil(project(":helper"))`) before import, or repeat `--helper-apk fixtures/helper.apk` on the command line. For application tests with the pinned AndroidX pairs in [the orchestrator guide](ORCHESTRATOR.md), import [AndroidX Test Orchestrator](ORCHESTRATOR.md) from Gradle or pass `--orchestrator` at assembly and execution. Library `src/androidTest` and standalone `com.android.test` modules are also supported. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run `kiln check-style --locked` for projects with `ktlint` or `detekt` blocks, and keep [Gradle static checks](STATIC_CHECKS.md) for Spotless or custom Gradle checks.
+For instrumentation, lock the test dependencies locally first by running `tandoor device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) (which runs `device.py --suite all` on Android 14 and 16 to cover both core and extended helper/library/standalone suites) for Android setup, then run `tandoor device-test :app --device emulator-5554 --locked`. For test helpers, declare local APKs (`androidTestUtil(files(...))`), Maven APK coordinates, or project applications (`androidTestUtil(project(":helper"))`) before import, or repeat `--helper-apk fixtures/helper.apk` on the command line. For application tests with the pinned AndroidX pairs in [the orchestrator guide](ORCHESTRATOR.md), import [AndroidX Test Orchestrator](ORCHESTRATOR.md) from Gradle or pass `--orchestrator` at assembly and execution. Library `src/androidTest` and standalone `com.android.test` modules are also supported. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run `tandoor check-style --locked` for projects with `ktlint` or `detekt` blocks, and keep [Gradle static checks](STATIC_CHECKS.md) for Spotless or custom Gradle checks.
 
 For projects with `lint.checkDependencies`, collect the app report alongside any isolated module reports produced for libraries with separate baselines, `lint.xml`, custom rule JARs, or differing policies/formats. [The comparison fixture](tests/lint_compare.py) runs Gradle lint and SDK lint on an app, a dynamic feature, compatible libraries and an isolated library. Run `python3 engine/tests/lint_compare.py /path/to/gradle-9.9.4` with JDK 21, Android platform 36 and the SDK command-line tools installed. It compares detector, severity, file and line. Gradle build-script diagnostics are logged separately.
 
@@ -35,13 +35,13 @@ The [signing fixture](tests/legacy_signing.py) verifies v1 and v2 on API 21 and 
 
 ## Reuse across machines
 
-Set `KILN_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful main-branch build. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
+Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful main-branch build. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
 
 - Separate stores by platform, architecture, JDK, toolchain and lockfile. Preserve the same SDK and CLI inputs for reproducible results.
-- Only share stores produced by trusted jobs. A store can contain executable code, proprietary dependencies or derived files. Use an isolated private cache when these cannot be read by everyone with access to the workflow. Do not share credentials, signing keys, Gradle state, the entire home directory or project-local `.kiln` outputs.
+- Only share stores produced by trusted jobs. A store can contain executable code, proprietary dependencies or derived files. Use an isolated private cache when these cannot be read by everyone with access to the workflow. Do not share credentials, signing keys, Gradle state, the entire home directory or project-local `.tandoor` outputs.
 - The [scale workflow](../.github/workflows/engine-scale.yml) checks a cold build independently. It transfers an allowlist of files from the same workflow run, verifies the archive digest, then regenerates sources in a new workspace. It compares unsigned APKs to avoid depending on machine-specific signing keys.
 
-The store also holds the [action cache](CACHE.md). Set `KILN_CACHE_MAX_BYTES` so that a saved store does not grow with every run. Jobs can share single steps through `KILN_REMOTE_CACHE_URL` instead of a whole store. Set `KILN_REMOTE_CACHE_WRITE=1` only in trusted jobs, never for pull requests from forks.
+The store also holds the [action cache](CACHE.md). Set `TANDOOR_CACHE_MAX_BYTES` so that a saved store does not grow with every run. Jobs can share single steps through `TANDOOR_REMOTE_CACHE_URL` instead of a whole store. Set `TANDOOR_REMOTE_CACHE_WRITE=1` only in trusted jobs, never for pull requests from forks.
 
 ## Reproduce the regression checks
 
@@ -55,9 +55,9 @@ python3 engine/tests/scale.py verify "$transfer"
 
 For the production import check, use JDK 21 and a fresh disposable checkout of [DuckDuckGo Android at the tested revision](https://github.com/duckduckgo/Android/tree/ab60c8c98e1cb9a130389416463ecaf555cec655). Run `python3 engine/tests/duckduckgo.py /path/to/checkout`. This invokes that revision's Gradle wrapper and writes import files in the checkout. It checks the exact known differences, the ordered runtime graph, device class path sizes and the build refusal. Review a changed diagnostic against Gradle before updating the expected result. Keep the refusal assertion on the original checkout while the custom asset task remains unsupported.
 
-To reduce Maven Central requests, the DuckDuckGo job reuses the pinned revision's Gradle distribution, public dependencies and repository metadata from a successful main build. Each run generates a fresh model and lockfile. For Maven Central artifacts of at least 8 MiB without a checksum in the dependency metadata, Kiln checks Gradle's cached copy against the repository's SHA-256 before reusing it. A missing or mismatched checksum falls back to the normal download.
+To reduce Maven Central requests, the DuckDuckGo job reuses the pinned revision's Gradle distribution, public dependencies and repository metadata from a successful main build. Each run generates a fresh model and lockfile. For Maven Central artifacts of at least 8 MiB without a checksum in the dependency metadata, Tandoor checks Gradle's cached copy against the repository's SHA-256 before reusing it. A missing or mismatched checksum falls back to the normal download.
 
-Both production import checks retry HTTP 429 responses after 60 seconds and again after 120 seconds. A failure during Gradle setup restarts the import. If Gradle completed and Kiln was still resolving dependencies, the retry uses the same checkout's pending model. Comparison failures stop the job immediately.
+Both production import checks retry HTTP 429 responses after 60 seconds and again after 120 seconds. A failure during Gradle setup restarts the import. If Gradle completed and Tandoor was still resolving dependencies, the retry uses the same checkout's pending model. Comparison failures stop the job immediately.
 
 The DuckDuckGo job repeats the comparison for `playDebug`, `playRelease`, `fdroidRelease` and `internalDebug`. Pass `--variant` with one of those names to reproduce a single comparison. Use a fresh checkout per variant. DuckDuckGo disables `fdroidDebug` in Gradle.
 
@@ -65,11 +65,11 @@ The DuckDuckGo job repeats the comparison for `playDebug`, `playRelease`, `fdroi
 
 Run [Three-app CI comparison](../.github/workflows/engine-ci-apps.yml) manually or change its benchmark files in a PR. Each app gets a separate Ubuntu runner. [The driver](tests/ci_apps.py) pins DuckDuckGo Play debug, KotlinConf debug and Now in Android demo debug. It prepares the original and migrated sources in disposable directories. Only this pinned Now in Android experiment accepts import gaps. Its artifact includes the differences and class path order warnings in `import.json`. That result cannot establish strict migration support.
 
-On each runner the wrapper primes dependencies and both tools populate their local caches. Two distinct log messages added to the activity's Kotlin body simulate consecutive pull requests. Gradle goes first for the first edit and Kiln first for the second. Each timed job starts by copying a fresh local source tree to the same path. It applies the edit, builds offline, verifies the signature, alignment, package and edit in DEX, then stages and hashes the APK. Gradle gets its build and configuration caches, including DuckDuckGo's project-local build cache. Kiln gets its action cache. Neither gets a previous APK, compiler process or working tree.
+On each runner the wrapper primes dependencies and both tools populate their local caches. Two distinct log messages added to the activity's Kotlin body simulate consecutive pull requests. Gradle goes first for the first edit and Tandoor first for the second. Each timed job starts by copying a fresh local source tree to the same path. It applies the edit, builds offline, verifies the signature, alignment, package and edit in DEX, then stages and hashes the APK. Gradle gets its build and configuration caches, including DuckDuckGo's project-local build cache. Tandoor gets its action cache. Neither gets a previous APK, compiler process or working tree.
 
-The step summary and `result.json` give the timings. For each app, divide median Kiln elapsed time by median Gradle elapsed time. The target requires a ratio of 0.25 or below **on every app**. Two pairs are a screening measurement. Repeat on independent runners before treating a small difference as reliable. Passing the job means the comparisons succeeded. The summary reports a missed speed target separately.
+The step summary and `result.json` give the timings. For each app, divide median Tandoor elapsed time by median Gradle elapsed time. The target requires a ratio of 0.25 or below **on every app**. Two pairs are a screening measurement. Repeat on independent runners before treating a small difference as reliable. Passing the job means the comparisons succeeded. The summary reports a missed speed target separately.
 
-After each pair the driver compares APK identities, decoded manifests, resources and app class names, then checks Kiln's APK byte for byte against a fresh build with its action cache off. The class comparison excludes D8 external synthetic helpers. The report records reordered manifest siblings in Now in Android and a trailing space in DuckDuckGo's LeakCanary about string if present. KotlinConf also checks the non-DEX payloads. These checks do not prove equivalent method bodies or runtime behavior.
+After each pair the driver compares APK identities, decoded manifests, resources and app class names, then checks Tandoor's APK byte for byte against a fresh build with its action cache off. The class comparison excludes D8 external synthetic helpers. The report records reordered manifest siblings in Now in Android and a trailing space in DuckDuckGo's LeakCanary about string if present. KotlinConf also checks the non-DEX payloads. These checks do not prove equivalent method bodies or runtime behavior.
 
 This measures the signed APK job on a provisioned runner with warm local caches. Checkout over the network, provisioning, one-time migration, cache seeding, cross-tool comparisons, independent rebuilds, test suites and artifact upload are outside the timed interval. The workflow publishes only JSON reports.
 
@@ -89,29 +89,29 @@ To keep a migrated checkout, choose a new destination outside the pinned source 
 ```sh
 python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant internalDebug \
   --migrate-to /tmp/ddg-imported --patch first.json --patch second.json
-(cd /tmp/ddg-imported && KILN_STRICT_IMPORT=1 kiln build :app --variant internalDebug --locked)
+(cd /tmp/ddg-imported && TANDOOR_STRICT_IMPORT=1 tandoor build :app --variant internalDebug --locked)
 ```
 
-Each fresh import must match Gradle’s ordered app class paths with no accepted gaps. The locked build must produce a signed, aligned APK with four native architectures and the expected assets. A second locked build runs offline and must preserve the checksum with zero executed steps. The internal build must preserve the config patch order in Gradle’s and Kiln’s generated `BuildConfig`. Editing and reverting one patch must run only packaging and restore the original APK checksum.
+Each fresh import must match Gradle’s ordered app class paths with no accepted gaps. The locked build must produce a signed, aligned APK with four native architectures and the expected assets. A second locked build runs offline and must preserve the checksum with zero executed steps. The internal build must preserve the config patch order in Gradle’s and Tandoor’s generated `BuildConfig`. Editing and reverting one patch must run only packaging and restore the original APK checksum.
 
 The offline `:settings-api` run must pass the same 14 test methods as Gradle’s `:settings-api:testDebugUnitTest`. The internal variant also compares `:privacy-config-internal` (16 tests), and both variants now compare 4 additional store modules (both Android and pure JVM, with warm reuse). The script compares JUnit XML by class and method and verifies the lock is unchanged.
 
 The job saves the verified internal APK to runner-local storage and starts a fresh headless Android 16 emulator. The [launch test](tests/duckduckgo_launch.py) verifies the app's dex files before launch and requires the onboarding activity to resume. It then restarts with DuckDuckGo's benchmark flags to skip onboarding and checks that the browser renders a visible new tab. It refuses to replace an existing installation. To repeat this on a disposable Android 16 AVD, add `--save-apk internal.apk` to the internal build command and run `python3 engine/tests/duckduckgo_launch.py internal.apk --device emulator-5554` with the actual serial and `adb` on `PATH`.
 
-Every run records external dex reuse for `internalDebug` in the job summary. `kiln build --steps --json` reports the distinct `libraryDexKeys` requested during the build. The job compares them with the restored store and a second snapshot after `playDebug`. Conversions from those two sources and new work must add up to the requested total. An exact Actions cache hit must supply every required key. A miss can populate the cache on a successful push to main. No project outputs are shared across runs.
+Every run records external dex reuse for `internalDebug` in the job summary. `tandoor build --steps --json` reports the distinct `libraryDexKeys` requested during the build. The job compares them with the restored store and a second snapshot after `playDebug`. Conversions from those two sources and new work must add up to the requested total. An exact Actions cache hit must supply every required key. A miss can populate the cache on a successful push to main. No project outputs are shared across runs.
 
 Weekly and manual runs also rebuild the edited internal APK offline in an empty output directory and store, sharing only downloads. The APK must match byte for byte and the cold store must contain exactly the reported keys. The separate [DuckDuckGo profile](PROFILING.md) measures Kotlin edits, compiler steps and peak resident memory.
 
 ### Compare DuckDuckGo releases
 
-The [release workflow](../.github/workflows/engine-release.yml) runs each variant on a separate runner. Each job builds Gradle’s original unsigned app before building the temporary migration with Kiln. Use a separate checkout of the [5.308.0 release merge](https://github.com/duckduckgo/Android/tree/ac02b6ba945cd6f6c316b70dd765725767cfd960) at `ac02b6ba945cd6f6c316b70dd765725767cfd960`. Debug comparisons stay on 5.307.0. The preinstalled lint on some runners expects Kotlin 1.9 metadata. DuckDuckGo uses Kotlin 2.4.21, so the release jobs install and select Android Command-line Tools 24.0. The commands below use that same package. The default for other builds remains `latest`.
+The [release workflow](../.github/workflows/engine-release.yml) runs each variant on a separate runner. Each job builds Gradle’s original unsigned app before building the temporary migration with Tandoor. Use a separate checkout of the [5.308.0 release merge](https://github.com/duckduckgo/Android/tree/ac02b6ba945cd6f6c316b70dd765725767cfd960) at `ac02b6ba945cd6f6c316b70dd765725767cfd960`. Debug comparisons stay on 5.307.0. The preinstalled lint on some runners expects Kotlin 1.9 metadata. DuckDuckGo uses Kotlin 2.4.21, so the release jobs install and select Android Command-line Tools 24.0. The commands below use that same package. The default for other builds remains `latest`.
 
 ```sh
-export KILN_CMDLINE_TOOLS=24.0
-"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmdline-tools;$KILN_CMDLINE_TOOLS"
-"$ANDROID_HOME/cmdline-tools/$KILN_CMDLINE_TOOLS/bin/lint" --version
-KILN_HEAP=9g KILN_THREADS=3 python3 -u engine/tests/duckduckgo_release.py /path/to/checkout --variant fdroidRelease
-KILN_HEAP=9g KILN_THREADS=3 python3 -u engine/tests/duckduckgo_release.py /path/to/checkout --variant playRelease
+export TANDOOR_CMDLINE_TOOLS=24.0
+"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmdline-tools;$TANDOOR_CMDLINE_TOOLS"
+"$ANDROID_HOME/cmdline-tools/$TANDOOR_CMDLINE_TOOLS/bin/lint" --version
+TANDOOR_HEAP=9g TANDOOR_THREADS=3 python3 -u engine/tests/duckduckgo_release.py /path/to/checkout --variant fdroidRelease
+TANDOOR_HEAP=9g TANDOOR_THREADS=3 python3 -u engine/tests/duckduckgo_release.py /path/to/checkout --variant playRelease
 ```
 
 The test uses an empty home directory for DuckDuckGo's optional CI signing and version files. It compares the decoded manifests, versions, SDK levels, 16 KiB native alignment, unsigned status, native library hashes, non-dex entry names and compression, normalized Baksmali dex instructions, `resources.arsc` values and binary XML, structural Profgen baseline profiles and `.dm` sidecars, R8 class names, normalized configuration rules and seeds, and Compose stack trace entries including duplicates. It also checks that a locked offline rebuild preserves both the APK and lockfile.
@@ -126,13 +126,13 @@ git -C element-x checkout --detach 608f229d28723c9d22af28c4be198c80e0c5e534
 python3 engine/tests/element_x.py element-x --reference-apks
 ```
 
-The reference run asks Gradle to build the universal and four ABI-specific APKs. It checks signatures, alignment, package IDs, native architectures, version codes and the packaged Licensee report against the import model. The neutral `kilnAuditResources` task requests both Paparazzi resource files without switching the build to screenshot mode. The fixture checks package names, target SDK and resource and asset directory counts in the generated JSON, and verifies the dependencies of ordinary unit tests. The check verifies the SDK archive checksum and compares app and unit test class paths. The unit test runtime comparison checks membership because the order still differs. The fixture checks the six convention plugins across the root and subprojects. It requires a blocking Paparazzi diagnostic naming both affected unit test tasks and verifies that a locked build still refuses.
+The reference run asks Gradle to build the universal and four ABI-specific APKs. It checks signatures, alignment, package IDs, native architectures, version codes and the packaged Licensee report against the import model. The neutral `tandoorAuditResources` task requests both Paparazzi resource files without switching the build to screenshot mode. The fixture checks package names, target SDK and resource and asset directory counts in the generated JSON, and verifies the dependencies of ordinary unit tests. The check verifies the SDK archive checksum and compares app and unit test class paths. The unit test runtime comparison checks membership because the order still differs. The fixture checks the six convention plugins across the root and subprojects. It requires a blocking Paparazzi diagnostic naming both affected unit test tasks and verifies that a locked build still refuses.
 
 ## HomeSafe Android migration check
 
 Run on a trusted runner with the private checkout, its JDK and Android SDK,
-Build Tools 36.0.0 and the Kiln engine on PATH. Use a temporary runner with
-network access for the empty Gradle and Kiln caches.
+Build Tools 36.0.0 and the Tandoor engine on PATH. Use a temporary runner with
+network access for the empty Gradle and Tandoor caches.
 
 ```sh
 python3 -B engine/tests/homesafe.py "$HOMESAFE" --import-only
@@ -143,12 +143,12 @@ python3 -B engine/tests/homesafe.py "$HOMESAFE"
 The gate clones committed HEAD locally. Uncommitted work and ignored files
 stay out of the clone. Where required, add `--services "$SERVICES_JSON"`
 with a trusted local file. Keep it and the build outputs off public runners.
-Under `KILN_STRICT_IMPORT=1`, it runs `kiln import --android-only` and
-`kiln check --android-only --offline --model .kiln/gradle.json` so the
+Under `TANDOOR_STRICT_IMPORT=1`, it runs `tandoor import --android-only` and
+`tandoor check --android-only --offline --model .tandoor/gradle.json` so the
 migration comparison is scoped to the Android build without non-Android KMP
 targets. Both checks must pass with zero gaps, zero class path order
-differences, and an unchanged `kiln.lock` before comparing the Gradle and
-Kiln debug APKs.
+differences, and an unchanged `tandoor.lock` before comparing the Gradle and
+Tandoor debug APKs.
 
 Both builds use the project’s debug signing configuration and an isolated
 `ANDROID_USER_HOME` in the temporary workspace. The
@@ -168,11 +168,11 @@ for migration.
 ### Private Linux runner
 
 Install this workflow in the **private application repository**. Replace
-`REVIEWED_KILN_SHA` with a reviewed 40-character Kiln commit. Dispatch it on
+`REVIEWED_TANDOOR_SHA` with a reviewed 40-character Tandoor commit. Dispatch it on
 a trusted revision of the app. The action checks that the workspace HEAD
 matches the dispatch SHA before it provisions the SDK or builds the pinned
 engine. Each job gets a separate runner. The private comparison uses fresh
-`HOME` and `TMPDIR` directories, Gradle home, Android user home and Kiln store.
+`HOME` and `TMPDIR` directories, Gradle home, Android user home and Tandoor store.
 The action removes its temporary directories on exit. It does not upload
 reports, use production signing credentials or publish an app.
 
@@ -193,7 +193,7 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-java@v5
         with: { distribution: zulu, java-version: '21' }
-      - uses: aglose/kiln/homesafe@REVIEWED_KILN_SHA
+      - uses: aglose/tandoor/homesafe@REVIEWED_TANDOOR_SHA
         with:
           check: ${{ matrix.check }}
 ```
@@ -207,7 +207,7 @@ copy. The caller owns the original file and should remove it in an
 `if: always()` step. A run without the file cannot qualify Firebase behavior.
 
 The default `debug` check also runs Gradle's Android host tests and JVM
-server tests and forces a fresh Kiln test run. Each test must match by
+server tests and forces a fresh Tandoor test run. Each test must match by
 module, class, method and multiplicity. Failed or skipped cases, missing
 reports and changes to the lock block migration. For `debug-lint`, add
 `--lint` to the local debug command above. This compares both full lint
@@ -225,7 +225,7 @@ successful import says nothing about the signing identity or runtime.
 
 The private `device` job runs the app end-to-end tests and Android device
 suites declared by the KMP libraries. It pairs each Gradle APK with its own
-test APK and does the same for Kiln. The debug import locks the declared KMP
+test APK and does the same for Tandoor. The debug import locks the declared KMP
 device dependencies before assembly. Full suite discovery checks the fresh
 reference checkout for explicit `withDeviceTestBuilder` calls, so a missing
 module cannot silently drop its declared suite from both builds. This check
@@ -249,7 +249,7 @@ The simulator check does not establish parity on a physical device.
 ### Release review
 
 Import the release variant separately. When the Android baseline profile
-plugin is applied, Kiln reads the selected R8 task's startup profile input
+plugin is applied, Tandoor reads the selected R8 task's startup profile input
 to determine whether to optimize DEX layout.
 
 To diagnose differences before signing qualification, run this on a private
@@ -258,7 +258,7 @@ profile binding, and emits counts without naming application classes.
 
 ```sh
 python3 -B engine/tests/homesafe_release.py diagnose \
-  --reference "$GRADLE_AAB" --candidate "$KILN_AAB" --json
+  --reference "$GRADLE_AAB" --candidate "$TANDOOR_AAB" --json
 ```
 
 Even a clean diagnostic result cannot qualify a release. It checks signing
@@ -269,13 +269,13 @@ trusted upload certificate fingerprint (SHA-256), never a private key or passwor
 
 ```sh
 python3 -B engine/tests/homesafe_release.py compare \
-  --reference "$GRADLE_AAB" --candidate "$KILN_AAB" \
-  --reference-r8 "$GRADLE_MAPPING_DIR" --candidate-r8 "$KILN_RELEASE_MODULE_DIR" \
+  --reference "$GRADLE_AAB" --candidate "$TANDOOR_AAB" \
+  --reference-r8 "$GRADLE_MAPPING_DIR" --candidate-r8 "$TANDOOR_RELEASE_MODULE_DIR" \
   --expected-cert-sha256-file "$UPLOAD_CERT_FINGERPRINT"
 ```
 
 The Gradle directory is normally `androidApp/build/outputs/mapping/release`
-and the Kiln directory is `.kiln/release/androidApp`. Keep both with the
+and the Tandoor directory is `.tandoor/release/androidApp`. Keep both with the
 matching build outputs. Debug fallback signing cannot qualify a release.
 Investigate differences in kept classes even when the R8 configurations
 agree. Static bundle checks cannot establish runtime behavior. Keep the

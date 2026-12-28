@@ -139,7 +139,7 @@ impl Repos {
                 }
             }
             Err(format!("{}:{}:{v}: no maven-metadata.xml to pin the snapshot{}", id.0, id.1,
-                if self.net.offline { " offline (use an existing lock or run kiln lock online)" } else { "" }))
+                if self.net.offline { " offline (use an existing lock or run tandoor lock online)" } else { "" }))
         }).clone()
     }
     fn snapshot_file(&self, id: &Id, v: &str, file: &str, optional: bool) -> Result<Option<(Vec<u8>, usize, String)>, String> {
@@ -335,7 +335,7 @@ mod tests {
 
     #[test]
     fn exclusive_gradle_metadata_without_a_pom() {
-        let d = std::env::temp_dir().join(format!("kiln-nightly-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("tandoor-nightly-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         let id = ("test".into(), "sdk".into());
         let v = "2-nightly";
@@ -376,7 +376,7 @@ mod tests {
     #[test] fn addresses() { assert_eq!(join("https://h/a/33-jre/", "../33-android/x.jar"), "https://h/a/33-android/x.jar"); }
     #[test]
     fn gradle_copy_requires_the_artifact_checksum_from_the_selected_repository() {
-        let dir = std::env::temp_dir().join(format!("kiln-checksum-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tandoor-checksum-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let id = ("org.example".into(), "large".into());
         let repos = Repos::new(vec![], Net::new(false, vec![]), &dir.join("meta"), Some(dir.join("gradle")), HashMap::new());
@@ -402,7 +402,7 @@ mod tests {
     }
     #[test]
     fn offline_looks_in_later_eligible_caches_without_gradle() {
-        let dir = std::env::temp_dir().join(format!("kiln-offline-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tandoor-offline-{}", std::process::id()));
         let id = ("org.example".into(), "library".into());
         let mut repos = Repos::new(vec![Repo::new("google", GOOGLE), Repo::new("central", CENTRAL)],
             Net::new(true, vec![]), &dir, None, HashMap::new());
@@ -416,7 +416,7 @@ mod tests {
     }
 
     #[test] fn a_whole_project_from_a_folder() {
-        let d = std::env::temp_dir().join(format!("kiln-repo-{}", std::process::id())); let _ = fs::remove_dir_all(&d); let pom = |g: &str, n: &str, v: &str, deps: &str| write(&d.join("repo").join(g).join(n).join(v).join(format!("{n}-{v}.pom")), format!("<project><groupId>{g}</groupId><artifactId>{n}</artifactId><version>{v}</version><dependencies>{deps}</dependencies></project>").as_bytes()).unwrap();
+        let d = std::env::temp_dir().join(format!("tandoor-repo-{}", std::process::id())); let _ = fs::remove_dir_all(&d); let pom = |g: &str, n: &str, v: &str, deps: &str| write(&d.join("repo").join(g).join(n).join(v).join(format!("{n}-{v}.pom")), format!("<project><groupId>{g}</groupId><artifactId>{n}</artifactId><version>{v}</version><dependencies>{deps}</dependencies></project>").as_bytes()).unwrap();
         let dep = |g: &str, n: &str, v: &str| format!("<dependency><groupId>{g}</groupId><artifactId>{n}</artifactId><version>{v}</version></dependency>");
         pom("a", "a", "1", &(dep("b", "b", "1") + &dep("c", "c", "2"))); pom("b", "b", "1", &dep("c", "c", "1")); pom("b", "b", "2", ""); pom("c", "c", "2", &dep("b", "b", "2")); pom("c", "c", "1", &dep("d", "d", "1")); for (g, v) in [("a", "1"), ("b", "2"), ("c", "2")] { write(&d.join("repo").join(g).join(g).join(v).join(format!("{g}-{v}.jar")), g.as_bytes()).unwrap(); }
         let r = Repos::new(vec![Repo::new("empty", &format!("file://{}/none", d.display())), Repo::new("here", &format!("file://{}/repo", d.display()))], Net::new(false, vec![]), &d.join("meta"), None, HashMap::new()); let want = crate::choose::Request::jvm(crate::choose::Use::Runtime, 17);
@@ -445,7 +445,7 @@ mod tests {
         assert_eq!(Repo::new("a", "file:///tmp/repo").url, "file:///tmp/repo/");
         assert_eq!(Repo::new("a", "file://host/share/repo").url, "file://host/share/repo/");
 
-        let d = std::env::temp_dir().join(format!("kiln-single-slash-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("tandoor-single-slash-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         let repo_dir = d.join("repo");
         write(

@@ -525,7 +525,7 @@ mod tests {
 
     #[test]
     fn list_res_ignores_resources_properties_only() {
-        let dir = std::env::temp_dir().join(format!("kiln-aapt2-resprops-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tandoor-aapt2-resprops-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("values")).unwrap();
         std::fs::write(dir.join("values/strings.xml"), "<resources/>").unwrap();

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end verification of library-only projects, root-module projects, and deterministic `kiln publish`."""
+"""End-to-end verification of library-only projects, root-module projects, and deterministic `tandoor publish`."""
 import argparse
 import base64
 from contextlib import contextmanager
@@ -17,13 +17,13 @@ import xml.etree.ElementTree as ET
 from zipfile import ZipFile
 
 
-def default_kiln_bin():
+def default_tandoor_bin():
     engine_dir = Path(__file__).resolve().parents[1]
     for profile in ("debug", "release"):
-        candidate = engine_dir / "target" / profile / "kiln"
+        candidate = engine_dir / "target" / profile / "tandoor"
         if candidate.is_file():
             return str(candidate)
-    return "kiln"
+    return "tandoor"
 
 
 # When everything here is published, so that two publications can be compared byte for byte: 2026-12-25 13:37:00 UTC.
@@ -32,7 +32,7 @@ EPOCH = 1798205820
 
 def make_env(extra=None):
     env = dict(os.environ, SOURCE_DATE_EPOCH=str(EPOCH))
-    for key in ("KILN_PUBLISH_USER", "KILN_PUBLISH_PASSWORD", "KILN_PUBLISH_TOKEN"):
+    for key in ("TANDOOR_PUBLISH_USER", "TANDOOR_PUBLISH_PASSWORD", "TANDOOR_PUBLISH_TOKEN"):
         env.pop(key, None)
     if not env.get("ANDROID_HOME") and not env.get("ANDROID_SDK_ROOT"):
         for candidate in (Path.home() / "Library/Android/sdk", Path.home() / "Android/Sdk"):
@@ -44,7 +44,7 @@ def make_env(extra=None):
     return env
 
 
-def kiln(bin_path, root, *args, env=None, ok=True, want_json=True):
+def tandoor(bin_path, root, *args, env=None, ok=True, want_json=True):
     cmd = [bin_path, *args]
     if want_json:
         cmd.append("--json")
@@ -110,8 +110,8 @@ def maven_server(handler):
 
 def check_remote_publish(bin_path, proj, m2_repo):
     """Only loopback receives PUTs. Compare all nine files for each packaging with local publication."""
-    basic = {"KILN_PUBLISH_USER": "mock-user", "KILN_PUBLISH_PASSWORD": "mock:password"}
-    token = {"KILN_PUBLISH_TOKEN": "mock-bearer-token"}
+    basic = {"TANDOOR_PUBLISH_USER": "mock-user", "TANDOOR_PUBLISH_PASSWORD": "mock:password"}
+    token = {"TANDOOR_PUBLISH_TOKEN": "mock-bearer-token"}
     encoded = base64.b64encode(b"mock-user:mock:password").decode()
     requests, kept = [], {}
 
@@ -162,7 +162,7 @@ def check_remote_publish(bin_path, proj, m2_repo):
         requests.clear()
         cmd = [bin_path, "publish", module, "--repo", origin + path, "--locked", "--json", *args]
         # Even a configured HTTP proxy must not receive the local test credentials.
-        env = make_env(dict(credentials, CI="", KILN_LOG_REQUESTS="1", HTTP_PROXY=origin + "/proxy",
+        env = make_env(dict(credentials, CI="", TANDOOR_LOG_REQUESTS="1", HTTP_PROXY=origin + "/proxy",
                             http_proxy=origin + "/proxy", NO_PROXY="", no_proxy=""))
         result = subprocess.run(cmd, cwd=proj, env=env, capture_output=True, text=True, timeout=90)
         for secret in (*basic.values(), *token.values(), encoded):
@@ -176,10 +176,10 @@ def check_remote_publish(bin_path, proj, m2_repo):
     with maven_server(Maven) as origin:
         for credentials, extra, reason in [
             (token, ["--offline"], "--offline"),
-            ({}, [], "KILN_PUBLISH_TOKEN"),
-            ({"KILN_PUBLISH_USER": "mock-user"}, [], "KILN_PUBLISH_PASSWORD"),
-            ({**basic, **token}, [], "KILN_PUBLISH_TOKEN"),
-            ({"KILN_PUBLISH_TOKEN": "mock-bearer-token\ninjected"}, [], "single-line"),
+            ({}, [], "TANDOOR_PUBLISH_TOKEN"),
+            ({"TANDOOR_PUBLISH_USER": "mock-user"}, [], "TANDOOR_PUBLISH_PASSWORD"),
+            ({**basic, **token}, [], "TANDOOR_PUBLISH_TOKEN"),
+            ({"TANDOOR_PUBLISH_TOKEN": "mock-bearer-token\ninjected"}, [], "single-line"),
         ]:
             publish("/repo", credentials, *extra, error=reason)
             assert not requests
@@ -187,10 +187,10 @@ def check_remote_publish(bin_path, proj, m2_repo):
         for module, artifact, packaging, credentials, expected, flags in [
             (":core", "core-jvm", "jar", basic, "Basic " + encoded, []),
             (":ui", "ui-android", "aar", token, "Bearer mock-bearer-token",
-             ["--group", "com.example.kilnpub", "--artifact", "ui-android", "--version", "1.0.0"]),
+             ["--group", "com.example.tandoorpub", "--artifact", "ui-android", "--version", "1.0.0"]),
         ]:
             report = publish("/repo/releases/", credentials, *flags, module=module)
-            folder = f"/repo/releases/com/example/kilnpub/{artifact}"
+            folder = f"/repo/releases/com/example/tandoorpub/{artifact}"
             base = f"{folder}/1.0.0/{artifact}-1.0.0"
             assert report["repo"] == origin + "/repo/releases"
             assert report["file"] == origin + base + "." + packaging
@@ -205,11 +205,11 @@ def check_remote_publish(bin_path, proj, m2_repo):
                 assert body == (m2_repo / path[len("/repo/releases/"):]).read_bytes(), path
 
         # Nothing is written where the metadata cannot be read or is none.
-        publish("/redirect", token, error="Maven GET com/example/kilnpub/core-jvm/maven-metadata.xml: HTTP 307")
+        publish("/redirect", token, error="Maven GET com/example/tandoorpub/core-jvm/maven-metadata.xml: HTTP 307")
         assert len(requests) == 1
         publish("/deny", basic, error="HTTP 401")
         assert len(requests) == 1
-        publish("/broken", basic, error="Kiln does not replace it")
+        publish("/broken", basic, error="Tandoor does not replace it")
         assert len(requests) == 1
         publish("/conflict", token, error="HTTP 409")
         assert len(requests) == 3 and requests[-1][0].endswith(".jar.sha256")
@@ -219,7 +219,7 @@ def check_remote_publish(bin_path, proj, m2_repo):
 def check_library_only_and_publish(bin_path, m2_repo, tmp_dir):
     """Multi-module library-only project (JVM + Android): check, lock, build, test, run refusal, publish + determinism."""
     proj = tmp_dir / "lib-only"
-    write(proj, "kiln.xdl", """\
+    write(proj, "tandoor.xdl", """\
 project {
   name "lib-only"
   tools { kotlin "2.3.0" }
@@ -229,10 +229,10 @@ project {
   ]
 }
 """)
-    write(proj, "core/kiln.xdl", """\
+    write(proj, "core/tandoor.xdl", """\
 jvmLibrary {
   publishing {
-    group "com.example.kilnpub"
+    group "com.example.tandoorpub"
     artifact "core-jvm"
     version "1.0.0"
   }
@@ -257,12 +257,12 @@ import org.junit.Test
 
 class CoreGreetingTest {
     @Test fun formatsGreeting() {
-        assertEquals("Hello, Kiln!", CoreGreeting.format("Kiln"))
+        assertEquals("Hello, Tandoor!", CoreGreeting.format("Tandoor"))
     }
 }
 """)
 
-    write(proj, "ui/kiln.xdl", """\
+    write(proj, "ui/tandoor.xdl", """\
 androidLibrary {
   namespace "com.example.ui"
   consumerKeepRules ["consumer-rules.pro"]
@@ -306,44 +306,44 @@ class UiBannerTest {
 """)
 
     # 1. check & lock
-    chk = kiln(bin_path, proj, "check")
+    chk = tandoor(bin_path, proj, "check")
     assert chk["modules"] == 2, chk
-    kiln(bin_path, proj, "lock", want_json=False)
-    assert (proj / "kiln.lock").is_file()
+    tandoor(bin_path, proj, "lock", want_json=False)
+    assert (proj / "tandoor.lock").is_file()
 
     # 2. APK-only commands preserve exact error on library-only projects
-    run_err = kiln(bin_path, proj, "run", "--once", ok=False)
+    run_err = tandoor(bin_path, proj, "run", "--once", ok=False)
     assert "this project has no application" in json.dumps(run_err), run_err
-    bundle_err = kiln(bin_path, proj, "build", "--bundle", "--once", ok=False)
+    bundle_err = tandoor(bin_path, proj, "build", "--bundle", "--once", ok=False)
     assert "this project has no application" in json.dumps(bundle_err), bundle_err
 
-    # 3. `kiln build` with no module builds ALL library modules
-    built_all = kiln(bin_path, proj, "build", "--once", "--locked")
+    # 3. `tandoor build` with no module builds ALL library modules
+    built_all = tandoor(bin_path, proj, "build", "--once", "--locked")
     arts = {a["module"]: a for a in built_all["artifacts"]}
     assert set(arts.keys()) == {":core", ":ui"}, arts
     assert arts[":core"]["kind"] == "jar" and Path(arts[":core"]["file"]).is_file()
     assert arts[":ui"]["kind"] == "aar" and Path(arts[":ui"]["file"]).is_file()
 
     # 4. Warm rebuild of all libraries runs zero steps; `--module :core` builds the exact same JAR bytes and caches cleanly
-    warm_all = kiln(bin_path, proj, "build", "--once", "--locked", "--offline")
+    warm_all = tandoor(bin_path, proj, "build", "--once", "--locked", "--offline")
     assert not warm_all["steps"], warm_all["steps"]
-    core_only = kiln(bin_path, proj, "build", "--module", ":core", "--once", "--locked", "--offline")
+    core_only = tandoor(bin_path, proj, "build", "--module", ":core", "--once", "--locked", "--offline")
     assert sha256(core_only["jar"]) == sha256(arts[":core"]["file"])
-    warm_core = kiln(bin_path, proj, "build", "--module", ":core", "--once", "--locked", "--offline")
+    warm_core = tandoor(bin_path, proj, "build", "--module", ":core", "--once", "--locked", "--offline")
     assert not warm_core["steps"], warm_core["steps"]
 
-    # 5. `kiln test` runs unit tests across both JVM and Android libraries
-    tested = kiln(bin_path, proj, "test", "--once")
+    # 5. `tandoor test` runs unit tests across both JVM and Android libraries
+    tested = tandoor(bin_path, proj, "test", "--once")
     assert tested["passed"] == 2 and tested["failed"] == 0, tested
 
     # 6. Publish JVM library (via XDL `publishing` block) and Android library (via CLI flags)
-    pub_core = kiln(bin_path, proj, "publish", ":core", "--repo", str(m2_repo), "--once", "--locked", "--offline")
+    pub_core = tandoor(bin_path, proj, "publish", ":core", "--repo", str(m2_repo), "--once", "--locked", "--offline")
     assert pub_core["packaging"] == "jar"
-    assert (pub_core["group"], pub_core["artifact"], pub_core["version"]) == ("com.example.kilnpub", "core-jvm", "1.0.0")
+    assert (pub_core["group"], pub_core["artifact"], pub_core["version"]) == ("com.example.tandoorpub", "core-jvm", "1.0.0")
     core_jar = Path(pub_core["file"])
     core_pom = Path(pub_core["pom"])
     core_metadata, = pub_core["metadata"]
-    assert Path(core_metadata) == m2_repo / "com/example/kilnpub/core-jvm/maven-metadata.xml"
+    assert Path(core_metadata) == m2_repo / "com/example/tandoorpub/core-jvm/maven-metadata.xml"
     assert versions_of(core_metadata) == ("1.0.0", "1.0.0", ["1.0.0"], "20261225133700")
     verify_maven_sidecars(core_jar, core_pom, core_metadata)
     with ZipFile(core_jar) as zf:
@@ -353,8 +353,8 @@ class UiBannerTest {
         assert "core-meta.txt" in names
         assert zf.read("core-meta.txt") == b"core-v1\n"
 
-    pub_ui = kiln(bin_path, proj, "publish", ":ui",
-                  "--group", "com.example.kilnpub",
+    pub_ui = tandoor(bin_path, proj, "publish", ":ui",
+                  "--group", "com.example.tandoorpub",
                   "--artifact", "ui-android",
                   "--version", "1.0.0",
                   "--repo", str(m2_repo),
@@ -391,37 +391,37 @@ class UiBannerTest {
         )
         for d in ui_tree.findall("m:dependencies/m:dependency", namespaces=ns)
     }
-    assert deps[("com.example.kilnpub", "core-jvm")] == ("1.0.0", "compile"), deps
+    assert deps[("com.example.tandoorpub", "core-jvm")] == ("1.0.0", "compile"), deps
 
     # 7. Upload to a private loopback endpoint and compare with the local publication.
     check_remote_publish(bin_path, proj, m2_repo)
 
-    # 8. Byte-for-byte reproducibility from a clean KILN_OUT into a second repo
+    # 8. Byte-for-byte reproducibility from a clean TANDOOR_OUT into a second repo
     m2_repo_2 = tmp_dir / "m2-clean"
     clean_out = tmp_dir / "clean-out-lib-only"
-    kiln(bin_path, proj, "publish", ":core", "--repo", str(m2_repo_2), "--once", "--locked", "--offline",
-         env={"KILN_OUT": str(clean_out)})
-    kiln(bin_path, proj, "publish", ":ui",
-         "--group", "com.example.kilnpub", "--artifact", "ui-android", "--version", "1.0.0",
+    tandoor(bin_path, proj, "publish", ":core", "--repo", str(m2_repo_2), "--once", "--locked", "--offline",
+         env={"TANDOOR_OUT": str(clean_out)})
+    tandoor(bin_path, proj, "publish", ":ui",
+         "--group", "com.example.tandoorpub", "--artifact", "ui-android", "--version", "1.0.0",
          "--repo", str(m2_repo_2), "--once", "--locked", "--offline",
-         env={"KILN_OUT": str(clean_out)})
+         env={"TANDOOR_OUT": str(clean_out)})
     for rel in (
-        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.jar",
-        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.jar.sha256",
-        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.jar.md5",
-        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom",
-        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom.sha256",
-        "com/example/kilnpub/core-jvm/1.0.0/core-jvm-1.0.0.pom.md5",
-        "com/example/kilnpub/core-jvm/maven-metadata.xml",
-        "com/example/kilnpub/core-jvm/maven-metadata.xml.sha256",
-        "com/example/kilnpub/core-jvm/maven-metadata.xml.md5",
-        "com/example/kilnpub/ui-android/maven-metadata.xml",
-        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar",
-        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar.sha256",
-        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.aar.md5",
-        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.pom",
-        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.pom.sha256",
-        "com/example/kilnpub/ui-android/1.0.0/ui-android-1.0.0.pom.md5",
+        "com/example/tandoorpub/core-jvm/1.0.0/core-jvm-1.0.0.jar",
+        "com/example/tandoorpub/core-jvm/1.0.0/core-jvm-1.0.0.jar.sha256",
+        "com/example/tandoorpub/core-jvm/1.0.0/core-jvm-1.0.0.jar.md5",
+        "com/example/tandoorpub/core-jvm/1.0.0/core-jvm-1.0.0.pom",
+        "com/example/tandoorpub/core-jvm/1.0.0/core-jvm-1.0.0.pom.sha256",
+        "com/example/tandoorpub/core-jvm/1.0.0/core-jvm-1.0.0.pom.md5",
+        "com/example/tandoorpub/core-jvm/maven-metadata.xml",
+        "com/example/tandoorpub/core-jvm/maven-metadata.xml.sha256",
+        "com/example/tandoorpub/core-jvm/maven-metadata.xml.md5",
+        "com/example/tandoorpub/ui-android/maven-metadata.xml",
+        "com/example/tandoorpub/ui-android/1.0.0/ui-android-1.0.0.aar",
+        "com/example/tandoorpub/ui-android/1.0.0/ui-android-1.0.0.aar.sha256",
+        "com/example/tandoorpub/ui-android/1.0.0/ui-android-1.0.0.aar.md5",
+        "com/example/tandoorpub/ui-android/1.0.0/ui-android-1.0.0.pom",
+        "com/example/tandoorpub/ui-android/1.0.0/ui-android-1.0.0.pom.sha256",
+        "com/example/tandoorpub/ui-android/1.0.0/ui-android-1.0.0.pom.md5",
     ):
         assert (m2_repo / rel).read_bytes() == (m2_repo_2 / rel).read_bytes(), f"non-deterministic: {rel}"
     print("  [ok] library-only project: check, lock, build, test, run refusal, deterministic JAR/AAR publish")
@@ -431,7 +431,7 @@ def check_root_projects(bin_path, m2_repo, tmp_dir):
     """Root-module `:` JVM library, Android library, and Android application."""
     # 1. Pure-JVM root-module library (no :google repo, no Android SDK tools!)
     root_jvm = tmp_dir / "root-jvm"
-    write(root_jvm, "kiln.xdl", """\
+    write(root_jvm, "tandoor.xdl", """\
 project {
   name "root-jvm"
   repositories [:mavenCentral]
@@ -468,33 +468,33 @@ class RootMathTest {
     }
 }
 """)
-    assert kiln(bin_path, root_jvm, "check")["modules"] == 1
-    kiln(bin_path, root_jvm, "lock", want_json=False)
-    lock_text = (root_jvm / "kiln.lock").read_text(encoding="utf-8")
+    assert tandoor(bin_path, root_jvm, "check")["modules"] == 1
+    tandoor(bin_path, root_jvm, "lock", want_json=False)
+    lock_text = (root_jvm / "tandoor.lock").read_text(encoding="utf-8")
     assert "[tool aapt2]" not in lock_text and "[tool d8]" not in lock_text and "[tool manifest]" not in lock_text
-    built_jvm = kiln(bin_path, root_jvm, "build", "--once", "--locked")
+    built_jvm = tandoor(bin_path, root_jvm, "build", "--once", "--locked")
     assert Path(built_jvm["jar"]).is_file()
-    tested_jvm = kiln(bin_path, root_jvm, "test", "--once")
+    tested_jvm = tandoor(bin_path, root_jvm, "test", "--once")
     assert tested_jvm["passed"] == 1 and tested_jvm["failed"] == 0
-    assert "this project has no application" in json.dumps(kiln(bin_path, root_jvm, "run", "--once", ok=False))
-    pub_root_jvm = kiln(bin_path, root_jvm, "publish", ":", "--repo", str(m2_repo), "--once", "--locked", "--offline")
+    assert "this project has no application" in json.dumps(tandoor(bin_path, root_jvm, "run", "--once", ok=False))
+    pub_root_jvm = tandoor(bin_path, root_jvm, "publish", ":", "--repo", str(m2_repo), "--once", "--locked", "--offline")
     assert (pub_root_jvm["group"], pub_root_jvm["artifact"], pub_root_jvm["version"]) == ("com.example.root", "root-jvm", "0.1.0")
     verify_maven_sidecars(Path(pub_root_jvm["file"]), Path(pub_root_jvm["pom"]))
 
-    # Verify default --repo falls back to ~/.m2/repository (using an isolated HOME and existing KILN_STORE)
+    # Verify default --repo falls back to ~/.m2/repository (using an isolated HOME and existing TANDOOR_STORE)
     fake_home = tmp_dir / "fake-home"
     fake_home.mkdir()
-    real_store = os.environ.get("KILN_STORE") or str(Path.home() / ".cache/kiln")
+    real_store = os.environ.get("TANDOOR_STORE") or str(Path.home() / ".cache/tandoor")
     real_gradle = os.environ.get("GRADLE_USER_HOME") or str(Path.home() / ".gradle")
-    pub_default_repo = kiln(
+    pub_default_repo = tandoor(
         bin_path, root_jvm, "publish", ":", "--once", "--locked", "--offline",
-        env={"HOME": str(fake_home), "KILN_STORE": real_store, "GRADLE_USER_HOME": real_gradle},
+        env={"HOME": str(fake_home), "TANDOOR_STORE": real_store, "GRADLE_USER_HOME": real_gradle},
     )
     expected_default = fake_home / ".m2/repository/com/example/root/root-jvm/0.1.0/root-jvm-0.1.0.jar"
     assert Path(pub_default_repo["file"]).resolve() == expected_default.resolve(), pub_default_repo
     assert expected_default.read_bytes() == Path(pub_root_jvm["file"]).read_bytes()
 
-    # Verify `kiln import --model` works on a library-only root-module Gradle model
+    # Verify `tandoor import --model` works on a library-only root-module Gradle model
     imp_dir = tmp_dir / "import-root-jvm"
     imp_dir.mkdir()
     write(imp_dir, "settings.gradle.kts", 'rootProject.name = "imported-root"\n')
@@ -540,15 +540,15 @@ object Imported { fun value(): Int = 7 }
             "versions": {"kotlin": "2.3.0"},
         }],
     }), encoding="utf-8")
-    imported = kiln(bin_path, imp_dir, "import", "--model", str(model_path), "--offline")
-    assert (imp_dir / "kiln.xdl").is_file() and (imp_dir / "kiln.lock").is_file(), imported
-    assert kiln(bin_path, imp_dir, "check")["modules"] == 1
-    imp_built = kiln(bin_path, imp_dir, "build", "--once", "--locked", "--offline")
+    imported = tandoor(bin_path, imp_dir, "import", "--model", str(model_path), "--offline")
+    assert (imp_dir / "tandoor.xdl").is_file() and (imp_dir / "tandoor.lock").is_file(), imported
+    assert tandoor(bin_path, imp_dir, "check")["modules"] == 1
+    imp_built = tandoor(bin_path, imp_dir, "build", "--once", "--locked", "--offline")
     assert Path(imp_built["jar"]).is_file(), imp_built
 
     # 2. Root-module Android library
     root_alib = tmp_dir / "root-alib"
-    write(root_alib, "kiln.xdl", """\
+    write(root_alib, "tandoor.xdl", """\
 project {
   name "root-alib"
   tools { kotlin "2.3.0" }
@@ -582,17 +582,17 @@ class RootLibTest {
     @Test fun checksTag() { assertEquals("rootalib", RootLib.tag()) }
 }
 """)
-    assert kiln(bin_path, root_alib, "check")["modules"] == 1
-    kiln(bin_path, root_alib, "lock", want_json=False)
-    built_alib = kiln(bin_path, root_alib, "build", "--once", "--locked")
+    assert tandoor(bin_path, root_alib, "check")["modules"] == 1
+    tandoor(bin_path, root_alib, "lock", want_json=False)
+    built_alib = tandoor(bin_path, root_alib, "build", "--once", "--locked")
     assert Path(built_alib["aar"]).is_file()
-    tested_alib = kiln(bin_path, root_alib, "test", "--once")
+    tested_alib = tandoor(bin_path, root_alib, "test", "--once")
     assert tested_alib["passed"] == 1 and tested_alib["failed"] == 0
-    assert "this project has no application" in json.dumps(kiln(bin_path, root_alib, "run", "--once", ok=False))
+    assert "this project has no application" in json.dumps(tandoor(bin_path, root_alib, "run", "--once", ok=False))
 
     # 3. Root-module Android application (`:` is `androidApplication`)
     root_app = tmp_dir / "root-app"
-    write(root_app, "kiln.xdl", """\
+    write(root_app, "tandoor.xdl", """\
 project {
   name "solo-app"
   tools { kotlin "2.3.0" }
@@ -620,27 +620,27 @@ class Solo {
     fun ok(): Boolean = true
 }
 """)
-    assert kiln(bin_path, root_app, "check")["modules"] == 1
-    kiln(bin_path, root_app, "lock", want_json=False)
-    built_app = kiln(bin_path, root_app, "build", "--once", "--locked")
+    assert tandoor(bin_path, root_app, "check")["modules"] == 1
+    tandoor(bin_path, root_app, "lock", want_json=False)
+    built_app = tandoor(bin_path, root_app, "build", "--once", "--locked")
     apk = Path(built_app["apk"])
     assert apk.is_file() and apk.name == "solo-app-debug.apk", apk
     # Publishing an androidApplication is refused cleanly
-    pub_app_err = kiln(bin_path, root_app, "publish", ":", "--group", "com.example", "--version", "1.0",
+    pub_app_err = tandoor(bin_path, root_app, "publish", ":", "--group", "com.example", "--version", "1.0",
                        "--repo", str(m2_repo), "--once", ok=False)
     assert "not a library" in json.dumps(pub_app_err), pub_app_err
     # Clean rebuild matches byte for byte
-    clean_app = kiln(bin_path, root_app, "build", "--once", "--locked", "--offline",
-                     env={"KILN_OUT": str(tmp_dir / "clean-out-root-app")})
+    clean_app = tandoor(bin_path, root_app, "build", "--once", "--locked", "--offline",
+                     env={"TANDOOR_OUT": str(tmp_dir / "clean-out-root-app")})
     assert sha256(apk) == sha256(clean_app["apk"])
     print("  [ok] root-module `:` projects: JVM library, Android library, Android application (byte-for-byte)")
 
 
 def check_consumer_project(bin_path, m2_repo, tmp_dir):
-    """Second Kiln project consuming published local Maven JAR & AAR via file:// repository."""
+    """Second Tandoor project consuming published local Maven JAR & AAR via file:// repository."""
     consumer = tmp_dir / "consumer-app"
     repo_url = f"file://{m2_repo.resolve()}"
-    write(consumer, "kiln.xdl", f"""\
+    write(consumer, "tandoor.xdl", f"""\
 project {{
   name "consumer"
   repositories ["{repo_url}", :google, :mavenCentral]
@@ -651,7 +651,7 @@ project {{
   ]
 }}
 """)
-    write(consumer, "app/kiln.xdl", """\
+    write(consumer, "app/tandoor.xdl", """\
 androidApplication {
   namespace "com.example.consumer"
   applicationId "com.example.consumer"
@@ -661,7 +661,7 @@ androidApplication {
 
   dependencies {
     implementation [
-      "com.example.kilnpub:ui-android:1.0.0",
+      "com.example.tandoorpub:ui-android:1.0.0",
       "com.example.root:root-jvm:0.1.0",
     ]
   }
@@ -700,20 +700,20 @@ class ConsumerTest {
 }
 """)
 
-    kiln(bin_path, consumer, "lock", want_json=False)
-    built = kiln(bin_path, consumer, "build", "--once", "--locked")
+    tandoor(bin_path, consumer, "lock", want_json=False)
+    built = tandoor(bin_path, consumer, "build", "--once", "--locked")
     apk = Path(built["apk"])
     assert apk.is_file(), apk
     with ZipFile(apk) as zf:
         assert zf.read("assets/ui-info.txt") == b"published-ui-asset\n"
 
     # Unit test executes classes from published JAR, AAR, and transitive JAR dependency
-    tested = kiln(bin_path, consumer, "test", "--once")
+    tested = tandoor(bin_path, consumer, "test", "--once")
     assert tested["passed"] == 1 and tested["failed"] == 0, tested
 
     # Clean rebuild in a fresh output directory matches byte for byte
-    clean = kiln(bin_path, consumer, "build", "--once", "--locked", "--offline",
-                 env={"KILN_OUT": str(tmp_dir / "clean-out-consumer")})
+    clean = tandoor(bin_path, consumer, "build", "--once", "--locked", "--offline",
+                 env={"TANDOOR_OUT": str(tmp_dir / "clean-out-consumer")})
     assert sha256(apk) == sha256(clean["apk"]), (sha256(apk), sha256(clean["apk"]))
     print("  [ok] consumer project: resolves published local Maven JAR & AAR, passes tests, byte-for-byte APK")
 
@@ -721,7 +721,7 @@ class ConsumerTest {
 def check_versions_and_snapshots(bin_path, tmp_dir):
     """Metadata of several versions, and timestamped snapshots, in a folder and over HTTP, up to an app that uses them."""
     proj, local, served = tmp_dir / "snap", tmp_dir / "snap-local", tmp_dir / "snap-served"
-    write(proj, "kiln.xdl", """\
+    write(proj, "tandoor.xdl", """\
 project {
   name "snap"
   tools { kotlin "2.3.0" }
@@ -731,7 +731,7 @@ project {
     for module, block in (("core", "jvmLibrary {"), ("ui", """androidLibrary {
   namespace "com.example.snap.ui"
   dependencies { api [:projects.core] }""")):
-        write(proj, f"{module}/kiln.xdl", block + """
+        write(proj, f"{module}/tandoor.xdl", block + """
   publishing { group "com.example.snap", version "1.2-SNAPSHOT" }
 }
 """)
@@ -740,7 +740,7 @@ project {
     write(proj, "ui/src/main/kotlin/com/example/snap/ui/Ui.kt",
           'package com.example.snap.ui\n\nimport com.example.snap.Core\n\nobject Ui { fun text(): String = "ui " + Core.text() }\n')
     asset = write(proj, "ui/src/main/assets/snap.txt", "asset-1\n")
-    kiln(bin_path, proj, "lock", want_json=False)
+    tandoor(bin_path, proj, "lock", want_json=False)
 
     class Maven(BaseHTTPRequestHandler):
         """A repository that keeps what it gets."""
@@ -763,10 +763,10 @@ project {
     with maven_server(Maven) as origin:
         def publish(module, epoch, *flags):
             """To both places, which must then have the same files."""
-            env = {"SOURCE_DATE_EPOCH": str(epoch), "KILN_PUBLISH_TOKEN": "mock-bearer-token", "NO_PROXY": "*"}
+            env = {"SOURCE_DATE_EPOCH": str(epoch), "TANDOOR_PUBLISH_TOKEN": "mock-bearer-token", "NO_PROXY": "*"}
             args = [bin_path, proj, "publish", module, "--once", "--locked", *flags, "--repo"]
-            report = kiln(*args, str(local), "--offline", env=env)
-            remote = kiln(*args, origin, env=env)
+            report = tandoor(*args, str(local), "--offline", env=env)
+            remote = tandoor(*args, origin, env=env)
             assert remote["snapshot"] == report["snapshot"], (report, remote)
             assert files_of(local) == files_of(served), sorted(files_of(local).keys() ^ files_of(served).keys())
             verify_maven_sidecars(report["file"], report["pom"], *report["metadata"])
@@ -791,7 +791,7 @@ project {
         assert "<version>1.2-SNAPSHOT</version>" in Path(first["ui"]["pom"]).read_text(encoding="utf-8")
 
         app = tmp_dir / "snap-app"
-        write(app, "kiln.xdl", f"""\
+        write(app, "tandoor.xdl", f"""\
 project {{
   name "snap-app"
   repositories ["{served.resolve().as_uri()}", :google, :mavenCentral]
@@ -799,7 +799,7 @@ project {{
   defaults [Module {{ java 17 }}, Android {{ compileSdk 36, minSdk 24 }}]
 }}
 """)
-        write(app, "app/kiln.xdl", """\
+        write(app, "app/tandoor.xdl", """\
 androidApplication {
   namespace "com.example.snapapp"
   applicationId "com.example.snapapp"
@@ -815,8 +815,8 @@ androidApplication {
 
         def built(what):
             """The APK, the same as that of a clean build."""
-            apk, clean = (Path(kiln(bin_path, app, "build", "--once", "--locked", "--offline", env=e)["apk"]).read_bytes()
-                          for e in ({}, {"KILN_OUT": str(tmp_dir / f"snap-clean-{what}")}))
+            apk, clean = (Path(tandoor(bin_path, app, "build", "--once", "--locked", "--offline", env=e)["apk"]).read_bytes()
+                          for e in ({}, {"TANDOOR_OUT": str(tmp_dir / f"snap-clean-{what}")}))
             assert apk == clean, what
             return apk
 
@@ -825,15 +825,15 @@ androidApplication {
                 return z.read("assets/snap.txt"), b"core-1" in b"".join(z.read(n) for n in z.namelist() if n.endswith(".dex"))
 
         def pinned():
-            text = (app / "kiln.lock").read_text(encoding="utf-8")
+            text = (app / "tandoor.lock").read_text(encoding="utf-8")
             for module, extension in (("core", "jar"), ("ui", "aar")):
                 file, = [f for f in served.glob(f"{folder}/{module}/1.2-SNAPSHOT/*.{extension}") if f.name in text]
                 assert f"com.example.snap:{module}:1.2-SNAPSHOT {module}-1.2-SNAPSHOT.{extension} {sha256(file)}" in text, text
                 yield file.name
 
-        kiln(bin_path, app, "lock", want_json=False)
+        tandoor(bin_path, app, "lock", want_json=False)
         assert list(pinned()) == ["core-1.2-20261225.133700-1.jar", "ui-1.2-20261225.133700-1.aar"]
-        old_lock, old = (app / "kiln.lock").read_text(encoding="utf-8"), built("first")
+        old_lock, old = (app / "tandoor.lock").read_text(encoding="utf-8"), built("first")
         assert asset_in(old) == (b"asset-1\n", True)
 
         # The next publication of the same version stands beside the first one.
@@ -843,8 +843,8 @@ androidApplication {
         assert later["core"]["snapshot"] == "1.2-20261225.143700-2" and Path(first["core"]["file"]).is_file(), later
         assert files_in("ui")[:3] == ("20261225.143700", "2", "20261225143700")
         assert versions_of(local / folder / "ui/maven-metadata.xml") == ("1.2-SNAPSHOT", None, ["1.2-SNAPSHOT"], "20261225143700")
-        assert built("still") == old and (app / "kiln.lock").read_text(encoding="utf-8") == old_lock
-        kiln(bin_path, app, "lock", want_json=False)
+        assert built("still") == old and (app / "tandoor.lock").read_text(encoding="utf-8") == old_lock
+        tandoor(bin_path, app, "lock", want_json=False)
         assert list(pinned()) == ["core-1.2-20261225.143700-2.jar", "ui-1.2-20261225.143700-2.aar"]
         assert asset_in(built("second")) == (b"asset-2\n", False)
 
@@ -861,7 +861,7 @@ androidApplication {
         good = (local / file).read_bytes()
         write(local, file, text)
         before = files_of(local)
-        refused = kiln(bin_path, proj, "publish", ":core", "--repo", str(local), "--once", "--locked", "--offline", ok=False)
+        refused = tandoor(bin_path, proj, "publish", ":core", "--repo", str(local), "--once", "--locked", "--offline", ok=False)
         assert f"{file}: " in json.dumps(refused) and files_of(local) == before, refused
         write(local, file, good)
     print("  [ok] maven-metadata.xml and timestamped snapshots: local and loopback HTTP, pinned in a consumer, byte-for-byte APK")
@@ -869,15 +869,15 @@ androidApplication {
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--kiln", default=default_kiln_bin())
+    parser.add_argument("--tandoor", default=default_tandoor_bin())
     args = parser.parse_args()
-    with TemporaryDirectory(prefix="kiln-lib-pub-") as d:
+    with TemporaryDirectory(prefix="tandoor-lib-pub-") as d:
         tmp = Path(d)
         m2 = tmp / "m2"
-        check_library_only_and_publish(args.kiln, m2, tmp)
-        check_root_projects(args.kiln, m2, tmp)
-        check_consumer_project(args.kiln, m2, tmp)
-        check_versions_and_snapshots(args.kiln, tmp)
+        check_library_only_and_publish(args.tandoor, m2, tmp)
+        check_root_projects(args.tandoor, m2, tmp)
+        check_consumer_project(args.tandoor, m2, tmp)
+        check_versions_and_snapshots(args.tandoor, tmp)
     print("All library-only, root-module, and Maven publishing checks passed.")
 
 

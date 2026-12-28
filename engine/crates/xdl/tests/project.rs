@@ -1,8 +1,8 @@
-//! A small project of its own: loading, Kiln's own checks, values with their origins, and edits.
+//! A small project of its own: loading, Tandoor's own checks, values with their origins, and edits.
 
-use kiln_xdl::edit::{plan, Op, Plan, Refusal};
-use kiln_xdl::outside::Given;
-use kiln_xdl::project::*;
+use tandoor_xdl::edit::{plan, Op, Plan, Refusal};
+use tandoor_xdl::outside::Given;
+use tandoor_xdl::project::*;
 use std::path::Path;
 
 const CATALOG: &str = r#"
@@ -95,7 +95,7 @@ const DATA: &str = "androidLibrary {\n  namespace \"org.example.data\"\n\n  depe
 const MODEL: &str = "jvmLibrary {\n  java 17\n\n  hilt {}\n}\n";
 const HOME: &str = "screen { namespace \"org.example.home\" }\n";
 
-fn sources_with(root: &str, change: &[(&str, &str)]) -> Result<Sources, Vec<kiln_xdl::diag::Diag>> {
+fn sources_with(root: &str, change: &[(&str, &str)]) -> Result<Sources, Vec<tandoor_xdl::diag::Diag>> {
     let mut files = vec![("app", APP), ("core/data", DATA), ("core/model-types", MODEL), ("feature/home", HOME)];
     for (dir, text) in change {
         files.retain(|f| f.0 != *dir);
@@ -119,7 +119,7 @@ fn errors(root: &str, change: &[(&str, &str)]) -> String {
 #[test]
 fn the_fixture_is_canonical() {
     for (name, text) in [("root", ROOT), ("app", APP), ("data", DATA), ("model", MODEL), ("home", HOME)] {
-        assert_eq!(kiln_xdl::format::format(name, text).unwrap(), text, "{name}");
+        assert_eq!(tandoor_xdl::format::format(name, text).unwrap(), text, "{name}");
     }
 }
 
@@ -143,16 +143,16 @@ fn modules_are_fully_evaluated() {
     };
     // The defaults, then the presets and the file from top to bottom; a feature stands where its block does.
     assert_eq!(deps(":feature:home"), [
-        "testImplementation junit:junit:4.13.2 kiln.xdl:12 -",
-        "implementation com.google.dagger:hilt-android:2.59 kiln.xdl:22 hilt",
-        "ksp com.google.dagger:hilt-compiler:2.59 kiln.xdl:23 hilt",
-        "implementation :core:data kiln.xdl:37 -",
-        "implementation BOM androidx.compose:compose-bom:2025.09.01 kiln.xdl:15 compose",
-        "implementation androidx.compose.ui:ui kiln.xdl:15 compose",
-        "debugImplementation androidx.compose.ui:ui-tooling kiln.xdl:17 compose",
-        "api org.jetbrains.kotlin:kotlin-stdlib:2.3.0 feature/home/kiln.xdl:1 kotlin",
+        "testImplementation junit:junit:4.13.2 tandoor.xdl:12 -",
+        "implementation com.google.dagger:hilt-android:2.59 tandoor.xdl:22 hilt",
+        "ksp com.google.dagger:hilt-compiler:2.59 tandoor.xdl:23 hilt",
+        "implementation :core:data tandoor.xdl:37 -",
+        "implementation BOM androidx.compose:compose-bom:2025.09.01 tandoor.xdl:15 compose",
+        "implementation androidx.compose.ui:ui tandoor.xdl:15 compose",
+        "debugImplementation androidx.compose.ui:ui-tooling tandoor.xdl:17 compose",
+        "api org.jetbrains.kotlin:kotlin-stdlib:2.3.0 feature/home/tandoor.xdl:1 kotlin",
     ]);
-    assert!(deps(":core:model-types").contains(&"implementation com.google.dagger:hilt-core:2.59 kiln.xdl:28 hilt".to_string()));
+    assert!(deps(":core:model-types").contains(&"implementation com.google.dagger:hilt-core:2.59 tandoor.xdl:28 hilt".to_string()));
 
     let home = p.module(":feature:home").unwrap();
     assert_eq!(home.preset.as_deref(), Some("screen"));
@@ -167,7 +167,7 @@ fn modules_are_fully_evaluated() {
     let a = app.android.as_ref().unwrap();
     assert_eq!(app.dependencies.iter().find(|d| matches!(&d.on, On::Library(l) if l.name == "okhttp")).unwrap().exclude, [("org.jetbrains.kotlin".to_string(), None)]);
     let Some(Given::From(minify)) = &a.build_types[1].minify else { panic!() };
-    assert_eq!((minify.name.as_str(), minify.otherwise.as_deref(), minify.at.as_str()), ("minify", Some("true"), "app/kiln.xdl:8"));
+    assert_eq!((minify.name.as_str(), minify.otherwise.as_deref(), minify.at.as_str()), ("minify", Some("true"), "app/tandoor.xdl:8"));
     let staging = &a.build_types[2];
     assert!(staging.name == "staging" && staging.debuggable && staging.minify.is_some());
     assert_eq!(staging.keep_rules, [KeepRules::Sdk("proguard-android-optimize.txt"), KeepRules::File("r.pro".into())]);
@@ -182,22 +182,22 @@ fn errors_say_what_and_where() {
     // A plain list in a rule would throw away what other rules add.
     let plain = ROOT.replace("implementation { append [:projects.core.data] }", "implementation [:projects.core.data]");
     let e = errors(&plain, &[]);
-    assert!(e.starts_with("kiln.xdl:37:"), "{e}");
+    assert!(e.starts_with("tandoor.xdl:37:"), "{e}");
     assert!(e.contains("append"), "{e}");
     let e = one(&[("core/data", "androidLibrary {\n  namespase \"x\"\n}\n")]);
-    assert!(e.contains("core/data/kiln.xdl:2:3") && e.contains("did you mean 'namespace'"), "{e}");
+    assert!(e.contains("core/data/tandoor.xdl:2:3") && e.contains("did you mean 'namespace'"), "{e}");
     let e = one(&[("core/data", "androidLibrary {\n}\n")]);
-    assert!(e.contains("core/data/kiln.xdl:1") && e.contains("'namespace'"), "{e}");
+    assert!(e.contains("core/data/tandoor.xdl:1") && e.contains("'namespace'"), "{e}");
     let data = |d: &str| one(&[("core/data", &format!("androidLibrary {{\n  namespace \"x\"\n  dependencies {{ api [{d}] }}\n}}\n"))]);
-    assert_eq!(data(":projects.core.modelTypes"), "core/data/kiln.xdl:3:23: there is no module :projects.core.modelTypes; did you mean ':projects.core.model-types'?\n  fix: a module is a folder with a kiln.xdl, here core/modelTypes/kiln.xdl");
-    assert_eq!(data(":libs.okhtp"), "core/data/kiln.xdl:3:23: :libs.okhtp is not in gradle/libs.versions.toml; did you mean ':libs.okhttp'?\n  fix: a library is :libs.name, a module is :projects.folder");
-    assert_eq!(data(":projects.app").lines().next().unwrap(), "core/data/kiln.xdl:3:1: modules depend on each other in a circle: :app -> :feature:home -> :core:data -> :app");
-    assert_eq!(data("\"okhttp\"").lines().next().unwrap(), "core/data/kiln.xdl:3:23: \"okhttp\" is not a library");
+    assert_eq!(data(":projects.core.modelTypes"), "core/data/tandoor.xdl:3:23: there is no module :projects.core.modelTypes; did you mean ':projects.core.model-types'?\n  fix: a module is a folder with a tandoor.xdl, here core/modelTypes/tandoor.xdl");
+    assert_eq!(data(":libs.okhtp"), "core/data/tandoor.xdl:3:23: :libs.okhtp is not in gradle/libs.versions.toml; did you mean ':libs.okhttp'?\n  fix: a library is :libs.name, a module is :projects.folder");
+    assert_eq!(data(":projects.app").lines().next().unwrap(), "core/data/tandoor.xdl:3:1: modules depend on each other in a circle: :app -> :feature:home -> :core:data -> :app");
+    assert_eq!(data("\"okhttp\"").lines().next().unwrap(), "core/data/tandoor.xdl:3:23: \"okhttp\" is not a library");
     // Modules that do not fit each other.
     let e = one(&[("core/model-types", "jvmLibrary { dependencies { api [:projects.core.data] } }")]);
     assert!(e.contains(":core:model-types has no Android, so it cannot use the Android module :core:data"), "{e}");
     let e = one(&[("app", &APP.replace("  flavors [demo: { dimension :content, applicationIdSuffix \".demo\" }, prod: { dimension :content }]\n", ""))]);
-    assert!(e.contains(":feature:home has the flavors demo, prod in 'content', and :app does not say which one it takes\n  fix: write `missingDimensions [content: [:demo]]` in app/kiln.xdl"), "{e}");
+    assert!(e.contains(":feature:home has the flavors demo, prod in 'content', and :app does not say which one it takes\n  fix: write `missingDimensions [content: [:demo]]` in app/tandoor.xdl"), "{e}");
     let e = one(&[("app", &APP.replace("fallbacks [:release], ", ""))]);
     assert!(e.contains(":app has build type 'staging', and :feature:home has none of that name"), "{e}");
     let e = one(&[("app", &APP.replace("like :release", "like :relaese"))]);
@@ -210,12 +210,12 @@ fn every_value_knows_its_place() {
     let e = Evaluated::new(&s);
     let all = e.shown(s.find(":feature:home").unwrap());
     let get = |p: &str| all.iter().find(|v| v.path == p).map(|v| format!("{} {}:{} {}", v.value, v.file, v.line, v.by)).unwrap_or_default();
-    assert_eq!(get("namespace"), "\"org.example.home\" feature/home/kiln.xdl:1 file");
-    assert_eq!(get("java"), "11 kiln.xdl:6 default trait Module");
-    assert_eq!(get("compose"), "{} kiln.xdl:39 preset screen");
-    assert_eq!(get("dependencies.implementation[0]"), ":projects.core.data kiln.xdl:37 preset feature");
-    assert_eq!(get("hilt.dependencies.ksp[0]"), ":libs.hilt.compiler kiln.xdl:23 default extension hilt");
-    assert_eq!(get("flavors[\"demo\"].dimension"), ":content kiln.xdl:11 default root androidLibrary");
+    assert_eq!(get("namespace"), "\"org.example.home\" feature/home/tandoor.xdl:1 file");
+    assert_eq!(get("java"), "11 tandoor.xdl:6 default trait Module");
+    assert_eq!(get("compose"), "{} tandoor.xdl:39 preset screen");
+    assert_eq!(get("dependencies.implementation[0]"), ":projects.core.data tandoor.xdl:37 preset feature");
+    assert_eq!(get("hilt.dependencies.ksp[0]"), ":libs.hilt.compiler tandoor.xdl:23 default extension hilt");
+    assert_eq!(get("flavors[\"demo\"].dimension"), ":content tandoor.xdl:11 default root androidLibrary");
     assert!(get("hilt.aggregate").ends_with(" schema"));
     let json = e.json();
     assert_eq!(json["errors"].as_array().unwrap().len(), 0);
@@ -314,16 +314,16 @@ fn apply_preset() {
 
 #[test]
 fn edits_of_the_project_reach_the_modules() {
-    let p = edited("kiln.xdl", r#"{"op": "set", "node": "defaults[Android].minSdk", "literal": "26"}"#);
+    let p = edited("tandoor.xdl", r#"{"op": "set", "node": "defaults[Android].minSdk", "literal": "26"}"#);
     assert_eq!(lines(&p), ["-    Android { compileSdk 37, minSdk 24 },", "+    Android { compileSdk 37, minSdk 26 },"]);
     assert_eq!(p.changed.iter().map(|m| m.module.as_str()).collect::<Vec<_>>(), [":app", ":core:data", ":feature:home"]);
-    let p = edited("kiln.xdl", r#"{"op": "addElement", "node": "presets[feature].dependencies.implementation", "literal": ":libs.okhttp"}"#);
+    let p = edited("tandoor.xdl", r#"{"op": "addElement", "node": "presets[feature].dependencies.implementation", "literal": ":libs.okhttp"}"#);
     assert_eq!(p.changed.iter().map(|m| m.module.as_str()).collect::<Vec<_>>(), [":feature:home"]);
-    let p = edited("kiln.xdl", r#"{"op": "set", "node": "defaults[HiltAndroid].aggregate", "literal": "false"}"#);
+    let p = edited("tandoor.xdl", r#"{"op": "set", "node": "defaults[HiltAndroid].aggregate", "literal": "false"}"#);
     assert_eq!(p.changed.iter().map(|m| m.module.as_str()).collect::<Vec<_>>(), [":app", ":feature:home"]);
-    let p = edited("kiln.xdl", r#"{"op": "removeElement", "node": "defaults[2].testDependencies.unit.implementation[0]"}"#);
+    let p = edited("tandoor.xdl", r#"{"op": "removeElement", "node": "defaults[2].testDependencies.unit.implementation[0]"}"#);
     assert_eq!(p.changed.len(), 2);
-    let p = edited("kiln.xdl", r#"{"op": "set", "node": "defaultVariant", "literal": "\"demoDebug\""}"#);
+    let p = edited("tandoor.xdl", r#"{"op": "set", "node": "defaultVariant", "literal": "\"demoDebug\""}"#);
     assert_eq!(lines(&p), ["+  defaultVariant \"demoDebug\""]);
 }
 
@@ -349,10 +349,10 @@ fn a_changed_file_is_refused() {
 }
 
 /// Every value in effect can be set to what it is, and every element of a list taken out, each without a side effect.
-/// `KILN_XDL_PROJECT=<folder>` does it with a real project.
+/// `TANDOOR_XDL_PROJECT=<folder>` does it with a real project.
 #[test]
 fn every_value_can_be_edited() {
-    let s = std::env::var("KILN_XDL_PROJECT").map_or_else(|_| sources(), |d| Sources::read(Path::new(&d)).unwrap());
+    let s = std::env::var("TANDOOR_XDL_PROJECT").map_or_else(|_| sources(), |d| Sources::read(Path::new(&d)).unwrap());
     let e = Evaluated::new(&s);
     let (mut set, mut removed, mut refusals) = (0, 0, std::collections::BTreeMap::<String, u32>::new());
     for (i, m) in s.modules.iter().enumerate() {
@@ -368,7 +368,7 @@ fn every_value_can_be_edited() {
                         assert_eq!(p.changed.len(), 1, "{} {}", m.path, v.path);
                         let c = &p.changed[0].values;
                         assert!(c.len() == 1 && c[0].path == list, "{} {}: {c:?}", m.path, v.path);
-                        assert_eq!(kiln_xdl::format::format("x", &p.text).unwrap(), p.text);
+                        assert_eq!(tandoor_xdl::format::format("x", &p.text).unwrap(), p.text);
                         // Adding it again gives the same elements, in a new order.
                         let back = [Op::RemoveElement { node: v.path.clone(), literal: None }, Op::AddElement { node: list.into(), literal: v.value.clone() }];
                         if let Err(e) = plan(&s, &m.path, &back, None) {
@@ -577,7 +577,7 @@ jvmLibrary {
     assert_eq!(pub_sub.version.as_deref(), Some("1.2.3"));
     assert!(p.module(":extra").unwrap().dependencies.iter().any(|d| d.on == On::Module(":".into())));
 
-    // A third top-level block or duplicate project block in root kiln.xdl is rejected.
+    // A third top-level block or duplicate project block in root tandoor.xdl is rejected.
     let too_many = format!("{root_app}\njvmLibrary {{}}\n");
     let s = Sources::parse(Path::new("."), too_many, None, vec![]).unwrap();
     let errs: String = Evaluated::new(&s).project().unwrap_err().iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n");
@@ -685,7 +685,7 @@ fn split(change: &[(&str, &str)]) -> Result<Project, String> {
         files.retain(|f| f.0 != *dir);
         files.push((dir, text));
     }
-    let say = |l: Vec<kiln_xdl::diag::Diag>| l.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
+    let say = |l: Vec<tandoor_xdl::diag::Diag>| l.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("\n");
     let s = Sources::parse(Path::new("."), SPLIT_ROOT.into(), Some(CATALOG), files.into_iter().filter(|f| !f.1.is_empty()).map(|(d, t)| (d.into(), t.into())).collect()).map_err(say)?;
     let p = Evaluated::new(&s).project().map_err(say);
     p
@@ -717,19 +717,19 @@ fn features_and_packs_must_fit_their_app() {
         let e = split(change).expect_err(words[0]);
         for w in words { assert!(e.contains(w), "{w}: {e}"); }
     };
-    bad(&[("levels", &LEVELS.replace("on-demand", "later"))], &["levels/kiln.xdl:3", "fast-follow"]);
-    bad(&[("levels", &LEVELS.replace("\"levels\"", "\"1-levels\""))], &["levels/kiln.xdl:2", "'1-levels' cannot be the name of an asset pack"]);
+    bad(&[("levels", &LEVELS.replace("on-demand", "later"))], &["levels/tandoor.xdl:3", "fast-follow"]);
+    bad(&[("levels", &LEVELS.replace("\"levels\"", "\"1-levels\""))], &["levels/tandoor.xdl:2", "'1-levels' cannot be the name of an asset pack"]);
     bad(&[("levels", "assetPack { packName \"levels\" }")], &["deliveryType"]);
-    bad(&[("app", &SPLIT_APP.replace(":projects.maps, ", ""))], &["maps/kiln.xdl", "no app has :maps in its `dynamicFeatures`"]);
+    bad(&[("app", &SPLIT_APP.replace(":projects.maps, ", ""))], &["maps/tandoor.xdl", "no app has :maps in its `dynamicFeatures`"]);
     bad(&[("app2", &SPLIT_APP.replace("assetPacks", "// "))], &[":maps is in the `dynamicFeatures` of more than one app"]);
     bad(&[("app", &SPLIT_APP.replace(":projects.maps,", ":projects.maps, :projects.lib,"))], &[":lib is in `dynamicFeatures` of :app and is not a dynamicFeature"]);
     bad(&[("app", &SPLIT_APP.replace(":projects.levels", ":projects.lib"))], &[":lib is in `assetPacks` of :app and is not an assetPack"]);
     bad(&[("app", &SPLIT_APP.replace(":projects.maps,", ":projects.maps, :projects.maps,"))], &["twice"]);
     bad(&[("maps", "dynamicFeature { namespace \"a.b.maps\" }")], &[":maps does not depend on its app :app", "implementation [:projects.app]"]);
     bad(&[("maps", &part("maps", "minSdk 21"))], &[":maps has minSdk 21, and its app :app has 24"]);
-    bad(&[("maps", &part("maps", "").replace(":projects.app]", ":projects.app, :projects.camera]"))], &[":camera is a dynamic feature; Kiln does not support one that depends on another"]);
-    bad(&[("lib", "androidLibrary {\n  namespace \"a.lib\"\n  dependencies { api [:projects.camera] }\n}")], &["lib/kiln.xdl:3", ":camera is a dynamic feature; no module can depend on it"]);
-    bad(&[("lib", "androidLibrary {\n  namespace \"a.lib\"\n  dependencies { api [:projects.levels] }\n}")], &["lib/kiln.xdl:3", ":levels is an asset pack"]);
+    bad(&[("maps", &part("maps", "").replace(":projects.app]", ":projects.app, :projects.camera]"))], &[":camera is a dynamic feature; Tandoor does not support one that depends on another"]);
+    bad(&[("lib", "androidLibrary {\n  namespace \"a.lib\"\n  dependencies { api [:projects.camera] }\n}")], &["lib/tandoor.xdl:3", ":camera is a dynamic feature; no module can depend on it"]);
+    bad(&[("lib", "androidLibrary {\n  namespace \"a.lib\"\n  dependencies { api [:projects.levels] }\n}")], &["lib/tandoor.xdl:3", ":levels is an asset pack"]);
     bad(&[("levels", &LEVELS.replace("\"levels\"", "\"maps\""))], &[":maps and :levels would both be 'maps' in the bundle of :app"]);
     bad(&[("levels", &LEVELS.replace("\"levels\"", "\"base\""))], &["'base'"]);
 }

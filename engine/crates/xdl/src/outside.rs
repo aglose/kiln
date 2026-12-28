@@ -196,12 +196,12 @@ mod tests {
     #[test]
     fn lookups() {
         let o = Outside::from_maps(HashMap::from([("a".into(), "1".into())]), HashMap::from([("b".into(), "maybe".into())]));
-        let from = |kind, name: &str, otherwise: Option<&str>| Source { kind, name: name.into(), otherwise: otherwise.map(Into::into), at: "app/kiln.xdl:3".into() };
+        let from = |kind, name: &str, otherwise: Option<&str>| Source { kind, name: name.into(), otherwise: otherwise.map(Into::into), at: "app/tandoor.xdl:3".into() };
         assert_eq!(o.number(&Given::From(from(SourceKind::LocalProperty, "a", None))), Ok(1));
         assert_eq!(o.switch(&Given::From(from(SourceKind::Property, "c", Some("true")))), Ok(true));
         let e = o.switch(&Given::From(from(SourceKind::Property, "b", None))).unwrap_err();
-        assert_eq!(e, "app/kiln.xdl:3: 'b' is 'maybe', which is not 'true' or 'false'");
+        assert_eq!(e, "app/tandoor.xdl:3: 'b' is 'maybe', which is not 'true' or 'false'");
         let e = o.look_up(&from(SourceKind::LocalProperty, "z", None)).unwrap_err();
-        assert_eq!(e, "app/kiln.xdl:3: local.properties has no 'z'; add `z=...` to it, or write `otherwise` in the build file");
+        assert_eq!(e, "app/tandoor.xdl:3: local.properties has no 'z'; add `z=...` to it, or write `otherwise` in the build file");
     }
 }

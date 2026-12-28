@@ -1,19 +1,19 @@
-# Kiln engine: a build system for Android and Kotlin that does not run Gradle
+# Tandoor engine: a build system for Android and Kotlin that does not run Gradle
 
-Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Kiln finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `kiln test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK or as an app bundle for Google Play. SDK lint works without Gradle. `kiln device-test` runs application tests on a connected device. See [The test that decided](#the-test-that-decided).
+Status, 24 December 2026: debug builds need no Gradle at all, on a machine that never had it: Tandoor finds and downloads the libraries, compiles, packages and signs. Now in Android built this way starts and shows its first screen. `tandoor test` runs the tests in `src/test`. Release builds work too, with R8 and small resources, as an APK or as an app bundle for Google Play. SDK lint works without Gradle. `tandoor device-test` runs application tests on a connected device. See [The test that decided](#the-test-that-decided).
 
 ## What it is
 
-- **One Rust program**, `kiln`. It knows the build graph, finds what a change can reach, and runs only that.
+- **One Rust program**, `tandoor`. It knows the build graph, finds what a change can reach, and runs only that.
 - **The program is one file.** Its part in Java travels as source and is compiled once per machine, against the very versions of Kotlin, KSP and Hilt that the project uses.
 - **Compilers stay loaded** in one JVM it drives: Kotlin, KSP, javac, D8, L8, the manifest merger, Hilt, class changes.
 - **The build file says what a module is**, not how to build it. It is data: no functions, no conditions.
 - **Gradle is used to move over, and to check** that both give the same app. Never for a build.
-- Kiln writes to `.kiln/`, never to `build/`, so it does not disturb Gradle.
+- Tandoor writes to `.tandoor/`, never to `build/`, so it does not disturb Gradle.
 
 ## Android-only Gradle comparison
 
-In a fresh checkout use `kiln import --android-only --variant debug` to
+In a fresh checkout use `tandoor import --android-only --variant debug` to
 migrate Android independently of desktop and native targets. This keeps
 ordinary JVM modules such as test servers, Android applications and libraries,
 and the common and intermediate source sets inherited by Android main,
@@ -21,8 +21,8 @@ host tests and device tests. It excludes verified desktop applications and
 non-Android KMP targets. An Android dependency on an excluded module blocks
 import. Gradle must still be able to configure the original project.
 
-Use `kiln check --android-only --model .kiln/gradle.json --offline` to verify
-the lock or `kiln check --android-only --gradle --variant debug` to query
+Use `tandoor check --android-only --model .tandoor/gradle.json --offline` to verify
+the lock or `tandoor check --android-only --gradle --variant debug` to query
 Gradle again. The saved model remains complete. The lock records the scope
 and tracks excluded modules’ Gradle scripts because they can affect Android.
 The scoped import rejects classpath order differences and cannot be combined
@@ -31,7 +31,7 @@ scope use a fresh checkout, since import preserves existing XDL.
 
 ## The build file
 
-The language is [XDL](https://github.com/gradle/xdl), the open data language that replaced Declarative Gradle's own on 17 December 2026. Kiln has its own parser in Rust and its own schema, published as a real `kiln.xdls`. Files are named `kiln.xdl`, so a project can keep its Gradle files while it tries Kiln.
+The language is [XDL](https://github.com/gradle/xdl), the open data language that replaced Declarative Gradle's own on 17 December 2026. Tandoor has its own parser in Rust and its own schema, published as a real `tandoor.xdls`. Files are named `tandoor.xdl`, so a project can keep its Gradle files while it tries Tandoor.
 
 What modules share is in the root file. This is what convention plugins do in `build-logic`:
 
@@ -73,10 +73,10 @@ featureImpl {
 }
 ```
 
-- **Shared lists must say `append`.** In XDL a plain list replaces the one below it, so the module above would silently lose the preset's libraries. Kiln refuses a plain list of dependencies in defaults and presets.
+- **Shared lists must say `append`.** In XDL a plain list replaces the one below it, so the module above would silently lose the preset's libraries. Tandoor refuses a plain list of dependencies in defaults and presets.
 - `:libs.…` reads the project's `gradle/libs.versions.toml`. `:projects.core.data` is the module in the folder `core/data`; a map in the root file covers names that differ from folders.
 - Values from outside have a short, closed list of sources: `{ localProperty "BACKEND_URL", otherwise "http://example.com" }`, also `property`, `env` and `gitRevision`. They are read when a step runs and count as its input.
-- Kiln supports a stated part of XDL (one root file, one file per module; defaults, presets, `append`, `prepend`, `remove`, `reset`). Anything else is an error that says so.
+- Tandoor supports a stated part of XDL (one root file, one file per module; defaults, presets, `append`, `prepend`, `remove`, `reset`). Anything else is an error that says so.
 
 - **Order means something**: libraries count from top to bottom, and what a feature brings stands where its block does, unless the module names the same library itself. Of two libraries with the same class or resource the first wins, as in Gradle.
 
@@ -91,9 +91,9 @@ generatedAssets [
 buildConfig [PATCHES: { assetNames "patches" }]
 ```
 
-With `selected=b.json, a.json` in the project's root `local.properties`, Kiln copies the two files from the module's `patches/` into `assets/` and sets `BuildConfig.PATCHES` to `"b.json,a.json"`. Use `property` for a Gradle property. An empty selection removes previous copies and gives an empty string. An optional `into` changes the destination folder while the field still contains basenames.
+With `selected=b.json, a.json` in the project's root `local.properties`, Tandoor copies the two files from the module's `patches/` into `assets/` and sets `BuildConfig.PATCHES` to `"b.json,a.json"`. Use `property` for a Gradle property. An empty selection removes previous copies and gives an empty string. An optional `into` changes the destination folder while the field still contains basenames.
 
-`sourceDir` requires a list of regular filenames. Kiln rejects missing files, links, subpaths, duplicates, empty items, Android-ignored names and `.gz` files that Android would rename. Use ordinary `from` or `fromList` without `sourceDir` for directory copies and filters.
+`sourceDir` requires a list of regular filenames. Tandoor rejects missing files, links, subpaths, duplicates, empty items, Android-ignored names and `.gz` files that Android would rename. Use ordinary `from` or `fromList` without `sourceDir` for directory copies and filters.
 
 Gradle import sees the current inputs of a verified declarative `Copy` or `Sync`. To use a property, edit the generated XDL and repeat the comparison. The ordered paths and any `BuildConfig` field must match Gradle. Changing the selection makes the comparison stale under strict import. Editing only the file bytes requires a rebuild. An XDL rule cannot authorize a Gradle `doLast` action, even if it declares the same inputs and outputs.
 
@@ -115,15 +115,15 @@ repositories [
 ]
 ```
 
-`exclusive` means that nobody else is asked for these libraries, so nobody can slip in one of the same name elsewhere. A login is sent to its repository only, never over plain http, never along to where the repository redirects, and stands in no file that Kiln writes.
+`exclusive` means that nobody else is asked for these libraries, so nobody can slip in one of the same name elsewhere. A login is sent to its repository only, never over plain http, never along to where the repository redirects, and stands in no file that Tandoor writes.
 
-When a library publishes several files, `{ library "sample:bridge:1", artifactType "aar", transitive false }` asks for the AAR alone. Use `artifactType "jar", classifier "tests"` for the tests JAR. Kiln keeps the file choice in the dependency graph, so an ordinary dependency on the same version can still request the default artifact.
+When a library publishes several files, `{ library "sample:bridge:1", artifactType "aar", transitive false }` asks for the AAR alone. Use `artifactType "jar", classifier "tests"` for the tests JAR. Tandoor keeps the file choice in the dependency graph, so an ordinary dependency on the same version can still request the default artifact.
 
-Both `only` and `except` accept a group, `group:name` or `group:name:version`. A star matches any text in its part. Import translates simple filters and common Gradle regular expressions for prefixes, subgroups and suffixes. Gradle's `includeGroupAndSubgroups("org.example")` becomes `only ["org.example", "org.example.*"]`. Exclusions use the same pair in `except`. For an expression it cannot translate, Kiln reports the gap and limits the repository to the coordinates observed there.
+Both `only` and `except` accept a group, `group:name` or `group:name:version`. A star matches any text in its part. Import translates simple filters and common Gradle regular expressions for prefixes, subgroups and suffixes. Gradle's `includeGroupAndSubgroups("org.example")` becomes `only ["org.example", "org.example.*"]`. Exclusions use the same pair in `except`. For an expression it cannot translate, Tandoor reports the gap and limits the repository to the coordinates observed there.
 
-Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "[module]-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. The folder must contain `[revision]` and may use `[module]` for the module name. For group `org.example`, `[organisation]` gives `org.example` and `[organisationPath]` gives `org/example` for Maven-compatible layouts. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Kiln checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
+Some Ivy repositories publish Gradle metadata in release folders. For example, `moduleDirectory "[module]-[revision]"` selects `sdk-2/sdk-2.module` and its files for `test:sdk:2`. The folder must contain `[revision]` and may use `[module]` for the module name. For group `org.example`, `[organisation]` gives `org.example` and `[organisationPath]` gives `org/example` for Maven-compatible layouts. This requires `exclusive true` and exact versions in `only`. Reimport and review the coordinates when upgrading. Tandoor checks the component identity and published checksums. It does not interpret Ivy XML or arbitrary layout patterns.
 
-Kiln resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Rules that a Gradle script would write by hand are two lists in the root file:
+Tandoor resolves the way Gradle does, on purpose: the same libraries, versions, files and order for the same declarations. It reads POM files and Gradle's `.module` files, and follows platforms, constraints, strict versions, exclusions, relocations and variants. Rules that a Gradle script would write by hand are two lists in the root file:
 
 ```
 force ["org.objenesis:objenesis:2.6"]
@@ -148,11 +148,11 @@ metadataRules [
 ]
 ```
 
-`module` is a group, a group with everything below it, one library, one version of it, or `*`. `variants` names the variants a rule is for: `compile` and `runtime` for a library with only a POM, otherwise those of its Gradle metadata. Libraries of rules with the same `alignGroup` get one version, the highest that one of them has, where they have it. `addCapability` says that a library contains another one, so having both is an error that `replace` can solve. The rules count wherever the library is used, also in tests and in the tools below, and a change to them makes a new `kiln.lock`. Import does not read these rules from Gradle's scripts: it names the class path that differs, and you write the rule. Rules that change attributes, files or the status of a version have no word.
+`module` is a group, a group with everything below it, one library, one version of it, or `*`. `variants` names the variants a rule is for: `compile` and `runtime` for a library with only a POM, otherwise those of its Gradle metadata. Libraries of rules with the same `alignGroup` get one version, the highest that one of them has, where they have it. `addCapability` says that a library contains another one, so having both is an error that `replace` can solve. The rules count wherever the library is used, also in tests and in the tools below, and a change to them makes a new `tandoor.lock`. Import does not read these rules from Gradle's scripts: it names the class path that differs, and you write the rule. Rules that change attributes, files or the status of a version have no word.
 
-An exact Maven version such as `1.2-SNAPSHOT` needs a repository that publishes timestamped files and version-level `maven-metadata.xml`. Kiln records each concrete filename, repository and SHA-256 in `kiln.lock`. An existing lock continues to select those bytes, even when the repository advertises a newer snapshot. Run `kiln lock` to select the latest publication, or repeat `kiln import` to compare it with Gradle. Offline builds need the pinned files in the local cache. Unversioned local snapshots without a timestamp and build number cannot be pinned.
+An exact Maven version such as `1.2-SNAPSHOT` needs a repository that publishes timestamped files and version-level `maven-metadata.xml`. Tandoor records each concrete filename, repository and SHA-256 in `tandoor.lock`. An existing lock continues to select those bytes, even when the repository advertises a newer snapshot. Run `tandoor lock` to select the latest publication, or repeat `tandoor import` to compare it with Gradle. Offline builds need the pinned files in the local cache. Unversioned local snapshots without a timestamp and build number cannot be pinned.
 
-`kiln.lock` lists every file from outside with its checksum and its repository, and the class paths, one thing per line, so a review shows exactly what an update changed. Kiln writes it when the dependencies in the build files change, and only then. A new machine reads it and downloads all files at once without asking any repository what a library consists of. `kiln build --locked`, for CI, refuses to change it.
+`tandoor.lock` lists every file from outside with its checksum and its repository, and the class paths, one thing per line, so a review shows exactly what an update changed. Tandoor writes it when the dependencies in the build files change, and only then. A new machine reads it and downloads all files at once without asking any repository what a library consists of. `tandoor build --locked`, for CI, refuses to change it.
 
 ### What large apps need
 
@@ -174,34 +174,34 @@ androidLibrary {
 - `viewBinding` writes the same classes as Android's plugin; the version is that of the small library they need.
 - `dataBinding` uses the library and the annotation processor of Android's plugin, and brings the dependencies that the plugin adds. `addKtx false` and `addDefaultAdapters false` leave out the optional ones. As in Gradle without kapt, only Java can hold `@BindingAdapter` and `@Bindable`, and Kotlin does not see the class `BR`.
 - `nativeCode` runs the SDK's CMake on the module's `CMakeLists.txt`, or the file named in `cmake`, once for each kind of processor. With `ndkBuild "src/main/jni/Android.mk"` it runs the NDK's `ndk-build` instead. A module uses one of the two. The module keeps the libraries as they were made; the app strips them when it knows the NDK.
-- `prefab {}` offers the C++ libraries in the module's AARs to `nativeCode`: to CMake for `find_package`, to `ndk-build` for `$(call import-module,prefab/<name>)`. Kiln picks the library that fits the processor, the lowest Android version, the NDK and the C++ library, and says why when none does.
+- `prefab {}` offers the C++ libraries in the module's AARs to `nativeCode`: to CMake for `find_package`, to `ndk-build` for `$(call import-module,prefab/<name>)`. Tandoor picks the library that fits the processor, the lowest Android version, the NDK and the C++ library, and says why when none does.
 - `prefabPublishing` puts a module's own C++ libraries and headers into its AAR as such a package, for [others](PUBLISHING.md#c-and-c-libraries) and for the modules of the same project. What Android's plugin would leave out in silence, such as a target that builds no library, is an error.
 - `resValues` declares generated Android resources by type and name. A build type wins over a flavor, and the highest-priority flavor wins over the module default. Only the winning values are read. The importer checks them against Gradle's generation task. It reports unverified keys without printing their values.
 - `sources` adds folders to those that Android knows, for `main`, a build type or a flavor. It does not replace them.
 - A code generator may be a module of the same project. It is compiled first, and a change in it runs again in every module that uses it.
-- [Compiler plugins](COMPILER_PLUGINS.md) take an ID, a Maven dependency or local JAR and ordered options. Kiln locks their JARs separately from the application class path.
+- [Compiler plugins](COMPILER_PLUGINS.md) take an ID, a Maven dependency or local JAR and ordered options. Tandoor locks their JARs separately from the application class path.
 - The importer preserves non-default Kotlin module names with `kotlin { moduleName "root:name" }`. Kotlin and KSP both receive that name.
 - `buildConfig [BRANCH: { git :branch }, COMMIT: { git :revision, short 8 }]` reads Git at the project root on each build. Detached checkouts report `HEAD` for the branch. The revision uses Git's unique abbreviation with a minimum length of 4 to 40 characters. Omit `short` for the full commit ID. Missing Git or an unreadable HEAD stops generation. The importer recognizes direct Kotlin string mappings from simple Git value sources in the included `plugins` build and compares each value with Gradle.
 
 ## For agents, and for people in a hurry
 
-Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run`, `publish`, `why` and `stop` exist. `kiln bsp` speaks the Build Server Protocol instead. `check` so far only checks the build files.
+Every command has `--json`, with the same facts in both forms. `build`, `lock`, `check`, `show`, `edit`, `fmt`, `import`, `lint`, `check-style`, `format`, `test`, `device-test`, `run`, `publish`, `why` and `stop` exist. `tandoor bsp` speaks the Build Server Protocol instead. `check` so far only checks the build files.
 
 | Command | Does |
 |---|---|
-| `kiln build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
-| `kiln lint :app --variant demoRelease --vital` | Checks fatal lint issues. Leave out `--vital` for the full lint report. |
-| `kiln check-style --locked --offline` | Checks the Kotlin sources of every module that has a `ktlint` or `detekt` block. With `--fix`, or as `kiln format`, ktlint first corrects what it can, and so does detekt with `autoCorrect true` |
-| `kiln test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
-| `kiln device-test :app --device SERIAL` | Builds and installs both APKs, runs instrumentation and writes JUnit XML. Use `--assemble-only` instead of `--device SERIAL` to build without adb |
-| `kiln run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
-| [`kiln bsp install`](BSP.md) | Writes `.bsp/kiln.json`, by which editors find `kiln bsp`, a Build Server Protocol server |
-| [`kiln publish :core:data`](PUBLISHING.md) | Publish a JAR or AAR, POM and checksums to a local directory or an authenticated Maven repository |
-| [`kiln why :core:data`](WHY.md) | Explain which steps ran or were skipped in the last build and show Kotlin lookup evidence when available |
-| [`kiln cache status`, `kiln cache gc`](CACHE.md) | Show and trim the results of earlier steps. An HTTP server can share them |
-| `kiln show :app` | Every value in effect and the line it comes from |
-| `kiln edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
-| `kiln check` | Check build files. A full comparison of Gradle and Kiln outputs remains planned. |
+| `tandoor build :app` | Builds, and says which variant. An error names the file, the line and, where known, the edit that fixes it |
+| `tandoor lint :app --variant demoRelease --vital` | Checks fatal lint issues. Leave out `--vital` for the full lint report. |
+| `tandoor check-style --locked --offline` | Checks the Kotlin sources of every module that has a `ktlint` or `detekt` block. With `--fix`, or as `tandoor format`, ktlint first corrects what it can, and so does detekt with `autoCorrect true` |
+| `tandoor test :core:data --only Class.method` | Runs the tests on this computer. A failure names the test, its file and line. Modules whose tests passed and see nothing new are not run again |
+| `tandoor device-test :app --device SERIAL` | Builds and installs both APKs, runs instrumentation and writes JUnit XML. Use `--assemble-only` instead of `--device SERIAL` to build without adb |
+| `tandoor run :app --device SERIAL` | Builds the APK, installs it with adb and starts the first launcher activity. Omit `--device` to use adb’s default |
+| [`tandoor bsp install`](BSP.md) | Writes `.bsp/tandoor.json`, by which editors find `tandoor bsp`, a Build Server Protocol server |
+| [`tandoor publish :core:data`](PUBLISHING.md) | Publish a JAR or AAR, POM and checksums to a local directory or an authenticated Maven repository |
+| [`tandoor why :core:data`](WHY.md) | Explain which steps ran or were skipped in the last build and show Kotlin lookup evidence when available |
+| [`tandoor cache status`, `tandoor cache gc`](CACHE.md) | Show and trim the results of earlier steps. An HTTP server can share them |
+| `tandoor show :app` | Every value in effect and the line it comes from |
+| `tandoor edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
+| `tandoor check` | Check build files. A full comparison of Gradle and Tandoor outputs remains planned. |
 
 [Declared build steps](STEPS.md) run a pinned WebAssembly tool on explicitly named inputs. They generate sources, resources, classes or assets, or check APKs after packaging. [Strict compile classpaths](STRICT_DEPS.md) are optional per module.
 
@@ -216,21 +216,21 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 
 A cache of finished work comes last: the dex of a library, L8, global synthetics, and the [results of complete steps](CACHE.md), which another checkout or machine can restore.
 
-What Kiln cannot remove is the Kotlin compiler's own work.
+What Tandoor cannot remove is the Kotlin compiler's own work.
 
 ## What a change can reach
 
-"Something below changed" is the usual reason to rebuild a module, and it is usually wrong. Kiln asks two sharper questions. Both answer "yes" when in doubt.
+"Something below changed" is the usual reason to rebuild a module, and it is usually wrong. Tandoor asks two sharper questions. Both answer "yes" when in doubt.
 
-**Kotlin and Java modules.** While it compiles, the Kotlin compiler reports every name it looks up, found or not. Kiln keeps them, as hashes. When a module's classes change, Kotlin's own comparison says which names changed, including members of subclasses. A module above runs only if it looked up one of them. This is the test Kotlin's incremental compiler makes after it has been started for a module; Kiln makes it before.
+**Kotlin and Java modules.** While it compiles, the Kotlin compiler reports every name it looks up, found or not. Tandoor keeps them, as hashes. When a module's classes change, Kotlin's own comparison says which names changed, including members of subclasses. A module above runs only if it looked up one of them. This is the test Kotlin's incremental compiler makes after it has been started for a module; Tandoor makes it before.
 
-**Code generators** (KSP, Dagger, Hilt's component). They also see things nobody looks up by name: annotations, constructors, the types of members, one class after another. So Kiln hashes what is visible of each class, annotations included, and walks from the classes a module uses along their declarations. The generator runs if the walk meets a changed class, or a name made from one (`Repo_Factory`). For generators that Kiln does not know, any change below is reason enough.
+**Code generators** (KSP, Dagger, Hilt's component). They also see things nobody looks up by name: annotations, constructors, the types of members, one class after another. So Tandoor hashes what is visible of each class, annotations included, and walks from the classes a module uses along their declarations. The generator runs if the walk meets a changed class, or a name made from one (`Repo_Factory`). For generators that Tandoor does not know, any change below is reason enough.
 
-For KSP, Kiln records the providers the worker actually loaded. When every provider is recognized as declaration-based, a change inside a Kotlin block body or a simple single-line expression with a written return type can leave the generated files in place. Inferred expression types, annotations and Java files count in full. A project processor or an unknown provider can read the source text, so even a block edit runs it again. Kotlin still receives the complete source changes, including inline bodies, and runs Metro when configured.
+For KSP, Tandoor records the providers the worker actually loaded. When every provider is recognized as declaration-based, a change inside a Kotlin block body or a simple single-line expression with a written return type can leave the generated files in place. Inferred expression types, annotations and Java files count in full. A project processor or an unknown provider can read the source text, so even a block edit runs it again. Kotlin still receives the complete source changes, including inline bodies, and runs Metro when configured.
 
-Kiln keeps one previous set of KSP outputs per module for undo. It checks the files against their saved hashes and only restores them when the full source and schema inputs, ordered class path, processors, tools and options match. A miss runs all processors in a fresh output directory. Partial results from a failed or interrupted run are discarded.
+Tandoor keeps one previous set of KSP outputs per module for undo. It checks the files against their saved hashes and only restores them when the full source and schema inputs, ordered class path, processors, tools and options match. A miss runs all processors in a fresh output directory. Partial results from a failed or interrupted run are discarded.
 
-To measure this on a generated Room and Metro app, put the release `kiln` on `PATH` and run these commands from `engine/` with JDK 21 and Android SDK 36. Use the first command on both binaries. The other two check the new step decisions, damaged outputs and a custom processor that reads source text. Each run compares generated sources, classes and the unsigned APK with clean builds.
+To measure this on a generated Room and Metro app, put the release `tandoor` on `PATH` and run these commands from `engine/` with JDK 21 and Android SDK 36. Use the first command on both binaries. The other two check the new step decisions, damaged outputs and a custom processor that reads source text. Each run compares generated sources, classes and the unsigned APK with clean builds.
 
 ```sh
 python3 tests/ksp_edits.py --files 300 --rounds 3
@@ -238,15 +238,15 @@ python3 tests/ksp_edits.py --files 6 --rounds 1 --check-steps
 python3 tests/ksp_edits.py --files 6 --custom
 ```
 
-For KMP compilation, Kiln records which source paths came from the common Kotlin roots during the normal source scan. It passes those Kotlin files to the compiler in root order. This avoids a second directory walk and preserves repeated paths when declared roots overlap.
+For KMP compilation, Tandoor records which source paths came from the common Kotlin roots during the normal source scan. It passes those Kotlin files to the compiler in root order. This avoids a second directory walk and preserves repeated paths when declared roots overlap.
 
-For Kotlin, Kiln builds the ordered list of snapshots only after deciding to compile. It indexes project snapshots by path once per compilation. The warm server budgets 16 MiB for class descriptions, including an allowance per entry. The application takes priority. The most recent KMP library can use up to 2 MiB within that budget. A class can reuse its description only when its complete content hash matches. Kotlin still computes its own ABI snapshot.
+For Kotlin, Tandoor builds the ordered list of snapshots only after deciding to compile. It indexes project snapshots by path once per compilation. The warm server budgets 16 MiB for class descriptions, including an allowance per entry. The application takes priority. The most recent KMP library can use up to 2 MiB within that budget. A class can reuse its description only when its complete content hash matches. Kotlin still computes its own ABI snapshot.
 
-The server can undo Kotlin compilations for Metro applications and eligible KMP libraries on JVM and Android. It keeps up to eight recent results across modules, evicting the least recently used first. The budget is 64 MiB per result and 128 MiB in total, including an allowance for file names and bookkeeping. Each result includes classes, the names looked up by the compiler and any incremental caches that the compilation used. For each file, Kiln checks the same relative path in the most recent result and shares its buffer only if every byte matches. Both entries count the full file size against the budget. Either entry can be evicted independently. The [edit checks](KMP.md#jvm-and-android-edits) cover incremental compilation of platform files and libraries with only shared sources on JVM and Android. A restore requires the same source paths and bytes, ordered class path and dependency contents, tools and options. Active custom plugins, unrecognized compiler arguments and Compose reports or metrics disable this optimization. A clean build, a changed lock or a source that moved during the build clears the history.
+The server can undo Kotlin compilations for Metro applications and eligible KMP libraries on JVM and Android. It keeps up to eight recent results across modules, evicting the least recently used first. The budget is 64 MiB per result and 128 MiB in total, including an allowance for file names and bookkeeping. Each result includes classes, the names looked up by the compiler and any incremental caches that the compilation used. For each file, Tandoor checks the same relative path in the most recent result and shares its buffer only if every byte matches. Both entries count the full file size against the budget. Either entry can be evicted independently. The [edit checks](KMP.md#jvm-and-android-edits) cover incremental compilation of platform files and libraries with only shared sources on JVM and Android. A restore requires the same source paths and bytes, ordered class path and dependency contents, tools and options. Active custom plugins, unrecognized compiler arguments and Compose reports or metrics disable this optimization. A clean build, a changed lock or a source that moved during the build clears the history.
 
-For [shared string edits](KMP.md#repeated-edits-to-a-shared-string), a successful whole compilation without warnings can also retain one changed source within the same budget. Kiln compares that file directly and checks every other input against the whole compilation. It restores the saved classes and name lookups under the compilation marker. The edited source has no `expect` or `actual` declarations. Kotlin compiles it as a JVM file in a temporary directory, with the same plugins and the original linked classes on the class path.
+For [shared string edits](KMP.md#repeated-edits-to-a-shared-string), a successful whole compilation without warnings can also retain one changed source within the same budget. Tandoor compares that file directly and checks every other input against the whole compilation. It restores the saved classes and name lookups under the compilation marker. The edited source has no `expect` or `actual` declarations. Kotlin compiles it as a JVM file in a temporary directory, with the same plugins and the original linked classes on the class path.
 
-Those classes can make a platform declaration visible to the isolated compiler. Kiln requires exactly one changed class with the same declarations and a single runtime string change. All other bytes, including the instructions, constant pool indices and any other emitted classes, must match the whole build. The partial module metadata is discarded. Only a full compilation can serve as the reference for another edit. A verified edit can be restored on an exact undo.
+Those classes can make a platform declaration visible to the isolated compiler. Tandoor requires exactly one changed class with the same declarations and a single runtime string change. All other bytes, including the instructions, constant pool indices and any other emitted classes, must match the whole build. The partial module metadata is discarded. Only a full compilation can serve as the reference for another edit. A verified edit can be restored on an exact undo.
 
 The worker retains at most one Kotlin build session for those edits. Access is exclusive and keyed by the whole compilation and toolchain. A different key, a failed operation or an ordinary compilation or snapshot closes the session. Concurrent ordinary operations still use separate sessions. Kotlin computes the new output snapshot for every changed class tree.
 
@@ -270,12 +270,12 @@ the full digest across edited, serial and clean builds.
 
 ## Measured
 
-Whole builds from the command to the signed APK, as a person types it. The same edits for both tools, one tool at a time on a quiet machine with 4 cores and 16 GB, five rounds, the middle value. Gradle 9.7.1 with its configuration cache and its daemon, build cache off; the libraries were already downloaded and converted for both. `kiln.lock` was there.
+Whole builds from the command to the signed APK, as a person types it. The same edits for both tools, one tool at a time on a quiet machine with 4 cores and 16 GB, five rounds, the middle value. Gradle 9.7.1 with its configuration cache and its daemon, build cache off; the libraries were already downloaded and converted for both. `tandoor.lock` was there.
 
-| | Small app, Gradle | Kiln | Now in Android, Gradle | Kiln |
+| | Small app, Gradle | Tandoor | Now in Android, Gradle | Tandoor |
 |---|---|---|---|---|
 | Clean, nothing running (3 and 4 rounds) | 25.6 s | 9.4 s | 105.5 s | 75.3 s |
-| The same with `--once`, or on CI: Kiln's process ends with the build (3 rounds) | 25.6 s | 6.9 s | 105.5 s | 50.1 s |
+| The same with `--once`, or on CI: Tandoor's process ends with the build (3 rounds) | 25.6 s | 6.9 s | 105.5 s | 50.1 s |
 | Clean, warm | 7.4 s | 1.4 s | 44.7 s | 28.1 s |
 | No change | 1.09 s | 0.02 s | 1.78 s | 0.08 s |
 | Inside a function of a screen | 2.18 s | 0.95 s | 4.11 s | 1.30 s |
@@ -286,15 +286,15 @@ Whole builds from the command to the signed APK, as a person types it. The same 
 | New string | 1.53 s | 0.26 s | 4.51 s | 0.67 s |
 | Most memory | 3.7 GB | 1.5 GB | 10.6 GB | 4.0 GB |
 
-The project's own settings let Gradle and the Kotlin daemon take 4 GB each; Kiln's one JVM may take 3 GB.
+The project's own settings let Gradle and the Kotlin daemon take 4 GB each; Tandoor's one JVM may take 3 GB.
 
 **Weak spots**: a change that many modules really use is only a fifth faster, and in a JVM that is not warm yet it can take longer than a clean build. A clean build with nothing running is 1.4 times as fast for the larger app, and 2.1 times with `--once`.
 
-**With `--once`**, which is also what it does when `CI` is set, Kiln tells Java to leave its thorough compiler off. For one build that compiler costs more than it gives back: a clean Now in Android took 46 to 52 s without it and 66 s with it. In a process that stays it is on, because every later build profits.
+**With `--once`**, which is also what it does when `CI` is set, Tandoor tells Java to leave its thorough compiler off. For one build that compiler costs more than it gives back: a clean Now in Android took 46 to 52 s without it and 66 s with it. In a process that stays it is on, because every later build profits.
 
-**Release builds** of Now in Android and the small app with R8, all libraries on the machine. Clean: nothing running, three rounds for Kiln with `--once`, two for Gradle. Gradle's check `lintVital`, which Kiln does not have, is left out here; with it Gradle took 228 and 270 s.
+**Release builds** of Now in Android and the small app with R8, all libraries on the machine. Clean: nothing running, three rounds for Tandoor with `--once`, two for Gradle. Gradle's check `lintVital`, which Tandoor does not have, is left out here; with it Gradle took 228 and 270 s.
 
-| | Small app, Gradle | Kiln | Now in Android, Gradle | Kiln |
+| | Small app, Gradle | Tandoor | Now in Android, Gradle | Tandoor |
 |---|---|---|---|---|
 | Clean, nothing running | 68 and 69 s | 33 s | 220 and 221 s | 157 s |
 | Change inside a function, processes warm: five edits | | | 142, 91, 86, 70, 66 s | 73, 58, 55, 53, 52 s |
@@ -305,7 +305,7 @@ R8 is the same program in both and takes most of the time, 51 s even in a warm p
 
 **Tests**, Now in Android, 173 of them, Robolectric and screenshots included. Two or three rounds, the middle value or both. Everything was compiled before unless an edit is named; Gradle ran with a warm daemon and without its build cache.
 
-| | Gradle | Kiln |
+| | Gradle | Tandoor |
 |---|---|---|
 | Run all tests | 92 s | 39 to 42 s |
 | Change inside a function of a core module, then all tests | 78 and 83 s | 37 and 42 s |
@@ -320,10 +320,10 @@ Three tests fail with both tools on this machine, so their module runs every tim
 Against Gradle's clean build: the same 629 entries (108 for the small app), no class of a library or of the app missing, nothing referred to that is not there. What differs:
 
 - 177 compiled XML files and the resource table: the same trees and the same resources, stored in another order.
-- Helper classes that D8 makes for old Android versions. Kiln converts each library alone, so they have other names and there are about 150 more of them. 118 library classes differ through that.
+- Helper classes that D8 makes for old Android versions. Tandoor converts each library alone, so they have other names and there are about 150 more of them. 118 library classes differ through that.
 - One class of the app: two compiler plugins ran in another order, so two fields are set in another order.
 
-Against Kiln's own clean build: 27 edits, one after the other, each compared with a clean build in another folder. Every output file and the APK were equal byte for byte. In the small app the same holds after builds that were killed at 15 different moments, two builds at once, a changed signing key, a changed environment value and a removed feature.
+Against Tandoor's own clean build: 27 edits, one after the other, each compared with a clean build in another folder. Every output file and the APK were equal byte for byte. In the small app the same holds after builds that were killed at 15 different moments, two builds at once, a changed signing key, a changed environment value and a removed feature.
 
 **Release builds** against Gradle's, with R8: Now in Android has the same 6,201 classes with the same fields, methods and code sizes, the same 248 keep rules, and a baseline profile with the same 11,272 lines. The small app was also built with desugaring, `shrinkResources`, `tools:keep`, services, reflection and a build type that is debuggable and minified: every entry the same, the packing aside. The packages are 2 % smaller. Without `minify`, some helper classes of D8 have other names and the classes are split over the dex files in another way. Ten edits, each in a release and in one without R8, gave byte for byte what a clean build gives.
 
@@ -335,8 +335,8 @@ Both apps, debug and release, were started on an emulator (Android 11, without h
 |---|---|---|
 | Libraries | 87 | 386 |
 | Class paths that are exactly Gradle's, order included | all | all, for each module of the app |
-| `kiln.lock` from scratch, nothing on the machine (downloads included) | 6 s, 141 MB | 11 to 14 s, 421 MB |
-| `kiln.lock` again, everything on the machine | 0.05 s | 0.19 s |
+| `tandoor.lock` from scratch, nothing on the machine (downloads included) | 6 s, 141 MB | 11 to 14 s, 421 MB |
+| `tandoor.lock` again, everything on the machine | 0.05 s | 0.19 s |
 | The first build ever, downloads included | 51 s | 173 s |
 
 The first build ever is long because every library is converted to dex once. That app is byte for byte the one that was built with Gradle's class paths.
@@ -365,15 +365,15 @@ A library's dex depends on more than its jar: the class changes, the libraries i
 
 ### SQLDelight interfaces
 
-An Android module can declare `sqlDelight { database "Catalog", packageName "ex.db", verifyMigrations true }`. Kiln pins the compiler and SQLite 3.18 dialect in the lock. It reads `.sq` and `.sqm` files from `src/<set>/sqldelight` and regenerates the Kotlin sources when the inputs change or an output goes missing. Keep the runtime dependency in the module. The separate Gradle tasks for schema snapshots and migration tests remain outside the build.
+An Android module can declare `sqlDelight { database "Catalog", packageName "ex.db", verifyMigrations true }`. Tandoor pins the compiler and SQLite 3.18 dialect in the lock. It reads `.sq` and `.sqm` files from `src/<set>/sqldelight` and regenerates the Kotlin sources when the inputs change or an output goes missing. Keep the runtime dependency in the module. The separate Gradle tasks for schema snapshots and migration tests remain outside the build.
 
 Import checks one database with the standard Android source folders, output directory, generator action, options and compiler JARs. It reports custom generators, database dependencies, flavored modules and other dialects as gaps.
 
 ### Licensee assets
 
-For Licensee 1.14.1, `kiln import` can write `licenseeAsset "app/cash/licensee/artifacts.json"` on an Android application. It checks the plugin JAR, the report and copy actions, the destination and the connection to the selected variant's asset merger. It recognizes Licensee's own copy task and the reviewed single-file copy implementation in Element X.
+For Licensee 1.14.1, `tandoor import` can write `licenseeAsset "app/cash/licensee/artifacts.json"` on an Android application. It checks the plugin JAR, the report and copy actions, the destination and the connection to the selected variant's asset merger. It recognizes Licensee's own copy task and the reviewed single-file copy implementation in Element X.
 
-Licensee resolves and validates the POM metadata during import. This includes modules without a runtime file and respects the project's exclusions. Kiln keeps the normalized records in `kiln.lock` with the runtime graph fingerprint and report checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. Import runs neither Gradle task. A new variant, changed Gradle inputs or a lock refresh requires another import. Kiln does not run license policy checks independently.
+Licensee resolves and validates the POM metadata during import. This includes modules without a runtime file and respects the project's exclusions. Tandoor keeps the normalized records in `tandoor.lock` with the runtime graph fingerprint and report checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. Import runs neither Gradle task. A new variant, changed Gradle inputs or a lock refresh requires another import. Tandoor does not run license policy checks independently.
 
 ### ABI split versions
 
@@ -390,17 +390,17 @@ splits {
 }
 ```
 
-The base code stays in BuildConfig and the app bundle. Kiln applies positive offsets to the linked APK manifest before signing. Unlisted splits use the base code. Import checks that all enabled variants use the same offsets. With a universal APK, `abiFilters` may select exactly the split ABIs. Other combinations remain blocked.
+The base code stays in BuildConfig and the app bundle. Tandoor applies positive offsets to the linked APK manifest before signing. Unlisted splits use the base code. Import checks that all enabled variants use the same offsets. With a universal APK, `abiFilters` may select exactly the split ABIs. Other combinations remain blocked.
 
 ## Release builds
 
-Use `tools { kotlin "2.4.21", androidPlugin "9.5.3" }` to select Android tools together. The default is 9.3.2. The selection controls AAPT2, manifest merging, the Android Builder, release rules, baseline profile compilation, the default view binding version and APK and bundle metadata. Changing it requires a new lock. Fresh imports select the application's version when supported. For other versions Kiln selects the Builder and reports the remaining difference.
+Use `tools { kotlin "2.4.21", androidPlugin "9.5.3" }` to select Android tools together. The default is 9.3.2. The selection controls AAPT2, manifest merging, the Android Builder, release rules, baseline profile compilation, the default view binding version and APK and bundle metadata. Changing it requires a new lock. Fresh imports select the application's version when supported. For other versions Tandoor selects the Builder and reports the remaining difference.
 
 The separate `androidBuilder` setting overrides only D8, L8 and R8. In an existing import that selected only `androidBuilder "9.5.3"`, replace it with `androidPlugin "9.5.3"` and repeat the import to compare the updated settings.
 
 Application `keepRules` and library `consumerKeepRules` are collected from the module, the selected flavors and the build type. Manifest placeholders use the build type first, then the highest-priority selected flavor, then the module default. JNI excludes, first matches and ABI filters go in `packaging.nativeLibraries`. The APK and bundle include the union of those ABI filters and the `abiFilters` lists of the selected flavors and build type. With no filters, they include all ABIs. Use `packaging { noCompress [".dat"], locales ["fr"] }` for the app's compression and resource filters. A flavor can override the application ID, version and target SDK before suffixes are added. For dependencies specific to one combination, use `variants [demoRelease: { dependencies { implementation [":extra"] } }]`.
 
-`kiln build --variant release` makes an app for users. What it needs stands in the build type:
+`tandoor build --variant release` makes an app for users. What it needs stands in the build type:
 
 ```
 buildTypes [
@@ -416,11 +416,11 @@ buildTypes [
 
 An explicit build type key takes precedence over a flavor key. If neither supplies one, `unsigned true` on the build type leaves the APK or bundle unsigned for external signing. Imports preserve this setting when Gradle has no key. Older files without a signing choice still use the debug key. Installation and device tests require signed APKs.
 
-Use `debugKeystore "signature/debug.keystore"` in the application to choose an existing store relative to the module for every variant that uses `:debug`. It must use Android's standard debug alias and passwords. Kiln stops if the file is missing. The importer preserves project-local debug stores after checking the credentials in Gradle. For other credentials, supply the full `debug` entry in `signing` with environment or property references.
+Use `debugKeystore "signature/debug.keystore"` in the application to choose an existing store relative to the module for every variant that uses `:debug`. It must use Android's standard debug alias and passwords. Tandoor stops if the file is missing. The importer preserves project-local debug stores after checking the credentials in Gradle. For other credentials, supply the full `debug` entry in `signing` with environment or property references.
 
-For an APK with `minSdk` 21 through 23, Kiln signs with v1 and v2 using the SDK's [apksigner](https://developer.android.com/tools/apksigner). APKs with JCEKS keys also use this tool. Choose `androidBuildTools "36.0.0"` in `tools` to match the tested version. Kiln passes the two single-line passwords on standard input. Signing takes place in a temporary folder beside the APK. A failed signing step leaves the previous APK in place. For app bundles signed with an RSA key in JCEKS, a separate JDK process signs the JAR signature file. It receives passwords through a private pipe and returns the signature and certificate chain. Kiln packages these with the same reproducible ZIP metadata it uses for JKS and PKCS12.
+For an APK with `minSdk` 21 through 23, Tandoor signs with v1 and v2 using the SDK's [apksigner](https://developer.android.com/tools/apksigner). APKs with JCEKS keys also use this tool. Choose `androidBuildTools "36.0.0"` in `tools` to match the tested version. Tandoor passes the two single-line passwords on standard input. Signing takes place in a temporary folder beside the APK. A failed signing step leaves the previous APK in place. For app bundles signed with an RSA key in JCEKS, a separate JDK process signs the JAR signature file. It receives passwords through a private pipe and returns the signature and certificate chain. Tandoor packages these with the same reproducible ZIP metadata it uses for JKS and PKCS12.
 
-For non-debuggable APKs with a baseline profile, Kiln writes dex metadata beside the APK under `profile/28/` and `profile/31/`. Each file has the APK's basename and the extension `.dm`. On `kiln run`, Kiln uses `adb install-multiple` to install the matching pair on Android API 28–30 or 31 and above. Older devices install just the APK.
+For non-debuggable APKs with a baseline profile, Tandoor writes dex metadata beside the APK under `profile/28/` and `profile/31/`. Each file has the APK's basename and the extension `.dm`. On `tandoor run`, Tandoor uses `adb install-multiple` to install the matching pair on Android API 28–30 or 31 and above. Older devices install just the APK.
 
 | Step | Done by |
 |---|---|
@@ -432,33 +432,33 @@ For non-debuggable APKs with a baseline profile, Kiln writes dex metadata beside
 | Package | Rust, with libdeflate at its highest level |
 
 - **Without `minify`** each class and each library is converted as in a debug build and all are merged into few dex files.
-- **What R8 did** is in `.kiln/<variant>/app/`: `mapping.txt` with the old names, and in `r8/` the rules in effect, what was removed and what was kept.
+- **What R8 did** is in `.tandoor/<variant>/app/`: `mapping.txt` with the old names, and in `r8/` the rules in effect, what was removed and what was kept.
 - **R8 always looks at the whole app**, so any change in the code runs it again. A build without a change does not.
 
 ### App bundles
 
-`kiln build --variant release --bundle` writes the `.aab` that Google Play takes, instead of the APK. All steps up to R8 are the same, so whoever has built one of the two gets the other in about a second. Kiln writes the bundle and its signature itself, in Rust, without bundletool.
+`tandoor build --variant release --bundle` writes the `.aab` that Google Play takes, instead of the APK. All steps up to R8 are the same, so whoever has built one of the two gets the other in about a second. Tandoor writes the bundle and its signature itself, in Rust, without bundletool.
 
 - **Compared with Gradle's**: bundletool made the APKs for all devices from both bundles. For the shrunk test app all 237 APKs had the same contents, byte for byte. For Now in Android the classes were the same; what differed were line numbers inside XML files, the mark of the mapping in the dex files, and the note about git.
-- **Time**, for a clean Now in Android with nothing running, without `lintVital` (2 rounds): Gradle 193 and 189 s with 8 GB, Kiln with `--once` 144 and 141 s with 4.1 to 4.6 GB. Most of it is R8, which both use.
-- **How the store splits it** stands in the block `bundle`, for example `bundle { splitLanguage false }`; `kiln import` takes it over. Folders for some devices only are not supported, and Kiln says so.
-- **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums and dependency edges from the lock. Older locks need `kiln lock` to record these edges. `bundle { libraries false }` leaves the list out.
+- **Time**, for a clean Now in Android with nothing running, without `lintVital` (2 rounds): Gradle 193 and 189 s with 8 GB, Tandoor with `--once` 144 and 141 s with 4.1 to 4.6 GB. Most of it is R8, which both use.
+- **How the store splits it** stands in the block `bundle`, for example `bundle { splitLanguage false }`; `tandoor import` takes it over. Folders for some devices only are not supported, and Tandoor says so.
+- **The list of libraries** that Google Play uses for its warnings is in the bundle, with checksums and dependency edges from the lock. Older locks need `tandoor lock` to record these edges. `bundle { libraries false }` leaves the list out.
 - Names of source files are not in it, not even where Gradle leaves them.
 
 ### Dynamic features and asset packs
 
-A module can be a part of an app that the store delivers by itself. The app names both kinds, and only `kiln build --bundle` can build an app with dynamic features:
+A module can be a part of an app that the store delivers by itself. The app names both kinds, and only `tandoor build --bundle` can build an app with dynamic features:
 
 ```
 androidApplication {
   dynamicFeatures [:projects.maps]
   assetPacks [:projects.levels]
 }
-dynamicFeature {                  // maps/kiln.xdl; src/main/AndroidManifest.xml says when it is delivered
+dynamicFeature {                  // maps/tandoor.xdl; src/main/AndroidManifest.xml says when it is delivered
   namespace "org.example.maps"
   dependencies { implementation [:projects.app] }
 }
-assetPack {                       // levels/kiln.xdl; the files are in src/main/assets
+assetPack {                       // levels/tandoor.xdl; the files are in src/main/assets
   packName "levels"
   deliveryType "on-demand"        // or "install-time", "fast-follow"
 }
@@ -467,23 +467,23 @@ assetPack {                       // levels/kiln.xdl; the files are in src/main/
 - **A feature** is compiled against its app and linked against the app's resources. It brings the classes, resources and files that its app does not have, by the name of a library and not by its version, as in Gradle. ID, version, target and signature are the app's. The app's manifest lists the components of all features.
 - **Numbers for resources** follow the order of `dynamicFeatures`: down from `0x7e`, or up from `0x80` when the app has `minSdk` 26 or more. Changing the order changes them.
 - **`minify`** stands in the app and shrinks the features with it, with their `keepRules`; R8 gives each feature its own dex files.
-- **An APK** cannot have dynamic features, so `kiln build` without `--bundle` stops and says so. Packs with `install-time` are put into an APK, which Gradle does not do; for the others there is a note.
+- **An APK** cannot have dynamic features, so `tandoor build` without `--bundle` stops and says so. Packs with `install-time` are put into an APK, which Gradle does not do; for the others there is a note.
 - **Compared with Gradle's** by `tests/features_assetpacks.py`: the same files, manifests and classes, and with R8 the same dex files, byte for byte.
-- **Not supported**, and refused with a message: a feature that depends on another feature, Hilt in a feature, and `shrinkResources` or `firebasePerformance` in an app with features. `kiln import` reports instant delivery of a pack and device tests of a feature.
+- **Not supported**, and refused with a message: a feature that depends on another feature, Hilt in a feature, and `shrinkResources` or `firebasePerformance` in an app with features. `tandoor import` reports instant delivery of a pack and device tests of a feature.
 - **The baseline profile** covers only the dex files of the app itself.
-- **`kiln lint` does not look into features.** It can call a resource of the app unused that only a feature uses.
+- **`tandoor lint` does not look into features.** It can call a resource of the app unused that only a feature uses.
 
 ### Native symbols
 
-The app's `packaging.nativeLibraries.ndk` selects an installed SDK NDK, falling back to the app's `nativeCode.ndk`. Kiln runs `llvm-strip --strip-unneeded` on copies of libraries with symbol tables. For libraries that should retain them, write `keepDebugSymbols ["**/libkeep.so"]` in `packaging.nativeLibraries`. The tool binaries and symbol settings participate in the packaging key. If the NDK is unavailable, Kiln warns and leaves the libraries intact.
+The app's `packaging.nativeLibraries.ndk` selects an installed SDK NDK, falling back to the app's `nativeCode.ndk`. Tandoor runs `llvm-strip --strip-unneeded` on copies of libraries with symbol tables. For libraries that should retain them, write `keepDebugSymbols ["**/libkeep.so"]` in `packaging.nativeLibraries`. The tool binaries and symbol settings participate in the packaging key. If the NDK is unavailable, Tandoor warns and leaves the libraries intact.
 
 The build type's `debugSymbolLevel` accepts `"NONE"`, `"SYMBOL_TABLE"` and `"FULL"`. The defaults are none for debuggable builds and symbol tables for other builds. For APKs, the separate symbols are in `native-debug-symbols.zip` beside the APK. The JSON result includes its path as `nativeSymbols`. Bundles carry these files under `BUNDLE-METADATA/com.android.tools.build.debugsymbols/`.
 
-For minified applications with the Compose plugin and Kotlin 2.4.21, the lock includes Kotlin's group mapping generator. Kiln reads the application's classes, its modules and its runtime libraries, adds Compose stack trace entries to the combined R8 and L8 mapping, and recomputes the mapping hash. A separate input file keeps a retry from appending entries twice. The bundle contains the same final mapping. Other compiler versions still get a warning for missing Compose metadata. Kiln warns about missing Crashlytics uploads. It does not upload symbols or mappings.
+For minified applications with the Compose plugin and Kotlin 2.4.21, the lock includes Kotlin's group mapping generator. Tandoor reads the application's classes, its modules and its runtime libraries, adds Compose stack trace entries to the combined R8 and L8 mapping, and recomputes the mapping hash. A separate input file keeps a retry from appending entries twice. The bundle contains the same final mapping. Other compiler versions still get a warning for missing Compose metadata. Tandoor warns about missing Crashlytics uploads. It does not upload symbols or mappings.
 
 ## Android lint
 
-`kiln lint` builds the selected application's classes and merged manifest, then runs `cmdline-tools/latest/bin/lint` from the Android SDK by default. Set `KILN_CMDLINE_TOOLS` to an installed package version such as `24.0` to select the same lint executable for explicit checks and fatal release checks. A missing pinned version stops the check. The project descriptor in `.kiln/<variant>/<module>/lint/project.xml` lists the variant's Java, Kotlin, resources, manifests, class folders, compile class path and rule jars. It marks generated Java and Kotlin files, including KSP output, and test sources for the selected variant. The descriptor uses the production class path. Checks that require libraries available only to tests can differ from Gradle. It never needs a signing key. `--offline` applies to both dependency resolution and lint. With `checkDependencies`, Kiln gives SDK lint the app and its module dependencies together when they share the same lint settings, have no baseline and declare no separate checks. The combined report uses full source paths and appears under the app. Modules with different policies, custom check declarations or baselines retain separate reports. Unit and instrumentation tests with their own class paths still run separately.
+`tandoor lint` builds the selected application's classes and merged manifest, then runs `cmdline-tools/latest/bin/lint` from the Android SDK by default. Set `TANDOOR_CMDLINE_TOOLS` to an installed package version such as `24.0` to select the same lint executable for explicit checks and fatal release checks. A missing pinned version stops the check. The project descriptor in `.tandoor/<variant>/<module>/lint/project.xml` lists the variant's Java, Kotlin, resources, manifests, class folders, compile class path and rule jars. It marks generated Java and Kotlin files, including KSP output, and test sources for the selected variant. The descriptor uses the production class path. Checks that require libraries available only to tests can differ from Gradle. It never needs a signing key. `--offline` applies to both dependency resolution and lint. With `checkDependencies`, Tandoor gives SDK lint the app and its module dependencies together when they share the same lint settings, have no baseline and declare no separate checks. The combined report uses full source paths and appears under the app. Modules with different policies, custom check declarations or baselines retain separate reports. Unit and instrumentation tests with their own class paths still run separately.
 
 ```
 lint {
@@ -495,11 +495,11 @@ lint {
 }
 ```
 
-`baseline` names an existing file relative to the module. A missing file stops the check. `disable`, `warningsAsErrors` and `allowErrors` control reporting and exit status. Kiln includes checks from AARs, JARs and local JVM rule modules with an IssueRegistry service. Reports go beside the descriptor. `--json` gives their paths and the lint output.
+`baseline` names an existing file relative to the module. A missing file stops the check. `disable`, `warningsAsErrors` and `allowErrors` control reporting and exit status. Tandoor includes checks from AARs, JARs and local JVM rule modules with an IssueRegistry service. Reports go beside the descriptor. `--json` gives their paths and the lint output.
 
-Standalone lint checks the source manifest for version fields. Kiln supplies them during merging. For an application, Kiln reads the merged manifest and disables the SDK's `MissingVersion` check only when both `android:versionCode` and `android:versionName` are present and nonempty. Other manifest checks still read the source files.
+Standalone lint checks the source manifest for version fields. Tandoor supplies them during merging. For an application, Tandoor reads the merged manifest and disables the SDK's `MissingVersion` check only when both `android:versionCode` and `android:versionName` are present and nonempty. Other manifest checks still read the source files.
 
-`checkReleaseBuilds` follows Gradle on import. For hand-written projects it defaults to false. When enabled, non-debuggable APK and bundle builds run fatal checks before packaging. `kiln lint --vital` runs them separately. These reports use the `lint-vital` folder. The SDK's lint version and model can differ from Gradle's. Compare findings before switching CI.
+`checkReleaseBuilds` follows Gradle on import. For hand-written projects it defaults to false. When enabled, non-debuggable APK and bundle builds run fatal checks before packaging. `tandoor lint --vital` runs them separately. These reports use the `lint-vital` folder. The SDK's lint version and model can differ from Gradle's. Compare findings before switching CI.
 
 ## ktlint and detekt
 
@@ -508,23 +508,23 @@ ktlint { version "1.7.1", ruleSets ["io.nlopez.compose.rules:ktlint:0.4.27"], ba
 detekt { version "1.23.8", config ["config/detekt.yml"], baseline "detekt-baseline.xml", buildUponDefaultConfig true }
 ```
 
-`kiln check-style` runs the command line programs that the two projects publish. `kiln.lock` holds each with its rule sets and the checksum of every file, resolved the way Gradle does it, so a run needs neither Gradle nor a network. A build does not download them and does not depend on them. Values that all modules share go into `Ktlint { ... }` and `Detekt { ... }` in the `defaults`; a module turns a tool on with `ktlint {}` or `detekt {}`.
+`tandoor check-style` runs the command line programs that the two projects publish. `tandoor.lock` holds each with its rule sets and the checksum of every file, resolved the way Gradle does it, so a run needs neither Gradle nor a network. A build does not download them and does not depend on them. Values that all modules share go into `Ktlint { ... }` and `Detekt { ... }` in the `defaults`; a module turns a tool on with `ktlint {}` or `detekt {}`.
 
 Each module has one step per tool. Its inputs are the sources, the settings, the baseline, every `.editorconfig` beside or above the sources and the tool itself. A step without findings is not run again until one of them changes. One with findings runs each time and fails the command. A tool that breaks, a missing settings file and a module without the tool that was asked for are failures as well. ktlint checks modules with equal settings in one process, since its start costs more than most modules.
 
-ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. By default detekt runs without types. [`typeResolution true`](STATIC_CHECKS.md#opt-in-to-detekt-type-resolution) gives it the class path of the module's variant, which Kiln compiles first; `classpath` adds locked JVM libraries.
+ktlint reads the `kotlin` and `java` folders of all source sets and the module's own `*.kts` files, detekt the four folders that its Gradle plugin reads. `sources`, `include` and `exclude` change that. Files in `build` folders are never read. By default detekt runs without types. [`typeResolution true`](STATIC_CHECKS.md#opt-in-to-detekt-type-resolution) gives it the class path of the module's variant, which Tandoor compiles first; `classpath` adds locked JVM libraries.
 
-Import takes over both plugins only if their tasks are as the plugins made them: it compares versions, rule sets, settings and the list of files. Tasks of the project's own, added actions, conditions, `ignoreFailures`, `autoCorrect`, filters in code and other differences are named, and the plugin stays an open difference. [STATIC_CHECKS.md](STATIC_CHECKS.md) tells how to run what Kiln has no word for beside it.
+Import takes over both plugins only if their tasks are as the plugins made them: it compares versions, rule sets, settings and the list of files. Tasks of the project's own, added actions, conditions, `ignoreFailures`, `autoCorrect`, filters in code and other differences are named, and the plugin stays an open difference. [STATIC_CHECKS.md](STATIC_CHECKS.md) tells how to run what Tandoor has no word for beside it.
 
 ## Tests
 
-`kiln test` runs what stands in `src/test` and in the folders of the variant, such as `src/testDebug`, with JUnit 4, JUnit Platform, Robolectric, Compose, Hilt and Roborazzi if the module uses them. The tests of a module are a module of their own to Kiln, so they take the same steps, and compile only when what they use changed.
+`tandoor test` runs what stands in `src/test` and in the folders of the variant, such as `src/testDebug`, with JUnit 4, JUnit Platform, Robolectric, Compose, Hilt and Roborazzi if the module uses them. The tests of a module are a module of their own to Tandoor, so they take the same steps, and compile only when what they use changed.
 
 - **What a module says**: libraries in `testDependencies { unit { … } }`, and in `testing { unit { … } }` whether tests see resources (`includeAndroidResources`), `returnDefaultValues`, `heap`, `jvmArguments`, `systemProperties`. `--define roborazzi.test.record=true` sets a property for one run.
 - **Test processes** run side by side as far as cores and a third of the machine's memory allow. Each module gets its own JVM by default. `testing { unit { forkEvery 100 } }` starts another after every 100 test classes. JUnit Platform first discovers top-level classes so nested and dynamic tests stay with their parent. A runner with non-class containers cannot use this batching mode.
 - **Only Java's fast compiler** runs in these processes. They live for seconds, and the thorough one took a third of the processor time and gave nothing back. `jvmArguments ["-XX:TieredStopAtLevel=4"]` brings it back for a module that computes a lot.
 - **Not run again**: a module whose tests passed, if its classes, libraries, resources, options and the files beside its tests are the same. Tests that failed always run again. A test that reads anything else, such as the clock, the network or a file elsewhere, needs `--again`.
-- Each process gets an empty folder for temporary files, and Kiln removes it. The results are also written as JUnit XML, in `.kiln/<variant>/<module>@test/results`.
+- Each process gets an empty folder for temporary files, and Tandoor removes it. The results are also written as JUnit XML, in `.tandoor/<variant>/<module>@test/results`.
 
 Checked with Now in Android: the same 173 tests as Gradle, by name, with the same result for each, including three comparisons of screenshots that fail on this machine with both. Class paths, their order and the manifests of the tests are Gradle's.
 
@@ -534,7 +534,7 @@ A `testImplementation` constraint on the target JVM environment can select a lib
 
 With `testing { unit { separateKsp true } }`, only `testDependencies.unit.ksp` supplies processors for unit tests. Import reads the test processor configuration's parents to determine whether it inherits the main `ksp` dependencies.
 
-`testing { unit { junitPlatform true } }` uses the project's JUnit Platform launcher and engines. Kiln imports Gradle's choice and also detects Jupiter dependencies. Put `junit-platform-launcher` and `junit-jupiter-engine` on the test runtime class path, plus `junit-vintage-engine` when JUnit 4 is present. Missing required engines stop the run. The mixed suite in CI exercises a failing nested Jupiter test alongside passing JUnit 4 tests, XML output and method selection.
+`testing { unit { junitPlatform true } }` uses the project's JUnit Platform launcher and engines. Tandoor imports Gradle's choice and also detects Jupiter dependencies. Put `junit-platform-launcher` and `junit-jupiter-engine` on the test runtime class path, plus `junit-vintage-engine` when JUnit 4 is present. Missing required engines stop the run. The mixed suite in CI exercises a failing nested Jupiter test alongside passing JUnit 4 tests, XML output and method selection.
 
 Not there yet: tests in `src/testFixtures`, a report as a page, projects without an application. Robolectric still downloads its Android files by itself.
 
@@ -549,30 +549,30 @@ testDependencies {
 }
 ```
 
-For variants with Android test configurations, `kiln import` compares and locks the test compile and runtime class paths. With older imports or hand-written files, run `kiln device-test :app --variant demoDebug --assemble-only` once to add them to `kiln.lock`. Subsequent builds can use `--locked`. The test compiler resolves the app and runner dependencies together. The test runtime uses versions pinned by the target and omits libraries the app already packages.
+For variants with Android test configurations, `tandoor import` compares and locks the test compile and runtime class paths. With older imports or hand-written files, run `tandoor device-test :app --variant demoDebug --assemble-only` once to add them to `tandoor.lock`. Subsequent builds can use `--locked`. The test compiler resolves the app and runner dependencies together. The test runtime uses versions pinned by the target and omits libraries the app already packages.
 
 The test APK defaults to the application ID plus `.test`. Override `applicationId`, `namespace` or `runnerArguments` in `testing.device`. Flavors can set `testApplicationId`, `testRunner` and `runnerArguments`. Each argument overrides the corresponding default by name. For example, `runnerArguments [size: "small"]` selects small tests with AndroidJUnitRunner. An explicit `--only` replaces the configured `class` argument.
 
 Instrumentation sources inherit the target's Metro compiler settings. If the target enables `BuildConfig`, the test module generates its own class in the test namespace with the test application ID and the configured fields.
 
-`kiln device-test :app --variant demoDebug --device SERIAL` installs both APKs and runs instrumentation every time. Omit the serial for adb's default device. Use `--only 'demo.sample.VariantTest#target'` to select one method or repeat `--only` with class names. The raw transcript and JUnit XML go in `.kiln/<variant>/app@androidTest/results/`. A failed test, an empty suite or an incomplete run returns a nonzero exit status. Use `--json` for counts, failures and paths.
+`tandoor device-test :app --variant demoDebug --device SERIAL` installs both APKs and runs instrumentation every time. Omit the serial for adb's default device. Use `--only 'demo.sample.VariantTest#target'` to select one method or repeat `--only` with class names. The raw transcript and JUnit XML go in `.tandoor/<variant>/app@androidTest/results/`. A failed test, an empty suite or an incomplete run returns a nonzero exit status. Use `--json` for counts, failures and paths.
 
 For a suite that needs other apps on the same device, provide signed, standalone APKs. Repeat `--helper-apk` for files supplied by CI. Relative command-line paths start in the working directory.
 
 ```sh
-kiln device-test :app --device emulator-5554 --locked \
+tandoor device-test :app --device emulator-5554 --locked \
   --helper-apk fixtures/accounts.apk --helper-apk "fixtures/test data.apk"
 ```
 
-Kiln imports prebuilt APKs declared with Gradle's `androidTestUtil(files("fixtures/accounts.apk"))` when the files are in the project. In the application module the equivalent is `testing { device { helpers [{ files ["fixtures/accounts.apk"] }] } }`. These paths start in the module directory. Kiln installs declared helpers first, then command-line helpers in order. It checks that each package ID is distinct from the app, the runner APK and every other helper. An installation failure stops the run. Kiln leaves installed packages on the device, including helpers installed before a failure. Use a disposable emulator for a clean device on each run.
+Tandoor imports prebuilt APKs declared with Gradle's `androidTestUtil(files("fixtures/accounts.apk"))` when the files are in the project. In the application module the equivalent is `testing { device { helpers [{ files ["fixtures/accounts.apk"] }] } }`. These paths start in the module directory. Tandoor installs declared helpers first, then command-line helpers in order. It checks that each package ID is distinct from the app, the runner APK and every other helper. An installation failure stops the run. Tandoor leaves installed packages on the device, including helpers installed before a failure. Use a disposable emulator for a clean device on each run.
 
-File helpers are separate inputs. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Kiln also supports Maven and project helpers. [Android Test Orchestrator](ORCHESTRATOR.md) requires pinned Maven helpers and either `testing.device.orchestrator` or `--orchestrator`. Kiln imports Gradle’s `ANDROIDX_TEST_ORCHESTRATOR` execution mode for application tests.
+File helpers are separate inputs. Supply them on each CI machine and omit `--helper-apk` with `--assemble-only`. Tandoor also supports Maven and project helpers. [Android Test Orchestrator](ORCHESTRATOR.md) requires pinned Maven helpers and either `testing.device.orchestrator` or `--orchestrator`. Tandoor imports Gradle’s `ANDROIDX_TEST_ORCHESTRATOR` execution mode for application tests.
 
-Use a debuggable, unminified application with minSdk 21 or newer and a runner that emits Android instrumentation status records. Kiln does not provision devices, run test annotation processors or support standalone test modules.
+Use a debuggable, unminified application with minSdk 21 or newer and a runner that emits Android instrumentation status records. Tandoor does not provision devices, run test annotation processors or support standalone test modules.
 
 ## Moving over
 
-`kiln import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. What could not be carried over is a list with a reason for each. Then Kiln evaluates the files and compares every class path of the imported variant with Gradle's, and a part of the settings; [GAPS.md](GAPS.md) says which it does not compare.
+`tandoor import` runs the project's Gradle once and reads what each module ends up with, not the scripts. Values that are equal in all modules of a kind become defaults, what modules with the same convention plugin share becomes a preset, and the rest stays in the module. What could not be carried over is a list with a reason for each. Then Tandoor evaluates the files and compares every class path of the imported variant with Gradle's, and a part of the settings; [GAPS.md](GAPS.md) says which it does not compare.
 
 Import follows the selected build tasks' prerequisites and finalizers. It inspects added actions without running them, including named `doFirst` and `doLast` actions from Kotlin scripts. It checks the implementation class and plugin origin of actions added by AGP and Metro. An unrecognized action, a removed compiler action, a custom execution condition on a compiler or packaging task, or an ASM instrumentation task blocks strict import. Diagnostics give the task path and omit user-supplied labels. A convention plugin can still change behavior inside a standard task, so grouping its settings into a preset does not clear its plugin diagnostic.
 
@@ -584,21 +584,21 @@ It is one command, and Gradle has nothing to do afterwards. The small app took 1
 
 An incomplete comparison blocks building, testing, installing and relocking until the import succeeds or the differences are explicitly accepted. Subsequent builds and tests warn when the selected variant differs or common Gradle inputs change. They do not start Gradle. Two more complete modes are still planned.
 
-- **Follow**: Gradle is. `kiln.xdl` and `kiln.lock` would be generated and carry a hash of Gradle's files. If those change, Kiln would import again or stop, and never build from an old copy. `kiln edit` would refuse and name the Gradle file.
-- **Lead**: `kiln.xdl` is. For Android Studio, a command `kiln studio` could write a small Gradle project with only modules, source folders and libraries. It does not exist yet; Compose Preview is the doubtful part.
+- **Follow**: Gradle is. `tandoor.xdl` and `tandoor.lock` would be generated and carry a hash of Gradle's files. If those change, Tandoor would import again or stop, and never build from an old copy. `tandoor edit` would refuse and name the Gradle file.
+- **Lead**: `tandoor.xdl` is. For Android Studio, a command `tandoor studio` could write a small Gradle project with only modules, source folders and libraries. It does not exist yet; Compose Preview is the doubtful part.
 
 ## The test that decided
 
 Now in Android's demo debug app without Gradle: at least 70% of the time on the longest chain of steps without Gradle, and an app whose contents match. If that had failed, a full replacement would not have been realistic.
 
-It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Since then Kiln also finds the libraries itself.
+It passed for debug builds: every step from the sources to the signed APK runs without Gradle, and the contents match as described above. Since then Tandoor also finds the libraries itself.
 
-DuckDuckGo's `playDebug` variant built after accepting the reported differences in a temporary copy. Both Kiln's and Gradle's APKs reached onboarding on Android 14. [GAPS.md](GAPS.md) describes the differences, the untested variants and where Kiln is slower.
+DuckDuckGo's `playDebug` variant built after accepting the reported differences in a temporary copy. Both Tandoor's and Gradle's APKs reached onboarding on Android 14. [GAPS.md](GAPS.md) describes the differences, the untested variants and where Tandoor is slower.
 
 ## Known hard parts
 
 - **Changes that many modules really use.** Skipping does not help there; the steps themselves have to be faster.
-- **The first build in a new JVM** is about three times slower than a warm one. On Linux a saved JVM may fix that (Kiln does it for Gradle); not tried for the compilers yet.
+- **The first build in a new JVM** is about three times slower than a warm one. On Linux a saved JVM may fix that (Tandoor does it for Gradle); not tried for the compilers yet.
 - **Plugins that change classes or resources.** Each needs a step, or blocks the modules that apply it.
-- **The first build on a machine** converts every library to dex. CI should keep Kiln's store between runs.
+- **The first build on a machine** converts every library to dex. CI should keep Tandoor's store between runs.
 - **Android Studio only knows Gradle.**

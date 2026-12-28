@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 import time
 from zipfile import ZipFile
 
-from kmp import KILN, kiln, write
+from kmp import TANDOOR, tandoor, write
 
 
 def resources(archive, prefix=""):
@@ -75,29 +75,29 @@ fun greeting() = UiRes.string.hello
     expected = resources(next((root / "shared/build/libs").glob("*.jar")))
     assert set(expected) == {"composeResources/sample.generated.resources/" + path
                              for path in ("values/strings.commonMain.cvr", "files/sample.txt")}, expected
-    result = kiln(root, "import")
+    result = tandoor(root, "import")
     assert not result["gaps"], result
-    xdl = root / "shared/kiln.xdl"
+    xdl = root / "shared/tandoor.xdl"
     original = xdl.read_text()
     settings = [('packageOfResClass "sample.generated.resources"', 'packageOfResClass "other.resources"'),
                 ('nameOfResClass "UiRes"', 'nameOfResClass "Res"'),
                 ('publicResClass true', 'publicResClass false')]
     assert "composeResources {" in original and all(a in original for a, _ in settings), original
-    model = root / ".kiln/gradle.json"
-    kiln(root, "check", "--model", str(model))
-    jar = kiln(root, "build", ":shared", "--target", "jvm", "--locked")["jar"]
-    aar = kiln(root, "build", ":shared", "--target", "android", "--locked")["aar"]
+    model = root / ".tandoor/gradle.json"
+    tandoor(root, "check", "--model", str(model))
+    jar = tandoor(root, "build", ":shared", "--target", "jvm", "--locked")["jar"]
+    aar = tandoor(root, "build", ":shared", "--target", "android", "--locked")["aar"]
     assert resources(jar) == resources(aar, "assets/") == expected
     for old, new in settings:
         xdl.write_text(original.replace(old, new))
-        error = kiln(root, "check", "--model", str(model), ok=False)
+        error = tandoor(root, "check", "--model", str(model), ok=False)
         assert "Compose resource settings differ" in str(error), error
     xdl.write_text(original)
     data = json.loads(model.read_text())
     shared = next(m for m in data["modules"] if m["path"] == ":shared")
     shared["kmp"]["composeResources"]["plugin"] = "0" * 64
     changed = write(root, "changed.json", json.dumps(data))
-    error = kiln(root, "check", "--model", str(changed), ok=False)
+    error = tandoor(root, "check", "--model", str(changed), ok=False)
     assert "plugin ComposePlugin" in str(error), error
 
     gradle_text = script.read_text()
@@ -105,14 +105,14 @@ fun greeting() = UiRes.string.hello
     script.write_text(gradle_text.replace("nameOfResClass = 'UiRes'", "").replace("publicResClass = true", ""))
     xdl.write_text(original.replace(settings[1][0], "").replace(settings[2][0], ""))
     source.write_text(source.read_text().replace("UiRes.string", "Res.string"))
-    result = kiln(root, "import", "--offline")
+    result = tandoor(root, "import", "--offline")
     assert not result["gaps"], result
     xdl.write_text(original)
     source.write_text(source.read_text().replace("Res.string", "UiRes.string"))
 
     def refused(text, reason):
         script.write_text(text)
-        error = kiln(root, "import", "--offline", ok=False)
+        error = tandoor(root, "import", "--offline", ok=False)
         assert reason in str(error), error
 
     extra = "build/generated/compose/resourceGenerator/kotlin/custom"
@@ -143,11 +143,11 @@ tasks.named('generateResourceAccessorsForCommonMain') { dependsOn extra }
 
 
 if __name__ == "__main__":
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
-    with TemporaryDirectory(prefix="kiln-compose-import-") as tmp:
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
+    with TemporaryDirectory(prefix="tandoor-compose-import-") as tmp:
         root = Path(tmp).resolve()
         try:
             check(root)
         finally:
-            subprocess.run([KILN, "stop"], cwd=root)
+            subprocess.run([TANDOOR, "stop"], cwd=root)

@@ -6,21 +6,21 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from kmp import KILN, kiln, write
+from kmp import TANDOOR, tandoor, write
 
 
 def compiler_loads(root):
     # Count compiler definitions across every worker process. A fresh worker
     # between calls would also mask an isolation bug.
     return sum(path.read_bytes().count(b"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler source:")
-               for path in (root / ".kiln").glob("compiler-*.log"))
+               for path in (root / ".tandoor").glob("compiler-*.log"))
 
 
 def bundled(root):
-    write(root, "kiln.xdl", 'project { name "pool", tools { kotlin "2.5.0" } }')
+    write(root, "tandoor.xdl", 'project { name "pool", tools { kotlin "2.5.0" } }')
     sources = {}
     for name, plugin in (("enabled", "serialization {}"), ("disabled", "")):
-        write(root, f"{name}/kiln.xdl", f'''kmpLibrary {{
+        write(root, f"{name}/tandoor.xdl", f'''kmpLibrary {{
   jvm {{ java 21 }}
   {plugin}
   commonMain {{ implementation ["org.jetbrains.kotlinx:kotlinx-serialization-core:1.12.0"] }}
@@ -28,11 +28,11 @@ def bundled(root):
         sources[name] = write(root, f"{name}/src/commonMain/kotlin/Model.kt", """package sample
 @kotlinx.serialization.Serializable data class Model(val i: Int)
 """)
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
 
     def build(name, offline=True):
         flags = ["--offline"] if offline else []
-        result = kiln(root, "build", ":" + name, "--target", "jvm", "--locked", *flags)
+        result = tandoor(root, "build", ":" + name, "--target", "jvm", "--locked", *flags)
         jar = Path(result["jar"])
         with ZipFile(jar) as archive:
             assert "sample/Model.class" in archive.namelist()
@@ -45,17 +45,17 @@ def bundled(root):
     source.write_text(source.read_text().replace("Int", "Long"))
     edited = build("enabled")
     assert edited != before
-    subprocess.run([KILN, "stop"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
     assert compiler_loads(root) == 1, "bundled plugin switches loaded multiple compilers"
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     assert plain == build("disabled")
     assert edited == build("enabled")
     print("Bundled plugin switches matched clean JARs in reverse order.")
 
 
 def check(root):
-    write(root, "kiln.xdl", 'project { name "scope", tools { kotlin "2.5.0" } }')
-    config = write(root, "lib/kiln.xdl", '''kmpLibrary {
+    write(root, "tandoor.xdl", 'project { name "scope", tools { kotlin "2.5.0" } }')
+    config = write(root, "lib/tandoor.xdl", '''kmpLibrary {
   jvm { java 21 }
   compilerPlugins [
     {
@@ -82,28 +82,28 @@ class Check {
     }
 }
 """)
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
     test = ["test", ":lib", "--target", "jvm", "--locked"]
-    assert kiln(root, *test)["passed"] == 1
+    assert tandoor(root, *test)["passed"] == 1
     assert compiler_loads(root) == 2, "custom test plugin must have its own compiler"
     before = config.read_text()
     config.write_text(before.replace("testsOnly true", "testsOnly false"))
-    assert kiln(root, *test, "--offline", ok=False)["failed"] == 1
+    assert tandoor(root, *test, "--offline", ok=False)["failed"] == 1
     config.write_text(before)
-    assert kiln(root, *test, "--offline")["passed"] == 1
+    assert tandoor(root, *test, "--offline")["passed"] == 1
     print("Compiler plugin test scope and scope changes passed.")
 
 
 if __name__ == "__main__":
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
     os.environ.pop("CI", None)  # Keep the same worker across module switches.
-    os.environ["KILN_JAVA_OPTIONS"] = (os.environ.get("KILN_JAVA_OPTIONS", "") +
-                                      " -Xlog:class+load=info:file=.kiln/compiler-%p.log")
+    os.environ["TANDOOR_JAVA_OPTIONS"] = (os.environ.get("TANDOOR_JAVA_OPTIONS", "") +
+                                      " -Xlog:class+load=info:file=.tandoor/compiler-%p.log")
     for test in (bundled, check):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             try:
                 test(root)
             finally:
-                subprocess.run([KILN, "stop"], cwd=root)
+                subprocess.run([TANDOOR, "stop"], cwd=root)

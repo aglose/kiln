@@ -3,7 +3,7 @@
 
 Use a checkout of the pinned revision with :app:androidApp:assembleDebug
 already built, JDK 21, Android SDK platform 37.2 and build-tools 36.0.0.
-All Kiln changes happen in a disposable archive. This is a structural
+All Tandoor changes happen in a disposable archive. This is a structural
 comparison, not a benchmark or a test of device behavior.
 """
 import argparse
@@ -57,13 +57,13 @@ APP_XDL = '''androidApplication {
 '''
 
 
-def add_application(gradle, kiln):
+def add_application(gradle, tandoor):
     src = gradle / MODULE
-    dest = kiln / MODULE
+    dest = tandoor / MODULE
     shutil.copytree(src / "src", dest / "src")
     for name in ("google-services.json", "proguard-rules.pro"):
         shutil.copyfile(src / name, dest / name)
-    (dest / "kiln.xdl").write_text(APP_XDL)
+    (dest / "tandoor.xdl").write_text(APP_XDL)
 
 
 def dex_classes(archive, *, synthetic=None, version=b"039", required=b"Lorg/jetbrains/kotlinconf/android/MainActivity;"):
@@ -115,10 +115,10 @@ def compare(reference, apk):
         raise ValueError("Decoded manifests differ")
     if resource_table(reference) != resource_table(apk):
         raise ValueError("Decoded resource tables differ")
-    with ZipFile(reference) as gradle, ZipFile(apk) as kiln:
+    with ZipFile(reference) as gradle, ZipFile(apk) as tandoor:
         left_dex, left = dex_classes(gradle)
-        right_dex, right = dex_classes(kiln)
-        print(f"DEX inventories: Gradle {len(left)} classes in {left_dex} files, Kiln {len(right)} classes in {right_dex} files")
+        right_dex, right = dex_classes(tandoor)
+        print(f"DEX inventories: Gradle {len(left)} classes in {left_dex} files, Tandoor {len(right)} classes in {right_dex} files")
         # The number of dex partitions changes which D8 out-of-line helpers
         # are shared. Retain every delta in the report, even for these helpers.
         synthetic = re.compile(rb".+\$\$ExternalSynthetic(?:BackportWithForwarding|Backport|AutoCloseableForwarder|AutoCloseableDispatcher|ThrowIAE|TypeSwitchClass|Lambda)\d+;")
@@ -136,16 +136,16 @@ def compare(reference, apk):
             return {n: z.getinfo(n).compress_type for n in names if not re.fullmatch(r"classes[0-9]*\.dex", n)}
 
         names = entries(gradle)
-        actual = entries(kiln)
+        actual = entries(tandoor)
         if names != actual:
             changed = [(n, names.get(n), actual.get(n)) for n in sorted(names.keys() | actual.keys())
                        if names.get(n) != actual.get(n)]
             raise ValueError(f"Non-DEX entry names or compression methods differ ({len(changed)}). "
-                             f"First differences (name, Gradle, Kiln): {changed[:10]}")
+                             f"First differences (name, Gradle, Tandoor): {changed[:10]}")
         for name in sorted(names):
             if name in ("resources.arsc", "AndroidManifest.xml"):
                 continue  # Already compared in decoded form.
-            a, b = gradle.read(name), kiln.read(name)
+            a, b = gradle.read(name), tandoor.read(name)
             if a == b:
                 continue
             if name.startswith("res/") and xml_without_lines(a) is not None and xml_without_lines(a) == xml_without_lines(b):
@@ -161,35 +161,35 @@ def compare(reference, apk):
             "kotlinconf_classes": app_count,
             "gradle": {"dex_files": left_dex, "classes": len(left), "apk_bytes": reference.stat().st_size,
                        "apk_sha256": sha(reference.read_bytes())},
-            "kiln": {"dex_files": right_dex, "classes": len(right), "apk_bytes": apk.stat().st_size,
+            "tandoor": {"dex_files": right_dex, "classes": len(right), "apk_bytes": apk.stat().st_size,
                      "apk_sha256": sha(apk.read_bytes())},
             "only_gradle_d8_helpers": [d.decode("ascii") for d in sorted(left-right)],
-            "only_kiln_d8_helpers": [d.decode("ascii") for d in sorted(right-left)],
+            "only_tandoor_d8_helpers": [d.decode("ascii") for d in sorted(right-left)],
         }
 
 
-def check(source, kiln, binary, env, offline, export=None):
+def check(source, tandoor, binary, env, offline, export=None):
     setup = ["--offline"] if offline else []
     command = [binary, "build", APP, "--variant", "debug", "--locked", "--json"]
 
     def build(*flags):
-        p = subprocess.run([*command, *flags], cwd=kiln, env=env, text=True, capture_output=True)
+        p = subprocess.run([*command, *flags], cwd=tandoor, env=env, text=True, capture_output=True)
         if p.returncode:
-            raise RuntimeError(f"Kiln Android build failed\n{p.stderr[-1000:]}\n{p.stdout[:1500]}")
+            raise RuntimeError(f"Tandoor Android build failed\n{p.stderr[-1000:]}\n{p.stdout[:1500]}")
         result = json.loads(p.stdout)
         if not result["ok"] or not result["signed"]:
             raise ValueError("Expected a signed APK")
-        return kiln / result["apk"], result
+        return tandoor / result["apk"], result
 
     try:
-        run(kiln, [binary, "lock", APP, "--variant", "debug", *setup], env)
+        run(tandoor, [binary, "lock", APP, "--variant", "debug", *setup], env)
         apk, first = build(*setup)
         report = compare(source / APK, apk)
         report["warnings"] = len(first["warnings"])
         report["metadata_rewrite_warnings"] = sum(
             "Unexpected error during rewriting of Kotlin metadata" in w["message"] for w in first["warnings"])
-        print(f"Kiln warnings: {report['warnings']} including {report['metadata_rewrite_warnings']} Kotlin metadata rewrite warnings")
-        baseline = report["kiln"]["apk_sha256"]
+        print(f"Tandoor warnings: {report['warnings']} including {report['metadata_rewrite_warnings']} Kotlin metadata rewrite warnings")
+        baseline = report["tandoor"]["apk_sha256"]
         apk, warm = build("--offline")
         if warm["steps"] or sha(apk.read_bytes()) != baseline:
             raise ValueError("Offline rebuild reran work or changed the signed APK")
@@ -197,7 +197,7 @@ def check(source, kiln, binary, env, offline, export=None):
 
         # Exercise shared raw resources through the app without changing the
         # separate Gradle-generated Android raw resource in res/raw.
-        asset = kiln / "app/shared/src/commonMain/composeResources/files/aboutlibraries.json"
+        asset = tandoor / "app/shared/src/commonMain/composeResources/files/aboutlibraries.json"
         name = "assets/composeResources/org.jetbrains.kotlinconf.generated.resources/files/aboutlibraries.json"
         original = asset.read_bytes()
         asset.write_bytes(original + b"\n")
@@ -209,8 +209,8 @@ def check(source, kiln, binary, env, offline, export=None):
         report["edit_sha256"] = sha(apk.read_bytes())
         if report["edit_sha256"] == baseline:
             raise ValueError("Expected APK to change after editing a shared asset")
-        run(kiln, [binary, "stop"], env)
-        shutil.rmtree(kiln / ".kiln")
+        run(tandoor, [binary, "stop"], env)
+        shutil.rmtree(tandoor / ".tandoor")
         apk, _ = build("--offline")
         if sha(apk.read_bytes()) != report["edit_sha256"]:
             raise ValueError("Incremental APK differs from a clean edited build")
@@ -225,16 +225,16 @@ def check(source, kiln, binary, env, offline, export=None):
         print(f"Warm 0/{warm['planned']}, shared asset edit, clean build and undo checks passed")
         return report
     finally:
-        run(kiln, [binary, "stop"], env)
+        run(tandoor, [binary, "stop"], env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="pinned kotlinconf-app with Gradle debug APK already built")
-    parser.add_argument("--kiln", type=Path, default=os.getenv("KILN") or
-                        Path(__file__).resolve().parents[1] / "target/release/kiln")
+    parser.add_argument("--tandoor", type=Path, default=os.getenv("TANDOOR") or
+                        Path(__file__).resolve().parents[1] / "target/release/tandoor")
     parser.add_argument("--offline", action="store_true", help="also require cached setup dependencies")
-    parser.add_argument("--export-apk", type=Path, help="save the verified Kiln APK to a new file")
+    parser.add_argument("--export-apk", type=Path, help="save the verified Tandoor APK to a new file")
     parser.add_argument("--out", type=Path, help="save APK digests and D8 helper differences as JSON")
     args = parser.parse_args()
     source = args.source.resolve()
@@ -243,23 +243,23 @@ def main():
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
     if head != REVISION or subprocess.run(["git", "diff", "--quiet", REVISION, "--"], cwd=source).returncode:
         parser.error(f"expected an unchanged checkout of {REVISION}")
-    env = dict(os.environ, KILN_CACHE="off", KILN_THREADS="2")
-    for key in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+    env = dict(os.environ, TANDOOR_CACHE="off", TANDOOR_THREADS="2")
+    for key in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         env.pop(key, None)
     if not env.get("JAVA_HOME") or not env.get("ANDROID_HOME"):
         parser.error("set JAVA_HOME to JDK 21 and ANDROID_HOME to an SDK with platform 37.2")
     env["PATH"] = os.pathsep.join([str(Path(env["JAVA_HOME"]) / "bin"), env["PATH"]])
-    binary = str(args.kiln.resolve())
+    binary = str(args.tandoor.resolve())
     binary_hash = sha(Path(binary).read_bytes())
-    with TemporaryDirectory(prefix="kiln-kotlinconf-android-") as work:
-        gradle, kiln = prepare(source, Path(work).resolve())
-        add_application(gradle, kiln)
-        report = check(source, kiln, binary, env, args.offline, args.export_apk)
+    with TemporaryDirectory(prefix="tandoor-kotlinconf-android-") as work:
+        gradle, tandoor = prepare(source, Path(work).resolve())
+        add_application(gradle, tandoor)
+        report = check(source, tandoor, binary, env, args.offline, args.export_apk)
     if binary_hash != sha(Path(binary).read_bytes()):
-        raise ValueError("Kiln binary changed during verification")
+        raise ValueError("Tandoor binary changed during verification")
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        report.update(revision=REVISION, kiln_sha256=binary_hash)
+        report.update(revision=REVISION, tandoor_sha256=binary_hash)
         args.out.write_text(json.dumps(report, indent=2) + "\n")
 
 

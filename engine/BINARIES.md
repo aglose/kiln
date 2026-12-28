@@ -1,11 +1,11 @@
-# Download the Kiln engine
+# Download the Tandoor engine
 
 ## Release downloads
 
-Choose a version on [Releases](https://github.com/aglose/kiln/releases) that offers engine binaries. Download the `.tar.gz` archive for Linux x64 or macOS arm64 along with either its matching `.tar.gz.sha256` file or the multi-platform `SHA256SUMS.txt` bundle (plus `SHA256SUMS.txt.asc` or `SHA256SUMS.txt.sig` when signed) into an empty directory. Substitute the version and platform you chose below.
+Choose a version on [Releases](https://github.com/aglose/tandoor/releases) that offers engine binaries. Download the `.tar.gz` archive for Linux x64 or macOS arm64 along with either its matching `.tar.gz.sha256` file or the multi-platform `SHA256SUMS.txt` bundle (plus `SHA256SUMS.txt.asc` or `SHA256SUMS.txt.sig` when signed) into an empty directory. Substitute the version and platform you chose below.
 
 ```sh
-name=kiln-v1.2.3-linux-x64  # or kiln-v1.2.3-macos-arm64
+name=tandoor-v1.2.3-linux-x64  # or tandoor-v1.2.3-macos-arm64
 shasum -a 256 -c "$name.tar.gz.sha256" &&
   tar -xzf "$name.tar.gz" &&
   cat "$name/VERSION" "$name/COMMIT" &&
@@ -18,8 +18,8 @@ When verifying all platform archives together with `SHA256SUMS.txt` and an optio
 # With a GPG signature (SHA256SUMS.txt.asc)
 python3 engine/tests/verify_archive.py \
   --bundle SHA256SUMS.txt \
-  --expect kiln-v1.2.3-linux-x64.tar.gz \
-  --expect kiln-v1.2.3-macos-arm64.tar.gz \
+  --expect tandoor-v1.2.3-linux-x64.tar.gz \
+  --expect tandoor-v1.2.3-macos-arm64.tar.gz \
   --sig SHA256SUMS.txt.asc \
   --sig-tool gpg \
   --public-key release-key.asc
@@ -27,8 +27,8 @@ python3 engine/tests/verify_archive.py \
 # Or with a Cosign signature (SHA256SUMS.txt.sig)
 python3 engine/tests/verify_archive.py \
   --bundle SHA256SUMS.txt \
-  --expect kiln-v1.2.3-linux-x64.tar.gz \
-  --expect kiln-v1.2.3-macos-arm64.tar.gz \
+  --expect tandoor-v1.2.3-linux-x64.tar.gz \
+  --expect tandoor-v1.2.3-macos-arm64.tar.gz \
   --sig SHA256SUMS.txt.sig \
   --sig-tool cosign \
   --public-key cosign.pub
@@ -38,12 +38,12 @@ python3 engine/tests/verify_archive.py \
 
 ## CI downloads
 
-Open [Engine binaries](https://github.com/aglose/kiln/actions/workflows/engine-binaries.yml) and choose a successful run on `main` for a commit you trust. Download **kiln-linux-x64** or **kiln-macos-arm64** under **Artifacts**. Tag and `main` runs also upload a **kiln-\[vX.Y.Z-\]checksums** artifact containing the sorted `SHA256SUMS.txt` bundle (and any detached signatures produced when signing secrets are configured). The workflow requests 14 days of storage. Use **Run workflow** with the version field empty to rebuild an expired download. Pull request runs build Linux only and never require signing or Apple secrets. The Linux job signs a temporary checksum bundle with a disposable GPG key, verifies the download and checks that substituting both the archive and checksum fails signature verification. It discards this key and signature before upload.
+Open [Engine binaries](https://github.com/aglose/tandoor/actions/workflows/engine-binaries.yml) and choose a successful run on `main` for a commit you trust. Download **tandoor-linux-x64** or **tandoor-macos-arm64** under **Artifacts**. Tag and `main` runs also upload a **tandoor-\[vX.Y.Z-\]checksums** artifact containing the sorted `SHA256SUMS.txt` bundle (and any detached signatures produced when signing secrets are configured). The workflow requests 14 days of storage. Use **Run workflow** with the version field empty to rebuild an expired download. Pull request runs build Linux only and never require signing or Apple secrets. The Linux job signs a temporary checksum bundle with a disposable GPG key, verifies the download and checks that substituting both the archive and checksum fails signature verification. It discards this key and signature before upload.
 
 Unzip the download into an empty folder. In that folder, set `name` to the artifact you chose and run these commands together.
 
 ```sh
-name=kiln-linux-x64  # or kiln-macos-arm64
+name=tandoor-linux-x64  # or tandoor-macos-arm64
 shasum -a 256 -c SHA256SUMS &&
   tar -xzf "$name.tar.gz" &&
   cat "$name/VERSION" "$name/COMMIT" &&
@@ -52,9 +52,9 @@ shasum -a 256 -c SHA256SUMS &&
 
 ## Using the engine
 
-Checksums detect damaged downloads. Compare the printed version (the Git tag or `snapshot`) and source commit with the release or workflow run, and verify `SHA256SUMS.txt.asc` / `SHA256SUMS.txt.sig` when published with a release. The archive also includes the license. The executable embeds the Java worker and Gradle import script. It shares the name `kiln` with the Gradle companion, so the PATH change selects the engine for this shell.
+Checksums detect damaged downloads. Compare the printed version (the Git tag or `snapshot`) and source commit with the release or workflow run, and verify `SHA256SUMS.txt.asc` / `SHA256SUMS.txt.sig` when published with a release. The archive also includes the license. The executable embeds the Java worker and Gradle import script. It shares the name `tandoor` with the Gradle companion, so the PATH change selects the engine for this shell.
 
-In a project with `kiln.xdl`, run `kiln check`. Building the [example](example) also needs a JDK and Android SDK. Set `JAVA_HOME` to JDK 17 or 21 and `ANDROID_HOME` to an SDK with platform 36 and build tools 36.0.0. From the example directory run `kiln build --locked`. The first build downloads tools and libraries.
+In a project with `tandoor.xdl`, run `tandoor check`. Building the [example](example) also needs a JDK and Android SDK. Set `JAVA_HOME` to JDK 17 or 21 and `ANDROID_HOME` to an SDK with platform 36 and build tools 36.0.0. From the example directory run `tandoor build --locked`. The first build downloads tools and libraries.
 
 ## Release signing and macOS notarization hooks
 
@@ -69,7 +69,7 @@ The [Engine binaries](../.github/workflows/engine-binaries.yml) workflow support
   - `APPLE_DEVELOPER_ID_CERT_PASSWORD`
   - `APPLE_SIGNING_IDENTITY` (e.g. `Developer ID Application: ...`)
   - `APPLE_NOTARY_KEY_ID`, `APPLE_NOTARY_ISSUER_ID`, and `APPLE_NOTARY_API_KEY_P8` (base64-encoded App Store Connect API `.p8` key)
-  - The step signs `kiln` with hardened runtime and a secure timestamp, verifies `codesign --verify --strict`, submits a zip via `xcrun notarytool submit --wait`, requires `"status": "Accepted"`, and deletes the ephemeral keychain on exit. Standalone Mach-O CLI binaries cannot be stapled with `stapler`, so macOS checks the notarization ticket online on first run.
+  - The step signs `tandoor` with hardened runtime and a secure timestamp, verifies `codesign --verify --strict`, submits a zip via `xcrun notarytool submit --wait`, requires `"status": "Accepted"`, and deletes the ephemeral keychain on exit. Standalone Mach-O CLI binaries cannot be stapled with `stapler`, so macOS checks the notarization ticket online on first run.
 
 ## Preparing a release
 

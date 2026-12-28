@@ -1,11 +1,11 @@
 //! Needs the real aapt2 and a platform, so these tests run only when asked for:
-//! KILN_AAPT2_JAR=….jar KILN_ANDROID_JAR=…/android.jar cargo test -p kiln-android --test aapt2 -- --ignored
+//! TANDOOR_AAPT2_JAR=….jar TANDOOR_ANDROID_JAR=…/android.jar cargo test -p tandoor-android --test aapt2 -- --ignored
 
 mod common;
 use common::Dir;
-use kiln_android::aapt2::{list_res, unpack, Aapt2, Link};
-use kiln_android::apk::linked_resources;
-use kiln_android::symbols::{Table, Type};
+use tandoor_android::aapt2::{list_res, unpack, Aapt2, Link};
+use tandoor_android::apk::linked_resources;
+use tandoor_android::symbols::{Table, Type};
 use std::path::PathBuf;
 
 fn var(name: &str) -> PathBuf {
@@ -13,10 +13,10 @@ fn var(name: &str) -> PathBuf {
 }
 
 #[test]
-#[ignore = "needs KILN_AAPT2_JAR and KILN_ANDROID_JAR"]
+#[ignore = "needs TANDOOR_AAPT2_JAR and TANDOOR_ANDROID_JAR"]
 fn compiles_links_and_survives_errors() {
     let d = Dir::new();
-    let aapt = Aapt2::new(&unpack(&var("KILN_AAPT2_JAR"), &d.join("store")).unwrap(), 2);
+    let aapt = Aapt2::new(&unpack(&var("TANDOOR_AAPT2_JAR"), &d.join("store")).unwrap(), 2);
     // A folder with a space, which a list file for aapt2 could not express.
     d.file("my lib/res/values/v.xml", "<resources><string name=\"s\">lib</string><style name=\"T\"><item name=\"android:text\">x</item><item name=\"android:hint\">y</item></style></resources>");
     d.file("app/res/values/v.xml", "<resources><string name=\"s\">app</string><style name=\"T\"><item name=\"android:text\">z</item></style></resources>");
@@ -35,7 +35,7 @@ fn compiles_links_and_survives_errors() {
     let mut layers = vec![zip];
     layers.extend(aapt.compile_all(&job("app/res"), false).unwrap());
 
-    let android = var("KILN_ANDROID_JAR");
+    let android = var("TANDOOR_ANDROID_JAR");
     let (out, r, ids) = (d.join("out.ap_"), d.join("R.txt"), d.join("ids.txt"));
     let mut link = Link {
         android_jar: &android,

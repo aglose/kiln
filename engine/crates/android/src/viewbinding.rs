@@ -158,7 +158,7 @@ fn read(path: &Path, folder: &str, own: &HashSet<&str>, package: &str, others: &
     let line = |n: roxmltree::Node| doc.text_pos_at(n.range().start).row;
     let root = doc.root_element();
     if root.tag_name().name() == "layout" {
-        return Err(Error::line(path, 1, "a layout for data binding, which Kiln does not support"));
+        return Err(Error::line(path, 1, "a layout for data binding, which Tandoor does not support"));
     }
     if ignored(root) {
         return Ok(None);
@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn makes_a_class_for_a_layout_in_two_folders() {
         assert_eq!(class_name("activity_main"), "ActivityMainBinding");
-        let d = std::env::temp_dir().join(format!("kiln-binding-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("tandoor-binding-{}", std::process::id()));
         let file = |folder: &str, name: &str, text: &str| {
             std::fs::create_dir_all(d.join(folder)).unwrap();
             let p = d.join(folder).join(name);

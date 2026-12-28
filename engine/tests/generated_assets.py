@@ -1,4 +1,4 @@
-"""End-to-end verification of deterministic generated assets in Kiln and Gradle import."""
+"""End-to-end verification of deterministic generated assets in Tandoor and Gradle import."""
 import argparse
 import hashlib
 import json
@@ -10,11 +10,11 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
-def kiln(root, *args, env=None, ok=True):
-    result = subprocess.run(["kiln", *args, "--json"], cwd=root, text=True,
+def tandoor(root, *args, env=None, ok=True):
+    result = subprocess.run(["tandoor", *args, "--json"], cwd=root, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     report = json.loads(result.stdout)
     assert (result.returncode == 0) == report["ok"] == ok, (result.returncode, report, result.stderr)
@@ -30,7 +30,7 @@ def check_engine():
     with TemporaryDirectory() as directory:
         root = Path(directory) / "example"
         shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,
-                        ignore=shutil.ignore_patterns(".kiln"))
+                        ignore=shutil.ignore_patterns(".tandoor"))
         greeting = root / "greeting"
         patches = greeting / "patches"
         patches.mkdir()
@@ -49,7 +49,7 @@ def check_engine():
 
         select("second.json, first.json")
 
-        xdl = greeting / "kiln.xdl"
+        xdl = greeting / "tandoor.xdl"
         original_xdl = xdl.read_text(encoding="utf-8")
         xdl.write_text(original_xdl.rstrip()[:-1] + """
   buildConfig [PATCHES: { assetNames "configPatches" }]
@@ -61,7 +61,7 @@ def check_engine():
 }
 """, encoding="utf-8")
 
-        cold = kiln(root, "build", "--once", "--locked")
+        cold = tandoor(root, "build", "--once", "--locked")
         apk = root / cold["apk"]
         assert any(s["step"] == ":greeting assets" for s in cold["steps"]), cold["steps"]
         with ZipFile(apk) as archive:
@@ -73,12 +73,12 @@ def check_engine():
             assert "assets/root/top.tmp" not in archive.namelist()
             assert "assets/root/keep/nested.json" not in archive.namelist()
             assert dex_contains(archive, b"second.json,first.json"), archive.namelist()
-        config = root / ".kiln/debug/greeting/generated/java/kiln/example/greeting/BuildConfig.java"
+        config = root / ".tandoor/debug/greeting/generated/java/tandoor/example/greeting/BuildConfig.java"
         assert 'PATCHES = "second.json,first.json"' in config.read_text()
         baseline_sha = hashlib.sha256(apk.read_bytes()).hexdigest()
 
         # Unchanged rebuild runs zero steps and preserves APK bytes.
-        warm = kiln(root, "build", "--once", "--locked", "--offline")
+        warm = tandoor(root, "build", "--once", "--locked", "--offline")
         assert not warm["steps"], warm["steps"]
         assert hashlib.sha256(apk.read_bytes()).hexdigest() == baseline_sha
 
@@ -86,7 +86,7 @@ def check_engine():
         # and matches a clean build in a fresh output directory byte for byte.
         second = patches / "second.json"
         second.write_bytes(b'{"v":42}\n')
-        edited = kiln(root, "build", "--once", "--locked", "--offline")
+        edited = tandoor(root, "build", "--once", "--locked", "--offline")
         assert [s["step"] for s in edited["steps"]] == [":greeting assets", ":app apk"], edited["steps"]
         edited_sha = hashlib.sha256(apk.read_bytes()).hexdigest()
         assert edited_sha != baseline_sha
@@ -95,8 +95,8 @@ def check_engine():
 
         def compare_clean(case):
             clean_out = Path(directory) / case
-            clean = kiln(root, "build", "--once", "--locked", "--offline",
-                         env=dict(os.environ, KILN_OUT=str(clean_out)))
+            clean = tandoor(root, "build", "--once", "--locked", "--offline",
+                         env=dict(os.environ, TANDOOR_OUT=str(clean_out)))
             clean_apk = root / clean["apk"]
             assert clean_apk.resolve().is_relative_to(clean_out.resolve())
             assert clean_apk.read_bytes() == apk.read_bytes(), case
@@ -105,13 +105,13 @@ def check_engine():
 
         # Reverting the input restores the exact original APK checksum.
         second.write_bytes(b'{"v":2}\n')
-        reverted = kiln(root, "build", "--once", "--locked", "--offline")
+        reverted = tandoor(root, "build", "--once", "--locked", "--offline")
         assert [s["step"] for s in reverted["steps"]] == [":greeting assets", ":app apk"], reverted["steps"]
         assert hashlib.sha256(apk.read_bytes()).hexdigest() == baseline_sha
 
         # The staged file map is identical, but the ordered selection and BuildConfig change.
         select("first.json,second.json")
-        ordered = kiln(root, "build", "--once", "--locked", "--offline")
+        ordered = tandoor(root, "build", "--once", "--locked", "--offline")
         assert any(s["step"] == ":greeting assets" for s in ordered["steps"]), ordered
         assert 'PATCHES = "first.json,second.json"' in config.read_text()
         with ZipFile(apk) as archive:
@@ -121,26 +121,26 @@ def check_engine():
 
         # Empty selection clears stale files while retaining unrelated generated assets.
         select("")
-        kiln(root, "build", "--once", "--locked", "--offline")
+        tandoor(root, "build", "--once", "--locked", "--offline")
         assert 'PATCHES = ""' in config.read_text()
         with ZipFile(apk) as archive:
             assert not {"assets/first.json", "assets/second.json"}.intersection(archive.namelist())
             assert archive.read("assets/cfg/nested.json") == b'{"nested":true}\n'
         compare_clean("empty")
-        assert not kiln(root, "build", "--once", "--locked", "--offline")["steps"]
+        assert not tandoor(root, "build", "--once", "--locked", "--offline")["steps"]
 
         select("second.json,second.json")
-        dup_fail = kiln(root, "build", "--once", "--locked", "--offline", ok=False)
+        dup_fail = tandoor(root, "build", "--once", "--locked", "--offline", ok=False)
         assert "duplicate generated asset" in json.dumps(dup_fail), dup_fail
 
         select("missing.json")
-        missing_fail = kiln(root, "build", "--once", "--locked", "--offline", ok=False)
+        missing_fail = tandoor(root, "build", "--once", "--locked", "--offline", ok=False)
         assert "missing generated asset" in json.dumps(missing_fail), missing_fail
 
         # Removing generatedAssets cleans stale staged outputs and removes entries from the APK.
         (root / "local.properties").unlink()
         xdl.write_text(original_xdl.rstrip()[:-1] + '  buildConfig [PATCHES: ""]\n}\n', encoding="utf-8")
-        cleaned = kiln(root, "build", "--once", "--locked", "--offline")
+        cleaned = tandoor(root, "build", "--once", "--locked", "--offline")
         assert [s["step"] for s in cleaned["steps"]] == [":greeting assets", ":app apk"], cleaned["steps"]
         with ZipFile(apk) as archive:
             for name in ("assets/first.json", "assets/second.json", "assets/cfg/nested.json"):
@@ -268,11 +268,11 @@ afterEvaluate {
 }
 """, encoding="utf-8")
         subprocess.run(
-            [str(gradle_bin), "kilnModel", "-q", "-Pselected=b.json,a.json",
+            [str(gradle_bin), "tandoorModel", "-q", "-Pselected=b.json,a.json",
              "--no-configuration-cache", "--no-daemon", "-I", str(script)],
             cwd=root,
             check=True,
-            env=dict(os.environ, KILN_MODEL=str(model), KILN_VARIANT="debug"),
+            env=dict(os.environ, TANDOOR_MODEL=str(model), TANDOOR_VARIANT="debug"),
         )
         data = json.loads(model.read_text(encoding="utf-8"))
         app = next(m for m in data["modules"] if m["path"] == ":app")

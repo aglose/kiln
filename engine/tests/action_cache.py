@@ -13,7 +13,7 @@ import threading
 import time
 from zipfile import ZipFile
 
-from aidl_apt import kiln_bin, kiln_env, sha256
+from aidl_apt import tandoor_bin, tandoor_env, sha256
 from kapt import write
 from steps import tool
 
@@ -29,12 +29,12 @@ EXPECTED = {
 
 def project(root):
     wasm = tool(root)
-    write(root, "kiln.xdl", """project {
+    write(root, "tandoor.xdl", """project {
   name "cached"
   tools { kotlin "2.3.0", androidBuildTools "36.0.0" }
   defaultVariant "debug"
 }""")
-    write(root, "core/kiln.xdl", "jvmLibrary { java 17 }")
+    write(root, "core/tandoor.xdl", "jvmLibrary { java 17 }")
     write(root, "core/src/main/kotlin/Core.kt", """package sample.core
 class Core { fun number() = 7; inline fun twice(f: () -> Int) = f() + f() }
 @Deprecated("old") fun old() = 1
@@ -42,7 +42,7 @@ fun uses() = old()
 """)
     write(root, "core/src/main/java/sample/core/Plain.java",
           "package sample.core; public class Plain { public static Runnable r() { return () -> System.out.println(new Core().number()); } }")
-    write(root, "ui/kiln.xdl", """androidLibrary {
+    write(root, "ui/tandoor.xdl", """androidLibrary {
   namespace "sample.ui", compileSdk 36, minSdk 24, java 17
   dependencies { api [:projects.core] }
 }""")
@@ -54,7 +54,7 @@ import sample.core.Core
 object Ui { fun title() = R.string.title + Core().twice { Core().number() } }
 """)
     write(root, "ui/src/main/java/sample/ui/Row.java", "package sample.ui; public class Row { int id = R.id.row; }")
-    write(root, "app/kiln.xdl", """androidApplication {
+    write(root, "app/tandoor.xdl", """androidApplication {
   namespace "sample.app", applicationId "sample.app", compileSdk 36, minSdk 24, targetSdk 36, java 17
   versionCode 1, versionName "1"
   dependencies { implementation [:projects.ui] }
@@ -81,11 +81,11 @@ class Machine:
                 (self.store / "files").symlink_to(part.resolve(), target_is_directory=True)
             elif part.name != "actions":
                 shutil.copytree(part, self.store / part.name, symlinks=True)
-        self.env = {"KILN_STORE": str(self.store), **env}
+        self.env = {"TANDOOR_STORE": str(self.store), **env}
 
     def run(self, root, *args, ok=True, **env):
-        full = kiln_env({**self.env, **env})
-        done = subprocess.run([kiln_bin(), *args, "--json"], cwd=root, text=True, capture_output=True, env=full)
+        full = tandoor_env({**self.env, **env})
+        done = subprocess.run([tandoor_bin(), *args, "--json"], cwd=root, text=True, capture_output=True, env=full)
         assert "hunter2" not in done.stdout + done.stderr, "a credential was printed"
         report = json.loads(done.stdout)
         assert (done.returncode == 0) == report["ok"] == ok, (args, report, done.stderr)
@@ -102,7 +102,7 @@ class Machine:
 
     def copy(self, source, name):
         root = self.folder / name
-        shutil.copytree(source, root, ignore=shutil.ignore_patterns(".kiln"))
+        shutil.copytree(source, root, ignore=shutil.ignore_patterns(".tandoor"))
         return root
 
     def entries(self):
@@ -122,7 +122,7 @@ def warnings(report):
 
 def outputs(root):
     """Everything a build leaves except logs, records, and Kotlin's own caches, which name folders of the machine."""
-    at = root / ".kiln/debug"
+    at = root / ".tandoor/debug"
     skip = {"ic", "names", "snapshots", "classes", "state.json", "worker.log", "worker.pid", "apk-state"}
     found = {}
     for p in sorted(at.rglob("*")):
@@ -143,7 +143,7 @@ def check_snapshots(work, base, source):
     m = Machine(work / "snapshots", base)
 
     def snapshots(root):
-        state, = (root / ".kiln").glob("*/state.json")
+        state, = (root / ".tandoor").glob("*/state.json")
         versions = json.loads(state.read_text())["outs"]
         result = {}
         for step in (":core kotlin", ":core javac"):
@@ -156,11 +156,11 @@ def check_snapshots(work, base, source):
 
     first = m.copy(source, "first")
     cold, jar = m.library(first, *FLAGS)
-    assert not restored(cold) and list((first / ".kiln").rglob("worker.pid"))
+    assert not restored(cold) and list((first / ".tandoor").rglob("worker.pid"))
     second = m.copy(source, "second workspace")
     warm, same = m.library(second, *FLAGS)
     assert same == jar and restored(warm) == {":core kotlin", ":core javac"}, warm["steps"]
-    assert not list((second / ".kiln").rglob("worker.pid"))
+    assert not list((second / ".tandoor").rglob("worker.pid"))
     assert snapshots(first) == snapshots(second)
     # A changed public API must replace the restored snapshot.
     src = second / "core/src/main/kotlin/Core.kt"
@@ -168,7 +168,7 @@ def check_snapshots(work, base, source):
     _, changed = m.library(second, *FLAGS)
     assert snapshots(second)[":core kotlin"] != snapshots(first)[":core kotlin"]
     clean = m.copy(second, "reference")
-    _, reference = m.library(clean, *FLAGS, KILN_CACHE="off")
+    _, reference = m.library(clean, *FLAGS, TANDOOR_CACHE="off")
     assert changed == reference and snapshots(second) == snapshots(clean)
 
 
@@ -187,12 +187,12 @@ def check_workspaces(work, base, source):
     assert "old" in warnings(cold) and "old" in warnings(warm).replace(str(second), str(first)), (warnings(cold), warnings(warm))
     assert str(first) not in json.dumps(warm)
     clean = m.copy(source, "clean")
-    report, plain = m.build(clean, KILN_CACHE="off")
+    report, plain = m.build(clean, TANDOOR_CACHE="off")
     assert not restored(report) and plain == apk
     assert not differ(second, clean) and not differ(first, clean), (differ(second, clean), differ(first, clean))
     assert not m.build(second)[0]["steps"]
     # Another variant of a compiler option is another action.
-    config = second / "core/kiln.xdl"
+    config = second / "core/tandoor.xdl"
     config.write_text("jvmLibrary { java 17, kotlin { compilerArguments [\"-Xno-param-assertions\"] } }")
     changed, _ = m.build(second)
     assert ":core kotlin" not in restored(changed) and any(s["step"] == ":core kotlin" for s in changed["steps"])
@@ -213,7 +213,7 @@ def check_workspaces(work, base, source):
     layout.write_text(layout.read_text().replace("@string/title", "@string/missing"))
     for root in (second, m.copy(second, "third")):
         errors = json.dumps(m.run(root, "build", "--once", *FLAGS, ok=False)["failed"])
-        assert f"{root}/ui/src/main/res/layout/row.xml" in errors and "kiln-root" not in errors, errors
+        assert f"{root}/ui/src/main/res/layout/row.xml" in errors and "tandoor-root" not in errors, errors
 
 
 def check_edits(work, base, source):
@@ -232,8 +232,8 @@ def check_edits(work, base, source):
         for r in (root, clean):
             write(r, name, text(was))
         report, apk = build()
-        shutil.rmtree(clean / ".kiln", ignore_errors=True)
-        plain, expected = m.build(clean, KILN_CACHE="off")
+        shutil.rmtree(clean / ".tandoor", ignore_errors=True)
+        plain, expected = m.build(clean, TANDOOR_CACHE="off")
         assert apk == expected and not restored(plain), name
         assert not differ(root, clean), (name, differ(root, clean))
         ran = {s["step"] for s in report["steps"]}
@@ -252,7 +252,7 @@ def check_edits(work, base, source):
         compare("ui/src/main/res/values/strings.xml", lambda t: t.replace("Title", "Other"))
         compare("app/input/config", lambda t: "two")
     finally:
-        subprocess.run([kiln_bin(), "stop"], cwd=root, env=kiln_env(m.env), check=True)
+        subprocess.run([tandoor_bin(), "stop"], cwd=root, env=tandoor_env(m.env), check=True)
 
 
 def check_damage(work, base, source):
@@ -313,11 +313,11 @@ def check_eviction(work, base, source):
     assert again == apk and len(restored(report)) == some["entries"], report["steps"]
     # The limit of a build, and what is out of the question.
     limit = full["bytes"] // 2
-    m.build(m.copy(source, "third"), KILN_CACHE_MAX_BYTES=str(limit))
-    assert on_disk() <= limit and m.run(work, "cache", "status", KILN_CACHE_MAX_BYTES=str(limit))["maxBytes"] == limit
-    assert m.run(work, "cache", "gc", KILN_CACHE_MAX_BYTES="0")["entries"] == 0 == on_disk()
+    m.build(m.copy(source, "third"), TANDOOR_CACHE_MAX_BYTES=str(limit))
+    assert on_disk() <= limit and m.run(work, "cache", "status", TANDOOR_CACHE_MAX_BYTES=str(limit))["maxBytes"] == limit
+    assert m.run(work, "cache", "gc", TANDOOR_CACHE_MAX_BYTES="0")["entries"] == 0 == on_disk()
     for args, env, text in [(("gc", "--max-bytes", "1", "--max-mb", "1"), {}, "either"), (("gc", "--max-mb", "x"), {}, "whole number"),
-                            (("status", "--max-mb", "1"), {}, "is for kiln cache gc"), (("gc",), {"KILN_CACHE_MAX_BYTES": "1G"}, "number of bytes")]:
+                            (("status", "--max-mb", "1"), {}, "is for tandoor cache gc"), (("gc",), {"TANDOOR_CACHE_MAX_BYTES": "1G"}, "number of bytes")]:
         assert text in json.dumps(m.run(work, "cache", *args, ok=False, **env))
 
 
@@ -366,7 +366,7 @@ def server(**behaves):
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as s:
         s.daemon_threads, s.data, s.seen, s.behaves = True, {}, [], behaves
-        s.url = f"http://127.0.0.1:{s.server_port}/kiln"
+        s.url = f"http://127.0.0.1:{s.server_port}/tandoor"
         threading.Thread(target=s.serve_forever, daemon=True).start()
         yield s
         s.shutdown()
@@ -375,16 +375,16 @@ def server(**behaves):
 def check_remote(work, base, source):
     count = len(EXPECTED)
     with server(auth=f"Bearer {TOKEN}") as s, server() as other:
-        login = {"KILN_REMOTE_CACHE_URL": s.url + "/", "KILN_REMOTE_CACHE_TOKEN": TOKEN}
+        login = {"TANDOOR_REMOTE_CACHE_URL": s.url + "/", "TANDOOR_REMOTE_CACHE_TOKEN": TOKEN}
         seed = Machine(work / "seed", base)
         # Without the permission to write a build only asks.
         _, apk = seed.build(seed.copy(source, "read only"), "--locked", **login)
         assert not s.data and {m for m, _, _ in s.seen} == {"GET"} and len(s.seen) == count
         shutil.rmtree(seed.store / "actions")
         s.seen.clear()
-        report, same = seed.build(seed.copy(source, "writes"), "--locked", KILN_REMOTE_CACHE_WRITE="1", **login)
+        report, same = seed.build(seed.copy(source, "writes"), "--locked", TANDOOR_REMOTE_CACHE_WRITE="1", **login)
         assert same == apk and not restored(report) and "remote" not in warnings(report)
-        assert sum(p.startswith("/kiln/ac/") for p in s.data) == count
+        assert sum(p.startswith("/tandoor/ac/") for p in s.data) == count
         assert all(sha256_of(v) == p.rsplit("/", 1)[1] for p, v in s.data.items() if "/cas/" in p)
         assert {a for _, _, a in s.seen} == {f"Bearer {TOKEN}"}
         good = dict(s.data)
@@ -400,7 +400,7 @@ def check_remote(work, base, source):
         report, same = fresh.build(fresh.copy(source, "second"), "--locked", **login)
         assert restored(report) == EXPECTED and same == apk and not s.seen
 
-        _, jar = fresh.library(fresh.copy(source, "library"), "--locked", KILN_CACHE="off")
+        _, jar = fresh.library(fresh.copy(source, "library"), "--locked", TANDOOR_CACHE="off")
         two = {":core kotlin", ":core javac"}
 
         def case(name, *flags, hits=frozenset(), **env):
@@ -411,14 +411,14 @@ def check_remote(work, base, source):
             return warnings(report)
 
         # --offline does not even open a connection.
-        assert "remote" not in case("offline", "--offline", KILN_REMOTE_CACHE_WRITE="1") and not s.seen
-        assert "remote" not in case("off", KILN_CACHE="off") and not s.seen
+        assert "remote" not in case("offline", "--offline", TANDOOR_REMOTE_CACHE_WRITE="1") and not s.seen
+        assert "remote" not in case("off", TANDOOR_CACHE="off") and not s.seen
         # Nothing damaged is used, whichever part it is, and the build puts good data in its place.
         flip = lambda _, d: d[:-1] + bytes([d[-1] ^ 1])
         s.data = {p: d if "/ac/" in p else flip(p, d) for p, d in good.items()}
-        said = case("damaged bytes", KILN_REMOTE_CACHE_WRITE="1")
+        said = case("damaged bytes", TANDOOR_REMOTE_CACHE_WRITE="1")
         assert said.count("the remote action cache has damaged data") == 2, said
-        assert case("mended", hits=two) == case("undamaged", KILN_CACHE="off")
+        assert case("mended", hits=two) == case("undamaged", TANDOOR_CACHE="off")
         s.behaves["damage"] = lambda p, d: flip(p, d) if "/ac/" in p else d
         assert case("damaged manifests").count("the remote action cache has damaged data") == 2
         # A whole, correct entry of another action.
@@ -429,29 +429,29 @@ def check_remote(work, base, source):
 
         # A redirect would carry the token to somebody else.
         s.behaves.update(status=302, to=other.url)
-        said = case("redirect", KILN_REMOTE_CACHE_WRITE="1")
+        said = case("redirect", TANDOOR_REMOTE_CACHE_WRITE="1")
         assert "redirects are not followed" in said and said.count("remote action cache") == 1 and not other.seen
         s.behaves.pop("to")
         # A server in trouble is asked no more after the first steps noticed, and named once.
         for status in (500, 503, 403):
             s.behaves["status"] = status
-            said = case(f"HTTP {status}", KILN_REMOTE_CACHE_WRITE="1")
+            said = case(f"HTTP {status}", TANDOOR_REMOTE_CACHE_WRITE="1")
             assert f"HTTP {status}" in said and said.count("remote action cache") == 1, said
             assert not any(m == "PUT" for m, _, _ in s.seen)
         del s.behaves["status"]
-        said = case("wrong token", KILN_REMOTE_CACHE_TOKEN="hunter2-wrong")
+        said = case("wrong token", TANDOOR_REMOTE_CACHE_TOKEN="hunter2-wrong")
         assert "refuses the credentials" in said
         s.behaves["auth"] = "Basic bWU6aHVudGVyMg=="
         s.data = good
-        case("basic", hits=two, KILN_REMOTE_CACHE_TOKEN="", KILN_REMOTE_CACHE_USER="me", KILN_REMOTE_CACHE_PASSWORD="hunter2")
+        case("basic", hits=two, TANDOOR_REMOTE_CACHE_TOKEN="", TANDOOR_REMOTE_CACHE_USER="me", TANDOOR_REMOTE_CACHE_PASSWORD="hunter2")
         s.behaves["seconds"] = 30
         assert "did not answer in time" in case("slow")
         del s.behaves["seconds"]
         # What would send a login or a program in the clear is refused before anything is sent.
         s.seen.clear()
-        for env, text in [({"KILN_REMOTE_CACHE_URL": "http://cache.example"}, "must use https"),
-                          ({"KILN_REMOTE_CACHE_URL": "https://me:hunter2@cache.example"}, "without credentials"),
-                          ({"KILN_REMOTE_CACHE_USER": "me"}, "set either"), ({"KILN_REMOTE_CACHE_WRITE": "maybe"}, "must be 1 or 0")]:
+        for env, text in [({"TANDOOR_REMOTE_CACHE_URL": "http://cache.example"}, "must use https"),
+                          ({"TANDOOR_REMOTE_CACHE_URL": "https://me:hunter2@cache.example"}, "without credentials"),
+                          ({"TANDOOR_REMOTE_CACHE_USER": "me"}, "set either"), ({"TANDOOR_REMOTE_CACHE_WRITE": "maybe"}, "must be 1 or 0")]:
             assert text in json.dumps(fresh.run(fresh.folder / "first", "build", "--once", "--locked", ok=False, **{**login, **env}))
         info = fresh.run(work, "cache", "status", **login)["remote"]
         assert info == {"host": "127.0.0.1", "write": False, "authenticated": True} and not s.seen
@@ -470,7 +470,7 @@ def check_seeds(work, base, source):
         write(root, f"app/src/main/kotlin/C{i}.kt", f"package sample.app\nclass C{i} {{ fun number() = {i} }}\n")
     machine.build(root)
     for i in (1, 2):
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         write(root, "app/src/main/kotlin/C0.kt", f"package sample.app\nclass C0 {{ fun number() = {i} }}\n")
         if i == 2:
             for kind, folder in [("kotlin", "kotlin"), ("dex", "dex-classes")]:
@@ -480,36 +480,36 @@ def check_seeds(work, base, source):
         report, apk = machine.build(root)
         seeded = {s["step"] for s in report["steps"] if "from local seed" in s["why"]}
         assert seeded == ({":app kotlin", ":app dex"} if i == 1 else set()), report["steps"]
-        shutil.rmtree(root / ".kiln")
-        assert machine.build(root, KILN_CACHE="off")[1] == apk, "Seeded and clean APKs differ"
+        shutil.rmtree(root / ".tandoor")
+        assert machine.build(root, TANDOOR_CACHE="off")[1] == apk, "Seeded and clean APKs differ"
 
 
 def check_secrets(work, base, source):
     """The process that stays gets the token, but no tool that it starts, and no build file."""
     with server(auth=f"Bearer {TOKEN}") as s:
-        m = Machine(work / "secrets", base, CI="", KILN_REMOTE_CACHE_URL=s.url, KILN_REMOTE_CACHE_TOKEN=TOKEN, KILN_REMOTE_CACHE_WRITE="1")
+        m = Machine(work / "secrets", base, CI="", TANDOOR_REMOTE_CACHE_URL=s.url, TANDOOR_REMOTE_CACHE_TOKEN=TOKEN, TANDOOR_REMOTE_CACHE_WRITE="1")
         root = m.copy(source, "root")
-        config = root / "app/kiln.xdl"
-        config.write_text(config.read_text().replace('versionName "1"', 'versionName "1"\n  buildConfig [T: { env "KILN_REMOTE_CACHE_TOKEN", otherwise "none" }]'))
+        config = root / "app/tandoor.xdl"
+        config.write_text(config.read_text().replace('versionName "1"', 'versionName "1"\n  buildConfig [T: { env "TANDOOR_REMOTE_CACHE_TOKEN", otherwise "none" }]'))
         try:
             report = m.run(root, "build", "--locked")
             assert len(s.data) and {a for _, _, a in s.seen} == {f"Bearer {TOKEN}"}, report
-            text = (root / ".kiln/debug/app/generated/java/sample/app/BuildConfig.java").read_text()
+            text = (root / ".tandoor/debug/app/generated/java/sample/app/BuildConfig.java").read_text()
             assert '"none"' in text, text
-            pid = (root / ".kiln/debug/worker.pid").read_text()
+            pid = (root / ".tandoor/debug/worker.pid").read_text()
             shown = subprocess.run(["ps", "eww", "-p", pid], text=True, capture_output=True).stdout
-            assert "kiln.Worker" in shown and "hunter2" not in shown
+            assert "tandoor.Worker" in shown and "hunter2" not in shown
         finally:
-            subprocess.run([kiln_bin(), "stop"], cwd=root, env=kiln_env(m.env), check=True)
+            subprocess.run([tandoor_bin(), "stop"], cwd=root, env=tandoor_env(m.env), check=True)
         assert ZipFile(report["apk"]).read("assets/config") == b"one"
 
 
 if __name__ == "__main__":
-    for name in [n for n in os.environ if n.startswith("KILN_") and n != "KILN_STORE"]:
+    for name in [n for n in os.environ if n.startswith("TANDOOR_") and n != "TANDOOR_STORE"]:
         del os.environ[name]
     os.environ["CI"] = "1"
     # Several builds run side by side.
-    os.environ.update(KILN_THREADS="4", KILN_HEAP="1g")
+    os.environ.update(TANDOOR_THREADS="4", TANDOOR_HEAP="1g")
     checks = [check_remote, check_edits, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets, check_seeds]
     # Names on the command line choose some of them.
     checks = [c for c in checks if not sys.argv[1:] or c.__name__.removeprefix("check_") in sys.argv[1:]]
@@ -519,14 +519,14 @@ if __name__ == "__main__":
         source.mkdir()
         project(source)
         # Converts the libraries once and writes the lock. The stores of the checks begin with that, never with actions.
-        downloads = Path(os.environ.pop("KILN_STORE", Path.home() / ".cache/kiln")) / "files"
+        downloads = Path(os.environ.pop("TANDOOR_STORE", Path.home() / ".cache/tandoor")) / "files"
         base = Machine(work / "base", None)
         if downloads.is_dir():
             (base.store / "files").symlink_to(downloads.resolve(), target_is_directory=True)
-        base.build(source, "--once", KILN_CACHE="off")
-        base.library(source, KILN_CACHE="off")
+        base.build(source, "--once", TANDOOR_CACHE="off")
+        base.library(source, TANDOOR_CACHE="off")
         assert not (base.store / "actions").exists()
-        shutil.rmtree(source / ".kiln")
+        shutil.rmtree(source / ".tandoor")
         with ThreadPoolExecutor(3) as pool:
             running = {pool.submit(c, work, base.store, source): c.__name__ for c in checks}
             for done in as_completed(running):

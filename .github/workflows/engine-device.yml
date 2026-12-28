@@ -32,30 +32,30 @@ jobs:
     env:
       API_LEVEL: ${{ matrix.api }}
       SYSTEM_IMAGE: 'system-images;android-${{ matrix.api }};google_apis;x86_64'
-      KILN_HEAP: 2g
-      KILN_THREADS: '2'
+      TANDOOR_HEAP: 2g
+      TANDOOR_THREADS: '2'
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 21 }
-      - name: Build Kiln
+      - name: Build Tandoor
         run: |
-          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
       # Only the public example dependencies and dex conversions use this cache. Pull requests never save it.
       - uses: actions/cache/restore@v5
         id: store
         with:
           path: &device-store |
-            ${{ runner.temp }}/kiln-store/files
-            ${{ runner.temp }}/kiln-store/dex
-            ${{ runner.temp }}/kiln-store/synthetics
-            ${{ runner.temp }}/kiln-store/resources
-          key: kiln-device-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ hashFiles('engine/example/kiln.lock', 'engine/worker/src/**', 'engine/Cargo.lock') }}
+            ${{ runner.temp }}/tandoor-store/files
+            ${{ runner.temp }}/tandoor-store/dex
+            ${{ runner.temp }}/tandoor-store/synthetics
+            ${{ runner.temp }}/tandoor-store/resources
+          key: tandoor-device-store-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ hashFiles('engine/example/tandoor.lock', 'engine/worker/src/**', 'engine/Cargo.lock') }}
       - name: Run AndroidJUnitRunner and check Android Test Orchestrator isolation
         env:
-          KILN_STORE: ${{ runner.temp }}/kiln-store
+          TANDOOR_STORE: ${{ runner.temp }}/tandoor-store
           GRADLE_USER_HOME: ${{ runner.temp }}/empty-gradle
           SUITE: ${{ inputs.suite || 'all' }}
         run: |
@@ -64,7 +64,7 @@ jobs:
             if [[ "$SUITE" != core ]]; then
               python3 -u engine/tests/device_orchestrator.py "$@"
             fi
-          ' device-tests --expect-avd kiln --expect-api "$API_LEVEL"
+          ' device-tests --expect-avd tandoor --expect-api "$API_LEVEL"
       - uses: actions/cache/save@v5
         if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.api == 36 && steps.store.outputs.cache-hit != 'true'
         with:

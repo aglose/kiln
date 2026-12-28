@@ -16,7 +16,7 @@ from threading import Event
 import time
 from zipfile import ZipFile
 
-from duckduckgo_build import REVISION, kiln, prepare
+from duckduckgo_build import REVISION, tandoor, prepare
 
 VARIANT = "playDebug"
 EDITS = {
@@ -47,7 +47,7 @@ def edited(root, module):
 
 
 def tree_rss(pid, rows):
-    """Sum KiB for this Kiln server and descendants, independent of ps ordering."""
+    """Sum KiB for this Tandoor server and descendants, independent of ps ordering."""
     children = {}
     rss = {}
     for row in rows.splitlines():
@@ -75,16 +75,16 @@ def peak_rss(pid, done):
 @contextmanager
 def server(root, out):
     # Own the long-lived process so measurements include its compiler JVM, even
-    # between builds. The "kiln build" client alone has almost no resident heap.
+    # between builds. The "tandoor build" client alone has almost no resident heap.
     with tempfile.TemporaryDirectory(dir="/tmp") as runtime:
-        env = dict(os.environ, XDG_RUNTIME_DIR=runtime, KILN_OUT=str(out))
+        env = dict(os.environ, XDG_RUNTIME_DIR=runtime, TANDOOR_OUT=str(out))
         env.pop("CI", None)
-        with subprocess.Popen(["kiln", "serve"], cwd=root, env=env) as proc:
+        with subprocess.Popen(["tandoor", "serve"], cwd=root, env=env) as proc:
             try:
                 deadline = time.monotonic() + 10
-                while not any((Path(runtime) / "kiln").glob("*.sock")):
+                while not any((Path(runtime) / "tandoor").glob("*.sock")):
                     if proc.poll() is not None or time.monotonic() > deadline:
-                        raise RuntimeError("Kiln profiling server did not start")
+                        raise RuntimeError("Tandoor profiling server did not start")
                     time.sleep(0.01)
                 yield proc, env
             finally:
@@ -174,14 +174,14 @@ def measure(root, session, label, *, offline=True, variant=VARIANT, targets=()):
         start = time.monotonic()
         try:
             flags = ["--locked"] + (["--offline"] if offline else [])
-            data = kiln(root, variant, "build", *targets, *flags, env=env)
+            data = tandoor(root, variant, "build", *targets, *flags, env=env)
         finally:
             elapsed = time.monotonic() - start
             done.set()
     if proc.poll() is not None or not data["signed"]:
         raise RuntimeError(f"{label} lost its warm server or returned an unsigned APK")
     apk = root / data["apk"]
-    if not apk.resolve().is_relative_to(Path(env["KILN_OUT"]).resolve()):
+    if not apk.resolve().is_relative_to(Path(env["TANDOOR_OUT"]).resolve()):
         raise RuntimeError(f"{label} built outside the expected output directory")
     steps = {s["step"]: {"seconds": s["seconds"], "restored": s["why"].startswith("restored previous "),
                          "delegation_fallback": "full compilation for generated Kotlin delegation" in s["why"]}
@@ -196,7 +196,7 @@ def measure(root, session, label, *, offline=True, variant=VARIANT, targets=()):
 
 
 def profile(root, modules):
-    lock = (root / "kiln.lock").read_bytes()
+    lock = (root / "tandoor.lock").read_bytes()
     samples = []
     expected = {}
     with tempfile.TemporaryDirectory(dir=root.parent) as out, server(root, out) as warm:
@@ -231,8 +231,8 @@ def profile(root, modules):
             if f":{module} kotlin" not in reference["compilers"]:
                 raise AssertionError(f"Clean build skipped {module}: {reference['_steps'][:30]!r}")
             samples.append(reference)
-    if (root / "kiln.lock").read_bytes() != lock:
-        raise AssertionError("Profiling changed kiln.lock")
+    if (root / "tandoor.lock").read_bytes() != lock:
+        raise AssertionError("Profiling changed tandoor.lock")
     return [{k: v for k, v in row.items() if not k.startswith("_")} for row in samples]
 
 
@@ -260,13 +260,13 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as workspace:
         root = Path(workspace).resolve() / "project"
-        os.environ["KILN_OUT"] = str(root / ".kiln")
+        os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
         prepare(args.source.resolve(), root, VARIANT)
         samples = profile(root, args.modules)
         report = dict(revision=REVISION, variant=VARIANT, machine=platform.machine(),
                       system=platform.system(), cpu_count=os.cpu_count(),
-                      kiln_sha256=sha256(Path(shutil.which("kiln"))),
-                      threads=os.getenv("KILN_THREADS"), heap=os.getenv("KILN_HEAP"),
+                      tandoor_sha256=sha256(Path(shutil.which("tandoor"))),
+                      threads=os.getenv("TANDOOR_THREADS"), heap=os.getenv("TANDOOR_HEAP"),
                       samples=samples)
         args.report.write_text(json.dumps(report, indent=2) + "\n")
         if path := os.getenv("GITHUB_STEP_SUMMARY"):

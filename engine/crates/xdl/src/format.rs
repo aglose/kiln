@@ -1,7 +1,7 @@
 //! The one way to lay out a file: XDL's canonical form (`docs/specs/canonical-format.md` of the reference).
 //!
 //! Two spaces, 100 columns. A block keeps the form it has: on one line, or one property per line. A list or a map is
-//! on one line when it fits and has no comma at its end. Kiln decides two points for itself: properties on one line
+//! on one line when it fits and has no comma at its end. Tandoor decides two points for itself: properties on one line
 //! are separated by commas, since XDL's editor grammar wants them, and a comment at the end of a line stays there, so
 //! that it does not end up at the next item.
 

@@ -9,18 +9,18 @@ resource accessors. It does not time builds, link an iOS app or run a simulator.
 Use JDK 21, Xcode, Android SDK platform 37.2 and Kotlin/Native 2.5.0.
 Set `JAVA_HOME` and `ANDROID_HOME`. Install the stock Native compiler in
 `~/.konan/kotlin-native-prebuilt-macos-aarch64-2.5.0` or set
-`KILN_KONAN_HOME` to its root. The compiler distribution must include
+`TANDOOR_KONAN_HOME` to its root. The compiler distribution must include
 `bin/klib`. Reuse the clone from the [shared library comparison](KOTLINCONF.md).
 
 ```sh
-cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
 python3 -u engine/tests/kotlinconf_ui.py /tmp/kotlinconf-app \
-  --kiln engine/target/release/kiln --out /tmp/kotlinconf-ui.json
+  --tandoor engine/target/release/tandoor --out /tmp/kotlinconf-ui.json
 ```
 
 The runner extracts the pinned revision with `git archive`. Gradle uses
 the original project and wrapper in a temporary directory. A separate
-Kiln project uses the same source tree and version catalog, plus a
+Tandoor project uses the same source tree and version catalog, plus a
 handwritten declaration for the selected targets. It preserves
 `nonAndroidMain`, the public `UiRes` package, and the Kotlin module name
 that determines the names of Compose methods. Neither generated code nor
@@ -30,12 +30,12 @@ The first build may download dependencies. Use `--offline` to require
 cached dependencies from the start. Both tools run offline after setup.
 The JVM probe loads the two pinned, checksum-verified runtime JARs from
 Gradle's local cache. The comparison disables Gradle's build cache and
-Kiln's shared action cache.
+Tandoor's shared action cache.
 
 ## What must agree
 
-- Each Gradle and Kiln JVM JAR and Android AAR contains the same 118
-  resource files, byte for byte. Kiln stages those same files beside the
+- Each Gradle and Tandoor JVM JAR and Android AAR contains the same 118
+  resource files, byte for byte. Tandoor stages those same files beside the
   iOS simulator KLIB for a consumer to copy into its app bundle.
 - A Java probe calls all five JVM resource collectors and compares 176
   entries including the language and theme qualifiers, paths, offsets
@@ -50,9 +50,9 @@ Kiln's shared action cache.
 
 The runner lengthens the German translation of `lightning_talk`, checks
 that only the German values file changed in the resource payload, and
-rechecks every product. A clean offline Kiln build of the edit must
+rechecks every product. A clean offline Tandoor build of the edit must
 reproduce its incremental JAR, AAR and KLIB byte for byte. Restoring the
-source must restore the initial Kiln checksums. The optional JSON report
+source must restore the initial Tandoor checksums. The optional JSON report
 records the product and comparison digests for each phase.
 
 ## Local result
@@ -64,6 +64,6 @@ All 127 other classes on each managed target matched byte for byte.
 The [manual macOS workflow](../.github/workflows/engine-kmp-profile.yml)
 stores the comparison report alongside the shared library timings.
 
-See [the application comparison](KOTLINCONF.md#build-the-application-with-kiln)
+See [the application comparison](KOTLINCONF.md#build-the-application-with-tandoor)
 for the shared module, desktop JAR, APK and iOS Simulator framework.
 JS and Wasm remain outside this comparison.

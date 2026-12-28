@@ -13,8 +13,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from kilnlib import home as H
-from kilnlib import run as R
+from tandoorlib import home as H
+from tandoorlib import run as R
 
 
 def _write(path, content):
@@ -38,12 +38,12 @@ def _init_repo(repo):
 
 class BlankScriptProbeTests(unittest.TestCase):
     def test_empty_blank_list_skips_git_and_fs(self):
-        with tempfile.TemporaryDirectory(prefix="kiln-blank-") as td:
+        with tempfile.TemporaryDirectory(prefix="tandoor-blank-") as td:
             with mock.patch.object(R, "git", side_effect=AssertionError("git should not be called")):
                 self.assertEqual(R._filled_blank_scripts(Path(td), []), [])
 
     def test_equivalence_for_filled_deleted_unindexed_and_ignored_scripts(self):
-        with tempfile.TemporaryDirectory(prefix="kiln-blank-") as td:
+        with tempfile.TemporaryDirectory(prefix="tandoor-blank-") as td:
             repo = Path(td)
             _init_repo(repo)
             _write(repo / "settings.gradle.kts", 'rootProject.name = "app"\n')
@@ -75,7 +75,7 @@ class BlankScriptProbeTests(unittest.TestCase):
             self.assertEqual(actual, ["b/build.gradle", "c/build.gradle.kts", "d/build.gradle"])
 
     def test_subdirectory_gradle_root_and_invalid_entries(self):
-        with tempfile.TemporaryDirectory(prefix="kiln-blank-sub-") as td:
+        with tempfile.TemporaryDirectory(prefix="tandoor-blank-sub-") as td:
             top = Path(td)
             _init_repo(top)
             root = top / "android"
@@ -96,7 +96,7 @@ class BlankScriptProbeTests(unittest.TestCase):
 
 class HomePartsProbeTests(unittest.TestCase):
     def test_exact_equivalence_including_case_sensitivity_and_symlinks(self):
-        with tempfile.TemporaryDirectory(prefix="kiln-needs-") as td:
+        with tempfile.TemporaryDirectory(prefix="tandoor-needs-") as td:
             home = Path(td) / "home"
             mods = home / "caches/modules-2/files-2.1"
             (mods / "com.Example" / "LibA" / "1.0.0").mkdir(parents=True)
@@ -142,7 +142,7 @@ class HomePartsProbeTests(unittest.TestCase):
             self.assertNotIn("m/com.Example/SymMod/3.0.0", actual)
 
     def test_skips_unrelated_groups_and_gradle_versions(self):
-        with tempfile.TemporaryDirectory(prefix="kiln-skip-scan-") as td:
+        with tempfile.TemporaryDirectory(prefix="tandoor-skip-scan-") as td:
             home = Path(td) / "home"
             (home / "caches/modules-2/files-2.1/com.used/mod1/1.0").mkdir(parents=True)
             (home / "caches/modules-2/files-2.1/com.used/unused-mod/1.0").mkdir(parents=True)
@@ -171,7 +171,7 @@ class HomePartsProbeTests(unittest.TestCase):
             self.assertFalse(any("8.10.0" in p for p in scanned), scanned)
 
     def test_restore_uses_eligibility_probes_end_to_end(self):
-        with tempfile.TemporaryDirectory(prefix="kiln-restore-e2e-") as td:
+        with tempfile.TemporaryDirectory(prefix="tandoor-restore-e2e-") as td:
             td = Path(td)
             repo = td / "repo"
             repo.mkdir()
@@ -191,7 +191,7 @@ class HomePartsProbeTests(unittest.TestCase):
             # Build a minimal valid setup.tar + meta.json
             stage = td / "stage"
             _write(stage / ".gradle/configuration-cache/entry/entry.bin", b"cc")
-            _write(stage / f".gradle/kiln/{job}/graph.json", "{}")
+            _write(stage / f".gradle/tandoor/{job}/graph.json", "{}")
             src = store / job
             src.mkdir(parents=True)
             tar_path = src / "setup.tar"
@@ -239,7 +239,7 @@ class HomePartsProbeTests(unittest.TestCase):
 
 class HomePutTests(unittest.TestCase):
     def test_merge_keep_replace_symlinks_and_readonly_dirs(self):
-        with tempfile.TemporaryDirectory(prefix="kiln-put-") as td:
+        with tempfile.TemporaryDirectory(prefix="tandoor-put-") as td:
             td = Path(td)
             src = td / "src"
             dst = td / "dst"

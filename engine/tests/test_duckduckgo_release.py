@@ -79,7 +79,7 @@ class Resources(unittest.TestCase):
 
     def compare(self, table=None, tree=None, entry="res/a"):
         with TemporaryDirectory() as directory:
-            files = [Path(directory) / name for name in ("gradle.apk", "kiln.apk")]
+            files = [Path(directory) / name for name in ("gradle.apk", "tandoor.apk")]
             for path in files:
                 with ZipFile(path, "w") as apk:
                     for name in ("AndroidManifest.xml", "res/a", "res/b.xml"):
@@ -132,7 +132,7 @@ class Metadata(unittest.TestCase):
     def test_agp_directory_numbers_are_not_api_levels(self):
         with TemporaryDirectory() as directory:
             base = Path(directory)
-            reference, apk = base / "gradle/app.apk", base / "kiln/app.apk"
+            reference, apk = base / "gradle/app.apk", base / "tandoor/app.apk"
             reference.parent.mkdir()
             output = reference.parent / "output-metadata.json"
             output.write_text("{}")
@@ -164,10 +164,10 @@ class DexAndProfiles(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         sdk = Path(os.environ.get("ANDROID_HOME", ""))
-        tools = sdk / "cmdline-tools" / os.getenv("KILN_CMDLINE_TOOLS", "latest")
+        tools = sdk / "cmdline-tools" / os.getenv("TANDOOR_CMDLINE_TOOLS", "latest")
         cls.d8 = sdk / "build-tools/36.0.0/d8"
         cls.profgen = tools / "bin/profgen"
-        if "KILN_CMDLINE_TOOLS" not in os.environ and (
+        if "TANDOOR_CMDLINE_TOOLS" not in os.environ and (
                 not cls.d8.exists() or not cls.profgen.exists()
                 or "Pkg.Revision=24.0" not in (tools / "source.properties").read_text()):
             raise unittest.SkipTest("Requires SDK command-line tools 24.0 and build tools 36.0.0")

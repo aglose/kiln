@@ -1,5 +1,5 @@
 [package]
-name = "kiln-resolve"
+name = "tandoor-resolve"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

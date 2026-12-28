@@ -1,6 +1,6 @@
 # Passing javac options to kapt
 
-Kiln applies these options while javac processes Java sources and Kotlin stubs for main and unit tests. Changing an option reruns kapt. Ordinary Java compilation keeps its own settings.
+Tandoor applies these options while javac processes Java sources and Kotlin stubs for main and unit tests. Changing an option reruns kapt. Ordinary Java compilation keeps its own settings.
 
 ```kotlin
 kapt {
@@ -11,7 +11,7 @@ kapt {
 }
 ```
 
-In `kiln.xdl`, use an empty string for a flag.
+In `tandoor.xdl`, use an empty string for a flag.
 
 ```xdl
 kotlin {
@@ -26,6 +26,6 @@ kotlin {
 - Flags include `-parameters`, `-Werror`, `-nowarn`, `-deprecation`, `-implicit:none`, `-Xdiags:compact` and `-Xdiags:verbose`.
 - Use `-Xlint` alone or with one of `:all`, `:none`, `:processing`, `:-processing`, `:deprecation` or `:unchecked`.
 
-Use `arguments [name: "value"]` for processor arguments. Import checks both tasks against these settings and the Java source level. Other options, task-specific overrides and compile-classpath discovery block import. Declare processors in `kapt` and `kaptTest` so Kiln can lock their paths.
+Use `arguments [name: "value"]` for processor arguments. Import checks both tasks against these settings and the Java source level. Other options, task-specific overrides and compile-classpath discovery block import. Declare processors in `kapt` and `kaptTest` so Tandoor can lock their paths.
 
-With `dataBinding {}` and `kotlin { kapt {} }`, Kiln adds the binding compiler to kapt and supplies Android's processor arguments. Kotlin can declare binding adapters and bindable properties and use the generated `BR` class.
+With `dataBinding {}` and `kotlin { kapt {} }`, Tandoor adds the binding compiler to kapt and supplies Android's processor arguments. Kotlin can declare binding adapters and bindable properties and use the generated `BR` class.

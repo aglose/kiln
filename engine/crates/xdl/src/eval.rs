@@ -107,7 +107,7 @@ impl<'a> Rules<'a> {
     }
 
     /// Reads and checks the rules in the root block of `doc`.
-    pub fn read(s: &'a Schema, doc: &'a Document, kiln: bool, out: &mut Vec<Diag>) -> Rules<'a> {
+    pub fn read(s: &'a Schema, doc: &'a Document, tandoor: bool, out: &mut Vec<Diag>) -> Rules<'a> {
         let mut rules = Rules { doc: Some(doc), ..Rules::none(s) };
         let Some(block) = doc.blocks.first() else { return rules };
         let Some(root) = s.root(&block.head_text()) else { return rules };
@@ -148,7 +148,7 @@ impl<'a> Rules<'a> {
         }
         rules.by_scope.iter_mut().for_each(|r| r.sort());
 
-        let mut check = Check { s, rules: &rules, doc, out, mode: Mode::Default, kiln };
+        let mut check = Check { s, rules: &rules, doc, out, mode: Mode::Default, tandoor };
         for d in &rules.defaults {
             match &d.target {
                 Target::One(t) => check.block(&Scoped::of(s, *t), d.block),
@@ -172,7 +172,7 @@ impl<'a> Rules<'a> {
         }
         for h in &b.head {
             if h.text.contains('.') {
-                out.push(doc.error(h.span.start, format!("'{}': names with a package are outside Kiln's subset", h.text), "write the name alone"));
+                out.push(doc.error(h.span.start, format!("'{}': names with a package are outside Tandoor's subset", h.text), "write the name alone"));
                 return None;
             }
             if let Some(i) = self.preset(&h.text) {
@@ -353,7 +353,7 @@ impl<'a> Rules<'a> {
         self.presets.iter().find(|p| p.block.span == block.span)?.target.map(|t| Scoped::of(s, t))
     }
 
-    /// Who wrote it, for people: `kiln.xdl's default for Android`.
+    /// Who wrote it, for people: `tandoor.xdl's default for Android`.
     pub fn who(&self, s: &Schema, by: By) -> String {
         match by {
             By::Schema => "schema".into(),
@@ -377,7 +377,7 @@ fn heads(s: &Schema, name: &str) -> Vec<Id> {
     (0..s.scopes.len()).filter(|&i| *s.scopes[i].name == *name || *s.scopes[i].block == *name).collect()
 }
 
-/// A value as Kiln writes it on one line.
+/// A value as Tandoor writes it on one line.
 pub fn literal(v: &Value) -> String {
     match &v.kind {
         Kind::Bool(b) => b.to_string(),
@@ -459,12 +459,12 @@ struct Check<'a, 'b> {
     doc: &'b Document,
     out: &'b mut Vec<Diag>,
     mode: Mode,
-    /// Kiln's own demands on top of XDL's.
-    kiln: bool,
+    /// Tandoor's own demands on top of XDL's.
+    tandoor: bool,
 }
 
 /// Judges a module's file. Gives the root and the preset it starts from, or none when even that is unclear.
-pub fn check<'a>(s: &'a Schema, rules: &Rules<'a>, doc: &Document, kiln: bool, out: &mut Vec<Diag>) -> Option<(Id, Option<usize>)> {
+pub fn check<'a>(s: &'a Schema, rules: &Rules<'a>, doc: &Document, tandoor: bool, out: &mut Vec<Diag>) -> Option<(Id, Option<usize>)> {
     let Some(block) = doc.blocks.first() else {
         let mut roots: Vec<_> = s.roots().map(|r| format!("`{} {{ }}`", r.block)).collect();
         roots.truncate(4);
@@ -475,11 +475,11 @@ pub fn check<'a>(s: &'a Schema, rules: &Rules<'a>, doc: &Document, kiln: bool, o
         let m = format!("multiple top-level bodies are not yet supported; found '{}' and '{}'", block.head_text(), more.head_text());
         out.push(doc.error(more.span.start, m, "a file describes one module"));
     }
-    check_block(s, rules, doc, block, kiln, out)
+    check_block(s, rules, doc, block, tandoor, out)
 }
 
 /// Judges one top-level block of `doc` against `s` and `rules`.
-pub fn check_block<'a>(s: &'a Schema, rules: &Rules<'a>, doc: &Document, block: &Block, kiln: bool, out: &mut Vec<Diag>) -> Option<(Id, Option<usize>)> {
+pub fn check_block<'a>(s: &'a Schema, rules: &Rules<'a>, doc: &Document, block: &Block, tandoor: bool, out: &mut Vec<Diag>) -> Option<(Id, Option<usize>)> {
     let head = block.head_text();
     let preset = rules.preset(&head);
     let root = match (s.root(&head), preset) {
@@ -499,12 +499,12 @@ pub fn check_block<'a>(s: &'a Schema, rules: &Rules<'a>, doc: &Document, block: 
                 Some(i) if s.scopes[i].kind == ScopeKind::Root => format!("; did you mean '{}'?", s.scopes[i].block),
                 _ => mean(&head, names),
             };
-            let what = if kiln { "is not a kind of module or a preset" } else { "is not a valid root" };
+            let what = if tandoor { "is not a kind of module or a preset" } else { "is not a valid root" };
             out.push(doc.error(block.span.start, format!("'{head}' {what}{hint}"), ""));
             return None;
         }
     };
-    Check { s, rules, doc, out, mode: Mode::File, kiln }.block(&Scoped::of(s, root), block);
+    Check { s, rules, doc, out, mode: Mode::File, tandoor }.block(&Scoped::of(s, root), block);
     Some((root, preset))
 }
 
@@ -610,7 +610,7 @@ impl<'a> Check<'a, '_> {
             let x = &s.scopes[e];
             let lead = if self.mode == Mode::File { format!("unknown property '{name}'; ") } else { String::new() };
             let roots: Vec<_> = s.roots().filter(|r| r.exts.iter().any(|&e| *s.scopes[e].block == *name)).map(|r| format!("'{}'", r.block)).collect();
-            let hint = if self.kiln && !roots.is_empty() { format!("'{name}' is for {}", roots.join(", ")) } else { String::new() };
+            let hint = if self.tandoor && !roots.is_empty() { format!("'{name}' is for {}", roots.join(", ")) } else { String::new() };
             return self.error(at, format!("{lead}extension '{}' {}", x.name, self.why_not(scope, e)), hint);
         }
         let presets = self.rules.presets.iter().filter(|p| p.target.is_some_and(|t| scope.exts.contains(&t))).map(|p| p.name);
@@ -621,7 +621,7 @@ impl<'a> Check<'a, '_> {
             (_, k) => format!("property '{name}' is not declared on {} '{}'{near}", k.name(), scope.block),
         };
         // The same name in a neighbour, for example Module's in a block about Android.
-        let hint = if self.kiln && near.is_empty() && matches!(scope.kind, ScopeKind::Trait | ScopeKind::Root) {
+        let hint = if self.tandoor && near.is_empty() && matches!(scope.kind, ScopeKind::Trait | ScopeKind::Root) {
             let of = |k: ScopeKind| -> Vec<String> { s.scopes.iter().filter(|x| x.kind == k && *x.block != *scope.block && x.props.iter().any(|p| *p.name == *name)).map(|x| format!("'{}'", x.block)).collect() };
             let mut l = of(ScopeKind::Trait); if l.is_empty() { l = of(ScopeKind::Root); }
             if l.is_empty() { String::new() } else { format!("'{name}' belongs in {}", l.join(" or ")) }
@@ -735,7 +735,7 @@ impl<'a> Check<'a, '_> {
             },
             Ty::List(e) => match &v.kind {
                 Kind::List(l) => {
-                    if self.kiln && self.mode != Mode::File && matches!(self.s.ty_name(e).as_str(), "Dependency" | "TestDependency") {
+                    if self.tandoor && self.mode != Mode::File && matches!(self.s.ty_name(e).as_str(), "Dependency" | "TestDependency") {
                         let m = "a plain list of dependencies in defaults or presets would replace the list of a lower rule and be replaced by a higher one";
                         self.error(v.span.start, m, "write `{ append [...] }`, which adds to them");
                     }
@@ -746,7 +746,7 @@ impl<'a> Check<'a, '_> {
             },
             Ty::Map(k, e) => match &v.kind {
                 Kind::Map(m) => {
-                    if self.kiln && self.mode != Mode::File && matches!(**e, Ty::Scope(_)) {
+                    if self.tandoor && self.mode != Mode::File && matches!(**e, Ty::Scope(_)) {
                         let m = "a plain map of blocks in defaults or presets would replace the map of a lower rule and be replaced by a higher one";
                         self.error(v.span.start, m, "write `{ put [...] }`, which adds to it");
                     }
@@ -824,7 +824,7 @@ impl<'a> Check<'a, '_> {
             let (op, at) = (&*p.name.text, p.name.span.start);
             if !known.contains(&op) {
                 let (hint, note) = match op {
-                    "restrict" | "sort" => (String::new(), format!("'{op}' is outside Kiln's subset")),
+                    "restrict" | "sort" => (String::new(), format!("'{op}' is outside Tandoor's subset")),
                     "append" | "prepend" if !list => ("; did you mean 'put'?".into(), String::new()),
                     "put" if list => ("; did you mean one of 'append', 'prepend'?".into(), String::new()),
                     _ => (mean(op, known), String::new()),

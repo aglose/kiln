@@ -3,9 +3,9 @@
 
 mod common;
 use common::Dir;
-use kiln_android::zip::Archive;
-use kiln_android::rclass::{app_jar, compile_jar, package_classes};
-use kiln_android::symbols::{Table, Type};
+use tandoor_android::zip::Archive;
+use tandoor_android::rclass::{app_jar, compile_jar, package_classes};
+use tandoor_android::symbols::{Table, Type};
 
 fn table() -> Table {
     let mut t = Table::default();

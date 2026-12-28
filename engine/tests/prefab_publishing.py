@@ -1,8 +1,8 @@
 """C++ libraries that a module publishes in its AAR (`prefabPublishing`), and what uses them: CMake and ndk-build, in other projects and in this one.
 
 After every edit the AAR and the APK must equal, byte for byte, those of a clean build of the same sources.
-Needs `kiln` on the PATH, ANDROID_HOME, an NDK and CMake in it. Without those two it says so and does nothing.
-With --gradle it also imports a project from Gradle, compares the packages with those of Android's plugin, and lets that use one of Kiln's.
+Needs `tandoor` on the PATH, ANDROID_HOME, an NDK and CMake in it. Without those two it says so and does nothing.
+With --gradle it also imports a project from Gradle, compares the packages with those of Android's plugin, and lets that use one of Tandoor's.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +19,7 @@ import time
 import traceback
 from zipfile import ZipFile
 
-from native_prefab_ndkbuild import ABIS, CMAKE, EXAMPLE, Kiln, Tools, everywhere, find_ndk, names, replace, write
+from native_prefab_ndkbuild import ABIS, CMAKE, EXAMPLE, Tandoor, Tools, everywhere, find_ndk, names, replace, write
 
 EPOCH = 1798205820
 VERSION = "1.2-SNAPSHOT"
@@ -91,7 +91,7 @@ def library_modules(root, tools):
     ndklib_fixed: {},
     ndklib_alone: {},
   ]""")):
-        write(root / f"{name}/kiln.xdl", f"""androidLibrary {{
+        write(root / f"{name}/tandoor.xdl", f"""androidLibrary {{
   namespace "org.example.{name}"
   publishing {{ group "org.example", version "{VERSION}" }}
   nativeCode {{ {tool}, ndk "{tools.ndk.name}", abis [{abis}] }}
@@ -138,7 +138,7 @@ $(call import-module,prefab/ndklib)
 
 def user_modules(root, tools, dependencies):
     abis = ", ".join(f'"{a}"' for a in ABIS)
-    write(root / "app/kiln.xdl", f"""androidApplication {{
+    write(root / "app/tandoor.xdl", f"""androidApplication {{
   namespace "org.example.app"
   applicationId "org.example.app"
   versionCode 1
@@ -149,7 +149,7 @@ def user_modules(root, tools, dependencies):
 }}
 """)
     for name, tool in (("viacmake", 'cmake "src/main/cpp/CMakeLists.txt", arguments ["-DANDROID_STL=c++_shared"]'), ("viandk", 'ndkBuild "src/main/jni/Android.mk"')):
-        write(root / f"{name}/kiln.xdl", f"""androidLibrary {{
+        write(root / f"{name}/tandoor.xdl", f"""androidLibrary {{
   namespace "org.example.{name}"
   prefab {{}}
   nativeCode {{ {tool}, ndk "{tools.ndk.name}", abis [{abis}] }}
@@ -160,7 +160,7 @@ def user_modules(root, tools, dependencies):
 
 def project(root, name, repositories=""):
     shutil.copytree(EXAMPLE / "gradle", root / "gradle")
-    write(root / "kiln.xdl", f"""project {{
+    write(root / "tandoor.xdl", f"""project {{
   name "{name}"
   defaultVariant "debug"
   repositories [{repositories}:google, :mavenCentral]
@@ -172,7 +172,7 @@ def project(root, name, repositories=""):
 
 def run(root, tools, *args, ok=True, **env):
     env = dict(os.environ, ANDROID_HOME=str(tools.sdk), SOURCE_DATE_EPOCH=str(EPOCH), **env)
-    r = subprocess.run(["kiln", *args, "--once", "--json"] if args[0] != "lock" else ["kiln", *args], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    r = subprocess.run(["tandoor", *args, "--once", "--json"] if args[0] != "lock" else ["tandoor", *args], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert (r.returncode == 0) == ok, f"{args}: {r.returncode}\n{r.stdout[-6000:]}\n{r.stderr[-6000:]}"
     return r.stdout if args[0] == "lock" else json.loads(r.stdout)
 
@@ -196,7 +196,7 @@ class Library:
             out[m] = Path(report["file"]).read_bytes()
             assert re.fullmatch(rf"1\.2-\d{{8}}\.\d{{6}}-{self.count}", report["snapshot"]), report
             self.steps = [s["step"] for s in report["steps"]]
-        kept, aside = self.root / ".kiln", self.root / ".kiln-kept"
+        kept, aside = self.root / ".tandoor", self.root / ".tandoor-kept"
         kept.rename(aside)
         try:
             report = run(self.root, self.tools, "build")
@@ -245,22 +245,22 @@ def check_published(tools, root):
     project(use, "use", f'{{ url "{(root / "repo").as_uri()}" }}, ')
     user_sources(use)
     user_modules(use, tools, f'"org.example:mylib:{VERSION}", "org.example:ndklib:{VERSION}"')
-    kiln = Kiln(use, tools)
+    tandoor = Tandoor(use, tools)
 
     def used(what, *texts):
         run(use, tools, "lock")
-        kiln.build()
-        libraries = kiln.libraries()
+        tandoor.build()
+        libraries = tandoor.libraries()
         assert set(libraries) == names("viacmake", "viandk", "mylib", "other", "ndklib", "c++_shared"), sorted(libraries)
         for library_name, text in texts:
             assert everywhere(libraries, library_name, text), (what, library_name, text)
-        kiln.same_as_clean(what)
-        return kiln.data
+        tandoor.same_as_clean(what)
+        return tandoor.data
 
     first = used("first", ("mylib", "mylib-1"), ("viacmake", "viacmake-1 header-1"), ("viandk", "viandk-1 header-1"), ("viandk", "fixed-1"), ("ndklib", "ndklib-1"))
     for abi in ABIS:
         for name in ("viacmake", "viandk"):
-            assert tools.needed(kiln.libraries()[f"{abi}/lib{name}.so"], root) >= {"libmylib.so", "libother.so", "libndklib.so", "libc++_shared.so"}
+            assert tools.needed(tandoor.libraries()[f"{abi}/lib{name}.so"], root) >= {"libmylib.so", "libother.so", "libndklib.so", "libc++_shared.so"}
     cpp = lib / "mylib/src/main/cpp"
     # Code of a shared and of the static libraries, with a time from before the last build.
     for file, old, new in ((cpp / "mylib.cpp", "mylib-1", "mylib-2"), (cpp / "fixed.cpp", "fixed-1", "fixed-2"), (lib / "ndklib/src/main/jni/fixed.cpp", "ndklib-1", "ndklib-2")):
@@ -268,8 +268,8 @@ def check_published(tools, root):
         os.utime(file, (1_000_000_000, 1_000_000_000))
     library.publish("C++")
     # The lock still has the old ones.
-    kiln.build()
-    assert kiln.data == first and not kiln.steps, kiln.steps
+    tandoor.build()
+    assert tandoor.data == first and not tandoor.steps, tandoor.steps
     used("C++", ("mylib", "mylib-2"), ("viacmake", "fixed-2"), ("viandk", "fixed-2"), ("ndklib", "ndklib-2"))
     replace(cpp / "include/mylib/mylib.h", "header-1", "header-2")
     replace(cpp / "head/mylib/number.h", "40", "41")
@@ -282,10 +282,10 @@ def check_published(tools, root):
     replace(cpp / "CMakeLists.txt", "OUTPUT_NAME other", "OUTPUT_NAME another")
     replace(cpp / "CMakeLists.txt", "add_library(mylib_head INTERFACE head/mylib/number.h)\n", "")
     (cpp / "head/mylib/number.h").rename(cpp / "fixed/mylib/number.h")
-    replace(lib / "mylib/kiln.xdl", '"libother"', '"libanother"')
-    replace(lib / "mylib/kiln.xdl", '    mylib_head: { headers "src/main/cpp/head", headerOnly true },\n', "")
-    replace(lib / "mylib/kiln.xdl", ', exportLibraries [":mylib_head"]', "")
-    replace(lib / "mylib/kiln.xdl", ', ":mylib_head"]', ', "-latomic"]')
+    replace(lib / "mylib/tandoor.xdl", '"libother"', '"libanother"')
+    replace(lib / "mylib/tandoor.xdl", '    mylib_head: { headers "src/main/cpp/head", headerOnly true },\n', "")
+    replace(lib / "mylib/tandoor.xdl", ', exportLibraries [":mylib_head"]', "")
+    replace(lib / "mylib/tandoor.xdl", ', ":mylib_head"]', ', "-latomic"]')
     after = package(library.publish("settings", ["mylib"])["mylib"])
     assert not [n for n in after if "mylib_head" in n or "libother" in n] and "modules/renamed/libs/android.x86_64/libanother.so" in after, sorted(after)
     assert json.loads(after["modules/mylib/module.json"])["export_libraries"] == ["-llog", "-latomic"]
@@ -293,7 +293,7 @@ def check_published(tools, root):
     report = run(lib, tools, "publish", ":mylib", "--version", "3.4.5.6.7", "--repo", str(root / "repo"))
     assert json.loads(package(Path(report["file"]).read_bytes())["prefab.json"])["version"] == "3.4.5.6"
     # Without the setting nothing of it is left.
-    write(lib / "mylib/kiln.xdl", re.sub(r"  prefabPublishing \[.*?\n  \]\n", "", (lib / "mylib/kiln.xdl").read_text(encoding="utf-8"), flags=re.S))
+    write(lib / "mylib/tandoor.xdl", re.sub(r"  prefabPublishing \[.*?\n  \]\n", "", (lib / "mylib/tandoor.xdl").read_text(encoding="utf-8"), flags=re.S))
     assert not package(library.publish("without", ["mylib"])["mylib"])
 
 
@@ -304,31 +304,31 @@ def check_same_project(tools, root):
     library_modules(root, tools)
     user_sources(root)
     user_modules(root, tools, ":projects.mylib, :projects.ndklib")
-    kiln = Kiln(root, tools)
-    kiln.build()
-    first = kiln.data
-    assert set(kiln.libraries()) == names("viacmake", "viandk", "mylib", "other", "ndklib", "c++_shared"), sorted(kiln.libraries())
-    assert everywhere(kiln.libraries(), "viandk", "viandk-1 header-1") and everywhere(kiln.libraries(), "viacmake", "viacmake-1 header-1")
-    kiln.build()
-    assert not kiln.steps and kiln.data == first, kiln.steps
-    kiln.same_as_clean("nothing changed")
+    tandoor = Tandoor(root, tools)
+    tandoor.build()
+    first = tandoor.data
+    assert set(tandoor.libraries()) == names("viacmake", "viandk", "mylib", "other", "ndklib", "c++_shared"), sorted(tandoor.libraries())
+    assert everywhere(tandoor.libraries(), "viandk", "viandk-1 header-1") and everywhere(tandoor.libraries(), "viacmake", "viacmake-1 header-1")
+    tandoor.build()
+    assert not tandoor.steps and tandoor.data == first, tandoor.steps
+    tandoor.same_as_clean("nothing changed")
     cpp = root / "mylib/src/main/cpp"
     replace(cpp / "fixed.cpp", "fixed-1", "fixed-2")
     os.utime(cpp / "fixed.cpp", (1_000_000_000, 1_000_000_000))
     replace(cpp / "mylib.cpp", "mylib-1", "mylib-2")
-    kiln.build()
-    assert {":mylib native", ":mylib prefab", ":viacmake native", ":viandk native", ":app apk"} == set(kiln.steps), kiln.steps
-    assert everywhere(kiln.libraries(), "viandk", "fixed-2") and everywhere(kiln.libraries(), "viacmake", "fixed-2") and everywhere(kiln.libraries(), "mylib", "mylib-2")
-    kiln.same_as_clean("C++")
+    tandoor.build()
+    assert {":mylib native", ":mylib prefab", ":viacmake native", ":viandk native", ":app apk"} == set(tandoor.steps), tandoor.steps
+    assert everywhere(tandoor.libraries(), "viandk", "fixed-2") and everywhere(tandoor.libraries(), "viacmake", "fixed-2") and everywhere(tandoor.libraries(), "mylib", "mylib-2")
+    tandoor.same_as_clean("C++")
     replace(cpp / "include/mylib/mylib.h", "header-1", "header-2")
-    kiln.build()
-    assert everywhere(kiln.libraries(), "viandk", "viandk-1 header-2") and everywhere(kiln.libraries(), "viacmake", "viacmake-1 header-2")
-    kiln.same_as_clean("a header")
+    tandoor.build()
+    assert everywhere(tandoor.libraries(), "viandk", "viandk-1 header-2") and everywhere(tandoor.libraries(), "viacmake", "viacmake-1 header-2")
+    tandoor.same_as_clean("a header")
     # In front of the one that was used so far. No file that was read has changed.
     write(cpp / "include/ndklib.h", '#pragma once\nextern "C" const char* ndklib_text();\n#undef MYLIB_HEADER\n#define MYLIB_HEADER "header-3"\n')
-    kiln.build()
-    assert everywhere(kiln.libraries(), "viandk", "viandk-1 header-3") and everywhere(kiln.libraries(), "viacmake", "viacmake-1 header-3")
-    kiln.same_as_clean("a header in front of another")
+    tandoor.build()
+    assert everywhere(tandoor.libraries(), "viandk", "viandk-1 header-3") and everywhere(tandoor.libraries(), "viacmake", "viacmake-1 header-3")
+    tandoor.same_as_clean("a header in front of another")
 
 
 def check_refused(tools, root):
@@ -336,13 +336,13 @@ def check_refused(tools, root):
     project(root, "refused")
     library_sources(root)
     library_modules(root, tools)
-    good = (root / "mylib/kiln.xdl").read_text(encoding="utf-8")
+    good = (root / "mylib/tandoor.xdl").read_text(encoding="utf-8")
     lists = root / "mylib/src/main/cpp/CMakeLists.txt"
 
     def fails(word, module="mylib"):
         r = run(root, tools, "build", "--module", f":{module}", ok=False)
         assert word in json.dumps(r, ensure_ascii=False).replace("\\", ""), (word, r)
-        write(root / "mylib/kiln.xdl", good)
+        write(root / "mylib/tandoor.xdl", good)
     for old, new, word in (
         ("mylib_head: {", "gone: {", "did you mean"),
         (", headerOnly true", "", "no target of that name builds a library"),
@@ -353,18 +353,18 @@ def check_refused(tools, root):
         (f'"{VERSION}"', '"next"', "starts with a number"),
         ('"-llog"', '"-l$(HOME)"', "is not allowed here"),
     ):
-        replace(root / "mylib/kiln.xdl", old, new)
+        replace(root / "mylib/tandoor.xdl", old, new)
         fails(word)
     replace(lists, "add_library(renamed SHARED", "add_library(renamed OBJECT")
     fails("OBJECT_LIBRARY")
-    replace(root / "ndklib/kiln.xdl", "ndklib_fixed: {}", "ndklib_gone: {}")
+    replace(root / "ndklib/tandoor.xdl", "ndklib_fixed: {}", "ndklib_gone: {}")
     fails("no target of that name", "ndklib")
-    write(root / "mylib/kiln.xdl", re.sub(r"  nativeCode .*\n", "", good))
+    write(root / "mylib/tandoor.xdl", re.sub(r"  nativeCode .*\n", "", good))
     fails("has no native code")
 
 
 def check_gradle(tools, root, gradle):
-    """The same project in Gradle: the packages and the app must be those of Android's plugin, which then uses a package from Kiln."""
+    """The same project in Gradle: the packages and the app must be those of Android's plugin, which then uses a package from Tandoor."""
     mine = root / "mine"
     library_sources(mine)
     user_sources(mine)
@@ -379,7 +379,7 @@ include {", ".join(f'":{m}"' for m in modules)}
 """)
         write(at / "gradle.properties", "android.useAndroidX=true\norg.gradle.jvmargs=-Xmx2g\n")
         write(at / "build.gradle", 'plugins { id "com.android.application" version "9.3.2" apply false; id "com.android.library" version "9.3.2" apply false }\n')
-        # What comes from a package is in its AAR as well. Kiln knows that these are the same.
+        # What comes from a package is in its AAR as well. Tandoor knows that these are the same.
         picks = ", ".join(f'"**/lib{n}.so"' for n in ("mylib", "other", "ndklib", "c++_shared"))
         write(at / "app/build.gradle", f"""plugins {{ id "com.android.application" }}
 android {{
@@ -438,25 +438,25 @@ dependencies {{ {dependencies} }}
     assemble(mine, ":app:assembleDebug", ":mylib:assembleDebug", ":ndklib:assembleDebug")
 
     def bring(ok=True, *options):
-        r = subprocess.run(["kiln", "import", "--variant", "debug", *options], cwd=mine, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        r = subprocess.run(["tandoor", "import", "--variant", "debug", *options], cwd=mine, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert (r.returncode == 0) == ok, r.stdout
         return r.stdout
     said = bring()
     assert "refab" not in said and "native" not in said and "CMake" not in said, said
-    text = (mine / "mylib/kiln.xdl").read_text(encoding="utf-8")
+    text = (mine / "mylib/tandoor.xdl").read_text(encoding="utf-8")
     assert "prefabPublishing" in text and f'"{VERSION}"' in text, text
-    lock = (mine / "kiln.lock").read_text(encoding="utf-8")
+    lock = (mine / "tandoor.lock").read_text(encoding="utf-8")
     assert "[gaps]" not in lock, lock[lock.index("[gaps]"):][:2000]
     # A value that is not the same any more is named.
-    write(mine / "mylib/kiln.xdl", text.replace("libother", "libanother"))
-    stale = subprocess.run(["kiln", "check", "--model", ".kiln/gradle.json"], cwd=mine, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    write(mine / "mylib/tandoor.xdl", text.replace("libother", "libanother"))
+    stale = subprocess.run(["tandoor", "check", "--model", ".tandoor/gradle.json"], cwd=mine, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     assert stale.returncode != 0 and "prefabPublishing renamed differs in libraryName" in stale.stdout, stale.stdout
-    write(mine / "mylib/kiln.xdl", text)
+    write(mine / "mylib/tandoor.xdl", text)
 
-    # The plugin's own Kotlin is older than what Kiln can start. There is no Kotlin here.
-    main = (mine / "kiln.xdl").read_text(encoding="utf-8")
+    # The plugin's own Kotlin is older than what Tandoor can start. There is no Kotlin here.
+    main = (mine / "tandoor.xdl").read_text(encoding="utf-8")
     kotlin = re.search(r'^kotlin *= *"(.+)"', (EXAMPLE / "gradle/libs.versions.toml").read_text(encoding="utf-8"), re.M).group(1)
-    write(mine / "kiln.xdl", re.sub(r'kotlin "[\d.]+"', f'kotlin "{kotlin}"', main))
+    write(mine / "tandoor.xdl", re.sub(r'kotlin "[\d.]+"', f'kotlin "{kotlin}"', main))
 
     def comparable(data, archive=False):
         """Without the places on the disk and the id that is made from them."""
@@ -473,16 +473,16 @@ dependencies {{ {dependencies} }}
                 assert comparable(ours[f], f.endswith(".a")) == comparable(theirs[f], f.endswith(".a")), f"{name}: {f}"
             else:
                 assert ours[f] == theirs[f], (name, f, ours[f], theirs[f])
-    kiln = Kiln(mine, tools)
-    kiln.build()
-    ours = kiln.libraries()
+    tandoor = Tandoor(mine, tools)
+    tandoor.build()
+    ours = tandoor.libraries()
     with ZipFile(mine / "app/build/outputs/apk/debug/app-debug.apk") as z:
         theirs = {n.removeprefix("lib/"): z.read(n) for n in z.namelist() if n.startswith("lib/")}
     assert set(ours) == set(theirs), (sorted(ours), sorted(theirs))
     different = [n for n in ours if comparable(ours[n]) != comparable(theirs[n])]
     assert not different, different
 
-    # The other way round: Android's plugin, and with it Google's prefab, takes what Kiln has published.
+    # The other way round: Android's plugin, and with it Google's prefab, takes what Tandoor has published.
     for name in ("mylib", "ndklib"):
         run(mine, tools, "publish", f":{name}", "--group", "org.example", "--version", VERSION, "--repo", str(root / "repo"))
     theirs = root / "theirs"

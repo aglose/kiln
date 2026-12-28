@@ -10,11 +10,11 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from kmp import KILN, kiln, write
+from kmp import TANDOOR, tandoor, write
 
 
 def check(root, target, benchmark, common_only):
-    write(root, "kiln.xdl", 'project { name "leaf", tools { kotlin "2.5.0" } }')
+    write(root, "tandoor.xdl", 'project { name "leaf", tools { kotlin "2.5.0" } }')
     # Cover both the two-set compiler arguments and explicit fragment DAGs.
     config = ('jvm { java 21 }' if target == "jvm" else
               'android { namespace "demo.leaf", compileSdk 36, minSdk 28 }')
@@ -22,7 +22,7 @@ def check(root, target, benchmark, common_only):
         config += '''
   customSourceSets [sharedMain: { dependsOn ["commonMain"] }]
   androidMain { dependsOn ["commonMain", "sharedMain"] }'''
-    write(root, "lib/kiln.xdl", f"kmpLibrary {{\n  {config}\n}}")
+    write(root, "lib/tandoor.xdl", f"kmpLibrary {{\n  {config}\n}}")
     common = write(root, "lib/src/commonMain/kotlin/Common.kt",
                    'package sample\nfun shared() = "shared"' if common_only else
                    'package sample\nexpect fun platform(): String\nfun shared() = platform()')
@@ -39,11 +39,11 @@ def check(root, target, benchmark, common_only):
     if benchmark:
         for i in range(120):
             write(editable, f"Row{i}.kt", f'package sample\ndata class Row{i}(val id: Int, val text: String)')
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
 
     def build(mode=None, offline=True, error=None, times=None):
         start = time.monotonic()
-        result = kiln(root, "build", ":lib", "--target", target, "--locked",
+        result = tandoor(root, "build", ":lib", "--target", target, "--locked",
                       *(["--offline"] if offline else []), ok=error is None)
         if times is not None:
             times.append(time.monotonic() - start)
@@ -57,12 +57,12 @@ def check(root, target, benchmark, common_only):
         return hashlib.sha256(Path(result["jar" if target == "jvm" else "aar"]).read_bytes()).digest()
 
     def clean(expected):
-        subprocess.run([KILN, "stop"], cwd=root, check=True)
-        shutil.rmtree(root / ".kiln")
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        shutil.rmtree(root / ".tandoor")
         assert build() == expected, f"{target} incremental and clean archives differ"
 
     def stamp(name):
-        path, = (root / ".kiln").rglob(name)
+        path, = (root / ".tandoor").rglob(name)
         s = path.stat()
         return s.st_ino, s.st_mtime_ns
 
@@ -134,7 +134,7 @@ def check(root, target, benchmark, common_only):
 
     # An incomplete cache, lookup index or class tree must force a full build.
     for value, file in enumerate(("last-build.bin", "names", "Control.class"), 43):
-        lost, = (root / ".kiln").rglob(file)
+        lost, = (root / ".tandoor").rglob(file)
         lost.unlink()
         edit.write_text(f'package sample\nfun value() = {value}')
         recovered = build(full)
@@ -148,8 +148,8 @@ if __name__ == "__main__":
     parser.add_argument("--benchmark", action="store_true", help="time six fresh edits alongside 120 classes")
     parser.add_argument("--common-only", action="store_true", help="use only commonMain Kotlin files")
     args = parser.parse_args()
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
     os.environ.pop("CI", None)
     for name in ([args.target] if args.target else ["jvm", "android"]):
         with TemporaryDirectory() as folder:
@@ -157,4 +157,4 @@ if __name__ == "__main__":
             try:
                 check(root, name, args.benchmark, args.common_only)
             finally:
-                subprocess.run([KILN, "stop"], cwd=root)
+                subprocess.run([TANDOOR, "stop"], cwd=root)

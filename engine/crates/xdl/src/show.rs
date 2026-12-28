@@ -1,4 +1,4 @@
-//! The values in effect as a flat list, each with the place it comes from: what `kiln show` prints, what an edit
+//! The values in effect as a flat list, each with the place it comes from: what `tandoor show` prints, what an edit
 //! compares before and after.
 
 use crate::diag::Diag;

@@ -1,6 +1,6 @@
-"""An editor's side of `kiln bsp`, against a project with Android and JVM modules.
+"""An editor's side of `tandoor bsp`, against a project with Android and JVM modules.
 
-Needs kiln on PATH, JAVA_HOME (17+), ANDROID_HOME with platform 36, and Google's repository and Maven Central for the first lock.
+Needs tandoor on PATH, JAVA_HOME (17+), ANDROID_HOME with platform 36, and Google's repository and Maven Central for the first lock.
 """
 import json
 import os
@@ -31,7 +31,7 @@ class Editor:
     """Speaks JSON-RPC to the program that the connection file names, and keeps what it is told."""
 
     def __init__(self, root, env, *flags):
-        connection = json.loads((root / ".bsp/kiln.json").read_text())
+        connection = json.loads((root / ".bsp/tandoor.json").read_text())
         self.process = subprocess.Popen([*connection["argv"], *flags], cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.messages, self.told, self.number = queue.Queue(), [], 0
         threading.Thread(target=self.listen, daemon=True).start()
@@ -109,14 +109,14 @@ def project(root, repo):
     write(folder / "widget-1.pom", """<project><modelVersion>4.0.0</modelVersion>
 <groupId>sample</groupId><artifactId>widget</artifactId><version>1</version><packaging>aar</packaging></project>
 """)
-    write(root / "kiln.xdl", f"""project {{
+    write(root / "tandoor.xdl", f"""project {{
   name "editor"
   tools {{ kotlin "2.3.0", androidBuildTools "36.0.0" }}
   repositories [{{ url "{repo.as_uri()}", only ["sample"] }}, :google, :mavenCentral]
   defaults [Module {{ java 17 }}, Android {{ compileSdk 36, minSdk 24 }}]
 }}
 """)
-    write(root / "domain/kiln.xdl", 'jvmLibrary {\n  testDependencies { unit { implementation ["junit:junit:4.13.2"] } }\n}\n')
+    write(root / "domain/tandoor.xdl", 'jvmLibrary {\n  testDependencies { unit { implementation ["junit:junit:4.13.2"] } }\n}\n')
     write(root / "domain/src/main/kotlin/Price.kt", "package domain\n\nclass Price(val cents: Int) {\n    fun twice() = Price(cents * 2)\n}\n")
     write(root / "domain/src/test/kotlin/PriceTest.kt", """package domain
 
@@ -129,7 +129,7 @@ class PriceTest {
     @Test @Ignore fun later() = Unit
 }
 """)
-    write(root / "ui/kiln.xdl", """androidLibrary {
+    write(root / "ui/tandoor.xdl", """androidLibrary {
   namespace "editor.ui"
   viewBinding { version "9.5.3" }
   dependencies { api [:projects.domain], implementation ["sample:widget:1"] }
@@ -145,7 +145,7 @@ import domain.Price
 fun hello(): Int = R.string.hello + sample.Widget.size()
 fun show(price: Price): Int = price.twice().cents
 """)
-    write(root / "app/kiln.xdl", """androidApplication {
+    write(root / "app/tandoor.xdl", """androidApplication {
   namespace "editor"
   applicationId "editor.app"
   versionCode 1
@@ -157,40 +157,40 @@ fun show(price: Price): Int = price.twice().cents
 """)
     write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>\n")
     write(root / "app/src/main/kotlin/App.kt", "package editor\n\nfun app(): Int = if (BuildConfig.DEBUG) editor.ui.show(domain.Price(1)) else 0\n")
-    write(root / "tool/kiln.xdl", 'jvmLibrary { dependencies { implementation ["org.apache.commons:commons-lang3:3.17.0"] } }\n')
+    write(root / "tool/tandoor.xdl", 'jvmLibrary { dependencies { implementation ["org.apache.commons:commons-lang3:3.17.0"] } }\n')
     write(root / "tool/src/main/java/Tool.java", "public class Tool { String name = org.apache.commons.lang3.StringUtils.upperCase(\"a\"); }\n")
     write(root / "tool/src/main/resources/tool.txt", "tool\n")
 
 
 def check(folder):
     root, repo = folder / "editor project", folder / "repo"
-    env = dict(os.environ, KILN_STORE=str(folder / "store"), GRADLE_USER_HOME=str(folder / "gradle"))
+    env = dict(os.environ, TANDOOR_STORE=str(folder / "store"), GRADLE_USER_HOME=str(folder / "gradle"))
     project(root, repo)
 
-    def kiln(*args, success=True):
-        run = subprocess.run(["kiln", *args], cwd=root, env=env, text=True, capture_output=True)
+    def tandoor(*args, success=True):
+        run = subprocess.run(["tandoor", *args], cwd=root, env=env, text=True, capture_output=True)
         assert (run.returncode == 0) == success, (args, run.stdout, run.stderr)
         return run.stdout + run.stderr
 
     # The connection file, from any folder of the project.
-    connection = root / ".bsp/kiln.json"
-    subprocess.run(["kiln", "bsp", "install"], cwd=root / "ui", env=env, check=True, capture_output=True)
+    connection = root / ".bsp/tandoor.json"
+    subprocess.run(["tandoor", "bsp", "install"], cwd=root / "ui", env=env, check=True, capture_output=True)
     data = json.loads(connection.read_text())
-    program = shutil.which("kiln")
+    program = shutil.which("tandoor")
     assert Path(data["argv"][0]).is_absolute() and os.path.samefile(data["argv"][0], program), data
-    assert data["argv"][1:] == ["bsp"] and data["name"] == "kiln" and data["version"], data
+    assert data["argv"][1:] == ["bsp"] and data["name"] == "tandoor" and data["version"], data
     assert data["bspVersion"] == "2.1.0" and data["languages"] == ["kotlin", "java"], data
-    kiln("bsp", "install", "--output", str(folder / "other/k.json"), "--variant", "release", "--locked")
+    tandoor("bsp", "install", "--output", str(folder / "other/k.json"), "--variant", "release", "--locked")
     assert json.loads((folder / "other/k.json").read_text())["argv"][1:] == ["bsp", "--variant", "release", "--locked"]
-    assert "no variant nothing" in kiln("bsp", "install", "--variant", "nothing", success=False)
-    assert "--output is for" in kiln("build", "--output", "x", success=False)
+    assert "no variant nothing" in tandoor("bsp", "install", "--variant", "nothing", success=False)
+    assert "--output is for" in tandoor("build", "--output", "x", success=False)
 
     editor = Editor(root, env)
     # Nothing works before the greeting, and nonsense gets an answer instead of the end of the server.
     editor.ask("workspace/buildTargets", error=-32002)
     hello = editor.ask("build/initialize", {"displayName": "test", "version": "1", "bspVersion": "2.1.0", "rootUri": root.as_uri(),
                                             "capabilities": {"languageIds": ["kotlin", "java"]}})
-    assert hello["displayName"] == "kiln" and hello["bspVersion"] == "2.1.0", hello
+    assert hello["displayName"] == "tandoor" and hello["bspVersion"] == "2.1.0", hello
     able = hello["capabilities"]
     assert able["compileProvider"] == able["testProvider"] == {"languageIds": ["kotlin", "java"]}, able
     assert all(able[k] for k in ("inverseSourcesProvider", "dependencySourcesProvider", "dependencyModulesProvider", "resourcesProvider", "canReload")), able
@@ -215,7 +215,7 @@ def check(folder):
         assert target["languageIds"] == ["kotlin", "java"] and target["dataKind"] == "jvm" and target["data"]["javaVersion"] == "17", target
         assert (file(target["data"]["javaHome"]) / "bin/java").is_file(), target
         assert target["capabilities"]["canCompile"] and target["capabilities"]["canTest"] == ("@test" in name), target
-    lock = (root / "kiln.lock").read_bytes()
+    lock = (root / "tandoor.lock").read_bytes()
     assert b"[compile :tool]" in lock and b"[compile :domain@test]" in lock
 
     def items(method, *of):
@@ -224,13 +224,13 @@ def check(folder):
         return {names[i["target"]["uri"]]: i for i in got}
 
     every = sorted(ids)
-    out = root / ".kiln/debug"
+    out = root / ".tandoor/debug"
     found = {n: {(str(file(s["uri"]).relative_to(root)), s["generated"]) for s in i["sources"]} for n, i in items("sources", *every).items()}
     assert found == {
-        ":app": {("app/src/main/kotlin", False), (".kiln/debug/app/generated/java", True)},
+        ":app": {("app/src/main/kotlin", False), (".tandoor/debug/app/generated/java", True)},
         ":domain": {("domain/src/main/kotlin", False)}, ":domain@test": {("domain/src/test/kotlin", False)},
         ":tool": {("tool/src/main/java", False)},
-        ":ui": {("ui/src/main/kotlin", False), (".kiln/debug/ui/generated/binding", True)}}, found
+        ":ui": {("ui/src/main/kotlin", False), (".tandoor/debug/ui/generated/binding", True)}}, found
     assert all(s["kind"] == 2 and s["uri"].endswith("/") for s in items("sources", ":ui")[":ui"]["sources"])
     found = {n: [str(file(r).relative_to(root)) for r in i["resources"]] for n, i in items("resources", *every).items()}
     assert found == {":app": [], ":domain": [], ":domain@test": [], ":tool": ["tool/src/main/resources"], ":ui": ["ui/src/main/res"]}, found
@@ -265,7 +265,7 @@ def check(folder):
         return sorted(names[t["uri"]] for t in editor.ask("buildTarget/inverseSources", {"textDocument": {"uri": path.as_uri()}})["targets"])
 
     item = root / "ui/src/main/kotlin/Item.kt"
-    assert owner(item) == [":ui"] and owner(root / "domain/src/test/kotlin/New.kt") == [":domain@test"] and owner(root / "kiln.xdl") == []
+    assert owner(item) == [":ui"] and owner(root / "domain/src/test/kotlin/New.kt") == [":domain@test"] and owner(root / "tandoor.xdl") == []
 
     # Compile everything. Then the class path is there, too.
     def compile(*of, status=1, origin="o"):
@@ -349,26 +349,26 @@ def check(folder):
     editor.ask("buildTarget/sources", {}, error=-32602)
 
     # A broken build file is said where it is broken, and the project stays as it was known.
-    settings = root / "tool/kiln.xdl"
+    settings = root / "tool/tandoor.xdl"
     text = settings.read_text()
     settings.write_text(text.replace("jvmLibrary {", "jvmLibrary {\n  nonsense 1\n"))
     error = editor.ask("workspace/reload", error=-32603)
-    assert "tool/kiln.xdl:2:3" in error["message"], error
-    assert editor.diagnostics()["kiln.xdl"][0][:3] == (1, 1, 2), editor.told
+    assert "tool/tandoor.xdl:2:3" in error["message"], error
+    assert editor.diagnostics()["tandoor.xdl"][0][:3] == (1, 1, 2), editor.told
     assert editor.ask("buildTarget/compile", {"targets": [ids[":tool"]]})["statusCode"] == 2
     assert len(editor.ask("workspace/buildTargets")["targets"]) == 5
     # A new module and a new library are there after a reload.
     settings.write_text(text)
-    write(root / "extra/kiln.xdl", "jvmLibrary { dependencies { api [:projects.tool] } }\n")
+    write(root / "extra/tandoor.xdl", "jvmLibrary { dependencies { api [:projects.tool] } }\n")
     write(root / "extra/src/main/kotlin/Extra.kt", "class Extra : Tool()\n")
     assert editor.ask("workspace/reload") is None
-    assert editor.diagnostics() == {"kiln.xdl": []}, editor.told
+    assert editor.diagnostics() == {"tandoor.xdl": []}, editor.told
     [change] = editor.heard("buildTarget/didChange")
     assert [c["kind"] for c in change["changes"]] == [1], change
     targets = {t["displayName"]: t for t in editor.ask("workspace/buildTargets")["targets"]}
     ids[":extra"] = targets[":extra"]["id"]
     names[ids[":extra"]["uri"]] = ":extra"
-    assert targets[":extra"]["dependencies"] == [ids[":tool"]] and b"[compile :extra]" in (root / "kiln.lock").read_bytes()
+    assert targets[":extra"]["dependencies"] == [ids[":tool"]] and b"[compile :extra]" in (root / "tandoor.lock").read_bytes()
     assert compile(":extra") == {":extra": (1, 0)}
 
     # A request that waits can be taken back.
@@ -387,17 +387,17 @@ def check(folder):
     editor.end()
 
     # What the editor compiled the command line need not compile again, and with --locked nothing changes the lock.
-    built = json.loads(kiln("build", "--once", "--locked", "--offline", "--json"))
+    built = json.loads(tandoor("build", "--once", "--locked", "--offline", "--json"))
     assert built["ok"] and not [s["step"] for s in built["steps"] if s["step"].endswith((" kotlin", " javac"))], built["steps"]
-    lock = (root / "kiln.lock").read_bytes()
-    write(root / "extra/kiln.xdl", 'jvmLibrary { dependencies { api [:projects.tool, "commons-io:commons-io:2.16.1"] } }\n')
+    lock = (root / "tandoor.lock").read_bytes()
+    write(root / "extra/tandoor.xdl", 'jvmLibrary { dependencies { api [:projects.tool, "commons-io:commons-io:2.16.1"] } }\n')
     editor = Editor(root, env, "--locked", "--offline")
     editor.ask("build/initialize", {})
     assert "does not fit" in editor.ask("workspace/buildTargets", error=-32603)["message"]
     # An exit without a shutdown is an accident.
     editor.send("build/exit", request=False)
     editor.end(code=1)
-    assert (root / "kiln.lock").read_bytes() == lock
+    assert (root / "tandoor.lock").read_bytes() == lock
 
 
 with tempfile.TemporaryDirectory() as folder:

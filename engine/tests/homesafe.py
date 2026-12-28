@@ -1,8 +1,8 @@
 """Private Android readiness gate. Only use on a trusted HomeSafe checkout.
 
-Run python3 engine/tests/homesafe.py SOURCE with the engine kiln in PATH,
+Run python3 engine/tests/homesafe.py SOURCE with the engine tandoor in PATH,
 JAVA_HOME, ANDROID_HOME and SDK Build Tools 36.0.0. Checks committed HEAD
-using --android-only for Kiln import and offline model verification.
+using --android-only for Tandoor import and offline model verification.
 Optionally supply --services PATH for a local google-services.json. No release
 credentials are needed. --import-only also permits --variant release.
 The debug gate compares APK structure and all host tests, excluding device behavior.
@@ -49,20 +49,20 @@ def checkout(source, dest, env, services):
     run(source, env, ["git", "clone", "--quiet", "--local", "--shared", "--", str(source), str(dest)], "clone")
     # HomeSafe can carry a debug model alongside Gradle. Reimport independently
     # in this disposable clone, including for release, without inheriting its lock.
-    lock = dest / "kiln.lock"
-    model = dest / "kiln.xdl"
+    lock = dest / "tandoor.lock"
+    model = dest / "tandoor.xdl"
     if lock.is_file() and model.is_file() and not lock.is_symlink() and not model.is_symlink():
         data = lock.read_bytes()
         if b"\n[import]\ndebug\n" in data and b"\n[import scope]\nandroid\n" in data:
-            files = list(dest.rglob("kiln.xdl"))
+            files = list(dest.rglob("tandoor.xdl"))
             if any(path.is_symlink() or not path.is_file() for path in files):
                 raise Blocked("expected regular Android debug model files")
             for path in files:
                 path.unlink()
             lock.unlink()
-    if (any((dest / name).exists() or (dest / name).is_symlink() for name in ("kiln.lock", "kiln.xdl", ".kiln", "local.credentials.properties",
+    if (any((dest / name).exists() or (dest / name).is_symlink() for name in ("tandoor.lock", "tandoor.xdl", ".tandoor", "local.credentials.properties",
                                                 "keystore.properties", "local.properties"))
-            or any(dest.rglob("kiln.xdl"))):
+            or any(dest.rglob("tandoor.xdl"))):
         raise Blocked("expected a fresh Gradle checkout")
     if services is not None:
         if not services.is_file():
@@ -91,15 +91,15 @@ def classify_message(message):
         ("KSP", "processor"),
         ("kapt", "processor"),
         ("processor", "processor"),
-        ("Kiln cannot verify Gradle's", "gradle-task"),
+        ("Tandoor cannot verify Gradle's", "gradle-task"),
         ("source or generated directory", "sources"),
         ("source set", "sources"),
         ("signing", "signing"),
         ("keystore", "signing"),
         ("plugin", "plugin"),
         ("class path", "classpath"),
-        ("kiln.lock", "lock"),
-        ("KILN_STRICT_IMPORT", "strict-import"),
+        ("tandoor.lock", "lock"),
+        ("TANDOOR_STRICT_IMPORT", "strict-import"),
         ("Gradle failed", "gradle"),
         ("repository", "repository"),
         ("dependency", "dependency"),
@@ -133,9 +133,9 @@ def classify_step(step):
     return "other"
 
 
-def kiln(root, env, stage, variant, *args):
+def tandoor(root, env, stage, variant, *args):
     try:
-        result = subprocess.run(["kiln", stage, *args, "--variant", variant, "--json"], cwd=root,
+        result = subprocess.run(["tandoor", stage, *args, "--variant", variant, "--json"], cwd=root,
                                 env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except FileNotFoundError:
         raise Blocked(f"{stage}: executable not found") from None
@@ -152,7 +152,7 @@ def kiln(root, env, stage, variant, *args):
         failed_steps = Counter()
         for item in report.get("errors") or ():
             message = item.get("message", "") if isinstance(item, dict) else ""
-            if message.startswith(("Kiln would build", "Say it in", "Kiln differs from",
+            if message.startswith(("Tandoor would build", "Say it in", "Tandoor differs from",
                                    "Android-only import differs from")):
                 continue
             counts[classify_message(message)] += 1
@@ -285,7 +285,7 @@ def compare(reference, candidate, env):
         if only_left or only_right:
             raise Blocked(
                 f"APK entry inventory differs (only_gradle={dict(Counter(entry_bucket(n) for n in only_left))} "
-                f"only_kiln={dict(Counter(entry_bucket(n) for n in only_right))})"
+                f"only_tandoor={dict(Counter(entry_bucket(n) for n in only_right))})"
             )
         comp_diffs = [n for n in left_entries if left_entries[n] != right_entries[n]]
         if comp_diffs:
@@ -295,7 +295,7 @@ def compare(reference, candidate, env):
         unexpected_left = left_classes - right_classes
         unexpected_right = right_classes - left_classes
         if unexpected_left or unexpected_right:
-            raise Blocked(f"DEX classes differ (only_gradle={len(unexpected_left)} only_kiln={len(unexpected_right)})")
+            raise Blocked(f"DEX classes differ (only_gradle={len(unexpected_left)} only_tandoor={len(unexpected_right)})")
         payload_diffs = Counter()
         for name in left_entries:
             if name in ("resources.arsc", "AndroidManifest.xml", "META-INF/MANIFEST.MF"):
@@ -351,18 +351,18 @@ def compare_hosts(reference, project, report):
 
     def check_counts(entry, count):
         if (entry.get("passed"), entry.get("failed"), entry.get("skipped")) != (count, 0, 0):
-            raise Blocked("host tests: inconsistent Kiln totals or failed/skipped tests")
+            raise Blocked("host tests: inconsistent Tandoor totals or failed/skipped tests")
 
     if report.get("failures") or report.get("broken") or not isinstance(report.get("modules"), list):
-        raise Blocked("host tests: inconsistent Kiln report")
+        raise Blocked("host tests: inconsistent Tandoor report")
     actual = {}
     paths = set()
     for entry in report["modules"]:
         module = entry["module"]
         folder = (project / entry["xml"]).resolve()
         if (module in actual or folder in paths or not folder.is_dir()
-                or not folder.is_relative_to(project / ".kiln/debug") or entry.get("same") is not False):
-            raise Blocked("host tests: repeated, missing or stale Kiln results")
+                or not folder.is_relative_to(project / ".tandoor/debug") or entry.get("same") is not False):
+            raise Blocked("host tests: repeated, missing or stale Tandoor results")
         paths.add(folder)
         actual[module] = host_cases(folder)
         check_counts(entry, sum(actual[module].values()))
@@ -379,7 +379,7 @@ def compare_hosts(reference, project, report):
 
 
 def gate(source, work, variant, services, import_only, lint=False):
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR", "KILN_CMDLINE_TOOLS")
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR", "TANDOOR_CMDLINE_TOOLS")
            if k in os.environ}
     if "ANDROID_HOME" not in env and "ANDROID_SDK_ROOT" in env:
         env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"]
@@ -390,24 +390,24 @@ def gate(source, work, variant, services, import_only, lint=False):
             env["PATH"] = os.pathsep.join([java_bin, *path_entries]) if path_entries else java_bin
     android_home = work / "android-home"
     android_home.mkdir(parents=True, exist_ok=True)
-    env.update(KILN_STRICT_IMPORT="1", KILN_STORE=str(work / "store"), KILN_CACHE="off",
+    env.update(TANDOOR_STRICT_IMPORT="1", TANDOOR_STORE=str(work / "store"), TANDOOR_CACHE="off",
                ANDROID_USER_HOME=str(android_home), GRADLE_USER_HOME=str(work / "gradle-home"),
                GRADLE_OPTS="-Dorg.gradle.daemon=false")
     project, reference = work / "project", work / "reference"
     checkout(source, project, env, services)
     if not import_only:
         shutil.copytree(project, reference, symlinks=True)
-    kiln(project, env, "import", variant, "--android-only")
-    lock_file = project / "kiln.lock"
-    if (not (project / "kiln.xdl").is_file() or not lock_file.is_file()
-            or not (project / ".kiln/gradle.json").is_file() or (project / ".kiln/import-pending").exists()):
+    tandoor(project, env, "import", variant, "--android-only")
+    lock_file = project / "tandoor.lock"
+    if (not (project / "tandoor.xdl").is_file() or not lock_file.is_file()
+            or not (project / ".tandoor/gradle.json").is_file() or (project / ".tandoor/import-pending").exists()):
         raise Blocked("import: missing generated files or pending import marker")
     lock_bytes = lock_file.read_bytes()
     if b"[import scope]\nandroid\n" not in lock_bytes:
-        raise Blocked("import: missing android-only scope in kiln.lock")
-    kiln(project, env, "check", variant, "--android-only", "--offline", "--model", ".kiln/gradle.json")
+        raise Blocked("import: missing android-only scope in tandoor.lock")
+    tandoor(project, env, "check", variant, "--android-only", "--offline", "--model", ".tandoor/gradle.json")
     if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
-        raise Blocked("check: kiln.lock changed")
+        raise Blocked("check: tandoor.lock changed")
     if import_only:
         return
     gradle = ["./gradlew", "--no-daemon", "--no-scan", "--no-build-cache"]
@@ -415,29 +415,29 @@ def gate(source, work, variant, services, import_only, lint=False):
     apks = sorted((reference / "androidApp/build/outputs/apk/debug").glob("*.apk"))
     if len(apks) != 1:
         raise Blocked(f"expected one Gradle debug APK (found {len(apks)})")
-    report = kiln(project, env, "build", variant, ":androidApp", "--once", "--locked")
+    report = tandoor(project, env, "build", variant, ":androidApp", "--once", "--locked")
     if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
-        raise Blocked("build: kiln.lock changed")
+        raise Blocked("build: tandoor.lock changed")
     apk_rel = report.get("apk")
     if report.get("signed") is not True or not isinstance(apk_rel, str):
-        raise Blocked("invalid Kiln APK output")
+        raise Blocked("invalid Tandoor APK output")
     try:
         apk = (project / apk_rel).resolve(strict=True)
     except OSError:
-        raise Blocked("invalid Kiln APK output") from None
+        raise Blocked("invalid Tandoor APK output") from None
     if not apk.is_file() or not apk.is_relative_to(project.resolve()):
-        raise Blocked("invalid Kiln APK output")
+        raise Blocked("invalid Tandoor APK output")
     compare(apks[0], apk, env)
     run(reference, env, [*gradle, ":fake-frigate:test", "testAndroidHostTest", "--continue"], "Gradle host tests")
-    tests = kiln(project, env, "test", variant, "--again", "--once", "--locked")
+    tests = tandoor(project, env, "test", variant, "--again", "--once", "--locked")
     if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
-        raise Blocked("test: kiln.lock changed")
+        raise Blocked("test: tandoor.lock changed")
     count = compare_hosts(reference, project, tests)
     if lint:
         from homesafe_lint import check_lint
-        check_lint(reference, project, env, run, kiln, Blocked)
+        check_lint(reference, project, env, run, tandoor, Blocked)
         if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
-            raise Blocked("lint: kiln.lock changed")
+            raise Blocked("lint: tandoor.lock changed")
     return count
 
 

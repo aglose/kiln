@@ -31,8 +31,8 @@ jobs:
     env:
       GRADLE_OPTS: -Dorg.gradle.workers.max=3
       ORG_GRADLE_PROJECT_useProprietaryFont: 'false'
-      KILN_THREADS: '3'
-      KILN_HEAP: 6g
+      TANDOOR_THREADS: '3'
+      TANDOOR_HEAP: 6g
       CMAKE_BUILD_PARALLEL_LEVEL: '3'
       APP: ${{ matrix.app }}
     steps:
@@ -55,7 +55,7 @@ jobs:
             nowinandroid) packages=('platforms;android-37.0') ;;
           esac
           python3 engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' "${packages[@]}"
-          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
           df -h .
       # Reuse only public downloads from the main-branch Engine at scale job.
@@ -99,16 +99,16 @@ jobs:
           from pathlib import Path
           import json
           print("## Signed APK jobs on provisioned runners\n")
-          print("| App | Gradle | Kiln | Time saved | Throughput |")
+          print("| App | Gradle | Tandoor | Time saved | Throughput |")
           print("|---|---:|---:|---:|---:|")
           savings = []
           for app in ("duckduckgo", "kotlinconf", "nowinandroid"):
               report = json.loads(Path(f"results/ci-{app}/result.json").read_text())
               times = report["median_seconds"]
-              gradle, kiln = times["gradle"], times["kiln"]
-              saved = 1 - kiln / gradle
+              gradle, tandoor = times["gradle"], times["tandoor"]
+              saved = 1 - tandoor / gradle
               savings.append(saved)
-              print(f"| {app} | {gradle:.2f}s | {kiln:.2f}s | {saved:.1%} | {gradle/kiln:.2f}× |")
+              print(f"| {app} | {gradle:.2f}s | {tandoor:.2f}s | {saved:.1%} | {gradle/tandoor:.2f}× |")
           verdict = "met" if min(savings) >= .75 else "missed"
           print(f"\n**75% target {verdict}.** Lowest per-app saving {min(savings):.1%}.")
           print("\nTwo paired edits per app with warm local caches. Now in Android has accepted import gaps.")

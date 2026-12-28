@@ -14,7 +14,7 @@ pub struct Catalog {
     /// By the name after `:libs.`, with dots.
     libraries: HashMap<String, Library>,
     bundles: HashMap<String, Vec<Library>>,
-    /// Gradle plugins: id and version. Kiln runs none; the converter reads them.
+    /// Gradle plugins: id and version. Tandoor runs none; the converter reads them.
     pub plugins: HashMap<String, (String, Option<String>)>,
 }
 

@@ -12,13 +12,13 @@ import threading
 import xml.etree.ElementTree as ET
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
 def run(*args, success=True):
-    result = subprocess.run(["kiln", "device-test", "--once", "--json", *args], cwd=root,
+    result = subprocess.run(["tandoor", "device-test", "--once", "--json", *args], cwd=root,
                             stdout=subprocess.PIPE, text=True)
-    assert result.stdout.strip(), f"kiln exited {result.returncode} with empty stdout"
+    assert result.stdout.strip(), f"tandoor exited {result.returncode} with empty stdout"
     report = json.loads(result.stdout)
     assert (result.returncode == 0) == report["ok"] == success, report
     return report
@@ -52,7 +52,7 @@ def helper(name):
     """Make a test-only APK with a fresh label so stale installs cannot pass."""
     manifest = root / "AndroidManifest.xml"
     manifest.write_text(f"""<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-        package="kiln.example.helper.{name}" android:versionCode="1">
+        package="tandoor.example.helper.{name}" android:versionCode="1">
         <application android:hasCode="false" android:testOnly="true" android:label="{root.parent.name}"/>
     </manifest>""")
     unsigned, signed = root / f"unsigned {name}.apk", root / f"helper {name}.apk"
@@ -91,13 +91,13 @@ def check_helpers_library_and_standalone(directory, tools, device):
     android = "{http://schemas.android.com/apk/res/android}"
     proj = Path(directory) / "extended"
     shutil.copytree(Path(__file__).resolve().parents[1] / "example", proj,
-                    ignore=shutil.ignore_patterns(".kiln"))
+                    ignore=shutil.ignore_patterns(".tandoor"))
     label = proj.parent.name
 
     def run_in(*args, success=True):
-        result = subprocess.run(["kiln", "device-test", "--once", "--json", *args], cwd=proj,
+        result = subprocess.run(["tandoor", "device-test", "--once", "--json", *args], cwd=proj,
                                 stdout=subprocess.PIPE, text=True)
-        assert result.stdout.strip(), f"kiln exited {result.returncode} with empty stdout"
+        assert result.stdout.strip(), f"tandoor exited {result.returncode} with empty stdout"
         report = json.loads(result.stdout)
         assert (result.returncode == 0) == report["ok"] == success, report
         return report
@@ -124,25 +124,25 @@ def check_helpers_library_and_standalone(directory, tools, device):
     repo = Path(directory) / "m2"
     apk_tmp = Path(directory) / "maven-apks"
     apk_tmp.mkdir()
-    base_apk = make_apk(apk_tmp, "kiln.example.helper.mavenbase")
-    top_apk = make_apk(apk_tmp, "kiln.example.helper.maventop")
+    base_apk = make_apk(apk_tmp, "tandoor.example.helper.mavenbase")
+    top_apk = make_apk(apk_tmp, "tandoor.example.helper.maventop")
     for group_path, name, pom, artifact in [
-        ("kiln/fixture/helper-base/1.0", "helper-base-1.0.apk",
-         "<project><groupId>kiln.fixture</groupId><artifactId>helper-base</artifactId><version>1.0</version><packaging>apk</packaging></project>",
+        ("tandoor/fixture/helper-base/1.0", "helper-base-1.0.apk",
+         "<project><groupId>tandoor.fixture</groupId><artifactId>helper-base</artifactId><version>1.0</version><packaging>apk</packaging></project>",
          base_apk),
-        ("kiln/fixture/helper-top/1.0", "helper-top-1.0.apk",
-         """<project><groupId>kiln.fixture</groupId><artifactId>helper-top</artifactId><version>1.0</version><packaging>apk</packaging>
-         <dependencies><dependency><groupId>kiln.fixture</groupId><artifactId>helper-base</artifactId><version>1.0</version><type>apk</type></dependency></dependencies></project>""",
+        ("tandoor/fixture/helper-top/1.0", "helper-top-1.0.apk",
+         """<project><groupId>tandoor.fixture</groupId><artifactId>helper-top</artifactId><version>1.0</version><packaging>apk</packaging>
+         <dependencies><dependency><groupId>tandoor.fixture</groupId><artifactId>helper-base</artifactId><version>1.0</version><type>apk</type></dependency></dependencies></project>""",
          top_apk),
     ]:
         dest = repo / group_path
         dest.mkdir(parents=True)
         (dest / name.replace(".apk", ".pom")).write_text(pom)
         shutil.copyfile(artifact, dest / name)
-    bad = repo / "kiln/fixture/not-apk/1.0"
+    bad = repo / "tandoor/fixture/not-apk/1.0"
     bad.mkdir(parents=True)
     (bad / "not-apk-1.0.pom").write_text(
-        "<project><groupId>kiln.fixture</groupId><artifactId>not-apk</artifactId><version>1.0</version><packaging>jar</packaging></project>")
+        "<project><groupId>tandoor.fixture</groupId><artifactId>not-apk</artifactId><version>1.0</version><packaging>jar</packaging></project>")
     (bad / "not-apk-1.0.jar").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
 
     class Handler(http.server.SimpleHTTPRequestHandler):
@@ -155,7 +155,7 @@ def check_helpers_library_and_standalone(directory, tools, device):
     port = srv.server_address[1]
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
-        root_xdl = proj / "kiln.xdl"
+        root_xdl = proj / "tandoor.xdl"
         root_xdl.write_text(root_xdl.read_text().replace(
             'defaultVariant "debug"',
             f'defaultVariant "debug"\n  repositories [:google, :mavenCentral, "http://127.0.0.1:{port}/"]'))
@@ -165,12 +165,12 @@ def check_helpers_library_and_standalone(directory, tools, device):
         (helper_mod / "src/main").mkdir(parents=True)
         (helper_mod / "src/main/AndroidManifest.xml").write_text(
             f'<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:label="{label}"/></manifest>')
-        (helper_mod / "src/main/java/kiln/example/helper/ProjectHelper.java").parent.mkdir(parents=True)
-        (helper_mod / "src/main/java/kiln/example/helper/ProjectHelper.java").write_text(
-            "package kiln.example.helper; public class ProjectHelper {}")
-        (helper_mod / "kiln.xdl").write_text("""androidApplication {
-  namespace "kiln.example.helper.project"
-  applicationId "kiln.example.helper.project"
+        (helper_mod / "src/main/java/tandoor/example/helper/ProjectHelper.java").parent.mkdir(parents=True)
+        (helper_mod / "src/main/java/tandoor/example/helper/ProjectHelper.java").write_text(
+            "package tandoor.example.helper; public class ProjectHelper {}")
+        (helper_mod / "tandoor.xdl").write_text("""androidApplication {
+  namespace "tandoor.example.helper.project"
+  applicationId "tandoor.example.helper.project"
   versionCode 1
   versionName "1.0"
   targetSdk 36
@@ -180,28 +180,28 @@ def check_helpers_library_and_standalone(directory, tools, device):
         # Application with Maven (transitive) + project helpers.
         app_manifest = proj / "app/src/main/AndroidManifest.xml"
         app_manifest.write_text(app_manifest.read_text().replace("<application ", """<queries>
-        <package android:name="kiln.example.helper.maventop"/>
-        <package android:name="kiln.example.helper.mavenbase"/>
-        <package android:name="kiln.example.helper.project"/>
+        <package android:name="tandoor.example.helper.maventop"/>
+        <package android:name="tandoor.example.helper.mavenbase"/>
+        <package android:name="tandoor.example.helper.project"/>
     </queries>
     <application """))
-        app_test = proj / "app/src/androidTest/kotlin/kiln/example/HelperCheckTest.kt"
+        app_test = proj / "app/src/androidTest/kotlin/tandoor/example/HelperCheckTest.kt"
         app_test.parent.mkdir(parents=True)
-        app_test.write_text("""package kiln.example
+        app_test.write_text("""package tandoor.example
 import org.junit.Test
 import org.junit.Assert.assertEquals
 import androidx.test.platform.app.InstrumentationRegistry
 class HelperCheckTest {
     @Test fun installedHelpers() {
         val pm = InstrumentationRegistry.getInstrumentation().targetContext.packageManager
-        for (pkg in listOf("kiln.example.helper.maventop", "kiln.example.helper.mavenbase", "kiln.example.helper.project")) {
+        for (pkg in listOf("tandoor.example.helper.maventop", "tandoor.example.helper.mavenbase", "tandoor.example.helper.project")) {
             val info = pm.getApplicationInfo(pkg, 0)
             assertEquals("HELPER_LABEL", pm.getApplicationLabel(info).toString())
         }
     }
 }
 """.replace("HELPER_LABEL", label))
-        app_xdl = proj / "app/kiln.xdl"
+        app_xdl = proj / "app/tandoor.xdl"
         base_app_xdl = app_xdl.read_text()
 
         # Android Test Orchestrator must remain refused so tests cannot silently run without isolation.
@@ -212,13 +212,13 @@ class HelperCheckTest {
 
         # Non-APK Maven helper must be rejected strictly.
         app_xdl.write_text(base_app_xdl.replace("androidApplication {", """androidApplication {
-  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["kiln.fixture:not-apk:1.0"] } }
+  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["tandoor.fixture:not-apk:1.0"] } }
   testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
         reject_in("non-APK", ":app", "--assemble-only")
 
         # Valid Maven (transitive) + project helpers.
         app_xdl.write_text(base_app_xdl.replace("androidApplication {", """androidApplication {
-  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["kiln.fixture:helper-top:1.0", :projects.helper] } }
+  testing { device { runner "androidx.test.runner.AndroidJUnitRunner", helpers ["tandoor.fixture:helper-top:1.0", :projects.helper] } }
   testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
         app_report = run_in(":app", "--assemble-only")
         assert [Path(p).name for p in app_report["helperApks"]] == [
@@ -231,26 +231,26 @@ class HelperCheckTest {
         (greeting / "src/main/res/values").mkdir(parents=True)
         (greeting / "src/main/res/values/strings.xml").write_text(
             '<resources><string name="greeting_title">Greeting Lib</string></resources>')
-        (greeting / "src/main/kotlin/kiln/example/greeting/InternalGreeting.kt").write_text(
-            'package kiln.example.greeting\ninternal fun secretWord(): String = "kiln-internal"\n')
-        lib_test = greeting / "src/androidTest/kotlin/kiln/example/greeting/GreetingDeviceTest.kt"
+        (greeting / "src/main/kotlin/tandoor/example/greeting/InternalGreeting.kt").write_text(
+            'package tandoor.example.greeting\ninternal fun secretWord(): String = "tandoor-internal"\n')
+        lib_test = greeting / "src/androidTest/kotlin/tandoor/example/greeting/GreetingDeviceTest.kt"
         lib_test.parent.mkdir(parents=True)
-        lib_test.write_text("""package kiln.example.greeting
+        lib_test.write_text("""package tandoor.example.greeting
 import org.junit.Test
 import org.junit.Assert.assertEquals
 import androidx.test.platform.app.InstrumentationRegistry
 class GreetingDeviceTest {
     @Test fun librarySelfInstrumented() {
         val inst = InstrumentationRegistry.getInstrumentation()
-        assertEquals("kiln.example.greeting.test", inst.context.packageName)
-        assertEquals("kiln.example.greeting.test", inst.targetContext.packageName)
-        assertEquals("kiln-internal", secretWord())
+        assertEquals("tandoor.example.greeting.test", inst.context.packageName)
+        assertEquals("tandoor.example.greeting.test", inst.targetContext.packageName)
+        assertEquals("tandoor-internal", secretWord())
         assertEquals("Greeting Lib", inst.targetContext.getString(R.string.greeting_title))
     }
 }
 """)
-        (greeting / "kiln.xdl").write_text("""androidLibrary {
-  namespace "kiln.example.greeting"
+        (greeting / "tandoor.xdl").write_text("""androidLibrary {
+  namespace "tandoor.example.greeting"
   testing {
     targetSdk 36
     device { runner "androidx.test.runner.AndroidJUnitRunner" }
@@ -266,34 +266,34 @@ class GreetingDeviceTest {
         lib_apk = Path(lib_report["testApk"])
         subprocess.run([tools / "apksigner", "verify", lib_apk], check=True)
         lib_mf = ET.parse(lib_apk.parent / "AndroidManifest.xml")
-        assert lib_mf.getroot().get("package") == "kiln.example.greeting.test"
-        assert lib_mf.find("instrumentation").get(android + "targetPackage") == "kiln.example.greeting.test"
+        assert lib_mf.getroot().get("package") == "tandoor.example.greeting.test"
+        assert lib_mf.find("instrumentation").get(android + "targetPackage") == "tandoor.example.greeting.test"
         assert lib_mf.find("application").get(android + "testOnly") == "true"
 
         # Standalone com.android.test module targeting :app (both target-app and selfInstrumenting modes).
         standalone = proj / "standalone"
-        (standalone / "src/main/kotlin/kiln/example/standalone").mkdir(parents=True)
+        (standalone / "src/main/kotlin/tandoor/example/standalone").mkdir(parents=True)
         (standalone / "src/main/AndroidManifest.xml").write_text("""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <queries><package android:name="kiln.example"/></queries>
+    <queries><package android:name="tandoor.example"/></queries>
 </manifest>""")
-        standalone_src = standalone / "src/main/kotlin/kiln/example/standalone/StandaloneDeviceTest.kt"
-        standalone_src.write_text("""package kiln.example.standalone
+        standalone_src = standalone / "src/main/kotlin/tandoor/example/standalone/StandaloneDeviceTest.kt"
+        standalone_src.write_text("""package tandoor.example.standalone
 import org.junit.Test
 import org.junit.Assert.assertEquals
 import androidx.test.platform.app.InstrumentationRegistry
 class StandaloneDeviceTest {
     @Test fun targetsApp() {
         val inst = InstrumentationRegistry.getInstrumentation()
-        assertEquals("kiln.example.standalone", inst.context.packageName)
-        assertEquals("kiln.example", inst.targetContext.packageName)
-        assertEquals("kiln.example.MainActivity", kiln.example.MainActivity::class.java.name)
+        assertEquals("tandoor.example.standalone", inst.context.packageName)
+        assertEquals("tandoor.example", inst.targetContext.packageName)
+        assertEquals("tandoor.example.MainActivity", tandoor.example.MainActivity::class.java.name)
     }
 }
 """)
-        standalone_xdl = standalone / "kiln.xdl"
+        standalone_xdl = standalone / "tandoor.xdl"
         standalone_xdl.write_text("""androidTest {
   app :projects.app
-  namespace "kiln.example.standalone"
+  namespace "tandoor.example.standalone"
   targetSdk 36
   dependencies {
     compileOnly [:projects.app]
@@ -309,12 +309,12 @@ class StandaloneDeviceTest {
         for p in (standalone_report["apk"], standalone_apk):
             subprocess.run([tools / "apksigner", "verify", p], check=True)
         st_mf = ET.parse(standalone_apk.parent / "AndroidManifest.xml")
-        assert st_mf.getroot().get("package") == "kiln.example.standalone"
-        assert st_mf.find("instrumentation").get(android + "targetPackage") == "kiln.example"
+        assert st_mf.getroot().get("package") == "tandoor.example.standalone"
+        assert st_mf.find("instrumentation").get(android + "targetPackage") == "tandoor.example"
         assert st_mf.find("application").get(android + "testOnly") == "true"
 
-        # kiln lock --offline must preserve all three device targets and helper locks.
-        subprocess.run(["kiln", "lock", "--offline"], cwd=proj, check=True)
+        # tandoor lock --offline must preserve all three device targets and helper locks.
+        subprocess.run(["tandoor", "lock", "--offline"], cwd=proj, check=True)
         locked = ["--offline", "--locked"]
         before = {
             "app": digest(Path(app_report["apk"])),
@@ -323,7 +323,7 @@ class StandaloneDeviceTest {
             "lib_test": digest(lib_apk),
             "standalone_test": digest(standalone_apk),
         }
-        shutil.rmtree(proj / ".kiln")
+        shutil.rmtree(proj / ".tandoor")
         r_app = run_in(":app", *locked, "--assemble-only")
         r_lib = run_in(":greeting", *locked, "--assemble-only")
         r_st = run_in(":standalone", *locked, "--assemble-only")
@@ -337,39 +337,39 @@ class StandaloneDeviceTest {
 
         if device:
             dev_opts = [*locked, "--device", device]
-            check_results(run_in(":app", *dev_opts), {"kiln.example.HelperCheckTest#installedHelpers": "passed"})
-            check_results(run_in(":greeting", *dev_opts), {"kiln.example.greeting.GreetingDeviceTest#librarySelfInstrumented": "passed"})
-            check_results(run_in(":standalone", *dev_opts), {"kiln.example.standalone.StandaloneDeviceTest#targetsApp": "passed"})
+            check_results(run_in(":app", *dev_opts), {"tandoor.example.HelperCheckTest#installedHelpers": "passed"})
+            check_results(run_in(":greeting", *dev_opts), {"tandoor.example.greeting.GreetingDeviceTest#librarySelfInstrumented": "passed"})
+            check_results(run_in(":standalone", *dev_opts), {"tandoor.example.standalone.StandaloneDeviceTest#targetsApp": "passed"})
 
         # Switch :standalone to selfInstrumenting true and verify manifest + clean rebuild (+ live run).
         standalone_xdl.write_text(standalone_xdl.read_text().replace("androidTest {", "androidTest {\n  selfInstrumenting true"))
-        standalone_src.write_text("""package kiln.example.standalone
+        standalone_src.write_text("""package tandoor.example.standalone
 import org.junit.Test
 import org.junit.Assert.assertEquals
 import androidx.test.platform.app.InstrumentationRegistry
 class StandaloneDeviceTest {
     @Test fun selfInstrumented() {
         val inst = InstrumentationRegistry.getInstrumentation()
-        assertEquals("kiln.example.standalone", inst.context.packageName)
-        assertEquals("kiln.example.standalone", inst.targetContext.packageName)
-        val info = inst.targetContext.packageManager.getApplicationInfo("kiln.example", 0)
-        assertEquals("kiln.example", info.packageName)
+        assertEquals("tandoor.example.standalone", inst.context.packageName)
+        assertEquals("tandoor.example.standalone", inst.targetContext.packageName)
+        val info = inst.targetContext.packageManager.getApplicationInfo("tandoor.example", 0)
+        assertEquals("tandoor.example", info.packageName)
     }
 }
 """)
-        # Toggling selfInstrumenting changes runtime packaging and must invalidate kiln.lock.
+        # Toggling selfInstrumenting changes runtime packaging and must invalidate tandoor.lock.
         reject_in("does not fit the build files", ":standalone", *locked, "--assemble-only")
         self_report = run_in(":standalone", "--assemble-only")
-        subprocess.run(["kiln", "lock", "--offline"], cwd=proj, check=True)
+        subprocess.run(["tandoor", "lock", "--offline"], cwd=proj, check=True)
         self_mf = ET.parse(Path(self_report["testApk"]).parent / "AndroidManifest.xml")
-        assert self_mf.getroot().get("package") == "kiln.example.standalone"
-        assert self_mf.find("instrumentation").get(android + "targetPackage") == "kiln.example.standalone"
+        assert self_mf.getroot().get("package") == "tandoor.example.standalone"
+        assert self_mf.find("instrumentation").get(android + "targetPackage") == "tandoor.example.standalone"
         self_digest = digest(Path(self_report["testApk"]))
-        shutil.rmtree(proj / ".kiln")
+        shutil.rmtree(proj / ".tandoor")
         assert digest(Path(run_in(":standalone", *locked, "--assemble-only")["testApk"])) == self_digest
         if device:
             check_results(run_in(":standalone", *locked, "--device", device),
-                          {"kiln.example.standalone.StandaloneDeviceTest#selfInstrumented": "passed"})
+                          {"tandoor.example.standalone.StandaloneDeviceTest#selfInstrumented": "passed"})
         print("Verified Maven/project helpers, library androidTest, and standalone com.android.test"
               + (f" on {device}" if device else " (assemble-only)"), flush=True)
     finally:
@@ -383,9 +383,9 @@ def check_release_profile(project, device, adb):
     java = source / "java/test/dm/Main.java"
     java.parent.mkdir(parents=True)
     example = Path(__file__).resolve().parents[1] / "example"
-    shutil.copyfile(example / "kiln.xdl", project / "kiln.xdl")
+    shutil.copyfile(example / "tandoor.xdl", project / "tandoor.xdl")
     shutil.copytree(example / "gradle", project / "gradle")
-    (project / "app/kiln.xdl").write_text("""androidApplication {
+    (project / "app/tandoor.xdl").write_text("""androidApplication {
   namespace "test.dm"
   applicationId "test.dm"
   versionCode 1
@@ -406,8 +406,8 @@ def check_release_profile(project, device, adb):
 </manifest>""")
     java.write_text("package test.dm; public class Main extends android.app.Activity { public void hello() {} }")
     (source / "baseline-prof.txt").write_text("Ltest/dm/Main;\nHSPLtest/dm/Main;->hello()V\n")
-    subprocess.run(["kiln", "run", "--once", "--variant", "release", "--device", device],
-                   env=dict(os.environ, KILN_HEAP="1g", KILN_THREADS="2"), cwd=project, check=True)
+    subprocess.run(["tandoor", "run", "--once", "--variant", "release", "--device", device],
+                   env=dict(os.environ, TANDOOR_HEAP="1g", TANDOOR_THREADS="2"), cwd=project, check=True)
     dump = subprocess.check_output([*adb, "shell", "pm", "art", "dump", "test.dm"], text=True, timeout=60)
     assert "[test.dm]" in dump and any("[status=speed-profile]" in line and "[reason=install-dm]" in line
                                        for line in dump.splitlines()), dump
@@ -441,23 +441,23 @@ with TemporaryDirectory() as directory:
     if args.suite in ("all", "core"):
         root = Path(directory) / "app & library"
         shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,
-                        ignore=shutil.ignore_patterns(".kiln"))
+                        ignore=shutil.ignore_patterns(".tandoor"))
         app = root / "app"
         manifest = app / "src/main/AndroidManifest.xml"
         manifest.write_text(manifest.read_text().replace("<application ", """<queries>
-        <package android:name="kiln.example.helper.one"/>
-        <package android:name="kiln.example.helper.two"/>
+        <package android:name="tandoor.example.helper.one"/>
+        <package android:name="tandoor.example.helper.two"/>
     </queries>
     <application """))
-        build = app / "kiln.xdl"
+        build = app / "tandoor.xdl"
         build.write_text(build.read_text().replace("androidApplication {", """androidApplication {
   testing { device { runner "androidx.test.runner.AndroidJUnitRunner", animationsDisabled true,
-    applicationId "kiln.example.checks", namespace "kiln.example.testing",
+    applicationId "tandoor.example.checks", namespace "tandoor.example.testing",
     runnerArguments [message: "it's a test"] } }
   testDependencies { device { implementation ["androidx.test:runner:1.6.2", "androidx.test.ext:junit:1.2.1"] } }"""))
-        source = app / "src/androidTest/kotlin/kiln/example/DeviceTest.kt"
+        source = app / "src/androidTest/kotlin/tandoor/example/DeviceTest.kt"
         source.parent.mkdir(parents=True)
-        source.write_text("""package kiln.example
+        source.write_text("""package tandoor.example
 import org.junit.Test
 import org.junit.Ignore
 import org.junit.Assert.assertEquals
@@ -465,31 +465,31 @@ import androidx.test.platform.app.InstrumentationRegistry
 class DeviceTest {
     @Test fun target() {
         assertEquals("it's a test", InstrumentationRegistry.getArguments().getString("message"))
-        assertEquals("kiln.example.checks", InstrumentationRegistry.getInstrumentation().context.packageName)
+        assertEquals("tandoor.example.checks", InstrumentationRegistry.getInstrumentation().context.packageName)
         val c = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("kiln.example", c.packageName)
-        assertEquals("Kiln example", c.getString(R.string.app_name))
-        assertEquals("kiln.example.MainActivity", MainActivity::class.java.name)
+        assertEquals("tandoor.example", c.packageName)
+        assertEquals("Tandoor example", c.getString(R.string.app_name))
+        assertEquals("tandoor.example.MainActivity", MainActivity::class.java.name)
     }
     @Test @Ignore fun skip() {}
 }
 """)
-        extra = app / "src/androidTestDebug/java/kiln/example/ExtraTest.java"
+        extra = app / "src/androidTestDebug/java/tandoor/example/ExtraTest.java"
         extra.parent.mkdir(parents=True)
-        extra.write_text("""package kiln.example;
+        extra.write_text("""package tandoor.example;
 public class ExtraTest {
     @org.junit.Test public void failure() { org.junit.Assert.fail("debug <&>"); }
     @org.junit.Test public void helpers() throws Exception {
         android.content.pm.PackageManager pm = androidx.test.platform.app.InstrumentationRegistry
             .getInstrumentation().getTargetContext().getPackageManager();
         for (String name : new String[] {"one", "two"}) {
-            android.content.pm.ApplicationInfo app = pm.getApplicationInfo("kiln.example.helper." + name, 0);
+            android.content.pm.ApplicationInfo app = pm.getApplicationInfo("tandoor.example.helper." + name, 0);
             org.junit.Assert.assertEquals("HELPER_LABEL", pm.getApplicationLabel(app).toString());
         }
     }
 }
 """.replace("HELPER_LABEL", root.parent.name))
-        lock = root / "kiln.lock"
+        lock = root / "tandoor.lock"
         original = lock.read_bytes()
         reject("--helper-apk needs a file", "--helper-apk")
         reject("--helper-apk needs a file", "--helper-apk", "--json")
@@ -503,10 +503,10 @@ public class ExtraTest {
         subprocess.run([tools / "apksigner", "verify", tests], check=True)
         manifest = ET.parse(tests.parent / "AndroidManifest.xml")
         android = "{http://schemas.android.com/apk/res/android}"
-        assert manifest.getroot().get("package") == "kiln.example.checks"
-        assert manifest.find("instrumentation").get(android + "targetPackage") == "kiln.example"
+        assert manifest.getroot().get("package") == "tandoor.example.checks"
+        assert manifest.find("instrumentation").get(android + "targetPackage") == "tandoor.example"
         assert manifest.find("application").get(android + "testOnly") == "true"
-        subprocess.run(["kiln", "lock", "--offline"], cwd=root, check=True)
+        subprocess.run(["tandoor", "lock", "--offline"], cwd=root, check=True)
         locked = ["--offline", "--locked"]
         invalid = [*locked, "--device", "no-such-device"]
         (root / "invalid.apk").write_bytes(b"bad apk")
@@ -515,15 +515,15 @@ public class ExtraTest {
             reject("conflicts with the app", *invalid, "--helper-apk", built)
         if device:
             options = [*locked, "--device", device]
-            target = "kiln.example.DeviceTest#target"
-            skip = "kiln.example.DeviceTest#skip"
-            helpers = "kiln.example.ExtraTest#helpers"
+            target = "tandoor.example.DeviceTest#target"
+            skip = "tandoor.example.DeviceTest#skip"
+            helpers = "tandoor.example.ExtraTest#helpers"
             first, second = helper("one"), helper("two")
             reject("another helper", *options, "--helper-apk", first, "--helper-apk", first.name)
             result = run(*options, "--helper-apk", first.name, "--helper-apk", second, success=False)
             assert [Path(p).resolve() for p in result["helperApks"]] == [first.resolve(), second.resolve()]
             suite = check_results(result, {target: "passed", skip: "skipped", helpers: "passed",
-                                           "kiln.example.ExtraTest#failure": "failed"})
+                                           "tandoor.example.ExtraTest#failure": "failed"})
             assert "debug <&>" in suite.find("testcase/failure").text
             assert "debug <&>" in result["failures"][0]["trace"]
             # Android must reject an unsigned replacement. Both helpers should still be installed.
@@ -543,7 +543,7 @@ public class ExtraTest {
         run(*locked, "--assemble-only")
         after = digest(apk), digest(tests)
         assert before[0] == after[0] and before[1] != after[1]
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         run(*locked, "--assemble-only")
         assert (digest(apk), digest(tests)) == after
         if device:

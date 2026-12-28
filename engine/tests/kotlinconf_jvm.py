@@ -15,7 +15,7 @@ from tempfile import TemporaryDirectory
 from kotlinconf_core import EDIT, ORIGINAL, REVISION, ZONES, classes, digest, prepare, run
 from kotlinconf_fourway.inputs import stage
 
-TOOLS = ("kiln", "gradle", "bazel", "buck2")
+TOOLS = ("tandoor", "gradle", "bazel", "buck2")
 PHASES = ("unchanged", "edit", "undo")
 
 
@@ -44,19 +44,19 @@ def compare(args, work, env):
     from kotlinconf_fourway import bazel, buck
     roots = prepare(args.source.resolve(), work)
     # Kotlin encodes the module name in metadata and some generated method names.
-    core = roots["kiln"] / "core/kiln.xdl"
+    core = roots["tandoor"] / "core/tandoor.xdl"
     core.write_text(core.read_text().replace('  java 11', '  kotlin { moduleName "KotlinConfApp:core" }\n  java 11'))
-    kiln = str(args.kiln.resolve())
-    run(roots["kiln"], [kiln, "lock", "--offline"], env)
+    tandoor = str(args.tandoor.resolve())
+    run(roots["tandoor"], [tandoor, "lock", "--offline"], env)
     commands = {
-        "kiln": [kiln, "build", ":core", "--target", "jvm", "--locked", "--offline"],
+        "tandoor": [tandoor, "build", ":core", "--target", "jvm", "--locked", "--offline"],
         "gradle": ["./gradlew", ":core:jvmJar", "--offline", "--no-build-cache",
                    "--configuration-cache", "--max-workers=2"],
     }
     jars = {"gradle": roots["gradle"] / "core/build/libs/core-jvm.jar"}
     sources = {name: root / EDIT for name, root in roots.items()}
     original = sources["gradle"].read_bytes()
-    if original.count(ORIGINAL) != 1 or sources["kiln"].read_bytes() != original:
+    if original.count(ORIGINAL) != 1 or sources["tandoor"].read_bytes() != original:
         raise ValueError("Unexpected pinned EventTimeZone.kt")
     src = roots["gradle"] / "core/src/commonMain/kotlin"
     if len(list(src.rglob("*.kt"))) != 4:
@@ -65,20 +65,20 @@ def compare(args, work, env):
     report = dict(revision=REVISION, jdk=subprocess.check_output(
         ["java", "-version"], stderr=subprocess.STDOUT, env=env, text=True).splitlines()[0],
         platform=platform.platform(), cpu_count=os.cpu_count(), kotlin="2.5.0", gradle="9.9.1",
-        kiln_sha256=hashlib.sha256(Path(kiln).read_bytes()).hexdigest(),
+        tandoor_sha256=hashlib.sha256(Path(tandoor).read_bytes()).hexdigest(),
         buck2=subprocess.check_output([env["BUCK2"], "--version"], env=env, text=True).strip(),
         rounds=args.rounds, samples=samples, baseline=baseline)
     with ExitStack() as stack:
         # Never stop the user's Gradle daemons. All other servers have private project roots.
-        stack.callback(run, roots["kiln"], [kiln, "stop"], env)
-        # Kiln may need to populate its own store before the adapters copy the locked jars.
-        setup = subprocess.check_output([*commands["kiln"], "--json"], cwd=roots["kiln"], env=env)
-        jars["kiln"] = roots["kiln"] / json.loads(setup)["jar"]
+        stack.callback(run, roots["tandoor"], [tandoor, "stop"], env)
+        # Tandoor may need to populate its own store before the adapters copy the locked jars.
+        setup = subprocess.check_output([*commands["tandoor"], "--json"], cwd=roots["tandoor"], env=env)
+        jars["tandoor"] = roots["tandoor"] / json.loads(setup)["jar"]
         for name, adapter in [("bazel", bazel), ("buck2", buck)]:
             root = roots[name] = work / name
             shutil.copytree(src, root / "src")
             sources[name] = root / "src" / sources["gradle"].relative_to(src)
-            manifest = stage(root, roots["kiln"] / "kiln.lock", args.store)
+            manifest = stage(root, roots["tandoor"] / "tandoor.lock", args.store)
             if manifest != report.setdefault("inputs", manifest):
                 raise ValueError("Different compiler or dependency inputs")
             commands[name], jars[name], stop = adapter.prepare(root, env)
@@ -126,14 +126,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--rounds", type=int, choices=range(1, len(ZONES) + 1), default=4)
-    parser.add_argument("--kiln", type=Path, default=os.getenv("KILN") or
-                        Path(__file__).resolve().parents[1] / "target/release/kiln")
-    parser.add_argument("--store", type=Path, default=os.getenv("KILN_STORE") or Path.home() / ".cache/kiln")
+    parser.add_argument("--tandoor", type=Path, default=os.getenv("TANDOOR") or
+                        Path(__file__).resolve().parents[1] / "target/release/tandoor")
+    parser.add_argument("--store", type=Path, default=os.getenv("TANDOOR_STORE") or Path.home() / ".cache/tandoor")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
     args.store = args.store.resolve()
-    env = dict(os.environ, KILN_STORE=str(args.store), KILN_CACHE="off", KILN_THREADS="2")
-    for key in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+    env = dict(os.environ, TANDOOR_STORE=str(args.store), TANDOOR_CACHE="off", TANDOOR_THREADS="2")
+    for key in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         env.pop(key, None)
     if not env.get("JAVA_HOME"):
         parser.error("set JAVA_HOME to JDK 21")

@@ -14,7 +14,7 @@ THROTTLED = ("org.jetbrains.kotlin:kotlin-stdlib:2.4.21: https://repo.maven.apac
 
 def failed(*messages):
     errors = [{"message": message} for message in messages]
-    return subprocess.CompletedProcess(["kiln", "lock", "--json"], 1, json.dumps(dict(ok=False, errors=errors)))
+    return subprocess.CompletedProcess(["tandoor", "lock", "--json"], 1, json.dumps(dict(ok=False, errors=errors)))
 
 
 class LockRetries(unittest.TestCase):
@@ -26,7 +26,7 @@ class LockRetries(unittest.TestCase):
             else:
                 with self.assertRaises(subprocess.CalledProcessError):
                     lock(Path("project"))
-        self.assertEqual([c.args[0] for c in run.call_args_list], [["kiln", "lock", "--json"]] * len(results))
+        self.assertEqual([c.args[0] for c in run.call_args_list], [["tandoor", "lock", "--json"]] * len(results))
         self.assertEqual(sleep.call_args_list, [call(delay) for delay in delays])
 
     def test_recover_from_throttling(self):

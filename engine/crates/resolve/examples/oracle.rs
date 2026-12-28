@@ -1,6 +1,6 @@
 //! Resolves everything that `import/model.init.gradle` exported from a Gradle build again, and compares: the same libraries, versions, files and order.
 //! `oracle model.json gradle-cache meta-dir [online]`
-use kiln_resolve::{choose::{Request, Use}, graph::{Graph, Item}, model::*, net::Net, repos::{Repo, Repos, CENTRAL, GOOGLE, PLUGINS}};
+use tandoor_resolve::{choose::{Request, Use}, graph::{Graph, Item}, model::*, net::Net, repos::{Repo, Repos, CENTRAL, GOOGLE, PLUGINS}};
 use serde_json::Value;
 use std::{collections::{BTreeMap, HashMap, HashSet}, path::Path, sync::Arc, time::Instant};
 

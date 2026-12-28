@@ -8,7 +8,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from aidl_apt import kiln, sha256
+from aidl_apt import tandoor, sha256
 
 
 def check(root, gradle, offline):
@@ -62,36 +62,36 @@ licensee {
     reference = (app / "build/reports/licensee/androidDebug/artifacts.json").read_bytes()
     assert reference == (app / "build/generated/assets/copyDebugLicenseeReportToAssets" / name).read_bytes()
     shutil.rmtree(app / "build")
-    imp = kiln(root, "import", "--variant", "debug", *args, env=env)
+    imp = tandoor(root, "import", "--variant", "debug", *args, env=env)
     assert not imp["gaps"] and any(note.startswith("Licensee ") for note in imp["advice"])
     assert not (app / "build/reports/licensee").exists()
-    assert f'licenseeAsset "{name}"' in (app / "kiln.xdl").read_text()
+    assert f'licenseeAsset "{name}"' in (app / "tandoor.xdl").read_text()
     build = ("build", "--locked", "--once", "--offline")
-    apk = root / kiln(root, *build)["apk"]
+    apk = root / tandoor(root, *build)["apk"]
     with ZipFile(apk) as archive:
         assert archive.read("assets/" + name) == reference
-    assert not kiln(root, *build)["steps"]
-    clean = kiln(root, *build, env=dict(env, KILN_OUT=str(root / "clean")))
+    assert not tandoor(root, *build)["steps"]
+    clean = tandoor(root, *build, env=dict(env, TANDOOR_OUT=str(root / "clean")))
     assert sha256(apk) == sha256(root / clean["apk"])
 
-    lock = root / "kiln.lock"
+    lock = root / "tandoor.lock"
     valid = lock.read_text()
     assert "[licensee :app debug]" in valid
     lock.write_text(valid.replace("Apache-2.0", "changed"))
-    assert "Licensee" in str(kiln(root, *build, ok=False))
+    assert "Licensee" in str(tandoor(root, *build, ok=False))
     lock.write_text(valid)
     script.write_text(original + "\n// Changed Gradle inputs\n")
-    assert "Gradle inputs for Licensee changed" in str(kiln(root, *build, ok=False))
+    assert "Gradle inputs for Licensee changed" in str(tandoor(root, *build, ok=False))
     script.write_text(original)
-    assert "Licensee" in str(kiln(root, "lock", "--offline", ok=False))
+    assert "Licensee" in str(tandoor(root, "lock", "--offline", ok=False))
     assert lock.read_text() == valid
 
     def refused(*args):
-        errors = kiln(root, "import", "--offline", *args, env=env, ok=False)["errors"]
+        errors = tandoor(root, "import", "--offline", *args, env=env, ok=False)["errors"]
         for item in ["LicenseePlugin", "copyDebugLicenseeReportToAssets wired to", "licenseeAndroidDebug wired to"]:
             assert item in str(errors), errors
 
-    model = (root / ".kiln/gradle.json").read_text()
+    model = (root / ".tandoor/gradle.json").read_text()
     modified = root / "modified.json"
     for field in ["plugin", "copy", "sha256", "asset"]:
         snapshot = json.loads(model)

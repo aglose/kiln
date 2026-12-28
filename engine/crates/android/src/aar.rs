@@ -25,7 +25,7 @@ pub struct Aar {
     pub metadata: Option<PathBuf>,
 }
 
-/// What Kiln uses. The rest (lint checks, annotations, sources) is left out; [`crate::prefab`] unpacks its own part.
+/// What Tandoor uses. The rest (lint checks, annotations, sources) is left out; [`crate::prefab`] unpacks its own part.
 fn wanted(name: &str) -> bool {
     matches!(name, "AndroidManifest.xml" | "classes.jar" | "R.txt" | "public.txt" | "proguard.txt" | "baseline-prof.txt")
         || name == "META-INF/com/android/build/gradle/aar-metadata.properties"
@@ -262,7 +262,7 @@ mod tests {
         let aar2 = pack_aar(&spec).unwrap();
         assert_eq!(aar1, aar2);
 
-        let dir = std::env::temp_dir().join(format!("kiln-aar-pack-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tandoor-aar-pack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let aar_path = dir.join("lib-1.0.0.aar");

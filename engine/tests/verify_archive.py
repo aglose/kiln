@@ -1,4 +1,4 @@
-"""Verify Kiln downloads, SHA-256 checksum bundles, and optional detached signatures."""
+"""Verify Tandoor downloads, SHA-256 checksum bundles, and optional detached signatures."""
 import argparse
 import hashlib
 import os
@@ -250,7 +250,7 @@ def verify(
         raise ValueError("Expected a stable version tag such as v1.2.3")
     if platform not in ("linux-x64", "macos-arm64") or not COMMIT_RE.fullmatch(commit):
         raise ValueError("Invalid platform or commit")
-    name = "-".join(filter(None, ("kiln", version, platform)))
+    name = "-".join(filter(None, ("tandoor", version, platform)))
     archive = folder / f"{name}.tar.gz"
     checksum = sha256_file(archive)
 
@@ -275,12 +275,12 @@ def verify(
     }
     with tarfile.open(archive, "r:gz") as bundle:
         members = {m.name: m for m in bundle}
-        paths = {name, f"{name}/kiln", *(f"{name}/{key}" for key in expected)}
+        paths = {name, f"{name}/tandoor", *(f"{name}/{key}" for key in expected)}
         if len(bundle.getmembers()) != len(paths) or members.keys() != paths:
             raise ValueError(f"Unexpected archive entries in {archive.name}")
         if not members[name].isdir() or not all(m.isfile() for k, m in members.items() if k != name):
             raise ValueError("Archive contains links or special files")
-        cli = members[f"{name}/kiln"]
+        cli = members[f"{name}/tandoor"]
         if not cli.mode & 0o100 or not cli.size:
             raise ValueError("Missing executable")
         for key, content in expected.items():

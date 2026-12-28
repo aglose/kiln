@@ -15,7 +15,7 @@ from duckduckgo import compare_graph
 from import_ci import retry_import
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 REVISION = "ab60c8c98e1cb9a130389416463ecaf555cec655"
 MODULE = Path("privacy-config/privacy-config-internal")
@@ -151,7 +151,7 @@ def migrate(root, patches, targets=None):
                        cwd=root, check=True)
     snapshot(root / MODULE, patches)
     # versioning.gradle reads this file outside conventional Gradle directories.
-    with (root / "gradle/kiln-inputs.txt").open("x") as inputs:
+    with (root / "gradle/tandoor-inputs.txt").open("x") as inputs:
         inputs.write("app/version/version.properties\n")
     if patches:
         # The importer keeps dynamically computed strings out of XDL.
@@ -159,10 +159,10 @@ def migrate(root, patches, targets=None):
             local.write("CONFIG_PATCHES=" + ",".join(patches) + "\n")
 
 
-def kiln(root, variant, *command, env=None):
+def tandoor(root, variant, *command, env=None):
     args = (*command, "--variant", variant)
     for delay in (60, 120, None):
-        result = subprocess.run(["kiln", *args, "--json"],
+        result = subprocess.run(["tandoor", *args, "--json"],
                                 cwd=root, text=True, stdout=subprocess.PIPE, env=env)
         data = json.loads(result.stdout)
         if command != ("import",) or result.returncode != 1 or data["ok"]:
@@ -229,7 +229,7 @@ def compare_dex(restored, before, after, required, initial_count, *, cache_hit=F
 
 
 def compare_clean(root, variant, apk, edited, required):
-    store = Path(os.environ["KILN_STORE"]).resolve()
+    store = Path(os.environ["TANDOOR_STORE"]).resolve()
     # Keep import metadata, the original incremental tree and the signing
     # identity. Only downloaded artifacts are shared with the clean store.
     with tempfile.TemporaryDirectory(dir=root.parent) as workspace:
@@ -237,8 +237,8 @@ def compare_clean(root, variant, apk, edited, required):
         fresh = Path(workspace) / "store"
         fresh.mkdir()
         (fresh / "files").symlink_to(store / "files", target_is_directory=True)
-        env = dict(os.environ, KILN_OUT=str(out), KILN_STORE=str(fresh))
-        clean = kiln(root, variant, "build", "--once", "--locked", "--offline", env=env)
+        env = dict(os.environ, TANDOOR_OUT=str(out), TANDOOR_STORE=str(fresh))
+        clean = tandoor(root, variant, "build", "--once", "--locked", "--offline", env=env)
         rebuilt = root / clean["apk"]
         assert rebuilt.resolve().is_relative_to(out.resolve()), rebuilt
         assert clean["signed"] and any(s["step"] == ":app apk" for s in clean["steps"])
@@ -262,7 +262,7 @@ def edit_patch(root, variant, apk, digest, baseline=None):
     original = patch.read_bytes()
     for content in (b'{"value":42}\n', original):
         patch.write_bytes(content)
-        report = kiln(root, variant, "build", "--once", "--locked", "--offline")
+        report = tandoor(root, variant, "build", "--once", "--locked", "--offline")
         assert [s["step"] for s in report["steps"]] == [":privacy-config-internal assets", ":app apk"], report["steps"][:5]
         with ZipFile(apk) as archive:
             assert archive.read("assets/second.json") == content
@@ -287,12 +287,12 @@ def passed(directory):
 
 
 def compare_test_suite(root, variant, targets):
-    """Run Kiln tests offline for multiple modules and verify exact JUnit XML parity and warm reuse."""
+    """Run Tandoor tests offline for multiple modules and verify exact JUnit XML parity and warm reuse."""
     assert targets, "No unit test modules selected"
     modules = [module for module, _directory, _count, _task in targets]
     assert len(set(modules)) == len(modules), f"Duplicate test modules: {modules}"
     expected_total = sum(count for _module, _directory, count, _task in targets)
-    tests = kiln(root, variant, "test", *modules, "--once", "--locked", "--offline")
+    tests = tandoor(root, variant, "test", *modules, "--once", "--locked", "--offline")
     assert (tests["passed"], tests["failed"], tests["skipped"]) == (expected_total, 0, 0), tests
     reported = {entry["module"]: entry for entry in tests["modules"]}
     assert set(reported) == set(modules), (sorted(reported), sorted(modules))
@@ -302,7 +302,7 @@ def compare_test_suite(root, variant, targets):
         gradle = passed(gradle_results_dir(root, directory, task))
         actual = passed(root / entry["xml"])
         assert len(gradle) == count and gradle == actual, (module, gradle, actual)
-    warm = kiln(root, variant, "test", *modules, "--once", "--locked", "--offline")
+    warm = tandoor(root, variant, "test", *modules, "--once", "--locked", "--offline")
     assert (warm["passed"], warm["failed"], warm["skipped"]) == (expected_total, 0, 0), warm
     warm_by_module = {entry["module"]: entry for entry in warm["modules"]}
     assert set(warm_by_module) == set(modules), (sorted(warm_by_module), sorted(modules))
@@ -316,15 +316,15 @@ def compare_tests(root, variant, module, directory, count, task="testDebugUnitTe
 
 
 def build(root, variant, patches):
-    lock = (root / "kiln.lock").read_bytes()
+    lock = (root / "tandoor.lock").read_bytes()
     flags = ["--once", "--locked"]
     snapshot = os.environ.get("DDG_RESTORED_DEX_KEYS") if patches else None
     if snapshot:
         restored = set(Path(snapshot).read_text().splitlines())
-        store = Path(os.environ["KILN_STORE"])
+        store = Path(os.environ["TANDOOR_STORE"])
         before = dex_keys(store)
         flags.append("--steps")
-    cold = kiln(root, variant, "build", *flags)
+    cold = tandoor(root, variant, "build", *flags)
     assert cold["signed"] and cold["steps"]
     apk = root / cold["apk"]
     verify_apk(apk, patches)
@@ -342,21 +342,21 @@ def build(root, variant, patches):
             baseline = required
     print(f"{variant} built in {cold['seconds']:.1f}s, {misses} external libraries dexed, "
           f"APK SHA-256 {digest}", flush=True)
-    warm = kiln(root, variant, "build", *flags, "--offline")
+    warm = tandoor(root, variant, "build", *flags, "--offline")
     assert hashlib.sha256((root / warm["apk"]).read_bytes()).hexdigest() == digest
     print(f"Unchanged offline build ran {len(warm['steps'])} of {warm['planned']} steps", flush=True)
     assert not warm["steps"], warm["steps"][:5]
     if patches:
         path = "com/duckduckgo/privacy/config/internal/BuildConfig.java"
         gradle = root / MODULE / "build/generated/source/buildConfig/debug" / path
-        generated = root / ".kiln" / variant / "privacy-config-internal/generated/java" / path
+        generated = root / ".tandoor" / variant / "privacy-config-internal/generated/java" / path
         field = f'CONFIG_PATCHES = "{",".join(patches)}"'
         assert field in gradle.read_text() and field in generated.read_text()
         edit_patch(root, variant, apk, digest, baseline)
     targets = test_modules(variant)
     if targets:
         compare_test_suite(root, variant, targets)
-    assert (root / "kiln.lock").read_bytes() == lock
+    assert (root / "tandoor.lock").read_bytes() == lock
     return apk
 
 
@@ -365,7 +365,7 @@ def checkout(source, root, revision=REVISION):
     if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() != revision:
         raise ValueError("Expected DuckDuckGo revision " + revision)
     subprocess.run(["git", "submodule", "update", "--init", "--depth", "1"], cwd=root, check=True)
-    os.environ.update(KILN_STRICT_IMPORT="1", ORG_GRADLE_PROJECT_useProprietaryFont="false")
+    os.environ.update(TANDOOR_STRICT_IMPORT="1", ORG_GRADLE_PROJECT_useProprietaryFont="false")
 
 
 def prepare(source, root, variant, revision=REVISION, *, patches=None):
@@ -373,23 +373,23 @@ def prepare(source, root, variant, revision=REVISION, *, patches=None):
     if patches is None:
         patches = PATCHES if variant == "internalDebug" else {}
     migrate(root, patches, targets=test_modules(variant))
-    imported = kiln(root, variant, "import")
+    imported = tandoor(root, variant, "import")
     assert imported["variant"] == variant and not imported["gaps"]
     compare_graph(root, variant)
     if variant == "playDebug" and revision == REVISION:
         assert not imported["order"], imported["order"][:5]
     # Check the saved migration without another Gradle invocation. Import
     # reports order separately, while strict comparison fails on it too.
-    lock = (root / "kiln.lock").read_bytes()
-    check = subprocess.run(["kiln", "check", "--model", ".kiln/gradle.json", "--offline",
+    lock = (root / "tandoor.lock").read_bytes()
+    check = subprocess.run(["tandoor", "check", "--model", ".tandoor/gradle.json", "--offline",
                             "--variant", variant, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
     report = json.loads(check.stdout)
     assert check.returncode == int(bool(imported["order"])), check.stdout[:1800]
     assert report["ok"] == (not imported["order"]) and report["variant"] == variant
     assert report["gaps"] == [] and report["order"] == imported["order"], check.stdout[:1800]
-    assert (root / "kiln.lock").read_bytes() == lock
+    assert (root / "tandoor.lock").read_bytes() == lock
     print(f"{variant} strict comparison found {len(report['order'])} class path order differences")
-    xdl = (root / MODULE / "kiln.xdl").read_text()
+    xdl = (root / MODULE / "tandoor.xdl").read_text()
     expected = '{ localProperty "CONFIG_PATCHES" }' if patches else '""'
     assert f"CONFIG_PATCHES: {expected}" in xdl
     assert "generatedAssets" in xdl and "copyConfigPatches:" in xdl, xdl
@@ -424,7 +424,7 @@ if __name__ == "__main__":
                 or args.source.resolve() in dest.parents):
             parser.error("Choose a new destination outside the source and omit --save-apk")
         prepare(args.source.resolve(), dest, args.variant, patches=patch_inputs(args.patch))
-        print(f"Imported {args.variant} in {dest}. Build with kiln build :app --variant {args.variant} --locked")
+        print(f"Imported {args.variant} in {dest}. Build with tandoor build :app --variant {args.variant} --locked")
         raise SystemExit(0)
     with tempfile.TemporaryDirectory() as workspace:
         apk = run(args.source.resolve(), Path(workspace).resolve() / "project", args.variant)

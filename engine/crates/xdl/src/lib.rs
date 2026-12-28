@@ -1,4 +1,4 @@
-//! The build file: reading, checking, combining and editing `kiln.xdl`.
+//! The build file: reading, checking, combining and editing `tandoor.xdl`.
 
 pub mod catalog;
 pub mod compare;
@@ -21,7 +21,7 @@ pub use project::{load, Project};
 mod tests {
     #[test]
     fn the_schema_reads_and_documents_everything() {
-        let s = crate::schema::Schema::kiln();
+        let s = crate::schema::Schema::tandoor();
         for x in &s.scopes {
             for p in &x.props {
                 assert!(!p.doc.is_empty(), "{}.{} has no documentation", x.name, p.name);

@@ -16,7 +16,7 @@ class Profile(unittest.TestCase):
         self.addCleanup(workspace.cleanup)
         self.root = Path(workspace.name) / "project"
         self.root.mkdir()
-        (self.root / "kiln.lock").write_bytes(b"pinned")
+        (self.root / "tandoor.lock").write_bytes(b"pinned")
         self.files = {}
         for module, (path, before, _) in profile.EDITS.items():
             source = self.root / path

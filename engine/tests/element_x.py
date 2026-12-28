@@ -1,4 +1,4 @@
-"""Compare a fresh detached Element X checkout with Kiln without accepting gaps."""
+"""Compare a fresh detached Element X checkout with Tandoor without accepting gaps."""
 import argparse
 from collections import Counter
 import hashlib
@@ -18,9 +18,9 @@ VARIANT = "fdroidDebug"
 
 def diagnostics(messages):
     expected = [
-        "Kiln would build something else than Gradle here:",
+        "Tandoor would build something else than Gradle here:",
         "- :libraries:compound, :tests:uitests: testDebugUnitTest requires preparePaparazziDebugResources. "
-        "Kiln cannot prepare Paparazzi resources, even with screenshot classes excluded",
+        "Tandoor cannot prepare Paparazzi resources, even with screenshot classes excluded",
     ]
     if messages[:-1] != expected or not messages[-1].startswith("Say it in the build files"):
         raise AssertionError("Unexpected Element X import result\n" + "\n".join(messages[:12])[:2400])
@@ -28,7 +28,7 @@ def diagnostics(messages):
 
 def compare(root, messages):
     diagnostics(messages)
-    model = json.loads((root / ".kiln/gradle.json").read_text())
+    model = json.loads((root / ".tandoor/gradle.json").read_text())
     modules = model["modules"]
     expected = {"androidApplication": 1, "androidLibrary": 264, "jvmLibrary": 5, "none": 92}
     if model["variant"] != VARIANT or Counter(m["kind"] for m in modules) != expected:
@@ -52,7 +52,7 @@ def compare(root, messages):
     assert login["effective"]["placeholderValues"]["elementClassicPackage"]["value"] == '"im.vector.app.debug"'
     assert login["android"]["constantsInEffect"]["elementMobileLinkPath"]["value"] == '"/element/"'
     assert matrix["android"]["constantsInEffect"]["OAUTH_CLIENT_URI_PATH"]["value"] == '"apps/android"'
-    app_xdl = (root / "app/kiln.xdl").read_text()
+    app_xdl = (root / "app/tandoor.xdl").read_text()
     assert app["android"]["declaredVersionCode"] == 20261203
     assert app["effective"]["versionCode"] == app["android"]["versionCode"] == 202612030
     assert "versionCode 202612030" in app_xdl
@@ -65,7 +65,7 @@ def compare(root, messages):
     assert 'versionCodeOffsets ["arm64-v8a": 2, "armeabi-v7a": 1, "x86": 3, "x86_64": 4]' in app_xdl
     assert '"string/app_name": "Element X dbg"' in app_xdl
     assert '"string/login_redirect_scheme": "io.element.android.debug"' in app_xdl
-    assert 'OAUTH_CLIENT_URI_PATH: "apps/android"' in (root / "libraries/matrix/api/kiln.xdl").read_text()
+    assert 'OAUTH_CLIENT_URI_PATH: "apps/android"' in (root / "libraries/matrix/api/tandoor.xdl").read_text()
     assert app["android"]["standardDebugCredentials"] is True
     assert app["effective"]["signing"]["file"] == str(root / "app/signature/debug.keystore")
     assert app["effective"]["signing"]["alias"] == "androiddebugkey"
@@ -78,7 +78,7 @@ def compare(root, messages):
     assert app["android"]["constantsInEffect"]["GIT_REVISION"]["short"] == 8
     assert "GIT_REVISION: { git :revision, short 8 }" in app_xdl
     assert "GIT_BRANCH_NAME: { git :branch }" in app_xdl
-    lock = (root / "kiln.lock").read_text()
+    lock = (root / "tandoor.lock").read_text()
     assert 'licenseeAsset "licensee-artifacts.json"' in app_xdl
     rows = lock.split("[licensee :app fdroidDebug]\n")[1].split("\n[")[0].strip().splitlines()
     assert len(rows) == 371 and rows[1] == app["licensee"]["sha256"]
@@ -87,7 +87,7 @@ def compare(root, messages):
     ids = {f"{x['groupId']}:{x['artifactId']}:{x['version']}" for x in app["licensee"]["artifacts"]}
     assert len(ids - {e.get("lib") for e in app["runtime"]}) == 106
     assert not (root / "app/build/reports/licensee").exists()
-    if app["agp"] != "9.5.3" or 'androidPlugin "9.5.3"' not in (root / "kiln.xdl").read_text():
+    if app["agp"] != "9.5.3" or 'androidPlugin "9.5.3"' not in (root / "tandoor.xdl").read_text():
         raise AssertionError("Element X did not import the 9.5.3 Android plugin profile")
     assert "[tool sqldelight]\n" in lock and "app.cash.sqldelight:compiler-env:2.4.1" in lock
     for module, database in [("cachestore", "Cache"), ("push", "Push"), ("session-storage", "Session")]:
@@ -99,7 +99,7 @@ def compare(root, messages):
         assert f"task {path}:generateDebug{database}DatabaseInterface wired to {path}:compileDebugKotlin" in app["extraWork"]
         folder = root / "libraries" / module / "impl"
         assert str(folder / f"build/generated/sqldelight/code/{database}Database/debug") in library["variantSources"]["kotlin"]
-        xdl = (folder / "kiln.xdl").read_text()
+        xdl = (folder / "tandoor.xdl").read_text()
         assert f'database "{database}Database"' in xdl and "verifyMigrations true" in xdl
     # The Matrix SDK comes from an Ivy release folder without a Maven POM.
     # Check the actual Gradle AAR and the locked file against the pinned bytes.
@@ -120,13 +120,13 @@ def compare(root, messages):
         entries = sorted(app[field], key=lambda e: e["rank"])
         gradle = [e.get("module") or e["lib"] for e in entries]
         body = lock.split(f"[{section} {VARIANT}]\n")[1].split("\n[")[0]
-        kiln = [line.split("#")[0] for line in body.strip().splitlines()]
+        tandoor = [line.split("#")[0] for line in body.strip().splitlines()]
         if field.startswith("test"):
-            kiln.remove(":app")  # Gradle supplies the tested app separately.
-        if len(gradle) != count or Counter(gradle) != Counter(kiln):
-            raise AssertionError(f"{field} changed: expected {count}, Gradle {len(gradle)}, Kiln {len(kiln)}")
+            tandoor.remove(":app")  # Gradle supplies the tested app separately.
+        if len(gradle) != count or Counter(gradle) != Counter(tandoor):
+            raise AssertionError(f"{field} changed: expected {count}, Gradle {len(gradle)}, Tandoor {len(tandoor)}")
         # The unit test runtime order already differs at this revision.
-        if field != "testRuntime" and kiln != gradle:
+        if field != "testRuntime" and tandoor != gradle:
             raise AssertionError(f"{field} order differs from Gradle")
     if "last import did not pass" not in refused(root, "build", "--locked", "--offline")[0]:
         raise AssertionError("The import refusal did not block the build")
@@ -135,7 +135,7 @@ def compare(root, messages):
 
 def reference_apks(root):
     """Compare the Gradle deliverables with the imported split and license model."""
-    model = json.loads((root / ".kiln/gradle.json").read_text())
+    model = json.loads((root / ".tandoor/gradle.json").read_text())
     app = next(m for m in model["modules"] if m["path"] == ":app")
     android = app["android"]
     offsets = android["splits"]["abi"]["versionCodeOffsets"]
@@ -189,11 +189,11 @@ def verify_test_resources(root):
 def verify_tasks(root, build_apks=False):
     # Optional live reference run on the pinned checkout, separate from import.
     # Screenshot classes are excluded, but ordinary test tasks still use Paparazzi.
-    probe = root / ".kiln/audit.gradle"
+    probe = root / ".tandoor/audit.gradle"
     probe.write_text("""\
 // A requested task containing "paparazzi" changes test selection in Element X.
 gradle.projectsEvaluated {
-    if (gradle.parent == null) gradle.rootProject.tasks.register("kilnAuditResources") {
+    if (gradle.parent == null) gradle.rootProject.tasks.register("tandoorAuditResources") {
         dependsOn(":libraries:compound:preparePaparazziDebugResources", ":tests:uitests:preparePaparazziDebugResources")
     }
 }
@@ -222,7 +222,7 @@ gradle.taskGraph.whenReady {
     ] if build_apks else []
     subprocess.run(["./gradlew", "-q", "--stacktrace", "--no-configuration-cache", "--no-configure-on-demand",
                     "-Dorg.gradle.unsafe.isolated-projects=false", "-I", str(probe),
-                    ":app:copyFdroidDebugLicenseeReportToAssets", ":kilnAuditResources",
+                    ":app:copyFdroidDebugLicenseeReportToAssets", ":tandoorAuditResources",
                     *assembly], cwd=root, check=True)
     verify_test_resources(root)
     if build_apks:
@@ -230,7 +230,7 @@ gradle.taskGraph.whenReady {
     build = root / "app/build"
     report = (build / "reports/licensee/androidFdroidDebug/artifacts.json").read_bytes()
     assert report == (build / "generated/assets/copyFdroidDebugLicenseeReportToAssets/licensee-artifacts.json").read_bytes()
-    lock = (root / "kiln.lock").read_text()
+    lock = (root / "tandoor.lock").read_text()
     assert hashlib.sha256(report).hexdigest() == lock.split("[licensee :app fdroidDebug]\n")[1].splitlines()[1]
     print("369 Licensee artifacts match Gradle byte for byte, both unit test tasks depend on Paparazzi")
 
@@ -240,7 +240,7 @@ def check(root):
     branch = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=root, text=True).strip()
     if revision != REVISION or branch != "HEAD":
         raise ValueError(f"Use a detached checkout of Element X at {REVISION}")
-    if ((root / ".kiln").exists() or (root / "kiln.xdl").exists() or (root / "kiln.lock").exists()
+    if ((root / ".tandoor").exists() or (root / "tandoor.xdl").exists() or (root / "tandoor.lock").exists()
             or subprocess.check_output(["git", "status", "--porcelain"], cwd=root)):
         raise ValueError("Use a fresh disposable checkout")
     advice = []

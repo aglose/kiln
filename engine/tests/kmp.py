@@ -10,10 +10,10 @@ import sys
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-KILN = os.environ.get("KILN") or shutil.which("kiln") or str(Path(__file__).resolve().parents[1] / "target/release/kiln")
+TANDOOR = os.environ.get("TANDOOR") or shutil.which("tandoor") or str(Path(__file__).resolve().parents[1] / "target/release/tandoor")
 VERSION = "2.4.21"
 APPLE_NATIVE = sys.platform == "darwin" and (
-    os.environ.get("KILN_KONAN_HOME")
+    os.environ.get("TANDOOR_KONAN_HOME")
     or (Path.home() / f".konan/kotlin-native-prebuilt-macos-aarch64-{VERSION}/bin/konanc").is_file()
 )
 
@@ -25,8 +25,8 @@ def write(root, name, text):
     return file
 
 
-def kiln(root, *args, ok=True):
-    proc = subprocess.run([KILN, *args, "--json"], cwd=root, text=True, capture_output=True)
+def tandoor(root, *args, ok=True):
+    proc = subprocess.run([TANDOOR, *args, "--json"], cwd=root, text=True, capture_output=True)
     assert (proc.returncode == 0) == ok, (args, proc.stdout, proc.stderr)
     data = json.loads(proc.stdout)
     assert data["ok"] == ok, data
@@ -34,13 +34,13 @@ def kiln(root, *args, ok=True):
 
 
 def fixture(root):
-    write(root, "kiln.xdl", f'project {{ name "multi", tools {{ kotlin "{VERSION}" }} }}')
+    write(root, "tandoor.xdl", f'project {{ name "multi", tools {{ kotlin "{VERSION}" }} }}')
     for mod in ("core", "feature"):
         common = ('"org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0", '
                   '"org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2"'
                   if mod == "core" else ':projects.core')
         framework = 'framework { baseName "Shared", isStatic true }' if mod == "feature" else ""
-        write(root, f"{mod}/kiln.xdl", f'''kmpLibrary {{
+        write(root, f"{mod}/tandoor.xdl", f'''kmpLibrary {{
   jvm {{ java 17 }}
   android {{ namespace "example.{mod}", compileSdk 36, minSdk 24 }}
   macosArm64 {{}}
@@ -80,8 +80,8 @@ class SharedTest { @Test fun common() { assertTrue(Feature().text().contains("tr
 import kotlin.test.*
 class TargetTest {{ @Test fun actualTarget() {{ assertEquals("{target}", platform()) }} }}
 ''')
-    write(root, "desktop/kiln.xdl", 'jvmLibrary { dependencies { implementation [:projects.feature] } }')
-    write(root, "app/kiln.xdl", '''androidApplication {
+    write(root, "desktop/tandoor.xdl", 'jvmLibrary { dependencies { implementation [:projects.feature] } }')
+    write(root, "app/tandoor.xdl", '''androidApplication {
   namespace "example.app"
   compileSdk 36
   minSdk 24
@@ -105,13 +105,13 @@ def parity(root, src):
         outputs = []
         extra = ["--offline", "--locked"] if offline else ["--locked"]
         for module, kind, args in targets:
-            result = kiln(root, "build", module, *args, *extra)
+            result = tandoor(root, "build", module, *args, *extra)
             outputs.append(hashlib.sha256(Path(result[kind]).read_bytes()).hexdigest())
         return outputs
 
     baseline = artifacts(offline=False)
     if APPLE_NATIVE:
-        assert kiln(root, "build", ":feature", "--target", "macosArm64",
+        assert tandoor(root, "build", ":feature", "--target", "macosArm64",
                     "--locked", "--offline")["steps"] == []
     original = src.read_text()
     actual_names = ("android", "jvm", "macosArm64") if APPLE_NATIVE else ("android", "jvm")
@@ -135,8 +135,8 @@ def parity(root, src):
         else:
             assert incremental != baseline, change
         # Disable both whole-result restores and the previous build's state.
-        subprocess.run([KILN, "stop"], cwd=root, check=True)
-        shutil.rmtree(root / ".kiln")
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        shutil.rmtree(root / ".tandoor")
         clean = artifacts()
         assert incremental == clean, (change, incremental, clean)
         print("  byte parity for", change)
@@ -144,8 +144,8 @@ def parity(root, src):
 
 def builds(root):
     src = fixture(root)
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
-    lock = (root / "kiln.lock").read_text()
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
+    lock = (root / "tandoor.lock").read_text()
     for name in ("macosArm64", "iosSimulatorArm64"):
         assert f"[klib :core {name}]" in lock and f"[klib :feature@test {name}]" in lock
         for lib in ("kotlinx-coroutines-core", "kotlinx-serialization-json"):
@@ -153,34 +153,34 @@ def builds(root):
                          if line.startswith(f"library org.jetbrains.kotlinx:{lib}-{name.lower()}:"))
             assert ".klib " in entry and len(entry.split()[3]) == 64, entry
     for target in ("jvm", "android"):
-        result = kiln(root, "test", ":feature", "--target", target, "--locked")
+        result = tandoor(root, "test", ":feature", "--target", target, "--locked")
         assert result["passed"] == 2 and result["failed"] == 0, result
         print("  common and platform tests passed on", target)
-    aar = kiln(root, "build", ":core", "--target", "android", "--locked")
+    aar = tandoor(root, "build", ":core", "--target", "android", "--locked")
     with ZipFile(aar["aar"]) as z:
         assert b"android.permission.INTERNET" in z.read("AndroidManifest.xml")
         assert any(name.startswith("res/values/") for name in z.namelist())
     paired = ["build", ":feature", "--target", "jvm", "--target", "android", "--locked"]
     for bad in [("--target", "android"), ("--target", "missing"), ("--klib",), ("--framework",)]:
-        kiln(root, *paired, *bad, ok=False)
-    kiln(root, "test", ":feature", "--target", "jvm", "--target", "android", ok=False)
-    kiln(root, "build", ":feature", "--target", "iosSimulatorArm64", "--klib", "--framework", ok=False)
-    result = kiln(root, *paired)
+        tandoor(root, *paired, *bad, ok=False)
+    tandoor(root, "test", ":feature", "--target", "jvm", "--target", "android", ok=False)
+    tandoor(root, "build", ":feature", "--target", "iosSimulatorArm64", "--klib", "--framework", ok=False)
+    result = tandoor(root, *paired)
     assert {a["kind"] for a in result["artifacts"]} == {"jar", "aar"}, result
-    assert not kiln(root, *paired, "--offline")["steps"]
-    reverse = kiln(root, "build", ":feature", "--target", "android", "--target", "jvm", "--locked", "--offline")
+    assert not tandoor(root, *paired, "--offline")["steps"]
+    reverse = tandoor(root, "build", ":feature", "--target", "android", "--target", "jvm", "--locked", "--offline")
     assert not reverse["steps"] and {a["file"] for a in reverse["artifacts"]} == {a["file"] for a in result["artifacts"]}
     parity(root, src)
     if APPLE_NATIVE:
-        native = kiln(root, "test", ":feature", "--target", "macosArm64", "--locked")
+        native = tandoor(root, "test", ":feature", "--target", "macosArm64", "--locked")
         assert native["passed"] == 2 and native["failed"] == 0, native
         print("  macOS tests passed")
         combined = [*paired, "--target", "iosSimulatorArm64", "--klib"]
-        products = kiln(root, *combined)
+        products = tandoor(root, *combined)
         assert {a["kind"] for a in products["artifacts"]} == {"klib", "jar", "aar"}, products
-        assert not list((root / ".kiln/iosSimulatorArm64").rglob("*.framework"))
-        assert not kiln(root, *combined, "--offline")["steps"]
-        native_only = kiln(root, "build", ":feature", "--target", "iosSimulatorArm64",
+        assert not list((root / ".tandoor/iosSimulatorArm64").rglob("*.framework"))
+        assert not tandoor(root, *combined, "--offline")["steps"]
+        native_only = tandoor(root, "build", ":feature", "--target", "iosSimulatorArm64",
                            "--target", "macosArm64", "--klib", "--offline", "--locked")
         assert {(a["target"], a["kind"]) for a in native_only["artifacts"]} == {
             ("iosSimulatorArm64", "klib"), ("macosArm64", "klib")}
@@ -191,7 +191,7 @@ def builds(root):
 
 
 def framework_check(root):
-    result = kiln(root, "build", ":feature", "--target", "iosSimulatorArm64", "--framework",
+    result = tandoor(root, "build", ":feature", "--target", "iosSimulatorArm64", "--framework",
                   "--locked")
     framework = Path(result["framework"])
     header = (framework / "Headers/Shared.h").read_text()
@@ -200,14 +200,14 @@ def framework_check(root):
     assert "MH_MAGIC_64" in mach and "ARM64" in mach, mach
     print("  iOS simulator Mach-O object and Objective-C header verified")
     link = ["build", ":feature", "--target", "iosSimulatorArm64", "--locked", "--offline"]
-    assert not kiln(root, *link)["steps"]
+    assert not tandoor(root, *link)["steps"]
     properties = write(root, "gradle.properties", "kotlin.native.binary.gc=cms\nkotlin.native.binary.smallBinary=true\n")
-    assert not kiln(root, *link, "--klib")["steps"]
-    relinked = kiln(root, *link)
+    assert not tandoor(root, *link, "--klib")["steps"]
+    relinked = tandoor(root, *link)
     assert [s["step"] for s in relinked["steps"]] == [":feature iosSimulatorArm64 framework"], relinked
-    assert not kiln(root, *link)["steps"]
+    assert not tandoor(root, *link)["steps"]
     properties.write_text("kotlin.native.binary.smallBinary=invalid\n")
-    assert "kotlin.native.binary.smallBinary" in str(kiln(root, *link, ok=False))
+    assert "kotlin.native.binary.smallBinary" in str(tandoor(root, *link, ok=False))
     print("  native binary options invalidated the link only")
 
 
@@ -257,48 +257,48 @@ dependencies { implementation project(':shared') }
     if minor:
         shared = root / "shared/build.gradle"
         shared.write_text(shared.read_text().replace("compileSdk = 36", "compileSdk { version = release(37) { minorApiLevel = 2 } }"))
-    result = kiln(root, "import")
+    result = tandoor(root, "import")
     assert not result["gaps"], result
-    config = (root / "shared/kiln.xdl").read_text()
+    config = (root / "shared/tandoor.xdl").read_text()
     assert "kmpLibrary" in config and "androidResources false" in config, config
-    model = json.loads((root / ".kiln/gradle.json").read_text())
+    model = json.loads((root / ".tandoor/gradle.json").read_text())
     assert model["gradle"] == "9.9.4"
-    lock = (root / "kiln.lock").read_text()
+    lock = (root / "tandoor.lock").read_text()
     assert "com.android.tools.build:aapt2:9.3.3-15703166" in lock
     assert "com.android.tools.build:manifest-merger:32.3.3" in lock
     if minor:
-        xdl = root / "shared/kiln.xdl"
+        xdl = root / "shared/tandoor.xdl"
         original = xdl.read_text()
         assert "compileSdkMinor 2" in original, original
         xdl.write_text(original.replace("compileSdkMinor 2", "compileSdkMinor 99"))
-        failed = kiln(root, "build", ":app", "--locked", ok=False)
+        failed = tandoor(root, "build", ":app", "--locked", ok=False)
         assert "no platform 37.99" in str(failed), failed
         xdl.write_text(original)
-    kiln(root, "build", ":app", "--locked")
-    assert kiln(root, "build", ":app", "--locked", "--offline")["steps"] == []
-    with ZipFile(root / ".kiln/debug/app/R-all.jar") as classes:
+    tandoor(root, "build", ":app", "--locked")
+    assert tandoor(root, "build", ":app", "--locked", "--offline")["steps"] == []
+    with ZipFile(root / ".tandoor/debug/app/R-all.jar") as classes:
         assert "sample/shared/R.class" not in classes.namelist()
-    config_path = root / "shared/kiln.xdl"
+    config_path = root / "shared/tandoor.xdl"
     config_path.write_text(config.replace("androidResources false", "androidResources true"))
-    kiln(root, "build", ":app", "--locked", "--offline")
-    with ZipFile(root / ".kiln/debug/app/R-all.jar") as classes:
+    tandoor(root, "build", ":app", "--locked", "--offline")
+    with ZipFile(root / ".tandoor/debug/app/R-all.jar") as classes:
         assert "sample/shared/R.class" in classes.namelist()
     config_path.write_text(config)
-    kiln(root, "build", ":app", "--locked", "--offline")
-    with ZipFile(root / ".kiln/debug/app/R-all.jar") as classes:
+    tandoor(root, "build", ":app", "--locked", "--offline")
+    with ZipFile(root / ".tandoor/debug/app/R-all.jar") as classes:
         assert "sample/shared/R.class" not in classes.namelist()
     print("  Gradle 9.9.4 import matched and imported Android application built")
 
 
 if __name__ == "__main__":
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
-    with TemporaryDirectory(prefix="kiln-kmp-") as tmp:
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
+    with TemporaryDirectory(prefix="tandoor-kmp-") as tmp:
         for name, run in [("builds", builds), ("gradle", live)]:
             project = Path(tmp).resolve() / name
             try:
                 run(project)
             finally:
                 if project.exists():
-                    subprocess.run([KILN, "stop"], cwd=project)
+                    subprocess.run([TANDOOR, "stop"], cwd=project)
     print("KMP checks passed")

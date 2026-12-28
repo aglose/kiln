@@ -24,7 +24,7 @@ class PrivateAction(unittest.TestCase):
                 exe = root / name
                 exe.write_text("""#!/bin/bash
 if [[ "$1" == "-B" ]]; then
-  [[ -d "$HOME" && -d "$TMPDIR" && "$HOME" == "$RUNNER_TEMP"/kiln-private.*/home &&
+  [[ -d "$HOME" && -d "$TMPDIR" && "$HOME" == "$RUNNER_TEMP"/tandoor-private.*/home &&
      "$TMPDIR" == "${HOME%/home}/tmp" && -z "${SERVICES_FILE+x}" ]] || exit 44
   [[ "${FAIL_DRIVER:-}" != yes ]] || exit 45
 fi
@@ -63,6 +63,6 @@ echo
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(result.stdout.splitlines()[-1].endswith(f"|--services|{services}|"))
                 self.assertNotIn("private-value", result.stdout + result.stderr)
-            self.assertEqual(list(root.glob("kiln-private.*")), [])
+            self.assertEqual(list(root.glob("tandoor-private.*")), [])
             self.assertEqual(run(FAIL_DRIVER="yes").returncode, 45)
-            self.assertEqual(list(root.glob("kiln-private.*")), [])
+            self.assertEqual(list(root.glob("tandoor-private.*")), [])

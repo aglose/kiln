@@ -11,7 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from duckduckgo_build import kiln
+from duckduckgo_build import tandoor
 from duckduckgo_profile import measure, require_same_apk, server, sha256
 from kotlinconf_core import REVISION
 from kotlinconf_edits import evidence
@@ -54,7 +54,7 @@ def edit_summary(samples):
 
 
 def profile(root, rounds, check_reuse, clean_all):
-    subprocess.run(["kiln", "lock", APP, "--variant", "debug", "--offline"], cwd=root, check=True)
+    subprocess.run(["tandoor", "lock", APP, "--variant", "debug", "--offline"], cwd=root, check=True)
     source = root / SOURCE
     original = source.read_bytes()
     asset = (root / ASSET).read_bytes()
@@ -76,7 +76,7 @@ def profile(root, rounds, check_reuse, clean_all):
             raise ValueError(f"No server memory samples for {label}")
         if label != "unchanged" and ":app:shared kotlin" not in row["compilers"]:
             raise ValueError(f"Missing shared Kotlin step for {label}")
-        out = Path(session[1]["KILN_OUT"])
+        out = Path(session[1]["TANDOOR_OUT"])
         apk, = out.rglob("*.apk")
         verify(apk, text, asset)
         row.update(evidence(out))
@@ -132,7 +132,7 @@ def mixed_edits(root):
 
     def build(session, label):
         start = time.monotonic()
-        data = kiln(root, "debug", "build", APP, "--offline", "--locked", env=session[1])
+        data = tandoor(root, "debug", "build", APP, "--offline", "--locked", env=session[1])
         seconds = time.monotonic() - start
         step, = [s for s in data["steps"] if s["step"] == ":app:ui-components kotlin"]
         if not data["signed"]:
@@ -170,19 +170,19 @@ def main(argv=None):
     parser.add_argument("--check-mixed", action="store_true", help="check a mixed Compose file against a clean APK")
     parser.add_argument("--clean-all", action="store_true", help="repeat every edit in a new server and output tree")
     args = parser.parse_args(argv)
-    os.environ.update(KILN_CACHE="off", KILN_THREADS="2")
-    for name in ("KILN_OUT", "CI", "KILN_REMOTE_CACHE_URL"):
+    os.environ.update(TANDOOR_CACHE="off", TANDOOR_THREADS="2")
+    for name in ("TANDOOR_OUT", "CI", "TANDOOR_REMOTE_CACHE_URL"):
         os.environ.pop(name, None)
-    binary = shutil.which("kiln")
+    binary = shutil.which("tandoor")
     if not binary:
-        parser.error("Put the Kiln binary to measure on PATH")
+        parser.error("Put the Tandoor binary to measure on PATH")
     java = str(Path(os.environ["JAVA_HOME"]) / "bin/java") if os.getenv("JAVA_HOME") else "java"
     version = subprocess.check_output([java, "-version"], stderr=subprocess.STDOUT, text=True)
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "app"
         migrate(args.source, root)
-        report = dict(revision=REVISION, platform=platform.platform(), kiln_sha256=sha256(Path(binary)),
-                      java=version.splitlines()[0], threads=2, heap_override=os.getenv("KILN_HEAP"),
+        report = dict(revision=REVISION, platform=platform.platform(), tandoor_sha256=sha256(Path(binary)),
+                      java=version.splitlines()[0], threads=2, heap_override=os.getenv("TANDOOR_HEAP"),
                       samples=profile(root, args.rounds, args.check_reuse, args.clean_all))
         if args.check_mixed:
             report["mixed"] = mixed_edits(root)

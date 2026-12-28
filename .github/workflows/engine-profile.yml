@@ -4,9 +4,9 @@ on:
     paths:
       - 'engine/tests/*duckduckgo_profile.py'
       - 'engine/tests/*install_sdk.py'
-      - 'engine/crates/kiln/src/ksp.rs'
-      - 'engine/crates/kiln/src/shape.rs'
-      - 'engine/crates/kiln/src/compile.rs'
+      - 'engine/crates/tandoor/src/ksp.rs'
+      - 'engine/crates/tandoor/src/shape.rs'
+      - 'engine/crates/tandoor/src/compile.rs'
       - '.github/workflows/engine-profile.yml'
   workflow_dispatch:
   schedule:
@@ -24,8 +24,8 @@ jobs:
     env:
       DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
       GRADLE_OPTS: -Dorg.gradle.workers.max=4
-      KILN_THREADS: '3'
-      KILN_HEAP: 6g
+      TANDOOR_THREADS: '3'
+      TANDOOR_HEAP: 6g
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
@@ -45,7 +45,7 @@ jobs:
         run: |
           python3 engine/tests/install_sdk.py 'platforms;android-36' \
             'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358' 'build-tools;36.0.0'
-          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
       - uses: actions/cache/restore@v5
         with:
@@ -57,7 +57,7 @@ jobs:
       - name: Profile the warm server and compare offline rebuilds
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/ddg-gradle
-          KILN_STORE: ${{ runner.temp }}/ddg-store
+          TANDOOR_STORE: ${{ runner.temp }}/ddg-store
         run: python3 -u engine/tests/duckduckgo_profile.py duckduckgo --report "$RUNNER_TEMP/profile.json"
       - uses: actions/upload-artifact@v7
         with:

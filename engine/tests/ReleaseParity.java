@@ -160,41 +160,41 @@ class ReleaseParity {
             int i = Arrays.mismatch(left, right);
             difference(name + " " + key + " first difference at smali line " + (i + 1)
                     + "\n Gradle: " + (i < left.length ? left[i] : "<end>")
-                    + "\n Kiln:   " + (i < right.length ? right[i] : "<end>"));
+                    + "\n Tandoor:   " + (i < right.length ? right[i] : "<end>"));
         }
-        for (var key : actual.keySet()) difference("Kiln only " + name + " " + key);
+        for (var key : actual.keySet()) difference("Tandoor only " + name + " " + key);
     }
 
-    private static void compareCode(ReleaseParity gradle, ReleaseParity kiln) throws IOException {
+    private static void compareCode(ReleaseParity gradle, ReleaseParity tandoor) throws IOException {
         shown = 0;
         int changed = 0;
         for (var name : gradle.classes.keySet()) {
-            if (!kiln.classes.containsKey(name)) {
+            if (!tandoor.classes.containsKey(name)) {
                 difference("Gradle only dex class " + name);
                 changed++;
                 continue;
             }
             var a = disassemble(gradle.classes.get(name));
-            var b = disassemble(kiln.classes.get(name));
+            var b = disassemble(tandoor.classes.get(name));
             if (a.equals(b)) continue;
             int before = differences;
             explain(name, a, b);
             if (differences != before) changed++;
         }
-        for (var name : kiln.classes.keySet()) if (!gradle.classes.containsKey(name)) {
-            difference("Kiln only dex class " + name);
+        for (var name : tandoor.classes.keySet()) if (!gradle.classes.containsKey(name)) {
+            difference("Tandoor only dex class " + name);
             changed++;
         }
-        System.out.printf("Dex classes: Gradle %d, Kiln %d, differing %d%n",
-                gradle.classes.size(), kiln.classes.size(), changed);
+        System.out.printf("Dex classes: Gradle %d, Tandoor %d, differing %d%n",
+                gradle.classes.size(), tandoor.classes.size(), changed);
     }
 
     public static void main(String[] args) throws IOException {
         var gradle = new ReleaseParity(args[0]);
-        var kiln = new ReleaseParity(args[3]);
-        compareRules("Kiln vs Gradle baseline", gradle.profiles("Gradle", args[0], args[1], args[2]),
-                kiln.profiles("Kiln", args[3], args[4], args[5]));
-        compareCode(gradle, kiln);
+        var tandoor = new ReleaseParity(args[3]);
+        compareRules("Tandoor vs Gradle baseline", gradle.profiles("Gradle", args[0], args[1], args[2]),
+                tandoor.profiles("Tandoor", args[3], args[4], args[5]));
+        compareCode(gradle, tandoor);
         if (differences > 0) throw new AssertionError(differences + " release differences (first 20 per check shown)");
     }
 }

@@ -14,20 +14,20 @@ from zipfile import ZipFile
 from ksp_edits import data, write
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
 def project(root):
-    write(root / "kiln.xdl", """project {
+    write(root / "tandoor.xdl", """project {
   name "pipeline"
   defaultVariant "debug"
   tools { kotlin "2.4.21", ksp "2.3.12", androidBuildTools "36.0.0" }
   defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
 }
 """)
-    write(root / "api/kiln.xdl", "jvmLibrary {}")
+    write(root / "api/tandoor.xdl", "jvmLibrary {}")
     write(root / "api/src/main/kotlin/Other.kt", "package demo\nclass Other\n")
-    write(root / "lib/kiln.xdl", """androidLibrary {
+    write(root / "lib/tandoor.xdl", """androidLibrary {
   namespace "demo.lib"
   dependencies { implementation [:projects.api] }
 }
@@ -36,11 +36,11 @@ def project(root):
 fun answer() = number() + twice(4)
 fun other() = Other()
 """)
-    write(root / "mixed/kiln.xdl", "jvmLibrary {}")
+    write(root / "mixed/tandoor.xdl", "jvmLibrary {}")
     write(root / "mixed/src/main/kotlin/Mixed.kt", "package demo\nfun mixed() = Java.value()\n")
     write(root / "mixed/src/main/java/Java.java",
           "package demo; public class Java { public static int value() { return 6; } }")
-    write(root / "app/kiln.xdl", """androidApplication {
+    write(root / "app/tandoor.xdl", """androidApplication {
   namespace "demo.app"
   applicationId "demo.app"
   versionCode 1
@@ -65,8 +65,8 @@ inline fun twice(n: Int): Int = n * {inline}
 """)
 
 
-def kiln(root, *args):
-    result = subprocess.run(["kiln", *args, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
+def tandoor(root, *args):
+    result = subprocess.run(["tandoor", *args, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
     assert result.returncode == 0, result.stdout[:4000]
     return json.loads(result.stdout)
 
@@ -74,7 +74,7 @@ def kiln(root, *args):
 def lock(root):
     """Give a throttled repository time to recover before timing any builds."""
     for delay in (60, 120, None):
-        result = subprocess.run(["kiln", "lock", "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
+        result = subprocess.run(["tandoor", "lock", "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
         if result.returncode == 0:
             return
         print(result.stdout, flush=True)
@@ -87,18 +87,18 @@ def lock(root):
                     if not line.startswith("  used by ")]
         if not failures or not all(line.endswith(": the server says 429 Too Many Requests") for line in failures):
             result.check_returncode()
-        print(f"Dependency download rate limited. Retrying kiln lock in {delay}s.", flush=True)
+        print(f"Dependency download rate limited. Retrying tandoor lock in {delay}s.", flush=True)
         time.sleep(delay)
 
 
 def build(root, label, offline=True):
     start = time.monotonic()
     args = ["build", "--locked"] + (["--offline"] if offline else [])
-    report = kiln(root, *args)
+    report = tandoor(root, *args)
     elapsed = time.monotonic() - start
     steps = {s["step"] for s in report["steps"]}
     print(f"{label:20} {elapsed:.3f}s  {sorted(s for s in steps if s.endswith(' kotlin'))}", flush=True)
-    out = root / ".kiln/debug"
+    out = root / ".tandoor/debug"
     files = [f for part in ("kotlin", "javac", "ksp") for f in out.glob(f"*/{part}/**/*") if f.is_file()]
     files.extend(out.glob("*/abi.jar"))
     files.append(Path(report["apk"]))
@@ -114,7 +114,7 @@ def run(root, benchmark):
     assert not build(root, "unchanged")[1]
     if benchmark:
         samples = []
-        pid = (root / ".kiln/debug/worker.pid").read_text().strip()
+        pid = (root / ".tandoor/debug/worker.pid").read_text().strip()
         rss = []
         for i in range(8):
             edit(root, body=i + 2)
@@ -124,7 +124,7 @@ def run(root, benchmark):
         print(f"Warm private body median (7 edits after warmup) {statistics.median(samples[1:]):.3f}s")
         return
 
-    out = root / ".kiln/debug"
+    out = root / ".tandoor/debug"
     jar = out / "api/abi.jar"
     with ZipFile(jar) as archive:
         assert "demo/Other.class" in archive.namelist()
@@ -162,7 +162,7 @@ def run(root, benchmark):
             assert (outputs[lib] == initial[lib]) == (undo or label == "private")
             assert (outputs[apk] == initial[apk]) == undo
             if label == "private":
-                why = kiln(root, "why", ":lib")["steps"]
+                why = tandoor(root, "why", ":lib")["steps"]
                 assert any(not s["ran"] and "ABI jar unchanged" in s["why"] for s in why), why
             if undo:
                 assert outputs == initial
@@ -189,7 +189,7 @@ def run(root, benchmark):
 
     # An extra compiler argument forces full classes on both sides of lib.
     # Suppressing warnings should leave all runtime bytes identical.
-    config = root / "lib/kiln.xdl"
+    config = root / "lib/tandoor.xdl"
     original = config.read_text()
     write(config, original.replace("androidLibrary {", 'androidLibrary {\n  kotlin { compilerArguments ["-nowarn"] }'))
     lock(root)
@@ -203,7 +203,7 @@ def run(root, benchmark):
     parity("restore ABI", initial)
 
     # The Compose compiler and Room's KSP processor must see the real classes.
-    app = root / "app/kiln.xdl"
+    app = root / "app/tandoor.xdl"
     write(app, app.read_text().replace("  dependencies { implementation [:projects.lib, :projects.mixed] }", """
   compose { addLibraries false }
   dependencies {
@@ -233,9 +233,9 @@ if __name__ == "__main__":
     parser.add_argument("--benchmark", action="store_true", help="time the same edits on older binaries")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        os.environ["KILN_OUT"] = str(root / ".kiln")
+        os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
         os.environ.pop("CI", None)
         try:
             run(root, parser.parse_args().benchmark)
         finally:
-            subprocess.run(["kiln", "stop"], cwd=root, check=True)
+            subprocess.run(["tandoor", "stop"], cwd=root, check=True)

@@ -6,7 +6,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from aidl_apt import kiln, kiln_bin, kiln_env, sha256, tree_hashes
+from aidl_apt import tandoor, tandoor_bin, tandoor_env, sha256, tree_hashes
 from splits_locale import find_gradle
 
 
@@ -96,14 +96,14 @@ class Checks {
 
 
 def project(root, version="2.3.0"):
-    write(root, "kiln.xdl", f'''project {{
+    write(root, "tandoor.xdl", f'''project {{
   name "kapt"
   tools {{ kotlin "{version}", androidBuildTools "36.0.0" }}
   defaults [Module {{ java 17 }}, Android {{ compileSdk 36, minSdk 24 }}]
 }}''')
     for name in ["processor", "testproc"]:
-        write(root, name + "/kiln.xdl", "jvmLibrary { kotlin { addStdlib false } }")
-    write(root, "lib/kiln.xdl", '''jvmLibrary {
+        write(root, name + "/tandoor.xdl", "jvmLibrary { kotlin { addStdlib false } }")
+    write(root, "lib/tandoor.xdl", '''jvmLibrary {
   kotlin { kapt { arguments ["test.greeting": "x=y,z"], correctErrorTypes true } }
   dependencies { kapt [:projects.processor] }
   testDependencies { unit {
@@ -111,7 +111,7 @@ def project(root, version="2.3.0"):
     implementation ["junit:junit:4.13.2"]
   } }
 }''')
-    write(root, "app/kiln.xdl", '''androidApplication {
+    write(root, "app/tandoor.xdl", '''androidApplication {
   namespace "sample.app"
   applicationId "sample.app"
   versionCode 1
@@ -143,7 +143,7 @@ class AppCheck {
 def check_build(root):
     main, test, proc = project(root)
     stale = write(root, "lib/src/main/kotlin/Temp.kt", 'package sample\n@Make("temp") class Temp')
-    cold = kiln(root, "build", "--once")
+    cold = tandoor(root, "build", "--once")
     assert {":app kapt", ":lib kapt"} <= {s["step"] for s in cold["steps"]}, cold
     apk = Path(cold["apk"])
     with ZipFile(root / apk) as z:
@@ -152,10 +152,10 @@ def check_build(root):
         assert "UnitTarget.txt" not in z.namelist()
     flags = ("--once", "--locked", "--offline")
     initial = sha256(root / apk)
-    warm = kiln(root, "build", *flags)
+    warm = tandoor(root, "build", *flags)
     assert not warm["steps"], warm
-    assert kiln(root, "test", "--once")["passed"] == 2
-    lock = (root / "kiln.lock").read_text()
+    assert tandoor(root, "test", "--once")["passed"] == 2
+    lock = (root / "tandoor.lock").read_text()
     for part in ["[tool kapt]\norg.jetbrains.kotlin:kotlin-annotation-processing-embeddable:2.3.0",
                  "[kapt :lib]\n:processor", "[kapt :lib@test]\n:processor\n:testproc", "[kapt :app debug]\n:processor",
                  "[kapt :app@test debug]\n:testproc"]:
@@ -166,19 +166,19 @@ def check_build(root):
                 for module in ["app", "app@test", "lib", "lib@test"] for part in ["javac", "kotlin", "kapt/classes"]}
 
     def compare_clean(label):
-        env = {"KILN_OUT": str(root.parent / label)}
-        edited = kiln(root, "build", *flags)
+        env = {"TANDOOR_OUT": str(root.parent / label)}
+        edited = tandoor(root, "build", *flags)
         assert ":lib kapt" in {s["step"] for s in edited["steps"]}, edited
         result = sha256(root / edited["apk"])
-        assert kiln(root, "test", *flags)["passed"] == 2
-        clean = kiln(root, "build", *flags, env=env)
+        assert tandoor(root, "test", *flags)["passed"] == 2
+        clean = tandoor(root, "build", *flags, env=env)
         assert sha256(root / clean["apk"]) == result
-        assert kiln(root, "test", *flags, env=env)["passed"] == 2
-        assert outputs(root / ".kiln") == outputs(Path(env["KILN_OUT"]))
+        assert tandoor(root, "test", *flags, env=env)["passed"] == 2
+        assert outputs(root / ".tandoor") == outputs(Path(env["TANDOOR_OUT"]))
         return result
 
-    baseline = outputs(root / ".kiln")
-    config = root / "lib/kiln.xdl"
+    baseline = outputs(root / ".tandoor")
+    config = root / "lib/tandoor.xdl"
     originals = {p: p.read_text() for p in [main, test, proc, config, stale]}
     config.write_text(originals[config].replace("correctErrorTypes true",
                                                'correctErrorTypes true, javacOptions ["-Xmaxerrs": "128"]'))
@@ -189,7 +189,7 @@ def check_build(root):
     stale.unlink()
     changed = compare_clean("clean-edit")
     assert changed != initial
-    assert not list((root / ".kiln/debug/lib").rglob("Temp*"))
+    assert not list((root / ".tandoor/debug/lib").rglob("Temp*"))
     proc.write_text(originals[proc].replace(' + ":" +', ' + "!" +'))
     test.write_text(test.read_text().replace("x=y,z:", "other:").replace("other:changed", "other!changed")
                     .replace("other:inherited", "other!inherited").replace("other:java", "other!java"))
@@ -198,7 +198,7 @@ def check_build(root):
     for path, text in originals.items():
         path.write_text(text)
     assert compare_clean("clean-revert") == initial
-    assert outputs(root / ".kiln") == baseline
+    assert outputs(root / ".tandoor") == baseline
     print("Android and JVM kapt edit, removal, processor/options change and revert parity passed", flush=True)
 
 
@@ -234,22 +234,22 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
 }
 ''')
-    env = kiln_env({"PATH": str(gradle.parent) + os.pathsep + os.environ["PATH"]})
+    env = tandoor_env({"PATH": str(gradle.parent) + os.pathsep + os.environ["PATH"]})
     gradle_test = [str(gradle), ":lib:test", "-q", "--no-configuration-cache"]
     subprocess.run(gradle_test, cwd=root, env=env, check=True)
-    result = subprocess.run([kiln_bin(), "import"], cwd=root, text=True, capture_output=True, env=env)
+    result = subprocess.run([tandoor_bin(), "import"], cwd=root, text=True, capture_output=True, env=env)
     assert result.returncode == 0 and "versions, files and order" in result.stdout, (result.stdout, result.stderr)
-    model = root / ".kiln/gradle.json"
+    model = root / ".tandoor/gradle.json"
     snapshot = json.loads(model.read_text())
     assert snapshot["gradle"] == "9.9.4"
-    assert kiln(root, "check", "--model", str(model), "--offline")["variant"] == "main"
+    assert tandoor(root, "check", "--model", str(model), "--offline")["variant"] == "main"
     lib = next(m for m in snapshot["modules"] if m["path"] == ":lib")
     assert lib["tasks"]["kapt"]["javacOptions"] == {
         "-Xmaxerrs": "1", "-Xmaxwarns": "3", "-parameters": "", "-Xlint:-processing": "",
         "-Xdiags:verbose": "", "-encoding": "UTF-8",
     }
-    assert "[gaps]" not in (root / "kiln.lock").read_text()
-    assert kiln(root, "test", ":lib", "--once", "--locked")["passed"] == 1
+    assert "[gaps]" not in (root / "tandoor.lock").read_text()
+    assert tandoor(root, "test", ":lib", "--once", "--locked")["passed"] == 1
 
     # Both compilers must stop reporting processor errors at the imported limit.
     proc.write_text(proc.read_text().replace("String name = type", """
@@ -259,12 +259,12 @@ dependencies {
     failed = subprocess.run(gradle_test, cwd=root, env=env, text=True, capture_output=True)
     diagnostics = failed.stdout + failed.stderr
     assert failed.returncode and "kapt-error-1" in diagnostics and "kapt-error-2" not in diagnostics, diagnostics
-    broken = kiln(root, "test", ":lib", "--once", "--locked", ok=False)["broken"]
+    broken = tandoor(root, "test", ":lib", "--once", "--locked", ok=False)["broken"]
     assert [e["message"] for b in broken if b["step"] == ":lib kapt" for e in b["errors"]] == ["kapt-error-1"], broken
 
     lib["tasks"]["kapt"]["javacOptions"]["-Xmaxerrs"] = "2"
     changed = write(root, "changed.json", json.dumps(snapshot))
-    mismatch = subprocess.run([kiln_bin(), "import", "--model", changed], cwd=root, text=True, capture_output=True, env=env)
+    mismatch = subprocess.run([tandoor_bin(), "import", "--model", changed], cwd=root, text=True, capture_output=True, env=env)
     assert mismatch.returncode and "kapt javacOptions" in mismatch.stderr, (mismatch.stdout, mismatch.stderr)
     script = root / "lib/build.gradle.kts"
     original = script.read_text()
@@ -276,7 +276,7 @@ dependencies {
         'kapt { javacOptions { option("-processorpath", "unlocked.jar") } }',
     ]:
         script.write_text(original + override + "\n")
-        bad = subprocess.run([kiln_bin(), "import"], cwd=root, text=True, capture_output=True, env=env)
+        bad = subprocess.run([tandoor_bin(), "import"], cwd=root, text=True, capture_output=True, env=env)
         assert bad.returncode and "custom javacOptions" in bad.stderr, (bad.stdout, bad.stderr)
     assert "unlocked.jar" not in model.read_text()
     print("Gradle 9.9.4 kotlin(kapt) import and JVM tests passed", flush=True)

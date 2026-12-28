@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a separate five-module Kiln project from pinned KotlinConf sources."""
+"""Create a separate five-module Tandoor project from pinned KotlinConf sources."""
 import argparse
 from pathlib import Path
 import shutil
@@ -17,21 +17,21 @@ def migrate(source, dest, android_builder=None):
         raise ValueError("Choose a new destination outside the original checkout")
     dest = dest.resolve()
     with TemporaryDirectory(dir=dest.parent) as tmp:
-        gradle, kiln = prepare(source, Path(tmp))
-        add_application(gradle, kiln)
-        add_desktop(gradle, kiln)
+        gradle, tandoor = prepare(source, Path(tmp))
+        add_application(gradle, tandoor)
+        add_desktop(gradle, tandoor)
         project = ROOT_XDL.replace('"kotlinconf-core"', '"kotlinconf"')
         if android_builder is not None:
             if android_builder != "9.5.3":
                 raise ValueError("Unsupported experimental Android builder")
             project = project.replace('tools {', 'tools { androidBuilder "9.5.3",')
             print("Experiment with Android builder 9.5.3. The pinned Gradle project uses 9.3.3.")
-        (kiln / "kiln.xdl").write_text(project)
+        (tandoor / "tandoor.xdl").write_text(project)
         for name in ("LICENSE", "NOTICE"):
             if (gradle / name).is_file():
-                shutil.copyfile(gradle / name, kiln / name)
-        (kiln / "UPSTREAM").write_text(f"https://github.com/JetBrains/kotlinconf-app/tree/{REVISION}\n")
-        kiln.rename(dest)
+                shutil.copyfile(gradle / name, tandoor / name)
+        (tandoor / "UPSTREAM").write_text(f"https://github.com/JetBrains/kotlinconf-app/tree/{REVISION}\n")
+        tandoor.rename(dest)
     print(f"Prepared Android, desktop, shared, UI and core modules in {dest}")
 
 

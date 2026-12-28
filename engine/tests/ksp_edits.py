@@ -11,7 +11,7 @@ import tempfile
 import time
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
 def write(path, text):
@@ -20,14 +20,14 @@ def write(path, text):
 
 
 def project(root, count):
-    write(root / "kiln.xdl", """project {
+    write(root / "tandoor.xdl", """project {
   name "edits"
   defaultVariant "debug"
   tools { kotlin "2.4.21", ksp "2.3.12", androidBuildTools "36.0.0" }
   defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
 }
 """)
-    write(root / "app/kiln.xdl", """androidApplication {
+    write(root / "app/tandoor.xdl", """androidApplication {
   namespace "edits.app"
   applicationId "edits.app"
   versionCode 1
@@ -70,7 +70,7 @@ fun other(): Int {{ return {block} }}
 
 def build(root, label, *flags):
     start = time.monotonic()
-    result = subprocess.run(["kiln", "build", "--json", *flags], cwd=root,
+    result = subprocess.run(["tandoor", "build", "--json", *flags], cwd=root,
                             stdout=subprocess.PIPE, text=True)
     elapsed = time.monotonic() - start
     if result.returncode:
@@ -91,7 +91,7 @@ def build(root, label, *flags):
         steps["restore"] = steps.pop(":app ksp")
     print(f"{label:16} {elapsed:.3f}s  KSP {steps.get(':app ksp', 0):.3f}s  "
           f"Kotlin {steps.get(':app kotlin', 0):.3f}s" + ("  restored" if restored else ""), flush=True)
-    out = root / ".kiln/debug/app"
+    out = root / ".tandoor/debug/app"
     files = [p for part in ("ksp", "kotlin", "javac") for p in (out / part).rglob("*") if p.is_file()]
     assert any("Store_Impl" in p.name for p in files)
     files.append(Path(report["apk"]))
@@ -104,7 +104,7 @@ def custom_processor(root, source):
     write(source.parent / "Api.kt", """package edits.app
 interface Api { val priority: Int; fun render(): String }
 """)
-    write(provider / "kiln.xdl", """jvmLibrary {
+    write(provider / "tandoor.xdl", """jvmLibrary {
   dependencies { implementation ["com.google.devtools.ksp:symbol-processing-api:2.3.12"] }
 }
 """)
@@ -133,7 +133,7 @@ class Provider : SymbolProcessorProvider {
     }
 }
 """)
-    config = root / "app/kiln.xdl"
+    config = root / "app/tandoor.xdl"
     write(config, config.read_text().replace("ksp [", "ksp [:projects.codegen, "))
     write(source, data(1))
     _, _, first = build(root, "custom processor")
@@ -146,13 +146,13 @@ class Provider : SymbolProcessorProvider {
     _, steps, restored = build(root, "custom undo", *flags)
     assert "restore" in steps and restored == first
     write(source, data(1, block=2))
-    shutil.rmtree(root / ".kiln/debug")
+    shutil.rmtree(root / ".tandoor/debug")
     assert build(root, "custom clean", *flags)[2] == edited
 
     # A wrapper whose only delegate is an imported dependency always sees the
     # binary form of that interface. The generated wrapper itself stays fixed.
     api = source.parent / "Api.kt"
-    write(root / "api/kiln.xdl", "jvmLibrary {}\n")
+    write(root / "api/tandoor.xdl", "jvmLibrary {}\n")
     write(root / "api/src/main/kotlin/Api.kt", api.read_text().replace("edits.app", "edits.api"))
     api.unlink()
     write(config, config.read_text().replace("implementation [", "implementation [:projects.api, "))
@@ -165,7 +165,7 @@ class Provider : SymbolProcessorProvider {
     write(source, data(1, block=3))
     _, steps, edited = build(root, "external block", *flags)
     assert ":app ksp" in steps
-    shutil.rmtree(root / ".kiln/debug")
+    shutil.rmtree(root / ".tandoor/debug")
     assert build(root, "external clean", *flags)[2] == edited
 
 
@@ -195,7 +195,7 @@ def run(root, args):
         expected.append((label, text, outputs))
     print(f"expression median {statistics.median(times):.3f}s", flush=True)
     if args.check_steps:
-        app = root / ".kiln/debug/app"
+        app = root / ".tandoor/debug/app"
         _, signature, original = expected[-2]
         _, annotation, renamed = expected[-1]
         assert any("/ksp/" in p and original[p] != renamed.get(p) for p in original)
@@ -212,7 +212,7 @@ def run(root, args):
         assert ":app ksp" in steps and outputs == renamed
     for label, text, outputs in expected:
         write(source, text)
-        shutil.rmtree(root / ".kiln/debug")
+        shutil.rmtree(root / ".tandoor/debug")
         _, _, clean = build(root, "clean " + label, *flags)
         assert outputs == clean, (label, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)])
 
@@ -225,8 +225,8 @@ if __name__ == "__main__":
     parser.add_argument("--check-steps", action="store_true")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        os.environ["KILN_OUT"] = str(root / ".kiln")
+        os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
         try:
             run(root, parser.parse_args())
         finally:
-            subprocess.run(["kiln", "stop"], cwd=root, check=True)
+            subprocess.run(["tandoor", "stop"], cwd=root, check=True)

@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The name of a build file.
-pub const FILE: &str = "kiln.xdl";
+pub const FILE: &str = "tandoor.xdl";
 
 /// The whole project, evaluated.
 #[derive(Debug, Default)]
@@ -247,7 +247,7 @@ impl Kmp {
     }
 
     pub fn standard_set(name: &str) -> bool {
-        let schema = Schema::kiln();
+        let schema = Schema::tandoor();
         schema.scopes[schema.scope("KmpSets").unwrap()].props.iter().any(|p| &*p.name == name)
     }
 
@@ -1317,7 +1317,7 @@ impl Sources {
             String::from_utf8(b).map_err(|_| io(file, std::io::Error::other("it is not UTF-8 text")))
         });
         let text = read(FILE).map_err(|mut d| {
-            d.hint = "the folder of a project has a kiln.xdl with `project { ... }`".into();
+            d.hint = "the folder of a project has a tandoor.xdl with `project { ... }`".into();
             vec![d]
         })?;
         let catalog = match read(catalog::FILE) {
@@ -1436,7 +1436,7 @@ pub struct Evaluated<'a> {
 
 impl<'a> Evaluated<'a> {
     pub fn new(sources: &'a Sources) -> Evaluated<'a> {
-        let s = Schema::kiln();
+        let s = Schema::tandoor();
         let mut errors = vec![];
         let none = Rules::none(s);
         let mut project = None;
@@ -1452,7 +1452,7 @@ impl<'a> Evaluated<'a> {
                 errors.append(&mut m.errors);
             } else {
                 let at = sources.project.blocks[0].span.start;
-                errors.push(sources.project.error(at, "the kiln.xdl at the top describes the project, not a module", "write `project { name \"...\" }` here and move the module into a folder"));
+                errors.push(sources.project.error(at, "the tandoor.xdl at the top describes the project, not a module", "write `project { name \"...\" }` here and move the module into a folder"));
             }
         }
         let rules = Rules::read(s, &sources.project, true, &mut errors);
@@ -1489,7 +1489,7 @@ impl<'a> Evaluated<'a> {
     pub fn place(&self, doc: &'a Document, at: Origin) -> (&'a str, u32) {
         let doc = match at.by {
             By::File => doc,
-            By::Schema => return ("kiln.xdls", self.s.doc.at(at.pos).0),
+            By::Schema => return ("tandoor.xdls", self.s.doc.at(at.pos).0),
             _ => &self.sources.project,
         };
         (&doc.file, doc.at(at.pos).0)
@@ -2050,11 +2050,11 @@ impl<'e, 'a> Build<'e, 'a> {
         all
     }
 
-    /// The version of a tool whose major versions Kiln knows how to run.
+    /// The version of a tool whose major versions Tandoor knows how to run.
     fn tool_version(&mut self, r: See<'e, 'a>, tool: &str) -> String {
         let version = self.version(r, "version").unwrap_or_default();
         if let Some(at) = self.get(r, "version").map(|i| i.at).filter(|_| !version.is_empty() && !(version.starts_with("1.") && version.bytes().all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)))) {
-            self.error(at, format!("Kiln cannot run {tool} {version}"), format!("use a version 1.x of {tool}"));
+            self.error(at, format!("Tandoor cannot run {tool} {version}"), format!("use a version 1.x of {tool}"));
         }
         version
     }
@@ -2421,7 +2421,7 @@ impl<'e, 'a> Build<'e, 'a> {
         }
         if features.data_binding.is_some() && testing.fixtures.as_ref().is_some_and(|f| f.android_resources) {
             if let Some(i) = self.rec(r, "testing").and_then(|t| self.rec(t, "fixtures")).and_then(|f| self.get(f, "androidResources")) {
-                self.error(i.at, format!("{} has data binding, and Kiln does not have it for test fixtures with Android resources", m.path), "remove `androidResources`, or move the layouts of the fixtures to a library");
+                self.error(i.at, format!("{} has data binding, and Tandoor does not have it for test fixtures with Android resources", m.path), "remove `androidResources`, or move the layouts of the fixtures to a library");
             }
         }
         (Module {
@@ -2482,7 +2482,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 attach: self.text(x, "attach").unwrap_or_default(),
                 inputs: self.texts(x, "inputs"), args: self.texts(x, "args"), outputs: self.texts(x, "outputs"),
             };
-            let valid = |s: &str| !s.contains(['\\', '\0']) && s.split('/').all(|p| !matches!(p, "" | "." | ".." | ".kiln" | ".git"));
+            let valid = |s: &str| !s.contains(['\\', '\0']) && s.split('/').all(|p| !matches!(p, "" | "." | ".." | ".tandoor" | ".git"));
             let mut bad = |msg: &str| self.error(i.at, format!("step '{}': {msg}", step.name), "");
             if step.name.is_empty() || !step.name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) || !names.insert(step.name.to_ascii_lowercase()) {
                 bad("use a unique name with letters, digits, hyphens or underscores");
@@ -2636,7 +2636,7 @@ impl<'e, 'a> Build<'e, 'a> {
             let flatten = self.flag(x, "flatten");
             let source_dir = self.text(x, "sourceDir");
             if let Some(dir) = &source_dir {
-                if dir.contains(['\\', '\0', ':']) || dir.split('/').any(|p| matches!(p, "" | "." | ".." | ".kiln" | "build")) {
+                if dir.contains(['\\', '\0', ':']) || dir.split('/').any(|p| matches!(p, "" | "." | ".." | ".tandoor" | "build")) {
                     self.error(i.at, format!("generatedAssets '{name}' has invalid sourceDir"), "use a module-relative source folder without '..' or build outputs");
                 }
                 if from_list.is_none() || has_from || !include.is_empty() || !exclude.is_empty() || flatten {
@@ -3053,7 +3053,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             if matches!(id.as_str(), Metro::PLUGIN | "androidx.compose.compiler.plugins.kotlin" |
                 "org.jetbrains.kotlinx.serialization" | "org.jetbrains.kotlin.parcelize" | "org.jetbrains.kotlin.kapt3") {
-                self.error(i.at, format!("{id} is a built-in compiler plugin"), "use its dedicated Kiln feature");
+                self.error(i.at, format!("{id} is a built-in compiler plugin"), "use its dedicated Tandoor feature");
             }
             if all.iter().any(|p| p.id == id) {
                 self.error(i.at, format!("compiler plugin {id} occurs twice"), "list all its options together");

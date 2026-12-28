@@ -10,7 +10,7 @@ from statistics import median
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from kmp import KILN
+from kmp import TANDOOR
 from kotlinconf_android import APP, APK, add_application, compare
 from kotlinconf_core import REVISION, run
 from kotlinconf_shared import prepare
@@ -31,32 +31,32 @@ def verify(apk, text, payload):
 
 
 def profile(source, work, rounds):
-    gradle, kiln = prepare(source, work)
-    add_application(gradle, kiln)
-    binary = str(Path(KILN).resolve())
+    gradle, tandoor = prepare(source, work)
+    add_application(gradle, tandoor)
+    binary = str(Path(TANDOOR).resolve())
     commands = {
         "gradle": ["./gradlew", APP + ":assembleDebug", "--configuration-cache", "--no-build-cache", "--offline"],
-        "kiln": [binary, "build", APP, "--variant", "debug", "--locked", "--offline"],
+        "tandoor": [binary, "build", APP, "--variant", "debug", "--locked", "--offline"],
     }
-    roots = {"gradle": gradle, "kiln": kiln}
-    env = dict(os.environ, KILN_CACHE="off")
-    for name in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+    roots = {"gradle": gradle, "tandoor": tandoor}
+    env = dict(os.environ, TANDOOR_CACHE="off")
+    for name in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         env.pop(name, None)
     env["PATH"] = str(Path(env["JAVA_HOME"]) / "bin") + os.pathsep + env["PATH"]
     asset = (gradle / ASSET).read_bytes()
     original = (gradle / SOURCE).read_bytes()
     assert original.count(MESSAGE) == 1
     samples = []
-    run(kiln, [binary, "lock", APP, "--variant", "debug", "--offline"], env)
+    run(tandoor, [binary, "lock", APP, "--variant", "debug", "--offline"], env)
     try:
         for name, cmd in commands.items():
             print(f"Warming {name}", flush=True)
             run(roots[name], cmd, env)
-        products = list((kiln / ".kiln/debug").rglob("*.apk"))
+        products = list((tandoor / ".tandoor/debug").rglob("*.apk"))
         if len(products) != 1:
             raise ValueError(f"Expected one debug APK, got {products}")
-        apks = {"gradle": gradle / APK, "kiln": products[0]}
-        baseline = compare(apks["gradle"], apks["kiln"])
+        apks = {"gradle": gradle / APK, "tandoor": products[0]}
+        baseline = compare(apks["gradle"], apks["tandoor"])
         for index in range(rounds):
             # The leading tool alternates. Use a fresh marker on every edit.
             order = list(commands)[::1 if index % 2 == 0 else -1]
@@ -73,17 +73,17 @@ def profile(source, work, rounds):
                     seconds = run(root, commands[name], env)
                     verify(apks[name], text, payload)
                     checksum = sha(apks[name].read_bytes())
-                    if name == "kiln" and text == MESSAGE and payload == asset and checksum != baseline[name]["apk_sha256"]:
-                        raise ValueError("Kiln failed to restore the original signed APK")
+                    if name == "tandoor" and text == MESSAGE and payload == asset and checksum != baseline[name]["apk_sha256"]:
+                        raise ValueError("Tandoor failed to restore the original signed APK")
                     print(f"{name} {index + 1} {phase} {seconds:.3f}s", flush=True)
                     samples.append(dict(tool=name, round=index + 1, phase=phase, load_1min=load,
                                         seconds=seconds, apk_sha256=checksum))
     finally:
-        run(kiln, [binary, "stop"], env)
+        run(tandoor, [binary, "stop"], env)
     medians = {name: {phase: median(s["seconds"] for s in samples if s["phase"] == phase and s["tool"] == name)
                       for phase in sorted({s["phase"] for s in samples})} for name in commands}
-    commands["kiln"][0] = "kiln"
-    return dict(revision=REVISION, kiln_sha256=sha(Path(binary).read_bytes()), platform=platform.platform(),
+    commands["tandoor"][0] = "tandoor"
+    return dict(revision=REVISION, tandoor_sha256=sha(Path(binary).read_bytes()), platform=platform.platform(),
                 cpu_count=os.cpu_count(), commands=commands, baseline=baseline, samples=samples, median_seconds=medians)
 
 

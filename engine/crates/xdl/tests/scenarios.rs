@@ -1,10 +1,10 @@
-//! Runs the scenario files of XDL's reference implementation that fall in Kiln's subset
+//! Runs the scenario files of XDL's reference implementation that fall in Tandoor's subset
 //! (see `tests/scenarios/NOTICE`).
 
-use kiln_xdl::diag::Diag;
-use kiln_xdl::eval::{check, literal, By, Item, Merge, Rec, Rules, Val};
-use kiln_xdl::schema::{Schema, Ty};
-use kiln_xdl::syntax::{parse, Document, Kind, Span, Value};
+use tandoor_xdl::diag::Diag;
+use tandoor_xdl::eval::{check, literal, By, Item, Merge, Rec, Rules, Val};
+use tandoor_xdl::schema::{Schema, Ty};
+use tandoor_xdl::syntax::{parse, Document, Kind, Span, Value};
 use serde_json::Value as Json;
 use std::fmt::Write;
 
@@ -76,7 +76,7 @@ fn tree(d: &Document) -> String {
             Kind::Bool(b) => format!("BoolValue {b}"),
             Kind::Int(i) => format!("IntValue {i}"),
             Kind::Float(f) => format!("FloatValue {f}"),
-            Kind::Str(s) => format!("StringValue {}", kiln_xdl::syntax::quote(s)),
+            Kind::Str(s) => format!("StringValue {}", tandoor_xdl::syntax::quote(s)),
             Kind::Sym(s) => format!("SymbolValue :{s}"),
             Kind::Ident(s) => format!("IdentifierValue \"{s}\""),
             Kind::List(_) => "List".into(),
@@ -104,7 +104,7 @@ fn tree(d: &Document) -> String {
             _ => {}
         }
     }
-    fn props(d: &Document, b: &kiln_xdl::syntax::Block, pad: usize, out: &mut String) {
+    fn props(d: &Document, b: &tandoor_xdl::syntax::Block, pad: usize, out: &mut String) {
         for p in &b.props {
             let (l, c) = d.at(p.name.span.start);
             let _ = writeln!(out, "{:pad$}Property \"{}\" @{l}:{c}", "", p.name.text);
@@ -153,7 +153,7 @@ fn evaluation() {
         let mut merge = Merge::new(&schema, &rules, &doc);
         let rec = merge.root(root, preset, &doc.blocks[0]);
         errors.append(&mut merge.errors);
-        // Kiln leaves out two operations, and so does its list of them.
+        // Tandoor leaves out two operations, and so does its list of them.
         let want = text(c, "errors").replace(", restrict}", "}").replace("sort, ", "").replace(" / 'restrict'", "");
         same("errors", &want, &lines(&errors))?;
         if errors.is_empty() && !text(c, "definition").is_empty() {
@@ -165,7 +165,7 @@ fn evaluation() {
     });
 }
 
-/// Without what Kiln does not keep: the elements that a `remove` took, and the rules shown as values (they are not
+/// Without what Tandoor does not keep: the elements that a `remove` took, and the rules shown as values (they are not
 /// values in effect).
 fn comparable(dump: &str) -> String {
     let mut out: Vec<&str> = vec![];
@@ -224,7 +224,7 @@ fn value(s: &Schema, rules: &Rules, file: &str, item: &Item, line: String, decla
     match &item.val {
         Val::One(v) => {
             let v = match &v.kind {
-                Kind::Ident(t) => kiln_xdl::syntax::quote(t),
+                Kind::Ident(t) => tandoor_xdl::syntax::quote(t),
                 _ => literal(v),
             };
             let _ = match (declared, union) {
@@ -265,7 +265,7 @@ fn value(s: &Schema, rules: &Rules, file: &str, item: &Item, line: String, decla
             let p = pad + 2;
             for (k, x) in entries {
                 let key = match &k.kind {
-                    Kind::Ident(t) => kiln_xdl::syntax::quote(t),
+                    Kind::Ident(t) => tandoor_xdl::syntax::quote(t),
                     _ => literal(k),
                 };
                 let simple = matches!(x.val, Val::One(_)) && !matches!(**e, Ty::Alias(_));
@@ -287,8 +287,8 @@ fn value(s: &Schema, rules: &Rules, file: &str, item: &Item, line: String, decla
 #[test]
 fn formatting() {
     run("format", true, |c| {
-        let once = kiln_xdl::format::format("config", text(c, "input")).map_err(|e| e.to_string())?;
-        let twice = kiln_xdl::format::format("config", &once).map_err(|e| format!("its own output: {e}\n{once}"))?;
+        let once = tandoor_xdl::format::format("config", text(c, "input")).map_err(|e| e.to_string())?;
+        let twice = tandoor_xdl::format::format("config", &once).map_err(|e| format!("its own output: {e}\n{once}"))?;
         same("the same again", &once, &twice)?;
         same("text", text(c, "output"), &once)
     });
@@ -299,10 +299,10 @@ fn formatting() {
 fn formatting_keeps_the_tree() {
     run("syntax", false, |c| {
         let Ok(before) = parse("config", text(c, "source").into()) else { return Ok(()) };
-        let once = kiln_xdl::format::format("config", text(c, "source")).map_err(|e| e.to_string())?;
+        let once = tandoor_xdl::format::format("config", text(c, "source")).map_err(|e| e.to_string())?;
         let after = parse("config", once.clone()).map_err(|e| format!("{e}\n{once}"))?;
         let bare = |d: &Document| tree(d).lines().map(|l| l.rfind(" @").map_or(l, |i| &l[..i]).to_string()).collect::<Vec<_>>().join("\n");
         same("tree", &bare(&before), &bare(&after))?;
-        same("the same again", &once, &kiln_xdl::format::format("config", &once).unwrap())
+        same("the same again", &once, &tandoor_xdl::format::format("config", &once).unwrap())
     });
 }

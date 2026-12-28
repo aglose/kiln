@@ -722,13 +722,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "kiln"
+name = "tandoor"
 version = "0.0.1"
 dependencies = [
  "blake3",
- "kiln-android",
- "kiln-resolve",
- "kiln-xdl",
+ "tandoor-android",
+ "tandoor-resolve",
+ "tandoor-xdl",
  "roxmltree 0.21.3",
  "serde",
  "serde_json",
@@ -738,7 +738,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kiln-android"
+name = "tandoor-android"
 version = "0.0.1"
 dependencies = [
  "crc32fast",
@@ -754,7 +754,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kiln-resolve"
+name = "tandoor-resolve"
 version = "0.0.1"
 dependencies = [
  "roxmltree 0.20.0",
@@ -765,7 +765,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kiln-xdl"
+name = "tandoor-xdl"
 version = "0.0.1"
 dependencies = [
  "serde_json",

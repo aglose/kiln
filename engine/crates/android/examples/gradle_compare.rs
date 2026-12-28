@@ -6,14 +6,14 @@
 //! The project must have been built by Gradle: the order of the resource layers and the merged manifest are read from
 //! its build folder. Nothing is written there.
 
-use kiln_android::aapt2::{list_res, Aapt2, Link};
-use kiln_android::apk::{self, Source};
-use kiln_android::generated::{self, BuildConfigOf, Field};
-use kiln_android::javares::{Input, Scope};
-use kiln_android::packaging::{Rules, APK_EXCLUDES};
-use kiln_android::symbols::{check_duplicates, parse_file, FileSymbols, Table, Type};
-use kiln_android::zip::Archive;
-use kiln_android::{aar, assets, dupclasses, javares, native, par_map, rclass, sign, Error, Result};
+use tandoor_android::aapt2::{list_res, Aapt2, Link};
+use tandoor_android::apk::{self, Source};
+use tandoor_android::generated::{self, BuildConfigOf, Field};
+use tandoor_android::javares::{Input, Scope};
+use tandoor_android::packaging::{Rules, APK_EXCLUDES};
+use tandoor_android::symbols::{check_duplicates, parse_file, FileSymbols, Table, Type};
+use tandoor_android::zip::Archive;
+use tandoor_android::{aar, assets, dupclasses, javares, native, par_map, rclass, sign, Error, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -187,7 +187,7 @@ fn run(model: &Path, aapt2_jar: &Path, android_jar: &Path, gradle_apk: &Path, ke
     Count::maps(&gradle_files, &our_files).print("generated files, byte for byte");
 
     // 3. Resources: every file compiled for itself, then linked in the order that Gradle recorded.
-    let aapt = Aapt2::new(&kiln_android::aapt2::unpack(aapt2_jar, &store)?, THREADS);
+    let aapt = Aapt2::new(&tandoor_android::aapt2::unpack(aapt2_jar, &store)?, THREADS);
     let flat = out.join("flat");
     io(&flat, std::fs::create_dir_all(&flat))?;
     let t = Instant::now();
@@ -430,7 +430,7 @@ fn walk(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(out)
 }
 
-fn note(all: &mut BTreeMap<(Type, String, String), Vec<String>>, layer: &str, files: &[kiln_android::aapt2::ResFile], symbols: &[FileSymbols]) {
+fn note(all: &mut BTreeMap<(Type, String, String), Vec<String>>, layer: &str, files: &[tandoor_android::aapt2::ResFile], symbols: &[FileSymbols]) {
     for (f, s) in files.iter().zip(symbols) {
         let config = f.folder.split_once('-').map_or("", |c| c.1);
         for (k, n, _) in &s.definitions {

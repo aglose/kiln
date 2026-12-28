@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from kmp import KILN, kiln, write
+from kmp import TANDOOR, tandoor, write
 
 COMMON = '''package sample
 import androidx.compose.runtime.Composable
@@ -33,8 +33,8 @@ fun create() = createGraph<Graph>().service
 
 
 def check(root):
-    write(root, "kiln.xdl", 'project { name "incremental", tools { kotlin "2.5.0" } }')
-    config = write(root, "shared/kiln.xdl", '''kmpLibrary {
+    write(root, "tandoor.xdl", 'project { name "incremental", tools { kotlin "2.5.0" } }')
+    config = write(root, "shared/tandoor.xdl", '''kmpLibrary {
   jvm { java 21 }
   android { namespace "sample.shared", compileSdk 36, minSdk 28 }
   kotlin {
@@ -70,10 +70,10 @@ def check(root):
     targets = {"jvm": "jar", "android": "aar"}
     actual = {name: write(root, f"shared/src/{name}Main/kotlin/Platform.kt",
                           f'package sample\n@androidx.compose.runtime.Composable actual fun heading() = "hello"\nactual fun platform() = "{name}"\n') for name in targets}
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
 
     def build(name, offline=True, ok=True):
-        return kiln(root, "build", ":shared", "--target", name, "--locked",
+        return tandoor(root, "build", ":shared", "--target", name, "--locked",
                     *(["--offline"] if offline else []), ok=ok)
 
     def product(name, *, offline=True, restored=False):
@@ -92,18 +92,18 @@ def check(root):
         return hashlib.sha256(archive.read_bytes()).hexdigest()
 
     def clean(name):
-        subprocess.run([KILN, "stop"], cwd=root, check=True)
-        shutil.rmtree(root / ".kiln")
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        shutil.rmtree(root / ".tandoor")
         return product(name)
 
     for name, source in actual.items():
-        if (root / ".kiln").exists():
-            subprocess.run([KILN, "stop"], cwd=root, check=True)
-            shutil.rmtree(root / ".kiln")
+        if (root / ".tandoor").exists():
+            subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+            shutil.rmtree(root / ".tandoor")
         baseline = product(name, offline=False)
         # Plugin-bearing modules always compile whole targets. Preserve the
         # dependency lookups needed on the next build without building an IC graph.
-        lookups, = (root / ".kiln").rglob("names")
+        lookups, = (root / ".tandoor").rglob("names")
         assert lookups.stat().st_size and not (lookups.parent / "ic").exists()
         original_names = lookups.read_bytes()
         original = source.read_text()
@@ -182,12 +182,12 @@ def check(root):
 
 
 if __name__ == "__main__":
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
     os.environ.pop("CI", None)
-    with TemporaryDirectory(prefix="kiln-kmp-ic-") as tmp:
+    with TemporaryDirectory(prefix="tandoor-kmp-ic-") as tmp:
         root = Path(tmp).resolve()
         try:
             check(root)
         finally:
-            subprocess.run([KILN, "stop"], cwd=root)
+            subprocess.run([TANDOOR, "stop"], cwd=root)

@@ -5,7 +5,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from aidl_apt import kiln, sha256
+from aidl_apt import tandoor, sha256
 from kapt import write
 
 
@@ -42,7 +42,7 @@ public class {name} {{ public static int number() {{ return 1; }} }}
 def lists(root):
     result = {}
     values = []
-    for line in (root / "kiln.lock").read_text().splitlines():
+    for line in (root / "tandoor.lock").read_text().splitlines():
         if line.startswith("["):
             values = result[line] = []
         elif line:
@@ -51,18 +51,18 @@ def lists(root):
 
 
 def snapshots(root):
-    state = json.loads((root / ".kiln/debug/state.json").read_text())
+    state = json.loads((root / ".tandoor/debug/state.json").read_text())
     return len(state["steps"][":app kotlin"]["compiled"])
 
 
 def check(root):
     repository(root)
-    write(root, "kiln.xdl", f"""project {{
+    write(root, "tandoor.xdl", f"""project {{
   name "strict"
   tools {{ kotlin "2.3.0" }}
   repositories [{{ url "{(root / 'repo').as_uri()}", only ["example"], exclusive true }}, :google, :mavenCentral]
 }}""")
-    write(root, "shared/kiln.xdl", """jvmLibrary {
+    write(root, "shared/tandoor.xdl", """jvmLibrary {
   dependencies {
     api ["example:ProjectApi:1"]
     compileOnlyApi ["example:CompileApi:1"]
@@ -70,8 +70,8 @@ def check(root):
   }
 }""")
     for name in ("left", "right"):
-        write(root, f"{name}/kiln.xdl", "jvmLibrary { dependencies { api [:projects.shared] } }")
-    config = write(root, "app/kiln.xdl", """androidApplication {
+        write(root, f"{name}/tandoor.xdl", "jvmLibrary { dependencies { api [:projects.shared] } }")
+    config = write(root, "app/tandoor.xdl", """androidApplication {
   namespace "sample.app"
   applicationId "sample.app"
   compileSdk 36
@@ -93,7 +93,7 @@ public class Reader { int read() { return example.Bridge.number(); } }
 """)
     args = ("build", ":app", "--once")
     offline = (*args, "--offline", "--locked")
-    first = sha256(root / kiln(root, *args)["apk"])
+    first = sha256(root / tandoor(root, *args)["apk"])
     baseline = lists(root)
     before = snapshots(root)
     full = baseline["[compile :app debug]"]
@@ -101,8 +101,8 @@ public class Reader { int read() { return example.Bridge.number(); } }
     assert "example:PrivateImpl:1" not in full and full.count(":shared") == 1
     strict = config.read_text().replace("  namespace", "  strictDeps true\n  namespace")
     config.write_text(strict)
-    assert "kiln.lock" in str(kiln(root, *offline, ok=False))
-    assert sha256(root / kiln(root, *args)["apk"]) == first
+    assert "tandoor.lock" in str(tandoor(root, *offline, ok=False))
+    assert sha256(root / tandoor(root, *args)["apk"]) == first
     selected = lists(root)
     assert selected["[compile :app debug]"] == full
     assert selected["[runtime :app debug]"] == baseline["[runtime :app debug]"]
@@ -119,18 +119,18 @@ public class Reader { int read() { return example.Bridge.number(); } }
     jars = lambda entries: sum(entry.startswith("example:") for entry in entries)
     assert (jars(full), jars(narrowed)) == (7, 5)
     print(f"App Kotlin classpath snapshots {before} -> {after}. Fixture JARs {jars(full)} -> {jars(narrowed)}.")
-    assert not kiln(root, *offline)["steps"]
+    assert not tandoor(root, *offline)["steps"]
 
-    lock = root / "kiln.lock"
+    lock = root / "tandoor.lock"
     text = lock.read_text()
     lock.write_text(text.replace("[strictCompile :app debug]", "[other :app debug]"))
-    assert "lacks [strictCompile :app debug]" in str(kiln(root, *offline, ok=False))
+    assert "lacks [strictCompile :app debug]" in str(tandoor(root, *offline, ok=False))
     lock.write_text(text.replace("[strictCompile :app debug]", "[strictCompile :app debug]\nexample:Hidden:1"))
-    assert "ordered subset" in str(kiln(root, *offline, ok=False))
+    assert "ordered subset" in str(tandoor(root, *offline, ok=False))
     lock.write_text(text)
 
     def missing(step):
-        report = kiln(root, *offline, ok=False)
+        report = tandoor(root, *offline, ok=False)
         assert report["failed"][0]["step"] == step, report
         errors = str(report)
         assert all(part in errors for part in ["strictDeps", "example:Hidden:1", "dependencies.implementation"]), errors
@@ -140,11 +140,11 @@ public class Reader { int read() { return example.Bridge.number(); } }
     source.write_text(source.read_text().replace("Bridge", "Hidden"))
     missing(":app kotlin")
     config.write_text(strict.replace('"example:Bridge:1"', '"example:Bridge:1", "example:Hidden:1"'))
-    restored = sha256(root / kiln(root, *args)["apk"])
+    restored = sha256(root / tandoor(root, *args)["apk"])
     assert "example:Hidden:1" in lists(root)["[strictCompile :app debug]"]
     source.write_text(source.read_text().replace("read() = ", "read() = 3 + "))
-    edited = sha256(root / kiln(root, *offline)["apk"])
-    fresh = kiln(root, *offline, env={"KILN_OUT": str(root.parent / "clean")})
+    edited = sha256(root / tandoor(root, *offline)["apk"])
+    fresh = tandoor(root, *offline, env={"TANDOOR_OUT": str(root.parent / "clean")})
     assert restored != edited == sha256(root / fresh["apk"])
     print("Strict Kotlin and Java diagnostics, ordered classpaths, runtime and clean APK parity passed.")
 

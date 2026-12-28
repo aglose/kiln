@@ -36,7 +36,7 @@ pub fn did_you_mean<'a>(name: &str, candidates: impl IntoIterator<Item = &'a str
         if near.iter().any(|(_, n)| *n == c) {
             continue;
         }
-        // Kiln's names are long words put together, so a third of the letters may differ.
+        // Tandoor's names are long words put together, so a third of the letters may differ.
         if d <= (name.chars().count().max(c.chars().count()) / 3).max(1) {
             near.push((d, c));
         }

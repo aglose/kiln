@@ -586,11 +586,11 @@ def build_aab(
                 archive.writestr(duplicate_entry, b"dup")
 
 
-def write_r8_dir(directory, *, mapping=DEFAULT_MAPPING, config=DEFAULT_CONFIG, seeds=DEFAULT_SEEDS, kiln_layout=False):
+def write_r8_dir(directory, *, mapping=DEFAULT_MAPPING, config=DEFAULT_CONFIG, seeds=DEFAULT_SEEDS, tandoor_layout=False):
     directory.mkdir(parents=True, exist_ok=True)
     if mapping is not None:
         (directory / "mapping.txt").write_bytes(mapping.encode("utf-8") if isinstance(mapping, str) else mapping)
-    sub = directory / "r8" if kiln_layout else directory
+    sub = directory / "r8" if tandoor_layout else directory
     sub.mkdir(parents=True, exist_ok=True)
     if config is not None:
         (sub / "configuration.txt").write_text(config, encoding="utf-8")
@@ -604,9 +604,9 @@ class ReleaseQualificationTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.ref_aab = self.root / "gradle-release.aab"
-        self.cand_aab = self.root / "kiln-release.aab"
+        self.cand_aab = self.root / "tandoor-release.aab"
         self.ref_r8 = self.root / "gradle-r8"
-        self.cand_r8 = self.root / "kiln-r8"
+        self.cand_r8 = self.root / "tandoor-r8"
         self.env = {"JAVA_HOME": "/fake-jdk", "PATH": os.environ.get("PATH", "")}
 
     def _make_matching_pair(self, **overrides):
@@ -645,8 +645,8 @@ class ReleaseQualificationTests(unittest.TestCase):
         }
         build_aab(self.ref_aab, **ref_aab_opts)
         build_aab(self.cand_aab, **cand_aab_opts)
-        write_r8_dir(self.ref_r8, mapping=ref_map, config=ref_cfg, seeds=ref_seeds, kiln_layout=False)
-        write_r8_dir(self.cand_r8, mapping=cand_map, config=cand_cfg, seeds=cand_seeds, kiln_layout=True)
+        write_r8_dir(self.ref_r8, mapping=ref_map, config=ref_cfg, seeds=ref_seeds, tandoor_layout=False)
+        write_r8_dir(self.cand_r8, mapping=cand_map, config=cand_cfg, seeds=cand_seeds, tandoor_layout=True)
 
     def _mock_jdk(self, *, jarsigner_ref=JDK21_BENIGN_JARSIGNER, jarsigner_cand=JDK21_BENIGN_JARSIGNER,
                   keytool_ref=None, keytool_cand=None):
@@ -705,7 +705,7 @@ class ReleaseQualificationTests(unittest.TestCase):
         checks = result["checks"]
         self.assertEqual(checks["abis"], ["arm64-v8a", "armeabi-v7a"])
         self.assertEqual(checks["gradle_dex_files"], 2)
-        self.assertEqual(checks["kiln_dex_files"], 1)
+        self.assertEqual(checks["tandoor_dex_files"], 1)
         self.assertEqual(checks["r8_rules"], 2)
         self.assertEqual(checks["r8_mapped_classes"], 3)
         self.assertEqual(checks["r8_compose_entries"], 1)
@@ -874,7 +874,7 @@ class ReleaseQualificationTests(unittest.TestCase):
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
 
     def test_payload_abi_dex_and_metadata_checks_fail_closed(self):
-        # ABI mismatch between Gradle and Kiln
+        # ABI mismatch between Gradle and Tandoor
         self._make_matching_pair(cand={"abis": ("arm64-v8a",)})
         with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"ABIs differ.*armeabi-v7a"):
             hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
@@ -976,13 +976,13 @@ class ReleaseQualificationTests(unittest.TestCase):
 
         # R8 configuration rule diff fails closed
         self._make_matching_pair(cand={"r8_dir_config": "-keep class org.example.release.MainActivity { *; }\n"})
-        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"R8 configuration rules differ \(only_gradle=2 only_kiln=1\)"):
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"R8 configuration rules differ \(only_gradle=2 only_tandoor=1\)"):
             hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
 
         # R8 seeds diff fails closed
         self._make_matching_pair(cand={"r8_dir_seeds": "org.example.release.MainActivity\n"})
-        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"R8 seeds differ \(only_gradle=1 only_kiln=0\)"):
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"R8 seeds differ \(only_gradle=1 only_tandoor=0\)"):
             hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
 
@@ -992,12 +992,12 @@ class ReleaseQualificationTests(unittest.TestCase):
             "proguard_map_bytes": cand_no_compose.encode("utf-8"),
             "r8_dir_mapping": cand_no_compose,
         })
-        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"Compose stack trace entries differ \(only_gradle=1 only_kiln=0\)"):
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, r"Compose stack trace entries differ \(only_gradle=1 only_tandoor=0\)"):
             hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
 
         # R8 original class drift fails closed and redacts private class names
-        drifted_map = DEFAULT_MAPPING.replace("org.example.release.Repo", "org.private.SecretKilnClass")
+        drifted_map = DEFAULT_MAPPING.replace("org.example.release.Repo", "org.private.SecretTandoorClass")
         self._make_matching_pair(cand={
             "proguard_map_bytes": drifted_map.encode("utf-8"),
             "r8_dir_mapping": drifted_map,
@@ -1007,9 +1007,9 @@ class ReleaseQualificationTests(unittest.TestCase):
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
         self.assertEqual(
             str(ctx.exception),
-            "R8 mapping classes differ (only_gradle=1 only_kiln=1; synth=0/0 merged=0/0 unmerged=1/1)",
+            "R8 mapping classes differ (only_gradle=1 only_tandoor=1; synth=0/0 merged=0/0 unmerged=1/1)",
         )
-        self.assertNotIn("SecretKilnClass", str(ctx.exception))
+        self.assertNotIn("SecretTandoorClass", str(ctx.exception))
 
     def test_r8_startup_optimization_dex_binding_and_class_breakdown(self):
         # Missing startupOptimization / startup DEX is reported directly via r8_metadata.
@@ -1071,7 +1071,7 @@ class ReleaseQualificationTests(unittest.TestCase):
         with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
             hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
-        self.assertEqual(str(ctx.exception), "R8 kept unobfuscated classes differ (only_gradle=1 only_kiln=0)")
+        self.assertEqual(str(ctx.exception), "R8 kept unobfuscated classes differ (only_gradle=1 only_tandoor=0)")
         self.assertNotIn("SecretKept", str(ctx.exception))
 
         # Actionable breakdown separates synth, horizontally merged/inlined, and unmerged classes.
@@ -1079,14 +1079,14 @@ class ReleaseQualificationTests(unittest.TestCase):
             DEFAULT_MAPPING
             + "org.private.SynthA -> a.s1:\n"
             + '    # {"id":"com.android.tools.r8.synthesized"}\n'
-            + "org.private.MergedIntoKiln -> a.m1:\n"
+            + "org.private.MergedIntoTandoor -> a.m1:\n"
             + "org.private.OnlyGradleReal -> a.r1:\n"
         )
         cand_map = (
             DEFAULT_MAPPING.replace(
                 "org.example.release.Repo -> a.b:\n",
                 "org.example.release.Repo -> z.b:\n"
-                "    1:1:void org.private.MergedIntoKiln.run():10:10 -> f\n",
+                "    1:1:void org.private.MergedIntoTandoor.run():10:10 -> f\n",
             )
             + "org.private.Other$$ExternalSyntheticLambda0 -> z.s2:\n"
         )
@@ -1099,9 +1099,9 @@ class ReleaseQualificationTests(unittest.TestCase):
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
         self.assertEqual(
             str(ctx.exception),
-            "R8 mapping classes differ (only_gradle=3 only_kiln=1; synth=1/1 merged=1/0 unmerged=1/0)",
+            "R8 mapping classes differ (only_gradle=3 only_tandoor=1; synth=1/1 merged=1/0 unmerged=1/0)",
         )
-        for secret in ("SynthA", "MergedIntoKiln", "OnlyGradleReal", "ExternalSyntheticLambda0"):
+        for secret in ("SynthA", "MergedIntoTandoor", "OnlyGradleReal", "ExternalSyntheticLambda0"):
             self.assertNotIn(secret, str(ctx.exception))
 
     def test_service_loader_deobfuscation_and_dex_integrity(self):
@@ -1165,7 +1165,7 @@ class ReleaseQualificationTests(unittest.TestCase):
         with self._mock_jdk(), self.assertRaises(hr.Blocked) as ctx:
             hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
-        self.assertEqual(str(ctx.exception), "AAB service loader inventory differs (only_gradle=1 only_kiln=0)")
+        self.assertEqual(str(ctx.exception), "AAB service loader inventory differs (only_gradle=1 only_tandoor=0)")
         self.assertNotIn("MyService", str(ctx.exception))
 
         # Provider implementation missing from DEX fails closed.
@@ -1255,8 +1255,8 @@ class ReleaseQualificationTests(unittest.TestCase):
                        reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
         msg = str(ctx.exception)
         self.assertIn("AAB resource table differs", msg)
-        self.assertIn("string:only_gradle=1/only_kiln=1", msg)
-        self.assertIn("other:type_id/only_kiln=1", msg)
+        self.assertIn("string:only_gradle=1/only_tandoor=1", msg)
+        self.assertIn("other:type_id/only_tandoor=1", msg)
         for secret in ("secret_string_key", "SecretChanged", "privateCustomType"):
             self.assertNotIn(secret, msg)
 
@@ -1384,9 +1384,9 @@ class ReleaseQualificationTests(unittest.TestCase):
         categories = [item["category"] for item in report["findings"]]
         self.assertEqual(categories, ["r8_metadata", "r8_classes"])
         self.assertIn("dex_layout_optimization, profile_guided_optimization, startup_dex", report["findings"][0]["message"])
-        self.assertIn("only_gradle=1 only_kiln=1; synth=0/0 merged=0/0 unmerged=1/1", report["findings"][1]["message"])
+        self.assertIn("only_gradle=1 only_tandoor=1; synth=0/0 merged=0/0 unmerged=1/1", report["findings"][1]["message"])
         self.assertNotIn("Extra", json.dumps(report))
-        self.assertEqual(report["notes"], ["dependencies.pb metadata-only (non-digest) entries differ (gradle=1 kiln=0)"])
+        self.assertEqual(report["notes"], ["dependencies.pb metadata-only (non-digest) entries differ (gradle=1 tandoor=0)"])
 
         # CLI diagnose exits 1 when diffs exist and 0 when clean.
         diag_argv = ["diagnose", "--reference", str(self.ref_aab), "--candidate", str(self.cand_aab), "--json"]
@@ -1439,18 +1439,18 @@ class ReleaseQualificationTests(unittest.TestCase):
             envs.append(options.get("env", {}))
             if args[0] == "git":
                 Path(args[-1]).mkdir()
-            elif args[:2] == ["kiln", "import"]:
-                (cwd / "kiln.xdl").write_text("project {}\n")
-                (cwd / "kiln.lock").write_text("[import]\nrelease\nstamp\n\n[import scope]\nandroid\n")
-                (cwd / ".kiln").mkdir(exist_ok=True)
-                (cwd / ".kiln/gradle.json").write_text("{}")
+            elif args[:2] == ["tandoor", "import"]:
+                (cwd / "tandoor.xdl").write_text("project {}\n")
+                (cwd / "tandoor.lock").write_text("[import]\nrelease\nstamp\n\n[import scope]\nandroid\n")
+                (cwd / ".tandoor").mkdir(exist_ok=True)
+                (cwd / ".tandoor/gradle.json").write_text("{}")
             elif args[0] == "./gradlew":
                 out = cwd / "androidApp/build/outputs/bundle/release"
                 out.mkdir(parents=True)
                 (out / "app-release.aab").touch()
                 (cwd / "androidApp/build/outputs/mapping/release").mkdir(parents=True)
-            elif args[:2] == ["kiln", "build"]:
-                out = cwd / ".kiln/release/androidApp"
+            elif args[:2] == ["tandoor", "build"]:
+                out = cwd / ".tandoor/release/androidApp"
                 out.mkdir(parents=True)
                 (out / "androidApp-release.aab").touch()
             return CompletedProcess(
@@ -1462,14 +1462,14 @@ class ReleaseQualificationTests(unittest.TestCase):
                     "gaps": [],
                     "order": [],
                     "signed": True,
-                    "bundle": ".kiln/release/androidApp/androidApp-release.aab",
+                    "bundle": ".tandoor/release/androidApp/androidApp-release.aab",
                 }),
             )
 
         with patch.object(homesafe.subprocess, "run", side_effect=fake_subproc), \
                 patch.object(hr, "qualify", return_value={"ok": True, "unverified_limits": list(hr.UNVERIFIED_RUNTIME_LIMITS)}) as q, \
                 patch.dict(os.environ, JAVA_HOME="/jdk", ANDROID_KEYSTORE_PASSWORD="top-secret",
-                           KILN_REMOTE_CACHE_URL="https://private.invalid"):
+                           TANDOOR_REMOTE_CACHE_URL="https://private.invalid"):
             work = self.root / "w-gate"
             work.mkdir()
             res = hr.gate(source, work, expected_cert_sha256=SYNTHETIC_FP)
@@ -1482,11 +1482,11 @@ class ReleaseQualificationTests(unittest.TestCase):
         self.assertIn("--locked", commands[4][0])
         for env in envs:
             self.assertNotIn("ANDROID_KEYSTORE_PASSWORD", env)
-            self.assertNotIn("KILN_REMOTE_CACHE_URL", env)
+            self.assertNotIn("TANDOOR_REMOTE_CACHE_URL", env)
         self.assertEqual(q.call_count, 1)
         self.assertEqual(q.call_args.kwargs["expected_cert_sha256"], SYNTHETIC_FP)
         self.assertTrue(str(q.call_args.kwargs["reference_r8"]).endswith("androidApp/build/outputs/mapping/release"))
-        self.assertTrue(str(q.call_args.kwargs["candidate_r8"]).endswith(".kiln/release/androidApp"))
+        self.assertTrue(str(q.call_args.kwargs["candidate_r8"]).endswith(".tandoor/release/androidApp"))
 
     def test_cli_outputs_human_and_json_with_unverified_limits(self):
         self._make_matching_pair()

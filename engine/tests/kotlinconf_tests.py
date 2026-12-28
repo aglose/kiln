@@ -7,7 +7,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 
-from kmp import KILN, kiln
+from kmp import TANDOOR, tandoor
 from kotlinconf_shared import MODULE, prepare
 
 
@@ -25,23 +25,23 @@ def cases(folder):
 def check(source, work):
     expected = cases(source / MODULE / "build/test-results/jvmTest")
     _, root = prepare(source, work, android=False)
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
     command = ["test", ":app:shared", "--target", "jvm", "--locked"]
     try:
-        result = kiln(root, *command)
+        result = tandoor(root, *command)
         assert result["passed"] == 10 and result["failed"] == 0, result
         assert cases(Path(result["modules"][0]["xml"])) == expected
-        assert kiln(root, *command, "--offline")["modules"][0]["same"]
+        assert tandoor(root, *command, "--offline")["modules"][0]["same"]
         print("Matched all ten KotlinConf JVM tests and reused the offline result.")
     finally:
-        subprocess.run([KILN, "stop"], cwd=root)
+        subprocess.run([TANDOOR, "stop"], cwd=root)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     args = parser.parse_args()
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
     with TemporaryDirectory() as tmp:
         check(args.source.resolve(), Path(tmp).resolve())

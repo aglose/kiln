@@ -105,7 +105,7 @@ pub fn stage_copy(dest: &Path, planned: &BTreeMap<String, PathBuf>) -> Result<()
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let tmp = target.with_file_name(format!(
-            ".kiln-asset-{}-{}.tmp",
+            ".tandoor-asset-{}-{}.tmp",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));

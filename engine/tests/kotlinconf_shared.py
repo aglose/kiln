@@ -88,28 +88,28 @@ SHARED_XDL = '''kmpLibrary {
 
 
 def prepare(source, tmp, android=True):
-    """Archive the pinned sources. Only the disposable Kiln copy receives XDL and generated files."""
-    gradle, kiln = prepare_ui(source, tmp)
+    """Archive the pinned sources. Only the disposable Tandoor copy receives XDL and generated files."""
+    gradle, tandoor = prepare_ui(source, tmp)
     # Preserve only these two runtime settings for the optional native framework link.
     settings = [line for line in (gradle / "gradle.properties").read_text().splitlines()
                 if line.startswith(("kotlin.native.binary.gc=", "kotlin.native.binary.smallBinary="))]
     if settings != ["kotlin.native.binary.gc=cms", "kotlin.native.binary.smallBinary=true"]:
         raise ValueError("Unexpected native runtime settings in the pinned Gradle build")
-    (kiln / "gradle.properties").write_text("\n".join(settings) + "\n")
+    (tandoor / "gradle.properties").write_text("\n".join(settings) + "\n")
     core = CORE_XDL.replace("  java 11", '  kotlin { moduleName "KotlinConfApp:core" }\n  java 11')
     for module, config in [(Path("core"), core), (MODULE, SHARED_XDL)]:
-        shutil.copytree(gradle / module / "src", kiln / module / "src")
-        (kiln / module / "kiln.xdl").write_text(config)
+        shutil.copytree(gradle / module / "src", tandoor / module / "src")
+        (tandoor / module / "tandoor.xdl").write_text(config)
     if android:
         # Only use the archived build inputs. The full Compose license list
         # is a separate product of KotlinConf's prepareRelease task.
         index = android_index(gradle)
-        copied = kiln / MODULE / "src/androidMain/res/raw/aboutlibraries.json"
+        copied = tandoor / MODULE / "src/androidMain/res/raw/aboutlibraries.json"
         copied.parent.mkdir(parents=True, exist_ok=True)
         with copied.open("xb") as output:
             output.write(index)
         print("Derived the AboutLibraries Android index from the pinned KMP configuration.")
-    return gradle, kiln
+    return gradle, tandoor
 
 
 def compare_classes(platform, reference, product, env):
@@ -161,7 +161,7 @@ def compare_android(reference, product, env, tmp):
     raw = reference / "intermediates/packaged_res/androidMain/packageAndroidMainResources/res/raw/aboutlibraries.json"
     index = raw.read_bytes()
     if aar.get("res/raw/aboutlibraries.json") != index or index != (reference.parent / ABOUT).read_bytes():
-        raise ValueError("Gradle and Kiln packaged different Android AboutLibraries indexes")
+        raise ValueError("Gradle and Tandoor packaged different Android AboutLibraries indexes")
     result["resource_sha256"] = digest(assets)
     return result
 
@@ -177,7 +177,7 @@ def compare_jvm(reference, product, env):
 
 def compare_native(source, product, env):
     reference = source / MODULE / "build/classes/kotlin/iosSimulatorArm64/main/klib/shared"
-    home = Path(env.get("KILN_KONAN_HOME", Path.home() / ".konan/kotlin-native-prebuilt-macos-aarch64-2.5.0"))
+    home = Path(env.get("TANDOOR_KONAN_HOME", Path.home() / ".konan/kotlin-native-prebuilt-macos-aarch64-2.5.0"))
 
     def abi(path):
         manifest = contents(path)["default/manifest"].splitlines()
@@ -239,27 +239,27 @@ def compare_framework(reference, product, env):
             "export_sha256": sha(b"\n".join(sorted(actual)))}
 
 
-def check(source, kiln, binary, env, targets, offline, framework=False):
+def check(source, tandoor, binary, env, targets, offline, framework=False):
     """Build each platform separately so compiler memory stays bounded."""
     reference = source / MODULE / "build"
     result = {}
     setup = ["--offline"] if offline else []
-    run(kiln, [binary, "lock", *setup], env)
+    run(tandoor, [binary, "lock", *setup], env)
     for target in targets:
         print(f"Building :app:shared for {target}", flush=True)
         command = [binary, "build", ":app:shared", "--target", target, "--locked", "--json"]
         if target == "iosSimulatorArm64":
             command.extend(["--framework", "--variant", "debug"] if framework else ["--klib"])
         try:
-            run(kiln, [*command, *setup], env)
-            second = subprocess.check_output([*command, "--offline"], cwd=kiln, env=env, text=True)
+            run(tandoor, [*command, *setup], env)
+            second = subprocess.check_output([*command, "--offline"], cwd=tandoor, env=env, text=True)
             build = json.loads(second)
             if build["steps"]:
                 raise ValueError(f"Unexpected {target} work on the unchanged offline build: {build['steps']}")
             if target == "jvm":
                 report = compare_jvm(reference, Path(build["jar"]), env)
             elif target == "android":
-                report = compare_android(reference, Path(build["aar"]), env, kiln.parent)
+                report = compare_android(reference, Path(build["aar"]), env, tandoor.parent)
             else:
                 report = compare_native(source, Path(build["klib"]), env)
                 if framework:
@@ -269,7 +269,7 @@ def check(source, kiln, binary, env, targets, offline, framework=False):
             result[target] = report
             print(f"{target} passed the Gradle comparison and unchanged offline build", flush=True)
         finally:
-            run(kiln, [binary, "stop"], env)
+            run(tandoor, [binary, "stop"], env)
     return result
 
 
@@ -279,8 +279,8 @@ def main():
         ":app:ui-components:jvmJar :app:shared:jvmJar :app:androidApp:assembleDebug "
         ":app:shared:compileKotlinIosSimulatorArm64. This script does not run Gradle."))
     parser.add_argument("source", type=Path, help="read-only JetBrains/kotlinconf-app clone with Gradle outputs")
-    parser.add_argument("--kiln", type=Path, default=os.getenv("KILN") or
-                        Path(__file__).resolve().parents[1] / "target/release/kiln")
+    parser.add_argument("--tandoor", type=Path, default=os.getenv("TANDOOR") or
+                        Path(__file__).resolve().parents[1] / "target/release/tandoor")
     platforms = ["jvm", "android", "iosSimulatorArm64"]
     parser.add_argument("--target", action="append", choices=platforms, help="repeat to select a subset")
     parser.add_argument("--framework", action="store_true",
@@ -291,22 +291,22 @@ def main():
     targets = args.target or platforms
     if args.framework and "iosSimulatorArm64" not in targets:
         parser.error("--framework requires the iosSimulatorArm64 target")
-    env = dict(os.environ, KILN_CACHE="off", KILN_THREADS="2")
-    for key in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+    env = dict(os.environ, TANDOOR_CACHE="off", TANDOOR_THREADS="2")
+    for key in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         env.pop(key, None)
     if not env.get("JAVA_HOME") or not env.get("ANDROID_HOME"):
         parser.error("set JAVA_HOME to JDK 21 and ANDROID_HOME to an SDK with platform 37.2")
     env["PATH"] = os.pathsep.join([str(Path(env["JAVA_HOME"]) / "bin"), env["PATH"]])
     source = args.source.resolve()
-    binary = str(args.kiln.resolve())
-    with TemporaryDirectory(prefix="kiln-kotlinconf-shared-") as work:
-        gradle, kiln = prepare(source, Path(work).resolve(), android="android" in targets)
+    binary = str(args.tandoor.resolve())
+    with TemporaryDirectory(prefix="tandoor-kotlinconf-shared-") as work:
+        gradle, tandoor = prepare(source, Path(work).resolve(), android="android" in targets)
         for path in ["core/src", "app/ui-components/src", "app/shared/src"]:
             compare_files(f"Pinned {path}", contents(gradle / path), contents(source / path))
-        products = check(source, kiln, binary, env, targets, args.offline, args.framework)
+        products = check(source, tandoor, binary, env, targets, args.offline, args.framework)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        report = {"revision": REVISION, "kiln_sha256": sha(Path(binary).read_bytes()), "products": products}
+        report = {"revision": REVISION, "tandoor_sha256": sha(Path(binary).read_bytes()), "products": products}
         args.out.write_text(json.dumps(report, indent=2) + "\n")
 
 

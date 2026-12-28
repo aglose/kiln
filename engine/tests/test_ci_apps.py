@@ -53,17 +53,17 @@ class AppComparison(unittest.TestCase):
             with patch.object(ci, "run", fake), patch.object(ci, "clean_differences", return_value={}):
                 ci.benchmark("kotlinconf", work, work, work)
                 report = json.loads((work / "result.json").read_text())
-                self.assertEqual([t for t, p, m in calls if p == "measure"], ["gradle", "kiln", "kiln", "gradle"])
-                self.assertEqual([m for t, p, m in calls if p == "clean"], ["KilnCiEdit1", "KilnCiEdit2"])
+                self.assertEqual([t for t, p, m in calls if p == "measure"], ["gradle", "tandoor", "tandoor", "gradle"])
+                self.assertEqual([m for t, p, m in calls if p == "clean"], ["TandoorCiEdit1", "TandoorCiEdit2"])
                 self.assertTrue(report["target_met"])
                 self.assertEqual(report["saved_percent"], 75)
                 self.assertEqual(report["throughput"], 4)
                 for failure, message in [("clean", "independent clean"), ("gradle", "gradle build cache"),
-                                         ("kiln", "kiln build cache")]:
+                                         ("tandoor", "tandoor build cache")]:
                     with self.assertRaisesRegex(ValueError, message):
                         ci.benchmark("kotlinconf", work, work, work)
 
-            self.assertEqual(json.loads((work / "mismatch.json").read_text())["marker"], "KilnCiEdit1")
+            self.assertEqual(json.loads((work / "mismatch.json").read_text())["marker"], "TandoorCiEdit1")
 
     def test_clean_run_keeps_measured_apk_and_evidence_after_checkout_removal(self):
         with TemporaryDirectory() as tmp, patch.object(ci, "edit"), patch.object(ci, "verify", return_value="identity"), patch("builtins.print"):
@@ -73,7 +73,7 @@ class AppComparison(unittest.TestCase):
             app = ci.APPS["duckduckgo"]
 
             def build(app, project, offline, clean):
-                variant = project / ".kiln" / app.variant
+                variant = project / ".tandoor" / app.variant
                 dex = variant / "app/dex/classes.dex"
                 dex.parent.mkdir(parents=True)
                 dex.write_text(str(clean))
@@ -83,9 +83,9 @@ class AppComparison(unittest.TestCase):
                     z.write(dex, "classes.dex")
                 return apk, {}
 
-            with patch.object(ci, "kiln_build", build):
+            with patch.object(ci, "tandoor_build", build):
                 for phase in ("measure", "clean"):
-                    ci.run(app, template, "kiln", work / "checkout", phase, "KilnCiEdit1")
+                    ci.run(app, template, "tandoor", work / "checkout", phase, "TandoorCiEdit1")
                     self.assertFalse((work / "checkout").exists())
             diff = ci.clean_differences(work)
             self.assertEqual(diff["entries"]["examples"], ["classes.dex"])
@@ -95,7 +95,7 @@ class AppComparison(unittest.TestCase):
     def test_clean_differences_separate_class_inputs_from_dex_and_packaging(self):
         with TemporaryDirectory() as tmp:
             work = Path(tmp)
-            for phase, apk in [("measure", "kiln.apk"), ("clean", "clean.apk")]:
+            for phase, apk in [("measure", "tandoor.apk"), ("clean", "clean.apk")]:
                 state = {"steps": {":app dex": {"files": {"A.class": phase}}, ":empty dex": {}}}
                 (work / f"{phase}-state.json").write_text(json.dumps(state))
                 (work / f"{phase}-dex.json").write_text(json.dumps({"app/dex/classes.dex": phase}))
@@ -118,10 +118,10 @@ class AppComparison(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "MainActivity.kt"
             path.write_text("    override fun onCreate(savedInstanceState: Bundle?) {\n    }\n")
-            ci.edit(path, "KilnCiEdit1")
-            self.assertIn("KilnCiEdit1", path.read_text())
+            ci.edit(path, "TandoorCiEdit1")
+            self.assertIn("TandoorCiEdit1", path.read_text())
             with self.assertRaises(ValueError):
-                ci.edit(path, "KilnCiEdit2")
+                ci.edit(path, "TandoorCiEdit2")
 
     def test_apk_must_contain_only_current_marker(self):
         app = ci.APPS["kotlinconf"]
@@ -129,16 +129,16 @@ class AppComparison(unittest.TestCase):
                 patch.object(ci.subprocess, "run"), patch.object(ci, "dump", return_value=f"package: name='{app.package}' "):
             apk = Path(tmp) / "app.apk"
             with ZipFile(apk, "w") as z:
-                z.writestr("classes.dex", b"KilnCiEdit1")
-                z.writestr("assets/name", b"KilnCiEdit2")
-            ci.verify(apk, app, "KilnCiEdit1")
-            for marker in ("", "KilnCiEdit2"):
+                z.writestr("classes.dex", b"TandoorCiEdit1")
+                z.writestr("assets/name", b"TandoorCiEdit2")
+            ci.verify(apk, app, "TandoorCiEdit1")
+            for marker in ("", "TandoorCiEdit2"):
                 with self.assertRaisesRegex(ValueError, "Wrong edit"):
                     ci.verify(apk, app, marker)
             with ZipFile(apk, "a") as z:
-                z.writestr("classes2.dex", b"KilnCiEdit2")
+                z.writestr("classes2.dex", b"TandoorCiEdit2")
             with self.assertRaisesRegex(ValueError, "Wrong edit"):
-                ci.verify(apk, app, "KilnCiEdit2")
+                ci.verify(apk, app, "TandoorCiEdit2")
 
     def test_manifest_preserves_attribute_owner(self):
         first = "E: app\n  E: a\n    A: exported=true\n  E: b"

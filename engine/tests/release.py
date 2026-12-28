@@ -8,11 +8,11 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile, ZIP_STORED
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
 def run(command, variant, *flags, success=True):
-    p = subprocess.run(["kiln", command, "--variant", variant, "--json", "--once", *flags],
+    p = subprocess.run(["tandoor", command, "--variant", variant, "--json", "--once", *flags],
                        cwd=root, stdout=subprocess.PIPE, text=True)
     report = json.loads(p.stdout)
     assert (p.returncode == 0) == report["ok"] == success, report
@@ -29,20 +29,20 @@ with TemporaryDirectory() as directory:
     root = Path(directory)
     example = Path(__file__).resolve().parents[1] / "example"
     tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
-    (root / "kiln.xdl").write_text((example / "kiln.xdl").read_text().replace('"debug"', '"demoDebug"'))
+    (root / "tandoor.xdl").write_text((example / "tandoor.xdl").read_text().replace('"debug"', '"demoDebug"'))
     shutil.copytree(example / "gradle", root / "gradle")
     add("AndroidManifest.xml", '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:name=".App"/></manifest>')
-    add("java/test/kiln/App.java", "package test.kiln; public class App extends android.app.Application {}")
+    add("java/test/tandoor/App.java", "package test.tandoor; public class App extends android.app.Application {}")
     for locale in ["", "-fr", "-de"]:
         add(f"res/values{locale}/strings.xml", f'<resources><string name="label">title{locale}</string></resources>')
     for name in ["assets/example.dat", "res/raw/entry.dat", "resources/data.dat"]:
         add(name, "abcd" * 400)
     for abi in ["arm64-v8a", "x86_64", "x86", "armeabi-v7a"]:
         add(f"jniLibs/{abi}/libdemo.so", "fixture")
-    config = root / "app/kiln.xdl"
+    config = root / "app/tandoor.xdl"
     original = """androidApplication {
-  namespace "test.kiln"
-  applicationId "test.kiln"
+  namespace "test.tandoor"
+  applicationId "test.tandoor"
   versionCode 1
   versionName "base"
   targetSdk 36
@@ -96,7 +96,7 @@ with TemporaryDirectory() as directory:
     stub = apk.parent / "R.jar"
 
     def label_field(jar):
-        return subprocess.check_output(["javap", "-classpath", jar, "test.kiln.R$string"], text=True)
+        return subprocess.check_output(["javap", "-classpath", jar, "test.tandoor.R$string"], text=True)
 
     assert "public static int label;" in label_field(linked)
     original_ids = linked.read_bytes(), stub.read_bytes(), apk.read_bytes()
@@ -129,7 +129,7 @@ with TemporaryDirectory() as directory:
     run("build", "fullRelease", *flags)
     run("build", "fullRelease", "--bundle", *flags)
     expected = apk.read_bytes(), bundle.read_bytes()
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     run("build", "fullRelease", *flags)
     run("build", "fullRelease", "--bundle", *flags)
     assert expected == (apk.read_bytes(), bundle.read_bytes())
@@ -179,24 +179,24 @@ with TemporaryDirectory() as directory:
             with ZipFile(apk) as contents:
                 assert contents.read("lib/arm64-v8a/libdemo.so") == intact
         config.write_text(native.replace("unsigned true", 'unsigned true, debugSymbolLevel "FULL"'))
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         run("build", "fullRelease", *flags)
         run("build", "fullRelease", "--bundle", *flags)
         assert after == (apk.read_bytes(), archive.read_bytes(), bundle.read_bytes())
 
     # Switching the Android plugin changes the whole tool set and packaged metadata.
     config.write_text(original)
-    add("baseline-prof.txt", "Ltest/kiln/App;\n")
+    add("baseline-prof.txt", "Ltest/tandoor/App;\n")
     sidecars = [apk.parent / "profile" / api / apk.with_suffix(".dm").name for api in ("28", "31")]
-    project = root / "kiln.xdl"
+    project = root / "tandoor.xdl"
     before = project.read_text()
     for version in ("9.3.2", "9.5.3"):
         if version == "9.5.3":
             project.write_text(before.replace("tools {", 'tools { androidPlugin "9.5.3",'))
-            assert "kiln.lock" in str(run("build", "fullRelease", *flags, success=False))
+            assert "tandoor.lock" in str(run("build", "fullRelease", *flags, success=False))
         run("build", "fullRelease")
         run("build", "fullRelease", "--bundle", *flags)
-        lock = (root / "kiln.lock").read_text()
+        lock = (root / "tandoor.lock").read_text()
         for artifact in ("builder", "gradle", "aapt2"):
             assert f"com.android.tools.build:{artifact}:{version}" in lock, artifact
         assert f"manifest-merger:32.{version[2:]}" in lock
@@ -218,7 +218,7 @@ with TemporaryDirectory() as directory:
     sidecars[1].unlink()
     run("build", "fullRelease", *flags)
     assert sidecars[1].read_bytes() == switched[-1]
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     run("build", "fullRelease", *flags)
     run("build", "fullRelease", "--bundle", *flags)
     assert switched == [p.read_bytes() for p in (apk, bundle, *sidecars)]
@@ -230,10 +230,10 @@ with TemporaryDirectory() as directory:
 
     # Only the selected library profiles contribute install rules. An app
     # startup profile by itself affects dex layout only.
-    add("baselineProfiles/startup-prof.txt", "Ltest/kiln/App;\n")
+    add("baselineProfiles/startup-prof.txt", "Ltest/tandoor/App;\n")
     library = root / "shared"
     library.mkdir()
-    (library / "kiln.xdl").write_text('androidLibrary { namespace "test.shared" }\n')
+    (library / "tandoor.xdl").write_text('androidLibrary { namespace "test.shared" }\n')
     config.write_text(original.replace("  variants [", "  dependencies { implementation [:projects.shared] }\n  variants ["))
 
     def rule(source, text):
@@ -242,17 +242,17 @@ with TemporaryDirectory() as directory:
         path.write_text(text)
         return path
 
-    rule("debug", "Ltest/kiln/App;\n")
+    rule("debug", "Ltest/tandoor/App;\n")
     run("build", "fullRelease")
     assert not any(p.exists() for p in sidecars)
-    selected = rule("release", "Ltest/kiln/App;\n")
+    selected = rule("release", "Ltest/tandoor/App;\n")
     run("build", "fullRelease", *flags)
     first = [p.read_bytes() for p in (apk, *sidecars)]
-    selected.write_text("HSPLtest/kiln/App;-><init>()V\n")
+    selected.write_text("HSPLtest/tandoor/App;-><init>()V\n")
     run("build", "fullRelease", *flags)
     changed = [p.read_bytes() for p in (apk, *sidecars)]
     assert all(a != b for a, b in zip(first, changed))
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     run("build", "fullRelease", *flags)
     assert changed == [p.read_bytes() for p in (apk, *sidecars)]
     selected.unlink()

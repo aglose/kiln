@@ -44,12 +44,12 @@ def findings(root, reports):
     return result
 
 
-def check_lint(reference, project, env, run, kiln, Blocked):
+def check_lint(reference, project, env, run, tandoor, Blocked):
     baseline = Path("androidApp/lint-baseline.xml")
     original = (reference / baseline).read_bytes()
     run(reference, env, ["./gradlew", "--no-daemon", "--no-scan", "--no-build-cache",
                          ":androidApp:lintDebug"], "Gradle lint")
-    report = kiln(project, env, "lint", "debug", ":androidApp", "--once", "--locked")
+    report = tandoor(project, env, "lint", "debug", ":androidApp", "--once", "--locked")
     if any((root / baseline).read_bytes() != original for root in (reference, project)):
         raise Blocked("lint: baseline changed")
     try:
@@ -59,7 +59,7 @@ def check_lint(reference, project, env, run, kiln, Blocked):
                 raise ValueError("Failed module")
             path, = [Path(f) for f in row["files"] if f.endswith(".xml")]
             path = (project / path).resolve(strict=True)
-            if not path.is_relative_to((project / ".kiln/debug").resolve()) or path in paths:
+            if not path.is_relative_to((project / ".tandoor/debug").resolve()) or path in paths:
                 raise ValueError("Unexpected lint XML")
             paths.append(path)
         expected = findings(reference, [reference / "androidApp/build/reports/lint-results-debug.xml"])
@@ -75,4 +75,4 @@ def check_lint(reference, project, env, run, kiln, Blocked):
             total = sum(delta.values())
             return (f"{total} (active={total-sum(counts)} baseline_errors={counts[0]} "
                     f"baseline_warnings={counts[1]} baseline_hints={counts[2]})")
-        raise Blocked(f"lint: only_gradle={summary(expected-actual)} only_kiln={summary(actual-expected)}")
+        raise Blocked(f"lint: only_gradle={summary(expected-actual)} only_tandoor={summary(actual-expected)}")

@@ -1,7 +1,7 @@
 """Native code built by ndk-build and by CMake, both using C++ libraries from AARs (Prefab).
 
 After every edit the APK must equal, byte for byte, that of a clean build of the same sources.
-Needs `kiln` on the PATH, ANDROID_HOME, an NDK and CMake in it. Without those two it says so and does nothing.
+Needs `tandoor` on the PATH, ANDROID_HOME, an NDK and CMake in it. Without those two it says so and does nothing.
 With --gradle it also imports the project from Gradle and compares the libraries with those of Android's plugin.
 """
 import argparse
@@ -20,7 +20,7 @@ import traceback
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 ABIS = {"arm64-v8a": "aarch64-linux-android", "x86_64": "x86_64-linux-android"}
 CMAKE = "3.22.1"
@@ -172,7 +172,7 @@ extern "C" const char* viandk() {
 def engine_project(root, tools, app=("viacmake", "viandk")):
     sources(root, tools)
     shutil.copytree(EXAMPLE / "gradle", root / "gradle")
-    write(root / "kiln.xdl", f"""project {{
+    write(root / "tandoor.xdl", f"""project {{
   name "native"
   defaultVariant "debug"
   repositories [{{ url "{(root / 'repo').as_uri()}" }}, :google, :mavenCentral]
@@ -180,7 +180,7 @@ def engine_project(root, tools, app=("viacmake", "viandk")):
   defaults [Module {{ java 11 }}, Android {{ compileSdk 36, minSdk 24 }}]
 }}
 """)
-    write(root / "app/kiln.xdl", f"""androidApplication {{
+    write(root / "app/tandoor.xdl", f"""androidApplication {{
   namespace "org.example.app"
   applicationId "org.example.app"
   versionCode 1
@@ -192,7 +192,7 @@ def engine_project(root, tools, app=("viacmake", "viandk")):
 }}
 """)
     abis = ", ".join(f'"{a}"' for a in ABIS)
-    write(root / "viacmake/kiln.xdl", f"""androidLibrary {{
+    write(root / "viacmake/tandoor.xdl", f"""androidLibrary {{
   namespace "org.example.viacmake"
   prefab {{}}
   nativeCode {{
@@ -205,7 +205,7 @@ def engine_project(root, tools, app=("viacmake", "viandk")):
   dependencies {{ implementation ["org.example:greet:1.2.3"] }}
 }}
 """)
-    write(root / "viandk/kiln.xdl", f"""androidLibrary {{
+    write(root / "viandk/tandoor.xdl", f"""androidLibrary {{
   namespace "org.example.viandk"
   prefab {{}}
   nativeCode {{
@@ -220,14 +220,14 @@ def engine_project(root, tools, app=("viacmake", "viandk")):
 """)
 
 
-class Kiln:
+class Tandoor:
     def __init__(self, root, tools, *options):
         self.root, self.options = root, options
         self.env = dict(os.environ, ANDROID_HOME=str(tools.sdk))
-        self.env.pop("KILN_OUT", None)
+        self.env.pop("TANDOOR_OUT", None)
 
     def build(self, ok=True):
-        r = subprocess.run(["kiln", "build", "--once", *self.options, "--json"], cwd=self.root, env=self.env,
+        r = subprocess.run(["tandoor", "build", "--once", *self.options, "--json"], cwd=self.root, env=self.env,
                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         assert r.stdout, r.stderr
         report = json.loads(r.stdout)
@@ -244,7 +244,7 @@ class Kiln:
 
     def same_as_clean(self, what):
         """Builds the same sources from nothing in the same place, then puts the kept state back."""
-        kept, aside = self.root / ".kiln", self.root / ".kiln-kept"
+        kept, aside = self.root / ".tandoor", self.root / ".tandoor-kept"
         incremental, steps = self.data, self.steps
         kept.rename(aside)
         try:
@@ -266,7 +266,7 @@ def everywhere(libraries, name, text):
 
 def objects(root):
     """When each object of ndk-build was made."""
-    at = root / ".kiln/debug/viandk/native"
+    at = root / ".tandoor/debug/viandk/native"
     return {str(f.relative_to(at)): f.stat().st_mtime_ns for f in at.rglob("*.o")}
 
 
@@ -277,69 +277,69 @@ def made_again(root, before):
 
 def check_ndk_build(tools, root):
     engine_project(root, tools)
-    kiln = Kiln(root, tools)
-    kiln.build()
-    first = kiln.data
-    libraries = kiln.libraries()
+    tandoor = Tandoor(root, tools)
+    tandoor.build()
+    first = tandoor.data
+    libraries = tandoor.libraries()
     assert set(libraries) == names("viacmake", "viandk", "second", "greet", "more", "c++_shared"), sorted(libraries)
     assert everywhere(libraries, "viandk", "ndk-1own-1outside-1") and everywhere(libraries, "viandk", "c-1"), "own code"
     for abi in ABIS:
         assert tools.needed(libraries[f"{abi}/libviandk.so"], root) >= {"libmore.so", "libgreet.so", "libc++_shared.so"}
         assert tools.needed(libraries[f"{abi}/libviacmake.so"], root) >= {"libgreet.so", "libc++_shared.so"}
         # Stripped in the app, whole beside the objects.
-        whole = root / f".kiln/debug/viandk/native/libs/{abi}/libviandk.so"
+        whole = root / f".tandoor/debug/viandk/native/libs/{abi}/libviandk.so"
         assert b".debug_info" in whole.read_bytes() and b".debug_info" not in libraries[f"{abi}/libviandk.so"]
-    kiln.build()
-    assert not kiln.steps and kiln.data == first, kiln.steps
-    kiln.same_as_clean("nothing changed")
+    tandoor.build()
+    assert not tandoor.steps and tandoor.data == first, tandoor.steps
+    tandoor.same_as_clean("nothing changed")
 
     jni = root / "viandk/src/main/jni"
     before = objects(root)
     # A file from an archive or a stash may be older than what was made from its successor. Make alone would not look at it.
     replace(jni / "viandk.cpp", "ndk-1", "ndk-2")
     os.utime(jni / "viandk.cpp", (1_000_000_000, 1_000_000_000))
-    kiln.build()
-    assert kiln.steps == [":viandk native", ":app apk"], kiln.steps
+    tandoor.build()
+    assert tandoor.steps == [":viandk native", ":app apk"], tandoor.steps
     assert made_again(root, before) == {"viandk.o"}, made_again(root, before)
-    changed = kiln.libraries()
+    changed = tandoor.libraries()
     assert everywhere(changed, "viandk", "ndk-2own-1")
     assert {n for n in libraries if libraries[n] != changed[n]} == names("viandk")
-    kiln.same_as_clean("a line of C++")
+    tandoor.same_as_clean("a line of C++")
 
     # A header of the module, one outside of it, and new code for a pattern in the makefile.
     before = objects(root)
     replace(root / "viandk/src/main/include/own.h", "own-1", "own-2")
     replace(root / "shared/outside.h", "outside-1", "outside-2")
-    kiln.build()
-    assert kiln.steps == [":viandk native", ":app apk"] and made_again(root, before) == {"viandk.o"}, kiln.steps
-    assert everywhere(kiln.libraries(), "viandk", "ndk-2own-2outside-2")
+    tandoor.build()
+    assert tandoor.steps == [":viandk native", ":app apk"] and made_again(root, before) == {"viandk.o"}, tandoor.steps
+    assert everywhere(tandoor.libraries(), "viandk", "ndk-2own-2outside-2")
     write(jni / "found.cpp", 'extern "C" const char* found() { return "found-1"; }\n')
-    kiln.build()
-    assert everywhere(kiln.libraries(), "viandk", "found-1")
-    kiln.same_as_clean("headers and a new file")
+    tandoor.build()
+    assert everywhere(tandoor.libraries(), "viandk", "found-1")
+    tandoor.same_as_clean("headers and a new file")
     # A new header that is found before the one used so far. No file that was read has changed.
     write(jni / "own.h", '#define OWN "own-3"\n')
-    kiln.build()
-    assert everywhere(kiln.libraries(), "viandk", "ndk-2own-3outside-2")
-    kiln.same_as_clean("a header in front of another")
+    tandoor.build()
+    assert everywhere(tandoor.libraries(), "viandk", "ndk-2own-3outside-2")
+    tandoor.same_as_clean("a header in front of another")
     # Without its source the code must leave the library. Every object that is still wanted is up to date, so make alone would not link again.
     (jni / "found.cpp").unlink()
-    kiln.build()
-    assert not everywhere(kiln.libraries(), "viandk", "found-1")
-    kiln.same_as_clean("a removed file")
+    tandoor.build()
+    assert not everywhere(tandoor.libraries(), "viandk", "found-1")
+    tandoor.same_as_clean("a removed file")
 
     # An error leaves nothing behind that a later build would trust.
     good = (jni / "second/second.c").read_text(encoding="utf-8")
     replace(jni / "plain.c", "c-1", "c-1x")
     write(jni / "second/second.c", "nonsense\n")
-    failed = kiln.build(ok=False)
+    failed = tandoor.build(ok=False)
     assert "second.c" in json.dumps(failed), failed
     write(jni / "second/second.c", good)
     replace(jni / "plain.c", "c-1x", "c-1")
     os.utime(jni / "plain.c", (1_000_000_000, 1_000_000_000))
-    kiln.build()
-    assert everywhere(kiln.libraries(), "viandk", "c-1") and not everywhere(kiln.libraries(), "viandk", "c-1x")
-    kiln.same_as_clean("an error and its end")
+    tandoor.build()
+    assert everywhere(tandoor.libraries(), "viandk", "c-1") and not everywhere(tandoor.libraries(), "viandk", "c-1x")
+    tandoor.same_as_clean("an error and its end")
 
     # A library that the makefile does not name any more leaves the app, and so does what only it needed.
     text = (jni / "Android.mk").read_text(encoding="utf-8")
@@ -347,65 +347,65 @@ def check_ndk_build(tools, root):
     write(jni / "Android.mk", (text[:start] + text[end:]).replace("LOCAL_SHARED_LIBRARIES := more", "LOCAL_SHARED_LIBRARIES := greet"))
     replace(jni / "viandk.cpp", " + more_text()", "")
     replace(jni / "viandk.cpp", "#include <more/more.h>\n", "")
-    kiln.build()
-    assert "second" not in "".join(kiln.libraries()), sorted(kiln.libraries())
-    assert not (root / ".kiln/debug/viandk/native/libs/arm64-v8a/libmore.so").exists()
-    replace(root / "viandk/kiln.xdl", "FROM_CPP=1", "FROM_CPP=2")
-    kiln.build()
-    kiln.same_as_clean("a makefile and a flag")
+    tandoor.build()
+    assert "second" not in "".join(tandoor.libraries()), sorted(tandoor.libraries())
+    assert not (root / ".tandoor/debug/viandk/native/libs/arm64-v8a/libmore.so").exists()
+    replace(root / "viandk/tandoor.xdl", "FROM_CPP=1", "FROM_CPP=2")
+    tandoor.build()
+    tandoor.same_as_clean("a makefile and a flag")
 
 
 def check_prefab(tools, root):
     engine_project(root, tools)
-    kiln = Kiln(root, tools)
-    kiln.build()
+    tandoor = Tandoor(root, tools)
+    tandoor.build()
     # The library in the module's folder changes: both users of Prefab look at what it brings, here only ndk-build.
     aar(tools, root / "made/more", root / "viandk/libs/more.aar", "more", greeting="more-2", dependencies=["greet"])
-    kiln.build()
-    assert ":viandk native" in kiln.steps and ":viacmake native" not in kiln.steps, kiln.steps
-    assert everywhere(kiln.libraries(), "more", "more-2")
-    kiln.same_as_clean("another AAR")
+    tandoor.build()
+    assert ":viandk native" in tandoor.steps and ":viacmake native" not in tandoor.steps, tandoor.steps
+    assert everywhere(tandoor.libraries(), "more", "more-2")
+    tandoor.same_as_clean("another AAR")
 
     cpp = root / "viacmake/src/main/cpp"
     replace(cpp / "viacmake.cpp", "cmake-1", "cmake-2")
-    kiln.build()
-    assert kiln.steps == [":viacmake native", ":app apk"], kiln.steps
-    assert everywhere(kiln.libraries(), "viacmake", "cmake-2")
-    kiln.same_as_clean("a line of C++ for CMake")
+    tandoor.build()
+    assert tandoor.steps == [":viacmake native", ":app apk"], tandoor.steps
+    assert everywhere(tandoor.libraries(), "viacmake", "cmake-2")
+    tandoor.same_as_clean("a line of C++ for CMake")
 
     # Another name for the library: the old one must not stay in the app.
     replace(cpp / "CMakeLists.txt", "(viacmake ", "(renamed ")
     replace(cpp / "CMakeLists.txt", "project(renamed", "project(viacmake")
-    kiln.build()
-    assert set(kiln.libraries()) == names("renamed", "viandk", "second", "greet", "more", "c++_shared"), sorted(kiln.libraries())
+    tandoor.build()
+    assert set(tandoor.libraries()) == names("renamed", "viandk", "second", "greet", "more", "c++_shared"), sorted(tandoor.libraries())
     # The shared library is not linked any more, so the module does not bring it.
     replace(cpp / "CMakeLists.txt", "greet::greet ", "")
     replace(cpp / "viacmake.cpp", "greet_text()", '""')
     replace(cpp / "viacmake.cpp", "#include <greet/greet.h>\n", "")
-    kiln.build()
-    assert not (root / ".kiln/debug/viacmake/native/libs/arm64-v8a/libgreet.so").exists()
-    kiln.same_as_clean("another target")
+    tandoor.build()
+    assert not (root / ".tandoor/debug/viacmake/native/libs/arm64-v8a/libgreet.so").exists()
+    tandoor.same_as_clean("another target")
 
     # What does not fit is named where the build fails.
-    replace(root / "viandk/kiln.xdl", 'cFlags', 'arguments ["APP_STL=c++_static"]\n    cFlags')
-    replace(root / "viacmake/kiln.xdl", "  prefab {}\n", "")
-    failed = json.dumps(kiln.build(ok=False))
+    replace(root / "viandk/tandoor.xdl", 'cFlags', 'arguments ["APP_STL=c++_static"]\n    cFlags')
+    replace(root / "viacmake/tandoor.xdl", "  prefab {}\n", "")
+    failed = json.dumps(tandoor.build(ok=False))
     assert "greet" in failed and ":viacmake native" in failed, failed
 
 
 def check_release(tools, root):
     engine_project(root, tools)
-    kiln = Kiln(root, tools, "--variant", "release")
-    kiln.build()
-    libraries = kiln.libraries()
+    tandoor = Tandoor(root, tools, "--variant", "release")
+    tandoor.build()
+    libraries = tandoor.libraries()
     assert set(libraries) == names("viacmake", "viandk", "second", "greet", "more", "c++_shared"), sorted(libraries)
-    with ZipFile(root / kiln.report["nativeSymbols"]) as z:
+    with ZipFile(root / tandoor.report["nativeSymbols"]) as z:
         assert {n.removesuffix(".sym") for n in z.namelist()} >= names("viandk", "second", "viacmake"), z.namelist()
     replace(root / "viandk/src/main/jni/viandk.cpp", "ndk-1", "ndk-2")
-    kiln.build()
-    assert ":viandk native" in kiln.steps and ":viacmake native" not in kiln.steps, kiln.steps
-    assert everywhere(kiln.libraries(), "viandk", "ndk-2")
-    kiln.same_as_clean("a release")
+    tandoor.build()
+    assert ":viandk native" in tandoor.steps and ":viacmake native" not in tandoor.steps, tandoor.steps
+    assert everywhere(tandoor.libraries(), "viandk", "ndk-2")
+    tandoor.same_as_clean("a release")
 
 
 def check_gradle(tools, root, gradle):
@@ -457,19 +457,19 @@ dependencies {{ implementation "org.example:greet:1.2.3"{more} }}
     assert built.returncode == 0, built.stdout[-6000:]
 
     def bring(*options):
-        return subprocess.run(["kiln", "import", "--variant", "debug", *options], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        return subprocess.run(["tandoor", "import", "--variant", "debug", *options], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     done = bring()
     assert "ndk-build" not in done.stdout and "prefab" not in done.stdout and "CMake" not in done.stdout, done.stdout
     assert done.returncode == 0, done.stdout
-    text = (root / "viandk/kiln.xdl").read_text(encoding="utf-8")
+    text = (root / "viandk/tandoor.xdl").read_text(encoding="utf-8")
     assert 'ndkBuild "src/main/jni/Android.mk"' in text and "prefab {}" in text, text
-    # The plugin's own Kotlin is older than what Kiln can start. There is no Kotlin here.
-    text = (root / "kiln.xdl").read_text(encoding="utf-8")
+    # The plugin's own Kotlin is older than what Tandoor can start. There is no Kotlin here.
+    text = (root / "tandoor.xdl").read_text(encoding="utf-8")
     kotlin = re.search(r'^kotlin *= *"(.+)"', (EXAMPLE / "gradle/libs.versions.toml").read_text(encoding="utf-8"), re.M).group(1)
-    write(root / "kiln.xdl", re.sub(r'kotlin "[\d.]+"', f'kotlin "{kotlin}"', text))
-    kiln = Kiln(root, tools)
-    kiln.build()
-    ours = kiln.libraries()
+    write(root / "tandoor.xdl", re.sub(r'kotlin "[\d.]+"', f'kotlin "{kotlin}"', text))
+    tandoor = Tandoor(root, tools)
+    tandoor.build()
+    ours = tandoor.libraries()
     with ZipFile(root / "app/build/outputs/apk/debug/app-debug.apk") as z:
         theirs = {n.removeprefix("lib/"): z.read(n) for n in z.namelist() if n.startswith("lib/")}
     assert set(ours) == set(theirs), (sorted(ours), sorted(theirs))

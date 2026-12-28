@@ -11,9 +11,9 @@ android=$2; api=$3; cp=$3; while read -r j; do f=$(find "$1" -name "$j" | head -
 # Select one Kotlin API adapter. Optional tools loaded by name (KSP,
 # data binding, profiles) have their own classpaths and are not exercised here.
 mkdir "$out/classes"
-set -- "$here/test/kiln/AndroidTest.java"
+set -- "$here/test/tandoor/AndroidTest.java"
 for unit in Worker Tools Kotlin Calls24 ClassFiles Names Javac Transform AsmChange Hierarchy Hilt HiltVisitor PerfVisitor Dex D8Tool Shrink Manifest; do
-    set -- "$@" "$here/src/kiln/$unit.java"
+    set -- "$@" "$here/src/tandoor/$unit.java"
 done
 javac --release 21 -nowarn -d "$out/classes" -cp "$cp" "$@"
-java -Xmx1g -cp "$out/classes:$api" kiln.AndroidTest "$out/jars" "$android" "$out/work"
+java -Xmx1g -cp "$out/classes:$api" tandoor.AndroidTest "$out/jars" "$android" "$out/work"

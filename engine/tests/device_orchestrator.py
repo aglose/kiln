@@ -10,11 +10,11 @@ from tempfile import TemporaryDirectory
 import xml.etree.ElementTree as ET
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
-def kiln(*args, success=True):
-    result = subprocess.run(["kiln", *args, "--once", "--json"], cwd=root,
+def tandoor(*args, success=True):
+    result = subprocess.run(["tandoor", *args, "--once", "--json"], cwd=root,
                             text=True, stdout=subprocess.PIPE, timeout=300)
     report = json.loads(result.stdout)
     assert (result.returncode == 0) == report["ok"] == success, report
@@ -22,7 +22,7 @@ def kiln(*args, success=True):
 
 
 def reject(message, *args):
-    report = kiln(*args, success=False)
+    report = tandoor(*args, success=False)
     assert any(message in error["message"] for error in report["errors"]), report
 
 
@@ -36,7 +36,7 @@ def check_cases(report, expected):
     assert int(suite.get("tests")) == len(expected)
     cases = {}
     for case in suite.findall("testcase"):
-        assert case.get("classname") == "kiln.c2.IsolationTest"
+        assert case.get("classname") == "tandoor.c2.IsolationTest"
         cases[case.get("name")] = ("failed" if case.find("failure") is not None else
                                    "skipped" if case.find("skipped") is not None else "passed")
     assert cases == expected, (cases, report)
@@ -64,10 +64,10 @@ include ":app"
     write(root, "app/src/androidTest/java/Example.java", "class Example {}")
     script = write(root, "app/build.gradle", '''plugins { id "com.android.application" }
 android {
-    namespace "kiln.c2"
+    namespace "tandoor.c2"
     compileSdk 36
     defaultConfig {
-        applicationId "kiln.c2"
+        applicationId "tandoor.c2"
         minSdk 24
         targetSdk 36
         versionCode 1
@@ -84,14 +84,14 @@ dependencies {
 }
 ''')
     original = script.read_text()
-    imported = kiln("import")
+    imported = tandoor("import")
     assert imported["gaps"] == imported["order"] == imported["advice"] == [], imported
-    config = root / "app/kiln.xdl"
+    config = root / "app/tandoor.xdl"
     assert "orchestrator true" in config.read_text()
-    model = root / ".kiln/gradle.json"
+    model = root / ".tandoor/gradle.json"
     for check in [("--gradle", "--offline"), ("--model", str(model))]:
-        assert not kiln("check", *check)["order"]
-    automatic = kiln("device-test", ":app", "--assemble-only", "--locked")
+        assert not tandoor("check", *check)["order"]
+    automatic = tandoor("device-test", ":app", "--assemble-only", "--locked")
     assert automatic["orchestrator"] and len(automatic["helperApks"]) == 2
     data = json.loads(model.read_text())
     tests = next(m for m in data["modules"] if m["path"] == ":app")["android"]["tests"]
@@ -107,12 +107,12 @@ dependencies {
     script.write_text(original.replace("ANDROIDX_TEST_ORCHESTRATOR", "ANDROID_TEST_ORCHESTRATOR"))
     reject("testOptions.execution", "check", "--gradle", "--offline")
     config.unlink()
-    (root / "kiln.xdl").unlink()
+    (root / "tandoor.xdl").unlink()
     reject("testOptions.execution", "import", "--offline")
     script.write_text(original)
-    for file in (config, root / "kiln.xdl"):
+    for file in (config, root / "tandoor.xdl"):
         file.unlink(missing_ok=True)
-    release = kiln("import", "--variant", "release")
+    release = tandoor("import", "--variant", "release")
     assert release["gaps"] == release["order"] == [], release
     print("Verified Gradle Orchestrator import, automatic assembly and unsupported execution refusal", flush=True)
 
@@ -142,17 +142,17 @@ if args.gradle:
 with TemporaryDirectory() as directory:
     root = Path(directory)
     example = Path(__file__).resolve().parents[1] / "example"
-    shutil.copyfile(example / "kiln.xdl", root / "kiln.xdl")
+    shutil.copyfile(example / "tandoor.xdl", root / "tandoor.xdl")
     shutil.copytree(example / "gradle", root / "gradle")
     app = root / "app"
-    main = app / "src/main/java/kiln/c2"
+    main = app / "src/main/java/tandoor/c2"
     main.mkdir(parents=True)
-    (main / "App.java").write_text("package kiln.c2; public class App {}")
+    (main / "App.java").write_text("package tandoor.c2; public class App {}")
     (app / "src/main/AndroidManifest.xml").write_text(
         '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application android:label="C2"/></manifest>')
-    source = app / "src/androidTest/java/kiln/c2/IsolationTest.java"
+    source = app / "src/androidTest/java/tandoor/c2/IsolationTest.java"
     source.parent.mkdir(parents=True)
-    source.write_text("""package kiln.c2;
+    source.write_text("""package tandoor.c2;
 import org.junit.*;
 import androidx.test.platform.app.InstrumentationRegistry;
 public class IsolationTest {
@@ -168,11 +168,11 @@ public class IsolationTest {
     @Test public void fail() { Assert.fail("expected <&>"); }
 }
 """)
-    config = app / "kiln.xdl"
+    config = app / "tandoor.xdl"
     declaration = 'helpers ["androidx.test:orchestrator:1.5.0"]'
     project = f"""androidApplication {{
-  namespace "kiln.c2"
-  applicationId "kiln.c2"
+  namespace "tandoor.c2"
+  applicationId "tandoor.c2"
   versionCode 1
   versionName "1.0"
   targetSdk 36
@@ -196,11 +196,11 @@ public class IsolationTest {
     config.write_text(project)
     reject("Android Test Orchestrator", "device-test", ":app", "--assemble-only")
     reject("does not fit", *locked, "--assemble-only")
-    built = kiln(*command, "--assemble-only")
+    built = tandoor(*command, "--assemble-only")
     assert built["orchestrator"] is True
     assert sorted(Path(path).name for path in built["helperApks"]) == [
         "orchestrator-1.5.0.apk", "test-services-1.5.0.apk"], built
-    lock = root / "kiln.lock"
+    lock = root / "tandoor.lock"
     original = lock.read_text()
     services = "androidx.test.services:test-services:1.5.0"
     assert f"\n{services}\n" in original
@@ -209,31 +209,31 @@ public class IsolationTest {
     lock.write_text(original)
     before = hashes(built)
     source.write_text(source.read_text().replace("expected <&>", "intentional <&>"))
-    after = hashes(kiln(*locked, "--assemble-only"))
+    after = hashes(tandoor(*locked, "--assemble-only"))
     assert before[0] == after[0] and before[1] != after[1]
-    shutil.rmtree(root / ".kiln")
-    assert hashes(kiln(*locked, "--assemble-only")) == after
+    shutil.rmtree(root / ".tandoor")
+    assert hashes(tandoor(*locked, "--assemble-only")) == after
     assert lock.read_text() == original
     print("Verified Orchestrator helper lock, refusals and clean APK parity", flush=True)
 
     if not args.device:
         # AGP 9.6 uses standalone R8. Force fresh dexing with the new tool lock.
-        tools = root / "kiln.xdl"
+        tools = root / "tandoor.xdl"
         tools.write_text(tools.read_text().replace("tools {", 'tools { androidPlugin "9.6.0-alpha08",'))
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         config.write_text(project.replace("orchestrator:1.5.0", "orchestrator:1.6.1"))
-        newer = kiln(*command, "--assemble-only")
+        newer = tandoor(*command, "--assemble-only")
         assert sorted(Path(path).name for path in newer["helperApks"]) == [
             "orchestrator-1.6.1.apk", "test-services-1.6.0.apk"], newer
         expected = hashes(newer)
-        shutil.rmtree(root / ".kiln")
-        assert hashes(kiln(*locked, "--assemble-only")) == expected
+        shutil.rmtree(root / ".tandoor")
+        assert hashes(tandoor(*locked, "--assemble-only")) == expected
         print("Verified Orchestrator 1.6.1 and test-services 1.6.0 offline", flush=True)
 
     if args.device:
         run = [*locked, "--device", args.device]
-        full = kiln(*run, success=False)
+        full = tandoor(*run, success=False)
         check_cases(full, dict(first="passed", second="passed", fail="failed", skip="skipped"))
         assert "intentional <&>" in full["failures"][0]["trace"], full
-        check_cases(kiln(*run, "--only", "kiln.c2.IsolationTest#first"), dict(first="passed"))
+        check_cases(tandoor(*run, "--only", "tandoor.c2.IsolationTest#first"), dict(first="passed"))
         print(f"Verified process isolation, failure, ignore and selection on {avd[0]} API {api}")

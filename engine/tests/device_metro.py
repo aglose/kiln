@@ -4,19 +4,19 @@ import shutil
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from generated_assets import dex_contains, kiln
+from generated_assets import dex_contains, tandoor
 from metro_edits import write
 
 
 def check(root):
-    write(root / "kiln.xdl", """project {
+    write(root / "tandoor.xdl", """project {
   name "device-metro"
   tools { kotlin "2.4.21", androidBuildTools "36.0.0" }
   defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
 }
 """)
     app = root / "app"
-    write(app / "kiln.xdl", """androidApplication {
+    write(app / "tandoor.xdl", """androidApplication {
   namespace "demo.browser"
   applicationId "demo.app"
   versionCode 1
@@ -46,12 +46,12 @@ class StubModule {
 """)
 
     def assemble(*flags):
-        report = kiln(root, "device-test", ":app", "--variant", "debug", "--assemble-only", "--once", *flags)
+        report = tandoor(root, "device-test", ":app", "--variant", "debug", "--assemble-only", "--once", *flags)
         return Path(report["apk"]), Path(report["testApk"])
 
     apk, test = assemble()
     original = apk.read_bytes()
-    config = root / ".kiln/debug/app@androidTest/generated/java/demo/browser/test/BuildConfig.java"
+    config = root / ".tandoor/debug/app@androidTest/generated/java/demo/browser/test/BuildConfig.java"
     text = config.read_text()
     assert 'APPLICATION_ID = "demo.checks"' in text and 'LABEL = "example"' in text, text
     assert "VERSION_CODE" not in text and "VERSION_NAME" not in text, text
@@ -69,11 +69,11 @@ class StubModule {
         assert not dex_contains(z, factory)
     edited = test.read_bytes()
     assert apk.read_bytes() == original
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     apk, test = assemble(*locked)
     assert apk.read_bytes() == original and test.read_bytes() == edited
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="kiln-device-metro-") as directory:
+    with TemporaryDirectory(prefix="tandoor-device-metro-") as directory:
         check(Path(directory))

@@ -7,12 +7,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from kmp import KILN, kiln, write
+from kmp import TANDOOR, tandoor, write
 
 
 def check(root):
-    write(root, "kiln.xdl", 'project { name "metro", tools { kotlin "2.5.0" } }')
-    config = write(root, "app/shared/kiln.xdl", '''kmpLibrary {
+    write(root, "tandoor.xdl", 'project { name "metro", tools { kotlin "2.5.0" } }')
+    config = write(root, "app/shared/tandoor.xdl", '''kmpLibrary {
   iosSimulatorArm64 {}
   serialization {}
   compose {}
@@ -37,15 +37,15 @@ import kotlinx.serialization.Serializable
 @DependencyGraph interface Graph { val service: Service }
 @Composable fun service() = createGraph<Graph>().service
 ''')
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
-    lock = root / "kiln.lock"
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
+    lock = root / "tandoor.lock"
     locked = lock.read_text()
     tool = "[tool metro]\ndev.zacsweers.metro:compiler:1.6.1\n"
     assert tool in locked
     assert "dev.zacsweers.metro:runtime-iossimulatorarm64:1.6.1" in locked
 
     def build(*extra, ok=True, offline=True):
-        return kiln(root, "build", ":app:shared", "--target", "iosSimulatorArm64",
+        return tandoor(root, "build", ":app:shared", "--target", "iosSimulatorArm64",
                     "--klib", "--locked", *(["--offline"] if offline else []), *extra, ok=ok)
 
     def artifact(*extra, enabled=True, offline=True):
@@ -63,7 +63,7 @@ import kotlinx.serialization.Serializable
     original = config.read_text()
     config.write_text(original.replace('version "1.6.1"', 'version "1.6.1", options ["enabled": "false"]'))
     disabled = artifact(enabled=False)
-    shutil.rmtree(root / ".kiln/iosSimulatorArm64")
+    shutil.rmtree(root / ".tandoor/iosSimulatorArm64")
     assert artifact("--once", enabled=False) == disabled
     config.write_text(original)
     assert artifact() == first
@@ -73,7 +73,7 @@ import kotlinx.serialization.Serializable
     assert "Metro/MissingBinding" in str(build(ok=False))
     source.write_text(graph)
     assert artifact() == first
-    shutil.rmtree(root / ".kiln/iosSimulatorArm64")
+    shutil.rmtree(root / ".tandoor/iosSimulatorArm64")
     assert artifact("--once") == first
     lock.write_text(locked.replace(tool, ""))
     assert "tool metro" in str(build(ok=False))
@@ -81,11 +81,11 @@ import kotlinx.serialization.Serializable
 
 
 if __name__ == "__main__":
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
-    with TemporaryDirectory(prefix="kiln-kmp-metro-") as tmp:
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
+    with TemporaryDirectory(prefix="tandoor-kmp-metro-") as tmp:
         root = Path(tmp).resolve()
         try:
             check(root)
         finally:
-            subprocess.run([KILN, "stop"], cwd=root)
+            subprocess.run([TANDOOR, "stop"], cwd=root)

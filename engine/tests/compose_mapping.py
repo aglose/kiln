@@ -9,11 +9,11 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
 def build(root, *args):
-    run = subprocess.run(["kiln", "build", "--variant", "release", "--once", "--json", *args],
+    run = subprocess.run(["tandoor", "build", "--variant", "release", "--once", "--json", *args],
                          cwd=root, text=True, stdout=subprocess.PIPE)
     assert run.returncode == 0, run.stdout[:1000]
     return json.loads(run.stdout)
@@ -44,15 +44,15 @@ def check_app_compose(kotlin="2.4.21", runtime="1.11.4"):
 import androidx.compose.runtime.Composable
 
 @Composable fun Screen() { Title() }
-@Composable fun Title() { println("Kiln") }
+@Composable fun Title() { println("Tandoor") }
 """)
-        write(root / "kiln.xdl", f"""project {{
+        write(root / "tandoor.xdl", f"""project {{
   name "mapping"
   tools {{ kotlin "{kotlin}" }}
   defaults [Module {{ java 11 }}, Android {{ compileSdk 36, minSdk 28 }}]
 }}
 """)
-        write(root / "app/kiln.xdl", f"""androidApplication {{
+        write(root / "app/tandoor.xdl", f"""androidApplication {{
   namespace "test.app"
   applicationId "test.app"
   versionCode 1
@@ -63,7 +63,7 @@ import androidx.compose.runtime.Composable
   dependencies {{ implementation ["androidx.compose.runtime:runtime:{runtime}"] }}
 }}
 """)
-        mapping = root / ".kiln/release/app/mapping.txt"
+        mapping = root / ".tandoor/release/app/mapping.txt"
         build(root)
         first = check_mapping(mapping, b"test.app.ScreenKt.Screen(")
         flags = ["--offline", "--locked"]
@@ -85,7 +85,7 @@ def check_library_only_compose(kotlin, runtime):
 import androidx.compose.runtime.Composable
 
 @Composable fun Screen() { Title() }
-@Composable fun Title() { println("KilnLib") }
+@Composable fun Title() { println("TandoorLib") }
 fun uiTag(): String = "ui"
 """)
         write(root / "app/src/main/kotlin/Entry.kt", """package test.app
@@ -93,19 +93,19 @@ class Entry {
     fun keep() = test.ui.uiTag()
 }
 """)
-        write(root / "kiln.xdl", f"""project {{
+        write(root / "tandoor.xdl", f"""project {{
   name "mapping-lib"
   tools {{ kotlin "{kotlin}" }}
   defaults [Module {{ java 11 }}, Android {{ compileSdk 36, minSdk 28 }}]
 }}
 """)
-        write(root / "ui/kiln.xdl", f"""androidLibrary {{
+        write(root / "ui/tandoor.xdl", f"""androidLibrary {{
   namespace "test.ui"
   compose {{ addLibraries false }}
   dependencies {{ implementation ["androidx.compose.runtime:runtime:{runtime}"] }}
 }}
 """)
-        write(root / "app/kiln.xdl", """androidApplication {
+        write(root / "app/tandoor.xdl", """androidApplication {
   namespace "test.app"
   applicationId "test.app"
   versionCode 1
@@ -115,7 +115,7 @@ class Entry {
   dependencies { implementation [:projects.ui] }
 }
 """)
-        mapping = root / ".kiln/release/app/mapping.txt"
+        mapping = root / ".tandoor/release/app/mapping.txt"
         first_apk_result = build(root)
         first = check_mapping(mapping, b"test.ui.ScreenKt.Screen(")
         first_apk_bytes = Path(first_apk_result["apk"]).read_bytes()
@@ -130,7 +130,7 @@ class Entry {
             assert archive.read("BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map") == first
 
         # Clean rebuild must match incremental mapping, APK, and bundle byte for byte.
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         clean_apk_result = build(root, *flags)
         assert check_mapping(mapping, b"test.ui.ScreenKt.Screen(") == first
         assert Path(clean_apk_result["apk"]).read_bytes() == first_apk_bytes
@@ -139,7 +139,7 @@ class Entry {
 
         # If a Kotlin compiler version/lock does not provide compose-group-mapping,
         # the build still succeeds and emits a clear diagnostic naming the artifact.
-        lock_file = root / "kiln.lock"
+        lock_file = root / "tandoor.lock"
         lock_lines = lock_file.read_text().splitlines()
         pruned = []
         skip = False
@@ -152,7 +152,7 @@ class Entry {
             if not skip:
                 pruned.append(line)
         lock_file.write_text("\n".join(pruned) + "\n")
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         fallback = build(root, *flags)
         warnings = [w["message"] if isinstance(w, dict) else str(w) for w in fallback.get("warnings", [])]
         expected_artifact = f"org.jetbrains.kotlin:compose-group-mapping:{kotlin}"

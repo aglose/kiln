@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
 
@@ -23,11 +23,11 @@ def verify(apk, minimum):
 
 
 def build(variant, *flags, success=True):
-    result = subprocess.run(["kiln", "build", "--variant", variant, "--once", "--json", *flags],
+    result = subprocess.run(["tandoor", "build", "--variant", variant, "--once", "--json", *flags],
                             env=env, cwd=root, text=True, capture_output=True)
     for key in ("STORE_PASSWORD", "KEY_PASSWORD"):
         if env[key] in result.stdout + result.stderr:
-            raise AssertionError("Signing credentials appeared in Kiln output")
+            raise AssertionError("Signing credentials appeared in Tandoor output")
     data = json.loads(result.stdout)
     assert (result.returncode == 0) == data["ok"] == success, data
     return data
@@ -45,17 +45,17 @@ with tempfile.TemporaryDirectory() as folder:
     native.parent.mkdir(parents=True)
     native.write_bytes(b"fixture")
     example = Path(__file__).resolve().parents[1] / "example"
-    (root / "kiln.xdl").write_text((example / "kiln.xdl").read_text())
+    (root / "tandoor.xdl").write_text((example / "tandoor.xdl").read_text())
     shutil.copytree(example / "gradle", root / "gradle")
     env = dict(os.environ, STORE_PASSWORD=secrets.token_hex(12), KEY_PASSWORD=secrets.token_hex(12))
     def create_key(path, kind):
         subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/keytool", "-genkeypair", "-alias", "fixture",
                         "-keystore", path, "-storetype", kind, "-keyalg", "RSA",
                         "-storepass:env", "STORE_PASSWORD", "-keypass:env", "KEY_PASSWORD",
-                        "-dname", "CN=Kiln fixture", "-validity", "30"], env=env, check=True)
+                        "-dname", "CN=Tandoor fixture", "-validity", "30"], env=env, check=True)
 
     create_key(module / "test key.jks", "JKS")
-    config = module / "kiln.xdl"
+    config = module / "tandoor.xdl"
     original = """androidApplication {
   namespace "test.app"
   applicationId "test.app"
@@ -81,7 +81,7 @@ with tempfile.TemporaryDirectory() as folder:
         flags = ("--offline", "--locked")
         assert not build(variant, *flags)["steps"]
         saved = apk.read_bytes()
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         build(variant, *flags)
         assert apk.read_bytes() == saved
     create_key(module / "release.store", "JCEKS")
@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory() as folder:
                                      "-J-Duser.language=en", "-verify", bundle], text=True)
     assert "jar verified." in check and "unsigned entries" not in check, check
     bundle_saved = bundle.read_bytes()
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     build("release", *flags)
     assert apk.read_bytes() == saved
     build("release", "--bundle", *flags)
@@ -113,7 +113,7 @@ with tempfile.TemporaryDirectory() as folder:
     (tests / "Runner.java").write_text("package test.app; public class Runner extends android.app.Instrumentation {}")
     config.write_text(original.replace("targetSdk", 'minSdk 21\n  testing { device { runner "test.app.Runner" } }\n  targetSdk'))
     result = json.loads(subprocess.check_output(
-        ["kiln", "device-test", "--variant", "debug", "--assemble-only", "--json", "--once"],
+        ["tandoor", "device-test", "--variant", "debug", "--assemble-only", "--json", "--once"],
         cwd=root, text=True, env=env))
     for field in ("apk", "testApk"):
         verify(Path(result[field]), 21)
@@ -162,7 +162,7 @@ with tempfile.TemporaryDirectory() as folder:
     git("checkout", "-q", "--detach")
     detached = check_git(*flags)
     assert detached != second
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     assert check_git(*flags) == detached
     store.unlink()
     assert store.name in str(build("debug", *flags, success=False)) and not store.exists()
