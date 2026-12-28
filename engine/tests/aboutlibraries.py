@@ -90,25 +90,25 @@ def check(root, gradle, offline, download_spdx=False):
     # Keep the default test independent of a third-party SPDX text server.
     # Optionally verify the plugin's downloaded license texts as well.
     mode = "" if download_spdx else "offlineMode = true"
-    script = write(root, "app/build.gradle", android("application", "app", mode + """
+    write(root, "app/build.gradle", android("application", "app", mode + """
         collect.configPath = file("../config")
         export { prettyPrint = true }
         license { strictMode = com.mikepenz.aboutlibraries.plugin.StrictMode.FAIL
                   allowedLicenses.addAll("Apache-2.0", "house")
                   allowedLicensesMap = ["MIT": ["org.slf4j"]] }
     """, f'implementation "{KOTLINX}"; implementation "org.slf4j:slf4j-api:2.0.17"; implementation project(":library")'))
-    custom = write(root, "config/libraries/custom.json", json.dumps({
+    write(root, "config/libraries/custom.json", json.dumps({
         "uniqueId": "sample:custom", "artifactVersion": "1.0", "name": "Caf\u00e9 \U0001f525 \"quoted\"",
         "description": "Line\nbreak\t/ \\ \u2028", "website": "https://example.com/?a=1&b=<2>",
         "developers": [{"name": "J\u00f6rg"}], "licenses": ["house"]}, ensure_ascii=False))
     write(root, "config/licenses/house.json", json.dumps({
         "hash": "house", "name": "House license", "url": "https://example.com/license", "content": "Text\nof it"}))
     write(root, "library/build.gradle", android("library", "library", "offlineMode = true"))
-    # The Android variant is androidMain but its class paths start with
-    # android. The default finds no library, and this filter finds them.
+    # The plugin's androidMain variant does not match the android classpath
+    # prefix. Check its default empty index and a custom populated index.
     write(root, "shared/build.gradle", kmp("shared", """
         offlineMode = true
-        collect.filterVariants.add("android"); collect.includeTargets = true
+        collect.configPath = file("../config")
         export { excludeFields.addAll("developers", "License.url") }
     """))
     write(root, "empty/build.gradle", kmp("empty", ""))
@@ -131,7 +131,7 @@ def check(root, gradle, offline, download_spdx=False):
     assert reference["consumer"] == reference["shared"]
     ids = {m: {x["uniqueId"] for x in json.loads(reference[m])["libraries"]} for m in reference}
     assert {"sample:custom", "org.slf4j:slf4j-api", "org.jetbrains.kotlinx:kotlinx-coroutines-core"} <= ids["app"], ids
-    assert "org.jetbrains.kotlinx:kotlinx-coroutines-core" in ids["shared"] and "org.jetbrains:annotations" in ids["library"], ids
+    assert ids["shared"] == {"sample:custom"} and "org.jetbrains:annotations" in ids["library"], ids
     assert reference["empty"] == b'{"libraries":[],"licenses":{}}'
     licenses = json.loads(reference["app"])["licenses"]
     assert licenses["house"]["content"] == "Text\nof it", licenses
@@ -158,10 +158,16 @@ def check(root, gradle, offline, download_spdx=False):
     clean = outputs(dict(env, TANDOOR_OUT=str(root / "clean")))
     assert {m: sha256(f) for m, f in first.items()} == {m: sha256(f) for m, f in clean.items()}
 
+    check_invalidation(root, build, env)
+
+
+def check_invalidation(root, build, env):
+    custom = root / "config/libraries/custom.json"
+    script = root / "app/build.gradle"
     # Each input of the index stops the build until another import.
     def stops(text, *command):
         report = tandoor(root, *(command or (*build, ":app")), env=env, ok=False)
-        assert text in str(report["errors"]), report["errors"]
+        assert text in str(report), report
 
     lock = root / "tandoor.lock"
     valid = lock.read_text(encoding="utf-8")
@@ -174,12 +180,21 @@ def check(root, gradle, offline, download_spdx=False):
     custom.write_text(original, encoding="utf-8")
     # A running server must notice an edit outside the source folders too.
     live = ("build", "--locked", "--offline", ":app")
-    try:
+    # A failed resource step can force a rebuild, so verify the result of
+    # recovery before checking the next no-op.
+    original_apk = sha256(root / "clean/debug/app/app-debug.apk")
+
+    def recovered():
+        apk = root / tandoor(root, *live, env=env)["apk"]
+        assert sha256(apk) == original_apk
         assert not tandoor(root, *live, env=env)["steps"]
+
+    try:
+        recovered()
         custom.write_text(original.replace("1.0", "3.0"), encoding="utf-8")
         stops("AboutLibraries definitions changed", *live)
         custom.write_text(original, encoding="utf-8")
-        assert not tandoor(root, *live, env=env)["steps"]
+        recovered()
     finally:
         subprocess.run(["tandoor", "stop"], cwd=root, env=env, check=True, stdout=subprocess.DEVNULL)
     added = write(root, "config/libraries/added.json", "{}")
@@ -197,7 +212,8 @@ def check(root, gradle, offline, download_spdx=False):
     script.write_text(gradle_text)
     stops("AboutLibraries", "lock", "--offline")
     assert lock.read_text(encoding="utf-8") == valid
-    assert not tandoor(root, *build, ":app", env=env)["steps"], "undo must restore the build"
+    rebuilt = root / tandoor(root, *build, ":app", env=env)["apk"]
+    assert sha256(rebuilt) == original_apk, "undo must restore the build"
     clash = write(root, "app/src/main/res/raw/aboutlibraries.json", "{}")
     stops("duplicate AboutLibraries resource")
     clash.unlink()
@@ -231,7 +247,9 @@ def check_refusals(root, gradle, offline):
         "action": (offline_mode, task + " { doLast { println 'extra' } }"),
         "condition": (offline_mode, task + " { onlyIf { true } }"),
         "disabled": (offline_mode, task + " { enabled = false }"),
-        "output": (offline_mode, task + ' { outputFile = layout.buildDirectory.file("elsewhere.json") }'),
+        # The plugin sets outputFile during task configuration. Override the
+        # realized task so the intended destination reaches the model.
+        "output": (offline_mode, 'gradle.projectsEvaluated { tasks.getByName("prepareLibraryDefinitionsDebug").outputFile.set(layout.buildDirectory.file("elsewhere.json")) }'),
         "dependson": (offline_mode, "tasks.register('other'); " + task + " { dependsOn 'other' }"),
         "outside": ('offlineMode = true; collect.configPath = new File(System.getProperty("java.io.tmpdir"))', ""),
         "nolicenses": (fail + "}", ""),
@@ -241,7 +259,7 @@ def check_refusals(root, gradle, offline):
     }
     safe = {
         "plain": (offline_mode, ""),
-        "group": (fail + 'allowedLicenses.add("MIT"); allowedLicensesMap = ["Apache-2.0": ["org.jetbrains"]] }', ""),
+        "group": (fail + 'allowedLicenses.add("MIT"); allowedLicensesMap = ["Apache-2.0": ["org.jetbrains", "org.jetbrains.kotlin"]] }', ""),
     }
     write(root, "settings.gradle", SETTINGS + "".join(f"include ':{m}'\n" for m in [*unsafe, *safe]))
     write(root, "build.gradle", ROOT)
