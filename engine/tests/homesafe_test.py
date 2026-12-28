@@ -78,6 +78,32 @@ class Readiness(unittest.TestCase):
         with self.assertRaisesRegex(homesafe.Blocked, "fresh Gradle checkout"):
             homesafe.checkout(source, self.root / "not-fresh", env, None)
 
+        def commit_model():
+            git("add", "kiln.lock", "kiln.xdl", "androidApp/kiln.xdl")
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                "commit", "-m", "model")
+
+        (source / "kiln.xdl").write_text("project {}")
+        lock = source / "kiln.lock"
+        lock.write_text("v1\n[import]\nrelease\nstamp\n[import scope]\nandroid\n")
+        commit_model()
+        with self.assertRaisesRegex(homesafe.Blocked, "fresh Gradle checkout"):
+            homesafe.checkout(source, self.root / "wrong-variant", env, None)
+        lock.write_text(lock.read_text().replace("release", "debug"))
+        commit_model()
+        fresh = self.root / "reimport"
+        homesafe.checkout(source, fresh, env, None)
+        self.assertFalse((fresh / "kiln.lock").exists())
+        self.assertFalse(list(fresh.rglob("kiln.xdl")))
+        self.assertEqual((fresh / "androidApp/build.gradle.kts").read_text(), "tracked")
+        self.assertTrue(lock.is_file())
+        self.assertTrue((source / "androidApp/kiln.xdl").is_file())
+        (source / "androidApp/kiln.xdl").unlink()
+        (source / "androidApp/kiln.xdl").symlink_to("build.gradle.kts")
+        commit_model()
+        with self.assertRaisesRegex(homesafe.Blocked, "regular Android debug"):
+            homesafe.checkout(source, self.root / "linked", env, None)
+
     def test_refusal_redacts_private_values_and_skips_build(self):
         result = CompletedProcess([], 1, json.dumps({
             "ok": False, "errors": [
