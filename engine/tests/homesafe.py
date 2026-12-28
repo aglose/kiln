@@ -5,7 +5,8 @@ JAVA_HOME, ANDROID_HOME and SDK Build Tools 36.0.0. Checks committed HEAD
 using --android-only for Kiln import and offline model verification.
 Optionally supply --services PATH for a local google-services.json. No release
 credentials are needed. --import-only also permits --variant release.
-Only the debug gate builds APKs. It checks structural parity, not runtime behavior.
+The debug gate compares APK structure and all host tests, excluding device behavior.
+Use --lint to check the Android lint handoff as well.
 """
 import argparse
 from collections import Counter
@@ -17,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from duckduckgo_release import xml_without_lines
@@ -141,7 +143,10 @@ def kiln(root, env, stage, variant, *args):
                                    "Android-only import differs from")):
                 continue
             counts[classify_message(message)] += 1
-        for item in report.get("failed") or ():
+        # Build reports list failed steps. Host reports count failed tests and
+        # list infrastructure failures separately under "broken".
+        failures = report.get("broken" if stage == "test" else "failed")
+        for item in failures if isinstance(failures, list) else ():
             if not isinstance(item, dict):
                 failed_steps["other"] += 1
                 continue
@@ -297,8 +302,71 @@ def compare(reference, candidate, env):
             raise Blocked(f"APK payload differs ({dict(payload_diffs)})")
 
 
-def gate(source, work, variant, services, import_only):
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR")
+def host_cases(folder):
+    """Retain repeated invocations, including parameterized tests with equal names."""
+    cases = Counter()
+    for path in folder.glob("TEST-*.xml"):
+        try:
+            suite = ElementTree.parse(path).getroot()
+        except (OSError, ElementTree.ParseError):
+            raise Blocked("host tests: unreadable JUnit report") from None
+        tests = suite.findall("testcase")
+        if (suite.tag != "testsuite" or suite.get("tests") != str(len(tests))
+                or any(suite.get(k) != "0" for k in ("failures", "errors", "skipped"))):
+            raise Blocked("host tests: incomplete, failed or skipped JUnit suite")
+        for test in tests:
+            cls, name = test.get("classname"), test.get("name")
+            if not cls or not name or any(item.tag not in ("system-out", "system-err") for item in test):
+                raise Blocked("host tests: missing identity or unsuccessful case")
+            cases[cls, name] += 1
+    return cases
+
+
+def compare_hosts(reference, project, report):
+    # HomeSafe maps features/<name> to :<name>, just like its top-level modules.
+    expected = {}
+    for folder in reference.glob("**/build/test-results/testAndroidHostTest"):
+        module = ":" + folder.parents[2].name
+        if module in expected or module == ":fake-frigate":
+            raise Blocked("host tests: ambiguous Gradle module")
+        expected[module] = host_cases(folder)
+    if not any(expected.values()):
+        raise Blocked("host tests: missing Android host results")
+    expected[":fake-frigate"] = host_cases(reference / "fake-frigate/build/test-results/test")
+    if not expected[":fake-frigate"]:
+        raise Blocked("host tests: missing JVM server results")
+
+    def check_counts(entry, count):
+        if (entry.get("passed"), entry.get("failed"), entry.get("skipped")) != (count, 0, 0):
+            raise Blocked("host tests: inconsistent Kiln totals or failed/skipped tests")
+
+    if report.get("failures") or report.get("broken") or not isinstance(report.get("modules"), list):
+        raise Blocked("host tests: inconsistent Kiln report")
+    actual = {}
+    paths = set()
+    for entry in report["modules"]:
+        module = entry["module"]
+        folder = (project / entry["xml"]).resolve()
+        if (module in actual or folder in paths or not folder.is_dir()
+                or not folder.is_relative_to(project / ".kiln/debug") or entry.get("same") is not False):
+            raise Blocked("host tests: repeated, missing or stale Kiln results")
+        paths.add(folder)
+        actual[module] = host_cases(folder)
+        check_counts(entry, sum(actual[module].values()))
+    count = sum(sum(cases.values()) for cases in actual.values())
+    check_counts(report, count)
+    missing = extra = 0
+    for module in expected.keys() | actual.keys():
+        left, right = expected.get(module, Counter()), actual.get(module, Counter())
+        missing += sum((left - right).values())
+        extra += sum((right - left).values())
+    if missing or extra:
+        raise Blocked(f"host tests differ (missing={missing}, extra={extra})")
+    return count
+
+
+def gate(source, work, variant, services, import_only, lint=False):
+    env = {k: os.environ[k] for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR", "KILN_CMDLINE_TOOLS")
            if k in os.environ}
     if "ANDROID_HOME" not in env and "ANDROID_SDK_ROOT" in env:
         env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"]
@@ -329,7 +397,8 @@ def gate(source, work, variant, services, import_only):
         raise Blocked("check: kiln.lock changed")
     if import_only:
         return
-    run(reference, env, ["./gradlew", "--no-daemon", "--no-scan", ":androidApp:assembleDebug"], "Gradle assembly")
+    gradle = ["./gradlew", "--no-daemon", "--no-scan", "--no-build-cache"]
+    run(reference, env, [*gradle, ":androidApp:assembleDebug"], "Gradle assembly")
     apks = sorted((reference / "androidApp/build/outputs/apk/debug").glob("*.apk"))
     if len(apks) != 1:
         raise Blocked(f"expected one Gradle debug APK (found {len(apks)})")
@@ -346,6 +415,17 @@ def gate(source, work, variant, services, import_only):
     if not apk.is_file() or not apk.is_relative_to(project.resolve()):
         raise Blocked("invalid Kiln APK output")
     compare(apks[0], apk, env)
+    run(reference, env, [*gradle, ":fake-frigate:test", "testAndroidHostTest", "--continue"], "Gradle host tests")
+    tests = kiln(project, env, "test", variant, "--again", "--once", "--locked")
+    if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
+        raise Blocked("test: kiln.lock changed")
+    count = compare_hosts(reference, project, tests)
+    if lint:
+        from homesafe_lint import check_lint
+        check_lint(reference, project, env, run, kiln, Blocked)
+        if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
+            raise Blocked("lint: kiln.lock changed")
+    return count
 
 
 def main():
@@ -354,19 +434,22 @@ def main():
     parser.add_argument("--services", type=Path)
     parser.add_argument("--variant", choices=("debug", "release"), default="debug")
     parser.add_argument("--import-only", action="store_true")
+    parser.add_argument("--lint", action="store_true")
     args = parser.parse_args()
+    if args.lint and args.import_only:
+        parser.error("--lint requires a full debug comparison")
     if args.variant != "debug" and not args.import_only:
         parser.error("release requires --import-only")
     services = args.services.resolve() if args.services else None
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            gate(args.source.resolve(), Path(tmp).resolve(), args.variant, services, args.import_only)
+            count = gate(args.source.resolve(), Path(tmp).resolve(), args.variant, services, args.import_only, args.lint)
     except Blocked as e:
         sys.exit(f"Blocked: {e}")
     except Exception as e:
         sys.exit(f"Readiness check failed ({type(e).__name__})")
     print("Strict Android-only import passed" if args.import_only
-          else "Strict Android-only import and structural debug APK comparison passed")
+          else f"Strict Android-only import and structural debug APK comparison passed, {count} host tests matched")
 
 
 if __name__ == "__main__":

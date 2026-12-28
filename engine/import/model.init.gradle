@@ -1612,7 +1612,8 @@ def describe = { p ->
         noAnimations: attempt { a.testOptions.animationsDisabled }, devices: attempt { a.testOptions.managedDevices.localDevices.collectEntries { [it.name, [device: it.device, apiLevel: it.apiLevel, image: it.systemImageSource]] } }],
       lint: [baseline: attempt { a.lint.baseline ? p.projectDir.toPath().relativize(a.lint.baseline.toPath()).toString() : null }, xml: attempt { a.lint.xmlReport },
         release: attempt { a.lint.checkReleaseBuilds }, warningsAsErrors: attempt { a.lint.warningsAsErrors }, abortOnError: attempt { a.lint.abortOnError },
-        disable: attempt { a.lint.disable.toList() }, sarif: attempt { a.lint.sarifReport }, dependencies: attempt { a.lint.checkDependencies }],
+        disable: attempt { a.lint.disable.toList() }, sarif: attempt { a.lint.sarifReport }, dependencies: attempt { a.lint.checkDependencies },
+        ignoreTestSources: attempt { a.lint.ignoreTestSources }],
       placeholders: holders(attempt { a.defaultConfig.manifestPlaceholders }), packaging: attempt { [
         ndk: attempt { app ? a.ndkVersion : null }, customNdk: attempt { app && a.ndkPath != null },
         noCompress: attempt { a.androidResources.noCompress.toList() },

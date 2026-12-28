@@ -3,7 +3,11 @@ on:
   pull_request:
     paths:
       - '.github/workflows/engine-homesafe.yml'
+      - 'homesafe/action.yml'
       - 'engine/tests/homesafe*.py'
+      - 'engine/tests/test_homesafe*.py'
+      - 'tests/test_model_init.py'
+      - 'engine/import/model.init.gradle'
       - 'engine/tests/kotlinconf_android.py'
       - 'engine/tests/duckduckgo_release.py'
   workflow_dispatch:
@@ -17,4 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with: { persist-credentials: false }
-      - run: python3 -B engine/tests/homesafe_test.py
+      - name: Test migration checks without private inputs
+        run: |
+          python3 -B engine/tests/homesafe_test.py
+          python3 -B -m unittest discover -s engine/tests -p 'test_homesafe*.py'
+          python3 -B tests/test_model_init.py

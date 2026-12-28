@@ -50,6 +50,39 @@ with TemporaryDirectory() as directory:
     assert any(s.get("file").endswith("MainActivity.kt") and s.get("test") is None for s in sources)
     assert "HardcodedText" not in debug["reports"][0]["text"], debug
     config = build.read_text()
+    # The AGP baseline includes just one layout from the dependency. The
+    # second, new diagnostic must stay visible in its own XML report.
+    layouts = root / "greeting/src/main/res/layout"
+    layouts.mkdir(parents=True, exist_ok=True)
+    for name in ("existing", "added"):
+        (layouts / f"{name}.xml").write_text(f"""<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:text="{name}" />
+""")
+    baseline = app / "dependencies.xml"
+    baseline.write_text("""<issues format="6" client="gradle" dependencies="true">
+  <issue id="HardcodedText" message="Hardcoded string &quot;existing&quot;, should use `@string` resource">
+    <location file="src/main/res/layout/existing.xml" line="2"/>
+  </issue>
+</issues>""")
+    original_baseline = baseline.read_bytes()
+    build.write_text(config.replace("debug: {}", 'debug: { applicationIdSuffix ".debug" }')
+                     .replace("xmlReport true", 'baseline "dependencies.xml", checkDependencies true, ignoreTestSources true, xmlReport true'))
+    ignored = run("lint")
+    assert "MissingClass" not in ignored["reports"][0]["text"], ignored
+    descriptor = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    assert not descriptor.findall("module/src[@test='true']")
+    merged = root / ".kiln/debug/app/AndroidManifest.xml"
+    assert ET.parse(merged).getroot().get("package") == "kiln.example.debug"
+    view = descriptor.find("module/merged-manifest").get("file")
+    assert ET.parse(view).getroot().get("package") == "kiln.example"
+    assert baseline.read_bytes() == original_baseline
+    reports = {r["module"]: r for r in ignored["reports"]}
+    assert set(reports) == {":app", ":greeting"}, reports
+    library_xml = ET.parse(reports[":greeting"]["files"][0])
+    findings = {Path(loc.get("file")).name for loc in library_xml.findall("issue[@id='HardcodedText']/location")}
+    assert "added.xml" in findings and "existing.xml" not in findings, findings
+    for name in ("existing", "added"):
+        (layouts / f"{name}.xml").unlink()
     build.write_text(config.replace('versionName "1.0"', ''))
     missing = run("lint")
     assert "MissingVersion" in missing["reports"][0]["text"], missing
@@ -156,7 +189,7 @@ with TemporaryDirectory() as directory:
     write(root / "rules/src/main/resources/META-INF/services/com.android.tools.lint.client.api.IssueRegistry", "\n")
     write(root / "rulemod/kiln.xdl", """androidLibrary {
   namespace "kiln.mixed.rulemod"
-  lint { checks [:projects.rules], xmlReport true }
+  lint { checks [:projects.rules] }
 }
 """)
     write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
@@ -250,6 +283,10 @@ public class Api {
     assert not app_model.findall("module/lint-checks")
     rulemod_issues = [i.get("id") for i in ET.parse(reports[":rulemod"]["files"][0]).findall("issue")]
     assert "HardcodedText" in rulemod_issues, rulemod_issues
+    # The app asks for XML. Even an isolated dependency with xmlReport off
+    # contributes a report whose locations identify the owning module.
+    locations = ET.parse(reports[":rulemod"]["files"][0]).findall("issue[@id='HardcodedText']/location")
+    assert locations and all(Path(loc.get("file")).is_absolute() for loc in locations), locations
 
     # Warnings explain why the incompatible modules ran separately.
     warnings = "\n".join(mixed.get("warnings", []))

@@ -348,6 +348,7 @@ pub struct Lint {
     pub xml_report: bool,
     pub sarif_report: bool,
     pub check_dependencies: bool,
+    pub ignore_test_sources: bool,
     pub disable: Vec<String>,
     pub checks: Vec<On>,
     /// The module whose checks go into this library.
@@ -2402,6 +2403,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 xml_report: self.flag(l, "xmlReport"),
                 sarif_report: self.flag(l, "sarifReport"),
                 check_dependencies: self.flag(l, "checkDependencies"),
+                ignore_test_sources: self.flag(l, "ignoreTestSources"),
                 disable: self.texts(l, "disable"),
                 checks: self.notations(l, "checks"),
                 publish: self.module_in(l, "publish"),

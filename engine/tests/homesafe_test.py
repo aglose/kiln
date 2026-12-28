@@ -4,11 +4,33 @@ import os
 from pathlib import Path
 from subprocess import CompletedProcess, run
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
 
 import homesafe
+
+
+def write_suite(folder, *names):
+    folder.mkdir(parents=True, exist_ok=True)
+    xml = folder / "TEST-sample.xml"
+    cases = "".join(f'<testcase classname="private.Sample" name="{name}"/>' for name in names)
+    xml.write_text(f'<testsuite tests="{len(names)}" failures="0" errors="0" skipped="0">{cases}</testsuite>')
+    return xml
+
+
+def host_fixture(reference, project):
+    report = dict(ok=True, passed=4, failed=0, skipped=0, modules=[])
+    for path, task, names in [("features/feature", "testAndroidHostTest", ["a", "a", "b"]),
+                              ("fake-frigate", "test", ["server"])]:
+        module = Path(path).name
+        write_suite(reference / path / "build/test-results" / task, *names)
+        folder = project / ".kiln/debug" / (module + "@test") / "results"
+        write_suite(folder, *reversed(names))
+        report["modules"].append(dict(module=":" + module, same=False, passed=len(names),
+                                      failed=0, skipped=0, xml=str(folder)))
+    return report
 
 
 class Readiness(unittest.TestCase):
@@ -138,6 +160,50 @@ class Readiness(unittest.TestCase):
             with patch.object(homesafe.subprocess, "run", return_value=result), self.assertRaises(homesafe.Blocked):
                 homesafe.kiln(self.root, {}, "check", "debug", "--android-only")
 
+    def test_host_multiplicity_and_module_must_match_without_disclosing_names(self):
+        reference, project = self.root / "ref", self.root / "project"
+        report = host_fixture(reference, project)
+        self.assertEqual(homesafe.compare_hosts(reference, project, report), 4)
+        entry = report["modules"][0]
+        entry["module"] = ":other"
+        with self.assertRaisesRegex(homesafe.Blocked, "missing=3, extra=3"):
+            homesafe.compare_hosts(reference, project, report)
+        entry["module"] = ":feature"
+        write_suite(Path(entry["xml"]), "a", "b", "b")
+        with self.assertRaisesRegex(homesafe.Blocked, "missing=1, extra=1") as error:
+            homesafe.compare_hosts(reference, project, report)
+        self.assertNotIn("private", str(error.exception))
+
+    def test_hosts_reject_stale_inconsistent_or_empty_reports(self):
+        reference, project = self.root / "ref", self.root / "project"
+        report = host_fixture(reference, project)
+        entry = report["modules"][0]
+        for change in (dict(same=True), dict(skipped=1), dict(passed=4), dict(xml=str(reference))):
+            bad = dict(report, modules=[dict(entry, **change), report["modules"][1]])
+            with self.assertRaises(homesafe.Blocked):
+                homesafe.compare_hosts(reference, project, bad)
+        with self.assertRaises(homesafe.Blocked):
+            homesafe.compare_hosts(reference, project, dict(report, passed=0))
+        for file in (reference / "fake-frigate", reference / "features"):
+            next(file.rglob("TEST-*.xml")).unlink()
+            with self.assertRaisesRegex(homesafe.Blocked, "missing"):
+                homesafe.compare_hosts(reference, project, report)
+
+    def test_junit_rejects_skips_failures_truncation_and_missing_names(self):
+        xml = write_suite(self.root, "name")
+        good = xml.read_text()
+        for bad in [good[:-1], good.replace('tests="1"', 'tests="0"'), good.replace('name="name"', ''),
+                    good.replace('skipped="0"', 'skipped="1"'),
+                    *(good.replace("/>", f"><{tag}/></testcase>") for tag in ("skipped", "failure", "error"))]:
+            xml.write_text(bad)
+            with self.assertRaises(homesafe.Blocked):
+                homesafe.host_cases(self.root)
+        failure = CompletedProcess([], 1, json.dumps(dict(ok=False, failed=1, failures=[dict(name="private")])))
+        with patch.object(homesafe.subprocess, "run", return_value=failure):
+            with self.assertRaises(homesafe.Blocked) as error:
+                homesafe.kiln(self.root, {}, "test", "debug")
+            self.assertNotIn("private", str(error.exception))
+
     def test_gate_uses_distinct_trees_and_checks_lock_before_parity(self):
         commands = []
         envs = []
@@ -152,18 +218,23 @@ class Readiness(unittest.TestCase):
                 (cwd / "kiln.lock").write_text("[import]\ndebug\nstamp\n\n[import scope]\nandroid\n")
                 (cwd / ".kiln").mkdir(exist_ok=True)
                 (cwd / ".kiln/gradle.json").write_text("{}")
-            if args[0] == "./gradlew":
+            if ":androidApp:assembleDebug" in args:
                 folder = cwd / "androidApp/build/outputs/apk/debug"
                 folder.mkdir(parents=True)
                 (folder / "reference.apk").touch()
             if args[:2] == ["kiln", "build"]:
                 (cwd / "debug.apk").touch()
+            if args[:2] == ["kiln", "test"]:
+                return CompletedProcess(args, 0, json.dumps(host_fixture(cwd.parent / "reference", cwd)))
             return CompletedProcess(args, 0, json.dumps(dict(ok=True, variant="debug", gaps=[], order=[],
                                                             signed=True, apk="debug.apk")))
 
-        with patch.object(homesafe.subprocess, "run", side_effect=fake), patch.object(homesafe, "compare") as compare:
-            homesafe.gate(self.root, self.root, "debug", None, False)
-            self.assertEqual([args[1] for args, _ in commands], ["clone", "import", "check", "--no-daemon", "build"])
+        lint = Mock()
+        with patch.object(homesafe.subprocess, "run", side_effect=fake), patch.object(homesafe, "compare") as compare, \
+                patch.dict("sys.modules", homesafe_lint=SimpleNamespace(check_lint=lint)):
+            self.assertEqual(homesafe.gate(self.root, self.root, "debug", None, False, lint=True), 4)
+            self.assertEqual([args[1] for args, _ in commands],
+                             ["clone", "import", "check", "--no-daemon", "build", "--no-daemon", "test"])
             self.assertIn("--android-only", commands[1][0])
             self.assertIn("--android-only", commands[2][0])
             self.assertIn("--offline", commands[2][0])
@@ -171,6 +242,13 @@ class Readiness(unittest.TestCase):
             self.assertIn("--locked", commands[4][0])
             self.assertNotIn("--android-only", commands[4][0])
             self.assertNotEqual(commands[4][1], commands[3][1])
+            self.assertEqual(commands[5][1], commands[3][1])
+            self.assertEqual(commands[6][1], commands[4][1])
+            self.assertEqual(commands[5][0][-3:], [":fake-frigate:test", "testAndroidHostTest", "--continue"])
+            self.assertIn("--no-build-cache", commands[5][0])
+            self.assertEqual(commands[6][0][2:5], ["--again", "--once", "--locked"])
+            lint.assert_called_once_with(commands[3][1], commands[4][1], envs[4],
+                                         homesafe.run, homesafe.kiln, homesafe.Blocked)
             self.assertEqual(envs[3]["ANDROID_USER_HOME"], envs[4]["ANDROID_USER_HOME"])
             self.assertTrue((self.root / "android-home").is_dir())
             compare.assert_called_once()
@@ -189,12 +267,14 @@ class Readiness(unittest.TestCase):
                         (cwd / ".kiln/import-pending").write_text("pending")
                 if mutate_in and args[:2] == ["kiln", mutate_in]:
                     (cwd / "kiln.lock").write_text("v2\n")
-                if args[0] == "./gradlew":
+                if ":androidApp:assembleDebug" in args:
                     folder = cwd / "androidApp/build/outputs/apk/debug"
                     folder.mkdir(parents=True)
                     (folder / "reference.apk").touch()
                 if args[:2] == ["kiln", "build"]:
                     (cwd / "debug.apk").touch()
+                if args[:2] == ["kiln", "test"]:
+                    return CompletedProcess(args, 0, json.dumps(host_fixture(cwd.parent / "reference", cwd)))
                 return CompletedProcess(args, 0, json.dumps(dict(ok=True, variant="debug", gaps=[], order=[],
                                                                 signed=True, apk="debug.apk")))
             return fake
@@ -215,6 +295,26 @@ class Readiness(unittest.TestCase):
                 patch.object(homesafe, "compare"):
             with self.assertRaisesRegex(homesafe.Blocked, "build: kiln.lock changed"):
                 homesafe.gate(self.root, self.root / "w3", "debug", None, False)
+
+        with patch.object(homesafe.subprocess, "run", side_effect=make_fake(mutate_in="test")), \
+                patch.object(homesafe, "compare"):
+            with self.assertRaisesRegex(homesafe.Blocked, "test: kiln.lock changed"):
+                homesafe.gate(self.root, self.root / "w4", "debug", None, False)
+
+        def mutate_lock(reference, project, *args):
+            (project / "kiln.lock").write_text("v2")
+
+        with patch.object(homesafe.subprocess, "run", side_effect=make_fake()), \
+                patch.object(homesafe, "compare"), \
+                patch.dict("sys.modules", homesafe_lint=SimpleNamespace(check_lint=mutate_lock)):
+            with self.assertRaisesRegex(homesafe.Blocked, "lint: kiln.lock changed"):
+                homesafe.gate(self.root, self.root / "w5", "debug", None, False, lint=True)
+
+    def test_lint_requires_debug_comparison(self):
+        with patch("sys.argv", ["homesafe.py", str(self.root), "--lint", "--import-only"]), \
+                patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            homesafe.main()
+        self.assertEqual(error.exception.code, 2)
 
     def test_apk_comparison_checks_signer_classes_and_payload(self):
         a, b = self.root / "a.apk", self.root / "b.apk"

@@ -452,6 +452,8 @@ record Lint {
   sarifReport: Bool = false
   /// Also checks the modules that this one depends on.
   checkDependencies: Bool = false
+  /// Omit unit and device test sources from lint for this target and its dependencies.
+  ignoreTestSources: Bool = false
   /// Checks that are not run.
   disable: [String]?
   /// More checks: modules or libraries that hold them.

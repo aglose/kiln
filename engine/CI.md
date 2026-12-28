@@ -27,7 +27,7 @@ If a Gradle script reads other tracked project files, list them in `gradle/kiln-
 
 The [compiler plugin fixture](tests/compiler_plugins.py) compares AllOpen and NoArg against Gradle. For [custom compiler plugins](COMPILER_PLUGINS.md), strict import checks the ordered options and locked JAR bytes again after relocking. For [Maven publication](PUBLISHING.md), CI compares local output with authenticated uploads to a loopback server. Keep actual publication credentials in a separate trusted job.
 
-For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) (which runs `device.py --suite all` on Android 14 and 16 to cover both core and extended helper/library/standalone suites) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. For test helpers, declare local APKs (`androidTestUtil(files(...))`), Maven APK coordinates, or project applications (`androidTestUtil(project(":helper"))`) before import, or repeat `--helper-apk fixtures/helper.apk` on the command line. For application tests with the pinned AndroidX 1.5.0 pair, import [AndroidX Test Orchestrator](ORCHESTRATOR.md) from Gradle or pass `--orchestrator` at assembly and execution. Library `src/androidTest` and standalone `com.android.test` modules are also supported. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run `kiln check-style --locked` for projects with `ktlint` or `detekt` blocks, and keep [Gradle static checks](STATIC_CHECKS.md) for Spotless or custom Gradle checks.
+For instrumentation, lock the test dependencies locally first by running `kiln device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) (which runs `device.py --suite all` on Android 14 and 16 to cover both core and extended helper/library/standalone suites) for Android setup, then run `kiln device-test :app --device emulator-5554 --locked`. For test helpers, declare local APKs (`androidTestUtil(files(...))`), Maven APK coordinates, or project applications (`androidTestUtil(project(":helper"))`) before import, or repeat `--helper-apk fixtures/helper.apk` on the command line. For application tests with the pinned AndroidX pairs in [the orchestrator guide](ORCHESTRATOR.md), import [AndroidX Test Orchestrator](ORCHESTRATOR.md) from Gradle or pass `--orchestrator` at assembly and execution. Library `src/androidTest` and standalone `com.android.test` modules are also supported. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run `kiln check-style --locked` for projects with `ktlint` or `detekt` blocks, and keep [Gradle static checks](STATIC_CHECKS.md) for Spotless or custom Gradle checks.
 
 For projects with `lint.checkDependencies`, collect the app report alongside any isolated module reports produced for libraries with separate baselines, `lint.xml`, custom rule JARs, or differing policies/formats. [The comparison fixture](tests/lint_compare.py) runs Gradle lint and SDK lint on an app, a dynamic feature, compatible libraries and an isolated library. Run `python3 engine/tests/lint_compare.py /path/to/gradle-9.9.4` with JDK 21, Android platform 36 and the SDK command-line tools installed. It compares detector, severity, file and line. Gradle build-script diagnostics are logged separately.
 
@@ -144,3 +144,48 @@ need separate verification.
 The public Android migration workflow runs synthetic tests of the gate.
 It never checks out HomeSafe. A green workflow alone does not qualify the app
 for migration.
+
+### Private Linux runner
+
+Install this workflow in the **private application repository**. Replace
+`REVIEWED_KILN_SHA` with a reviewed 40-character Kiln commit. Dispatch it on
+a trusted revision of the app. Each job gets a separate runner, Gradle home,
+Android user home and Kiln store. The action builds the pinned engine and
+installs SDK packages. It does not upload reports, use production credentials
+or publish an app.
+
+```yaml
+name: Android migration comparison
+on: workflow_dispatch
+permissions: { contents: read }
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [debug-lint, release-import]
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: zulu, java-version: '21' }
+      - uses: aglose/kiln/homesafe@REVIEWED_KILN_SHA
+        with:
+          check: ${{ matrix.check }}
+```
+
+The default `debug` check also runs Gradle's Android host tests and JVM
+server tests and forces a fresh Kiln test run. Each test must match by
+module, class, method and multiplicity. Failed or skipped cases, missing
+reports and changes to the lock block migration. For `debug-lint`, add
+`--lint` to the local debug command above. This compares both full lint
+runs before Greenlight filters the checks. It checks detector, severity,
+source locations and filtered baseline totals across module reports.
+The SDK may report a baseline entry as fixed in one module because another
+module owns it. The comparison omits those informational hints. Keep the
+existing Greenlight job until the private comparison and handoff both pass.
+
+The `release-import` job verifies the release dependency model only. A
+successful import says nothing about the signing identity or runtime.

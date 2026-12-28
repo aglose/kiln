@@ -10,7 +10,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
     crate::with_referenced_fixtures(&mut p);
     let (name, variant) = crate::choose(&p, module, how)?;
     let mut how = how.clone();
-    if !vital {
+    if !vital && !p.module(&name).unwrap().lint.ignore_test_sources {
         let app = p.module(&name).unwrap();
         if app.kind == ModuleKind::AndroidApplication && app.dependencies_in(Scope::Device, &variant).next().is_some() {
             how.instrument.insert((name.clone(), variant.name.clone()));
@@ -170,8 +170,9 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     // Analyze test dependencies separately so they cannot change the
     // meaning of production sources, or of the other test set.
     let mut tests = BTreeMap::new();
-    if !vital {
+    if !vital && !app.lint.ignore_test_sources {
         for &m in &targets {
+            if m.lint.ignore_test_sources { continue; }
             let v = e.variant(m);
             if m.dependencies_in(Scope::Unit, &v).next().is_some() {
                 if let Some(t) = e.p.module(&format!("{}@test", m.path)) {
@@ -233,10 +234,11 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
             e.notes.lock().unwrap().insert(note);
         }
     }
+    let baselines = dependency_baselines(&e.p.root, app, &targets)?;
     let mut production = String::new();
     let mut reports = vec![];
     for m in targets {
-        let mut sources = e.test_sources(m);
+        let mut sources = if app.lint.ignore_test_sources || m.lint.ignore_test_sources { BTreeSet::new() } else { e.test_sources(m) };
         let separate = tests.remove(&m.path).unwrap_or_default();
         for (_, files) in &separate {
             for f in files { sources.remove(f); }
@@ -253,19 +255,121 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
                 for file in ["project.xml", "results.xml", "results.sarif"] { files::remove(&out.join(file))?; }
             }
         } else {
-            reports.push(e.check_lint(m, &xml, Report::Module, &tool, &sdk, vital, offline)?);
+            reports.push(e.check_lint(m, &xml, Report::Module, baselines.get(&m.path), &tool, &sdk, vital, offline)?);
         }
         for (t, files) in separate {
             let xml = e.lint_module(&t, m, files.into_iter().collect(), mod_checks, &BTreeSet::new())?;
-            reports.push(e.check_lint(&t, &xml, Report::Test, &tool, &sdk, false, offline)?);
+            reports.push(e.check_lint(&t, &xml, Report::Test, None, &tool, &sdk, false, offline)?);
         }
     }
-    if combined { reports.insert(0, e.check_lint(app, &production, Report::Combined, &tool, &sdk, vital, offline)?); }
+    if combined { reports.insert(0, e.check_lint(app, &production, Report::Combined, None, &tool, &sdk, vital, offline)?); }
     Ok(reports)
 }
 
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;").replace('\n', "&#10;").replace('\r', "&#13;").replace('\t', "&#9;")
+}
+
+// SDK lint's project descriptor has no namespace field. It resolves relative
+// source component names against the merged package (the installed application
+// ID). Give lint a private view of that attribute without changing the manifest
+// packaged in the APK, the original source paths or expanded placeholders.
+fn lint_manifest(manifest: &Path, namespace: &str) -> Res<PathBuf> {
+    let mut text = fs::read_to_string(manifest).map_err(err(manifest))?;
+    let doc = roxmltree::Document::parse(&text).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let Some(package) = doc.root_element().attribute_node("package") else { return Ok(manifest.to_owned()); };
+    if package.value() == namespace { return Ok(manifest.to_owned()); }
+    text.replace_range(package.range_value(), &escape(namespace));
+    let file = manifest.with_file_name("lint-manifest").join("AndroidManifest.xml");
+    files::put(&file, text.as_bytes())?;
+    Ok(file)
+}
+
+// An isolated library otherwise sees only its own manifest. Include the
+// consuming app's unconditional declarations when checking that app. Never
+// treat SDK-limited, flag-bearing or placeholder permissions as unconditional.
+fn lint_library_manifest(manifest: &Path, app: &Path) -> Res<PathBuf> {
+    const ANDROID: &str = "http://schemas.android.com/apk/res/android";
+    let text = fs::read_to_string(app).map_err(err(app))?;
+    let doc = roxmltree::Document::parse(&text).map_err(|e| format!("{}: {e}", app.display()))?;
+    let mut names = BTreeSet::new();
+    for permission in doc.root_element().children().filter(|n| n.has_tag_name("uses-permission")) {
+        if permission.attributes().len() != 1 { continue; }
+        if let Some(name) = permission.attribute((ANDROID, "name")) {
+            if !name.is_empty() && !name.contains('$') { names.insert(name); }
+        }
+    }
+    if names.is_empty() { return Ok(manifest.to_owned()); }
+    let mut merged = fs::read_to_string(manifest).map_err(err(manifest))?;
+    let library = roxmltree::Document::parse(&merged).map_err(|e| format!("{}: {e}", manifest.display()))?;
+    let root = library.root_element();
+    for node in root.children().filter(|n| n.has_tag_name("uses-permission")) {
+        if let Some(name) = node.attribute((ANDROID, "name")) { names.remove(name); }
+    }
+    if names.is_empty() { return Ok(manifest.to_owned()); }
+    let mut extra = String::new();
+    for name in names {
+        writeln!(extra, r#"<uses-permission xmlns:android="{ANDROID}" android:name="{}"/>"#, escape(name)).unwrap();
+    }
+    let end = root.range().end;
+    if merged[..end].ends_with("/>") {
+        merged.replace_range(end-2..end, &format!(">{extra}</manifest>"));
+    } else {
+        let close = merged[..end].rfind("</manifest").ok_or("missing closing manifest tag")?;
+        merged.insert_str(close, &extra);
+    }
+    let file = manifest.with_file_name("lint-manifest").join("AndroidManifest.xml");
+    files::put(&file, merged.as_bytes())?;
+    Ok(file)
+}
+
+// An AGP checkDependencies baseline stores library locations relative to
+// each module. Replaying the complete file in every isolated invocation can
+// suppress a new finding in another library with the same source path.
+// Project only unambiguous source entries and let SDK lint match their IDs,
+// messages and locations. A module's explicit baseline always takes priority.
+fn dependency_baselines(root: &Path, app: &Module, targets: &[&Module]) -> Res<BTreeMap<String, String>> {
+    let mut result = BTreeMap::new();
+    let Some(file) = &app.lint.baseline else { return Ok(result); };
+    if !app.lint.check_dependencies || targets.len() < 2 { return Ok(result); }
+    let file = root.join(&app.dir).join(file);
+    let text = fs::read_to_string(&file).map_err(err(&file))?;
+    let doc = roxmltree::Document::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    let issues = doc.root_element();
+    if !issues.has_tag_name("issues") || issues.attribute("format") != Some("6")
+        || issues.attribute("client") != Some("gradle") || issues.attribute("dependencies") != Some("true") { return Ok(result); }
+    let mut ranges = BTreeMap::<&str, Vec<_>>::new();
+    for issue in issues.children().filter(|n| n.has_tag_name("issue")) {
+        let mut locations = issue.children().filter(|n| n.has_tag_name("location"));
+        let Some(path) = locations.next().and_then(|n| n.attribute("file")) else { continue; };
+        let path = Path::new(path);
+        if locations.next().is_some() || !path.starts_with("src")
+            || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) { continue; }
+        let mut owners: Vec<_> = targets.iter().filter(|m| root.join(&m.dir).join(path).is_file()).collect();
+        if owners.len() > 1 {
+            // Many modules have src/main/AndroidManifest.xml. A literal
+            // source line can distinguish them. Any uncertainty fails open
+            // for diagnostics: keep the finding visible.
+            let Some(line) = issue.attribute("errorLine1").filter(|l| !l.trim().is_empty()) else { continue; };
+            let mut matched = vec![];
+            for owner in &owners {
+                let source = root.join(&owner.dir).join(path);
+                let Ok(contents) = fs::read_to_string(&source) else { matched.clear(); break; };
+                if contents.lines().any(|l| l == line) { matched.push(*owner); }
+            }
+            owners = matched;
+        }
+        let [owner] = owners.as_slice() else { continue; };
+        if owner.path == app.path || owner.lint.baseline.is_some() { continue; }
+        ranges.entry(&owner.path).or_default().push(issue.range());
+    }
+    for (module, entries) in ranges {
+        let mut xml = String::from("<issues format=\"6\">\n");
+        for range in entries { xml.push_str(&text[range]); xml.push('\n'); }
+        xml.push_str("</issues>\n");
+        result.insert(module.to_owned(), xml);
+    }
+    Ok(result)
 }
 
 fn disabled_checks(m: &Module, report: &Report, manifest_versioned: bool) -> Vec<String> {
@@ -437,7 +541,14 @@ impl Engine {
                     let file = dir.join("src").join(set).join("AndroidManifest.xml");
                     if file.is_file() { item("manifest", &file); }
                 }
-                item("merged-manifest", &at.join("AndroidManifest.xml"));
+                let manifest = at.join("AndroidManifest.xml");
+                let manifest = if m.kind == ModuleKind::AndroidApplication {
+                    lint_manifest(&manifest, &m.android.as_ref().unwrap().namespace)?
+                } else if linked.is_empty() && m.kind == ModuleKind::AndroidLibrary && !m.is_feature()
+                    && self.module(&self.app)?.kind == ModuleKind::AndroidApplication && self.module(&self.app)?.lint.check_dependencies {
+                    lint_library_manifest(&manifest, &self.at(&self.app).join("AndroidManifest.xml"))?
+                } else { manifest };
+                item("merged-manifest", &manifest);
             }
             for d in self.class_folders(m) { item("classes", &d); }
         }
@@ -450,7 +561,7 @@ impl Engine {
         Ok(xml)
     }
 
-    fn check_lint(&self, m: &Module, modules: &str, report: Report, tool: &Path, sdk: &Path, vital: bool, offline: bool) -> Res<serde_json::Value> {
+    fn check_lint(&self, m: &Module, modules: &str, report: Report, dependency_baseline: Option<&String>, tool: &Path, sdk: &Path, vital: bool, offline: bool) -> Res<serde_json::Value> {
         let dir = self.p.root.join(&m.dir);
         let at = self.at(&m.path);
         let out = at.join(if vital { "lint-vital" } else { "lint" });
@@ -463,7 +574,9 @@ impl Engine {
         let l = &m.lint;
         // Lint otherwise prints library paths relative to each possibly
         // different module, making an aggregate report ambiguous.
-        if matches!(report, Report::Combined) { cmd.arg("--fullpath"); }
+        let root_lint = &self.module(&self.app)?.lint;
+        let aggregate_xml = !matches!(report, Report::Test) && root_lint.check_dependencies && root_lint.xml_report;
+        if matches!(report, Report::Combined) || aggregate_xml { cmd.arg("--fullpath"); }
         if offline { cmd.arg("--offline"); }
         if vital { cmd.arg("--fatalOnly"); }
         if !l.allow_errors { cmd.arg("--exitcode"); }
@@ -480,9 +593,13 @@ impl Engine {
             let file = dir.join(f);
             if !file.is_file() { return Err(format!("lint baseline is missing: {}", file.display())); }
             cmd.arg("--baseline").arg(file);
+        } else if let Some(xml) = dependency_baseline {
+            let file = out.join("dependency-baseline.xml");
+            files::put(&file, xml.as_bytes())?;
+            cmd.arg("--baseline").arg(file);
         }
         let mut reports = vec![];
-        for (enabled, format) in [(l.xml_report, "xml"), (l.sarif_report, "sarif")] {
+        for (enabled, format) in [(l.xml_report || aggregate_xml, "xml"), (l.sarif_report, "sarif")] {
             let file = out.join(format!("results.{format}"));
             files::remove(&file)?;
             if enabled { cmd.arg(format!("--{format}")).arg(&file); reports.push(file); }
@@ -498,6 +615,42 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::versioned;
+
+    #[test]
+    fn source_component_namespace_never_changes_the_packaged_manifest() {
+        let root = std::env::temp_dir().join(crate::files::unique());
+        let file = root.join("AndroidManifest.xml");
+        let original = r#"<manifest package='demo.debug'><provider authorities="demo.debug.data"/></manifest>"#;
+        crate::files::write(&file, original.as_bytes()).unwrap();
+        let projected = super::lint_manifest(&file, "demo").unwrap();
+        assert_eq!(std::fs::read_to_string(projected).unwrap(), original.replacen("demo.debug", "demo", 1));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(super::lint_manifest(&file, "demo.debug").unwrap(), file);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn isolated_libraries_inherit_only_unconditional_application_permissions() {
+        let root = std::env::temp_dir().join(crate::files::unique());
+        let app = root.join("app/AndroidManifest.xml");
+        let lib = root.join("lib/AndroidManifest.xml");
+        crate::files::write(&app, br#"<manifest xmlns:a="http://schemas.android.com/apk/res/android">
+            <uses-permission a:name="granted"/>
+            <uses-permission a:name="limited" a:maxSdkVersion="28"/>
+            <uses-permission-sdk-23 a:name="versioned"/>
+            <uses-permission a:name="${unknown}"/>
+        </manifest>"#).unwrap();
+        for original in ["<manifest/>", "<manifest><application/></manifest>"] {
+            crate::files::write(&lib, original.as_bytes()).unwrap();
+            let projected = super::lint_library_manifest(&lib, &app).unwrap();
+            let text = std::fs::read_to_string(projected).unwrap();
+            let doc = roxmltree::Document::parse(&text).unwrap();
+            let names: Vec<_> = doc.descendants().filter_map(|n| n.attribute(("http://schemas.android.com/apk/res/android", "name"))).collect();
+            assert_eq!(names, ["granted"]);
+            assert_eq!(std::fs::read_to_string(&lib).unwrap(), original);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn selects_the_pinned_sdk_lint_without_falling_back() {
@@ -625,6 +778,29 @@ mod tests {
             shared: vec![":app".into()],
             separate: vec![(":compat".into(), vec!["separate baseline"])],
         });
+
+        let file = root.join("app/app-baseline.xml");
+        let xml = r#"<issues format="6" client="gradle" dependencies="true">
+            <issue id="UnsafeOptInUsageError" message="must opt in"><location file="src/OnlyHere.kt"/></issue>
+            <issue id="MissingClass" errorLine1="exact component"><location file="src/AndroidManifest.xml"/></issue>
+            <issue id="SharedPath"><location file="src/AndroidManifest.xml"/></issue>
+            <issue id="SharedText" errorLine1="shared"><location file="src/AndroidManifest.xml"/></issue>
+            <issue id="WrongModule"><location file="src/Other.kt"/></issue>
+            <issue id="Many"><location file="src/OnlyHere.kt"/><location file="src/Other.kt"/></issue>
+            <issue id="Traversal"><location file="src/../src/OnlyHere.kt"/></issue>
+        </issues>"#;
+        crate::files::write(&file, xml.as_bytes()).unwrap();
+        crate::files::write(&root.join("compat/src/OnlyHere.kt"), b"").unwrap();
+        crate::files::write(&root.join("compat/src/AndroidManifest.xml"), b"shared\nexact component").unwrap();
+        crate::files::write(&root.join("strict/src/AndroidManifest.xml"), b"shared").unwrap();
+        crate::files::write(&root.join("baselined/src/Other.kt"), b"").unwrap();
+        let projected = super::dependency_baselines(&root, &app_with_baseline, &targets).unwrap();
+        assert_eq!(projected.len(), 1);
+        let doc = roxmltree::Document::parse(&projected[":compat"]).unwrap();
+        let ids: Vec<_> = doc.descendants().filter_map(|n| n.attribute("id")).collect();
+        assert_eq!(ids, ["UnsafeOptInUsageError", "MissingClass"]);
+        crate::files::write(&file, xml.replace("true", "false").as_bytes()).unwrap();
+        assert!(super::dependency_baselines(&root, &app_with_baseline, &targets).unwrap().is_empty());
 
         crate::files::write(&root.join("app/lint.xml"), b"<lint/>").unwrap();
         let plan = plan_lint(&root, &app, &[&app, &compat], &checks);

@@ -1093,7 +1093,7 @@ impl Names<'_> {
         }
         let runner = text(t, "runner").filter(|r| !r.starts_with("android.test."));
         f.extend(runner.map(|r| Fact::one("testing.device.runner", quote(&r))));
-        for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["defaults"], "testing.unit.returnDefaultValues"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
+        for (on, path) in [(&t["resources"], "testing.unit.includeAndroidResources"), (&t["defaults"], "testing.unit.returnDefaultValues"), (&t["noAnimations"], "testing.device.animationsDisabled"), (&a["lint"]["sarif"], "lint.sarifReport"), (&a["lint"]["dependencies"], "lint.checkDependencies"), (&a["lint"]["ignoreTestSources"], "lint.ignoreTestSources"), (&a["selfInstrumenting"], "selfInstrumenting"), (&k["warningsAsErrors"], "kotlin.warningsAsErrors")] {
             if on == &true && (path != "selfInstrumenting" || kind == "androidTest") {
                 f.push(Fact::one(path, "true"));
             }
@@ -2174,7 +2174,7 @@ mod tests {
                     "path": ":app", "dir": "app", "kind": "androidApplication", "agp": "9.6.0-alpha08",
                     "plugins": ["com.android.build.gradle.AppPlugin"],
                     "versions": {"kotlin": "2.4.21"},
-                    "android": {"namespace": "a.app", "applicationId": "a.app", "compileSdk": 37, "minSdk": 33, "targetSdk": 37, "features": {}, "buildTypes": [{"name": "debug", "debuggable": true}], "flavors": [], "packaging": {}, "tests": {}},
+                    "android": {"namespace": "a.app", "applicationId": "a.app", "lint": {"ignoreTestSources": true}, "compileSdk": 37, "minSdk": 33, "targetSdk": 37, "features": {}, "buildTypes": [{"name": "debug", "debuggable": true}], "flavors": [], "packaging": {}, "tests": {}},
                     "declared": {"implementation": [{"module": ":shared"}]},
                     "tasks": {"java": {"source": "11", "target": "11"}, "kotlin": {"free": [], "jvmTarget": "11", "optIn": [], "pluginOptions": []}}
                 },
@@ -2243,6 +2243,8 @@ mod tests {
         let s = Sources::parse(Path::new("/tmp/demo"), done.files[0].1.clone(), None, files).unwrap();
         let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(p.android_plugin, crate::project::AndroidPlugin::V9_6_0Alpha08);
+        assert!(p.module(":app").unwrap().lint.ignore_test_sources);
+        assert!(!p.module(":shared").unwrap().lint.ignore_test_sources);
         assert_eq!(p.ksp_version.as_deref(), Some("2.3.14"));
         assert!(p.module(":shared").unwrap().dependencies.iter().any(|d| d.bucket == crate::project::Bucket::RuntimeClasspath));
         let desktop = p.module(":desktopApp").unwrap();
