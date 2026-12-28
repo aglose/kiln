@@ -670,6 +670,11 @@ impl Policy {
         self.allow_errors = a.allow_errors;
         self.warnings_as_errors |= a.warnings_as_errors;
         self.ignore_warnings |= a.ignore_warnings;
+        // The app may name a check from a registry that this library does not
+        // load. SDK lint reports such a name against the library, and with
+        // warningsAsErrors that fails it. AGP reports only the app's unknown
+        // names, and only against the app.
+        if !self.disable.iter().any(|id| id == "UnknownIssueId") { self.disable.push("UnknownIssueId".into()); }
         Ok(self)
     }
 }
@@ -1147,7 +1152,7 @@ mod tests {
         consumer.path = ":consumer".into();
         consumer.lint.check_dependencies = true;
         assert_eq!(disabled(&lib, &Report::Module, false, &consumer),
-            ["HardcodedText", "GradleVersion", "MissingPermission", "UnusedResources"]);
+            ["HardcodedText", "GradleVersion", "MissingPermission", "UnknownIssueId", "UnusedResources"]);
         consumer.lint.check_dependencies = false;
         assert_eq!(disabled(&lib, &Report::Module, false, &consumer), ["HardcodedText", "UnusedResources"]);
         // Test-only reports do not add MissingVersion or UnusedResources.
@@ -1345,7 +1350,7 @@ mod tests {
 
         // The app hides and reclassifies findings, but never starts a check.
         let p = with(none(), Lint { enable: ids("X"), check_all_warnings: true, disable: ids("D"), ..none() });
-        assert_eq!(p, Policy { disable: ids("D"), ..Default::default() });
+        assert_eq!(p, Policy { disable: ids("D UnknownIssueId"), ..Default::default() });
         // A check enabled by the library alone stays hidden.
         for (own, theirs, enable, all) in [("X", "", "", false), ("X", "X Y", "X", false), ("X", "", "X", true)] {
             let p = with(Lint { enable: ids(own), ..none() }, Lint { enable: ids(theirs), check_all_warnings: all, ..none() });
@@ -1355,9 +1360,9 @@ mod tests {
         assert_eq!((p.enable, p.check_all_warnings), (ids("X"), false));
         let p = with(Lint { error: ids("D E"), enable: ids("D"), disable: ids("O"), ..none() },
             Lint { disable: ids("D"), warning: ids("E"), fatal: ids("O"), ..none() });
-        assert_eq!((p.disable, p.enable, p.severity), (ids("O D"), vec![], [vec![], vec![], ids("E"), vec![]]));
+        assert_eq!((p.disable, p.enable, p.severity), (ids("O D UnknownIssueId"), vec![], [vec![], vec![], ids("E"), vec![]]));
         // In one module an explicit severity wins over disable.
-        assert_eq!(with(none(), Lint { disable: ids("D"), error: ids("D"), ..none() }).disable, ids(""));
+        assert_eq!(with(none(), Lint { disable: ids("D"), error: ids("D"), ..none() }).disable, ids("UnknownIssueId"));
         // Both sides limit the checks.
         let only = |s: &str| Lint { check_only: ids(s), ..none() };
         for (own, theirs, both) in [("", "A", "A"), ("A", "", "A"), ("A B", "B", "B"), ("A", "B A", "A")] {
@@ -1373,7 +1378,7 @@ mod tests {
         assert!(with(none(), Lint { warnings_as_errors: true, ..none() }).warnings_as_errors);
         // A library's own lint.xml keeps its severity, but the app can hide the check.
         let p = try_with(none(), Lint { disable: ids("D X"), error: ids("E Y"), ..none() }, "X Y", false).unwrap();
-        assert_eq!((p.disable, p.severity), (ids("D X"), [vec![], ids("E"), vec![], vec![]]));
+        assert_eq!((p.disable, p.severity), (ids("D X UnknownIssueId"), [vec![], ids("E"), vec![], vec![]]));
         // One SDK invocation cannot express these.
         let lib = make(":lib", ModuleKind::AndroidLibrary, none());
         for theirs in [Lint { disable: ids("C"), ..none() }, Lint { error: ids("C"), ..none() }] {

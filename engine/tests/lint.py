@@ -67,7 +67,8 @@ with TemporaryDirectory() as directory:
     original_baseline = baseline.read_bytes()
     build.write_text(config.replace("debug: {}", 'debug: { applicationIdSuffix ".debug" }')
                      .replace("xmlReport true", 'baseline "dependencies.xml", checkDependencies true, ignoreTestSources true, xmlReport true'))
-    ignored = run("lint")
+    # As in AGP, the app's lint.xml makes the finding in the dependency fatal.
+    ignored = run("lint", success=False)
     assert "MissingClass" not in ignored["reports"][0]["text"], ignored
     descriptor = ET.parse(root / ".tandoor/debug/app/lint/project.xml")
     assert not descriptor.findall("module/src[@test='true']")
@@ -78,9 +79,11 @@ with TemporaryDirectory() as directory:
     assert baseline.read_bytes() == original_baseline
     reports = {r["module"]: r for r in ignored["reports"]}
     assert set(reports) == {":app", ":greeting"}, reports
+    assert reports[":app"]["ok"] and not reports[":greeting"]["ok"], reports
     library_xml = ET.parse(reports[":greeting"]["files"][0])
-    findings = {Path(loc.get("file")).name for loc in library_xml.findall("issue[@id='HardcodedText']/location")}
-    assert "added.xml" in findings and "existing.xml" not in findings, findings
+    findings = {(Path(i.find("location").get("file")).name, i.get("severity"))
+                for i in library_xml.findall("issue[@id='HardcodedText']")}
+    assert findings == {("added.xml", "Fatal")}, findings
     for name in ("existing", "added"):
         (layouts / f"{name}.xml").unlink()
     build.write_text(config.replace('versionName "1.0"', ''))
@@ -346,3 +349,33 @@ with TemporaryDirectory() as directory:
     reports = {r["module"]: r for r in vital["reports"]}
     assert reports[":app"]["ok"] and not reports[":maps"]["ok"], reports
     assert ("HardcodedText", "maps_title.xml") in issues(reports[":maps"]), reports
+
+
+# The app may disable a check from a registry that a separate library does not
+# load. As in AGP, the name is reported for the app and must not fail the library.
+with TemporaryDirectory() as directory:
+    root = Path(directory).resolve()
+    write(root / "tandoor.xdl", """project {
+  name "foreign-check"
+  defaultVariant "debug"
+  tools { kotlin "2.3.0", androidBuildTools "36.0.0" }
+  defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
+}
+""")
+    write(root / "app/tandoor.xdl", """androidApplication {
+  namespace "tandoor.foreign.app"
+  applicationId "tandoor.foreign.app"
+  targetSdk 36
+  versionCode 1
+  versionName "1"
+  lint { checkDependencies true, xmlReport true, warningsAsErrors true, disable ["OnlyInTheApp"] }
+  dependencies { implementation [:projects.library] }
+}
+""")
+    write(root / "library/tandoor.xdl", 'androidLibrary {\n  namespace "tandoor.foreign.library"\n}\n')
+    write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    write(root / "library/src/main/AndroidManifest.xml", "<manifest/>")
+    reports = {r["module"]: r for r in run("lint", success=False, offline=False)["reports"]}
+    assert set(reports) == {":app", ":library"}, reports
+    assert reports[":library"]["ok"], reports[":library"]
+    assert "UnknownIssueId" in reports[":app"]["text"], reports[":app"]
