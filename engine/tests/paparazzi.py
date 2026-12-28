@@ -175,9 +175,9 @@ def layoutlib_font():
 # Each has the plugin and changes one thing that Tandoor would not reproduce.
 ALTERED = {
     "resources": ("moduleResourceDirs of its resource task was changed",
-                  'tasks.matching { it.name == "preparePaparazziDebugResources" }.configureEach { moduleResourceDirs.add("extra") }'),
+                  'gradle.projectsEvaluated { tasks.getByName("preparePaparazziDebugResources").moduleResourceDirs.add("extra") }'),
     "setting": ("aarAssetDirs of its resource task was changed",
-                'tasks.matching { it.name == "preparePaparazziDebugResources" }.configureEach { aarAssetDirs.set(["extra"]) }'),
+                'gradle.projectsEvaluated { tasks.getByName("preparePaparazziDebugResources").aarAssetDirs.set(["extra"]) }'),
     "action": ("the unit tests have actions of their own",
                'tasks.withType(Test).configureEach { doFirst { systemProperty "paparazzi.layoutlib.runtime.root", "other" } }'),
     "writer": ("its resource task has other actions, conditions or dependencies",
@@ -327,23 +327,35 @@ def check(root, gradle):
     same(with_tandoor()[1], reference)
     print(f"{len(edits)} edits match clean runs, and Gradle after the last")
 
-    altered(root, write)
-    run_gradle()
-    errors = str(tandoor(root, "import", "--model", model, "--variant", "debug", ok=False)["errors"])
-    for name, (why, _) in ALTERED.items():
-        assert re.search(rf":{name}: testDebugUnitTest requires preparePaparazziDebugResources[^\n]*{re.escape(why)}", errors), (name, errors)
-    assert ":ui: test" not in errors, errors
+    def clear_import():
+        # A stale XDL graph must not be the reason the new Gradle build is refused.
+        for module in ("ui", "theme", "base", "plain", "."):
+            (root / module / "tandoor.xdl").unlink()
+        (root / "tandoor.lock").unlink()
+        shutil.rmtree(root / ".tandoor")
+
+    clear_import()
     # The same classes from another JAR.
     cache = Path(os.environ.get("GRADLE_USER_HOME", Path.home() / ".gradle")) / "caches/modules-2/files-2.1/app.cash.paparazzi/paparazzi-gradle-plugin"
     shutil.copy(next((cache / VERSION).glob(f"*/paparazzi-gradle-plugin-{VERSION}.jar")), root / "altered.jar")
     with ZipFile(root / "altered.jar", "a") as z:
         z.writestr("altered.txt", "altered")
     build = root / "build.gradle"
-    build.write_text(build.read_text().replace("    dependencies {\n", '    dependencies {\n        classpath files("altered.jar")\n'))
+    original = build.read_text()
+    build.write_text(original.replace("    dependencies {\n", '    dependencies {\n        classpath files("altered.jar")\n'))
     found = run_gradle()
     assert found[":ui"]["paparazzi"]["plugin"] == sha256(root / "altered.jar"), found[":ui"]["paparazzi"]
-    errors = str(tandoor(root, "import", "--model", model, "--variant", "debug", ok=False)["errors"])
+    errors = "\n".join(e["message"] for e in tandoor(root, "import", "--model", model, "--variant", "debug", ok=False)["errors"])
     assert re.search(r":ui: testDebugUnitTest requires[^\n]*the plugin is not the reviewed", errors), errors
+    build.write_text(original)
+    (root / "altered.jar").unlink()
+    clear_import()
+    altered(root, write)
+    run_gradle()
+    errors = "\n".join(e["message"] for e in tandoor(root, "import", "--model", model, "--variant", "debug", ok=False)["errors"])
+    for name, (why, _) in ALTERED.items():
+        assert re.search(rf":{name}: testDebugUnitTest requires preparePaparazziDebugResources[^\n]*{re.escape(why)}", errors), (name, errors)
+    assert ":ui: test" not in errors, errors
     print(f"{len(ALTERED)} altered tasks and an altered plugin are refused")
 
 
