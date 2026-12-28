@@ -83,7 +83,7 @@ fn versions_resolved(model: &Value) -> bool {
 // Element X 608f229d, Gradle 9.9.4. The precompiled scripts and their
 // helpers share one JAR. They configure ordinary Android/JVM, Compose,
 // dependency and test settings. Verify those separately as for other builds.
-const ELEMENT_JAR: &str = "e1fac7689d2e006630740f0c12c5d5d6cfc1ab99a815e042c207b88c0a1f4fe1";
+use tandoor_xdl::paparazzi::ELEMENT_JAR;
 const ELEMENT_COMMON: &str = "Io_element_androidCommonPlugin";
 fn element_convention(model: &Value, class: &str) -> bool {
     let evidence = &model["elementConventions"];
@@ -225,15 +225,20 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
         }
         if path != ":" {
             let mut unknown = unknown_plugins(x, &mut advice);
-            if words(&x["plugins"]).contains(&"app.cash.paparazzi.gradle.PaparazziPlugin") {
-                if let Some(v) = x["variant"].as_str().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric())) {
-                    let v = tandoor_xdl::project::upper(v);
-                    if x["paparazziResources"] == format!("preparePaparazzi{v}Resources") {
-                        if let Some(i) = unknown.iter().position(|s| s == "PaparazziPlugin") {
-                            unknown.remove(i);
-                            out.push(format!("{path}: test{v}UnitTest requires preparePaparazzi{v}Resources. Tandoor cannot prepare Paparazzi resources, even with screenshot classes excluded"));
+            if words(&x["plugins"]).contains(&tandoor_xdl::paparazzi::PLUGIN) {
+                if let Err(why) = tandoor_xdl::paparazzi::importable(x) {
+                    if let Some(v) = x["variant"].as_str().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric())) {
+                        let v = tandoor_xdl::project::upper(v);
+                        if x["paparazziResources"] == format!("preparePaparazzi{v}Resources") {
+                            if let Some(i) = unknown.iter().position(|s| s == "PaparazziPlugin") {
+                                unknown.remove(i);
+                                out.push(format!("{path}: test{v}UnitTest requires preparePaparazzi{v}Resources, and Tandoor cannot reproduce this use of Paparazzi, even with screenshot classes excluded: {why}"));
+                            }
                         }
                     }
+                } else {
+                    let note = "Paparazzi 2.0.0-alpha05.1 renders in unit tests. Keep Gradle to record and verify snapshots and for Paparazzi's part of Gradle's test report.";
+                    if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
                 }
             }
             if licensee {
@@ -963,12 +968,29 @@ impl CompilerJars<'_> {
     }
 }
 
+/// The order of the resources is Gradle's own, component by component: it decides which of two equal names a picture shows.
+fn paparazzi(x: &Value, m: &Module, p: &Project, lock: &Lock, out: &mut Vec<String>) {
+    let theirs = tandoor_xdl::paparazzi::importable(x).is_ok();
+    if theirs != m.features.paparazzi { out.push("Paparazzi differs from Gradle".into()); }
+    if !theirs || !m.features.paparazzi { return; }
+    let v = x["variant"].as_str().unwrap_or("");
+    if let Some(why) = crate::paparazzi::unsupported(p, lock, m, v) { out.push(why); }
+    let list = lock.list(&crate::lock::key("paparazzi", &m.path, v));
+    let ours: Vec<&str> = crate::paparazzi::packages(p, lock, list).into_iter().map(|n| n.split('#').next().unwrap()).collect();
+    let gradle = tandoor_xdl::paparazzi::packages(x);
+    if ours != gradle {
+        let i = ours.iter().zip(&gradle).take_while(|(a, b)| a == b).count();
+        out.push(format!("Paparazzi sees other resources than with Gradle, from place {} on: {} instead of {}", i + 1, ours.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")));
+    }
+}
+
 /// Only report names. Arguments, properties, aliases and placeholder values can be private.
 fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJars, out: &mut Vec<String>) {
     let (a, tasks, run) = (&x["android"], &x["tasks"], &x["testRun"]);
     if tandoor_xdl::sqldelight::model(x) != m.features.sql_delight {
         out.push("SQLDelight interface generation differs from Gradle".into());
     }
+    paparazzi(x, m, p, jars.lock, out);
     let mut different = BTreeSet::new();
     if x["kind"].is_string() {
         for line in tandoor_xdl::compare::settings(x, p, m) {
@@ -1354,9 +1376,9 @@ mod tests {
     }
 
     #[test]
-    fn paparazzi_stays_blocking_with_or_without_a_resource_task() {
+    fn unverified_paparazzi_stays_blocking_with_or_without_a_resource_task() {
         let observed = gaps(r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"],"paparazziResources":"preparePaparazziDebugResources"}"#);
-        assert_eq!(observed, [":app: testDebugUnitTest requires preparePaparazziDebugResources. Tandoor cannot prepare Paparazzi resources, even with screenshot classes excluded"]);
+        assert_eq!(observed, [":app: testDebugUnitTest requires preparePaparazziDebugResources, and Tandoor cannot reproduce this use of Paparazzi, even with screenshot classes excluded: only Android libraries are supported"]);
         for missing in [
             r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"]}"#,
             r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"],"paparazziResources":"preparePaparazziReleaseResources"}"#,

@@ -711,6 +711,8 @@ pub struct Features {
     pub baseline_profile: Option<BaselineProfile>,
     pub coverage: Option<Coverage>,
     pub roborazzi: bool,
+    /// Host tests render with Paparazzi, see [`crate::paparazzi`].
+    pub paparazzi: bool,
     pub ktlint: Option<Ktlint>,
     pub detekt: Option<Detekt>,
     /// The module is an `assetPack`: it has assets and nothing to compile.
@@ -1109,7 +1111,7 @@ impl Module {
             Scope::Device | Scope::Fixtures => false,
         });
         // Of the features only those that change how code is compiled.
-        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), compiler_plugins: self.features.compiler_plugins.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(),
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), compiler_plugins: self.features.compiler_plugins.clone(), roborazzi: self.features.roborazzi, paparazzi: self.features.paparazzi, coverage: self.features.coverage.clone(),
             data_binding: self.features.data_binding.clone().filter(|_| self.kind == ModuleKind::AndroidLibrary && self.testing.include_android_resources), ..Default::default() };
         if let Some(a) = &mut m.android {
             a.namespace.push_str(".test");
@@ -3199,6 +3201,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }),
             coverage: on("coverage").map(|x| Coverage { measured_in: self.texts(x, "measuredIn"), jacoco: self.version(x, "jacoco"), exclude: self.texts(x, "exclude") }),
             roborazzi: on("roborazzi").is_some(),
+            paparazzi: on("paparazzi").is_some(),
             ktlint: on("ktlint").map(|x| Ktlint {
                 version: self.tool_version(x, "ktlint"),
                 rule_sets: self.tool_libraries(x, "ruleSets"),

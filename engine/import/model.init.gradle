@@ -861,6 +861,55 @@ def sqlDelight = { p, m ->
    classpath: t.classpath.files.collect(digest)]
 }
 
+// What shows that Paparazzi's tasks are as its plugin made them. Nothing here runs the plugin's or a script's code: the names of
+// classes, the JAR each comes from, and the inputs that Gradle can already resolve. The importer decides whether that is enough.
+def paparazzi = { p, m ->
+  def plugin = p.plugins.findPlugin("app.cash.paparazzi")
+  if (!plugin || m.kind != "androidLibrary" || !m.paparazziResources) return null
+  def v = m.variant, name = cap(v)
+  def field = { o, n ->
+    for (def c = o?.class; c != null; c = c.superclass) { def f = c.declaredFields.find { it.name == n }; if (f) { f.accessible = true; return f.get(o) } }
+    null
+  }
+  def jar = { cls -> attempt { snapshotSum(new File(cls.protectionDomain.codeSource.location.toURI()).path) } }
+  def typed = { o -> def c = o == null ? null : rawClass(o); [c?.name, c == null ? null : jar(c)] }
+  def actions = { t -> t.actions.collect { w ->
+    if (w.class.name == "org.gradle.api.internal.project.taskfactory.StandardTaskAction") return ["standard", w.displayName]
+    w.class.name == 'org.gradle.api.internal.AbstractTask$TaskActionWrapper' ? typed(field(w, "action")) : typed(w)
+  } }
+  // A list that a script added to has a second part; one that it set has none.
+  def maker = { property ->
+    def parts = field(field(property, "value"), "collectors")?.toList()
+    if (parts?.size() != 1) return null
+    def source = field(parts[0], "provider")
+    typed(field(source, "transformer") ?: field(source, "combiner"))[1]
+  }
+  def prepare = p.tasks.getByName(m.paparazziResources), run = p.tasks.getByName("test${name}UnitTest"), asm = p.tasks.getByName("transform${name}UnitTestClassesWithAsm")
+  def runtime = p.configurations.getByName("${v}RuntimeClasspath")
+  def artifacts = { type -> runtime.incoming.artifactView { it.attributes.attribute(Attribute.of("artifactType", String), type) }.artifacts.artifacts }
+  def named = { l -> l.collect { componentName(it.id.componentIdentifier) }.unique() }
+  def symbols = artifacts("android-symbol-with-package-name")
+  // A folder of a library that the build did not make yet cannot be looked into. That of a module always counts.
+  def filled = { l -> named(l.findAll { it.id.componentIdentifier instanceof ProjectComponentIdentifier || it.file.directory }) }
+  def lib = p.configurations.getByName("layoutlibRuntime").incoming.resolutionResult, res = p.configurations.getByName("layoutlibResources").incoming.resolutionResult
+  def modules = { r -> r.allComponents*.id.findAll { it != r.root.id }*.displayName }
+  def snapshots = p.tasks.getByName("delete${name}PaparazziSnapshots").delete.toList()
+  [plugin: typed(plugin)[1],
+   prepare: [type: typed(prepare), actions: actions(prepare),
+     plain: prepare.enabled && prepare.onlyIf.specs*.description == ["Task is enabled"] && prepare.finalizedBy.getDependencies(prepare).empty &&
+       prepare.taskDependencies.getDependencies(prepare).every { rawClass(it).name.startsWith("com.android.build.") },
+     lists: ["projectResourceDirs", "moduleResourceDirs", "aarExplodedDirs", "projectAssetDirs", "aarAssetDirs"].collectEntries { [it, maker(prepare."$it")] },
+     package: prepare.packageName.get(), targetSdk: prepare.targetSdkVersion.get(), nonTransitive: prepare.nonTransitiveRClassEnabled.get(),
+     sameArtifacts: prepare.artifactFiles.files.toList() == symbols*.file.unique(),
+     output: prepare.paparazziResources.get().asFile == p.layout.buildDirectory.file("intermediates/paparazzi/${v}/resources.json").get().asFile],
+   test: [actions: actions(run), reporter: typed(field(run, "testReporter")), reportType: run.systemProperties["paparazzi.reportType"],
+     localPaths: p.providers.gradlePropertiesPrefixedBy("app.cash.paparazzi").get().values().any { it.contains(p.rootDir.path) }],
+   instrumentation: [visitors: asm.visitorsList.get().collect(typed), frames: asm.framesComputationMode.get().name()],
+   layoutlib: modules(lib) + modules(res),
+   snapshots: snapshots.size() == 1 ? rel(p.projectDir, snapshots[0].dir) : null,
+   packages: named(symbols), resources: filled(artifacts("android-res")), assets: filled(artifacts("android-assets"))]
+}
+
 // ktlint and detekt as their own plugins set them up, as far as Tandoor has words for it. Everything else goes to `odd`: then Tandoor
 // does not say that it does the same. The files are what Gradle's tasks read, so that the comparison need not trust the patterns.
 def staticTools = { p ->
@@ -1816,7 +1865,7 @@ def describe = { p ->
       includeTags: attempt { run.options.includeTags.toList().sort() }, excludeTags: attempt { run.options.excludeTags.toList().sort() },
       engines: attempt { ["includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
       forkEvery: attempt { run.forkEvery }, environmentChanged: attempt { run.environment != System.getenv() },
-      heap: attempt { run.maxHeapSize }, arguments: attempt { run.jvmArgs.findAll { !it.contains(p.rootDir.path) } }, properties: attempt { (run.systemProperties.findAll { k, x -> k != "java.awt.headless" && x != null } + (p.plugins.any { it.class.name.contains("Roborazzi") } ? p.providers.gradlePropertiesPrefixedBy("roborazzi.").get() : [:])).collectEntries { k, x -> [k as String, x as String] }.findAll { k, x -> !x.contains(p.rootDir.path) } }, forks: attempt { run.maxParallelForks }, platform: attempt { run.testFramework.class.name.contains("JUnitPlatform") }]
+      heap: attempt { run.maxHeapSize }, arguments: attempt { run.jvmArgs.findAll { !it.contains(p.rootDir.path) } }, properties: attempt { (run.systemProperties.findAll { k, x -> k != "java.awt.headless" && (k != "paparazzi.reportType" || !p.plugins.hasPlugin("app.cash.paparazzi")) && x != null } + (p.plugins.hasPlugin("app.cash.paparazzi") ? p.providers.gradlePropertiesPrefixedBy("app.cash.paparazzi").get() : [:]) + (p.plugins.any { it.class.name.contains("Roborazzi") } ? p.providers.gradlePropertiesPrefixedBy("roborazzi.").get() : [:])).collectEntries { k, x -> [k as String, x as String] }.findAll { k, x -> !x.contains(p.rootDir.path) } }, forks: attempt { run.maxParallelForks }, platform: attempt { run.testFramework.class.name.contains("JUnitPlatform") }]
     // Paparazzi configures ordinary unit tests even when screenshot
     // classes are filtered out. Record an observed edge, never infer it.
     if (run != null && a && p.plugins.hasPlugin("app.cash.paparazzi")) {
@@ -1824,6 +1873,8 @@ def describe = { p ->
         def prepare = p.tasks.getByName("preparePaparazzi${cap(v)}Resources")
         run.taskDependencies.getDependencies(run).contains(prepare) ? prepare.name : null
       }
+      def evidence = attempt { paparazzi(p, m) }
+      if (evidence) m.paparazzi = evidence
     }
     m.testCompile = classpath(p, "${u}CompileClasspath"); m.testRuntime = classpath(p, "${u}RuntimeClasspath")
     def testKsp = a ? "ksp${cap(v)}UnitTestKotlinProcessorClasspath".toString() : "kspTestKotlinProcessorClasspath"

@@ -1082,6 +1082,12 @@ extension Roborazzi with Feature for Android {
   }
 }
 
+/// Screenshot tests with Paparazzi 2.0.0-alpha05.1 in an Android library. Needs Android plugin 9.5.3.
+extension Paparazzi with Feature for Android {
+  paparazzi {
+  }
+}
+
 /// Checks how Kotlin is written with ktlint (`tandoor check-style`), and corrects it (`tandoor format`).
 /// Its rules are in the `.editorconfig` files that lie beside or above the sources.
 extension Ktlint for Module {

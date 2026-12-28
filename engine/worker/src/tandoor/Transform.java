@@ -12,7 +12,8 @@ import tandoor.Worker.*;
  *
  * in         folders, jars or .aar files with classes (repeats)          out        a .jar file, or a folder when it ends otherwise
  * hilt, perf true or false                                               jacoco     JaCoCo's jars (repeats); none means no coverage
- * tool       jars for hilt and perf: the plugins, ASM, AGP's gradle-api  classpath, boot   where hilt and perf look up superclasses (repeat)
+ * paparazzi  true: the one class of androidx.core that its tests need changed
+ * tool       jars for hilt, perf and paparazzi: the plugins, ASM, AGP's gradle-api  classpath, boot   where hilt and perf look up superclasses (repeat)
  * together   true for the application's own classes: Hilt and Firebase in one pass, as Gradle does there
  * threads    default 1                                                   changed    folder to folder: only these class files (repeats)
  * overlay    true: a folder gets only the classes that were changed, to stand before the others on a class path
@@ -70,12 +71,12 @@ final class Transform {
     /** The changes a request asks for, in their order. */
     static List<Tools.Change> changes(Msg in) throws Exception {
         var r = new ArrayList<Tools.Change>(2);
-        if (Tools.on(in.m, "hilt") | Tools.on(in.m, "perf")) r.add(new AsmSide(Tools.make(Tools.ShapedChange.class, "tandoor.AsmChange", in.all("tool"), in)));
+        if (Tools.on(in.m, "hilt") | Tools.on(in.m, "perf") | Tools.on(in.m, "paparazzi")) r.add(new AsmSide(Tools.make(Tools.ShapedChange.class, "tandoor.AsmChange", in.all("tool"), in)));
         if (!in.all("jacoco").isEmpty()) r.add(jacoco(in.all("jacoco")));
         return r;
     }
     record AsmSide(Tools.ShapedChange c) implements Tools.Change {
-        public byte[] change(String path, byte[] b) throws Exception { return Tools.with(c.getClass().getClassLoader(), "Hilt or Firebase Performance", () -> c.change(path, b)); }
+        public byte[] change(String path, byte[] b) throws Exception { return Tools.with(c.getClass().getClassLoader(), "Hilt, Firebase Performance or Paparazzi", () -> c.change(path, b)); }
         String shape(byte[] b) { return c.shape(b); }
     }
 

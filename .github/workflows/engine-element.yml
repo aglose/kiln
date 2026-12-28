@@ -2,7 +2,7 @@ name: Compare Element X
 # Check changes to this fixture on PRs. Other PRs don't need the external nightly SDK.
 on:
   pull_request:
-    paths: ['engine/tests/element_x.py', 'engine/tests/test_element_x.py', 'engine/tests/import_ci.py', '.github/workflows/engine-element.yml']
+    paths: ['engine/tests/paparazzi.py', 'engine/crates/xdl/src/paparazzi.rs', 'engine/crates/tandoor/src/paparazzi.rs', 'engine/tests/element_x.py', 'engine/tests/test_element_x.py', 'engine/tests/import_ci.py', '.github/workflows/engine-element.yml']
   workflow_dispatch:
   schedule:
     - cron: '23 6 * * 2'
@@ -12,6 +12,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  paparazzi:
+    name: Compare Paparazzi host tests and incremental screenshots
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Compare Gradle and Tandoor with a small Android library
+        run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          env -u CI python3 -u engine/tests/paparazzi.py "$RUNNER_TEMP/gradle-9.9.4"
+
   compare:
     name: Compare Element X fdroidDebug with Gradle
     runs-on: ubuntu-24.04
@@ -49,7 +65,7 @@ jobs:
             ${{ runner.temp }}/element-gradle/caches/modules-2/files-*
             ${{ runner.temp }}/element-gradle/caches/modules-2/metadata-*
           key: element-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.ELEMENT_REVISION }}
-      - name: Check import refusal and verify Gradle split APKs
+      - name: Check strict import and verify Gradle split APKs
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/element-gradle
         run: |

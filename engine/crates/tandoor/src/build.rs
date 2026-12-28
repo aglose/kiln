@@ -53,6 +53,10 @@ impl Engine {
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
         let mut whole = vec![]; for app in of { whole.push(*app); whole.extend(self.features(app)?); }
         for app in whole { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
+        let drawn: Vec<_> = of.iter().filter(|m| m.features.paparazzi && m.tests.is_some()).collect();
+        let layoutlib = if drawn.is_empty() { vec![] } else { crate::paparazzi::layoutlib().to_vec() };
+        want.extend(layoutlib.iter().map(String::as_str));
+        for t in drawn { want.extend(self.libs("paparazzi", self.module(t.tests.as_ref().unwrap())?).iter().map(String::as_str)); }
         for m in self.needed(&roots)? { for k in ["compile", "processors", "apt", "kapt", "binding"] { want.extend(self.libs(k, m).iter().map(String::as_str)); } }
         for t in self.lock.lists.keys().filter_map(|k| k.strip_prefix("tool ")).filter(|t| !crate::lock::for_sources(t)) { want.extend(self.lock.parts(t).map(String::as_str)); }
         let r = crate::solve::fetch(&self.p, &self.lock, want.into_iter().filter(|n| !n.starts_with([':', '.'])), &self.store, offline)?; self.complete.lock().unwrap().insert(id); Ok(r)

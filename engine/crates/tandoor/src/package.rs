@@ -106,7 +106,7 @@ impl Engine {
     }
 
     /// Resources that plugins of an application generate, as folders. Weaker than none: they come after the app's own.
-    fn generated_res(&self, m: &Module) -> Res<Vec<PathBuf>> {
+    pub fn generated_res(&self, m: &Module) -> Res<Vec<PathBuf>> {
         if m.is_synthetic() || crate::instrument::target(m).is_some() { return Ok(vec![]); }
         let at = self.at(&m.path).join("generated-res"); let dir = self.p.root.join(&m.dir); let mut out = vec![]; let debug = self.debuggable(m); let bytes = |l: generated::ResFiles| -> Vec<(String, Vec<u8>)> { l.into_iter().map(|(n, t)| (n, t.into_bytes())).collect() };
         let mut add = |n: &str, files: &[(String, Vec<u8>)]| -> Res { let d = at.join(n); let want: BTreeSet<PathBuf> = files.iter().map(|f| d.join(&f.0)).collect(); for f in list(&d, &|_| true) { if !want.contains(&f) { remove(&f)?; } } for (f, t) in files { put(&d.join(f), t)?; } out.push(d); Ok(()) };
@@ -598,7 +598,7 @@ impl Engine {
 
     // Android reads Compose resources from assets, not from classes.jar.
     // Use the same layers for a published AAR and an in-project dependency.
-    fn module_assets(&self, m: &Module) -> Res<Vec<PathBuf>> {
+    pub fn module_assets(&self, m: &Module) -> Res<Vec<PathBuf>> {
         let mut dirs = self.folders(m, "assets");
         dirs.extend(self.generated_asset_dir(m)?);
         if m.android.is_some() { dirs.extend(self.compose_resources(m)?); }

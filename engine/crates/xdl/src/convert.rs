@@ -95,6 +95,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         if p == "com.android.build.gradle.AndroidKaptPlugin" { return true; }
         if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin" | "DynamicFeaturePlugin" | "AssetPackPlugin" | "KotlinMultiplatformAndroidPlugin") { return true; }
         if p == "app.cash.sqldelight.gradle.SqlDelightPlugin" && crate::sqldelight::model(m).is_some() { return true; }
+        if p == crate::paparazzi::PLUGIN { return crate::paparazzi::importable(m).is_ok(); }
         if p == COMPOSE_PLUGIN {
             // Root plugins are listed on the build, with their settings on the root module.
             let module = list(m, "modules").find(|x| x["path"] == ":").unwrap_or(m);
@@ -1012,6 +1013,7 @@ impl Names<'_> {
         for p in list(m, "plugins").filter_map(Json::as_str) {
             let class = p.trim_end_matches("_Decorated").rsplit('.').next().unwrap_or(p);
             if p == crate::sqldelight::PLUGIN && crate::sqldelight::model(m).is_some() { continue; }
+            if p == crate::paparazzi::PLUGIN && crate::paparazzi::importable(m).is_ok() { features.insert("paparazzi"); continue; }
             if !p.contains('.') {
                 conventions.insert(class.to_string());
             } else if !p.starts_with("org.gradle.") && !p.starts_with("com.android.") {

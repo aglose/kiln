@@ -25,6 +25,7 @@ mod moving;
 mod symbols;
 mod ndkbuild;
 mod package;
+mod paparazzi;
 mod prefab;
 mod maven_metadata;
 mod publish;
