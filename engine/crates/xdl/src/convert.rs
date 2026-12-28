@@ -1142,11 +1142,16 @@ impl Names<'_> {
             }
         }
         if let Some(b) = text(&a["lint"], "baseline") { f.push(Fact::one("lint.baseline", quote(&b))); }
+        if let Some(c) = text(&a["lint"], "lintConfig") { f.push(Fact::one("lint.lintConfig", quote(&c))); }
         if a["lint"]["release"] == true { f.push(Fact::one("lint.checkReleaseBuilds", "true")); }
         if a["lint"]["xml"] == true { f.push(Fact::one("lint.xmlReport", "true")); }
         if a["lint"]["warningsAsErrors"] == true { f.push(Fact::one("lint.warningsAsErrors", "true")); }
         if a["lint"]["abortOnError"] == false { f.push(Fact::one("lint.allowErrors", "true")); }
-        f.extend(list(&a["lint"], "disable").filter_map(Json::as_str).map(|x| Fact::of("lint.disable", quote(x))));
+        if a["lint"]["checkAllWarnings"] == true { f.push(Fact::one("lint.checkAllWarnings", "true")); }
+        if a["lint"]["ignoreWarnings"] == true { f.push(Fact::one("lint.ignoreWarnings", "true")); }
+        for field in ["disable", "enable", "checkOnly", "fatal", "error", "warning", "informational"] {
+            f.extend(list(&a["lint"], field).filter_map(Json::as_str).map(|x| Fact::of(format!("lint.{field}"), quote(x))));
+        }
         for (d, l) in a["missing"].as_object().into_iter().flatten() {
             let names: Vec<String> = l.as_array().into_iter().flatten().filter_map(Json::as_str).map(|n| format!(":{n}")).collect();
             f.push(Fact::one(format!("missingDimensions[{d}]"), format!("[{}]", names.join(", "))));
@@ -2188,7 +2193,7 @@ mod tests {
                     "path": ":app", "dir": "app", "kind": "androidApplication", "agp": "9.6.0-alpha08",
                     "plugins": ["com.android.build.gradle.AppPlugin", "androidx.baselineprofile.gradle.consumer.BaselineProfileConsumerPlugin"],
                     "versions": {"kotlin": "2.4.21"},
-                    "android": {"dexLayoutOptimization": true, "namespace": "a.app", "applicationId": "a.app", "lint": {"ignoreTestSources": true}, "compileSdk": 37, "minSdk": 33, "targetSdk": 37, "features": {}, "buildTypes": [{"name": "debug", "debuggable": true}], "flavors": [], "packaging": {}, "tests": {}},
+                    "android": {"dexLayoutOptimization": true, "namespace": "a.app", "applicationId": "a.app", "lint": {"ignoreTestSources": true, "lintConfig": "lint-rules.xml", "checkAllWarnings": true, "enable": ["StopShip"], "error": ["NewApi"], "fatal": ["MissingTranslation"], "warning": ["HardcodedText"], "informational": ["UnusedResources"], "checkOnly": ["NewApi"]}, "compileSdk": 37, "minSdk": 33, "targetSdk": 37, "features": {}, "buildTypes": [{"name": "debug", "debuggable": true}], "flavors": [], "packaging": {}, "tests": {}},
                     "declared": {"implementation": [{"module": ":shared"}]},
                     "tasks": {"java": {"source": "11", "target": "11"}, "kotlin": {"free": [], "jvmTarget": "11", "optIn": [], "pluginOptions": []}}
                 },
@@ -2259,6 +2264,14 @@ mod tests {
         assert_eq!(p.android_plugin, crate::project::AndroidPlugin::V9_6_0Alpha08);
         assert!(p.module(":app").unwrap().features.baseline_profile.as_ref().unwrap().dex_layout_optimization);
         assert!(p.module(":app").unwrap().lint.ignore_test_sources);
+        assert_eq!(p.module(":app").unwrap().lint.lint_config.as_deref(), Some("lint-rules.xml"));
+        assert!(p.module(":app").unwrap().lint.check_all_warnings);
+        assert_eq!(p.module(":app").unwrap().lint.enable, ["StopShip"]);
+        assert_eq!(p.module(":app").unwrap().lint.error, ["NewApi"]);
+        assert_eq!(p.module(":app").unwrap().lint.fatal, ["MissingTranslation"]);
+        assert_eq!(p.module(":app").unwrap().lint.warning, ["HardcodedText"]);
+        assert_eq!(p.module(":app").unwrap().lint.informational, ["UnusedResources"]);
+        assert_eq!(p.module(":app").unwrap().lint.check_only, ["NewApi"]);
         assert_eq!(p.module(":shared").unwrap().testing.runner.as_deref(), Some("sample.CustomRunner"));
         assert!(p.module(":shared@jvm").unwrap().testing.runner.is_none());
         assert!(!p.module(":shared").unwrap().lint.ignore_test_sources);

@@ -51,6 +51,10 @@ echo
             self.assertEqual(device.returncode, 0, device.stderr)
             self.assertEqual(device.stdout.splitlines()[-1],
                              f"-B|tests/homesafe_device.py|{project}|--apksim-image|ghcr.io/aglose/apksim:0.104.0|--verify-app-apk|")
+            release_diag = run(MODE="release-diagnose")
+            self.assertEqual(release_diag.returncode, 0, release_diag.stderr)
+            self.assertEqual(release_diag.stdout.splitlines()[-1],
+                             f"-B|tests/homesafe_release.py|diagnose-source|{project}|--json|")
             for mode, flags in [("debug", ""), ("debug-lint", "--lint|"),
                                 ("release-import", "--variant|release|--import-only|")]:
                 result = run(MODE=mode)
@@ -58,7 +62,7 @@ echo
                 self.assertEqual(result.stdout.splitlines()[-1], f"-B|tests/homesafe.py|{project}|" + flags)
             services = root / "private services.json"
             services.write_text("private-value")
-            for mode in ("debug", "debug-lint", "device", "release-import"):
+            for mode in ("debug", "debug-lint", "device", "release-import", "release-diagnose"):
                 result = run(MODE=mode, SERVICES_FILE=str(services))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(result.stdout.splitlines()[-1].endswith(f"|--services|{services}|"))

@@ -53,3 +53,25 @@ class LintParity(unittest.TestCase):
             (app / "androidApp/lint-baseline.xml").write_text("changed")
             with self.assertRaisesRegex(RuntimeError, "baseline changed"):
                 check()
+
+    def test_multi_location_findings_preserve_order_and_columns(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a, b = root / "gradle.xml", root / "tandoor.xml"
+            for report, prefix in ((a, ""), (b, str(root) + "/")):
+                report.write_text(f"""<issues>
+                  <issue id="LintBaseline" severity="Hint" message="1 error was filtered out"/>
+                  <issue id="DuplicateIds" severity="Warning" message="Duplicate id in {prefix}features/home/src/main/res/layout/a.xml">
+                    <location file="{prefix}features/home/src/main/res/layout/a.xml" line="10" column="5"/>
+                    <location file="{prefix}features/home/src/main/res/layout/b.xml" line="12" column="7"/>
+                  </issue>
+                </issues>""")
+            # Relative paths in gradle.xml resolve against root/androidApp, so make gradle.xml use ../features/...
+            a.write_text(a.read_text().replace('file="features/', 'file="../features/'))
+            self.assertEqual(findings(root, [a]), findings(root, [b]))
+            original = b.read_text()
+            b.write_text(original.replace('column="7"', 'column="8"'))
+            self.assertNotEqual(findings(root, [a]), findings(root, [b]))
+            locations = [line for line in original.splitlines() if "<location " in line]
+            b.write_text(original.replace("\n".join(locations), "\n".join(reversed(locations))))
+            self.assertNotEqual(findings(root, [a]), findings(root, [b]))

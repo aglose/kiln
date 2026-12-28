@@ -8,7 +8,7 @@ apksim Linux Docker image):
   python3 -B engine/tests/homesafe_device.py SOURCE --instrument-script PATH
   python3 -B engine/tests/homesafe_device.py --pairs PAIRS.json --instrument-script PATH
 
-Runs E2E application and KMP library device suites strictly headless on matched
+Runs app, KMP and Android library device suites strictly headless on matched
 Gradle and Tandoor APK pairs. Fails on missing tests, timeouts, skipped tests,
 one-sided failures, or shared failures. Emits only fixed labels and counts to
 stdout/stderr so private names and credentials never reach CI logs.
@@ -58,6 +58,13 @@ class SuiteSpec:
     instrument_args: tuple[str, ...] = ()
     expected_tests: tuple[str, ...] = ()
     min_tests: int = 1
+    android_library: bool = False
+
+    @property
+    def kmp_target(self):
+        # Android libraries share the single-APK runner, but cannot account
+        # for a KMP withDeviceTestBuilder declaration or its Gradle task.
+        return self.kind == "kmp" and not self.android_library
 
     @property
     def redacted_id(self):
@@ -132,7 +139,7 @@ class SuiteVerdict:
 
 def sanitized_env(work=None):
     keep = ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR",
-            "DOCKER_HOST", "DOCKER_CONFIG")
+            "DOCKER_HOST", "DOCKER_CONFIG", "TANDOOR_CMDLINE_TOOLS")
     env = {k: os.environ[k] for k in keep if k in os.environ}
     if "ANDROID_HOME" not in env and "ANDROID_SDK_ROOT" in env:
         env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"]
@@ -260,7 +267,7 @@ def _module_has_with_device_test_builder(project, rel_dir):
 
 def check_source_coverage(reference, suites):
     """Catch whole modules missing from the model before either tool assembles."""
-    covered = {Path(s.project_dir) for s in suites if s.kind == "kmp" and s.project_dir}
+    covered = {Path(s.project_dir) for s in suites if s.kmp_target and s.project_dir}
     missing = 0
 
     def unreadable(_):
@@ -337,12 +344,12 @@ def discover_suites(project, model, *, suite_kind="all", modules=None):
             if declared:
                 compile_sdk = android_target.get("compileSdk")
                 target_sdk = compile_sdk if isinstance(compile_sdk, int) else None
-                kmp_candidates.append((path, rel_dir, target_sdk))
+                kmp_candidates.append((path, rel_dir, target_sdk, False))
         elif kind == "androidLibrary":
             if _app_has_device_tests(item):
                 android = item.get("android") or {}
                 target_sdk = android.get("compileSdk") if isinstance(android.get("compileSdk"), int) else None
-                kmp_candidates.append((path, rel_dir, target_sdk))
+                kmp_candidates.append((path, rel_dir, target_sdk, True))
 
     if missing_kmp_device:
         raise Blocked(f"discovery: missing KMP device test targets in model ({missing_kmp_device})")
@@ -361,7 +368,7 @@ def discover_suites(project, model, *, suite_kind="all", modules=None):
             orchestrator=orchestrator,
             target_sdk=target_sdk,
         ))
-    for idx, (path, rel_dir, target_sdk) in enumerate(kmp_candidates, start=1):
+    for idx, (path, rel_dir, target_sdk, android_library) in enumerate(kmp_candidates, start=1):
         all_suites.append(SuiteSpec(
             index=idx,
             name=path.lstrip(":"),
@@ -370,6 +377,7 @@ def discover_suites(project, model, *, suite_kind="all", modules=None):
             project_dir=rel_dir,
             orchestrator=False,
             target_sdk=target_sdk,
+            android_library=android_library,
         ))
 
     if suite_kind != "all":
@@ -386,7 +394,7 @@ def discover_suites(project, model, *, suite_kind="all", modules=None):
     else:
         if suite_kind in ("all", "e2e") and not any(s.kind == "e2e" for s in selected):
             raise Blocked("discovery: no E2E device suite found")
-        if suite_kind in ("all", "kmp") and not any(s.kind == "kmp" for s in selected):
+        if suite_kind in ("all", "kmp") and not any(s.kmp_target for s in selected):
             raise Blocked("discovery: no KMP device suites found")
 
     if not selected:
@@ -436,16 +444,19 @@ def validate_apk_pair(pair):
 def assemble_pairs(project, reference, suites, env, *, lock_bytes, verify_app_apk=False):
     lock_file = project / "tandoor.lock"
     gradle_tasks = []
-    if any(s.kind == "kmp" for s in suites):
+    if any(s.kmp_target for s in suites):
         gradle_tasks.append("assembleAndroidDeviceTest")
     for suite in suites:
         if suite.kind == "e2e":
             gradle_tasks.append(f"{suite.module}:assembleDebug")
             gradle_tasks.append(f"{suite.module}:assembleDebugAndroidTest")
+        elif suite.kind == "kmp" and suite.android_library:
+            gradle_tasks.append(f"{suite.module}:assembleDebugAndroidTest")
     if not gradle_tasks:
         raise Blocked("assembly: no Gradle device test tasks")
 
-    homesafe.run(reference, env, ["./gradlew", "--no-daemon", "--no-scan", *gradle_tasks], "Gradle device assembly")
+    homesafe.run(reference, env, ["./gradlew", "--no-daemon", "--no-scan", "--no-build-cache", *gradle_tasks],
+                 "Gradle device assembly")
 
     pairs = []
     for suite in suites:
@@ -456,6 +467,10 @@ def assemble_pairs(project, reference, suites, env, *, lock_bytes, verify_app_ap
             gradle_app = _single_apk(ref_dir / "build/outputs/apk/debug", f"{suite.redacted_id} gradle app")
             gradle_test = _single_apk(ref_dir / "build/outputs/apk/androidTest/debug",
                                       f"{suite.redacted_id} gradle test")
+        elif suite.android_library:
+            gradle_test = _single_apk(ref_dir / "build/outputs/apk/androidTest/debug",
+                                      f"{suite.redacted_id} gradle test")
+            gradle_app = gradle_test
         else:
             gradle_test = _single_apk(ref_dir / "build/outputs/apk/androidTest", f"{suite.redacted_id} gradle test")
             gradle_app = gradle_test
@@ -1011,6 +1026,7 @@ def format_report(verdicts, *, grant_permissions, runner, include_test_names=Fal
         entry = {
             "id": v.suite.redacted_id,
             "kind": v.suite.kind,
+            "android_library": v.suite.android_library,
             "isolated": isolated_run(runner, v.suite),
             "passed": v.passed,
             "counts": v.counts,
@@ -1226,9 +1242,10 @@ def main(argv=None):
         sys.exit(f"Device qualification failed ({type(e).__name__})")
     total_passed = sum(v.counts["passed_both"] for v in verdicts)
     e2e_count = sum(1 for v in verdicts if v.suite.kind == "e2e")
-    kmp_count = sum(1 for v in verdicts if v.suite.kind == "kmp")
+    kmp_count = sum(v.suite.kmp_target for v in verdicts)
+    library_count = sum(v.suite.android_library for v in verdicts)
     print(f"Headless Android device qualification passed (suites={len(verdicts)} e2e={e2e_count} "
-          f"kmp={kmp_count} passed={total_passed})")
+          f"kmp={kmp_count} android_library={library_count} passed={total_passed})")
 
 
 if __name__ == "__main__":

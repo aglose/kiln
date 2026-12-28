@@ -1364,6 +1364,37 @@ def _locate_r8_reports(report_dir, side):
     return mapping, config, (seeds if seeds.is_file() else None)
 
 
+def _compare_r8_reports(ref, cand, reference_r8, candidate_r8, report):
+    """Both modes bind each mapping to its AAB. Qualification stops at the first difference."""
+    ref_map, ref_cfg, ref_seeds = _locate_r8_reports(reference_r8, "reference")
+    cand_map, cand_cfg, cand_seeds = _locate_r8_reports(candidate_r8, "candidate")
+    for side, path, bundle in (("reference", ref_map, ref), ("candidate", cand_map, cand)):
+        try:
+            matches = path.read_bytes() == bundle["proguard_map_bytes"]
+        except OSError:
+            raise Blocked(f"unreadable R8 mapping.txt for {side}") from None
+        if not matches:
+            report("r8_reports", f"{side} R8 mapping.txt does not match AAB proguard.map")
+
+    ref_rules = parse_r8_configuration(ref_cfg, "reference")
+    cand_rules = parse_r8_configuration(cand_cfg, "candidate")
+    if ref_rules != cand_rules:
+        only_ref, only_cand = _compare_counter(ref_rules, cand_rules)
+        report("r8_configuration", f"R8 configuration rules differ (only_gradle={only_ref} only_tandoor={only_cand})")
+
+    seeds_count = 0
+    if (ref_seeds is None) != (cand_seeds is None):
+        report("r8_seeds", "R8 seeds.txt presence differs")
+    elif ref_seeds is not None:
+        ref_entries = parse_r8_seeds(ref_seeds, "reference")
+        cand_entries = parse_r8_seeds(cand_seeds, "candidate")
+        if ref_entries != cand_entries:
+            only_ref, only_cand = _compare_counter(ref_entries, cand_entries)
+            report("r8_seeds", f"R8 seeds differ (only_gradle={only_ref} only_tandoor={only_cand})")
+        seeds_count = sum(ref_entries.values())
+    return sum(ref_rules.values()), seeds_count
+
+
 def inspect_aab(aab, side):
     try:
         with ZipFile(aab) as archive:
@@ -1897,14 +1928,30 @@ def _check_signing_structure_only(aab, side):
         raise Blocked(f"unreadable {side} AAB") from None
 
 
+def _is_unsigned_aab(aab, side):
+    try:
+        with ZipFile(aab) as archive:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise Blocked(f"duplicate ZIP entries in {side} AAB")
+            return not any(_is_signature_entry(n) for n in names if not n.endswith("/"))
+    except BadZipFile:
+        raise Blocked(f"invalid ZIP archive for {side} AAB") from None
+    except OSError:
+        raise Blocked(f"unreadable {side} AAB") from None
+
+
 def diagnose_aabs(
     reference_aab,
     candidate_aab,
     *,
+    reference_r8=None,
+    candidate_r8=None,
     expected_package=None,
     expected_version_code=None,
     expected_version_name=None,
     expected_abis=None,
+    allow_unsigned=False,
 ):
     """Collect all redacted static AAB parity diffs in one read-only pass (diagnostics only)."""
     expected_abi_set = normalize_expected_abis(expected_abis)
@@ -1916,10 +1963,15 @@ def diagnose_aabs(
         raise Blocked("missing candidate AAB")
 
     findings = []
-    for side, path in (("reference", ref_path), ("candidate", cand_path)):
-        sig_issue = _check_signing_structure_only(path, side)
-        if sig_issue:
-            findings.append({"category": "signing_structure", "message": sig_issue})
+    notes = []
+    both_unsigned = allow_unsigned and _is_unsigned_aab(ref_path, "reference") and _is_unsigned_aab(cand_path, "candidate")
+    if both_unsigned:
+        notes.append("both AABs are unsigned. Signing verification requires compare or gate with a pinned certificate fingerprint")
+    else:
+        for side, path in (("reference", ref_path), ("candidate", cand_path)):
+            sig_issue = _check_signing_structure_only(path, side)
+            if sig_issue:
+                findings.append({"category": "signing_structure", "message": sig_issue})
 
     ref = inspect_aab(ref_path, "reference")
     cand = inspect_aab(cand_path, "candidate")
@@ -1936,7 +1988,15 @@ def diagnose_aabs(
         )
     )
 
-    notes = []
+    if reference_r8 is not None or candidate_r8 is not None:
+        if reference_r8 is None or candidate_r8 is None:
+            raise Blocked("expected both reference_r8 and candidate_r8 directories when checking external R8 reports")
+
+        def record(category, message):
+            findings.append({"category": category, "message": message})
+
+        _compare_r8_reports(ref, cand, reference_r8, candidate_r8, record)
+
     if ref["dependencies_metadata_only"] != cand["dependencies_metadata_only"]:
         notes.append(
             f"dependencies.pb metadata-only (non-digest) entries differ "
@@ -1947,6 +2007,7 @@ def diagnose_aabs(
         "ok": not findings,
         "scope": "static-aab-diagnostics-only",
         "authorizes_qualification": False,
+        "external_r8_checked": reference_r8 is not None,
         "findings": findings,
         "notes": notes,
         "summary": {
@@ -2032,30 +2093,10 @@ def qualify(
         raise Blocked(findings[0]["message"])
 
     # 6. External R8 reports & embedded proguard.map parity
-    ref_map_path, ref_cfg_path, ref_seeds_path = _locate_r8_reports(reference_r8, "reference")
-    cand_map_path, cand_cfg_path, cand_seeds_path = _locate_r8_reports(candidate_r8, "candidate")
+    def reject(category, message):
+        raise Blocked(message)
 
-    if ref_map_path.read_bytes() != ref["proguard_map_bytes"]:
-        raise Blocked("reference R8 mapping.txt does not match AAB proguard.map")
-    if cand_map_path.read_bytes() != cand["proguard_map_bytes"]:
-        raise Blocked("candidate R8 mapping.txt does not match AAB proguard.map")
-
-    ref_rules = parse_r8_configuration(ref_cfg_path, "reference")
-    cand_rules = parse_r8_configuration(cand_cfg_path, "candidate")
-    if ref_rules != cand_rules:
-        only_ref, only_cand = _compare_counter(ref_rules, cand_rules)
-        raise Blocked(f"R8 configuration rules differ (only_gradle={only_ref} only_tandoor={only_cand})")
-
-    if (ref_seeds_path is None) != (cand_seeds_path is None):
-        raise Blocked("R8 seeds.txt presence differs")
-    seeds_count = 0
-    if ref_seeds_path is not None:
-        ref_seeds = parse_r8_seeds(ref_seeds_path, "reference")
-        cand_seeds = parse_r8_seeds(cand_seeds_path, "candidate")
-        if ref_seeds != cand_seeds:
-            only_ref, only_cand = _compare_counter(ref_seeds, cand_seeds)
-            raise Blocked(f"R8 seeds differ (only_gradle={only_ref} only_tandoor={only_cand})")
-        seeds_count = sum(ref_seeds.values())
+    rules_count, seeds_count = _compare_r8_reports(ref, cand, reference_r8, candidate_r8, reject)
 
     r8_map_findings = _collect_aab_diffs(
         ref,
@@ -2082,7 +2123,7 @@ def qualify(
             "dex_version": ref["dex_version"],
             "gradle_dex_files": ref["dex_files"],
             "tandoor_dex_files": cand["dex_files"],
-            "r8_rules": sum(ref_rules.values()),
+            "r8_rules": rules_count,
             "r8_mapped_classes": len(ref["r8_classes"]),
             "r8_kept_classes": len(ref["r8_kept_classes"]),
             "r8_compose_entries": sum(ref["compose_map"].values()),
@@ -2099,7 +2140,7 @@ def sanitized_env(work, base_env=None):
     source_env = os.environ if base_env is None else base_env
     env = {
         k: source_env[k]
-        for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR")
+        for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR", "TANDOOR_CMDLINE_TOOLS")
         if k in source_env
     }
     if "ANDROID_HOME" not in env and "ANDROID_SDK_ROOT" in env:
@@ -2122,25 +2163,9 @@ def sanitized_env(work, base_env=None):
     return env
 
 
-def gate(
-    source,
-    work,
-    *,
-    expected_cert_sha256=None,
-    expected_cert_sha256_file=None,
-    variant="release",
-    services=None,
-    expected_package=None,
-    expected_version_code=None,
-    expected_version_name=None,
-    expected_abis=None,
-):
+def _build_release_pair(source, work, *, variant, services, require_signed):
     if not variant or "debug" in variant.lower():
         raise Blocked("release qualification requires a non-debug variant")
-    expected_fp = load_expected_fingerprint(expected_cert_sha256, expected_cert_sha256_file)
-    expected_abi_set = normalize_expected_abis(expected_abis)
-    validate_expected_identity(expected_package, expected_version_code, expected_version_name)
-
     env = sanitized_env(work)
     project, reference = work / "project", work / "reference"
     checkout(Path(source), project, env, Path(services) if services is not None else None)
@@ -2164,7 +2189,7 @@ def gate(
         raise Blocked("check: tandoor.lock changed")
 
     gradle_task = f":androidApp:bundle{variant[0].upper()}{variant[1:]}"
-    run(reference, env, ["./gradlew", "--no-daemon", "--no-scan", gradle_task], "Gradle bundle")
+    run(reference, env, ["./gradlew", "--no-daemon", "--no-scan", "--no-build-cache", gradle_task], "Gradle bundle")
     aabs = sorted((reference / "androidApp/build/outputs/bundle" / variant).glob("*.aab"))
     if len(aabs) != 1:
         raise Blocked(f"expected one Gradle release AAB (found {len(aabs)})")
@@ -2173,7 +2198,8 @@ def gate(
     if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
         raise Blocked("build: tandoor.lock changed")
     bundle_rel = report.get("bundle")
-    if report.get("signed") is not True or not isinstance(bundle_rel, str):
+    if (not isinstance(report.get("signed"), bool) or (require_signed and not report["signed"])
+            or not isinstance(bundle_rel, str)):
         raise Blocked("invalid Tandoor AAB output")
     try:
         candidate_aab = (project / bundle_rel).resolve(strict=True)
@@ -2181,13 +2207,68 @@ def gate(
         raise Blocked("invalid Tandoor AAB output") from None
     if not candidate_aab.is_file() or not candidate_aab.is_relative_to(project.resolve()):
         raise Blocked("invalid Tandoor AAB output")
+    return aabs[0], candidate_aab, reference / "androidApp/build/outputs/mapping" / variant, candidate_aab.parent, env
+
+
+def diagnose_source(
+    source,
+    work,
+    *,
+    variant="release",
+    services=None,
+    expected_package=None,
+    expected_version_code=None,
+    expected_version_name=None,
+    expected_abis=None,
+):
+    """Clone committed HEAD, build release AABs with Gradle and Tandoor, and diagnose all static diffs."""
+    expected_abi_set = normalize_expected_abis(expected_abis)
+    validate_expected_identity(expected_package, expected_version_code, expected_version_name)
+    ref_aab, cand_aab, ref_r8, cand_r8, _ = _build_release_pair(
+        source, work, variant=variant, services=services, require_signed=False
+    )
+    return diagnose_aabs(
+        ref_aab,
+        cand_aab,
+        reference_r8=ref_r8,
+        candidate_r8=cand_r8,
+        expected_package=expected_package,
+        expected_version_code=expected_version_code,
+        expected_version_name=expected_version_name,
+        expected_abis=expected_abi_set,
+        allow_unsigned=True,
+    )
+
+
+def gate(
+    source,
+    work,
+    *,
+    expected_cert_sha256=None,
+    expected_cert_sha256_file=None,
+    variant="release",
+    services=None,
+    expected_package=None,
+    expected_version_code=None,
+    expected_version_name=None,
+    expected_abis=None,
+):
+    if not variant or "debug" in variant.lower():
+        raise Blocked("release qualification requires a non-debug variant")
+    expected_fp = load_expected_fingerprint(expected_cert_sha256, expected_cert_sha256_file)
+    expected_abi_set = normalize_expected_abis(expected_abis)
+    validate_expected_identity(expected_package, expected_version_code, expected_version_name)
+
+    ref_aab, cand_aab, ref_r8, cand_r8, env = _build_release_pair(
+        source, work, variant=variant, services=services, require_signed=True
+    )
 
     return qualify(
-        aabs[0],
-        candidate_aab,
+        ref_aab,
+        cand_aab,
         expected_cert_sha256=expected_fp,
-        reference_r8=reference / "androidApp/build/outputs/mapping" / variant,
-        candidate_r8=candidate_aab.parent,
+        reference_r8=ref_r8,
+        candidate_r8=cand_r8,
         expected_package=expected_package,
         expected_version_code=expected_version_code,
         expected_version_name=expected_version_name,
@@ -2297,7 +2378,18 @@ def main(argv=None):
     )
     diag_parser.add_argument("--reference", type=Path, required=True, help="Gradle reference release .aab")
     diag_parser.add_argument("--candidate", type=Path, required=True, help="Tandoor candidate release .aab")
+    diag_parser.add_argument("--reference-r8", type=Path, help="Optional Gradle R8 mapping directory.")
+    diag_parser.add_argument("--candidate-r8", type=Path, help="Optional Tandoor release module output directory.")
     _add_common_expected_args(diag_parser)
+
+    diag_src_parser = subparsers.add_parser(
+        "diagnose-source",
+        help="Clone committed HEAD, build release AABs with Gradle and Tandoor, and diagnose static parity diffs (does not qualify).",
+    )
+    diag_src_parser.add_argument("source", type=Path, help="Trusted local Git checkout.")
+    diag_src_parser.add_argument("--services", type=Path, help="Optional trusted local google-services.json.")
+    diag_src_parser.add_argument("--variant", default="release", help="Release variant name (default: release).")
+    _add_common_expected_args(diag_src_parser)
 
     gate_parser = subparsers.add_parser(
         "gate",
@@ -2309,7 +2401,8 @@ def main(argv=None):
     _add_qualification_args(gate_parser)
 
     args = parser.parse_args(argv)
-    scope = "static-aab-diagnostics-only" if args.command == "diagnose" else "static-aab-qualification"
+    is_diag = args.command in ("diagnose", "diagnose-source")
+    scope = "static-aab-diagnostics-only" if is_diag else "static-aab-qualification"
     try:
         if args.command == "compare":
             result = qualify(
@@ -2330,11 +2423,26 @@ def main(argv=None):
             result = diagnose_aabs(
                 args.reference.resolve(),
                 args.candidate.resolve(),
+                reference_r8=args.reference_r8.resolve() if args.reference_r8 else None,
+                candidate_r8=args.candidate_r8.resolve() if args.candidate_r8 else None,
                 expected_package=args.expected_package,
                 expected_version_code=args.expected_version_code,
                 expected_version_name=args.expected_version_name,
                 expected_abis=args.expected_abis,
             )
+        elif args.command == "diagnose-source":
+            services = args.services.resolve() if args.services else None
+            with tempfile.TemporaryDirectory() as tmp:
+                result = diagnose_source(
+                    args.source.resolve(),
+                    Path(tmp).resolve(),
+                    variant=args.variant,
+                    services=services,
+                    expected_package=args.expected_package,
+                    expected_version_code=args.expected_version_code,
+                    expected_version_name=args.expected_version_name,
+                    expected_abis=args.expected_abis,
+                )
         else:
             services = args.services.resolve() if args.services else None
             with tempfile.TemporaryDirectory() as tmp:
@@ -2357,6 +2465,7 @@ def main(argv=None):
             print(json.dumps({
                 "ok": False,
                 "scope": scope,
+                "authorizes_qualification": False,
                 "error": str(exc),
                 "unverified_limits": list(UNVERIFIED_RUNTIME_LIMITS),
             }))
@@ -2367,13 +2476,14 @@ def main(argv=None):
             print(json.dumps({
                 "ok": False,
                 "scope": scope,
+                "authorizes_qualification": False,
                 "error": f"Release qualification failed ({type(exc).__name__})",
                 "unverified_limits": list(UNVERIFIED_RUNTIME_LIMITS),
             }))
             sys.exit(1)
         sys.exit(f"Release qualification failed ({type(exc).__name__})")
 
-    if args.command == "diagnose":
+    if is_diag:
         if args.json:
             print(json.dumps(result))
         else:

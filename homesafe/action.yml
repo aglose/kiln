@@ -2,7 +2,7 @@ name: HomeSafe Android migration check
 description: Compare a trusted private Gradle checkout with a fresh Android-only Tandoor import
 inputs:
   check:
-    description: Choose debug, debug-lint, device, or release-import
+    description: Choose debug, debug-lint, device, release-import, or release-diagnose
     default: debug
   services-file:
     description: Optional absolute path to a runner-local google-services.json, never the contents
@@ -27,13 +27,17 @@ runs:
         fi
         driver=tests/homesafe.py
         case "$MODE" in
-          debug) set -- ;;
-          debug-lint) set -- --lint ;;
+          debug) set -- "$GITHUB_WORKSPACE" ;;
+          debug-lint) set -- "$GITHUB_WORKSPACE" --lint ;;
           device)
             driver=tests/homesafe_device.py
-            set -- --apksim-image ghcr.io/aglose/apksim:0.104.0 --verify-app-apk
+            set -- "$GITHUB_WORKSPACE" --apksim-image ghcr.io/aglose/apksim:0.104.0 --verify-app-apk
             ;;
-          release-import) set -- --variant release --import-only ;;
+          release-import) set -- "$GITHUB_WORKSPACE" --variant release --import-only ;;
+          release-diagnose)
+            driver=tests/homesafe_release.py
+            set -- diagnose-source "$GITHUB_WORKSPACE" --json
+            ;;
           *) echo 'Unknown Android gate'; exit 1 ;;
         esac
         if [[ "$(git -C "$GITHUB_WORKSPACE" rev-parse --verify HEAD 2>/dev/null)" != "$GITHUB_SHA" ]]; then
@@ -58,4 +62,4 @@ runs:
         trap 'rm -rf -- "$scratch"' EXIT
         export HOME="$scratch/home" TMPDIR="$scratch/tmp"
         mkdir -m 700 "$HOME" "$TMPDIR"
-        python3 -B "$driver" "$GITHUB_WORKSPACE" "$@"
+        python3 -B "$driver" "$@"
