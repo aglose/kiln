@@ -11,7 +11,7 @@ from lint_compare import fixture as feature_fixture
 
 def run(*args, success=True, offline=True):
     flags = ["--offline"] if offline else []
-    result = subprocess.run(["kiln", *args, *flags, "--json", "--once"], cwd=root,
+    result = subprocess.run(["tandoor", *args, *flags, "--json", "--once"], cwd=root,
                             stdout=subprocess.PIPE, text=True)
     report = json.loads(result.stdout)
     assert (result.returncode == 0) == report["ok"] == success, report
@@ -21,12 +21,12 @@ def run(*args, success=True, offline=True):
 with TemporaryDirectory() as directory:
     root = Path(directory) / "app & library"
     shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,
-                    ignore=shutil.ignore_patterns(".kiln"))
+                    ignore=shutil.ignore_patterns(".tandoor"))
     # The test adds dependencies offline. A locked build downloads artifacts
     # but doesn't populate the resolution metadata for both variants.
-    subprocess.run(["kiln", "lock", "--once"], cwd=root, check=True)
+    subprocess.run(["tandoor", "lock", "--once"], cwd=root, check=True)
     app = root / "app"
-    build = app / "kiln.xdl"
+    build = app / "tandoor.xdl"
     build.write_text(build.read_text().replace("androidApplication {", """androidApplication {
   buildConfig [EXAMPLE: true]
   lint { checkReleaseBuilds true, xmlReport true, sarifReport true }"""))
@@ -37,13 +37,13 @@ with TemporaryDirectory() as directory:
         android:layout_width="wrap_content" android:layout_height="wrap_content"
         android:text="Only in release" />""")
     for source_set, name in [("test", "Unit"), ("androidTestDebug", "Device"), ("androidTestRelease", "Release")]:
-        file = app / f"src/{source_set}/java/kiln/example/{name}.java"
+        file = app / f"src/{source_set}/java/tandoor/example/{name}.java"
         file.parent.mkdir(parents=True)
-        file.write_text(f"package kiln.example; class {name} {{}}")
+        file.write_text(f"package tandoor.example; class {name} {{}}")
     # The first run may need the host's pinned AAPT2 even after locking.
     debug = run("lint", "--locked", offline=False)
     assert "MissingVersion" not in debug["reports"][0]["text"], debug
-    descriptor = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    descriptor = ET.parse(root / ".tandoor/debug/app/lint/project.xml")
     sources = descriptor.findall("module/src")
     assert {Path(s.get("file")).name for s in sources if s.get("test") == "true"} == {"Unit.java", "Device.java"}
     assert any(s.get("generated") == "true" and s.get("file").endswith("BuildConfig.java") for s in sources)
@@ -69,12 +69,12 @@ with TemporaryDirectory() as directory:
                      .replace("xmlReport true", 'baseline "dependencies.xml", checkDependencies true, ignoreTestSources true, xmlReport true'))
     ignored = run("lint")
     assert "MissingClass" not in ignored["reports"][0]["text"], ignored
-    descriptor = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    descriptor = ET.parse(root / ".tandoor/debug/app/lint/project.xml")
     assert not descriptor.findall("module/src[@test='true']")
-    merged = root / ".kiln/debug/app/AndroidManifest.xml"
-    assert ET.parse(merged).getroot().get("package") == "kiln.example.debug"
+    merged = root / ".tandoor/debug/app/AndroidManifest.xml"
+    assert ET.parse(merged).getroot().get("package") == "tandoor.example.debug"
     view = descriptor.find("module/merged-manifest").get("file")
-    assert ET.parse(view).getroot().get("package") == "kiln.example"
+    assert ET.parse(view).getroot().get("package") == "tandoor.example"
     assert baseline.read_bytes() == original_baseline
     reports = {r["module"]: r for r in ignored["reports"]}
     assert set(reports) == {":app", ":greeting"}, reports
@@ -94,7 +94,7 @@ with TemporaryDirectory() as directory:
     assert any(i.get("id") == "HardcodedText" for i in ET.parse(xml).findall("issue")), report
     assert json.loads(sarif.read_text())["runs"], report
     assert "HardcodedText" in str(run("build", "--variant", "release", success=False))
-    assert not list((root / ".kiln/release/app").glob("*.apk"))
+    assert not list((root / ".tandoor/release/app").glob("*.apk"))
     build.write_text(build.read_text().replace("xmlReport true", 'disable ["HardcodedText"], xmlReport true'))
     run("lint", "--variant", "release", "--vital")
     build.write_text(build.read_text().replace("xmlReport true", 'baseline "missing.xml", xmlReport true'))
@@ -115,8 +115,8 @@ public class Api {{
         classes = Path(directory) / kind
         subprocess.run(["javac", "-d", classes, annotation, api], check=True)
         subprocess.run(["jar", "cf", app / f"{kind}.jar", "-C", classes, "."], check=True)
-        (app / f"src/{source_set}/java/kiln/example/{name}.java").write_text(
-            f"package kiln.example; class {name} {{ void inspect() {{ sample.Api.{kind}(); }} }}")
+        (app / f"src/{source_set}/java/tandoor/example/{name}.java").write_text(
+            f"package tandoor.example; class {name} {{ void inspect() {{ sample.Api.{kind}(); }} }}")
     build.write_text(config.replace("androidApplication {", """androidApplication {
   testDependencies {
     unit { implementation [{ files ["unit.jar"] }] }
@@ -127,7 +127,7 @@ public class Api {{
     assert "reports" in result, result
     reports = {r["module"]: r for r in result["reports"]}
     assert reports[":app"]["ok"], reports
-    main = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    main = ET.parse(root / ".tandoor/debug/app/lint/project.xml")
     assert not any(s.get("test") for s in main.findall("module/src"))
     for scope, name in [("test", "Unit"), ("androidTest", "Device")]:
         r = reports[f":app@{scope}"]
@@ -147,16 +147,16 @@ def write(path, text):
 # are neither dropped nor misattributed.
 with TemporaryDirectory() as directory:
     root = Path(directory) / "mixed"
-    write(root / "kiln.xdl", """project {
+    write(root / "tandoor.xdl", """project {
   name "mixed-lint"
   defaultVariant "debug"
   tools { kotlin "2.3.0", androidBuildTools "36.0.0" }
   defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
 }
 """)
-    write(root / "app/kiln.xdl", """androidApplication {
-  namespace "kiln.mixed.app"
-  applicationId "kiln.mixed.app"
+    write(root / "app/tandoor.xdl", """androidApplication {
+  namespace "tandoor.mixed.app"
+  applicationId "tandoor.mixed.app"
   targetSdk 36
   versionCode 1
   versionName "1"
@@ -165,30 +165,30 @@ with TemporaryDirectory() as directory:
 }
 """)
     # :compat leaves xmlReport at default (false); it must still share :app's combined XML report.
-    write(root / "compat/kiln.xdl", """androidLibrary {
-  namespace "kiln.mixed.compat"
+    write(root / "compat/tandoor.xdl", """androidLibrary {
+  namespace "tandoor.mixed.compat"
 }
 """)
-    write(root / "baselined/kiln.xdl", """androidLibrary {
-  namespace "kiln.mixed.baselined"
+    write(root / "baselined/tandoor.xdl", """androidLibrary {
+  namespace "tandoor.mixed.baselined"
   lint { baseline "baseline.xml", xmlReport true }
 }
 """)
-    write(root / "strict/kiln.xdl", """androidLibrary {
-  namespace "kiln.mixed.strict"
+    write(root / "strict/tandoor.xdl", """androidLibrary {
+  namespace "tandoor.mixed.strict"
   lint { warningsAsErrors true, xmlReport true }
 }
 """)
-    write(root / "custom/kiln.xdl", """androidLibrary {
-  namespace "kiln.mixed.custom"
+    write(root / "custom/tandoor.xdl", """androidLibrary {
+  namespace "tandoor.mixed.custom"
   lint { disable ["UnusedResources"], xmlReport true }
 }
 """)
-    write(root / "rules/kiln.xdl", """jvmLibrary {}
+    write(root / "rules/tandoor.xdl", """jvmLibrary {}
 """)
     write(root / "rules/src/main/resources/META-INF/services/com.android.tools.lint.client.api.IssueRegistry", "\n")
-    write(root / "rulemod/kiln.xdl", """androidLibrary {
-  namespace "kiln.mixed.rulemod"
+    write(root / "rulemod/tandoor.xdl", """androidLibrary {
+  namespace "tandoor.mixed.rulemod"
   lint { checks [:projects.rules] }
 }
 """)
@@ -205,8 +205,8 @@ with TemporaryDirectory() as directory:
     write(root / "compat/src/main/res/layout/compat_title.xml", """<TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Compat" />
 """)
-    write(root / "app/src/main/java/kiln/mixed/app/UseCompat.java", """package kiln.mixed.app;
-public class UseCompat { int layout() { return kiln.mixed.compat.R.layout.consumed; } }
+    write(root / "app/src/main/java/tandoor/mixed/app/UseCompat.java", """package tandoor.mixed.app;
+public class UseCompat { int layout() { return tandoor.mixed.compat.R.layout.consumed; } }
 """)
     # :baselined baselines its own HardcodedText (same relative path as :strict and :custom),
     # while leaving a CheckResult unbaselined.
@@ -221,7 +221,7 @@ public class UseCompat { int layout() { return kiln.mixed.compat.R.layout.consum
 """)
     write(root / "baselined/src/main/java/androidx/annotation/CheckResult.java",
           "package androidx.annotation; public @interface CheckResult {}")
-    write(root / "baselined/src/main/java/kiln/mixed/baselined/Api.java", """package kiln.mixed.baselined;
+    write(root / "baselined/src/main/java/tandoor/mixed/baselined/Api.java", """package tandoor.mixed.baselined;
 public class Api {
     @androidx.annotation.CheckResult public static int compute() { return 1; }
     public static void ignored() { compute(); }
@@ -236,7 +236,7 @@ public class Api {
     android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Custom" />
 """)
     # Leave a stale per-module report in :compat to verify combined mode cleans it up.
-    stale = root / ".kiln/debug/compat/lint/results.xml"
+    stale = root / ".tandoor/debug/compat/lint/results.xml"
     write(stale, "<issues/>")
 
     mixed = run("lint", success=False, offline=False)
@@ -247,7 +247,7 @@ public class Api {
     # and reports compat_title.xml HardcodedText + UnusedResources.
     assert reports[":app"]["ok"], reports[":app"]
     assert not stale.exists(), "stale isolated :compat report was not removed"
-    app_model = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    app_model = ET.parse(root / ".tandoor/debug/app/lint/project.xml")
     assert {m.get("name") for m in app_model.findall("module")} == {":app", ":compat"}
     assert app_model.find("module[@name=':app']/dep[@module=':compat']") is not None
     app_issues = [(i.get("id"), Path(i.find("location").get("file")).name)
@@ -278,7 +278,7 @@ public class Api {
 
     # :rulemod ran separately so its lint-checks.jar does not leak into :app's combined descriptor.
     assert reports[":rulemod"]["ok"], reports[":rulemod"]
-    rulemod_model = ET.parse(root / ".kiln/debug/rulemod/lint/project.xml")
+    rulemod_model = ET.parse(root / ".tandoor/debug/rulemod/lint/project.xml")
     assert any(c.get("file", "").endswith("rules/lint-checks.jar") for c in rulemod_model.findall("module/lint-checks"))
     assert not app_model.findall("module/lint-checks")
     rulemod_issues = [i.get("id") for i in ET.parse(reports[":rulemod"]["files"][0]).findall("issue")]
@@ -299,11 +299,11 @@ public class Api {
 with TemporaryDirectory() as directory:
     root = Path(directory).resolve()
     feature_fixture(root)
-    app = root / "app/kiln.xdl"
+    app = root / "app/tandoor.xdl"
     app.write_text(app.read_text().replace("checkDependencies true, ", ""))
     report, = run("lint", offline=False)["reports"]
     assert report["module"] == ":app", report
-    model = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+    model = ET.parse(root / ".tandoor/debug/app/lint/project.xml")
     assert [m.get("name") for m in model.findall("module")] == [":app", ":maps"]
     assert model.find("module[@name=':app']/dep[@module=':maps']") is not None
     assert not model.findall("module[@name=':maps']/dep")
@@ -319,14 +319,14 @@ with TemporaryDirectory() as directory:
     assert ("UnusedResources", "strings.xml") not in before, before
 
     # Removing the only use must restore the warning without a clean build.
-    source = root / "maps/src/main/java/kiln/parity/maps/MapView.java"
-    source.write_text(source.read_text().replace("kiln.parity.app.R.layout.map_frame", "0"))
+    source = root / "maps/src/main/java/tandoor/parity/maps/MapView.java"
+    source.write_text(source.read_text().replace("tandoor.parity.app.R.layout.map_frame", "0"))
     edited, = run("lint")["reports"]
     assert issues(edited) == before | {("UnusedResources", "map_frame.xml")}, edited
 
     # A feature with a different lint policy gets its own report, including
     # its genuinely unused layout. Its disabled checks must not affect the app.
-    feature = root / "maps/kiln.xdl"
+    feature = root / "maps/tandoor.xdl"
     original = feature.read_text()
     feature.write_text(original.replace("dynamicFeature {", """dynamicFeature {
   lint { disable ["HardcodedText"], xmlReport true, warningsAsErrors true }"""))

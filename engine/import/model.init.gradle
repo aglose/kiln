@@ -1,5 +1,5 @@
-// Writes what each module ends up with, after all plugins and scripts have run, as JSON. Runs inside the project's own Gradle, once, for `kiln import`.
-// KILN_MODEL: file to write. KILN_VARIANT: for example demoDebug; without it the first debuggable one.
+// Writes what each module ends up with, after all plugins and scripts have run, as JSON. Runs inside the project's own Gradle, once, for `tandoor import`.
+// TANDOOR_MODEL: file to write. TANDOOR_VARIANT: for example demoDebug; without it the first debuggable one.
 import groovy.json.JsonOutput
 import org.gradle.api.artifacts.component.*
 import org.gradle.api.artifacts.result.*
@@ -17,7 +17,7 @@ def substitutions = new java.util.concurrent.ConcurrentHashMap()
 def resolvedAt = new java.util.concurrent.ConcurrentHashMap()
 
 // The variant of the application, and from it that of each module: the same build type and flavors where the module has them.
-def V = System.getenv("KILN_VARIANT"); def flavorsOf = [:]; def typeOf = null
+def V = System.getenv("TANDOOR_VARIANT"); def flavorsOf = [:]; def typeOf = null
 def dimsOf = { a -> attempt { a.flavorDimensionList } ?: a.productFlavors*.dimension.unique() }; def joined = { l -> l.withIndex().collect { n, i -> i ? cap(n) : n }.join("") }
 def choose = {
   def apps = gradle.rootProject.allprojects.findAll { it.plugins.hasPlugin("com.android.application") }.sort { it.path != ":app" }
@@ -145,12 +145,12 @@ def declared = { p ->
   // The version `_` stands for one that a plugin gives while Gradle resolves, such as refreshVersions. Only resolving tells which.
   def given = [:]; def open = p.configurations.findAll { it.canBeDeclared }.collectMany { it.dependencies }.findAll { it instanceof org.gradle.api.artifacts.ExternalModuleDependency && it.version == "_" }.unique { "$it.group:$it.name" as String }
   if (open) attempt {
-    def c = p.configurations.create("kilnVersions"); c.canBeConsumed = false; c.transitive = false; c.dependencies.addAll(open*.copy())
+    def c = p.configurations.create("tandoorVersions"); c.canBeConsumed = false; c.transitive = false; c.dependencies.addAll(open*.copy())
     def at = { n, x -> c.attributes.attribute(org.gradle.api.attributes.Attribute.of(n, String), x) }; at("org.jetbrains.kotlin.platform.type", "androidJvm")
     c.attributes.attribute(org.gradle.api.attributes.Usage.USAGE_ATTRIBUTE, p.objects.named(org.gradle.api.attributes.Usage, "java-runtime"))
     c.incoming.resolutionResult.root.dependencies.each { d -> def q = d.requested, s = d instanceof ResolvedDependencyResult ? d.selected.moduleVersion : d.attempted; if (q instanceof ModuleComponentSelector && s.version != "_") given["$q.group:$q.module" as String] = s.version }
   }
-  p.configurations.findAll { it.canBeDeclared && !it.name.startsWith("_") && it.name != "kilnVersions" }.each { c ->
+  p.configurations.findAll { it.canBeDeclared && !it.name.startsWith("_") && it.name != "tandoorVersions" }.each { c ->
     def l = c.dependencies.collect { d ->
       if (d instanceof org.gradle.api.artifacts.ProjectDependency) return [module: p.project(d.path).buildTreePath, testFixtures: isFixturesDep(d) ?: null, transitive: d.transitive, exclude: attempt { d.excludeRules.collect { r -> "${r.group}:${r.module}" as String } } ?: null].findAll { it.value != null }
       if (d instanceof org.gradle.api.artifacts.FileCollectionDependency) return [files: attempt { d.files.files*.path }]
@@ -260,7 +260,7 @@ def inspectAssetCopy = { t ->
       if (fp.startsWith(buildDir)) return null
       if (fp.startsWith(rootPath)) {
         def parts = rootPath.relativize(fp).collect { it.toString() }
-        if (parts.any { it == "build" || it == ".kiln" }) return null
+        if (parts.any { it == "build" || it == ".tandoor" }) return null
       }
       files << fp.toString()
     }
@@ -451,7 +451,7 @@ def tasksOf = { p, v ->
   }
   out
 }
-// What Gradle ends up with for the wanted variant, after the default, the flavors and the build type were put together. `kiln import` compares it with the build files.
+// What Gradle ends up with for the wanted variant, after the default, the flavors and the build type were put together. `tandoor import` compares it with the build files.
 def effective = { p, a, app, testMod, feature, hasAndroidTest, v, holders, resourcesOf ->
   def apk = app || testMod
   def dims = attempt { a.flavorDimensionList } ?: a.productFlavors*.dimension.unique(); def combos = [[]]
@@ -526,7 +526,7 @@ def kotlinStrings = { p ->
 
 // Follow only a direct, quoted String mapping of a no-argument Kotlin
 // ValueSource. A field name or a value that happens to match HEAD is not
-// evidence of its origin. Kiln compares the result with the task separately.
+// evidence of its origin. Tandoor compares the result with the task separately.
 def gitFields = { p, constants ->
   if (p.buildFile.name != "build.gradle.kts" || !constants) return
   def plugins = new File(p.rootDir, "plugins")
@@ -677,7 +677,7 @@ def kaptModel = { p, m, v, tests ->
       def t = p.tasks.getByName(name)
       if (t.kaptClasspath.files.toList() != p.configurations.getByName(cfg).files.toList()) unsupported << "processor path"
       // On the JVM, older defaults also discover processors on the compile
-      // path. Kiln executes only those on the locked processor path.
+      // path. Tandoor executes only those on the locked processor path.
       if (t.includeCompileClasspath) {
         def service = "META-INF/services/javax.annotation.processing.Processor"
         def found = t.classpath.files.any { f ->
@@ -861,7 +861,7 @@ def sqlDelight = { p, m ->
    classpath: t.classpath.files.collect(digest)]
 }
 
-// ktlint and detekt as their own plugins set them up, as far as Kiln has words for it. Everything else goes to `odd`: then Kiln
+// ktlint and detekt as their own plugins set them up, as far as Tandoor has words for it. Everything else goes to `odd`: then Tandoor
 // does not say that it does the same. The files are what Gradle's tasks read, so that the comparison need not trust the patterns.
 def staticTools = { p ->
   def out = [:]
@@ -1330,7 +1330,7 @@ def describe = { p ->
   def tools = staticTools(p); if (tools != null) m.staticTools = tools
   if (p.plugins.hasPlugin("com.android.asset-pack")) {
     def pack = p.extensions.findByName("assetPack")
-    // Android's plugin takes the files as they lie in src/main/assets. A task that makes them is work that Kiln does not know.
+    // Android's plugin takes the files as they lie in src/main/assets. A task that makes them is work that Tandoor does not know.
     // Its own task writes the manifest, from nothing but the name and the delivery type.
     def makers = attempt { p.configurations.findAll { it.canBeConsumed }.collectMany { it.artifacts.buildDependencies.getDependencies(null).toList() }.unique().findAll { t ->
       !(t.class.name.replace("_Decorated", "") == "com.android.build.gradle.internal.tasks.AssetPackManifestGenerationTask" && t.enabled && t.actions.size() == 1 && t.taskDependencies.getDependencies(t).empty)
@@ -1848,7 +1848,7 @@ def describe = { p ->
 
 // One task in each module: Gradle lets only a module's own task ask for its libraries.
 if (gradle.parent == null) {
-  def out = new File(System.getenv("KILN_MODEL")); def parts = new File(out.path + ".d"); parts.deleteDir(); parts.mkdirs()
+  def out = new File(System.getenv("TANDOOR_MODEL")); def parts = new File(out.path + ".d"); parts.deleteDir(); parts.mkdirs()
   // Gradle leaves a module out of a class path when its JAR was never built, and then its place is not to be seen. So an empty one stands in for it.
   def standIns = [].asSynchronized()
   def standIn = { p ->
@@ -1871,7 +1871,7 @@ if (gradle.parent == null) {
   def projectsByPath = new java.util.concurrent.ConcurrentHashMap()
   // The init script also runs in each included build. Register its tasks
   // against the same variant and model, but schedule only selected projects.
-  gradle.ext.kilnRegister = { p ->
+  gradle.ext.tandoorRegister = { p ->
     projectsByPath[p.buildTreePath] = p
     ["com.android.application", "com.android.library", "com.android.test", "com.android.dynamic-feature"].each { id ->
       p.pluginManager.withPlugin(id) {
@@ -1882,7 +1882,7 @@ if (gradle.parent == null) {
         }
       }
     }
-    p.tasks.register("kilnModel") { t ->
+    p.tasks.register("tandoorModel") { t ->
       // Inspect wiring while scheduling. Only other model tasks may run.
       t.dependsOn {
         def a = p.extensions.findByName("android")
@@ -1906,9 +1906,9 @@ if (gradle.parent == null) {
               if (c?.canBeResolved) c.incoming.resolutionResult.allComponents { component ->
                 def id = component.id
                 if (!(id instanceof ProjectComponentIdentifier) || id.build.buildPath == ":" || id.buildTreePath == p.buildTreePath) return
-                def task = (id.projectPath == ":" ? "" : id.projectPath) + ":kilnModel"
+                def task = (id.projectPath == ":" ? "" : id.projectPath) + ":tandoorModel"
                 selected[id.buildTreePath] = id.build.buildPath == p.rootProject.buildTreePath ?
-                  p.project(id.projectPath).tasks.named("kilnModel") : gradle.includedBuild(id.build.buildPath.substring(1)).task(task)
+                  p.project(id.projectPath).tasks.named("tandoorModel") : gradle.includedBuild(id.build.buildPath.substring(1)).task(task)
               }
             }
             return selected.values()
@@ -1919,7 +1919,7 @@ if (gradle.parent == null) {
       t.doLast { new File(parts, p.buildTreePath.bytes.encodeHex().toString() + ".json").text = JsonOutput.toJson(describe(p)) }
     }
   }
-  gradle.beforeProject { p -> gradle.ext.kilnRegister.call(p) }
+  gradle.beforeProject { p -> gradle.ext.tandoorRegister.call(p) }
   gradle.buildFinished { r ->
     standIns.each { f -> f.isDirectory() ? (f.list()?.length == 0 ? f.delete() : null) : f.delete() }
     if (r.failure) return
@@ -2237,6 +2237,6 @@ if (gradle.parent == null) {
     }
     out.text = JsonOutput.prettyPrint(JsonOutput.toJson([root: gradle.rootProject.rootDir.path, userHome: System.getProperty("user.home"), name: gradle.rootProject.name, gradle: gradle.gradleVersion, plugins: gradle.rootProject.plugins.collect { it.class.name }.unique(), rootTools: rootTools, elementConventions: rootConventions, inactiveTools: inactiveTools(root), includedDirs: includedDirs.toList(), staticTools: described.find { it.path == ":" }?.staticTools, variant: V, repositories: all, unverifiedIvy: unsupported.toList(), unverifiedFilters: unverifiedFilters.toList(), rules: ruled, modules: mods])); parts.deleteDir()
   }
-} else if (gradle.parent.ext.has("kilnRegister")) {
-  gradle.beforeProject { p -> gradle.parent.ext.kilnRegister.call(p) }
+} else if (gradle.parent.ext.has("tandoorRegister")) {
+  gradle.beforeProject { p -> gradle.parent.ext.tandoorRegister.call(p) }
 }

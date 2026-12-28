@@ -1,8 +1,8 @@
 """End-to-end verification of dynamic features and asset packs in app bundles, and of their import from Gradle.
 
-Needs `kiln` on PATH, ANDROID_HOME, a JDK 21 and bundletool's class path (looked up in Gradle's cache, or --bundletool JAR...).
-    python3 features_assetpacks.py                  what Kiln builds: contents, edits, clean builds, APKs, refusals
-    python3 features_assetpacks.py --gradle PATH    in addition `kiln import`, and a comparison with the bundles of this Gradle
+Needs `tandoor` on PATH, ANDROID_HOME, a JDK 21 and bundletool's class path (looked up in Gradle's cache, or --bundletool JAR...).
+    python3 features_assetpacks.py                  what Tandoor builds: contents, edits, clean builds, APKs, refusals
+    python3 features_assetpacks.py --gradle PATH    in addition `tandoor import`, and a comparison with the bundles of this Gradle
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -17,7 +17,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 ANDROID = "http://schemas.android.com/apk/res/android"
 DIST = "http://schemas.android.com/apk/distribution"
@@ -108,14 +108,14 @@ class Only { fun text(c: android.content.Context): String = c.getString(R.string
     "levels/src/main/assets/levels/.hidden": "hidden\n",
 }
 
-KILN = {
-    "kiln.xdl": f"""project {{
+TANDOOR = {
+    "tandoor.xdl": f"""project {{
   name "split-example"
   tools {{ kotlin "{KOTLIN}" }}
   defaults [Module {{ java 17 }}, Android {{ compileSdk 36, minSdk 24 }}]
 }}
 """,
-    "app/kiln.xdl": """androidApplication {
+    "app/tandoor.xdl": """androidApplication {
   applicationId "org.example.split"
   versionCode 3
   versionName "1.3"
@@ -127,7 +127,7 @@ KILN = {
   dependencies { implementation [:projects.shared] }
 }
 """,
-    "extras/kiln.xdl": """dynamicFeature {
+    "extras/tandoor.xdl": """dynamicFeature {
   namespace "org.example.extras"
   buildConfig [:]
   buildTypes [release: { keepRules ["extras.pro"] }]
@@ -135,19 +135,19 @@ KILN = {
   testDependencies { unit { implementation ["junit:junit:4.13.2"] } }
 }
 """,
-    "maps/kiln.xdl": """dynamicFeature {
+    "maps/tandoor.xdl": """dynamicFeature {
   namespace "org.example.maps"
   dependencies { implementation [:projects.app] }
 }
 """,
-    "shared/kiln.xdl": 'androidLibrary { namespace "org.example.shared" }\n',
-    "only/kiln.xdl": """androidLibrary {
+    "shared/tandoor.xdl": 'androidLibrary { namespace "org.example.shared" }\n',
+    "only/tandoor.xdl": """androidLibrary {
   namespace "org.example.only"
   dependencies { api [:projects.shared] }
 }
 """,
-    "startpack/kiln.xdl": 'assetPack {\n  packName "startpack"\n  deliveryType "install-time"\n}\n',
-    "levels/kiln.xdl": 'assetPack {\n  packName "levels"\n  deliveryType "on-demand"\n}\n',
+    "startpack/tandoor.xdl": 'assetPack {\n  packName "startpack"\n  deliveryType "install-time"\n}\n',
+    "levels/tandoor.xdl": 'assetPack {\n  packName "levels"\n  deliveryType "on-demand"\n}\n',
 }
 
 
@@ -202,8 +202,8 @@ def write(root, files):
         path.write_text(text, encoding="utf-8")
 
 
-def kiln(root, *args, env=None, ok=True):
-    result = subprocess.run(["kiln", *args, "--once", "--json"], cwd=root, text=True,
+def tandoor(root, *args, env=None, ok=True):
+    result = subprocess.run(["tandoor", *args, "--once", "--json"], cwd=root, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
     assert result.stdout, result.stderr
     report = json.loads(result.stdout)
@@ -359,18 +359,18 @@ class Project:
 
     def __init__(self, directory, variants):
         self.directory, self.root, self.cleaned = Path(directory), Path(directory) / "split", 0
-        write(self.root, {**SOURCES, **KILN})
+        write(self.root, {**SOURCES, **TANDOOR})
         for variant in variants:
-            subprocess.run(["kiln", "lock", "--variant", variant], cwd=self.root, check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["tandoor", "lock", "--variant", variant], cwd=self.root, check=True, stdout=subprocess.DEVNULL)
 
     def build(self, *args, ok=True, env=None):
-        return kiln(self.root, "build", "--locked", "--offline", *args, ok=ok, env=env)
+        return tandoor(self.root, "build", "--locked", "--offline", *args, ok=ok, env=env)
 
     def same_as_clean(self, bundle, *args):
         """What an edit gives must be what a build from nothing gives."""
         self.cleaned += 1
         out = self.directory / f"clean-{self.cleaned}"
-        clean = self.build("--bundle", *args, env=dict(os.environ, KILN_OUT=str(out)))
+        clean = self.build("--bundle", *args, env=dict(os.environ, TANDOOR_OUT=str(out)))
         file = self.root / clean["bundle"]
         assert file.resolve().is_relative_to(out.resolve()), file
         assert digest(file) == digest(bundle), f"the clean build differs: {bundle} {file}"
@@ -437,7 +437,7 @@ def check_rules():
     with TemporaryDirectory() as directory:
         project = Project(directory, ["debug", "release"])
         root, build, same_as_clean = project.root, project.build, project.same_as_clean
-        tests = kiln(root, "test", ":extras", "--offline")
+        tests = tandoor(root, "test", ":extras", "--offline")
         assert tests["passed"] == 1 and not tests["failures"], tests
 
         # The delivery type and the order of the features come from the build files.
@@ -446,48 +446,48 @@ def check_rules():
             write(root, {name: old[name].replace(*change) if isinstance(change, tuple) else change for name, change in files.items()})
             assert all((root / name).read_text(encoding="utf-8") != old[name] for name in files), files
             try:
-                return kiln(root, "build", "--offline", *args, ok=ok)
+                return tandoor(root, "build", "--offline", *args, ok=ok)
             finally:
                 write(root, old)
-        report = with_files({"levels/kiln.xdl": ("on-demand", "fast-follow")}, "--bundle")
+        report = with_files({"levels/tandoor.xdl": ("on-demand", "fast-follow")}, "--bundle")
         with ZipFile(root / report["bundle"]) as z:
             assert [d[0] for d in below(element(z.read("levels/manifest/AndroidManifest.xml")), "module", "delivery")[0][2]] == ["fast-follow"]
-        report = with_files({"app/kiln.xdl": (":projects.extras, :projects.maps", ":projects.maps, :projects.extras")}, "--bundle")
+        report = with_files({"app/tandoor.xdl": (":projects.extras, :projects.maps", ":projects.maps, :projects.extras")}, "--bundle")
         with ZipFile(root / report["bundle"]) as z:
             assert package_ids(z.read("maps/resources.pb")) == {"org.example.split.maps": 0x7e}
-        report = with_files({"kiln.xdl": ("minSdk 24", "minSdk 26")}, "--bundle")
+        report = with_files({"tandoor.xdl": ("minSdk 24", "minSdk 26")}, "--bundle")
         with ZipFile(root / report["bundle"]) as z:
             assert package_ids(z.read("extras/resources.pb")) == {"org.example.split.extras": 0x80}
             assert package_ids(z.read("maps/resources.pb")) == {"org.example.split.maps": 0x81}
 
         # An APK cannot have dynamic features. It has the packs that come with the app.
         said = json.dumps(build(ok=False))
-        assert ":extras, :maps" in said and "kiln build --bundle" in said, said
+        assert ":extras, :maps" in said and "tandoor build --bundle" in said, said
         no_features = ("  dynamicFeatures [:projects.extras, :projects.maps]\n", "")
-        unused = {name: (root / name).read_text(encoding="utf-8") for name in ("extras/kiln.xdl", "maps/kiln.xdl")}
+        unused = {name: (root / name).read_text(encoding="utf-8") for name in ("extras/tandoor.xdl", "maps/tandoor.xdl")}
         for name in unused:
             (root / name).unlink()
-        report = with_files({"app/kiln.xdl": no_features})
+        report = with_files({"app/tandoor.xdl": no_features})
         with ZipFile(root / report["apk"]) as z:
             assert z.read("assets/start/a.txt") == b"start\n" and "assets/levels/one.txt" not in z.namelist()
         assert any(":levels (on-demand)" in w["message"] for w in report["warnings"]), report["warnings"]
         write(root, {"startpack/src/main/assets/base.txt": "twice\n"})
-        said = json.dumps(with_files({"app/kiln.xdl": no_features}, ok=False))
+        said = json.dumps(with_files({"app/tandoor.xdl": no_features}, ok=False))
         assert "assets/base.txt is in :app and in :startpack" in said, said
         (root / "startpack/src/main/assets/base.txt").unlink()
         write(root, unused)
 
         # What does not work together is said before anything is built.
         for change, words in (
-            ({"app/kiln.xdl": ("minify true", "minify true, shrinkResources true")}, "shrinkResources does not work together with dynamic features"),
-            ({"extras/kiln.xdl": ('keepRules ["extras.pro"]', 'keepRules ["extras.pro"], minify true')}, "minify"),
-            ({"maps/kiln.xdl": ("[:projects.app]", "[:projects.app, :projects.only]")}, "both bring :only"),
-            ({"maps/kiln.xdl": ("[:projects.app]", "[:projects.app, :projects.extras]")}, "does not support one that depends on another"),
-            ({"levels/kiln.xdl": ('"levels"', '"maps"')}, "would both be 'maps' in the bundle"),
+            ({"app/tandoor.xdl": ("minify true", "minify true, shrinkResources true")}, "shrinkResources does not work together with dynamic features"),
+            ({"extras/tandoor.xdl": ('keepRules ["extras.pro"]', 'keepRules ["extras.pro"], minify true')}, "minify"),
+            ({"maps/tandoor.xdl": ("[:projects.app]", "[:projects.app, :projects.only]")}, "both bring :only"),
+            ({"maps/tandoor.xdl": ("[:projects.app]", "[:projects.app, :projects.extras]")}, "does not support one that depends on another"),
+            ({"levels/tandoor.xdl": ('"levels"', '"maps"')}, "would both be 'maps' in the bundle"),
         ):
             said = json.dumps(with_files(change, "--bundle", "--variant", "release", ok=False))
             assert words in said, (words, said)
-        bundle = root / kiln(root, "build", "--offline", "--bundle")["bundle"]
+        bundle = root / tandoor(root, "build", "--offline", "--bundle")["bundle"]
         same_as_clean(bundle)
     print("Engine checks of the rest passed (unit tests, delivery, resource numbers, APKs, refusals)")
 
@@ -500,7 +500,7 @@ def check_engine(jars):
 
 
 def check_gradle(gradle):
-    """`kiln import` must have nothing to say, and both must build the same bundle."""
+    """`tandoor import` must have nothing to say, and both must build the same bundle."""
     with TemporaryDirectory() as directory:
         root = Path(directory) / "split"
         write(root, {**SOURCES, **gradle_files()})
@@ -508,16 +508,16 @@ def check_gradle(gradle):
         result = subprocess.run([gradle, "-q", "bundleDebug", "bundleRelease"], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         assert result.returncode == 0, result.stdout
         for variant in ("debug", "release"):
-            result = subprocess.run(["kiln", "import", "--variant", variant], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            result = subprocess.run(["tandoor", "import", "--variant", variant], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert result.returncode == 0, result.stdout
-            assert "Kiln takes the same as Gradle" in result.stdout and "Worth a look" not in result.stdout, result.stdout
-            app = (root / "app/kiln.xdl").read_text(encoding="utf-8")
+            assert "Tandoor takes the same as Gradle" in result.stdout and "Worth a look" not in result.stdout, result.stdout
+            app = (root / "app/tandoor.xdl").read_text(encoding="utf-8")
             assert "dynamicFeatures [:projects.extras, :projects.maps]" in app and "assetPacks [:projects.startpack, :projects.levels]" in app, app
-            assert (root / "extras/kiln.xdl").read_text(encoding="utf-8").startswith("dynamicFeature {")
-            assert (root / "levels/kiln.xdl").read_text(encoding="utf-8") == KILN["levels/kiln.xdl"]
-            ours = kiln(root, "build", "--bundle", "--variant", variant, "--locked", "--offline", env=dict(env, KILN_STRICT_IMPORT="1"))["bundle"]
+            assert (root / "extras/tandoor.xdl").read_text(encoding="utf-8").startswith("dynamicFeature {")
+            assert (root / "levels/tandoor.xdl").read_text(encoding="utf-8") == TANDOOR["levels/tandoor.xdl"]
+            ours = tandoor(root, "build", "--bundle", "--variant", variant, "--locked", "--offline", env=dict(env, TANDOOR_STRICT_IMPORT="1"))["bundle"]
             with ZipFile(root / ours) as a, ZipFile(root / f"app/build/outputs/bundle/{variant}/app-{variant}.aab") as b:
-                # Debug builds put the classes into other dex files, and only Kiln lists the libraries of one.
+                # Debug builds put the classes into other dex files, and only Tandoor lists the libraries of one.
                 skip = ("META-INF/", "BUNDLE-METADATA/") if variant == "release" else ("META-INF/", "BUNDLE-METADATA/", "base/dex/", "extras/dex/", "maps/dex/")
                 names = [{n for n in z.namelist() if not n.startswith(skip)} for z in (a, b)]
                 assert names[0] == names[1], names[0] ^ names[1]
@@ -533,12 +533,12 @@ def check_gradle(gradle):
                         assert plain(a) == plain(b), (module, plain(a) ^ plain(b))
         # Build files that say something else are not taken for Gradle's.
         for name, old, new, words in (
-            ("app/kiln.xdl", ":projects.extras, :projects.maps", ":projects.maps, :projects.extras", "dynamicFeatures"),
-            ("levels/kiln.xdl", "on-demand", "fast-follow", "deliveryType"),
+            ("app/tandoor.xdl", ":projects.extras, :projects.maps", ":projects.maps, :projects.extras", "dynamicFeatures"),
+            ("levels/tandoor.xdl", "on-demand", "fast-follow", "deliveryType"),
         ):
             text = (root / name).read_text(encoding="utf-8")
             write(root, {name: text.replace(old, new)})
-            result = subprocess.run(["kiln", "import", "--variant", "release", "--model", ".kiln/gradle.json"], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            result = subprocess.run(["tandoor", "import", "--variant", "release", "--model", ".tandoor/gradle.json"], cwd=root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             assert result.returncode != 0 and words in result.stdout, result.stdout
             write(root, {name: text})
     print("Gradle checks passed (import of both variants without a gap, and with one for a wrong build file; the same entries, manifests, classes and packs)")

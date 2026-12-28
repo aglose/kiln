@@ -1,10 +1,10 @@
 # Kotlin Multiplatform libraries
 
 A `kmpLibrary` shares Kotlin sources across Android, JVM and Kotlin/Native
-compilations. Declare the platforms you ship. Kiln builds the target selected
+compilations. Declare the platforms you ship. Tandoor builds the target selected
 by a consumer or by one or more `--target` options.
 
-In the root `kiln.xdl` put the compiler version and repositories.
+In the root `tandoor.xdl` put the compiler version and repositories.
 
 ```xdl
 project {
@@ -14,7 +14,7 @@ project {
 }
 ```
 
-In `shared/kiln.xdl` declare targets and source-set dependencies.
+In `shared/tandoor.xdl` declare targets and source-set dependencies.
 
 ```xdl
 kmpLibrary {
@@ -39,7 +39,7 @@ A source set can also use `dependencies { ... }` around its lists. Grouping
 the targets under `targets { ... }` and the source sets under
 `sourceSets { ... }` is optional. `jvm {}` inherits the module's Java version.
 The Android block uses the Android library SDK, namespace and build settings.
-For API 37.2, write `compileSdk 37, compileSdkMinor 2`. Kiln requires
+For API 37.2, write `compileSdk 37, compileSdkMinor 2`. Tandoor requires
 `platforms/android-37.2/android.jar` and fails if only 37.0 is installed.
 The importer checks the boot classpath for the actual KMP Android platform.
 
@@ -77,8 +77,8 @@ with `Test` in place of `Main`, except for `androidUnitTest`. For example,
 Use `api` for dependencies exposed to consumers, `implementation` for
 internal dependencies and `compileOnly` for compile-time dependencies.
 Native linking also needs the implementation libraries of referenced KLIBs.
-Kiln follows the selected target's Gradle Module Metadata redirects and pins
-each external file by SHA-256. Native lists in `kiln.lock` are named by
+Tandoor follows the selected target's Gradle Module Metadata redirects and pins
+each external file by SHA-256. Native lists in `tandoor.lock` are named by
 module and target, such as `[klib :shared macosArm64]` and
 `[klib :shared@test macosArm64]`. JVM and Android use separate compile and
 runtime lists. When both exist, `:shared@jvm` identifies the JVM compilation
@@ -87,24 +87,24 @@ internally.
 `serialization {}`, `compose {}`, `compilerPlugins` and Kotlin compiler
 arguments apply across targets. Choose plugins compatible with each compiler.
 Use the normal `tools.ksp` version and `dependencies { ksp [...] }` on the
-JVM or Android source set for KSP processors. Kiln runs KSP on the JVM and
+JVM or Android source set for KSP processors. Tandoor runs KSP on the JVM and
 Android compilations only.
 
 ## Build and test
 
 ```sh
-kiln lock
-kiln build :app
-kiln build :desktop
-kiln build :shared --target android
-kiln build :shared --target jvm
-kiln build :shared --target jvm --target android --target iosSimulatorArm64 --klib --locked --json
-kiln build :shared --target macosArm64 --steps
-kiln build :shared --target iosSimulatorArm64 --framework
-kiln test :shared --target android
-kiln test :shared --target jvm
-kiln test :shared --target macosArm64 --json
-kiln build :shared --target macosArm64 --locked --offline
+tandoor lock
+tandoor build :app
+tandoor build :desktop
+tandoor build :shared --target android
+tandoor build :shared --target jvm
+tandoor build :shared --target jvm --target android --target iosSimulatorArm64 --klib --locked --json
+tandoor build :shared --target macosArm64 --steps
+tandoor build :shared --target iosSimulatorArm64 --framework
+tandoor test :shared --target android
+tandoor test :shared --target jvm
+tandoor test :shared --target macosArm64 --json
+tandoor build :shared --target macosArm64 --locked --offline
 ```
 
 Repeat `--target` to build several products of the same module with one
@@ -116,19 +116,19 @@ Test one target at a time.
 Without a target, a library build chooses Android when declared, then JVM.
 Select native compilations explicitly. With no module, a targeted test run
 selects libraries with tests on that target. Native tests run on a matching
-host, Apple silicon macOS or x86-64 Linux. Kiln passes `--only` filters to
+host, Apple silicon macOS or x86-64 Linux. Tandoor passes `--only` filters to
 the native runner, reports counts and exits unsuccessfully on a failure.
 
 Install the Kotlin/Native prebuilt distribution matching `tools.kotlin`.
-Kiln looks under `~/.konan/kotlin-native-prebuilt-<os>-<arch>-<version>`,
+Tandoor looks under `~/.konan/kotlin-native-prebuilt-<os>-<arch>-<version>`,
 for example `~/.konan/kotlin-native-prebuilt-macos-aarch64-2.4.21`. To use
-another location set `KILN_KONAN_HOME` to the directory containing
+another location set `TANDOOR_KONAN_HOME` to the directory containing
 `bin/konanc`. A missing distribution stops the build. Apple targets require
 Xcode and the corresponding SDK. Provision Kotlin/Native's own LLVM and
-platform dependencies before going offline. Kiln's offline flag governs
+platform dependencies before going offline. Tandoor's offline flag governs
 its repository requests, and the compiler manages its own tool downloads.
 
-Find native products under `.kiln/<target>/<module>/`. A declared framework
+Find native products under `.tandoor/<target>/<module>/`. A declared framework
 links automatically. Use `--klib` to skip all framework links for this
 build. It leaves previously linked frameworks untouched. Only consume the
 outputs reported by the current command. `--framework` without a block requests a dynamic
@@ -139,7 +139,7 @@ A native compile can be reused when the sources, compiler,
 arguments, dependency bytes and previous output still match. Tests execute
 again even when their executable is reused.
 
-For framework and native test links, Kiln reads `kotlin.native.binary.gc`
+For framework and native test links, Tandoor reads `kotlin.native.binary.gc`
 and `kotlin.native.binary.smallBinary` from Gradle properties. For example,
 KotlinConf sets `gc=cms` and `smallBinary=true` under that prefix.
 Changing either setting invalidates the link and keeps the compiled KLIBs.
@@ -147,12 +147,12 @@ Other `kotlin.native.binary.*` properties are not forwarded.
 
 ## JVM and Android edits
 
-For a plain Kotlin 2.5.0 library, Kiln can pass changes confined to existing
+For a plain Kotlin 2.5.0 library, Tandoor can pass changes confined to existing
 `src/jvmMain/kotlin` or `src/androidMain/kotlin` files to Kotlin's incremental
 compiler. The build reports `KMP platform-only changes`.
 
 When **every** input is a Kotlin file under `src/commonMain/kotlin` and the
-target has only the standard common and platform source sets, Kiln can
+target has only the standard common and platform source sets, Tandoor can
 also pass edits to existing shared files to the incremental compiler.
 This path reports `KMP common-only changes`. It excludes paired declarations,
 plugins, generators, delegated interfaces and JVM package overrides.
@@ -160,7 +160,7 @@ Adding a single platform file disables this path. Otherwise an old platform
 class could make an illegal reference in common code compile successfully.
 
 For both paths Kotlin decides which callers need recompilation.
-Kiln checks the source list, ordered
+Tandoor checks the source list, ordered
 classpath snapshots, dependency versions, compiler cache, lookup records
 and previous classes first. A missing or changed cache forces a full build.
 
@@ -169,14 +169,14 @@ delegated interfaces, plugins and generated code can all require a
 whole-target compile.
 Eligible Kotlin 2.5.0 targets that normally compile in full, including the
 KotlinConf shared library, still record Kotlin name lookups but skip the
-unused incremental compiler cache and its input snapshots. Kiln continues
+unused incremental compiler cache and its input snapshots. Tandoor continues
 to snapshot the output for dependent modules.
 
-Kiln leaves the Kotlin backend thread count at the project's setting.
+Tandoor leaves the Kotlin backend thread count at the project's setting.
 In a mixed Compose library, Kotlin 2.5.0 with `-Xbackend-threads=2`
 occasionally produced a 67-byte `CommonKt.class` with no methods and
 reported success. A retry on compiler errors cannot catch this.
-`KILN_THREADS` still controls how many independent steps Kiln can run.
+`TANDOOR_THREADS` still controls how many independent steps Tandoor can run.
 
 Run the [edit checks](tests/kmp_leaf.py) with a JDK 21 installation
 and Android SDK 36. Benchmark mode warms the server with one edit, times
@@ -192,7 +192,7 @@ python3 -u engine/tests/kmp_string_edits.py
 ```
 
 On 26 December 2026 the [48 timed edits](benchmarks/kmp-platform-edits.json)
-used release builds, JBR 21.0.6, a 1 GiB heap and two Kiln threads on an
+used release builds, JBR 21.0.6, a 1 GiB heap and two Tandoor threads on an
 M4 Pro. The baseline was `0f7de3a`. Each cell gives median CLI milliseconds
 for six new method-body edits in a synthetic library with 120 extra data
 classes. The second run reversed the order of the two binaries.
@@ -236,7 +236,7 @@ matched `21b4348` on the initial build, warmup and three fresh edits per
 target. Each timed archive also matched a fresh serial build. Later repeated
 runs exposed the missing methods described above. The test now checks the
 methods and metadata in every archive. It also verifies that changing only
-the Kiln thread budget leaves the compilation up to date. Other tests ran concurrently,
+the Tandoor thread budget leaves the compilation up to date. Other tests ran concurrently,
 so use this run to check output parity. See the [KotlinConf APK comparison](KOTLINCONF.md#compare-fresh-kotlin-edits)
 for alternating timings on an application.
 
@@ -251,7 +251,7 @@ sources, compiler inputs and dependencies must match the saved build.
 
 Exactly one emitted class may change, and only in the expected runtime
 string. Every other emitted class, including nested classes, must match
-the whole build byte for byte. Kiln keeps the complete module metadata and
+the whole build byte for byte. Tandoor keeps the complete module metadata and
 name lookups, then takes a new Kotlin snapshot. A diagnostic, a new class
 or a different instruction triggers a full build. Changes to declarations,
 inline functions, string templates and escaped strings also take the full
@@ -263,7 +263,7 @@ works offline and runs one worker at a time. It uses **12 screens and 64
 edits** per session. The backend check above uses 64 screens.
 
 ```sh
-python3 -Bu engine/tests/kmp_edit_sessions.py /path/to/before/kiln /path/to/after/kiln --out results.json
+python3 -Bu engine/tests/kmp_edit_sessions.py /path/to/before/tandoor /path/to/after/tandoor --out results.json
 ```
 
 Use `--mixed` to add a class and a nested data class to the edited Compose
@@ -278,7 +278,7 @@ any full recompilation, stay in the sample. It checks each JAR, snapshot
 and lookup record against an empty-output build at the same path.
 
 The [26 December run](benchmarks/kmp-string-edits.json) used release
-binaries on a shared M4 Pro with JBR 21.0.6, one Kiln thread, one JVM
+binaries on a shared M4 Pro with JBR 21.0.6, one Tandoor thread, one JVM
 processor and a 640 MiB heap. Eight pairs balanced which binary ran first.
 Each column represents 512 fresh edits.
 
@@ -311,7 +311,7 @@ libraries. Full compilations and verified string edits can both be undone.
 On a matching undo or redo, the Kotlin step reports
 `restored previous Kotlin outputs`. For whole-target Kotlin 2.5.0 builds,
 this also works after a compilation error when the restored inputs exactly
-match a saved result. Kiln restores the classes and dependency lookups
+match a saved result. Tandoor restores the classes and dependency lookups
 together. Changes to related `expect` and `actual` declarations still
 compile the whole target. An active custom compiler plugin, a source
 processor, a custom build step or additional files written by Compose
@@ -323,12 +323,12 @@ production invocation. See [the shared memory budget](DESIGN.md) and
 
 The project server keeps a Kotlin/Native compiler JVM warm for KLIB
 builds on stock 2.4.21 and 2.5.0 distributions. Each changed KLIB still
-compiles as a whole. The server discards a failed compiler. Run `kiln stop`
+compiles as a whole. The server discards a failed compiler. Run `tandoor stop`
 to shut down the worker. Framework links, native test binaries, custom
 compiler plugins, `--once` and CI builds use the standalone launcher.
 
-Set `KILN_KONAN_WORKER=off` to disable reuse. With a custom
-`KILN_KONAN_HOME`, use `KILN_KONAN_WORKER=on` to request reuse on a
+Set `TANDOOR_KONAN_WORKER=off` to disable reuse. With a custom
+`TANDOOR_KONAN_HOME`, use `TANDOOR_KONAN_WORKER=on` to request reuse on a
 compatible distribution. Launcher overrides such as `JAVA_OPTS` or
 `JAVACMD` continue to select the standalone compiler. The
 [worker fixture](tests/konan_worker.py) compares warm edits against a
@@ -360,7 +360,7 @@ kmpLibrary {
 ```
 
 The package is required. The resource class defaults to `Res` with
-internal visibility. Kiln generates Kotlin accessors and collectors for
+internal visibility. Tandoor generates Kotlin accessors and collectors for
 drawables, fonts, strings, arrays and plurals. Put raw files under
 `files/`. Language, region, light/dark and density qualifiers select
 alternatives. Unsupported names and duplicate variants fail the build.
@@ -369,16 +369,16 @@ The JAR includes `composeResources/<package>/`. The AAR and consuming
 Android app use `assets/composeResources/<package>/`. Native builds report
 a `composeResources` directory alongside the KLIB or framework. Copy its
 contents into the app bundle. This directory includes project dependencies.
-Kiln does not collect external native libraries' resources or modify Xcode
+Tandoor does not collect external native libraries' resources or modify Xcode
 projects.
 
-Kiln copies raw files, drawables and fonts in 64 KiB chunks. To check
+Tandoor copies raw files, drawables and fonts in 64 KiB chunks. To check
 peak memory on macOS, run this from the repository root with 256 MiB of
 temporary space available. The test writes and verifies a 128 MiB file
 one block at a time. Without the environment variable it uses 192 KiB.
 
 ```sh
-KILN_COMPOSE_STRESS=1 cargo test --manifest-path engine/Cargo.toml --locked -j 2 -p kiln --bin kiln \
+TANDOOR_COMPOSE_STRESS=1 cargo test --manifest-path engine/Cargo.toml --locked -j 2 -p tandoor --bin tandoor \
   --config 'target."cfg(unix)".runner="/usr/bin/time -l"' \
   compose_resources::tests::raw_asset_streaming -- --exact
 ```
@@ -390,7 +390,7 @@ calling just the generator with the same asset, peak RSS fell from
 copies matched the input. Application packaging has separate memory costs.
 
 The KMP Android target defaults to generating an Android R class for
-compatibility with existing Kiln builds. Set `androidResources false`
+compatibility with existing Tandoor builds. Set `androidResources false`
 inside `android {}` for libraries with no Android resources or R class.
 An import reads the Android plugin setting. Supplying Android res files
 with the switch off fails the build.
@@ -401,12 +401,12 @@ The KLIB records the short module name and KDoc used in Objective-C headers.
 
 ## Gradle migration and limits
 
-Run `kiln import` in a working Gradle project. Kiln reads Kotlin Multiplatform
+Run `tandoor import` in a working Gradle project. Tandoor reads Kotlin Multiplatform
 targets, named source sets, dependencies and Apple framework settings. It
 compares resolved JVM and Android compile and runtime classpaths and native
 KLIBs. Both Android library plugins are recognized. The live fixture uses
 `com.android.kotlin.multiplatform.library` with Gradle 9.9.4 and AGP 9.3.3. The hierarchy fixture also checks AGP 9.3.2.
-Use `kiln check --gradle` to repeat the comparison. Compose resource
+Use `tandoor check --gradle` to repeat the comparison. Compose resource
 import checks the 1.13.0 plugin, standard generation tasks, explicit
 package, visibility and resource class name. Custom task wiring, altered
 directories and hot reload still block import.
@@ -419,7 +419,7 @@ publishing multiplatform metadata are outside the current scope.
 
 Run `python3 -u engine/tests/kmp.py` on an Apple silicon Mac with JDK 21,
 Android SDK 36, Kotlin/Native 2.4.21, Xcode, Gradle 9.9.4 and a release
-build of Kiln. Set `GRADLE` and `KILN` to override the executable paths.
+build of Tandoor. Set `GRADLE` and `TANDOOR` to override the executable paths.
 
 For a real-project comparison of a JVM JAR, Android AAR and iOS Simulator
 KLIB, see [KotlinConf shared library](KOTLINCONF.md).

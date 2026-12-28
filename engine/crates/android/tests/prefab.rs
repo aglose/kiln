@@ -2,7 +2,7 @@
 
 mod common;
 use common::Dir;
-use kiln_android::prefab::{self, Package, Want};
+use tandoor_android::prefab::{self, Package, Want};
 use std::path::PathBuf;
 
 const HEAD: &str = r#"{"schema_version":2,"name":"base","version":"1.2.3","dependencies":[]}"#;

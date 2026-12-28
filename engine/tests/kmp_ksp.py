@@ -7,7 +7,7 @@ import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 
-from kmp import KILN, kiln, write
+from kmp import TANDOOR, tandoor, write
 
 VERSION = "2.4.21"
 KSP_VERSION = "2.3.14"
@@ -16,11 +16,11 @@ SQLITE_VERSION = "2.7.0"
 
 
 def room3_fixture(root):
-    write(root, "kiln.xdl", f'''project {{
+    write(root, "tandoor.xdl", f'''project {{
   name "room3-kmp"
   tools {{ kotlin "{VERSION}", ksp "{KSP_VERSION}", androidPlugin "9.6.0-alpha08" }}
 }}''')
-    write(root, "database/kiln.xdl", f'''kmpLibrary {{
+    write(root, "database/tandoor.xdl", f'''kmpLibrary {{
   android {{ namespace "example.db", compileSdk 36, minSdk 24, androidResources false }}
   jvm {{ java 17 }}
   kotlin {{ compilerArguments ["-Xexpect-actual-classes"] }}
@@ -89,13 +89,13 @@ fun helperTag(): String {
 def check_room3_kmp(root):
     dao = room3_fixture(root)
     schema = root / "database/schemas/example.db.AppDatabase/1.json"
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
 
     def build(offline=True):
         outputs = []
         for target, kind in (("android", "aar"), ("jvm", "jar")):
             flags = ["--offline"] if offline else []
-            result = kiln(root, "build", ":database", "--target", target, "--locked", *flags)
+            result = tandoor(root, "build", ":database", "--target", target, "--locked", *flags)
             outputs.append(hashlib.sha256(Path(result[kind]).read_bytes()).digest())
             assert schema.is_file(), f"{target}: missing Room schema"
             outputs.append(schema.read_bytes())
@@ -105,7 +105,7 @@ def check_room3_kmp(root):
     assert b'"tableName": "items"' in baseline[1]
     assert baseline[1] == baseline[3]
     for target in ("android", "jvm"):
-        unchanged = kiln(root, "build", ":database", "--target", target, "--locked", "--offline")
+        unchanged = tandoor(root, "build", ":database", "--target", target, "--locked", "--offline")
         assert unchanged["steps"] == [], unchanged["steps"]
 
     for old, new in [('"v1"', '"v2"'), ("items", "products")]:
@@ -115,21 +115,21 @@ def check_room3_kmp(root):
         if new == "products":
             assert b'"tableName": "products"' in incremental[1]
             assert incremental[1] == incremental[3]
-        subprocess.run([KILN, "stop"], cwd=root, check=True)
-        shutil.rmtree(root / ".kiln")
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        shutil.rmtree(root / ".tandoor")
         # A real clean compile must regenerate the schema, not reuse one
         # written by either of the incremental compilations.
         schema.unlink()
-        previous_cache = os.environ.get("KILN_CACHE")
-        os.environ["KILN_CACHE"] = "off"
+        previous_cache = os.environ.get("TANDOOR_CACHE")
+        os.environ["TANDOOR_CACHE"] = "off"
         try:
             assert incremental == build(), f"Room parity failed for {new}"
         finally:
-            subprocess.run([KILN, "stop"], cwd=root, check=True)
+            subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
             if previous_cache is None:
-                os.environ.pop("KILN_CACHE", None)
+                os.environ.pop("TANDOOR_CACHE", None)
             else:
-                os.environ["KILN_CACHE"] = previous_cache
+                os.environ["TANDOOR_CACHE"] = previous_cache
         baseline = incremental
 
 
@@ -139,5 +139,5 @@ if __name__ == "__main__":
         try:
             check_room3_kmp(root)
         finally:
-            subprocess.run([KILN, "stop"], cwd=root, check=False)
+            subprocess.run([TANDOOR, "stop"], cwd=root, check=False)
     print("KMP Room 3 schema and artifact parity passed")

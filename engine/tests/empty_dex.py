@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 
 def build(root):
-    report = json.loads(subprocess.check_output(["kiln", "build", "--json"], cwd=root))
+    report = json.loads(subprocess.check_output(["tandoor", "build", "--json"], cwd=root))
     apk = hashlib.sha256(Path(report["apk"]).read_bytes()).digest()
     return apk, [step["step"] for step in report["steps"]]
 
@@ -16,11 +16,11 @@ def build(root):
 with TemporaryDirectory() as directory:
     root = Path(directory) / "example"
     shutil.copytree(Path(__file__).resolve().parents[1] / "example", root,
-                    ignore=shutil.ignore_patterns(".kiln", "kiln.lock"))
+                    ignore=shutil.ignore_patterns(".tandoor", "tandoor.lock"))
     lib = root / "empty"
     lib.mkdir()
-    (lib / "kiln.xdl").write_text('androidLibrary { namespace "kiln.example.empty" }\n')
-    app = root / "app/kiln.xdl"
+    (lib / "tandoor.xdl").write_text('androidLibrary { namespace "tandoor.example.empty" }\n')
+    app = root / "app/tandoor.xdl"
     app.write_text(app.read_text().replace(":projects.greeting,", ":projects.empty, :projects.greeting,"))
     try:
         clean, steps = build(root)
@@ -30,7 +30,7 @@ with TemporaryDirectory() as directory:
 
         marker = lib / "src/main/java/Marker.java"
         marker.parent.mkdir(parents=True)
-        marker.write_text("package kiln.example.empty; public class Marker {}")
+        marker.write_text("package tandoor.example.empty; public class Marker {}")
         added, steps = build(root)
         assert ":empty dex" in steps and added != clean, steps
 
@@ -40,4 +40,4 @@ with TemporaryDirectory() as directory:
         again, steps = build(root)
         assert ":empty dex" not in steps and again == clean, steps
     finally:
-        subprocess.run(["kiln", "stop"], cwd=root, check=True)
+        subprocess.run(["tandoor", "stop"], cwd=root, check=True)

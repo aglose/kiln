@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from aidl_apt import kiln, kiln_env, sha256, tree_hashes
+from aidl_apt import tandoor, tandoor_env, sha256, tree_hashes
 from kapt import write
 from splits_locale import find_gradle
 
@@ -47,61 +47,61 @@ annotation class Second
 @Second class Child(val label: String): Base()
 class End: Child("ok") { fun number() = 1 }
 """)
-    env = kiln_env({"PATH": str(gradle.parent) + os.pathsep + os.environ["PATH"]})
+    env = tandoor_env({"PATH": str(gradle.parent) + os.pathsep + os.environ["PATH"]})
     subprocess.run([str(gradle), ":app:compileDebugKotlin", "-q", "--no-configuration-cache"],
                    cwd=root, check=True, env=env)
-    imported = kiln(root, "import", env=env)
+    imported = tandoor(root, "import", env=env)
     assert not imported["gaps"], imported
-    config = root / "app/kiln.xdl"
+    config = root / "app/tandoor.xdl"
     text = config.read_text()
     assert "compilerPlugins" in text and text.index("annotation=sample.app.First") < text.index("annotation=sample.app.Second")
-    model = root / ".kiln/gradle.json"
+    model = root / ".tandoor/gradle.json"
     data = json.loads(model.read_text())
     task = data["modules"][0]["tasks"]["kotlin"]
     jars = [Path(j) for j in task["pluginJars"]]
-    lock = (root / "kiln.lock").read_text()
+    lock = (root / "tandoor.lock").read_text()
     assert len(jars) == 2 and all(sha256(jar) in lock for jar in jars)
 
     # Checking a committed migration must never rewrite or approve it.
     saved = model.read_bytes()
-    assert kiln(root, "check", "--gradle", "--offline", env=env)["variant"] == "debug"
+    assert tandoor(root, "check", "--gradle", "--offline", env=env)["variant"] == "debug"
     verify = ("check", "--model", str(model), "--offline")
-    assert kiln(root, *verify)["variant"] == "debug"
-    kiln(root, *verify, "--variant", "release", ok=False)
-    kiln(root, *verify, "--gradle", ok=False)
-    kiln(root, *verify, "--accept-gaps", ok=False)
-    (root / "kiln.lock").write_text(lock.replace("[compile :app debug]", "[compile :app other]"))
-    assert "no compile class path" in str(kiln(root, *verify, ok=False))
-    (root / "kiln.lock").write_text(lock)
+    assert tandoor(root, *verify)["variant"] == "debug"
+    tandoor(root, *verify, "--variant", "release", ok=False)
+    tandoor(root, *verify, "--gradle", ok=False)
+    tandoor(root, *verify, "--accept-gaps", ok=False)
+    (root / "tandoor.lock").write_text(lock.replace("[compile :app debug]", "[compile :app other]"))
+    assert "no compile class path" in str(tandoor(root, *verify, ok=False))
+    (root / "tandoor.lock").write_text(lock)
     script = root / "app/build.gradle"
     original = script.read_text()
     script.write_text(original + "\n// changed\n")
-    assert "Gradle inputs" in str(kiln(root, *verify, ok=False))
+    assert "Gradle inputs" in str(tandoor(root, *verify, ok=False))
     script.write_text(original)
     task["pluginOptions"].reverse()
     drift = write(root, "drift.json", json.dumps(data))
-    assert "Kotlin compiler plugin options" in str(kiln(root, "check", "--model", str(drift), ok=False))
+    assert "Kotlin compiler plugin options" in str(tandoor(root, "check", "--model", str(drift), ok=False))
     task["pluginOptions"].reverse()
-    assert (root / "kiln.lock").read_text() == lock and config.read_text() == text
-    assert model.read_bytes() == saved and not (root / ".kiln/import-pending").exists()
-    assert not list((root / ".kiln").glob("check-*"))
+    assert (root / "tandoor.lock").read_text() == lock and config.read_text() == text
+    assert model.read_bytes() == saved and not (root / ".tandoor/import-pending").exists()
+    assert not list((root / ".tandoor").glob("check-*"))
 
     flags = ("build", "--once", "--locked", "--offline")
-    initial = sha256(root / kiln(root, "build", "--once", "--locked")["apk"])
+    initial = sha256(root / tandoor(root, "build", "--once", "--locked")["apk"])
     gradle_classes = root / "app/build/intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes/sample/app"
-    classes = root / ".kiln/debug/app/kotlin/sample/app"
+    classes = root / ".tandoor/debug/app/kotlin/sample/app"
     assert (classes / "Child.class").is_file() and tree_hashes(classes) == tree_hashes(gradle_classes)
-    assert not kiln(root, *flags)["steps"]
+    assert not tandoor(root, *flags)["steps"]
     source.write_text(source.read_text().replace("number() = 1", "number() = 2"))
-    edited = sha256(root / kiln(root, *flags)["apk"])
-    fresh = kiln(root, *flags, env={"KILN_OUT": str(root.parent / "clean")})
+    edited = sha256(root / tandoor(root, *flags)["apk"])
+    fresh = tandoor(root, *flags, env={"TANDOOR_OUT": str(root.parent / "clean")})
     assert initial != edited == sha256(root / fresh["apk"])
 
     # The comparison must reject drift in either direction, including
     # reordered options and a substituted JAR with the very same filename.
     def reject(reason):
         bad = write(root, "changed.json", json.dumps(data))
-        result = kiln(root, "import", "--model", str(bad), "--offline", ok=False)
+        result = tandoor(root, "import", "--model", str(bad), "--offline", ok=False)
         assert reason in str(result) and "PRIVATE" not in str(result), result
 
     options = task["pluginOptions"]
@@ -124,10 +124,10 @@ class End: Child("ok") { fun number() = 1 }
     local.write_bytes(jars[1].read_bytes())
     config.write_text(text.replace('dep "org.jetbrains.kotlin:kotlin-noarg-compiler-plugin-embeddable:2.3.0"',
                                    'jar "plugin.jar"'))
-    assert not kiln(root, "import", "--model", str(model), "--offline")["gaps"]
-    assert sha256(root / kiln(root, *flags)["apk"]) == edited
+    assert not tandoor(root, "import", "--model", str(model), "--offline")["gaps"]
+    assert sha256(root / tandoor(root, *flags)["apk"]) == edited
     local.write_bytes(jars[0].read_bytes())
-    kiln(root, *flags, ok=False)
+    tandoor(root, *flags, ok=False)
     print("AllOpen and NoArg import, class/clean APK parity, option and JAR drift checks passed.")
 
 

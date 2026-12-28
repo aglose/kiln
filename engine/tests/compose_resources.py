@@ -10,7 +10,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from kmp import KILN, kiln, write
+from kmp import TANDOOR, tandoor, write
 
 
 PREFIX = "composeResources/sample.generated.resources/"
@@ -24,8 +24,8 @@ GERMAN = '<resources><string name="title">Hallo</string></resources>'
 
 
 def fixture(root):
-    write(root, "kiln.xdl", 'project { name "resources", tools { kotlin "2.5.0" } }')
-    write(root, "shared/kiln.xdl", """kmpLibrary {
+    write(root, "tandoor.xdl", 'project { name "resources", tools { kotlin "2.5.0" } }')
+    write(root, "shared/tandoor.xdl", """kmpLibrary {
   jvm { java 21 }
   android { namespace "sample.shared", compileSdk 36, minSdk 28 }
   compose {}
@@ -62,7 +62,7 @@ class ResourcesTest {
     }
 }
 """)
-    write(root, "app/kiln.xdl", """androidApplication {
+    write(root, "app/tandoor.xdl", """androidApplication {
   namespace "sample.app"
   applicationId "sample.app"
   compileSdk 36
@@ -103,7 +103,7 @@ def artifacts(root, files, *, offline=True, warm=False):
     # Build the consumer first so a library build cannot mask stale APK assets.
     for kind, args in [("apk", [":app"]), ("jar", [":shared", "--target", "jvm"]),
                        ("aar", [":shared", "--target", "android"])]:
-        result = kiln(root, "build", *args, *flags)
+        result = tandoor(root, "build", *args, *flags)
         if warm:
             assert not result["steps"], (kind, result["steps"])
         path = root / result[kind]
@@ -122,19 +122,19 @@ def artifacts(root, files, *, offline=True, warm=False):
 
 def check(root):
     strings, german, badge, message = fixture(root)
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
     baseline = artifacts(root, expected(), offline=False)
     test = ["test", ":shared", "--target", "jvm", "--locked"]
-    result = kiln(root, *test)
+    result = tandoor(root, *test)
     assert result["passed"] == 1 and result["failed"] == 0, result
     assert artifacts(root, expected(), warm=True) == baseline
 
     def parity(case, files):
         incremental = artifacts(root, files)
-        result = kiln(root, *test, "--offline")
+        result = tandoor(root, *test, "--offline")
         assert result["passed"] == 1 and result["failed"] == 0, result
-        subprocess.run([KILN, "stop"], cwd=root, check=True)
-        shutil.rmtree(root / ".kiln")
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        shutil.rmtree(root / ".tandoor")
         clean = artifacts(root, files)
         assert incremental == clean, (case, incremental, clean)
         print("  byte parity for", case)
@@ -155,12 +155,12 @@ def check(root):
 
 
 if __name__ == "__main__":
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
-    with TemporaryDirectory(prefix="kiln-compose-resources-") as tmp:
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
+    with TemporaryDirectory(prefix="tandoor-compose-resources-") as tmp:
         root = Path(tmp).resolve()
         try:
             check(root)
         finally:
-            subprocess.run([KILN, "stop"], cwd=root)
+            subprocess.run([TANDOOR, "stop"], cwd=root)
     print("Compose resource checks passed")

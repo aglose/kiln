@@ -1,10 +1,10 @@
 //! Exercise the ZIP64 boundaries without multi-gigabyte files.
 mod common;
 use common::Dir;
-use kiln_android::apk::{self, Entry, Options, Source};
-use kiln_android::sign::Signer;
-use kiln_android::zip::{stored, Archive};
-use kiln_android::{aar, bundle};
+use tandoor_android::apk::{self, Entry, Options, Source};
+use tandoor_android::sign::Signer;
+use tandoor_android::zip::{stored, Archive};
+use tandoor_android::{aar, bundle};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 

@@ -54,26 +54,26 @@ def prepare(name, source, work, output, original):
     migrated = work / "migrated"
     if name == "kotlinconf":
         kotlinconf_migrate.migrate(original, migrated)
-        subprocess.run(["kiln", "lock", app.module, "--variant", app.variant], cwd=migrated, check=True)
+        subprocess.run(["tandoor", "lock", app.module, "--variant", app.variant], cwd=migrated, check=True)
     else:
         # Import only in a separate disposable clone. Never copy its build outputs.
         project = work / "import"
         extra = []
         if name == "duckduckgo":
             ddg.prepare(source, project, app.variant)
-            extra = [ddg.MODULE / "build.gradle", Path("gradle/kiln-inputs.txt")]
+            extra = [ddg.MODULE / "build.gradle", Path("gradle/tandoor-inputs.txt")]
         else:
             if name != "nowinandroid" or app.revision != "2982e63cb691ad49cd009aab43dc206fee6699c2":
                 raise ValueError("Unreviewed import")
             clone(source, project, app.revision)
-            report = ddg.kiln(project, app.variant, "import", "--accept-gaps")
+            report = ddg.tandoor(project, app.variant, "import", "--accept-gaps")
             details = {k: report[k] for k in ("variant", "gaps", "order", "advice")}
             (output / "import.json").write_text(json.dumps(details, indent=2) + "\n")
             print(f"Now in Android exception: {len(report['gaps'])} gaps and {len(report['order'])} order differences")
             subprocess.run(["./gradlew", "--stop"], cwd=project, check=True)
         shutil.copytree(original, migrated, symlinks=True)
-        files = [p.relative_to(project) for p in project.rglob("kiln.xdl")]
-        for path in files + [Path("kiln.lock"), *extra]:
+        files = [p.relative_to(project) for p in project.rglob("tandoor.xdl")]
+        for path in files + [Path("tandoor.lock"), *extra]:
             shutil.copy2(project / path, migrated / path)
         shutil.rmtree(project)
     if (original / app.activity).read_bytes() != (migrated / app.activity).read_bytes():
@@ -84,9 +84,9 @@ def prepare(name, source, work, output, original):
 def edit(path, marker):
     text = path.read_text()
     anchor = "    override fun onCreate(savedInstanceState: Bundle?) {\n"
-    if text.count(anchor) != 1 or "KilnCiEdit" in text:
+    if text.count(anchor) != 1 or "TandoorCiEdit" in text:
         raise ValueError("Unexpected activity source")
-    path.write_text(text.replace(anchor, anchor + f'        android.util.Log.d("KilnCI", "{marker}")\n'))
+    path.write_text(text.replace(anchor, anchor + f'        android.util.Log.d("TandoorCI", "{marker}")\n'))
 
 
 def gradle_build(app, project, offline):
@@ -95,7 +95,7 @@ def gradle_build(app, project, offline):
             "--max-workers=3", "--console=plain", "--no-scan", "-Dpts.enabled=false",
             "-Pkotlin.compiler.execution.strategy=in-process", "--project-cache-dir", str(project.parent / "gradle-cache")]
     # DuckDuckGo puts the local build cache inside the checkout. Preserve it
-    # across fresh trees, just as we preserve Gradle user home and Kiln store.
+    # across fresh trees, just as we preserve Gradle user home and Tandoor store.
     cache = project.parent / "ddg-cache"
     if app == APPS["duckduckgo"] and cache.exists():
         cache.rename(project / "build-cache")
@@ -119,10 +119,10 @@ def gradle_build(app, project, offline):
                      configuration_reused="Configuration cache entry reused" in result.stdout)
 
 
-def kiln_build(app, project, offline, clean):
-    env = dict(os.environ, KILN_CACHE="off" if clean else "on")
+def tandoor_build(app, project, offline, clean):
+    env = dict(os.environ, TANDOOR_CACHE="off" if clean else "on")
     flags = ["--once", "--locked"] + (["--offline"] if offline else [])
-    report = ddg.kiln(project, app.variant, "build", app.module, *flags, env=env)
+    report = ddg.tandoor(project, app.variant, "build", app.module, *flags, env=env)
     apk = (project / report["apk"]).resolve(strict=True)
     if not report["signed"] or not apk.is_relative_to(project):
         raise ValueError("Expected a new signed APK inside the work tree")
@@ -144,7 +144,7 @@ def verify(apk, app, marker):
         raise ValueError(identity)
     with ZipFile(apk) as z:
         found = {m for n in z.namelist() if re.fullmatch(r"classes\d*\.dex", n)
-                 for m in re.findall(rb"KilnCiEdit[0-9]+", z.read(n))}
+                 for m in re.findall(rb"TandoorCiEdit[0-9]+", z.read(n))}
         if found != ({marker.encode()} if marker else set()):
             raise ValueError(f"Wrong edit in DEX: {found}")
     return identity
@@ -161,7 +161,7 @@ def run(app, template, tool, project, phase, marker):
     if tool == "gradle":
         apk, stats = gradle_build(app, project, phase != "prime")
     else:
-        apk, stats = kiln_build(app, project, bool(marker), phase == "clean")
+        apk, stats = tandoor_build(app, project, bool(marker), phase == "clean")
     built = time.monotonic()
     identity = verify(apk, app, marker)
     staged = project.parent / ("clean.apk" if phase == "clean" else tool + ".apk")
@@ -172,8 +172,8 @@ def run(app, template, tool, project, phase, marker):
                seconds=end-start, checkout=ready-start, build=built-ready, verify_stage=end-built, **stats)
     print(json.dumps(row), flush=True)
     # Keep diagnostics outside the measured interval and the next checkout.
-    if tool == "kiln" and marker:
-        state, = (project / ".kiln").glob("*/state.json")
+    if tool == "tandoor" and marker:
+        state, = (project / ".tandoor").glob("*/state.json")
         dex = {str(p.relative_to(state.parent)): sha(p)
                for p in state.parent.glob("**/dex/classes*.dex")}
         (project.parent / f"{phase}-dex.json").write_text(json.dumps(dex))
@@ -206,7 +206,7 @@ def clean_differences(work):
         names = sorted(k for k in left.keys() | right.keys() if left.get(k) != right.get(k))
         return {"count": len(names), "examples": names[:30]}
 
-    measured, order = entries(work / "kiln.apk")
+    measured, order = entries(work / "tandoor.apk")
     clean, clean_order = entries(work / "clean.apk")
     before, dex = inputs("measure")
     after, clean_dex = inputs("clean")
@@ -221,13 +221,13 @@ def check_hilt_invalidation(template, project):
     for clean in (False, True):
         shutil.copytree(template, project, symlinks=True)
         with (project / app.activity).open("a") as source:
-            source.write("\nclass KilnInjectionProbe @javax.inject.Inject constructor()\n")
-        apk, stats = kiln_build(app, project, offline=True, clean=clean)
+            source.write("\nclass TandoorInjectionProbe @javax.inject.Inject constructor()\n")
+        apk, stats = tandoor_build(app, project, offline=True, clean=clean)
         verify(apk, app, "")
         steps = stats["app_ksp"]
         if len(steps) != 1 or "restored" in steps[0][0]:
             raise ValueError(f"Expected KSP to run after adding an injected class: {steps}")
-        if not any((project / ".kiln").rglob("KilnInjectionProbe_Factory.java")):
+        if not any((project / ".tandoor").rglob("TandoorInjectionProbe_Factory.java")):
             raise ValueError("Missing generated Dagger factory")
         digests.append(sha(apk))
         shutil.rmtree(project)
@@ -269,16 +269,16 @@ def compare_resources(name, left, right):
     raise ValueError("Decoded resource values differ")
 
 
-def compare(name, gradle, kiln):
+def compare(name, gradle, tandoor):
     if name == "kotlinconf":
-        return {"inventory": conf.compare(gradle, kiln)}
+        return {"inventory": conf.compare(gradle, tandoor)}
     notes = []
-    left, right = (xml_tree(p, "AndroidManifest.xml") for p in (gradle, kiln))
+    left, right = (xml_tree(p, "AndroidManifest.xml") for p in (gradle, tandoor))
     if left != right:
         if name != "nowinandroid" or manifest_elements(left) != manifest_elements(right):
             raise ValueError("Decoded manifests differ")
         notes.append("Manifest sibling order differs")
-    notes.extend(compare_resources(name, resource_table(gradle), resource_table(kiln)))
+    notes.extend(compare_resources(name, resource_table(gradle), resource_table(tandoor)))
     app = APPS[name]
     required = b"L" + app.activity.split("/main/")[1].split("/", 1)[1][:-3].encode() + b";"
 
@@ -289,7 +289,7 @@ def compare(name, gradle, kiln):
             return {n for n in names if n.startswith(b"L" + app.namespace.encode())
                     and b"$$ExternalSynthetic" not in n}
 
-    a, b = classes(gradle), classes(kiln)
+    a, b = classes(gradle), classes(tandoor)
     if a != b:
         raise ValueError(f"Application class differences: {len(a-b)} missing, {len(b-a)} extra, {sorted(a^b)[:5]}")
     return {"application_classes": len(a), "differences": notes}
@@ -297,9 +297,9 @@ def compare(name, gradle, kiln):
 
 def summarize(rows):
     samples = [r for r in rows if r["phase"] == "measure"]
-    tools = ("gradle", "kiln")
+    tools = ("gradle", "tandoor")
     times = {tool: median(r["seconds"] for r in samples if r["tool"] == tool) for tool in tools}
-    ratio = times["kiln"] / times["gradle"]
+    ratio = times["tandoor"] / times["gradle"]
     return dict(median_seconds=times, saved_percent=100*(1-ratio), throughput=1/ratio,
                 target_met=ratio <= 0.25)
 
@@ -313,8 +313,8 @@ def benchmark(name, source, work, output):
         subprocess.run(["git", "submodule", "update", "--init", "--depth", "1"], cwd=original, check=True)
     templates = {"gradle": original}
     report = dict(app=name, revision=app.revision, source_seconds=time.monotonic()-started,
-                  kiln_sha256=sha(Path(shutil.which("kiln"))), runner=os.getenv("ImageVersion"),
-                  kiln_commit=os.getenv("GITHUB_SHA"),
+                  tandoor_sha256=sha(Path(shutil.which("tandoor"))), runner=os.getenv("ImageVersion"),
+                  tandoor_commit=os.getenv("GITHUB_SHA"),
                   runs=[], comparisons=[])
     project = work / "checkout"
 
@@ -326,31 +326,31 @@ def benchmark(name, source, work, output):
     # Populate dependencies with the stock wrapper before the one-time migration.
     build("gradle", "prime", "")
     started = time.monotonic()
-    templates["kiln"] = prepare(name, source, work, output, original)
+    templates["tandoor"] = prepare(name, source, work, output, original)
     report["migration_seconds"] = time.monotonic() - started
-    for number, order in enumerate([("gradle", "kiln"), ("gradle", "kiln"), ("kiln", "gradle")]):
-        marker = f"KilnCiEdit{number}" if number else ""
+    for number, order in enumerate([("gradle", "tandoor"), ("gradle", "tandoor"), ("tandoor", "gradle")]):
+        marker = f"TandoorCiEdit{number}" if number else ""
         results = {t: build(t, "measure" if number else ("offline-prime" if t == "gradle" else "prime"), marker)
                    for t in order}
         if number:
             for tool in order:
                 if not results[tool]["restored"]:
                     raise ValueError(f"No {tool} build cache hits in a measured job")
-        if results["gradle"]["identity"] != results["kiln"]["identity"]:
+        if results["gradle"]["identity"] != results["tandoor"]["identity"]:
             raise ValueError("APK identities differ")
-        comparison = compare(name, work / "gradle.apk", work / "kiln.apk")
+        comparison = compare(name, work / "gradle.apk", work / "tandoor.apk")
         print("APK comparison", json.dumps(comparison)[:500], flush=True)
         report["comparisons"].append(comparison)
         if number:
-            clean = build("kiln", "clean", marker)
+            clean = build("tandoor", "clean", marker)
             if clean["restored"]:
                 raise ValueError(f"Unexpected cache hits in independent clean build for {marker}")
-            if clean["sha256"] != results["kiln"]["sha256"]:
+            if clean["sha256"] != results["tandoor"]["sha256"]:
                 diff = clean_differences(work)
                 (output / "mismatch.json").write_text(json.dumps(dict(marker=marker, **diff), indent=2) + "\n")
                 raise ValueError(f"Failed independent clean build comparison for {marker}: {diff}")
     if name == "nowinandroid":
-        check_hilt_invalidation(templates["kiln"], project)
+        check_hilt_invalidation(templates["tandoor"], project)
     report.update(summarize(report["runs"]))
     (output / "result.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"CI_RESULT {name}", json.dumps(summarize(report["runs"])), flush=True)
@@ -377,7 +377,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ci-app-") as tmp:
         root = Path(tmp).resolve()
         home = os.environ.get("CI_APPS_GRADLE_HOME", str(root / "gradle-home"))
-        os.environ.update(CI="true", KILN_STORE=str(root / "store"), GRADLE_USER_HOME=home)
-        for key in ("KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+        os.environ.update(CI="true", TANDOOR_STORE=str(root / "store"), GRADLE_USER_HOME=home)
+        for key in ("TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
             os.environ.pop(key, None)
         benchmark(args.name, args.source.resolve(), root, args.output.resolve())

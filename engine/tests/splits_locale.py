@@ -1,4 +1,4 @@
-"""End-to-end verification of APK ABI splits and generateLocaleConfig in Kiln and Gradle import."""
+"""End-to-end verification of APK ABI splits and generateLocaleConfig in Tandoor and Gradle import."""
 import argparse
 import hashlib
 import json
@@ -11,19 +11,19 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
-def find_kiln():
-    found = shutil.which("kiln")
+def find_tandoor():
+    found = shutil.which("tandoor")
     if found:
         return found
     engine = Path(__file__).resolve().parents[1]
     for profile in ("release", "debug"):
-        cand = engine / "target" / profile / "kiln"
+        cand = engine / "target" / profile / "tandoor"
         if cand.is_file():
             return str(cand)
-    raise RuntimeError("kiln binary not found in PATH or engine/target/{release,debug}")
+    raise RuntimeError("tandoor binary not found in PATH or engine/target/{release,debug}")
 
 
 def find_android_home():
@@ -53,13 +53,13 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def kiln_run(kiln_bin, root, *args, env=None, ok=True):
+def tandoor_run(tandoor_bin, root, *args, env=None, ok=True):
     merged = dict(os.environ)
     merged.setdefault("ANDROID_HOME", str(find_android_home()))
     if env:
         merged.update(env)
     p = subprocess.run(
-        [kiln_bin, *args, "--json"],
+        [tandoor_bin, *args, "--json"],
         cwd=root,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -95,7 +95,7 @@ def check_apk_valid(tools: Path, apk: Path, signed: bool):
     subprocess.run([str(tools / "zipalign"), "-c", "-P", "16", "4", str(apk)], check=True)
 
 
-def check_engine(kiln_bin: str):
+def check_engine(tandoor_bin: str):
     sdk = find_android_home()
     tools = sdk / "build-tools/36.0.0"
     aapt2 = tools / "aapt2"
@@ -103,8 +103,8 @@ def check_engine(kiln_bin: str):
 
     with TemporaryDirectory() as directory:
         root = Path(directory) / "example"
-        shutil.copytree(example, root, ignore=shutil.ignore_patterns(".kiln"))
-        app_xdl = root / "app/kiln.xdl"
+        shutil.copytree(example, root, ignore=shutil.ignore_patterns(".tandoor"))
+        app_xdl = root / "app/tandoor.xdl"
         orig_app_xdl = app_xdl.read_text(encoding="utf-8")
         app_manifest = root / "app/src/main/AndroidManifest.xml"
         orig_manifest = app_manifest.read_text(encoding="utf-8")
@@ -152,7 +152,7 @@ def check_engine(kiln_bin: str):
     generateLocaleConfig true
   }
 """)
-        cold = kiln_run(kiln_bin, root, "build", "--once", "--locked")
+        cold = tandoor_run(tandoor_bin, root, "build", "--once", "--locked")
         assert any(s["step"] == ":app locale config" for s in cold["steps"]), cold["steps"]
         out_dir = Path(cold["apk"]).parent
         assert Path(cold["apk"]).name == "app-universal-debug.apk"
@@ -201,30 +201,30 @@ def check_engine(kiln_bin: str):
         baseline_hashes = {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)}
 
         # 2. Warm rebuild runs 0 steps and preserves all 3 APKs byte-for-byte.
-        warm = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        warm = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         assert not warm["steps"], warm["steps"]
         assert {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)} == baseline_hashes
 
         # Changing one offset only repackages APKs. Unaffected files retain their bytes.
         with_offsets = app_xdl.read_text()
         app_xdl.write_text(with_offsets.replace('"arm64-v8a": 2', '"arm64-v8a": 8'))
-        changed = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        changed = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         assert [s["step"] for s in changed["steps"]] == [":app apk"], changed["steps"]
         assert version_code(aapt2, apk_arm64) == 9
         assert all(sha256(p) == baseline_hashes[p.name] for p in (apk_univ, apk_x86_64))
-        clean = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline",
-                         env={"KILN_OUT": str(Path(directory) / "clean-offset")})
+        clean = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline",
+                         env={"TANDOOR_OUT": str(Path(directory) / "clean-offset")})
         assert {p.name: sha256(p) for p in Path(clean["apk"]).parent.glob("*.apk")} == {
             p.name: sha256(p) for p in out_dir.glob("*.apk")}
         app_xdl.write_text(with_offsets)
-        kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         assert {p.name: sha256(p) for p in out_dir.glob("*.apk")} == baseline_hashes
 
         # 3. Edit an arm64-v8a native library -> matches clean build byte-for-byte across all 3 APKs.
         arm_so = root / "app/src/main/jniLibs/arm64-v8a/libapp.so"
         orig_arm_so = arm_so.read_bytes()
         arm_so.write_bytes(b"updated-arm64-binary" * 64)
-        edited = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        edited = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         assert [s["step"] for s in edited["steps"]] == [":app apk"], edited["steps"]
         edited_hashes = {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)}
         assert edited_hashes["app-arm64-v8a-debug.apk"] != baseline_hashes["app-arm64-v8a-debug.apk"]
@@ -232,18 +232,18 @@ def check_engine(kiln_bin: str):
         assert edited_hashes["app-x86_64-debug.apk"] == baseline_hashes["app-x86_64-debug.apk"]
 
         clean_out_1 = Path(directory) / "clean-1"
-        clean_1 = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", env={"KILN_OUT": str(clean_out_1)})
+        clean_1 = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline", env={"TANDOOR_OUT": str(clean_out_1)})
         clean_dir_1 = Path(clean_1["apk"]).parent
         assert {p.name: sha256(p) for p in clean_dir_1.glob("*.apk")} == edited_hashes
 
         # Revert native library edit -> restores exact baseline checksums.
         arm_so.write_bytes(orig_arm_so)
-        kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         assert {p.name: sha256(p) for p in (apk_arm64, apk_x86_64, apk_univ)} == baseline_hashes
 
         # 4. Incremental library locale addition -> only resources + locale config + link + apk run; matches clean build byte-for-byte.
         write_res("greeting/src/main/res/values-b+eo/strings.xml", '<resources><string name="lib_hi">Saluton</string></resources>\n')
-        loc_edit = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        loc_edit = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         step_names = [s["step"] for s in loc_edit["steps"]]
         assert ":app locale config" in step_names and ":app kotlin" not in step_names, step_names
         _, locs_after = parse_locale_xmltree(aapt2, apk_arm64, "res/xml/_generated_res_locale_config.xml")
@@ -251,13 +251,13 @@ def check_engine(kiln_bin: str):
 
         # 5. Edit resources.properties defaultLocale -> updates generated XML and matches clean build byte-for-byte.
         write_res("app/src/main/res/resources.properties", "unqualifiedResLocale=en-GB\n")
-        prop_edit = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        prop_edit = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         assert ":app locale config" in [s["step"] for s in prop_edit["steps"]]
         d_loc, locs_gb = parse_locale_xmltree(aapt2, apk_univ, "res/xml/_generated_res_locale_config.xml")
         assert d_loc == "en-GB" and locs_gb[0] == "en-GB" and "eo" in locs_gb, (d_loc, locs_gb)
 
         clean_out_2 = Path(directory) / "clean-2"
-        clean_2 = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", env={"KILN_OUT": str(clean_out_2)})
+        clean_2 = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline", env={"TANDOOR_OUT": str(clean_out_2)})
         clean_dir_2 = Path(clean_2["apk"]).parent
         assert {p.name: sha256(p) for p in out_dir.glob("*.apk")} == {p.name: sha256(p) for p in clean_dir_2.glob("*.apk")}
 
@@ -275,7 +275,7 @@ def check_engine(kiln_bin: str):
     generateLocaleConfig true
   }
 """)
-        no_univ = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        no_univ = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         assert Path(no_univ["apk"]).name == "app-arm64-v8a-debug.apk"
         # Stale universal APK was cleaned up; default 4 ABIs minus x86 leaves 3 split APKs.
         assert sorted(p.name for p in out_dir.glob("*.apk")) == [
@@ -306,7 +306,7 @@ def check_engine(kiln_bin: str):
   }
 }
 """, encoding="utf-8")
-        rel = kiln_run(kiln_bin, root, "build", "--variant", "release", "--once")
+        rel = tandoor_run(tandoor_bin, root, "build", "--variant", "release", "--once")
         rel_dir = Path(rel["apk"]).parent
         assert not rel["signed"] and Path(rel["apk"]).name == "app-universal-release-unsigned.apk"
         assert sorted(p.name for p in rel_dir.glob("*.apk")) == [
@@ -323,7 +323,7 @@ def check_engine(kiln_bin: str):
                 text=True,
             )
             assert "android:localeConfig(" in m_tree, m_tree
-        aab = kiln_run(kiln_bin, root, "build", "--variant", "release", "--bundle", "--once", "--locked", "--offline")
+        aab = tandoor_run(tandoor_bin, root, "build", "--variant", "release", "--bundle", "--once", "--locked", "--offline")
         with ZipFile(aab["bundle"]) as z:
             bundle_libs = sorted(n for n in z.namelist() if n.startswith("base/lib/"))
             assert sorted({n.split("/")[2] for n in bundle_libs}) == ["arm64-v8a", "armeabi-v7a", "x86", "x86_64"], bundle_libs
@@ -331,30 +331,30 @@ def check_engine(kiln_bin: str):
 
         release_offsets = app_xdl.read_text()
         app_xdl.write_text(release_offsets.replace('"arm64-v8a": 2', '"arm64-v8a": 7'))
-        bundle_again = kiln_run(kiln_bin, root, "build", "--variant", "release", "--bundle", "--once", "--locked", "--offline")
+        bundle_again = tandoor_run(tandoor_bin, root, "build", "--variant", "release", "--bundle", "--once", "--locked", "--offline")
         assert not bundle_again["steps"], bundle_again["steps"]
 
         # 8. Refusal checks: missing resources.properties, conflicting defaultLocale, duplicate manifest android:localeConfig.
         (root / "app/src/main/res/resources.properties").unlink()
-        missing = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", ok=False)
+        missing = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline", ok=False)
         assert "resources.properties" in json.dumps(missing), missing
 
         write_res("app/src/main/res/resources.properties", "unqualifiedResLocale=en-US\n")
         set_app_extra('  packaging { generateLocaleConfig true, defaultLocale "fr" }')
-        conflict = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", ok=False)
+        conflict = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline", ok=False)
         assert "conflicting defaultLocale" in json.dumps(conflict), conflict
 
         set_app_extra('  packaging { generateLocaleConfig true }')
         write_res("app/src/main/res/xml/manual_locales.xml", '<locale-config xmlns:android="http://schemas.android.com/apk/res/android"/>\n')
         app_manifest.write_text(orig_manifest.replace("<application", '<application android:localeConfig="@xml/manual_locales"'), encoding="utf-8")
-        dup_attr = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline", ok=False)
+        dup_attr = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline", ok=False)
         assert not dup_attr["ok"]
         app_manifest.write_text(orig_manifest, encoding="utf-8")
         (root / "app/src/main/res/xml/manual_locales.xml").unlink()
 
         # 9. Disabling splits and generateLocaleConfig cleans stale APKs and removes localeConfig cleanly.
         app_xdl.write_text(orig_app_xdl, encoding="utf-8")
-        plain = kiln_run(kiln_bin, root, "build", "--once", "--locked", "--offline")
+        plain = tandoor_run(tandoor_bin, root, "build", "--once", "--locked", "--offline")
         assert sorted(p.name for p in out_dir.glob("*.apk")) == ["app-debug.apk"]
         with ZipFile(plain["apk"]) as z:
             assert "res/xml/_generated_res_locale_config.xml" not in z.namelist()
@@ -367,7 +367,7 @@ def check_engine(kiln_bin: str):
     print("Engine ABI splits + generateLocaleConfig checks passed (cold, warm, edits, clean parity, release/bundle, refusals, cleanup)")
 
 
-def check_density(kiln_bin):
+def check_density(tandoor_bin):
     # Density splits were removed in AGP 9. Use the last 8.x DSL for the reference APKs.
     gradle = next((Path.home() / ".gradle/wrapper/dists").glob("gradle-9.4.1-*/**/bin/gradle"), None)
     sdk = find_android_home()
@@ -378,7 +378,7 @@ def check_density(kiln_bin):
             file = root / name
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(text)
-        write("kiln.xdl", 'project { name "density", defaultVariant "debug", tools { kotlin "2.3.0" } }')
+        write("tandoor.xdl", 'project { name "density", defaultVariant "debug", tools { kotlin "2.3.0" } }')
         app = """androidApplication {
   namespace "ex.app"
   applicationId "ex.app"
@@ -400,13 +400,13 @@ def check_density(kiln_bin):
     }
   }
 }"""
-        write("app/kiln.xdl", app)
+        write("app/tandoor.xdl", app)
         write("app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
         write("app/src/main/res/values/s.xml", '<resources><string name="greeting">Hello</string></resources>')
         for d in ["mdpi", "hdpi", "xxhdpi"]:
             write(f"app/src/main/res/drawable-{d}/mark.xml", '<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval"/>')
         def build():
-            return Path(kiln_run(kiln_bin, root, "build", "--once")["apk"]).parent
+            return Path(tandoor_run(tandoor_bin, root, "build", "--once")["apk"]).parent
         out = build()
         def hashes():
             return {f.name: sha256(f) for f in out.glob("*.apk")}
@@ -454,8 +454,8 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
 """)
             init = Path(__file__).resolve().parents[1] / "import/model.init.gradle"
             model = root / "model.json"
-            subprocess.run([gradle, "kilnModel", "assembleDebug", "-q", "--no-configuration-cache", "-I", init], cwd=root,
-                           env=dict(os.environ, ANDROID_HOME=str(sdk), KILN_MODEL=str(model), KILN_VARIANT="debug"), check=True)
+            subprocess.run([gradle, "tandoorModel", "assembleDebug", "-q", "--no-configuration-cache", "-I", init], cwd=root,
+                           env=dict(os.environ, ANDROID_HOME=str(sdk), TANDOOR_MODEL=str(model), TANDOOR_VARIANT="debug"), check=True)
             module = next(m for m in json.loads(model.read_text())["modules"] if m["path"] == ":app")
             assert not module["effective"].get("abiSplitUnsupported"), module["effective"]
             assert module["android"]["splits"]["density"] == {
@@ -477,16 +477,16 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
             print("Gradle 9.4.1 / AGP 8.13.2 density APK parity passed")
         else:
             print("Skipping live AGP 8.13.2 density parity (Gradle 9.4.1 unavailable)")
-        write("app/kiln.xdl", app.replace("pseudoLocalesEnabled true", "pseudoLocalesEnabled false")
+        write("app/tandoor.xdl", app.replace("pseudoLocalesEnabled true", "pseudoLocalesEnabled false")
               .replace("enable true", "enable true, universalApk false").replace("2.0 & test", "edited"))
         build()
         edited = hashes()
         assert "app-universal-debug.apk" not in edited and not (out / "apk-state-universal").exists()
         assert "en-rXA" not in dump(out / "app-mdpi-debug.apk", "configurations")
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         build()
         assert hashes() == edited
-        write("app/kiln.xdl", app)
+        write("app/tandoor.xdl", app)
         build()
         assert hashes() == baseline
         combined = app.replace("    density {", """    abi {
@@ -496,7 +496,7 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
       versionNames ["x86_64": "abi-version"]
     }
     density {""")
-        write("app/kiln.xdl", combined)
+        write("app/tandoor.xdl", combined)
         build()
         assert sorted(hashes()) == ["app-mdpiX86_64-debug.apk", "app-x86_64-debug.apk", "app-xxhdpiX86_64-debug.apk"]
         assert version_code(aapt, out / "app-mdpiX86_64-debug.apk") == 15
@@ -506,7 +506,7 @@ androidComponents.onVariants(androidComponents.selector().all()) { variant ->
         print("Density APKs, compatible screens, pseudo-locales and clean parity passed")
 
 
-def check_gradle_parity(kiln_bin: str, gradle_bin: Path):
+def check_gradle_parity(tandoor_bin: str, gradle_bin: Path):
     sdk = find_android_home()
     aapt2 = sdk / "build-tools/36.0.0/aapt2"
     init_script = Path(__file__).resolve().parents[1] / "import/model.init.gradle"
@@ -606,47 +606,47 @@ dependencies { implementation project(":lib") }
 """
         w("app/build.gradle", app_gradle)
 
-        # Build with Gradle 9.9.4 + emit kilnModel in one invocation.
+        # Build with Gradle 9.9.4 + emit tandoorModel in one invocation.
         model_path = root / "model.json"
         subprocess.run(
-            [str(gradle_bin), "kilnModel", "assembleDebug", "-q", "--no-daemon", "--no-configuration-cache", "-I", str(init_script)],
+            [str(gradle_bin), "tandoorModel", "assembleDebug", "-q", "--no-daemon", "--no-configuration-cache", "-I", str(init_script)],
             cwd=root,
-            env=dict(env, KILN_MODEL=str(model_path), KILN_VARIANT="debug"),
+            env=dict(env, TANDOOR_MODEL=str(model_path), TANDOOR_VARIANT="debug"),
             check=True,
         )
 
-        # Import into Kiln strictly (ZERO gaps, no --accept-gaps!).
+        # Import into Tandoor strictly (ZERO gaps, no --accept-gaps!).
         imp = subprocess.run(
-            [kiln_bin, "import", "--model", str(model_path), "--variant", "debug"],
+            [tandoor_bin, "import", "--model", str(model_path), "--variant", "debug"],
             cwd=root,
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
-        assert imp.returncode == 0, f"kiln import failed:\nSTDOUT:\n{imp.stdout}\nSTDERR:\n{imp.stderr}"
-        imported_app = (root / "app/kiln.xdl").read_text(encoding="utf-8")
+        assert imp.returncode == 0, f"tandoor import failed:\nSTDOUT:\n{imp.stdout}\nSTDERR:\n{imp.stderr}"
+        imported_app = (root / "app/tandoor.xdl").read_text(encoding="utf-8")
         assert "generateLocaleConfig true" in imported_app, imported_app
         assert "versionNames" in imported_app and "pseudoLocalesEnabled true" in imported_app, imported_app
         assert "abiFilters" in imported_app, imported_app
         assert "versionCodeOffsets" in imported_app and "versionCode 12340" in imported_app, imported_app
         assert "universalApk true" in imported_app and "arm64-v8a" in imported_app and "x86_64" in imported_app, imported_app
 
-        # Build with Kiln from the imported project and compare against Gradle's APKs.
-        built = kiln_run(kiln_bin, root, "build", "--variant", "debug", "--once", "--locked")
-        kiln_dir = Path(built["apk"]).parent
+        # Build with Tandoor from the imported project and compare against Gradle's APKs.
+        built = tandoor_run(tandoor_bin, root, "build", "--variant", "debug", "--once", "--locked")
+        tandoor_dir = Path(built["apk"]).parent
         gradle_dir = root / "app/build/outputs/apk/debug"
 
         gradle_apks = sorted(p.name for p in gradle_dir.glob("*.apk"))
-        kiln_apks = sorted(p.name for p in kiln_dir.glob("*.apk"))
-        assert kiln_apks == gradle_apks == [
+        tandoor_apks = sorted(p.name for p in tandoor_dir.glob("*.apk"))
+        assert tandoor_apks == gradle_apks == [
             "app-arm64-v8a-debug.apk",
             "app-universal-debug.apk",
             "app-x86_64-debug.apk",
-        ], (kiln_apks, gradle_apks)
+        ], (tandoor_apks, gradle_apks)
 
         for name in gradle_apks:
-            g_apk, k_apk = gradle_dir / name, kiln_dir / name
+            g_apk, k_apk = gradle_dir / name, tandoor_dir / name
             expected = 12342 if "arm64" in name else 12344 if "x86" in name else 12340
             assert version_code(aapt2, g_apk) == version_code(aapt2, k_apk) == expected, name
             for apk in (g_apk, k_apk):
@@ -668,15 +668,15 @@ dependencies { implementation project(":lib") }
                 assert set(k_locs) == set(g_locs), (name, xml, k_locs, g_locs)
 
         # Change an ABI name without touching the universal output. The edited APKs match a clean build.
-        before = {p.name: sha256(p) for p in kiln_dir.glob("*.apk")}
+        before = {p.name: sha256(p) for p in tandoor_dir.glob("*.apk")}
         assert "1.0-arm64-v8a" in imported_app
-        (root / "app/kiln.xdl").write_text(imported_app.replace("1.0-arm64-v8a", "2.0-arm64"))
-        kiln_run(kiln_bin, root, "build", "--variant", "debug", "--once", "--locked")
-        after = {p.name: sha256(p) for p in kiln_dir.glob("*.apk")}
+        (root / "app/tandoor.xdl").write_text(imported_app.replace("1.0-arm64-v8a", "2.0-arm64"))
+        tandoor_run(tandoor_bin, root, "build", "--variant", "debug", "--once", "--locked")
+        after = {p.name: sha256(p) for p in tandoor_dir.glob("*.apk")}
         assert [n for n in after if before[n] != after[n]] == ["app-arm64-v8a-debug.apk"]
-        clean = kiln_run(kiln_bin, root, "build", "--variant", "debug", "--once", "--locked", env={"KILN_OUT": str(root / "clean")})
+        clean = tandoor_run(tandoor_bin, root, "build", "--variant", "debug", "--once", "--locked", env={"TANDOOR_OUT": str(root / "clean")})
         assert after == {p.name: sha256(p) for p in Path(clean["apk"]).parent.glob("*.apk")}
-        (root / "app/kiln.xdl").write_text(imported_app)
+        (root / "app/tandoor.xdl").write_text(imported_app)
 
         # Variant-dependent offsets and names cannot be represented by per-filter constants.
         w("app/build.gradle", app_gradle + """
@@ -691,13 +691,13 @@ androidComponents.onVariants(androidComponents.selector().all()) { v ->
 """)
         bad_model = root / "bad-model.json"
         subprocess.run(
-            [str(gradle_bin), "kilnModel", "-q", "--no-daemon", "--no-configuration-cache", "-I", str(init_script)],
+            [str(gradle_bin), "tandoorModel", "-q", "--no-daemon", "--no-configuration-cache", "-I", str(init_script)],
             cwd=root,
-            env=dict(env, KILN_MODEL=str(bad_model), KILN_VARIANT="debug"),
+            env=dict(env, TANDOOR_MODEL=str(bad_model), TANDOOR_VARIANT="debug"),
             check=True,
         )
         refused = subprocess.run(
-            [kiln_bin, "import", "--model", str(bad_model), "--variant", "debug"],
+            [tandoor_bin, "import", "--model", str(bad_model), "--variant", "debug"],
             cwd=root,
             env=env,
             stdout=subprocess.PIPE,
@@ -716,11 +716,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gradle", type=Path, help="Optional path to gradle executable for AGP parity checks")
     args = parser.parse_args()
-    kiln_bin = find_kiln()
-    check_density(kiln_bin)
-    check_engine(kiln_bin)
+    tandoor_bin = find_tandoor()
+    check_density(tandoor_bin)
+    check_engine(tandoor_bin)
     gradle_bin = find_gradle(args.gradle)
     if gradle_bin:
-        check_gradle_parity(kiln_bin, gradle_bin)
+        check_gradle_parity(tandoor_bin, gradle_bin)
     else:
         print("Skipping Gradle parity check (no gradle binary found)")

@@ -323,7 +323,7 @@ fn default_debug_keystores_with(env: impl Fn(&str) -> Option<PathBuf>, user_home
 }
 
 /// Where Android's tools keep the debug keystore of this user. Using the same one lets an app that Gradle installed
-/// be updated by Kiln and the other way round.
+/// be updated by Tandoor and the other way round.
 pub fn default_debug_keystore() -> Result<PathBuf> {
     default_debug_keystore_with(|n| std::env::var_os(n).filter(|v| !v.is_empty()).map(PathBuf::from))
 }
@@ -431,7 +431,7 @@ mod tests {
 
     #[test]
     fn default_debug_keystore_follows_agp_xdg_and_rejects_project_local_stores() {
-        let root = std::env::temp_dir().join(format!("kiln-sign-xdg-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("tandoor-sign-xdg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let home = root.join("home/runner");
         let xdg = home.join(".config");

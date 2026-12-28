@@ -22,8 +22,8 @@ class LintParity(unittest.TestCase):
         with TemporaryDirectory() as tmp:
             ref, app = Path(tmp) / "ref", Path(tmp) / "app"
             gradle = ref / "androidApp/build/reports/lint-results-debug.xml"
-            kiln = app / ".kiln/debug/androidApp/lint/results.xml"
-            for root, report in ((ref, gradle), (app, kiln)):
+            tandoor = app / ".tandoor/debug/androidApp/lint/results.xml"
+            for root, report in ((ref, gradle), (app, tandoor)):
                 report.parent.mkdir(parents=True)
                 (root / "androidApp").mkdir(exist_ok=True)
                 (root / "androidApp/lint-baseline.xml").write_text("<issues/>")
@@ -34,11 +34,11 @@ class LintParity(unittest.TestCase):
 
             def check():
                 check_lint(ref, app, {}, lambda *a: None,
-                           lambda *a: {"reports": [{"ok": True, "files": [str(kiln)]}]}, RuntimeError)
+                           lambda *a: {"reports": [{"ok": True, "files": [str(tandoor)]}]}, RuntimeError)
 
             check()
-            xml = kiln.read_text()
-            kiln.write_text(xml.replace("2 warnings", "1 warning").replace("Check ", "Private "))
+            xml = tandoor.read_text()
+            tandoor.write_text(xml.replace("2 warnings", "1 warning").replace("Check ", "Private "))
             with self.assertRaisesRegex(RuntimeError, r"only_gradle=2 \(active=1 baseline_errors=0 baseline_warnings=1 baseline_hints=0\)") as failure:
                 check()
             self.assertNotIn("Private", str(failure.exception))
@@ -46,10 +46,10 @@ class LintParity(unittest.TestCase):
             for old, new in (("2 warnings", "1 warning"), ("Rule", "Other"), ("lib/", "other/"),
                              ('column="2"', 'column="3"'), ("Check ", "Different "), ("Warning", "Invalid"),
                              ('line="5"', 'line="6"'), ("Warning", "Error"), ("LintBaseline", "Other")):
-                kiln.write_text(xml.replace(old, new))
+                tandoor.write_text(xml.replace(old, new))
                 with self.assertRaisesRegex(RuntimeError, "lint:"):
                     check()
-            kiln.write_text(xml)
+            tandoor.write_text(xml)
             (app / "androidApp/lint-baseline.xml").write_text("changed")
             with self.assertRaisesRegex(RuntimeError, "baseline changed"):
                 check()

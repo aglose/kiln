@@ -54,7 +54,7 @@ fn parts(p: &Project, out: &mut Vec<Diag>) {
             if other.is_asset_pack() {
                 out.push(at(&d.from, format!("{to} is an asset pack; no module can use its files while it is built"), "take it out here, and name it in `assetPacks` of the app"));
             } else if other.is_feature() {
-                let message = if m.is_feature() { format!("{to} is a dynamic feature; Kiln does not support one that depends on another") } else { format!("{to} is a dynamic feature; no module can depend on it") };
+                let message = if m.is_feature() { format!("{to} is a dynamic feature; Tandoor does not support one that depends on another") } else { format!("{to} is a dynamic feature; no module can depend on it") };
                 out.push(at(&d.from, message, "move what both need into the app or a library"));
             }
         }

@@ -1,6 +1,6 @@
 //! Reads a schema (`.xdls`): which blocks and properties exist, their types, and their documentation.
 //!
-//! Kiln's own schema is `kiln.xdls`, embedded here. The reader takes any schema that stays in one package and uses no
+//! Tandoor's own schema is `tandoor.xdls`, embedded here. The reader takes any schema that stays in one package and uses no
 //! `import` and no `matches` pattern; those are errors, not ignored.
 
 use crate::diag::Diag;
@@ -8,8 +8,8 @@ use crate::syntax::{doc_lines, fail, Document, Fail, Kind, Parser, Pos, Value, T
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-/// The schema of `kiln.xdl`, as text.
-pub const KILN: &str = include_str!("kiln.xdls");
+/// The schema of `tandoor.xdl`, as text.
+pub const TANDOOR: &str = include_str!("tandoor.xdls");
 
 pub type Id = usize;
 
@@ -191,10 +191,10 @@ struct Reader<'a> {
 }
 
 impl Schema {
-    /// Kiln's schema. It is part of the program, so a mistake in it is a bug that the first test finds.
-    pub fn kiln() -> &'static Schema {
+    /// Tandoor's schema. It is part of the program, so a mistake in it is a bug that the first test finds.
+    pub fn tandoor() -> &'static Schema {
         static SCHEMA: OnceLock<Schema> = OnceLock::new();
-        SCHEMA.get_or_init(|| Schema::parse("kiln.xdls", KILN).unwrap_or_else(|e| panic!("{e}")))
+        SCHEMA.get_or_init(|| Schema::parse("tandoor.xdls", TANDOOR).unwrap_or_else(|e| panic!("{e}")))
     }
 
     pub fn parse(file: &str, text: &str) -> Result<Schema, Diag> {
@@ -486,7 +486,7 @@ impl Reader<'_> {
                     self.p.newlines();
                     continue;
                 }
-                "import" => return fail(at, "a schema of Kiln is one file; 'import' is outside its subset", ""),
+                "import" => return fail(at, "a schema of Tandoor is one file; 'import' is outside its subset", ""),
                 "type" => {
                     let (name, _) = self.word()?;
                     self.p.newlines();
@@ -645,7 +645,7 @@ impl Reader<'_> {
             return Ok(Pred::Range(lo, hi));
         }
         if self.is("matches") {
-            return fail(at, "'matches' is outside Kiln's subset of the schema language", "use `it in [...]` or `length in ...`");
+            return fail(at, "'matches' is outside Tandoor's subset of the schema language", "use `it in [...]` or `length in ...`");
         }
         let mut op = String::new();
         while matches!(self.p.shown(), ">" | "<" | "=") {
@@ -656,7 +656,7 @@ impl Reader<'_> {
         match (op.as_str(), &v.kind) {
             ("==", Kind::Sym(_) | Kind::Str(_)) => Ok(Pred::In(vec![v])),
             (">" | ">=" | "<" | "<=" | "==", Kind::Int(i)) => Ok(Pred::Compare(op.into(), *i)),
-            _ => fail(at, "this condition is outside Kiln's subset of the schema language", ""),
+            _ => fail(at, "this condition is outside Tandoor's subset of the schema language", ""),
         }
     }
 

@@ -1,6 +1,6 @@
 """Verify ktlint, detekt and `metadataRules` in a small project.
 
-Needs `kiln` on PATH, JAVA_HOME (JDK 21), ANDROID_HOME, and Maven Central for the first lock. Everything after a lock runs with
+Needs `tandoor` on PATH, JAVA_HOME (JDK 21), ANDROID_HOME, and Maven Central for the first lock. Everything after a lock runs with
 --locked --offline. With `--gradle FILE`, that Gradle resolves the same libraries with the same rules, and must agree.
 """
 import argparse
@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 options = argparse.ArgumentParser(description=__doc__)
 options.add_argument("--gradle", help="also compare the metadata rules with this Gradle")
@@ -26,8 +26,8 @@ def write(path, text):
     path.write_text(text)
 
 
-def kiln(root, *args, success=True, env=None):
-    result = subprocess.run(["kiln", *args], cwd=root, env=env or environment, text=True, capture_output=True)
+def tandoor(root, *args, success=True, env=None):
+    result = subprocess.run(["tandoor", *args], cwd=root, env=env or environment, text=True, capture_output=True)
     assert (result.returncode == 0) == success, (args, result.stdout, result.stderr)
     return result
 
@@ -35,7 +35,7 @@ def kiln(root, *args, success=True, env=None):
 def style(root, *args, success=True, env=None):
     """What `check-style` says, without network and with the lock as it is."""
     command = args if args[:1] == ("format",) else ("check-style", *args)
-    result = kiln(root, *command, "--json", *FIXED, success=success, env=env)
+    result = tandoor(root, *command, "--json", *FIXED, success=success, env=env)
     data = json.loads(result.stdout)
     assert data["ok"] == success, data
     data["ran"] = sorted(s["step"] for s in data["steps"])
@@ -44,9 +44,9 @@ def style(root, *args, success=True, env=None):
 
 
 def lists(root):
-    """The lists of kiln.lock and the checksums of the libraries."""
+    """The lists of tandoor.lock and the checksums of the libraries."""
     found, files, current = {}, {}, None
-    for line in (root / "kiln.lock").read_text().splitlines():
+    for line in (root / "tandoor.lock").read_text().splitlines():
         if line.startswith("["):
             current = found.setdefault(line[1:-1], [])
         elif line.startswith("library "):
@@ -58,7 +58,7 @@ def lists(root):
 
 
 def check_tools(root):
-    write(root / "kiln.xdl", """project {
+    write(root / "tandoor.xdl", """project {
   name "style"
   tools { kotlin "2.3.0" }
   defaults [
@@ -71,8 +71,8 @@ def check_tools(root):
     write(root / "config/detekt.yml", "style:\n  MagicNumber:\n    active: true\nformatting:\n  NoTabs:\n    active: true\n")
     write(root / ".editorconfig", "root = true\n[*.{kt,kts}]\nktlint_code_style = ktlint_official\n")
     module = "jvmLibrary {\n  ktlint {}\n%s}\n"
-    write(root / "one/kiln.xdl", module % '  detekt { baseline "detekt-baseline.xml" }\n')
-    write(root / "two/kiln.xdl", module % "")
+    write(root / "one/tandoor.xdl", module % '  detekt { baseline "detekt-baseline.xml" }\n')
+    write(root / "two/tandoor.xdl", module % "")
     write(root / "one/detekt-baseline.xml", "<SmellBaseline><ManuallySuppressedIssues/><CurrentIssues>"
           "<ID>MagicNumber:Known.kt$42</ID></CurrentIssues></SmellBaseline>\n")
     one, two = root / "one/src/main/kotlin/one", root / "two/src/main/kotlin/two"
@@ -80,7 +80,7 @@ def check_tools(root):
     write(one / "Added.kt", "package one\n\nfun added(n: Int): Int = n + 1\n")
     write(two / "Clean.kt", "package two\n\nfun clean(): Int = 2\n")
     write(two / "generated/Made.kt", "package two.generated\nfun   made( ) = 3")
-    kiln(root, "lock")
+    tandoor(root, "lock")
 
     # The lock names every file of the tools with its checksum.
     found, files = lists(root)
@@ -91,7 +91,7 @@ def check_tools(root):
         assert any(wanted in parts for parts in tools.values()), wanted
     for part in {p for parts in tools.values() for p in parts}:
         assert files[part] and all(len(checksum) == 64 for _, checksum in files[part]), part
-    lock = (root / "kiln.lock").read_bytes()
+    lock = (root / "tandoor.lock").read_bytes()
 
     # Clean sources: every step runs once, then none.
     every = [":one detekt", ":one ktlint", ":two ktlint"]
@@ -111,7 +111,7 @@ def check_tools(root):
     again = style(root, success=False)
     assert again["problems"] == first["problems"] and again["ran"] == first["ran"], again
     assert (two / "Clean.kt").read_text() == bad, "a check changed the sources"
-    text = kiln(root, "check-style", *FIXED, success=False)
+    text = tandoor(root, "check-style", *FIXED, success=False)
     assert "two/src/main/kotlin/two/Clean.kt:3:" in text.stdout + text.stderr
     fixed = style(root, "--fix")
     assert fixed["formatted"] == ["two/src/main/kotlin/two/Clean.kt"], fixed
@@ -176,27 +176,27 @@ def check_tools(root):
     data = style(root, success=False)
     assert [f["step"] for f in data["failed"]] == [":one detekt"] and not data["problems"], data
     config.unlink()
-    assert "config/detekt.yml" in str(kiln(root, "check-style", *FIXED, success=False))
+    assert "config/detekt.yml" in str(tandoor(root, "check-style", *FIXED, success=False))
     config.write_text(good)
     assert style(root)["ran"] == [":one detekt"]
-    empty = dict(environment, KILN_STORE=str(root.parent / "empty"), GRADLE_USER_HOME=str(root.parent / "empty"))
+    empty = dict(environment, TANDOOR_STORE=str(root.parent / "empty"), GRADLE_USER_HOME=str(root.parent / "empty"))
     write(two / "Clean.kt", bad)
-    kiln(root, "check-style", *FIXED, success=False, env=empty)
+    tandoor(root, "check-style", *FIXED, success=False, env=empty)
     style(root, "--fix")
     # Another version is another lock.
-    project = root / "kiln.xdl"
+    project = root / "tandoor.xdl"
     before = project.read_text()
     project.write_text(before.replace('Detekt { version "1.23.8"', 'Detekt { version "1.23.7"'))
-    assert "does not fit" in str(kiln(root, "check-style", *FIXED, success=False))
+    assert "does not fit" in str(tandoor(root, "check-style", *FIXED, success=False))
     project.write_text(before)
 
     # A clean start finds the same, with the same lock.
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     assert style(root)["ran"] == every
-    assert (root / "kiln.lock").read_bytes() == lock
-    (root / "kiln.lock").unlink()
-    kiln(root, "lock", "--offline")
-    assert (root / "kiln.lock").read_bytes() == lock
+    assert (root / "tandoor.lock").read_bytes() == lock
+    (root / "tandoor.lock").unlink()
+    tandoor(root, "lock", "--offline")
+    assert (root / "tandoor.lock").read_bytes() == lock
 
 
 def publish(repository, name, dependencies=()):
@@ -233,14 +233,14 @@ def check_metadata(root):
 
     def project(name, repository, extra, parts):
         folder = root / name
-        write(folder / "kiln.xdl", f"""project {{
+        write(folder / "tandoor.xdl", f"""project {{
   name "metadata"
   tools {{ kotlin "2.3.0", androidBuildTools "36.0.0" }}
   repositories [{{ url "{repository.as_uri()}" }}, :google, :mavenCentral]{extra}
   defaults [Module {{ java 11 }}, Android {{ compileSdk 36, minSdk 24 }}]
 }}
 """)
-        write(folder / "app/kiln.xdl", f"""androidApplication {{
+        write(folder / "app/tandoor.xdl", f"""androidApplication {{
   applicationId "test.app"
   namespace "test.app"
   versionCode 1
@@ -254,7 +254,7 @@ def check_metadata(root):
         return folder
 
     def build(folder, *flags, success=True):
-        return json.loads(kiln(folder, "build", "--variant", "debug", "--once", "--json", *flags, success=success).stdout)
+        return json.loads(tandoor(folder, "build", "--variant", "debug", "--once", "--json", *flags, success=success).stdout)
 
     def ours(found):
         return {name: [p for p in parts if p.startswith("sample:")] for name, parts in found.items() if ":app" in name}
@@ -276,14 +276,14 @@ def check_metadata(root):
     assert "sample:parts:1" in ours(lists(broken)[0])["runtime :app debug"]
     assert not build(ruled, *FIXED)["steps"]
     # The lock depends on nothing but the build files, and changes with the rules.
-    lock = (ruled / "kiln.lock").read_bytes()
-    (ruled / "kiln.lock").unlink()
-    kiln(ruled, "lock", "--variant", "debug")
-    assert (ruled / "kiln.lock").read_bytes() == lock
-    text = (ruled / "kiln.xdl").read_text()
-    write(ruled / "kiln.xdl", text.replace(', removeDependency ["sample:junk"]', ""))
-    assert "does not fit" in str(kiln(ruled, "build", "--variant", "debug", "--once", "--locked", success=False))
-    kiln(ruled, "lock")
+    lock = (ruled / "tandoor.lock").read_bytes()
+    (ruled / "tandoor.lock").unlink()
+    tandoor(ruled, "lock", "--variant", "debug")
+    assert (ruled / "tandoor.lock").read_bytes() == lock
+    text = (ruled / "tandoor.xdl").read_text()
+    write(ruled / "tandoor.xdl", text.replace(', removeDependency ["sample:junk"]', ""))
+    assert "does not fit" in str(tandoor(ruled, "build", "--variant", "debug", "--once", "--locked", success=False))
+    tandoor(ruled, "lock")
     assert "sample:junk:1" in ours(lists(ruled)[0])["runtime :app debug"]
 
     if options.gradle:
@@ -316,7 +316,7 @@ tasks.register('show') {{
 with tempfile.TemporaryDirectory() as folder:
     folder = Path(folder).resolve()
     # Nothing of this machine's own caches: what the lock names must be enough.
-    environment = dict(os.environ, KILN_STORE=str(folder / "store"), GRADLE_USER_HOME=str(folder / "gradle-home"))
+    environment = dict(os.environ, TANDOOR_STORE=str(folder / "store"), GRADLE_USER_HOME=str(folder / "gradle-home"))
     check_tools(folder / "style project")
     check_metadata(folder / "metadata")
 print("ktlint, detekt and metadata rules: ok")

@@ -22,7 +22,7 @@ kmpLibrary {
 }
 ```
 
-Put sources in `src/nonWebMain/kotlin` and `src/nonAndroidMain/kotlin`. Each target gets the source directories and dependencies reachable from its own leaf. Kiln visits shared ancestors once. In this example an edit to `nonAndroidMain` affects JVM and iOS. Android can reuse its previous result. A shared set can introduce an `expect` that its children implement or supply an `actual` for a parent declaration.
+Put sources in `src/nonWebMain/kotlin` and `src/nonAndroidMain/kotlin`. Each target gets the source directories and dependencies reachable from its own leaf. Tandoor visits shared ancestors once. In this example an edit to `nonAndroidMain` affects JVM and iOS. Android can reuse its previous result. A shared set can introduce an `expect` that its children implement or supply an `actual` for a parent declaration.
 
 ## Rules
 
@@ -33,6 +33,6 @@ Put sources in `src/nonWebMain/kotlin` and `src/nonAndroidMain/kotlin`. Each tar
 
 ## Migration and verification
 
-`kiln import` reads the direct parents reported by Gradle. `kiln check --gradle` compares the effective source graph for every target, including test sources. An earlier comparison becomes stale if that graph changes.
+`tandoor import` reads the direct parents reported by Gradle. `tandoor check --gradle` compares the effective source graph for every target, including test sources. An earlier comparison becomes stale if that graph changes.
 
-Run `python3 -u engine/tests/kmp_hierarchy.py` from the repository root with Kiln on PATH, JDK 21, Android SDK 36 and `GRADLE` set to Gradle 9.9.4's executable. The fixture compiles a JVM JAR with Gradle, imports the graph, checks which classes land in Kiln's JAR and AAR, compares incremental and clean outputs, and checks that an altered model fails. With Kotlin/Native 2.4.21 on Apple silicon it also checks the iOS simulator KLIB.
+Run `python3 -u engine/tests/kmp_hierarchy.py` from the repository root with Tandoor on PATH, JDK 21, Android SDK 36 and `GRADLE` set to Gradle 9.9.4's executable. The fixture compiles a JVM JAR with Gradle, imports the graph, checks which classes land in Tandoor's JAR and AAR, compares incremental and clean outputs, and checks that an altered model fails. With Kotlin/Native 2.4.21 on Apple silicon it also checks the iOS simulator KLIB.

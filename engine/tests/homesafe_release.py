@@ -1,6 +1,6 @@
 """Strict private Android release AAB qualification gate.
 
-Qualifies a Kiln-built release Android App Bundle (.aab) against a Gradle
+Qualifies a Tandoor-built release Android App Bundle (.aab) against a Gradle
 reference release AAB using fail-closed static checks:
 - Release identity (package, versionCode, versionName, SDK levels, non-debug
   package and manifest, launchable activities, normalized manifest XML,
@@ -49,7 +49,7 @@ import tempfile
 from zipfile import BadZipFile, ZipFile
 import zlib
 
-from homesafe import Blocked, checkout, kiln, run
+from homesafe import Blocked, checkout, tandoor, run
 
 ANDROID_NS = "http://schemas.android.com/apk/res/android"
 MAIN_ACTION = "android.intent.action.MAIN"
@@ -1651,7 +1651,7 @@ def _format_resource_table_diff(diffs):
         if only_l:
             items.append(f"only_gradle={only_l}")
         if only_r:
-            items.append(f"only_kiln={only_r}")
+            items.append(f"only_tandoor={only_r}")
         if changed:
             items.append(f"changed={changed}")
         parts.append(f"{label}:{'/'.join(items)}")
@@ -1670,7 +1670,7 @@ def _format_r8_class_diff(ref, cand):
     unmerged_ref = len(real_ref - cand["r8_inlined_classes"])
     unmerged_cand = len(real_cand - ref["r8_inlined_classes"])
     return (
-        f"R8 mapping classes differ (only_gradle={len(only_ref_cls)} only_kiln={len(only_cand_cls)}; "
+        f"R8 mapping classes differ (only_gradle={len(only_ref_cls)} only_tandoor={len(only_cand_cls)}; "
         f"synth={synth_ref}/{synth_cand} merged={merged_ref}/{merged_cand} "
         f"unmerged={unmerged_ref}/{unmerged_cand})"
     )
@@ -1708,7 +1708,7 @@ def _collect_aab_diffs(
         add("identity", "AAB versionName does not match expected versionName")
 
     if ref["modules"] != cand["modules"]:
-        add("modules", f"AAB module inventory differs (gradle={len(ref['modules'])} kiln={len(cand['modules'])})")
+        add("modules", f"AAB module inventory differs (gradle={len(ref['modules'])} tandoor={len(cand['modules'])})")
     if ref["manifests"] != cand["manifests"]:
         add("manifest", "AAB decoded manifest differs")
     if ref["resource_packages"] != cand["resource_packages"]:
@@ -1727,7 +1727,7 @@ def _collect_aab_diffs(
         add(
             "abi",
             f"AAB ABIs differ (only_gradle={sorted(ref['abis'] - cand['abis'])} "
-            f"only_kiln={sorted(cand['abis'] - ref['abis'])})",
+            f"only_tandoor={sorted(cand['abis'] - ref['abis'])})",
         )
     if expected_abi_set is not None and ref["abis"] != expected_abi_set:
         add(
@@ -1742,7 +1742,7 @@ def _collect_aab_diffs(
             "native",
             f"AAB native library inventory differs ("
             f"only_gradle={len(ref['native_hashes'].keys() - cand['native_hashes'].keys())} "
-            f"only_kiln={len(cand['native_hashes'].keys() - ref['native_hashes'].keys())})",
+            f"only_tandoor={len(cand['native_hashes'].keys() - ref['native_hashes'].keys())})",
         )
     else:
         native_diffs = sum(1 for k, v in ref["native_hashes"].items() if cand["native_hashes"][k] != v)
@@ -1758,7 +1758,7 @@ def _collect_aab_diffs(
     if only_ref_svcs or only_cand_svcs:
         add(
             "services",
-            f"AAB service loader inventory differs (only_gradle={len(only_ref_svcs)} only_kiln={len(only_cand_svcs)})",
+            f"AAB service loader inventory differs (only_gradle={len(only_ref_svcs)} only_tandoor={len(only_cand_svcs)})",
         )
     else:
         svc_diffs = sum(1 for k, v in ref["services"].items() if cand["services"][k] != v)
@@ -1772,7 +1772,7 @@ def _collect_aab_diffs(
             "payload",
             f"AAB payload inventory differs ("
             f"only_gradle={dict(Counter(_payload_bucket(n) for n in only_ref_entries))} "
-            f"only_kiln={dict(Counter(_payload_bucket(n) for n in only_cand_entries))})",
+            f"only_tandoor={dict(Counter(_payload_bucket(n) for n in only_cand_entries))})",
         )
     else:
         payload_diffs = Counter()
@@ -1816,7 +1816,7 @@ def _collect_aab_diffs(
                 "dependencies",
                 f"AAB dependencies.pb libraries differ ("
                 f"only_gradle={len(r_libs.keys() - c_libs.keys())} "
-                f"only_kiln={len(c_libs.keys() - r_libs.keys())})",
+                f"only_tandoor={len(c_libs.keys() - r_libs.keys())})",
             )
         else:
             dig_diffs = sum(1 for k, v in r_libs.items() if c_libs[k] != v)
@@ -1828,7 +1828,7 @@ def _collect_aab_diffs(
             "debug_symbols",
             f"AAB native debug symbols inventory differs ("
             f"only_gradle={len(ref['debug_symbols'].keys() - cand['debug_symbols'].keys())} "
-            f"only_kiln={len(cand['debug_symbols'].keys() - ref['debug_symbols'].keys())})",
+            f"only_tandoor={len(cand['debug_symbols'].keys() - ref['debug_symbols'].keys())})",
         )
     else:
         sym_diffs = sum(1 for k, v in ref["debug_symbols"].items() if cand["debug_symbols"][k] != v)
@@ -1844,14 +1844,14 @@ def _collect_aab_diffs(
             only_ref, only_cand = _compare_counter(ref["compose_map"], cand["compose_map"])
             add(
                 "r8_compose",
-                f"R8 Compose stack trace entries differ (only_gradle={only_ref} only_kiln={only_cand})",
+                f"R8 Compose stack trace entries differ (only_gradle={only_ref} only_tandoor={only_cand})",
             )
         only_ref_kept = ref["r8_kept_classes"] - cand["r8_kept_classes"]
         only_cand_kept = cand["r8_kept_classes"] - ref["r8_kept_classes"]
         if only_ref_kept or only_cand_kept:
             add(
                 "r8_kept_classes",
-                f"R8 kept unobfuscated classes differ (only_gradle={len(only_ref_kept)} only_kiln={len(only_cand_kept)})",
+                f"R8 kept unobfuscated classes differ (only_gradle={len(only_ref_kept)} only_tandoor={len(only_cand_kept)})",
             )
         if ref["r8_classes"] != cand["r8_classes"]:
             add("r8_classes", _format_r8_class_diff(ref, cand))
@@ -1940,7 +1940,7 @@ def diagnose_aabs(
     if ref["dependencies_metadata_only"] != cand["dependencies_metadata_only"]:
         notes.append(
             f"dependencies.pb metadata-only (non-digest) entries differ "
-            f"(gradle={ref['dependencies_metadata_only']} kiln={cand['dependencies_metadata_only']})"
+            f"(gradle={ref['dependencies_metadata_only']} tandoor={cand['dependencies_metadata_only']})"
         )
 
     return {
@@ -1957,18 +1957,18 @@ def diagnose_aabs(
             "services": len(ref["services"]),
             "dex_version": ref["dex_version"],
             "gradle_dex_files": ref["dex_files"],
-            "kiln_dex_files": cand["dex_files"],
+            "tandoor_dex_files": cand["dex_files"],
             "gradle_dex_class_defs": ref["dex_class_defs"],
-            "kiln_dex_class_defs": cand["dex_class_defs"],
+            "tandoor_dex_class_defs": cand["dex_class_defs"],
             "gradle_r8_classes": len(ref["r8_classes"]),
-            "kiln_r8_classes": len(cand["r8_classes"]),
+            "tandoor_r8_classes": len(cand["r8_classes"]),
             "gradle_r8_kept_classes": len(ref["r8_kept_classes"]),
-            "kiln_r8_kept_classes": len(cand["r8_kept_classes"]),
+            "tandoor_r8_kept_classes": len(cand["r8_kept_classes"]),
             "gradle_r8_compose_entries": sum(ref["compose_map"].values()),
-            "kiln_r8_compose_entries": sum(cand["compose_map"].values()),
+            "tandoor_r8_compose_entries": sum(cand["compose_map"].values()),
             "dependencies_with_digest": len(ref["dependencies_digest_libs"]),
             "gradle_dependencies_metadata_only": ref["dependencies_metadata_only"],
-            "kiln_dependencies_metadata_only": cand["dependencies_metadata_only"],
+            "tandoor_dependencies_metadata_only": cand["dependencies_metadata_only"],
             "baseline_profile_present": ref["has_profile"],
             "debug_symbols": len(ref["debug_symbols"]),
         },
@@ -2044,7 +2044,7 @@ def qualify(
     cand_rules = parse_r8_configuration(cand_cfg_path, "candidate")
     if ref_rules != cand_rules:
         only_ref, only_cand = _compare_counter(ref_rules, cand_rules)
-        raise Blocked(f"R8 configuration rules differ (only_gradle={only_ref} only_kiln={only_cand})")
+        raise Blocked(f"R8 configuration rules differ (only_gradle={only_ref} only_tandoor={only_cand})")
 
     if (ref_seeds_path is None) != (cand_seeds_path is None):
         raise Blocked("R8 seeds.txt presence differs")
@@ -2054,7 +2054,7 @@ def qualify(
         cand_seeds = parse_r8_seeds(cand_seeds_path, "candidate")
         if ref_seeds != cand_seeds:
             only_ref, only_cand = _compare_counter(ref_seeds, cand_seeds)
-            raise Blocked(f"R8 seeds differ (only_gradle={only_ref} only_kiln={only_cand})")
+            raise Blocked(f"R8 seeds differ (only_gradle={only_ref} only_tandoor={only_cand})")
         seeds_count = sum(ref_seeds.values())
 
     r8_map_findings = _collect_aab_diffs(
@@ -2081,7 +2081,7 @@ def qualify(
             "services": len(ref["services"]),
             "dex_version": ref["dex_version"],
             "gradle_dex_files": ref["dex_files"],
-            "kiln_dex_files": cand["dex_files"],
+            "tandoor_dex_files": cand["dex_files"],
             "r8_rules": sum(ref_rules.values()),
             "r8_mapped_classes": len(ref["r8_classes"]),
             "r8_kept_classes": len(ref["r8_kept_classes"]),
@@ -2112,9 +2112,9 @@ def sanitized_env(work, base_env=None):
     android_home = work / "android-home"
     android_home.mkdir(parents=True, exist_ok=True)
     env.update(
-        KILN_STRICT_IMPORT="1",
-        KILN_STORE=str(work / "store"),
-        KILN_CACHE="off",
+        TANDOOR_STRICT_IMPORT="1",
+        TANDOOR_STORE=str(work / "store"),
+        TANDOOR_CACHE="off",
         ANDROID_USER_HOME=str(android_home),
         GRADLE_USER_HOME=str(work / "gradle-home"),
         GRADLE_OPTS="-Dorg.gradle.daemon=false",
@@ -2146,22 +2146,22 @@ def gate(
     checkout(Path(source), project, env, Path(services) if services is not None else None)
     shutil.copytree(project, reference, symlinks=True)
 
-    kiln(project, env, "import", variant, "--android-only")
-    lock_file = project / "kiln.lock"
+    tandoor(project, env, "import", variant, "--android-only")
+    lock_file = project / "tandoor.lock"
     if (
-        not (project / "kiln.xdl").is_file()
+        not (project / "tandoor.xdl").is_file()
         or not lock_file.is_file()
-        or not (project / ".kiln/gradle.json").is_file()
-        or (project / ".kiln/import-pending").exists()
+        or not (project / ".tandoor/gradle.json").is_file()
+        or (project / ".tandoor/import-pending").exists()
     ):
         raise Blocked("import: missing generated files or pending import marker")
     lock_bytes = lock_file.read_bytes()
     if b"[import scope]\nandroid\n" not in lock_bytes:
-        raise Blocked("import: missing android-only scope in kiln.lock")
+        raise Blocked("import: missing android-only scope in tandoor.lock")
 
-    kiln(project, env, "check", variant, "--android-only", "--offline", "--model", ".kiln/gradle.json")
+    tandoor(project, env, "check", variant, "--android-only", "--offline", "--model", ".tandoor/gradle.json")
     if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
-        raise Blocked("check: kiln.lock changed")
+        raise Blocked("check: tandoor.lock changed")
 
     gradle_task = f":androidApp:bundle{variant[0].upper()}{variant[1:]}"
     run(reference, env, ["./gradlew", "--no-daemon", "--no-scan", gradle_task], "Gradle bundle")
@@ -2169,18 +2169,18 @@ def gate(
     if len(aabs) != 1:
         raise Blocked(f"expected one Gradle release AAB (found {len(aabs)})")
 
-    report = kiln(project, env, "build", variant, ":androidApp", "--bundle", "--once", "--locked")
+    report = tandoor(project, env, "build", variant, ":androidApp", "--bundle", "--once", "--locked")
     if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
-        raise Blocked("build: kiln.lock changed")
+        raise Blocked("build: tandoor.lock changed")
     bundle_rel = report.get("bundle")
     if report.get("signed") is not True or not isinstance(bundle_rel, str):
-        raise Blocked("invalid Kiln AAB output")
+        raise Blocked("invalid Tandoor AAB output")
     try:
         candidate_aab = (project / bundle_rel).resolve(strict=True)
     except OSError:
-        raise Blocked("invalid Kiln AAB output") from None
+        raise Blocked("invalid Tandoor AAB output") from None
     if not candidate_aab.is_file() or not candidate_aab.is_relative_to(project.resolve()):
-        raise Blocked("invalid Kiln AAB output")
+        raise Blocked("invalid Tandoor AAB output")
 
     return qualify(
         aabs[0],
@@ -2230,7 +2230,7 @@ def _format_human_summary(result):
             f"abis={','.join(checks['abis']) or 'none'} native_libs={checks['native_libraries']} "
             f"payload={checks['payload_entries']} services={checks['services']} "
             f"dex_ver={checks['dex_version']} "
-            f"dex_files=(gradle={checks['gradle_dex_files']},kiln={checks['kiln_dex_files']}) "
+            f"dex_files=(gradle={checks['gradle_dex_files']},tandoor={checks['tandoor_dex_files']}) "
             f"r8_rules={checks['r8_rules']} r8_classes={checks['r8_mapped_classes']} "
             f"r8_kept={checks['r8_kept_classes']} r8_compose={checks['r8_compose_entries']} "
             f"r8_seeds={checks['r8_seeds']} deps={checks['dependencies_with_digest']}"
@@ -2250,11 +2250,11 @@ def _format_diagnostics_summary(result):
             f"Summary: modules={summary['modules']} abis={','.join(summary['abis']) or 'none'} "
             f"native_libs={summary['native_libraries']} payload={summary['payload_entries']} "
             f"services={summary['services']} dex_ver={summary['dex_version']} "
-            f"dex_files=(gradle={summary['gradle_dex_files']},kiln={summary['kiln_dex_files']}) "
-            f"dex_classes=(gradle={summary['gradle_dex_class_defs']},kiln={summary['kiln_dex_class_defs']}) "
-            f"r8_classes=(gradle={summary['gradle_r8_classes']},kiln={summary['kiln_r8_classes']}) "
-            f"r8_kept=(gradle={summary['gradle_r8_kept_classes']},kiln={summary['kiln_r8_kept_classes']}) "
-            f"r8_compose=(gradle={summary['gradle_r8_compose_entries']},kiln={summary['kiln_r8_compose_entries']}) "
+            f"dex_files=(gradle={summary['gradle_dex_files']},tandoor={summary['tandoor_dex_files']}) "
+            f"dex_classes=(gradle={summary['gradle_dex_class_defs']},tandoor={summary['tandoor_dex_class_defs']}) "
+            f"r8_classes=(gradle={summary['gradle_r8_classes']},tandoor={summary['tandoor_r8_classes']}) "
+            f"r8_kept=(gradle={summary['gradle_r8_kept_classes']},tandoor={summary['tandoor_r8_kept_classes']}) "
+            f"r8_compose=(gradle={summary['gradle_r8_compose_entries']},tandoor={summary['tandoor_r8_compose_entries']}) "
             f"deps={summary['dependencies_with_digest']}"
         ),
     ]
@@ -2273,10 +2273,10 @@ def main(argv=None):
 
     cmp_parser = subparsers.add_parser(
         "compare",
-        help="Qualify a pre-built Kiln release AAB against a Gradle reference release AAB.",
+        help="Qualify a pre-built Tandoor release AAB against a Gradle reference release AAB.",
     )
     cmp_parser.add_argument("--reference", type=Path, required=True, help="Gradle reference release .aab")
-    cmp_parser.add_argument("--candidate", type=Path, required=True, help="Kiln candidate release .aab")
+    cmp_parser.add_argument("--candidate", type=Path, required=True, help="Tandoor candidate release .aab")
     cmp_parser.add_argument(
         "--reference-r8",
         type=Path,
@@ -2287,7 +2287,7 @@ def main(argv=None):
         "--candidate-r8",
         type=Path,
         required=True,
-        help="Kiln release app output directory (mapping.txt, r8/configuration.txt, optional r8/seeds.txt).",
+        help="Tandoor release app output directory (mapping.txt, r8/configuration.txt, optional r8/seeds.txt).",
     )
     _add_qualification_args(cmp_parser)
 
@@ -2296,7 +2296,7 @@ def main(argv=None):
         help="Read-only static parity diagnostics on two AABs (reports all redacted diffs; does not qualify).",
     )
     diag_parser.add_argument("--reference", type=Path, required=True, help="Gradle reference release .aab")
-    diag_parser.add_argument("--candidate", type=Path, required=True, help="Kiln candidate release .aab")
+    diag_parser.add_argument("--candidate", type=Path, required=True, help="Tandoor candidate release .aab")
     _add_common_expected_args(diag_parser)
 
     gate_parser = subparsers.add_parser(

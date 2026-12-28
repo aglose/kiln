@@ -1,4 +1,4 @@
-"""Run detekt with and without types, and let it correct. Needs kiln on PATH, JAVA_HOME (17+), ANDROID_HOME with platform 36,
+"""Run detekt with and without types, and let it correct. Needs tandoor on PATH, JAVA_HOME (17+), ANDROID_HOME with platform 36,
 and Google's repository and Maven Central for the first lock."""
 import hashlib
 import json
@@ -34,22 +34,22 @@ public class Api {{ public {result} action() {{ return new {result}(); }} }}
 
 def check(folder):
     root, store, repo = folder / "style project", folder / "store with spaces", folder / "repo"
-    env = dict(os.environ, KILN_STORE=str(store), GRADLE_USER_HOME=str(folder / "gradle"))
+    env = dict(os.environ, TANDOOR_STORE=str(store), GRADLE_USER_HOME=str(folder / "gradle"))
 
-    def kiln(*args, success=True):
-        run = subprocess.run(["kiln", *args], cwd=root, env=env, text=True, capture_output=True)
+    def tandoor(*args, success=True):
+        run = subprocess.run(["tandoor", *args], cwd=root, env=env, text=True, capture_output=True)
         assert (run.returncode == 0) == success, (args, run.stdout, run.stderr)
         return run
 
     def style(*modules, success=True):
-        run = kiln("check-style", *modules, "--locked", "--offline", "--json", success=success)
+        run = tandoor("check-style", *modules, "--locked", "--offline", "--json", success=success)
         data = json.loads(run.stdout)
         assert data["ok"] == success, data
         return data
 
     publish(repo, "1", "Safe")
     publish(repo, "2", "Danger")
-    write(root / "kiln.xdl", f"""project {{
+    write(root / "tandoor.xdl", f"""project {{
   name "typed"
   tools {{ kotlin "2.3.0" }}
   repositories [{{ url "{repo.as_uri()}", only ["sample"] }}, :mavenCentral]
@@ -66,14 +66,14 @@ def check(folder):
 
     def module(name, version):
         cp = f'classpath ["org.jetbrains.kotlin:kotlin-stdlib:2.0.21", "sample:api:{version}"]' if version else ""
-        write(root / name / "kiln.xdl", f"jvmLibrary {{ detekt {{ {cp} }} }}\n")
+        write(root / name / "tandoor.xdl", f"jvmLibrary {{ detekt {{ {cp} }} }}\n")
 
     source = "fun call(api: sample.Api) = api.action().run()\n"
     for name, version in [("plain", None), ("typed", "1"), ("danger", "2")]:
         module(name, version)
         write(root / name / "src/main/kotlin/Call.kt", source)
-    kiln("lock")
-    lock = root / "kiln.lock"
+    tandoor("lock")
+    lock = root / "tandoor.lock"
     before = lock.read_bytes()
     assert before.count(b"[tool detekt-classpath-") == 2
     # Both the type and the rule depend on the second JAR, which is absent from detekt's own class path.
@@ -91,7 +91,7 @@ def check(folder):
     saved = jar.read_bytes()
     assert hashlib.sha256(saved).hexdigest() == digest
     jar.unlink()
-    missing = kiln("check-style", ":danger", "--locked", "--offline", success=False)
+    missing = tandoor("check-style", ":danger", "--locked", "--offline", success=False)
     assert "sample:api:2" in str(missing) and "--offline" in str(missing), missing
     jar.write_bytes(b"broken")
     broken = style(":danger", success=False)
@@ -101,14 +101,14 @@ def check(folder):
 
     # Keep the source unchanged. Only the declared class path changes the result.
     module("typed", "2")
-    stale = kiln("check-style", ":typed", "--locked", "--offline", success=False)
+    stale = tandoor("check-style", ":typed", "--locked", "--offline", success=False)
     assert "does not fit" in str(stale) and lock.read_bytes() == before, stale
-    kiln("lock", "--offline")
+    tandoor("lock", "--offline")
     after = lock.read_bytes()
     expected.update(module=":typed", file="typed/src/main/kotlin/Call.kt")
     changed = style(":typed", success=False)
     assert changed["problems"] == [expected] and not changed["failed"], changed
-    shutil.rmtree(root / ".kiln")
+    shutil.rmtree(root / ".tandoor")
     assert style(":typed", success=False)["problems"] == changed["problems"]
     assert lock.read_bytes() == after and (root / expected["file"]).read_text() == source
 
@@ -130,15 +130,15 @@ def publish_aar(repo):
 def check_automatic(folder):
     """`typeResolution` takes the class path that the module compiles with, and `autoCorrect` changes sources only when asked."""
     root, repo = folder / "automatic project", folder / "automatic-repo"
-    env = dict(os.environ, KILN_STORE=str(folder / "store with spaces"), GRADLE_USER_HOME=str(folder / "gradle"))
+    env = dict(os.environ, TANDOOR_STORE=str(folder / "store with spaces"), GRADLE_USER_HOME=str(folder / "gradle"))
 
-    def kiln(*args, success=True):
-        run = subprocess.run(["kiln", *args], cwd=root, env=env, text=True, capture_output=True)
+    def tandoor(*args, success=True):
+        run = subprocess.run(["tandoor", *args], cwd=root, env=env, text=True, capture_output=True)
         assert (run.returncode == 0) == success, (args, run.stdout, run.stderr)
         return run
 
     def style(*args, success=True):
-        run = kiln(*(args if args[:1] == ("format",) else ("check-style", *args)), "--locked", "--offline", "--json", success=success)
+        run = tandoor(*(args if args[:1] == ("format",) else ("check-style", *args)), "--locked", "--offline", "--json", success=success)
         data = json.loads(run.stdout)
         assert data["ok"] == success and "steps" in data, data
         data["ran"] = sorted(s["step"] for s in data["steps"])
@@ -147,7 +147,7 @@ def check_automatic(folder):
 
     publish(repo, "2", "Danger")
     publish_aar(repo)
-    write(root / "kiln.xdl", f"""project {{
+    write(root / "tandoor.xdl", f"""project {{
   name "automatic"
   tools {{ kotlin "2.3.0", androidBuildTools "36.0.0" }}
   repositories [{{ url "{repo.as_uri()}", only ["sample"] }}, :google, :mavenCentral]
@@ -175,10 +175,10 @@ formatting:
     active: true
     autoCorrect: true
 """)
-    write(root / "core/kiln.xdl", "jvmLibrary {}\n")
+    write(root / "core/tandoor.xdl", "jvmLibrary {}\n")
     box = root / "core/src/main/kotlin/Box.kt"
     write(box, "package core\n\nclass Box { fun open() = 1 }\n\nclass Shop { fun box() = Box() }\n")
-    write(root / "app/kiln.xdl", """androidApplication {
+    write(root / "app/tandoor.xdl", """androidApplication {
   namespace "own"
   applicationId "own"
   versionCode 1
@@ -202,15 +202,15 @@ fun android() = android.util.Log.d("a", "b")
 fun generated() = BuildConfig().toString()
 """)
     # No application uses this one, and it declares nothing for detekt but the block.
-    write(root / "tool/kiln.xdl", 'jvmLibrary {\n  detekt {}\n  dependencies { implementation ["sample:api:2"] }\n}\n')
+    write(root / "tool/tandoor.xdl", 'jvmLibrary {\n  detekt {}\n  dependencies { implementation ["sample:api:2"] }\n}\n')
     tool = root / "tool/src/main/kotlin/Tool.kt"
     write(tool, "fun call(api: sample.Api) = api.action().run()\n")
-    kiln("lock")
-    lock = (root / "kiln.lock").read_bytes()
+    tandoor("lock")
+    lock = (root / "tandoor.lock").read_bytes()
     assert b"[tool detekt-classpath-" not in lock and b"[compile :tool]" in lock
 
     # `lock` gets the libraries. The first run also gets the tools that make the classes, such as aapt2.
-    kiln("check-style", "--locked", success=False)
+    tandoor("check-style", "--locked", success=False)
 
     # An AAR's classes.jar, another module, android.jar and generated classes; a JAR that only `tool` uses.
     rule = "ForbiddenMethodCall"
@@ -219,11 +219,11 @@ fun generated() = BuildConfig().toString()
     danger = [("tool/src/main/kotlin/Tool.kt", 1, rule, "sample.Danger.run")]
     first = style(success=False)
     assert first["found"] == sorted(app + danger) and not first["failed"], first
-    assert (root / "kiln.lock").read_bytes() == lock
+    assert (root / "tandoor.lock").read_bytes() == lock
     # A finding is never remembered as a pass.
     assert style(success=False)["ran"] == [":app detekt", ":tool detekt"]
     # The same sources without types have nothing to find.
-    settings = root / "tool/kiln.xdl"
+    settings = root / "tool/tandoor.xdl"
     typed = settings.read_text()
     settings.write_text(typed.replace("detekt {}", "detekt { typeResolution false }"))
     assert style(":tool")["ran"] == [":tool detekt"]
@@ -258,7 +258,7 @@ fun generated() = BuildConfig().toString()
     untidy = "fun  call(api:  sample.Api) = api\n"
     tidy = "fun call(api: sample.Api) = api\n"
     write(tool, untidy)
-    found = json.loads(kiln("check-style", ":tool", "--locked", "--offline", "--json", success=False).stdout)
+    found = json.loads(tandoor("check-style", ":tool", "--locked", "--offline", "--json", success=False).stdout)
     assert {p["rule"] for p in found["problems"]} == {"NoMultipleSpaces"} and tool.read_text() == untidy, found
     for command in [("--fix", ":tool"), ("format", ":tool")]:
         # Another name each time: what was checked before is not checked again.
@@ -276,9 +276,9 @@ fun generated() = BuildConfig().toString()
     # Without `autoCorrect` nothing is corrected.
     settings.write_text(typed.replace("detekt {}", "detekt { autoCorrect false }"))
     write(tool, untidy)
-    data = json.loads(kiln("check-style", ":tool", "--fix", "--locked", "--offline", "--json", success=False).stdout)
+    data = json.loads(tandoor("check-style", ":tool", "--fix", "--locked", "--offline", "--json", success=False).stdout)
     assert not data["formatted"] and data["problems"] and tool.read_text() == untidy, data
-    assert "has no `ktlint`" in str(kiln("format", ":tool", "--locked", "--offline", success=False))
+    assert "has no `ktlint`" in str(tandoor("format", ":tool", "--locked", "--offline", success=False))
 
 
 with tempfile.TemporaryDirectory() as folder:

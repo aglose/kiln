@@ -50,8 +50,8 @@ def _entries(lock):
 
 
 def _copy(store, gradle, parts, filename, digest, output):
-    # Kiln can use Gradle's cache instead of duplicating a jar in its own store.
-    # Never mask damage to an existing Kiln entry by switching to the other cache.
+    # Tandoor can use Gradle's cache instead of duplicating a jar in its own store.
+    # Never mask damage to an existing Tandoor entry by switching to the other cache.
     own = store / "files" / digest / filename
     if own.exists() or own.is_symlink():
         candidates = [own]
@@ -76,8 +76,8 @@ def _copy(store, gradle, parts, filename, digest, output):
 def stage(root: Path, lock: Path, store: Path):
     """Publish read-only JARs as root/tools, returning relative paths and SHA-256s.
 
-    Sort each folder lexically to reproduce Kiln's classpath order. The store
-    is KILN_STORE or ~/.cache/kiln. GRADLE_USER_HOME defaults to ~/.gradle.
+    Sort each folder lexically to reproduce Tandoor's classpath order. The store
+    is TANDOOR_STORE or ~/.cache/tandoor. GRADLE_USER_HOME defaults to ~/.gradle.
     """
     target = root / "tools"
     if target.exists() or target.is_symlink():

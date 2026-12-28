@@ -152,7 +152,7 @@ pub fn hash(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Plans `ops` on one file: a module by path, folder or file, or the project by `kiln.xdl`.
+/// Plans `ops` on one file: a module by path, folder or file, or the project by `tandoor.xdl`.
 /// `expected` is the hash of the text that the caller has seen.
 pub fn plan(sources: &Sources, file: &str, ops: &[Op], expected: Option<&str>) -> Result<Plan, Refusal> {
     let module = if file == crate::project::FILE || file == ":" {

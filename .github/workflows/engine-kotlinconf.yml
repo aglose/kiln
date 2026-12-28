@@ -12,17 +12,17 @@ on:
       - 'engine/tests/duckduckgo_build.py'
       - 'engine/tests/duckduckgo_profile.py'
       - 'engine/tests/install_sdk.py'
-      - 'engine/crates/kiln/src/compose*.rs'
-      - 'engine/crates/kiln/src/compile.rs'
-      - 'engine/crates/kiln/src/cache.rs'
-      - 'engine/crates/kiln/src/engine.rs'
-      - 'engine/crates/kiln/src/kmp.rs'
-      - 'engine/crates/kiln/src/kotlin_history.rs'
-      - 'engine/crates/kiln/src/kotlin_history/**'
-      - 'engine/crates/kiln/src/lock.rs'
-      - 'engine/crates/kiln/src/package.rs'
-      - 'engine/worker/src/kiln/D8Tool.java'
-      - 'engine/worker/src/kiln/Kotlin.java'
+      - 'engine/crates/tandoor/src/compose*.rs'
+      - 'engine/crates/tandoor/src/compile.rs'
+      - 'engine/crates/tandoor/src/cache.rs'
+      - 'engine/crates/tandoor/src/engine.rs'
+      - 'engine/crates/tandoor/src/kmp.rs'
+      - 'engine/crates/tandoor/src/kotlin_history.rs'
+      - 'engine/crates/tandoor/src/kotlin_history/**'
+      - 'engine/crates/tandoor/src/lock.rs'
+      - 'engine/crates/tandoor/src/package.rs'
+      - 'engine/worker/src/tandoor/D8Tool.java'
+      - 'engine/worker/src/tandoor/Kotlin.java'
   workflow_dispatch:
 permissions: { contents: read }
 concurrency:
@@ -36,7 +36,7 @@ jobs:
     timeout-minutes: 60
     env:
       SYSTEM_IMAGE: 'system-images;android-36;google_apis;x86_64'
-      KILN_HEAP: 4g
+      TANDOOR_HEAP: 4g
       AVD_DEVICE: pixel_6
     steps:
       - uses: actions/checkout@v6
@@ -53,13 +53,13 @@ jobs:
         run: |
           python3 -m unittest discover -s engine/tests -p 'test_kotlinconf*.py'
           python3 -m unittest discover -s engine/tests/kotlinconf_fourway
-      - name: Prepare the Android SDK and Kiln
+      - name: Prepare the Android SDK and Tandoor
         run: |
           python3 engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.2' 'build-tools;36.0.0'
-          cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
       - name: Verify debug diagnostics and the explicit Android builder override
         run: |
-          export KILN="$PWD/engine/target/release/kiln"
+          export TANDOOR="$PWD/engine/target/release/tandoor"
           python3 -u engine/tests/d8_metadata.py
       - name: Build the pinned Gradle reference
         working-directory: kotlinconf
@@ -70,7 +70,7 @@ jobs:
       - name: Verify the signed APKs and compare incremental edits with a clean build
         run: |
           python3 -u engine/tests/kotlinconf_android.py kotlinconf \
-            --export-apk "$RUNNER_TEMP/kiln.apk" --out "$RUNNER_TEMP/kotlinconf-android.json"
+            --export-apk "$RUNNER_TEMP/tandoor.apk" --out "$RUNNER_TEMP/kotlinconf-android.json"
       - name: Profile Kotlin edits and verify offline APK reproducibility
         run: |
           export PATH="$PWD/engine/target/release:$PATH"
@@ -78,16 +78,16 @@ jobs:
             --out "$RUNNER_TEMP/kotlinconf-memory.json" --summary "$GITHUB_STEP_SUMMARY"
       - name: Compare the signed APK from a fresh cache restore with an uncached build
         run: |
-          export PATH="$PWD/engine/target/release:$PATH" KILN_THREADS=2
+          export PATH="$PWD/engine/target/release:$PATH" TANDOOR_THREADS=2
           project="$RUNNER_TEMP/kotlinconf-restore"
           python3 engine/tests/kotlinconf_migrate.py kotlinconf "$project"
-          (cd "$project" && kiln lock :app:androidApp --variant debug --offline)
-          python3 -u engine/tests/ci_restore.py "$(command -v kiln)" "$project" :app:androidApp \
+          (cd "$project" && tandoor lock :app:androidApp --variant debug --offline)
+          python3 -u engine/tests/ci_restore.py "$(command -v tandoor)" "$project" :app:androidApp \
             --variant debug --pairs 1 --out "$RUNNER_TEMP/kotlinconf-restore.json"
       - name: Exercise both fresh installs on one headless emulator
         run: |
           bash engine/tests/headless.sh python3 -u engine/tests/kotlinconf_launch.py \
-            kotlinconf/app/androidApp/build/outputs/apk/debug/androidApp-debug.apk "$RUNNER_TEMP/kiln.apk"
+            kotlinconf/app/androidApp/build/outputs/apk/debug/androidApp-debug.apk "$RUNNER_TEMP/tandoor.apk"
       - uses: actions/upload-artifact@v6
         if: always()
         with:

@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
-from aidl_apt import kiln, sha256, tree_hashes
+from aidl_apt import tandoor, sha256, tree_hashes
 
 
 def check(root, gradle):
@@ -69,19 +69,19 @@ SELECT name FROM item ORDER BY id;
     init = Path(__file__).resolve().parents[1] / "import/model.init.gradle"
 
     def gradle_model(*tasks):
-        subprocess.run([gradle, "-q", "--no-configuration-cache", "-I", init, "kilnModel", *tasks],
-                       cwd=root, check=True, env=dict(os.environ, KILN_VARIANT="debug", KILN_MODEL=str(model)))
+        subprocess.run([gradle, "-q", "--no-configuration-cache", "-I", init, "tandoorModel", *tasks],
+                       cwd=root, check=True, env=dict(os.environ, TANDOOR_VARIANT="debug", TANDOOR_MODEL=str(model)))
         return next(m for m in json.loads(model.read_text())["modules"] if m["path"] == ":app")
 
     ref = root / "app/build/generated/sqldelight/code/Catalog/debug"
-    generated = root / ".kiln/debug/app/generated/sqldelight"
+    generated = root / ".tandoor/debug/app/generated/sqldelight"
     app = gradle_model(":app:generateDebugCatalogInterface")
     assert "sqlDelight" in app, app["extraWork"]
-    kiln(root, "import", "--model", model, "--variant", "debug")
-    assert "sqlDelight" in (root / "app/kiln.xdl").read_text()
+    tandoor(root, "import", "--model", model, "--variant", "debug")
+    assert "sqlDelight" in (root / "app/tandoor.xdl").read_text()
 
     def build(**options):
-        return kiln(root, "build", "--locked", "--offline", "--once", **options)
+        return tandoor(root, "build", "--locked", "--offline", "--once", **options)
 
     original = build()
     assert tree_hashes(generated) == tree_hashes(ref) and tree_hashes(ref)
@@ -93,7 +93,7 @@ SELECT name FROM item ORDER BY id;
     query.write_text(query.read_text().replace("ORDER BY id", "ORDER BY id DESC"))
     changed = build()
     assert sha256(changed["apk"]) != old
-    fresh = build(env={"KILN_OUT": str(root / "clean")})
+    fresh = build(env={"TANDOOR_OUT": str(root / "clean")})
     assert sha256(changed["apk"]) == sha256(fresh["apk"])
     gradle_model(":app:generateDebugCatalogInterface")
     assert tree_hashes(generated) == tree_hashes(ref)
@@ -103,7 +103,7 @@ SELECT name FROM item ORDER BY id;
 tasks.matching { it.name == "generateDebugCatalogInterface" }.configureEach { doLast { throw new Error("must not run") } }
 """)
     assert "sqlDelight" not in gradle_model()
-    errors = str(kiln(root, "import", "--model", model, "--variant", "debug", ok=False)["errors"])
+    errors = str(tandoor(root, "import", "--model", model, "--variant", "debug", ok=False)["errors"])
     assert "SqlDelightPlugin" in errors and "generateDebugCatalogInterface" in errors, errors
     print("SQLDelight sources match Gradle, edited APK matches clean, unsupported tasks blocked")
 

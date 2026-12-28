@@ -8,12 +8,12 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from kmp import KILN, kiln, write
+from kmp import TANDOOR, tandoor, write
 from kmp_shared import BANNER, digest, fixture
 
 
 def library(root, value):
-    # Prepare both versions before starting the Kiln worker.
+    # Prepare both versions before starting the Tandoor worker.
     src = write(root, "Value.java", 'package dep; public class Value { '
                 f'public static final String NAME = "{value}"; }}')
     subprocess.run(["javac", "-proc:none", "-d", str(root), str(src)], check=True)
@@ -33,19 +33,19 @@ def without_metro(root):
 class Label {{ fun text(): String = "{value}" }}
 fun label(): String = Label().text()
 ''')
-        report = kiln(root, "build", ":peer", "--target", "jvm", "--locked", "--offline")
+        report = tandoor(root, "build", ":peer", "--target", "jvm", "--locked", "--offline")
         step, = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
         assert ("KMP string edit" in step["why"]) == fast, step
         with ZipFile(report["jar"]) as jar:
             assert value.encode() in jar.read("sample/Label.class")
             assert "sample/LabelKt.class" in jar.namelist()
-        state, = Path(os.environ.get("KILN_OUT", root / ".kiln")).glob("*/state.json")
+        state, = Path(os.environ.get("TANDOOR_OUT", root / ".tandoor")).glob("*/state.json")
         snapshot = Path(json.loads(state.read_text())["outs"][step["step"]]["snap"])
         return Path(report["jar"]).read_bytes(), snapshot.read_bytes()
 
     def reset():
-        subprocess.run([KILN, "stop"], cwd=root, check=True)
-        shutil.rmtree(root / ".kiln")
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        shutil.rmtree(root / ".tandoor")
 
     reset()
     build("first")
@@ -56,19 +56,19 @@ fun label(): String = Label().text()
     assert build("fourth") == result
     reset()
     # Kotlin parses -Xfriend-paths as a comma-separated list.
-    os.environ["KILN_OUT"] = str(root / "out,with-comma")
+    os.environ["TANDOOR_OUT"] = str(root / "out,with-comma")
     try:
         build("first")
         build("second")
         assert build("fourth") == result
     finally:
-        subprocess.run([KILN, "stop"], cwd=root, check=True)
-        os.environ.pop("KILN_OUT")
+        subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+        os.environ.pop("TANDOOR_OUT")
 
 
 def check(root):
     banner = fixture(root, 3)
-    write(root, "peer/kiln.xdl", '''kmpLibrary {
+    write(root, "peer/tandoor.xdl", '''kmpLibrary {
   jvm { java 21 }
   serialization {}
   commonMain { implementation ["org.jetbrains.kotlinx:kotlinx-serialization-core:1.12.0"] }
@@ -77,19 +77,19 @@ def check(root):
     updated = library(root, "later")
     jar_path = root / "shared/values.jar"
     shutil.copyfile(original, jar_path)
-    config = root / "shared/kiln.xdl"
+    config = root / "shared/tandoor.xdl"
     config.write_text(config.read_text().replace("implementation [",
                                                 'implementation [{ files ["values.jar"] },'))
     source = BANNER.replace("= label()", "= label() + dep.Value.NAME")
     platform = root / "shared/src/jvmMain/kotlin/Platform.kt"
     platform.write_text(platform.read_text() + '\nfun onlyOnJvm() = "platform"\n')
-    subprocess.run([KILN, "lock"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
     command = ["build", ":shared", "--target", "jvm", "--locked"]
-    output = root / ".kiln"
+    output = root / ".tandoor"
 
     def build(marker, *, fast=False, offline=True, undo=False, dependency=None):
         banner.write_text(source.replace("revision-000", marker))
-        report = kiln(root, *command, *(["--offline"] if offline else []))
+        report = tandoor(root, *command, *(["--offline"] if offline else []))
         step, = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
         assert ("KMP string edit" in step["why"]) == fast, step
         assert ("restored previous Kotlin outputs" == step["why"]) == undo, step
@@ -146,10 +146,10 @@ def check(root):
     build("winter-green")
     build("summer-green", fast=True)
     banner.write_text(source.replace('"revision-000"', "onlyOnJvm()"))
-    error = kiln(root, *command, "--offline", ok=False)
+    error = tandoor(root, *command, "--offline", ok=False)
     assert "onlyOnJvm" in str(error) and "unresolved reference" in str(error).lower(), error
     banner.write_text(source.replace('"revision-000"', '"unfinished'))
-    error = kiln(root, *command, "--offline", ok=False)
+    error = tandoor(root, *command, "--offline", ok=False)
     assert "syntax error" in str(error).lower(), error
     clean("golden-brown", build("golden-brown"))
 
@@ -168,7 +168,7 @@ def check(root):
     def collide(value, *, fast=False):
         banner.write_text(BANNER.replace("revision-000", value) +
                           '\nfun other(a: String, b: String): String = a + "forest-brown" + b\n')
-        result = kiln(root, *command, "--offline")
+        result = tandoor(root, *command, "--offline")
         step, = [s for s in result["steps"] if s["step"].endswith(" kotlin")]
         assert ("KMP string edit" in step["why"]) == fast, step
         return digest(Path(result["jar"]), "jvm", value)
@@ -187,7 +187,7 @@ def check(root):
     build("coffee-brown")
     for value in ("tan", "sky"):
         constant.write_text(f'package sample\nconst val COLOR = "{value}"\n')
-        report = kiln(root, *command, "--offline")
+        report = tandoor(root, *command, "--offline")
         step, = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
         assert "KMP string edit" not in step["why"], step
         with ZipFile(report["jar"]) as jar:
@@ -197,12 +197,12 @@ def check(root):
 
 
 if __name__ == "__main__":
-    os.environ["KILN_CACHE"] = "off"
-    for name in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+    os.environ["TANDOOR_CACHE"] = "off"
+    for name in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         os.environ.pop(name, None)
-    with TemporaryDirectory(prefix="kiln-kmp-string-") as tmp:
+    with TemporaryDirectory(prefix="tandoor-kmp-string-") as tmp:
         root = Path(tmp).resolve()
         try:
             check(root)
         finally:
-            subprocess.run([KILN, "stop"], cwd=root, check=True)
+            subprocess.run([TANDOOR, "stop"], cwd=root, check=True)

@@ -12,7 +12,7 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 ENGINE = Path(__file__).resolve().parents[1]
 AGP = "9.3.2"
@@ -330,11 +330,11 @@ GRADLE = {
 }
 
 
-def find_kiln():
-    built = ENGINE / "target/debug/kiln"
-    found = shutil.which("kiln") or (str(built) if built.is_file() else None)
+def find_tandoor():
+    built = ENGINE / "target/debug/tandoor"
+    found = shutil.which("tandoor") or (str(built) if built.is_file() else None)
     if not found:
-        raise RuntimeError("kiln binary not found on PATH or at engine/target/debug/kiln")
+        raise RuntimeError("tandoor binary not found on PATH or at engine/target/debug/tandoor")
     return found
 
 
@@ -356,8 +356,8 @@ def environment(**more):
     return env
 
 
-def kiln(root, command, *args, ok=True):
-    result = subprocess.run([find_kiln(), command, *args, "--once", "--json"], cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment())
+def tandoor(root, command, *args, ok=True):
+    result = subprocess.run([find_tandoor(), command, *args, "--once", "--json"], cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment())
     assert result.stdout, (result.returncode, result.stderr)
     report = json.loads(result.stdout)
     assert (result.returncode == 0) == report["ok"] == ok, (result.returncode, json.dumps(report, indent=1), result.stderr)
@@ -376,7 +376,7 @@ def write(root, files):
 
 
 def project(root):
-    write(root, {**SOURCES, "kiln.xdl": ROOT_XDL, **{f"{name}/kiln.xdl": text for name, text in MODULES.items()}})
+    write(root, {**SOURCES, "tandoor.xdl": ROOT_XDL, **{f"{name}/tandoor.xdl": text for name, text in MODULES.items()}})
 
 
 def files(root):
@@ -401,7 +401,7 @@ def outputs(root, variant="debug"):
     found = {}
     for module in MODULES:
         for part in OUTPUTS:
-            found.update({f"{module}/{part}/{name}": data for name, data in files(root / ".kiln" / variant / module / part).items()})
+            found.update({f"{module}/{part}/{name}": data for name, data in files(root / ".tandoor" / variant / module / part).items()})
     return found
 
 
@@ -420,12 +420,12 @@ class Parity:
 
     def check(self, name, root, apk):
         copy = self.directory / f"clean-{len(self.all)}"
-        shutil.copytree(root, copy, ignore=shutil.ignore_patterns(".kiln"))
+        shutil.copytree(root, copy, ignore=shutil.ignore_patterns(".tandoor"))
         self.all.append(self.pool.submit(self.build, name, copy, Path(apk).read_bytes(), outputs(root)))
 
     @staticmethod
     def build(name, copy, apk, before):
-        clean = kiln(copy, "build", ":app", "--locked", "--offline")
+        clean = tandoor(copy, "build", ":app", "--locked", "--offline")
         after = outputs(copy)
         assert after.keys() == before.keys(), (name, sorted(after.keys() ^ before.keys()))
         assert after == before, (name, [k for k in after if after[k] != before[k]])
@@ -451,14 +451,14 @@ def check_engine():
         root = Path(directory).resolve() / "binding"
         project(root)
         parity = Parity(directory)
-        out = root / ".kiln/debug"
+        out = root / ".tandoor/debug"
         app, lib = root / "app/src/main", root / "lib/src/main"
-        build = lambda ok=True: kiln(root, "build", ":app", "--locked", "--offline", ok=ok)
+        build = lambda ok=True: tandoor(root, "build", ":app", "--locked", "--offline", ok=ok)
 
         # A first build finds the libraries, the annotation processor among them.
-        first = kiln(root, "build", ":app")
+        first = tandoor(root, "build", ":app")
         original = Path(first["apk"]).read_bytes()
-        locked = (root / "kiln.lock").read_text(encoding="utf-8")
+        locked = (root / "tandoor.lock").read_text(encoding="utf-8")
         for name in ["databinding-common", "databinding-runtime", "databinding-adapters", "databinding-ktx", "databinding-compiler"]:
             assert f"androidx.databinding:{name}:{AGP}" in locked, name
 
@@ -531,7 +531,7 @@ def check_engine():
             assert bad != good
             card.write_text(bad, encoding="utf-8")
             failure = json.dumps(build(ok=False))
-            assert says in failure and "lib/src/main/res/layout/lib_card.xml" in failure and ".kiln/debug/lib/layouts" not in failure, failure
+            assert says in failure and "lib/src/main/res/layout/lib_card.xml" in failure and ".tandoor/debug/lib/layouts" not in failure, failure
         card.write_text(good, encoding="utf-8")
         again = build()
         assert Path(again["apk"]).read_bytes() == Path(report["apk"]).read_bytes()
@@ -547,13 +547,13 @@ def check_engine():
         parity.check("layouts", root, report["apk"])
 
         # A module gets data binding, and loses it again.
-        replace(root / "plain/kiln.xdl", ("viewBinding {}", "viewBinding {}\n  dataBinding {}"))
-        report = kiln(root, "build", ":app")
+        replace(root / "plain/tandoor.xdl", ("viewBinding {}", "viewBinding {}\n  dataBinding {}"))
+        report = tandoor(root, "build", ":app")
         assert "Lex/plain/DataBinderMapperImpl;".encode() in dex(report["apk"])
         parity.check("feature on", root, report["apk"])
-        write(root, {"plain/kiln.xdl": MODULES["plain"], **{k: v for k, v in SOURCES.items() if not k.startswith("plain/")}})
+        write(root, {"plain/tandoor.xdl": MODULES["plain"], **{k: v for k, v in SOURCES.items() if not k.startswith("plain/")}})
         (app / "res/layout/extra.xml").unlink()
-        last = kiln(root, "build", ":app")
+        last = tandoor(root, "build", ":app")
         assert Path(last["apk"]).read_bytes() == original, "with the first sources comes the first APK"
         left = {k for k in outputs(root) if k.startswith("plain/")}
         assert left == {"plain/generated/binding/ex/plain/databinding/PlainRowBinding.java", "plain/binding-log/ex.plain-binding_classes.json",
@@ -566,11 +566,11 @@ def check_release_and_aar():
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve() / "binding"
         project(root)
-        release = kiln(root, "build", ":app", "--variant", "release")
+        release = tandoor(root, "build", ":app", "--variant", "release")
         code = dex(release["apk"])
         assert b"databinding" in code or b"DataBinderMapper" in code
-        built = kiln(root, "build", ":lib", "--variant", "debug")
-        aar = next((root / ".kiln/debug/lib").glob("*.aar"))
+        built = tandoor(root, "build", ":lib", "--variant", "debug")
+        aar = next((root / ".tandoor/debug/lib").glob("*.aar"))
         content = entries(aar)
         assert {"data-binding/ex.lib-br.bin", "data-binding/ex.lib-setter_store.json", "data-binding-base-class-log/ex.lib-binding_classes.json"} <= content.keys(), sorted(content)
         assert b"<layout" not in content["res/layout/lib_card.xml"] and b"@{" not in content["res/layout/lib_card.xml"]
@@ -580,21 +580,21 @@ def check_release_and_aar():
         assert built["ok"]
 
         # An application that has only the published AAR gets the same classes from it as from the module.
-        kiln(root, "build", ":app")
-        inside = files(root / ".kiln/debug/app/apt-generated")
+        tandoor(root, "build", ":app")
+        inside = files(root / ".tandoor/debug/app/apt-generated")
         other = Path(directory).resolve() / "outside"
         project(other)
         for name in ["lib", "base"]:
             shutil.rmtree(other / name)
         repository = Path(directory).resolve() / "repository"
         for name in ["base", "lib"]:
-            replace(root / name / "kiln.xdl", ("  dataBinding {}", '  dataBinding {}\n  publishing { group "ex.published", version "1.0" }'))
+            replace(root / name / "tandoor.xdl", ("  dataBinding {}", '  dataBinding {}\n  publishing { group "ex.published", version "1.0" }'))
         for name in [":base", ":lib"]:
-            kiln(root, "publish", name, "--repo", str(repository))
-        replace(other / "kiln.xdl", ('defaultVariant "debug"', f'defaultVariant "debug"\n  repositories ["{repository.as_uri()}", :google, :mavenCentral]'))
-        replace(other / "app/kiln.xdl", (":projects.lib, ", '"ex.published:lib:1.0", '))
-        kiln(other, "build", ":app")
-        outside = files(other / ".kiln/debug/app/apt-generated")
+            tandoor(root, "publish", name, "--repo", str(repository))
+        replace(other / "tandoor.xdl", ('defaultVariant "debug"', f'defaultVariant "debug"\n  repositories ["{repository.as_uri()}", :google, :mavenCentral]'))
+        replace(other / "app/tandoor.xdl", (":projects.lib, ", '"ex.published:lib:1.0", '))
+        tandoor(other, "build", ":app")
+        outside = files(other / ".tandoor/debug/app/apt-generated")
         assert outside == inside, sorted(k for k in outside.keys() | inside.keys() if outside.get(k) != inside.get(k))
     print("Release, AAR content and AAR consumption checks passed")
 
@@ -642,17 +642,17 @@ public class CardTest {
 }
 """
         xdl = MODULES["lib"].rstrip()[:-1]
-        write(root, {"lib/kiln.xdl": xdl + tests % ""})
-        kiln(root, "test", ":lib")
-        assert not (root / ".kiln/debug/lib@test/apt-generated").exists()
+        write(root, {"lib/tandoor.xdl": xdl + tests % ""})
+        tandoor(root, "test", ":lib")
+        assert not (root / ".tandoor/debug/lib@test/apt-generated").exists()
         # With resources, tests get a class BR and a mapper of their own, as with Android's plugin.
-        write(root, {"lib/kiln.xdl": xdl + tests % ", unit { includeAndroidResources true }"})
-        kiln(root, "test", ":lib")
-        made = files(root / ".kiln/debug/lib@test/apt-generated")
+        write(root, {"lib/tandoor.xdl": xdl + tests % ", unit { includeAndroidResources true }"})
+        tandoor(root, "test", ":lib")
+        made = files(root / ".tandoor/debug/lib@test/apt-generated")
         assert {"androidx/databinding/DataBinderMapperImpl.java", "ex/lib/BR.java"} <= made.keys(), sorted(made)
         # The APK with the tests of a library is where its bindings run.
-        device = kiln(root, "device-test", ":lib", "--assemble-only")
-        apks = list((root / ".kiln/debug/lib@androidTest").glob("*.apk"))
+        device = tandoor(root, "device-test", ":lib", "--assemble-only")
+        apks = list((root / ".tandoor/debug/lib@androidTest").glob("*.apk"))
         assert len(apks) == 1, (device, apks)
         code = dex(apks[0])
         for name in [b"Landroidx/databinding/DataBinderMapperImpl;", b"Lex/lib/BR;", b"Lex/lib/databinding/LibCardBindingImpl;", b"Lex/lib/CardTest;"]:
@@ -687,21 +687,21 @@ fun badge(view: TextView, text: String?) { view.contentDescription = text }
 def check_kapt():
     with TemporaryDirectory() as directory:
         root = Path(directory).resolve() / "binding"
-        modules = {f"{n}/kiln.xdl": text.replace("dataBinding {}", "dataBinding {}\n  kotlin { kapt {} }")
+        modules = {f"{n}/tandoor.xdl": text.replace("dataBinding {}", "dataBinding {}\n  kotlin { kapt {} }")
                    if n in ("app", "lib") else text for n, text in MODULES.items()}
-        write(root, {**kotlin_binding(), "kiln.xdl": ROOT_XDL, **modules})
-        first = kiln(root, "build", ":app")
-        out = root / ".kiln/debug"
+        write(root, {**kotlin_binding(), "tandoor.xdl": ROOT_XDL, **modules})
+        first = tandoor(root, "build", ":app")
+        out = root / ".tandoor/debug"
         assert {":lib kapt", ":app kapt"} <= ran(first)
         assert b"UserKt.badge" in (out / "lib/kapt/java/ex/lib/databinding/LibCardBindingImpl.java").read_bytes()
-        warm = kiln(root, "build", ":app", "--locked")
+        warm = tandoor(root, "build", ":app", "--locked")
         assert not ran(warm), warm["steps"]
-        kiln(root, "build", ":lib")
+        tandoor(root, "build", ":lib")
         with ZipFile(io.BytesIO(entries(next((out / "lib").glob("*.aar")))["classes.jar"])) as jar:
             assert "ex/lib/BR.class" not in jar.namelist() and "ex/lib/User.class" in jar.namelist()
         user = root / "lib/src/main/java/ex/lib/User.kt"
         replace(user, ("@get:Bindable var visits", "@get:Bindable val admin = true\n    @get:Bindable var visits"))
-        edited = kiln(root, "build", ":app", "--locked")
+        edited = tandoor(root, "build", ":app", "--locked")
         assert b"admin" in (out / "app/kapt/java/ex/app/BR.java").read_bytes()
         parity = Parity(directory)
         parity.check("Kotlin bindable", root, edited["apk"])
@@ -710,7 +710,7 @@ def check_kapt():
 
 
 def gradle_outputs(root, module, kapt=False):
-    """What AGP leaves for the same parts, by the names that Kiln has for them."""
+    """What AGP leaves for the same parts, by the names that Tandoor has for them."""
     build = root / module / "build"
     of = {
         "generated/binding": "generated/data_binding_base_class_source_out/debug/out",
@@ -754,28 +754,28 @@ def check_gradle_parity(gradle, plugin=None):
         init = ENGINE / "import/model.init.gradle"
 
         def run_gradle(model, *tasks):
-            subprocess.run([str(gradle), "kilnModel", *tasks, "-q", "--no-daemon", "--no-configuration-cache", "-I", str(init)], cwd=root, check=True,
-                           env=environment(KILN_MODEL=str(model), KILN_VARIANT="debug"))
+            subprocess.run([str(gradle), "tandoorModel", *tasks, "-q", "--no-daemon", "--no-configuration-cache", "-I", str(init)], cwd=root, check=True,
+                           env=environment(TANDOOR_MODEL=str(model), TANDOOR_VARIANT="debug"))
 
         def run_import(model, *args):
-            return subprocess.run([find_kiln(), "import", "--model", str(model), "--variant", "debug", *args], cwd=root, env=environment(), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            return subprocess.run([find_tandoor(), "import", "--model", str(model), "--variant", "debug", *args], cwd=root, env=environment(), text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
         run_gradle(root / "model.json", "assembleDebug")
         # No gap, and none accepted.
         imported = run_import(root / "model.json")
         assert imported.returncode == 0, imported.stdout
         assert "every class path has the same libraries, versions, files and order" in imported.stdout, imported.stdout
-        said = {name: (root / name / "kiln.xdl").read_text(encoding="utf-8") for name in MODULES}
+        said = {name: (root / name / "tandoor.xdl").read_text(encoding="utf-8") for name in MODULES}
         for name, text in said.items():
             assert ("dataBinding {}" in text) == (name != "plain") and "databinding" not in text and "annotationProcessor" not in text, text
 
-        built = kiln(root, "build", ":app", "--locked")
+        built = tandoor(root, "build", ":app", "--locked")
         for module in MODULES:
             for part, want in gradle_outputs(root, module, plugin if module in ("app", "lib") else None).items():
-                have = files(root / ".kiln/debug" / module / part)
+                have = files(root / ".tandoor/debug" / module / part)
                 if part == "javac":
-                    # AGP takes the classes that a library hides out of its JAR, Kiln out of this folder.
-                    have.update(files(root / ".kiln/debug" / module / "binding-classes"))
+                    # AGP takes the classes that a library hides out of its JAR, Tandoor out of this folder.
+                    have.update(files(root / ".tandoor/debug" / module / "binding-classes"))
                 if part == "binding-log":
                     want, have = ({k: json.loads(v.decode("utf-16")) for k, v in x.items()} for x in (want, have))
                 assert want.keys() == have.keys() and want, (module, part, sorted(want.keys() ^ have.keys()))
@@ -787,17 +787,17 @@ def check_gradle_parity(gradle, plugin=None):
             print(f"Gradle {gradle} {plugin} import (0 gaps) and output parity passed")
             return
 
-        # What Kiln does not do is refused, and settings of the feature come over.
+        # What Tandoor does not do is refused, and settings of the feature come over.
         gradle_text = GRADLE["app/build.gradle"]
         write(root, {"app/build.gradle": gradle_text + "android.dataBinding.enableForTests = true\n", "lib/build.gradle": GRADLE["lib/build.gradle"] + "android.dataBinding.addKtx = false\n"})
-        for path in [*root.rglob("kiln.xdl"), root / "kiln.lock"]:
+        for path in [*root.rglob("tandoor.xdl"), root / "tandoor.lock"]:
             path.unlink()
         run_gradle(root / "other.json")
         refused = run_import(root / "other.json")
         assert refused.returncode != 0 and "enableForTests is not supported" in refused.stdout, refused.stdout
         accepted = run_import(root / "other.json", "--accept-gaps")
         assert accepted.returncode == 0, accepted.stdout
-        assert re.search(r"dataBinding \{ addKtx false \}", (root / "lib/kiln.xdl").read_text(encoding="utf-8")), (root / "lib/kiln.xdl").read_text(encoding="utf-8")
+        assert re.search(r"dataBinding \{ addKtx false \}", (root / "lib/tandoor.xdl").read_text(encoding="utf-8")), (root / "lib/tandoor.xdl").read_text(encoding="utf-8")
     print(f"Gradle {gradle} import (0 gaps) and output parity checks passed")
 
 

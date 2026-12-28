@@ -100,19 +100,19 @@ def exercise(adb, apk):
             raise RuntimeError(f"Could not remove {PACKAGE} after testing {apk}")
 
 
-def compare(serial, gradle, kiln):
+def compare(serial, gradle, tandoor):
     def adb(*args):
         return subprocess.check_output(["adb", "-s", serial, *args], text=True, timeout=180)
 
     if (not re.fullmatch(r"emulator-\d+", serial)
-            or adb("emu", "avd", "name").splitlines()[:1] != ["kiln"]
+            or adb("emu", "avd", "name").splitlines()[:1] != ["tandoor"]
             or adb("shell", "getprop", "ro.build.version.sdk").strip() != "36"):
-        raise ValueError("Use a disposable Android 16 emulator named kiln")
-    if gradle.samefile(kiln):
-        raise ValueError("Provide separate Gradle and Kiln APKs")
+        raise ValueError("Use a disposable Android 16 emulator named tandoor")
+    if gradle.samefile(tandoor):
+        raise ValueError("Provide separate Gradle and Tandoor APKs")
     verify(gradle)
-    verify(kiln)
-    for tool, apk in [("Gradle", gradle), ("Kiln", kiln)]:
+    verify(tandoor)
+    for tool, apk in [("Gradle", gradle), ("Tandoor", tandoor)]:
         if f"package:{PACKAGE}" in adb("shell", "pm", "list", "packages", "-u", PACKAGE).splitlines():
             raise RuntimeError(f"Refusing to replace existing {PACKAGE}")
         print(f"Launching {tool} APK on {serial}", flush=True)
@@ -123,7 +123,7 @@ def compare(serial, gradle, kiln):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gradle", type=Path)
-    parser.add_argument("kiln", type=Path)
+    parser.add_argument("tandoor", type=Path)
     parser.add_argument("--device", required=True)
     args = parser.parse_args()
-    compare(args.device, args.gradle, args.kiln)
+    compare(args.device, args.gradle, args.tandoor)

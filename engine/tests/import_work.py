@@ -185,7 +185,7 @@ android {
 }
 """)
         write(root / "tools/build.gradle", """\
-def guard = { throw new GradleException("kilnModel executed custom work") }
+def guard = { throw new GradleException("tandoorModel executed custom work") }
 tasks.register("prepare") { dependsOn "stage" }
 tasks.register("stage") { dependsOn "rewrite" }
 tasks.register("rewrite") { doLast guard }
@@ -194,12 +194,12 @@ tasks.register("checkClasses") { doLast guard }
 tasks.register("releaseOnly") { doLast guard }
 tasks.register("unrelated") { doLast guard }
 """)
-        command = [str(gradle), "kilnModel", "-q", "--no-configuration-cache",
+        command = [str(gradle), "tandoorModel", "-q", "--no-configuration-cache",
                    "--parallel", "--max-workers=2", "-I", str(script)]
         if offline:
             command.append("--offline")
-        env = dict(os.environ, KILN_MODEL=str(model), FIXTURE_VALUE="private-fixture-value")
-        subprocess.run(command, cwd=root, check=True, timeout=360, env=dict(env, KILN_VARIANT="debug"))
+        env = dict(os.environ, TANDOOR_MODEL=str(model), FIXTURE_VALUE="private-fixture-value")
+        subprocess.run(command, cwd=root, check=True, timeout=360, env=dict(env, TANDOOR_VARIANT="debug"))
         data = json.loads(model.read_text(encoding="utf-8"))
         modules = {mod["path"]: mod for mod in data["modules"]}
         app = modules[":app"]
@@ -242,7 +242,7 @@ tasks.register("unrelated") { doLast guard }
         assert not modules[":shared"]["extraWork"], modules[":shared"]["extraWork"]
         # A variant-specific override cannot become the app-wide version.
         subprocess.run([*command, "-PdifferentRelease"], cwd=root, check=True, timeout=360,
-                       env=dict(env, KILN_VARIANT="debug"))
+                       env=dict(env, TANDOOR_VARIANT="debug"))
         mixed = json.loads(model.read_text(encoding="utf-8"))
         strings = next(mod for mod in mixed["modules"] if mod["path"] == ":strings")
         assert report_plugin in strings["plugins"] and report_plugin not in strings.get("inactiveTools", {})
@@ -268,7 +268,7 @@ tasks.register("unrelated") { doLast guard }
         assert "variant-dependent universal version" in app["effective"]["abiSplitUnsupported"], app["effective"]["abiSplitUnsupported"]
         model.unlink()
         disabled = subprocess.run(command, cwd=root, text=True, capture_output=True, timeout=360,
-                                  env=dict(env, KILN_VARIANT="disabled"))
+                                  env=dict(env, TANDOOR_VARIANT="disabled"))
         assert disabled.returncode and "no application has the variant disabled" in disabled.stderr, disabled.stderr
         assert not model.exists()
 

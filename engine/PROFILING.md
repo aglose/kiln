@@ -4,18 +4,18 @@ The [incremental profile workflow](../.github/workflows/engine-profile.yml) runs
 
 ## Reproduce a run
 
-Use JDK 21, Python 3.10 or newer and the Android SDK in `ANDROID_HOME`. Install platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358. Run from the Kiln repository on Linux or macOS.
+Use JDK 21, Python 3.10 or newer and the Android SDK in `ANDROID_HOME`. Install platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358. Run from the Tandoor repository on Linux or macOS.
 
 ```sh
-cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
 export PATH="$PWD/engine/target/release:$PATH"
 export GRADLE_OPTS="-Dorg.gradle.workers.max=4"
-export KILN_THREADS=3 KILN_HEAP=6g
+export TANDOOR_THREADS=3 TANDOOR_HEAP=6g
 work=$(mktemp -d)
 git init -q "$work/ddg"
 git -C "$work/ddg" fetch --depth 1 https://github.com/duckduckgo/Android.git ab60c8c98e1cb9a130389416463ecaf555cec655
 git -C "$work/ddg" checkout -q --detach FETCH_HEAD
-export KILN_STORE="$work/store" GRADLE_USER_HOME="$work/gradle"
+export TANDOOR_STORE="$work/store" GRADLE_USER_HOME="$work/gradle"
 python3 -u engine/tests/duckduckgo_profile.py "$work/ddg" --report "$work/profile.json"
 ```
 
@@ -23,22 +23,22 @@ Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run.
 
 ## What the numbers mean
 
-- **Initial** uses fresh project outputs. **Unchanged** must run zero steps and return the identical signed APK. Both use the same dedicated Kiln server as the edits.
+- **Initial** uses fresh project outputs. **Unchanged** must run zero steps and return the identical signed APK. Both use the same dedicated Tandoor server as the edits.
 - **Edit** changes one explicitly typed function body in `DividerAdapter`, `PdfPageContextResolver` or `ActivePlugin`. Its module must recompile and the APK must change. **Undo** restores the original bytes and must reproduce the initial APK before another file changes.
 - **Clean** repeats each edit offline with a fresh output tree and a new server after the warm sequence ends. The lock, signing identity and shared store remain the same. The incremental and clean APK SHA-256 digests must match for every edit.
-- **seconds** measures the CLI call, excluding import, server startup and APK hashing. **peak_rss_kib** samples the Kiln server and its descendants, including the compiler JVM, via `ps` every 250 ms. Sampling can miss short spikes and shared pages can be counted more than once. This is process memory, not live Java heap usage.
-- **compilers** lists Kotlin and KSP steps that ran and flags previous outputs restored by Kiln. Compare the steps with the initial build to see which were skipped. Kotlin timing includes Metro when enabled. The `delegation_fallback` field marks full compilation for generated delegates. The app edit fails if its three external delegates force that fallback. Kotlin timings include other compiler work alongside Metro. Parallel step durations can overlap.
+- **seconds** measures the CLI call, excluding import, server startup and APK hashing. **peak_rss_kib** samples the Tandoor server and its descendants, including the compiler JVM, via `ps` every 250 ms. Sampling can miss short spikes and shared pages can be counted more than once. This is process memory, not live Java heap usage.
+- **compilers** lists Kotlin and KSP steps that ran and flags previous outputs restored by Tandoor. Compare the steps with the initial build to see which were skipped. Kotlin timing includes Metro when enabled. The `delegation_fallback` field marks full compilation for generated delegates. The app edit fails if its three external delegates force that fallback. Kotlin timings include other compiler work alongside Metro. Parallel step durations can overlap.
 
-For before and after comparisons, keep the checkout, module order, CLI arguments, toolchain, cache state and host resources the same. Use fresh reports and multiple runs for each Kiln binary. Compare the same edit in each report and check both hashes before drawing conclusions. The first build may include downloads and shared dex work.
+For before and after comparisons, keep the checkout, module order, CLI arguments, toolchain, cache state and host resources the same. Use fresh reports and multiple runs for each Tandoor binary. Compare the same edit in each report and check both hashes before drawing conclusions. The first build may include downloads and shared dex work.
 
 ## Interpreting generated Kotlin delegation
 
-Kotlin can emit delegated methods in a different order when a local interface comes from a previous build's class files. To preserve clean APK bytes, Kiln can force a full compile of the affected module. Look for `full compilation for generated Kotlin delegation` in the Kotlin step's `why` field in `kiln build --json`.
+Kotlin can emit delegated methods in a different order when a local interface comes from a previous build's class files. To preserve clean APK bytes, Tandoor can force a full compile of the affected module. Look for `full compilation for generated Kotlin delegation` in the Kotlin step's `why` field in `tandoor build --json`.
 
-An unchanged KSP wrapper can still compile incrementally when its simple, explicitly imported delegate is an interface in another project's class directory. Kiln checks the live class file, unchanged classpath and source list, and rules out local declarations and aliases. Ambiguous delegates and unsupported syntax keep the fallback. Ordinary typed `by lazy` properties and comments alone do not trigger it. The [KSP fixture](tests/ksp_edits.py) exercises both local and imported delegates with `--custom` and compares incremental outputs with clean builds.
+An unchanged KSP wrapper can still compile incrementally when its simple, explicitly imported delegate is an interface in another project's class directory. Tandoor checks the live class file, unchanged classpath and source list, and rules out local declarations and aliases. Ambiguous delegates and unsupported syntax keep the fallback. Ordinary typed `by lazy` properties and comments alone do not trigger it. The [KSP fixture](tests/ksp_edits.py) exercises both local and imported delegates with `--custom` and compares incremental outputs with clean builds.
 
 ## Heap selection on Linux
 
-The profiling command pins `KILN_HEAP=6g` to keep runs comparable. Unset it to exercise automatic selection. At worker startup Kiln uses the smaller of physical RAM and the hard limits it can read for the current cgroup and its visible parents. This covers nested systemd scopes and CI jobs using cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`). An unlimited child can still inherit a lower parent limit.
+The profiling command pins `TANDOOR_HEAP=6g` to keep runs comparable. Unset it to exercise automatic selection. At worker startup Tandoor uses the smaller of physical RAM and the hard limits it can read for the current cgroup and its visible parents. This covers nested systemd scopes and CI jobs using cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`). An unlimited child can still inherit a lower parent limit.
 
-Kiln chooses a 6 GiB maximum heap for at least 200 production modules with at least 15 GiB available, and 3 GiB otherwise. This threshold remains a heuristic. The JVM and native tools need additional memory outside the heap. For a small container, set a lower `KILN_HEAP` explicitly. The override takes precedence over all detected limits.
+Tandoor chooses a 6 GiB maximum heap for at least 200 production modules with at least 15 GiB available, and 3 GiB otherwise. This threshold remains a heuristic. The JVM and native tools need additional memory outside the heap. For a small container, set a lower `TANDOOR_HEAP` explicitly. The override takes precedence over all detected limits.

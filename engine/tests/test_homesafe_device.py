@@ -81,17 +81,17 @@ class DeviceQualificationTests(unittest.TestCase):
         folder = self.root / f"apks-{kind}-{index}"
         folder.mkdir(parents=True, exist_ok=True)
         g_test = folder / "gradle-test.apk"
-        k_test = folder / "kiln-test.apk"
+        k_test = folder / "tandoor-test.apk"
         g_test.write_bytes(b"gradle-test")
-        k_test.write_bytes(b"kiln-test")
+        k_test.write_bytes(b"tandoor-test")
         if kind == "e2e":
             g_app = folder / "gradle-app.apk"
-            k_app = folder / "kiln-app.apk"
+            k_app = folder / "tandoor-app.apk"
             g_app.write_bytes(b"gradle-app")
-            k_app.write_bytes(b"kiln-app")
+            k_app.write_bytes(b"tandoor-app")
         else:
             g_app, k_app = g_test, k_test
-        return hd.ApkPair(suite=suite, gradle_app=g_app, gradle_test=g_test, kiln_app=k_app, kiln_test=k_test)
+        return hd.ApkPair(suite=suite, gradle_app=g_app, gradle_test=g_test, tandoor_app=k_app, tandoor_test=k_test)
 
     def test_headless_enforcement_rejects_gui_flags_and_non_headless_binary(self):
         for bad in (["--window", "front"], ["--window=canvas"], ["--float-on-top"],
@@ -121,7 +121,7 @@ class DeviceQualificationTests(unittest.TestCase):
             "APKSIM_FLOAT_ON_TOP": "1",
             "DISPLAY": ":0",
             "ANDROID_KEYSTORE_PASSWORD": "secret",
-            "KILN_REMOTE_CACHE_URL": "https://private.invalid",
+            "TANDOOR_REMOTE_CACHE_URL": "https://private.invalid",
             "JAVA_HOME": "/jdk",
         }):
             env = hd.sanitized_env(self.root / "work")
@@ -129,10 +129,10 @@ class DeviceQualificationTests(unittest.TestCase):
             self.assertNotIn("APKSIM_FLOAT_ON_TOP", env)
             self.assertNotIn("DISPLAY", env)
             self.assertNotIn("ANDROID_KEYSTORE_PASSWORD", env)
-            self.assertNotIn("KILN_REMOTE_CACHE_URL", env)
+            self.assertNotIn("TANDOOR_REMOTE_CACHE_URL", env)
             self.assertEqual(env["APKSIM_CANVAS_PREVIEW"], "0")
             self.assertEqual(env["APKSIM_TIMINGS"], "off")
-            self.assertEqual(env["KILN_STRICT_IMPORT"], "1")
+            self.assertEqual(env["TANDOOR_STRICT_IMPORT"], "1")
             self.assertTrue(env["PATH"].startswith("/jdk/bin" + os.pathsep))
 
     def test_grant_permissions_resolution_matches_script_and_docker_versions(self):
@@ -163,7 +163,7 @@ class DeviceQualificationTests(unittest.TestCase):
 
         script_runner = self.make_runner(e2e_mode="isolate", kmp_shards=2, apksim_bin=self.apksim_bin)
         cmd_e2e = hd.build_instrument_command(
-            script_runner, e2e_pair.kiln_app, e2e_pair.kiln_test, xml, e2e_pair.suite, grant_permissions=True)
+            script_runner, e2e_pair.tandoor_app, e2e_pair.tandoor_test, xml, e2e_pair.suite, grant_permissions=True)
         self.assertEqual(cmd_e2e[0], sys.executable)
         self.assertIn("--grant-permissions", cmd_e2e)
         self.assertIn("--isolate", cmd_e2e)
@@ -171,7 +171,7 @@ class DeviceQualificationTests(unittest.TestCase):
         self.assertEqual(cmd_e2e[-3:], ["--", "--headless", "--no-network"])
 
         cmd_kmp = hd.build_instrument_command(
-            script_runner, kmp_pair.kiln_app, kmp_pair.kiln_test, xml, kmp_pair.suite, grant_permissions=False)
+            script_runner, kmp_pair.tandoor_app, kmp_pair.tandoor_test, xml, kmp_pair.suite, grant_permissions=False)
         self.assertNotIn("--grant-permissions", cmd_kmp)
         self.assertIn("--shards", cmd_kmp)
         self.assertEqual(cmd_kmp[-3:], ["--", "--headless", "--no-network"])
@@ -369,8 +369,8 @@ class DeviceQualificationTests(unittest.TestCase):
         pair = self.make_pair(kind="kmp", index=1, name="core-lib", expected_tests=("sample.T#mustRun",))
         runner = self.make_runner()
 
-        # Missing test in Kiln + missing expected test.
-        def missing_in_kiln(cmd, **kwargs):
+        # Missing test in Tandoor + missing expected test.
+        def missing_in_tandoor(cmd, **kwargs):
             xml_path = Path(cmd[cmd.index("--xml") + 1])
             if "gradle" in cmd[2]:
                 write_xml(xml_path, [("sample.T", "one", "passed", ""), ("sample.T", "two", "passed", "")])
@@ -378,14 +378,14 @@ class DeviceQualificationTests(unittest.TestCase):
                 write_xml(xml_path, [("sample.T", "one", "passed", "")])
             return CompletedProcess(cmd, 0, b"", b"")
 
-        with patch.object(hd.subprocess, "run", side_effect=missing_in_kiln):
+        with patch.object(hd.subprocess, "run", side_effect=missing_in_tandoor):
             with self.assertRaises(hd.Blocked) as err:
                 hd.qualify_pairs([pair], runner, self.root / "w1", {})
             self.assertIn("missing=1/0/1", str(err.exception))
-            self.assertIn("missing-in-kiln", str(err.exception))
+            self.assertIn("missing-in-tandoor", str(err.exception))
             self.assertIn("missing-expected-tests", str(err.exception))
 
-        # Multiplicity mismatch: 2 runs in Gradle vs 1 in Kiln.
+        # Multiplicity mismatch: 2 runs in Gradle vs 1 in Tandoor.
         pair_no_exp = self.make_pair(kind="kmp", index=2, name="dup-lib")
 
         def multiplicity_drift(cmd, **kwargs):
@@ -407,10 +407,10 @@ class DeviceQualificationTests(unittest.TestCase):
             return CompletedProcess(cmd, 0, b"", b"")
 
         with patch.object(hd.subprocess, "run", side_effect=empty_suite):
-            with self.assertRaisesRegex(hd.Blocked, "gradle-missing-tests;kiln-missing-tests"):
+            with self.assertRaisesRegex(hd.Blocked, "gradle-missing-tests;tandoor-missing-tests"):
                 hd.qualify_pairs([pair_no_exp], runner, self.root / "w3", {})
 
-    def test_fails_on_skipped_tests_process_timeouts_synthetic_crashes_and_kiln_regressions(self):
+    def test_fails_on_skipped_tests_process_timeouts_synthetic_crashes_and_tandoor_regressions(self):
         pair = self.make_pair(kind="kmp", index=1, name="suite-a")
         runner = self.make_runner()
 
@@ -426,7 +426,7 @@ class DeviceQualificationTests(unittest.TestCase):
 
         # Subprocess TimeoutExpired MUST fail and hint runner-inactivity-timeout.
         def proc_timeout(cmd, **kwargs):
-            if "kiln" in cmd[2]:
+            if "tandoor" in cmd[2]:
                 raise subprocess.TimeoutExpired(cmd, 300)
             xml_path = Path(cmd[cmd.index("--xml") + 1])
             write_xml(xml_path, [("sample.T", "ok", "passed", "")])
@@ -435,7 +435,7 @@ class DeviceQualificationTests(unittest.TestCase):
         with patch.object(hd.subprocess, "run", side_effect=proc_timeout):
             with self.assertRaises(hd.Blocked) as err:
                 hd.qualify_pairs([pair], runner, self.root / "w-to", {})
-            self.assertIn("kiln-process-timeout", str(err.exception))
+            self.assertIn("tandoor-process-timeout", str(err.exception))
             self.assertIn("runner-inactivity-timeout", str(err.exception))
 
         # Synthetic crash entry from instrument.py MUST fail.
@@ -448,18 +448,18 @@ class DeviceQualificationTests(unittest.TestCase):
             with self.assertRaisesRegex(hd.Blocked, "gradle-synthetic-crash"):
                 hd.qualify_pairs([pair], runner, self.root / "w-crash", {})
 
-        # Kiln-only failure MUST fail and hint kiln-regression.
-        def kiln_regression(cmd, **kwargs):
+        # Tandoor-only failure MUST fail and hint tandoor-regression.
+        def tandoor_regression(cmd, **kwargs):
             xml_path = Path(cmd[cmd.index("--xml") + 1])
-            status = "failed" if "kiln" in cmd[2] else "passed"
-            write_xml(xml_path, [("sample.T", "onlyKiln", status, "boom")])
+            status = "failed" if "tandoor" in cmd[2] else "passed"
+            write_xml(xml_path, [("sample.T", "onlyTandoor", status, "boom")])
             return CompletedProcess(cmd, 1 if status == "failed" else 0, b"", b"")
 
-        with patch.object(hd.subprocess, "run", side_effect=kiln_regression):
+        with patch.object(hd.subprocess, "run", side_effect=tandoor_regression):
             with self.assertRaises(hd.Blocked) as err:
                 hd.qualify_pairs([pair], runner, self.root / "w-reg", {})
-            self.assertIn("kiln_only=1", str(err.exception))
-            self.assertIn("kiln-regression", str(err.exception))
+            self.assertIn("tandoor_only=1", str(err.exception))
+            self.assertIn("tandoor-regression", str(err.exception))
 
     def test_load_pairs_manifest_validates_distinct_apks_and_required_kinds(self):
         e2e = self.make_pair(kind="e2e", index=1, name="e2e")
@@ -473,13 +473,13 @@ class DeviceQualificationTests(unittest.TestCase):
                     "target_sdk": 37,
                     "expected_tests": ["sample.E2e#a"],
                     "gradle": {"app": str(e2e.gradle_app), "test": str(e2e.gradle_test)},
-                    "kiln": {"app": str(e2e.kiln_app), "test": str(e2e.kiln_test)},
+                    "tandoor": {"app": str(e2e.tandoor_app), "test": str(e2e.tandoor_test)},
                 },
                 {
                     "name": "kmp",
                     "kind": "kmp",
                     "gradle": {"test": str(kmp.gradle_test)},
-                    "kiln": {"test": str(kmp.kiln_test)},
+                    "tandoor": {"test": str(kmp.tandoor_test)},
                 },
             ]
         }), encoding="utf-8")
@@ -487,16 +487,16 @@ class DeviceQualificationTests(unittest.TestCase):
         loaded = hd.load_pairs_manifest(manifest)
         self.assertEqual(len(loaded), 2)
         self.assertEqual(loaded[1].gradle_app, loaded[1].gradle_test)
-        self.assertEqual(loaded[1].kiln_app, loaded[1].kiln_test)
+        self.assertEqual(loaded[1].tandoor_app, loaded[1].tandoor_test)
 
-        # Same file for Gradle and Kiln must be rejected.
+        # Same file for Gradle and Tandoor must be rejected.
         same_manifest = self.root / "same.json"
         same_manifest.write_text(json.dumps({
             "suites": [{
                 "name": "kmp",
                 "kind": "kmp",
                 "gradle": {"test": str(kmp.gradle_test)},
-                "kiln": {"test": str(kmp.gradle_test)},
+                "tandoor": {"test": str(kmp.gradle_test)},
             }]
         }), encoding="utf-8")
         with self.assertRaisesRegex(hd.Blocked, "must be distinct files"):
@@ -510,7 +510,7 @@ class DeviceQualificationTests(unittest.TestCase):
                 "kind": "kmp",
                 "instrument_args": ["--window", "front"],
                 "gradle": {"test": str(kmp.gradle_test)},
-                "kiln": {"test": str(kmp.kiln_test)},
+                "tandoor": {"test": str(kmp.tandoor_test)},
             }]
         }), encoding="utf-8")
         with self.assertRaisesRegex(hd.Blocked, "forbidden non-headless flag"):
@@ -549,13 +549,13 @@ class DeviceQualificationTests(unittest.TestCase):
                 (dest / "shared").mkdir()
                 (dest / "shared/build.gradle.kts").write_text("withDeviceTestBuilder {}\n", encoding="utf-8")
                 return CompletedProcess(args, 0, b"", b"")
-            if args[:2] == ["kiln", "import"]:
-                (cwd / "kiln.xdl").write_text("project {}\n", encoding="utf-8")
-                (cwd / "kiln.lock").write_text("[import scope]\nandroid\n", encoding="utf-8")
-                (cwd / ".kiln").mkdir(exist_ok=True)
-                (cwd / ".kiln/gradle.json").write_text(json.dumps(model), encoding="utf-8")
+            if args[:2] == ["tandoor", "import"]:
+                (cwd / "tandoor.xdl").write_text("project {}\n", encoding="utf-8")
+                (cwd / "tandoor.lock").write_text("[import scope]\nandroid\n", encoding="utf-8")
+                (cwd / ".tandoor").mkdir(exist_ok=True)
+                (cwd / ".tandoor/gradle.json").write_text(json.dumps(model), encoding="utf-8")
                 return CompletedProcess(args, 0, json.dumps(dict(ok=True, variant="debug", gaps=[], order=[])), b"")
-            if args[:2] == ["kiln", "check"]:
+            if args[:2] == ["tandoor", "check"]:
                 return CompletedProcess(args, 0, json.dumps(dict(ok=True, variant="debug", gaps=[], order=[])), b"")
             if args[0] == "./gradlew":
                 for rel in (
@@ -567,16 +567,16 @@ class DeviceQualificationTests(unittest.TestCase):
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_bytes(b"gradle")
                 return CompletedProcess(args, 0, b"", b"")
-            if args[:2] == ["kiln", "device-test"]:
+            if args[:2] == ["tandoor", "device-test"]:
                 mod = args[2]
                 if mod == ":androidApp":
-                    (cwd / "kiln-app.apk").write_bytes(b"kiln-app")
-                    (cwd / "kiln-e2e-test.apk").write_bytes(b"kiln-e2e-test")
+                    (cwd / "tandoor-app.apk").write_bytes(b"tandoor-app")
+                    (cwd / "tandoor-e2e-test.apk").write_bytes(b"tandoor-e2e-test")
                     return CompletedProcess(args, 0, json.dumps(dict(
-                        ok=True, apk="kiln-app.apk", testApk="kiln-e2e-test.apk", orchestrator=True)), b"")
-                (cwd / "kiln-shared-test.apk").write_bytes(b"kiln-shared-test")
+                        ok=True, apk="tandoor-app.apk", testApk="tandoor-e2e-test.apk", orchestrator=True)), b"")
+                (cwd / "tandoor-shared-test.apk").write_bytes(b"tandoor-shared-test")
                 return CompletedProcess(args, 0, json.dumps(dict(
-                    ok=True, testApk="kiln-shared-test.apk")), b"")
+                    ok=True, testApk="tandoor-shared-test.apk")), b"")
             raise AssertionError(f"unexpected homesafe command: {args}")
 
         device_cmds = []
@@ -606,11 +606,11 @@ class DeviceQualificationTests(unittest.TestCase):
         self.assertIn("assembleAndroidDeviceTest", gradlew_cmd)
         self.assertIn(":androidApp:assembleDebug", gradlew_cmd)
         self.assertIn(":androidApp:assembleDebugAndroidTest", gradlew_cmd)
-        # Kiln passed --orchestrator for :androidApp and omitted it for :shared.
-        kiln_dt = [args for args, _ in commands if args[:2] == ["kiln", "device-test"]]
-        self.assertEqual(len(kiln_dt), 2)
-        self.assertIn("--orchestrator", kiln_dt[0])
-        self.assertNotIn("--orchestrator", kiln_dt[1])
+        # Tandoor passed --orchestrator for :androidApp and omitted it for :shared.
+        tandoor_dt = [args for args, _ in commands if args[:2] == ["tandoor", "device-test"]]
+        self.assertEqual(len(tandoor_dt), 2)
+        self.assertIn("--orchestrator", tandoor_dt[0])
+        self.assertNotIn("--orchestrator", tandoor_dt[1])
 
     def test_cli_include_test_names_only_writes_to_report_never_stdout(self):
         e2e = self.make_pair(kind="e2e", index=1, name="private-e2e")
@@ -622,13 +622,13 @@ class DeviceQualificationTests(unittest.TestCase):
                     "name": "private-e2e",
                     "kind": "e2e",
                     "gradle": {"app": str(e2e.gradle_app), "test": str(e2e.gradle_test)},
-                    "kiln": {"app": str(e2e.kiln_app), "test": str(e2e.kiln_test)},
+                    "tandoor": {"app": str(e2e.tandoor_app), "test": str(e2e.tandoor_test)},
                 },
                 {
                     "name": "private-kmp",
                     "kind": "kmp",
                     "gradle": {"test": str(kmp.gradle_test)},
-                    "kiln": {"test": str(kmp.kiln_test)},
+                    "tandoor": {"test": str(kmp.tandoor_test)},
                 },
             ]
         }), encoding="utf-8")

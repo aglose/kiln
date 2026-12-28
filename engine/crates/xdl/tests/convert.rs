@@ -1,9 +1,9 @@
 //! From a small model of a Gradle project to build files and back to the same values.
 
-use kiln_xdl::catalog::Catalog;
-use kiln_xdl::compare::compare;
-use kiln_xdl::convert::convert;
-use kiln_xdl::project::{Evaluated, Sources};
+use tandoor_xdl::catalog::Catalog;
+use tandoor_xdl::compare::compare;
+use tandoor_xdl::convert::convert;
+use tandoor_xdl::project::{Evaluated, Sources};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -94,20 +94,20 @@ fn the_files_say_what_the_model_says() {
     let model = model();
     let done = convert(&model, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
-    let root = file("kiln.xdl");
+    let root = file("tandoor.xdl");
     assert_eq!(root, include_str!("convert/root.xdl"), "{root}");
-    assert_eq!(file("home/kiln.xdl"), "screen {\n  namespace \"org.example.home\"\n}\n");
+    assert_eq!(file("home/tandoor.xdl"), "screen {\n  namespace \"org.example.home\"\n}\n");
     assert_eq!(
-        file("core/keys/kiln.xdl"),
+        file("core/keys/tandoor.xdl"),
         "androidLibrary {\n  namespace \"org.example.core.keys\"\n  flavors { put [prod: { dependencies { implementation [{ library \"a:b:1\", exclude [\"c:d\"] }] } }] }\n\n  compose { stabilityFiles { remove [\"stable.conf\"] }, addLibraries false }\n}\n"
     );
     assert_eq!(done.notes, [
-        ":core:data: Kiln has no word for the plugin OddPlugin",
+        ":core:data: Tandoor has no word for the plugin OddPlugin",
         ":search: :projects.core.data is twice in implementation; once is enough",
         "the version of ksp is not in the catalog; write it in `tools`",
     ]);
 
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), root.into(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     let lines = compare(&model, &p);
@@ -118,7 +118,7 @@ fn the_files_say_what_the_model_says() {
     let mut other = model.clone();
     other["modules"][2]["android"]["minSdk"] = json!(26);
     other["modules"][3]["declared"]["api"].as_array_mut().unwrap().push(json!({"lib": "x:y:1"}));
-    let more: Vec<_> = compare(&other, &p).into_iter().filter(|l| !lines.contains(l)).map(|l| (l.module, l.what, l.gradle, l.kiln)).collect();
+    let more: Vec<_> = compare(&other, &p).into_iter().filter(|l| !lines.contains(l)).map(|l| (l.module, l.what, l.gradle, l.tandoor)).collect();
     let text = |t: &str| Some(t.to_string());
     assert_eq!(more, [(":home".into(), "minSdk".into(), text("26"), text("24")), (":search".into(), "dependency".into(), text("api: x:y:1"), None)]);
 }
@@ -139,13 +139,13 @@ fn order_constants_and_rules() {
     m["modules"][4]["replacements"] = json!({"local:bridge":"local:android:1"});
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
-    let root = file("kiln.xdl");
+    let root = file("tandoor.xdl");
     assert!(root.contains("force [\"a:b:1\"]") && root.contains("replace [\"c:d\": \"e:f:2\", \"g:h\": :projects.core.data]"), "{root}");
-    let home = file("settings/kiln.xdl");
+    let home = file("settings/tandoor.xdl");
     for line in ["KEY: { localProperty \"KEY\" }", "URL: { localProperty \"URL\", otherwise \"http://x\" }", "SHOWN: \"x\"", "BIG: { type \"long\", value \"3L\" }"] {
         assert!(home.contains(line), "{line}\n{home}");
     }
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), root.into(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     assert_eq!(p.replace.len(), 2);
@@ -177,16 +177,16 @@ fn features_of_large_apps() {
     x["effective"] = json!({"native": ["/p/core/data/cpp/CMakeLists.txt"], "cmake": {"ndk": "30.0.1", "version": "3.22.1", "arguments": ["-DA=1"], "cFlags": [], "cppFlags": ["-O2"], "targets": [], "abiFilters": ["x86"]}});
     let k = &mut x["tasks"]["kotlin"];
     k["pluginOptions"] = json!(["dev.zacsweers.metro.compiler:enabled=true", "dev.zacsweers.metro.compiler:debug=false", "dev.zacsweers.metro.compiler:interop-include-javax-annotations=true"]);
-    k["free"].as_array_mut().unwrap().extend(kiln_xdl::project::Metro::order().map(Value::from));
+    k["free"].as_array_mut().unwrap().extend(tandoor_xdl::project::Metro::order().map(Value::from));
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
-    let text = file("core/data/kiln.xdl");
+    let text = file("core/data/tandoor.xdl");
     for part in ["parcelize {}", "viewBinding { version \"9.5.3\" }", "metro { version \"1.6.0\", options [\"interop-include-javax-annotations\": \"true\"] }", "key: { localProperty \"key\" }", "\"../../scripts\"", "\"src/more\"", "cmake \"cpp/CMakeLists.txt\"", "abis [\"x86\"]", "checks [:projects.home]", "orchestrator"] {
         assert!(text.contains(part), "{part}\n{text}");
     }
     assert!(!text.contains("build/made") && !text.contains("debug=") && !text.contains("metro:runtime") && !text.contains("compiler-plugin-order"), "{text}");
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
-    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("tandoor.xdl").into(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     let odd: Vec<_> = compare(&m, &p).into_iter().filter(|l| l.module == ":core:data" && !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
     assert!(odd.is_empty(), "{odd:#?}\n{text}");
@@ -211,11 +211,11 @@ fn ndk_build_and_prefab() {
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     assert!(!done.notes.iter().any(|n| format!("{n:?}").contains("refab")), "{:?}", done.notes);
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
-    let text = file("core/data/kiln.xdl");
+    let text = file("core/data/tandoor.xdl");
     assert!(text.contains("prefab {}") && text.contains("ndkBuild \"src/main/jni/Android.mk\"") && !text.contains("cmake"), "{text}");
     let load = |text: &str| {
-        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), if f == "core/data/kiln.xdl" { text.to_string() } else { t.clone() })).collect();
-        let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), if f == "core/data/tandoor.xdl" { text.to_string() } else { t.clone() })).collect();
+        let s = Sources::parse(Path::new("."), file("tandoor.xdl").into(), Some(CATALOG), files).unwrap();
         Evaluated::new(&s).project().map_err(|e| e[0].to_string())
     };
     let p = load(text).unwrap();
@@ -245,10 +245,10 @@ fn declarative_generated_assets_round_trip() {
     ]);
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
-    let text = file("core/data/kiln.xdl");
+    let text = file("core/data/tandoor.xdl");
     assert!(text.contains("copyConfigPatches:") && text.contains("\"patches/second.json\"") && text.contains("emptyCopy: { from [] }"), "{text}");
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
-    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("tandoor.xdl").into(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     let a = p.module(":core:data").unwrap().android.as_ref().unwrap();
     let v = p.module(":core:data").unwrap().variants().into_iter().next().unwrap();
@@ -261,7 +261,7 @@ fn declarative_generated_assets_round_trip() {
 
 #[test]
 fn variant_inputs_survive_import() {
-    use kiln_xdl::project::KeepRules;
+    use tandoor_xdl::project::KeepRules;
     let mut data = model();
     let app = &mut data["modules"][0];
     app["kind"] = json!("androidApplication");
@@ -315,7 +315,7 @@ fn variant_inputs_survive_import() {
     lib["flavors"][0]["consumerKeep"] = json!(["/p/core/keys/demo.pro"]);
     lib["buildTypes"][1]["consumerKeep"] = json!(["/p/core/keys/user.pro"]);
     let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     let app = p.module(":core:data").unwrap();
@@ -326,12 +326,12 @@ fn variant_inputs_survive_import() {
     assert_eq!(app.testing.include_classes, ["**/*.class"]);
     assert_eq!(app.testing.exclude_classes, ["ui/*.class", "**/screenshot/**"]);
     assert!(app.testing.separate_ksp);
-    use kiln_xdl::project::On;
+    use tandoor_xdl::project::On;
     assert_eq!(app.testing.helpers, [On::File("local one.apk".into()), On::File("../../shared/two.apk".into())]);
-    assert!(compare(&data, &p).iter().filter(|line| line.gradle.iter().chain(&line.kiln)
+    assert!(compare(&data, &p).iter().filter(|line| line.gradle.iter().chain(&line.tandoor)
         .any(|v| v.starts_with("androidTestUtil:"))).all(|line| line.same()));
     assert_eq!(app.testing.jvm_environments, [("com.example:multi".into(), "standard-jvm".into())]);
-    let processors = |m: &kiln_xdl::project::Module| m.unit_tests().dependencies.iter()
+    let processors = |m: &tandoor_xdl::project::Module| m.unit_tests().dependencies.iter()
         .map(|d| d.configuration()).filter(|n| n.starts_with("ksp")).collect::<Vec<_>>();
     assert_eq!(processors(app), ["kspTest"]);
     let mut shared = app.clone();
@@ -372,7 +372,7 @@ fn variant_inputs_survive_import() {
         assert_eq!(identity.0, if demo { "demo.sample" } else { "org.example.app" });
         assert_eq!(identity.1, Some(if demo { 17 } else { 1 }));
         assert_eq!(a.signing_for(&variant).is_none(), variant.name == "prodRelease");
-        let deps = app.dependencies_in(kiln_xdl::project::Scope::Main, &variant).map(|d| d.configuration()).collect::<Vec<_>>();
+        let deps = app.dependencies_in(tandoor_xdl::project::Scope::Main, &variant).map(|d| d.configuration()).collect::<Vec<_>>();
         assert_eq!(deps.iter().any(|c| c == "demoReleaseImplementation"), variant.name == "demoRelease");
         assert!(deps.iter().any(|c| c == "compileOnlyApi"));
     }
@@ -402,7 +402,7 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
         {"url":"https://repo.path", "only":["a.b:c:3"], "moduleDirectory":"[organisationPath]/[module]/[revision]"}
     ]);
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let r = Evaluated::new(&s).project().unwrap().repositories;
     assert_eq!(r[0].except, ["a:b:*-nightly"]);
@@ -417,7 +417,7 @@ fn repositories_preserve_content_filters_and_exact_module_directories() {
 
 #[test]
 fn project_debug_key_and_git_providers_survive_conversion() {
-    use kiln_xdl::project::{ConstantValue, GitField};
+    use tandoor_xdl::project::{ConstantValue, GitField};
     let mut data = model();
     let app = &mut data["modules"][0];
     app["kind"] = json!("androidApplication");
@@ -440,7 +440,7 @@ fn project_debug_key_and_git_providers_survive_conversion() {
     });
     let convert_app = |data: &Value| convert(data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let done = convert_app(&data);
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap();
     let app = p.module(":core:data").unwrap();
@@ -456,7 +456,7 @@ fn project_debug_key_and_git_providers_survive_conversion() {
     assert_eq!(field("SHA"), &ConstantValue::Git(GitField::Revision(Some(8))));
     assert_eq!(field("FULL"), &ConstantValue::Git(GitField::Revision(None)));
     for n in ["GIT_REVISION", "OTHER", "LOCAL"] {
-        assert!(matches!(field(n), ConstantValue::Plain(kiln_xdl::outside::Given::From(_))));
+        assert!(matches!(field(n), ConstantValue::Plain(tandoor_xdl::outside::Given::From(_))));
     }
     for (credentials, path) in [(json!(false), "/p/key"), (Value::Null, "/p/key"),
         (json!(true), "/private/key"), (json!(true), "/p/../outside")] {
@@ -488,10 +488,10 @@ fn project_debug_key_and_git_providers_survive_conversion() {
         {"name": "release", "debuggable": false, "signing": "debugKey"}
     ]);
     let done = convert_app(&bench);
-    let xdl = &done.files.iter().find(|(f, _)| f == "home/kiln.xdl").unwrap().1;
+    let xdl = &done.files.iter().find(|(f, _)| f == "home/tandoor.xdl").unwrap().1;
     assert!(xdl.contains("signing :debug"), "{xdl}");
     assert!(!xdl.contains("debugKey") && !xdl.contains("DEBUGKEY_"), "{xdl}");
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap();
     let bm = p.module(":home").unwrap();
@@ -502,13 +502,13 @@ fn project_debug_key_and_git_providers_survive_conversion() {
     // Without standardDebugCredentials=true, debugKey must NOT collapse to :debug.
     bench["modules"][2]["android"]["standardDebugCredentials"] = json!(false);
     let strict = convert_app(&bench);
-    let strict_xdl = &strict.files.iter().find(|(f, _)| f == "home/kiln.xdl").unwrap().1;
+    let strict_xdl = &strict.files.iter().find(|(f, _)| f == "home/tandoor.xdl").unwrap().1;
     assert!(strict_xdl.contains("DEBUGKEY_KEY_ALIAS"), "{strict_xdl}");
 }
 
 #[test]
 fn test_fixtures_and_junit_filters_survive_import() {
-    use kiln_xdl::project::{Bucket, On, Scope};
+    use tandoor_xdl::project::{Bucket, On, Scope};
     let mut m = model();
     // :core:data enables Android testFixtures with androidResources and its own fixture deps
     let data = &mut m["modules"][0];
@@ -555,10 +555,10 @@ fn test_fixtures_and_junit_filters_survive_import() {
         "tasks": {"java": {"source": "17", "target": "17"}, "kotlin": {"free": [], "jvmTarget": "17", "optIn": [], "pluginOptions": []}},
     }));
 
-    assert!(kiln_xdl::convert::unknown_plugins(&m["modules"][m["modules"].as_array().unwrap().len() - 1]).is_empty());
+    assert!(tandoor_xdl::convert::unknown_plugins(&m["modules"][m["modules"].as_array().unwrap().len() - 1]).is_empty());
 
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
 
@@ -597,7 +597,7 @@ fn test_fixtures_and_junit_filters_survive_import() {
 
 #[test]
 fn library_and_standalone_android_test_settings_survive_import() {
-    use kiln_xdl::project::{ModuleKind, On};
+    use tandoor_xdl::project::{ModuleKind, On};
     let mut data = model();
     // Make :core:data the target application and :core:keys a helper application.
     data["modules"][0]["kind"] = json!("androidApplication");
@@ -646,7 +646,7 @@ fn library_and_standalone_android_test_settings_survive_import() {
     }));
 
     let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
 
@@ -683,7 +683,7 @@ fn library_and_standalone_android_test_settings_survive_import() {
 
 #[test]
 fn aidl_and_java_annotation_processors_round_trip() {
-    use kiln_xdl::project::{Bucket, On, Scope};
+    use tandoor_xdl::project::{Bucket, On, Scope};
     let mut data = model();
     // :core:data enables AIDL with a custom AIDL folder and Java annotationProcessor + testAnnotationProcessor + -A options.
     let lib = &mut data["modules"][0];
@@ -702,7 +702,7 @@ fn aidl_and_java_annotation_processors_round_trip() {
 
     let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
-    let text = file("core/data/kiln.xdl");
+    let text = file("core/data/tandoor.xdl");
     for part in [
         "aidl {}",
         "\"extra-aidl\"",
@@ -717,8 +717,8 @@ fn aidl_and_java_annotation_processors_round_trip() {
     }
     assert!(!done.notes.iter().any(|n| n.contains("aidl") || n.contains("AnnotationProcessor") || n.contains("annotationProcessor")), "{:?}", done.notes);
 
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
-    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("tandoor.xdl").into(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     let odd: Vec<_> = compare(&data, &p)
         .into_iter()
@@ -740,7 +740,7 @@ fn aidl_and_java_annotation_processors_round_trip() {
 
 #[test]
 fn data_binding_round_trips_without_the_libraries_that_androids_plugin_adds() {
-    use kiln_xdl::project::{Bucket, DataBinding, On, Scope, ANDROID_PLUGIN};
+    use tandoor_xdl::project::{Bucket, DataBinding, On, Scope, ANDROID_PLUGIN};
     let mut data = model();
     let binding = |name: &str, v: &str| json!({"lib": format!("androidx.databinding:{name}:{v}")});
     let lib = &mut data["modules"][0];
@@ -757,22 +757,22 @@ fn data_binding_round_trips_without_the_libraries_that_androids_plugin_adds() {
 
     let done = convert(&data, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let file = |name: &str| done.files.iter().find(|f| f.0 == name).unwrap().1.as_str();
-    let text = file("core/data/kiln.xdl");
+    let text = file("core/data/tandoor.xdl");
     for part in ["viewBinding {}", "dataBinding { version \"9.1.0\", addKtx false }", "annotationProcessor [\"com.example:main-apt:1.0\"]"] {
         assert!(text.contains(part), "{part}\n{text}");
     }
     assert!(!text.contains("androidx.databinding"), "{text}");
     assert!(!done.notes.iter().any(|n| n.contains("databinding") || n.contains("dataBinding")), "{:?}", done.notes);
 
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
-    let s = Sources::parse(Path::new("."), file("kiln.xdl").into(), Some(CATALOG), files).unwrap();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
+    let s = Sources::parse(Path::new("."), file("tandoor.xdl").into(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     let odd: Vec<_> = compare(&data, &p).into_iter().filter(|l| l.module == ":core:data" && !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).collect();
     assert!(odd.is_empty(), "{odd:#?}\n{text}");
 
     let m = p.module(":core:data").unwrap();
     assert_eq!(m.features.data_binding, Some(DataBinding { version: "9.1.0".into(), default_adapters: true, ktx: false }));
-    let of = |m: &kiln_xdl::project::Module, scope, bucket| m.dependencies.iter().filter(|d| (d.scope, d.bucket) == (scope, bucket)).filter_map(|d| match &d.on {
+    let of = |m: &tandoor_xdl::project::Module, scope, bucket| m.dependencies.iter().filter(|d| (d.scope, d.bucket) == (scope, bucket)).filter_map(|d| match &d.on {
         On::Library(l) if l.group == "androidx.databinding" => Some(format!("{}:{}", l.name, l.version.as_deref().unwrap())), _ => None,
     }).collect::<Vec<_>>();
     // Gradle's order, which decides which of two libraries with the same class counts.
@@ -830,7 +830,7 @@ fn root_module_and_library_only_models_round_trip() {
     });
     let done = convert(&root_model, &Catalog::default()).unwrap();
     assert_eq!(done.files.len(), 1);
-    assert_eq!(done.files[0].0, "kiln.xdl");
+    assert_eq!(done.files[0].0, "tandoor.xdl");
     let text = &done.files[0].1;
     assert!(text.contains("project {") && text.contains("androidLibrary {"), "{text}");
     assert!(text.contains("androidPlugin \"9.5.3\""), "{text}");
@@ -845,7 +845,7 @@ fn root_module_and_library_only_models_round_trip() {
 
 #[test]
 fn kapt_scopes_and_options_round_trip_without_disclosing_argument_values() {
-    use kiln_xdl::project::{Bucket, Scope};
+    use tandoor_xdl::project::{Bucket, Scope};
     let mut lib = library(":sample", &["org.jetbrains.kotlin.gradle.internal.Kapt3GradleSubplugin"], &[
         ("kapt", json!({"lib": "g:all:1"})),
         ("kaptDemo", json!({"lib": "g:demo:1"})),
@@ -858,11 +858,11 @@ fn kapt_scopes_and_options_round_trip_without_disclosing_argument_values() {
     lib["tasks"]["kapt"] = json!({"javacOptions":{"-Xmaxerrs":"128", "-Xmaxwarns":"0"}});
     let mut model = json!({"name":"sample", "root":"/p", "variant":"demoDebug", "modules":[lib]});
     let done = convert(&model, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let sources = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&sources).project().unwrap();
     let m = p.module(":sample").unwrap();
-    let configs = |m: &kiln_xdl::project::Module, variant: &str| {
+    let configs = |m: &tandoor_xdl::project::Module, variant: &str| {
         let v = m.variants().into_iter().find(|v| v.name == variant).unwrap();
         let mut names: Vec<_> = m.dependencies_in(Scope::Main, &v).filter(|d| d.bucket == Bucket::Kapt)
             .map(|d| d.configuration()).collect();
@@ -923,14 +923,14 @@ fn ktlint_and_detekt_survive_import_unless_gradle_does_more() {
 
     let done = convert(&m, &Catalog::parse("libs", CATALOG).unwrap()).unwrap();
     let about: Vec<_> = done.notes.iter().filter(|n| ["ktlint", "detekt"].iter().any(|t| n.to_lowercase().contains(t))).collect();
-    assert_eq!(about, [":search: ktlint stays with Gradle: it does not fail", ":settings: Kiln has no word for the plugin DetektPlugin"]);
-    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
-    let root = &done.files.iter().find(|f| f.0 == "kiln.xdl").unwrap().1;
+    assert_eq!(about, [":search: ktlint stays with Gradle: it does not fail", ":settings: Tandoor has no word for the plugin DetektPlugin"]);
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
+    let root = &done.files.iter().find(|f| f.0 == "tandoor.xdl").unwrap().1;
     // What all agree on stands once.
     assert_eq!((root.matches("Ktlint {").count(), root.matches("Detekt {").count(), root.matches("1.23.8").count()), (1, 1, 1), "{root}");
     let s = Sources::parse(Path::new("."), root.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
-    let libraries = |l: &[kiln_xdl::catalog::Library]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+    let libraries = |l: &[tandoor_xdl::catalog::Library]| l.iter().map(|l| l.to_string()).collect::<Vec<_>>();
     for (path, baseline, config) in [
         (":core:keys", Some("ktlint-baseline.xml"), &["config/detekt.yml"][..]),
         (":home", None, &["config/detekt.yml", "config/home.yml"][..]),
@@ -971,16 +971,16 @@ fn dynamic_features_and_asset_packs_survive_import() {
     let catalog = Catalog::parse("libs", CATALOG).unwrap();
     let made = convert(&root, &catalog).unwrap();
     assert!(!made.notes.iter().any(|n| n.contains("is not known")), "{:?}", made.notes);
-    let file = |dir: &str| made.files.iter().find(|f| f.0 == format!("{dir}/kiln.xdl")).unwrap_or_else(|| panic!("{dir}")).1.as_str();
+    let file = |dir: &str| made.files.iter().find(|f| f.0 == format!("{dir}/tandoor.xdl")).unwrap_or_else(|| panic!("{dir}")).1.as_str();
     assert!(file("app").contains("dynamicFeatures [:projects.maps]") && file("app").contains("assetPacks [:projects.levels, :projects.start]"), "{}", file("app"));
     assert!(file("maps").starts_with("dynamicFeature {") && file("maps").contains("maps.pro"), "{}", file("maps"));
     assert_eq!(file("levels"), "assetPack {\n  packName \"levels\"\n  deliveryType \"on-demand\"\n}\n");
 
-    let files = made.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+    let files = made.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
     let s = Sources::parse(Path::new("."), made.files[0].1.clone(), Some(CATALOG), files).unwrap();
     let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
     let lines = compare(&root, &p);
-    let differ = |l: &[kiln_xdl::compare::Line]| l.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).map(|l| (l.module.clone(), l.what.clone())).collect::<Vec<_>>();
+    let differ = |l: &[tandoor_xdl::compare::Line]| l.iter().filter(|l| !l.same() && l.reason.is_empty() && !l.what.starts_with("packaging")).map(|l| (l.module.clone(), l.what.clone())).collect::<Vec<_>>();
     assert_eq!(differ(&lines), []);
     // The order of the features counts, and so does when a pack comes.
     root["modules"][0]["android"]["dynamicFeatures"] = json!([":other", ":maps"]);

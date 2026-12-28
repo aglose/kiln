@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
-from kmp import VERSION, kiln, write
+from kmp import VERSION, tandoor, write
 
 
 def check(root):
@@ -67,59 +67,59 @@ kotlin {
               f'package sample\nactual fun target() = "{target}"')
 
     scoped = ("--android-only", "--variant", "debug")
-    conflict = kiln(root, "import", *scoped, "--accept-gaps", ok=False)
+    conflict = tandoor(root, "import", *scoped, "--accept-gaps", ok=False)
     assert "strict comparison" in str(conflict), conflict
-    assert not (root / "kiln.lock").exists()
+    assert not (root / "tandoor.lock").exists()
 
-    result = kiln(root, "import", *scoped)
+    result = tandoor(root, "import", *scoped)
     assert result["variant"] == "debug" and result["gaps"] == result["order"] == [], result
-    assert (root / "app/kiln.xdl").is_file()
-    assert not (root / "desktop/kiln.xdl").exists()
-    config = (root / "shared/kiln.xdl").read_text()
+    assert (root / "app/tandoor.xdl").is_file()
+    assert not (root / "desktop/tandoor.xdl").exists()
+    config = (root / "shared/tandoor.xdl").read_text()
     assert "sample.shared" in config and "commonMain" in config and "kotlinx-coroutines-core" in config, config
     assert not re.search(r"\b(?:jvm|iosSimulatorArm64)\s*\{|desktopMain", config), config
 
     # Projection must not destroy the original evidence needed for later checks.
-    model = ".kiln/gradle.json"
+    model = ".tandoor/gradle.json"
     data = json.loads((root / model).read_text())
     modules = {m["path"]: m for m in data["modules"]}
     assert ":desktop" in modules
     for cp in ("testCompile", "testRuntime"):
         libs = [item.get("lib") for item in modules[":helper"][cp]]
         assert libs.count(f"org.jetbrains.kotlin:kotlin-test-junit:{VERSION}") == 1, libs
-    assert "kotlinTestWithoutFramework" not in (root / "helper/kiln.xdl").read_text()
+    assert "kotlinTestWithoutFramework" not in (root / "helper/tandoor.xdl").read_text()
     targets = modules[":shared"]["kmp"]["targets"]
     assert {"android", "jvm", "iosSimulatorArm64"} <= targets.keys()
     assert targets["jvm"]["targetName"] == "desktop"
 
-    lock = (root / "kiln.lock").read_bytes()
+    lock = (root / "tandoor.lock").read_bytes()
     assert targets["android"]["deviceTest"] is True
     for kind in ("compile", "runtime"):
         assert f"[{kind} :shared@androidTest debug]".encode() in lock
     saved = ("--model", model, "--offline")
-    verified = kiln(root, "check", *scoped, *saved)
+    verified = tandoor(root, "check", *scoped, *saved)
     assert verified["gaps"] == verified["order"] == [], verified
-    unscoped = kiln(root, "check", *saved, ok=False)
+    unscoped = tandoor(root, "check", *saved, ok=False)
     assert "scope differs" in str(unscoped), unscoped
 
-    switch = kiln(root, "import", *saved, ok=False)
+    switch = tandoor(root, "import", *saved, ok=False)
     assert "scope differs" in str(switch), switch
-    assert not (root / ".kiln/import-pending").exists()
+    assert not (root / ".tandoor/import-pending").exists()
 
     targets["android"]["namespace"] = "sample.drift"
     drift = write(root, "drift.json", json.dumps(data))
-    mismatch = kiln(root, "check", *scoped, "--model", str(drift), "--offline", ok=False)
+    mismatch = tandoor(root, "check", *scoped, "--model", str(drift), "--offline", ok=False)
     assert "KMP Android namespace or SDK differs" in str(mismatch), mismatch
 
     # Even a desktop Gradle script can affect Android during configuration.
     desktop.write_text(desktop.read_text() + "\n// changed after import\n")
-    stale = kiln(root, "check", *scoped, *saved, ok=False)
+    stale = tandoor(root, "check", *scoped, *saved, ok=False)
     assert "saved model does not match the Gradle inputs" in str(stale), stale
-    assert (root / "kiln.lock").read_bytes() == lock
+    assert (root / "tandoor.lock").read_bytes() == lock
     print("Android-only import, full model retention, offline verification and strict refusals passed.")
 
 
 if __name__ == "__main__":
-    os.environ.pop("KILN_OUT", None)
-    with TemporaryDirectory(prefix="kiln-android-only-") as tmp:
+    os.environ.pop("TANDOOR_OUT", None)
+    with TemporaryDirectory(prefix="tandoor-android-only-") as tmp:
         check(Path(tmp).resolve())

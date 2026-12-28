@@ -39,7 +39,7 @@ pub(crate) const PLUGIN_ARGUMENTS: [&str; 2] = ["-Xuse-inline-scopes-numbers", "
 /// What only the compile steps show.
 const COMPILER: [&str; 4] = ["kotlin.", "java", "compose.", "processorOptions"];
 
-/// The end of a plugin's class name, and Kiln's word for it. An empty word: it has no part in building the app.
+/// The end of a plugin's class name, and Tandoor's word for it. An empty word: it has no part in building the app.
 const PLUGINS: [(&str, &str); 32] = [
     ("ComposeCompilerGradleSubplugin", "compose"),
     ("HiltGradlePlugin", "hilt"),
@@ -75,7 +75,7 @@ const PLUGINS: [(&str, &str); 32] = [
     ("DokkaPlugin", "-"),
 ];
 
-/// The plugins of a module that Kiln does not know, so nobody can say what they add to an app.
+/// The plugins of a module that Tandoor does not know, so nobody can say what they add to an app.
 pub fn unknown_plugins(m: &Json) -> Vec<String> {
     let class = |p: &str| p.trim_end_matches("_Decorated").rsplit('.').next().unwrap_or(p).to_string();
     let known = |p: &str| {
@@ -122,7 +122,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
     list(m, "plugins").filter_map(Json::as_str).filter(|p| !known(p)).map(class).collect()
 }
 
-/// The plugins that run ktlint and detekt, and Kiln's word for each. The model says whether Kiln has words for all that they do.
+/// The plugins that run ktlint and detekt, and Tandoor's word for each. The model says whether Tandoor has words for all that they do.
 pub const STATIC_TOOLS: [(&str, &str); 3] = [
     ("io.gitlab.arturbosch.detekt.DetektPlugin", "detekt"),
     ("org.jlleitschuh.gradle.ktlint.KtlintPlugin", "ktlint"),
@@ -135,7 +135,7 @@ pub fn static_tool_gaps(tool: &Json) -> Vec<String> {
     if !tool["odd"].is_array() {
         odd.push("the model does not say what it does".into());
     } else if odd.is_empty() && !text(tool, "version").is_some_and(|v| v.starts_with("1.")) {
-        odd.push(format!("Kiln cannot run its version {}", text(tool, "version").unwrap_or_default()));
+        odd.push(format!("Tandoor cannot run its version {}", text(tool, "version").unwrap_or_default()));
     }
     odd
 }
@@ -237,7 +237,7 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     let mut rules = defaults(&mut modules);
     let first_preset = rules.len();
     presets(&mut modules, &mut rules);
-    let s = Schema::kiln();
+    let s = Schema::tandoor();
 
     let mut project = String::from("project {\n");
     project += &format!("name {}\n", quote(&text(model, "name").unwrap_or_else(|| "app".into())));
@@ -364,7 +364,7 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
     }
     files.insert(0, (FILE.to_string(), tidy(FILE, &project)?));
     if !idle.is_empty() {
-        notes.push(format!("Kiln does not run {}: they check the project and do not build it", idle.into_iter().collect::<Vec<_>>().join(", ")));
+        notes.push(format!("Tandoor does not run {}: they check the project and do not build it", idle.into_iter().collect::<Vec<_>>().join(", ")));
     }
     notes.sort();
     notes.dedup();
@@ -539,7 +539,7 @@ fn place(configuration: &str, flavors: &[String], types: &[String]) -> Option<Re
         if let Some(first) = name.get_mut(..1) { first.make_ascii_lowercase(); }
         return Some(Ok(format!("variants[{name}].{scope}.{bucket}")));
     }
-    Some(Err(format!("dependencies for '{configuration}' alone: Kiln has them per flavor or per build type")))
+    Some(Err(format!("dependencies for '{configuration}' alone: Tandoor has them per flavor or per build type")))
 }
 
 /// Which of the libraries that Android's plugin adds for data binding this is, if it is one.
@@ -624,7 +624,7 @@ fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
 /// Lists that CMake or `ndk-build` gets, in the model and in the build file.
 pub const NATIVE: [(&str, &str); 5] = [("arguments", "arguments"), ("cFlags", "cFlags"), ("cppFlags", "cppFlags"), ("targets", "targets"), ("abiFilters", "abis")];
 
-/// Android's plugin builds native code for the kinds of processors in `ndk { abiFilters }` too. For an app Kiln filters what it
+/// Android's plugin builds native code for the kinds of processors in `ndk { abiFilters }` too. For an app Tandoor filters what it
 /// packs, but a Prefab package has whatever was built.
 pub fn published_abis(m: &Json) -> Vec<&str> {
     if list(&m["android"]["prefabPackage"], "modules").next().is_none() {
@@ -644,7 +644,7 @@ pub fn device_helper_files(root: &str, dir: &str, files: &Json) -> Option<Vec<St
     files.iter().map(|f| {
         let relative = Path::new(f.as_str()?).strip_prefix(root).ok()?;
         if !root.is_absolute() || relative.extension()? != "apk" || relative.components().any(|c|
-            c == Component::ParentDir || c.as_os_str() == "build" || c.as_os_str() == ".kiln") { return None; }
+            c == Component::ParentDir || c.as_os_str() == "build" || c.as_os_str() == ".tandoor") { return None; }
         let path = relative.strip_prefix(dir).map_or_else(|_|
             format!("{}{}", "../".repeat(Path::new(dir).components().count()), relative.display()),
             |p| p.display().to_string());
@@ -708,7 +708,7 @@ fn text_map(at: &str, all: &Json, f: &mut Vec<Fact>) {
     }
 }
 
-/// What Metro's plugin for Gradle adds to each variant by its name. Kiln does the same.
+/// What Metro's plugin for Gradle adds to each variant by its name. Tandoor does the same.
 pub(crate) fn metro_runtime(configuration: &str, library: &str) -> bool {
     library.starts_with("dev.zacsweers.metro:runtime:") && configuration.ends_with("Implementation") && (configuration.contains("Debug") || configuration.contains("Release") || configuration.starts_with("debug") || configuration.starts_with("release"))
 }
@@ -1017,7 +1017,7 @@ impl Names<'_> {
                     }
                     // Said below, with the reason.
                     None if STATIC_TOOLS.iter().any(|t| t.0 == p.trim_end_matches("_Decorated")) && m["staticTools"].is_object() => {}
-                    None => note(format!("Kiln has no word for the plugin {class}")),
+                    None => note(format!("Tandoor has no word for the plugin {class}")),
                 }
             }
         }
@@ -1048,7 +1048,7 @@ impl Names<'_> {
         one("resourcePrefix", prefix.map(|p| if p == crate::project::prefix_from(if path == ":" { self.project_name } else { &path }) { ":fromModulePath".into() } else { quote(&p) }));
         let java = text(&m["tasks"]["java"], "target").or_else(|| text(k, "jvmTarget"));
         if let (Some(j), Some(t)) = (&java, text(k, "jvmTarget").filter(|t| Some(t) != java.as_ref())) {
-            note(format!("Java is compiled for {j} and Kotlin for {t}; Kiln has one version for both"));
+            note(format!("Java is compiled for {j} and Kotlin for {t}; Tandoor has one version for both"));
         }
         if kind == "jvmLibrary" && !k.is_object() && m["tasks"]["java"].is_object() {
             one("kotlin.addStdlib", Some("false".into()));
@@ -1190,13 +1190,13 @@ impl Names<'_> {
                 }
                 f.push(Fact::one(format!("prefabPublishing[{}]", key(&name)), format!("{{ {} }}", parts.join(", "))));
             }
-            // The package has the version of the project, and in Kiln that is the one to publish.
+            // The package has the version of the project, and in Tandoor that is the one to publish.
             if let Some(v) = text(&a["prefabPackage"], "version").filter(|v| v != "unspecified" && list(&a["prefabPackage"], "modules").next().is_some()) {
                 f.push(Fact::one("publishing.version", quote(&v)));
             }
         }
 
-        // Sources in other places than Kiln looks at by itself.
+        // Sources in other places than Tandoor looks at by itself.
         let sets = if a.is_object() { &a["sourceSets"] } else { &m["sourceSets"] };
         for (set, kinds) in sets.as_object().into_iter().flatten() {
             let mut seen = BTreeSet::new();
@@ -1405,7 +1405,7 @@ impl Names<'_> {
                         late.push(Fact::one("dataBinding.version", quote(v)));
                     }
                 } else if lib == format!("org.jetbrains.kotlin:kotlin-stdlib:{kotlin}") && c == "api" {
-                    // Its Gradle plugin adds it, and so does Kiln.
+                    // Its Gradle plugin adds it, and so does Tandoor.
                 } else if m["testFixtures"] == true && d["module"].as_str() == Some(path.as_str())
                     && (c == "testFixturesApi" && d["testFixtures"] != true
                         || matches!(c.as_str(), "testImplementation" | "androidTestImplementation") && d["testFixtures"] == true) {
@@ -1453,7 +1453,7 @@ impl Names<'_> {
         }
         let uses_ksp = list(m, "plugins").filter_map(Json::as_str).any(|p| p.ends_with("KspGradleSubplugin"));
         if uses_ksp && !deps.iter().any(|d| d.path.ends_with(".ksp")) {
-            note("it applies KSP, but has no code generator; Kiln does not run it".into());
+            note("it applies KSP, but has no code generator; Tandoor does not run it".into());
         }
         for name in ["ktlint", "detekt"] {
             let tool = &m["staticTools"][name];
@@ -1715,7 +1715,7 @@ fn has_android(kind: &str) -> bool {
 
 /// Whether a rule with this head can set the path. The parts of a feature are only for modules that have it.
 fn takes(head: &str, path: &str) -> bool {
-    let s = Schema::kiln();
+    let s = Schema::tandoor();
     let name = path.split(['.', '[']).next().unwrap_or(path);
     s.scope(head).or_else(|| s.root(head)).is_some_and(|id| s.scopes[id].props.iter().any(|p| &*p.name == name))
 }
@@ -2034,7 +2034,7 @@ mod tests {
             "declared": {"api": [{"lib":"g:first:1"}, {"lib":format!("g:{name}:1")}, {"lib":"g:last:1"}]}
         }));
         let done = convert(&json!({"modules":modules}), &Catalog::default()).unwrap();
-        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").into(), t.clone())).collect();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").into(), t.clone())).collect();
         let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
         let p = Evaluated::new(&s).project().unwrap();
         for m in &p.modules {
@@ -2067,7 +2067,7 @@ mod tests {
             }]
         });
         let done = convert(&model, &Catalog::default()).unwrap();
-        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
         let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
         let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
         let a = p.module(":app").unwrap().android.as_ref().unwrap();
@@ -2115,7 +2115,7 @@ mod tests {
             }]
         });
         let done = convert(&model, &Catalog::default()).unwrap();
-        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
         let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
         let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]));
         let urls: Vec<_> = p.repositories.iter().map(|r| match &r.at {
@@ -2245,7 +2245,7 @@ mod tests {
         let done = convert(&model, &Catalog::default()).unwrap();
         assert!(done.files[0].1.contains("androidPlugin \"9.6.0-alpha08\""), "{}", done.files[0].1);
         assert!(done.files[0].1.contains("ksp \"2.3.14\""), "{}", done.files[0].1);
-        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/kiln.xdl").to_string(), t.clone())).collect();
+        let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
         let s = Sources::parse(Path::new("/tmp/demo"), done.files[0].1.clone(), None, files).unwrap();
         let p = Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(p.android_plugin, crate::project::AndroidPlugin::V9_6_0Alpha08);

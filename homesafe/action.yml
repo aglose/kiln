@@ -1,5 +1,5 @@
 name: HomeSafe Android migration check
-description: Compare a trusted private Gradle checkout with a fresh Android-only Kiln import
+description: Compare a trusted private Gradle checkout with a fresh Android-only Tandoor import
 inputs:
   check:
     description: Choose debug, debug-lint, device, or release-import
@@ -18,7 +18,7 @@ runs:
         EVENT_NAME: ${{ github.event_name }}
         MODE: ${{ inputs.check }}
         SERVICES_FILE: ${{ inputs.services-file }}
-        KILN_CMDLINE_TOOLS: '24.0'
+        TANDOOR_CMDLINE_TOOLS: '24.0'
       run: |
         set -euo pipefail
         if [[ "$PRIVATE" != true || "$EVENT_NAME" != workflow_dispatch || "$RUNNER_OS" != Linux ]]; then
@@ -50,11 +50,11 @@ runs:
         unset SERVICES_FILE
         cd "$ACTION_DIR/../engine"
         python3 tests/install_sdk.py 'platforms;android-37.0' 'platforms;android-36' 'build-tools;36.0.0' 'cmdline-tools;24.0'
-        cargo build --target-dir target --locked --release -j 2 -p kiln
+        cargo build --target-dir target --locked --release -j 2 -p tandoor
         export PATH="$PWD/target/release:$PATH"
         # Keep the provisioned SDK and Rust toolchain, but give the private
         # build a clean home even on runners with user-level caches.
-        scratch="$(mktemp -d "$RUNNER_TEMP/kiln-private.XXXXXXXX")"
+        scratch="$(mktemp -d "$RUNNER_TEMP/tandoor-private.XXXXXXXX")"
         trap 'rm -rf -- "$scratch"' EXIT
         export HOME="$scratch/home" TMPDIR="$scratch/tmp"
         mkdir -m 700 "$HOME" "$TMPDIR"

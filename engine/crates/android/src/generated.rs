@@ -249,7 +249,7 @@ pub fn build_config(package: &str, of: &BuildConfigOf, debug: bool, build_type: 
 pub const JACOCO_AGENT: (&str, &str) = ("jacoco-agent.properties", "#Injected by the Android Gradle Plugin\noutput=none\n");
 
 /// `META-INF/com/android/build/gradle/app-metadata.properties`: which version of Android's build made the app.
-/// Kiln writes the version whose behaviour it follows, because Google's services read this file.
+/// Tandoor writes the version whose behaviour it follows, because Google's services read this file.
 pub fn app_metadata(plugin_version: &str) -> (&'static str, String) {
     ("META-INF/com/android/build/gradle/app-metadata.properties", format!("appMetadataVersion=1.1\nandroidGradlePluginVersion={plugin_version}\n"))
 }

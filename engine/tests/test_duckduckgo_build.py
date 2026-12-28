@@ -151,14 +151,14 @@ class MultiModuleTests(unittest.TestCase):
             fixture.gradle_results_dir(self.root, "pure/jvm", "test"),
             {"com.example.JvmTest": ["only"]},
         )
-        kiln_a = self.root / ".kiln/playDebug/settings-api/xml"
-        kiln_b = self.root / ".kiln/playDebug/pure-jvm/xml"
-        write_junit_xml(kiln_a, {"com.example.SettingsTest": ["second", "first"]})
-        write_junit_xml(kiln_b, {"com.example.JvmTest": ["only"]})
+        tandoor_a = self.root / ".tandoor/playDebug/settings-api/xml"
+        tandoor_b = self.root / ".tandoor/playDebug/pure-jvm/xml"
+        write_junit_xml(tandoor_a, {"com.example.SettingsTest": ["second", "first"]})
+        write_junit_xml(tandoor_b, {"com.example.JvmTest": ["only"]})
 
         calls = []
 
-        def fake_kiln(root, variant, *command, env=None):
+        def fake_tandoor(root, variant, *command, env=None):
             calls.append((variant, command))
             warm = len(calls) == 2
             return {
@@ -168,14 +168,14 @@ class MultiModuleTests(unittest.TestCase):
                 "skipped": 0,
                 "modules": [
                     {"module": ":settings-api", "passed": 2, "failed": 0, "skipped": 0,
-                     "same": warm, "xml": str(kiln_a.relative_to(root))},
+                     "same": warm, "xml": str(tandoor_a.relative_to(root))},
                     {"module": ":pure-jvm", "passed": 1, "failed": 0, "skipped": 0,
-                     "same": warm, "xml": str(kiln_b.relative_to(root))},
+                     "same": warm, "xml": str(tandoor_b.relative_to(root))},
                 ],
             }
 
         log = io.StringIO()
-        with patch.object(fixture, "kiln", side_effect=fake_kiln), redirect_stdout(log):
+        with patch.object(fixture, "tandoor", side_effect=fake_tandoor), redirect_stdout(log):
             fixture.compare_test_suite(self.root, "playDebug", targets)
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0][1], ("test", ":settings-api", ":pure-jvm", "--once", "--locked", "--offline"))
@@ -188,45 +188,45 @@ class MultiModuleTests(unittest.TestCase):
         )
         write_junit_xml(fixture.gradle_results_dir(self.root, "a", "testDebugUnitTest"), {"A": ["t1"]})
         write_junit_xml(fixture.gradle_results_dir(self.root, "b", "test"), {"B": ["t2"]})
-        kiln_a = self.root / ".kiln/a/xml"
-        kiln_b = self.root / ".kiln/b/xml"
-        write_junit_xml(kiln_a, {"A": ["t1"]})
-        write_junit_xml(kiln_b, {"B": ["wrong"]})
+        tandoor_a = self.root / ".tandoor/a/xml"
+        tandoor_b = self.root / ".tandoor/b/xml"
+        write_junit_xml(tandoor_a, {"A": ["t1"]})
+        write_junit_xml(tandoor_b, {"B": ["wrong"]})
 
         # Mismatched test case name fails.
-        with patch.object(fixture, "kiln", return_value={
+        with patch.object(fixture, "tandoor", return_value={
             "ok": True, "passed": 2, "failed": 0, "skipped": 0,
             "modules": [
-                {"module": ":a", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/a/xml"},
-                {"module": ":b", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/b/xml"},
+                {"module": ":a", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".tandoor/a/xml"},
+                {"module": ":b", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".tandoor/b/xml"},
             ],
         }), self.assertRaises(AssertionError):
             fixture.compare_test_suite(self.root, "playDebug", targets)
 
-        # Missing module in Kiln report fails.
-        write_junit_xml(kiln_b, {"B": ["t2"]})
-        with patch.object(fixture, "kiln", return_value={
+        # Missing module in Tandoor report fails.
+        write_junit_xml(tandoor_b, {"B": ["t2"]})
+        with patch.object(fixture, "tandoor", return_value={
             "ok": True, "passed": 2, "failed": 0, "skipped": 0,
             "modules": [
-                {"module": ":a", "passed": 2, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/a/xml"},
+                {"module": ":a", "passed": 2, "failed": 0, "skipped": 0, "same": False, "xml": ".tandoor/a/xml"},
             ],
         }), self.assertRaises(AssertionError):
             fixture.compare_test_suite(self.root, "playDebug", targets)
 
         # Warm run that re-executes (same=False) fails.
-        with patch.object(fixture, "kiln", return_value={
+        with patch.object(fixture, "tandoor", return_value={
             "ok": True, "passed": 2, "failed": 0, "skipped": 0,
             "modules": [
-                {"module": ":a", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/a/xml"},
-                {"module": ":b", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".kiln/b/xml"},
+                {"module": ":a", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".tandoor/a/xml"},
+                {"module": ":b", "passed": 1, "failed": 0, "skipped": 0, "same": False, "xml": ".tandoor/b/xml"},
             ],
         }), self.assertRaises(AssertionError):
             fixture.compare_test_suite(self.root, "playDebug", targets)
 
         # Skipped test case in XML fails.
-        write_junit_xml(kiln_b, {"B": [("t2", "skipped")]})
+        write_junit_xml(tandoor_b, {"B": [("t2", "skipped")]})
         with self.assertRaises(AssertionError):
-            fixture.passed(kiln_b)
+            fixture.passed(tandoor_b)
 
         # Missing XML directory fails instead of returning an empty pass list.
         with self.assertRaises(AssertionError):

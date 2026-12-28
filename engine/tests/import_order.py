@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from aidl_apt import kiln
+from aidl_apt import tandoor
 from kapt import write
 from splits_locale import find_gradle
 
@@ -56,10 +56,10 @@ dependencies {{
 }}
 ''')
     env = {"PATH": str(gradle.parent) + os.pathsep + os.environ["PATH"]}
-    for args in [("import",), ("check", "--gradle", "--offline"), ("check", "--model", ".kiln/gradle.json")]:
-        report = kiln(root, *args, "--once", env=env)
+    for args in [("import",), ("check", "--gradle", "--offline"), ("check", "--model", ".tandoor/gradle.json")]:
+        report = tandoor(root, *args, "--once", env=env)
         assert report["gaps"] == report["order"] == [], report
-    lock = (root / "kiln.lock").read_text()
+    lock = (root / "tandoor.lock").read_text()
     for target in [":lib", ":lib@test", ":lib@testFixtures", ":lib@androidTest", ":app@test", ":app@androidTest"]:
         assert f"[compile {target} debug]" in lock, target
     print("Verified library, fixture, unit and device class path order")

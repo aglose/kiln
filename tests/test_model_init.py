@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_INIT = ROOT / "engine" / "import" / "model.init.gradle"
 CONVERT_RS = ROOT / "engine" / "crates" / "xdl" / "src" / "convert.rs"
-GAPS_RS = ROOT / "engine" / "crates" / "kiln" / "src" / "gaps.rs"
+GAPS_RS = ROOT / "engine" / "crates" / "tandoor" / "src" / "gaps.rs"
 
 
 class ModelInitContractTests(unittest.TestCase):
@@ -94,7 +94,7 @@ class ModelInitContractTests(unittest.TestCase):
         ):
             self.assertIn(field, desktop_block, f"missing {field} in composeDesktopApp")
         self.assertIn('if (m.desktopApplication) m.desktopApplication.plugin = attempt { fingerprint(proj, "org.jetbrains.compose") }', self.script)
-        # NativeHelper kind must use "dylib" (matching kiln.xdls / project.rs), not "library".
+        # NativeHelper kind must use "dylib" (matching tandoor.xdls / project.rs), not "library".
         self.assertIn('kind = "dylib"', desktop_block)
 
     def test_hot_reload_evidence_pins_120_hash_and_checks_dev_configs(self):

@@ -304,7 +304,7 @@ pub(crate) fn unquote(written: &str) -> Box<str> {
     out.into()
 }
 
-/// A string as Kiln writes it.
+/// A string as Tandoor writes it.
 pub fn quote(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
@@ -535,7 +535,7 @@ impl<'a> Parser<'a> {
             T::Colon => {
                 return fail(self.t.start, "unexpected ':'; ':' is only valid inside '[...]' map literals", format!("write `{text} value`"))
             }
-            // The end of a block is the reference's place for this error; a value on a later line is Kiln's own rule.
+            // The end of a block is the reference's place for this error; a value on a later line is Tandoor's own rule.
             T::Newline | T::RBrace | T::Eof => {
                 let newline = self.t.t == T::Newline;
                 self.newlines();

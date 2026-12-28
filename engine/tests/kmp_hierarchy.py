@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from kmp import APPLE_NATIVE, KILN, VERSION, kiln, write
+from kmp import APPLE_NATIVE, TANDOOR, VERSION, tandoor, write
 
 
 def check(root):
@@ -56,16 +56,16 @@ kotlin {
     source("ios", 'actual fun target() = other()')
     source("android", 'actual fun target() = "android"')
     subprocess.run(["./gradlew", ":shared:jvmJar", "--no-configuration-cache", "-q"], cwd=root, check=True)
-    result = kiln(root, "import")
+    result = tandoor(root, "import")
     assert not result["gaps"], result
-    config = root / "shared/kiln.xdl"
+    config = root / "shared/tandoor.xdl"
     text = config.read_text()
     assert 'customSourceSets' in text and 'nonAndroidMain' in text and 'nonWebMain' in text, text
-    model = root / ".kiln/gradle.json"
-    kiln(root, "check", "--model", str(model))
+    model = root / ".tandoor/gradle.json"
+    tandoor(root, "check", "--model", str(model))
 
     def build(target, offline=False):
-        return kiln(root, "build", ":shared", "--target", target, "--locked", *(["--offline"] if offline else []))
+        return tandoor(root, "build", ":shared", "--target", target, "--locked", *(["--offline"] if offline else []))
 
     def hashes(offline=False):
         jars = {}
@@ -93,9 +93,9 @@ kotlin {
     assert edited["android"] == before["android"] and edited["jvm"] != before["jvm"]
     if APPLE_NATIVE:
         assert edited["ios"] != before["ios"]
-    subprocess.run([KILN, "stop"], cwd=root, check=True)
+    subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
     for target in ["main", "debug"] + (["iosSimulatorArm64"] if APPLE_NATIVE else []):
-        shutil.rmtree(root / ".kiln" / target)
+        shutil.rmtree(root / ".tandoor" / target)
     assert hashes(True) == edited
     extra.write_text(original)
     assert hashes(True) == before
@@ -103,17 +103,17 @@ kotlin {
     shared = next(m for m in data["modules"] if m["path"] == ":shared")
     shared["kmp"]["sourceSets"]["jvmMain"]["dependsOn"].remove("nonAndroidMain")
     changed = write(root, "changed.json", json.dumps(data))
-    error = kiln(root, "check", "--model", str(changed), ok=False)
+    error = tandoor(root, "check", "--model", str(changed), ok=False)
     assert "jvm main source set hierarchy differs" in str(error), error
     print("KMP custom hierarchy import, target isolation, edit, clean, undo and drift checks passed.")
 
 
 if __name__ == "__main__":
-    os.environ["KILN_CACHE"] = "off"
-    os.environ.pop("KILN_OUT", None)
-    with TemporaryDirectory(prefix="kiln-hierarchy-") as tmp:
+    os.environ["TANDOOR_CACHE"] = "off"
+    os.environ.pop("TANDOOR_OUT", None)
+    with TemporaryDirectory(prefix="tandoor-hierarchy-") as tmp:
         root = Path(tmp).resolve()
         try:
             check(root)
         finally:
-            subprocess.run([KILN, "stop"], cwd=root)
+            subprocess.run([TANDOOR, "stop"], cwd=root)

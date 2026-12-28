@@ -8,7 +8,7 @@ permissions: { contents: read }
 env:
   # Not a secret: it protects the setup of example/, a public project. In your own project this is a repository secret.
   EXAMPLE_KEY: MDEyMzQ1Njc4OWFiY2RlZg==
-  # Everything that differs from run to run. axiom 0.11 reads the whole environment; see .claude/skills/kiln-tools.
+  # Everything that differs from run to run. axiom 0.11 reads the whole environment; see .claude/skills/tandoor-tools.
   HIDE: "GITHUB_* ACTIONS_* RUNNER_* INVOCATION_ID JOURNAL_STREAM SYSTEMD_EXEC_PID MEMORY_PRESSURE_* ImageVersion SGX_AESM_ADDR HCA_*"
   COMPILE: testClasses
   EXPORT: axiomExportClasspath
@@ -38,10 +38,10 @@ jobs:
       - name: Check cross-project Android task detection
         if: matrix.gradle == '9.9.4' && matrix.part == '--main'
         run: python3 engine/tests/import_work.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
-      - name: Compare Gradle and Kiln lint on an app, feature and libraries
+      - name: Compare Gradle and Tandoor lint on an app, feature and libraries
         if: matrix.gradle == '9.9.4' && matrix.part == '--main'
         run: |
-          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
           PATH="$PWD/engine/target/debug:$PATH" python3 engine/tests/lint_compare.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
 
   engine-integration:
@@ -54,7 +54,7 @@ jobs:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 21 }
       - run: |
-          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
           echo "$PWD/engine/target/debug" >> "$GITHUB_PATH"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
@@ -86,7 +86,7 @@ jobs:
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 21 }
       - run: |
-          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
           echo "$PWD/engine/target/debug" >> "$GITHUB_PATH"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
@@ -124,10 +124,10 @@ jobs:
         with: { persist-credentials: false }
       - uses: actions/setup-java@v5
         with: { distribution: temurin, java-version: 21 }
-      - name: Build Kiln and provision Gradle for the import comparison
+      - name: Build Tandoor and provision Gradle for the import comparison
         run: |
-          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
-          echo "KILN=$PWD/engine/target/debug/kiln" >> "$GITHUB_ENV"
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
+          echo "TANDOOR=$PWD/engine/target/debug/tandoor" >> "$GITHUB_ENV"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
           unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
           echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
@@ -171,8 +171,8 @@ jobs:
           tar -xzf native.tar.gz -C "$HOME/.konan"
       - name: Check the warm worker against the standalone compiler
         run: |
-          cargo build --locked --manifest-path engine/Cargo.toml -p kiln
-          KILN="$PWD/engine/target/debug/kiln" python3 -u engine/tests/konan_worker.py
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
+          TANDOOR="$PWD/engine/target/debug/tandoor" python3 -u engine/tests/konan_worker.py
 
   engine:
     name: Engine
@@ -194,37 +194,37 @@ jobs:
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-java@v5
-        with: { distribution: temurin, java-version: 17 }   # the oldest one Kiln must work with
-      - run: cargo build --release --locked --manifest-path ../Cargo.toml -p kiln && echo "$PWD/../target/release" >> "$GITHUB_PATH"
+        with: { distribution: temurin, java-version: 17 }   # the oldest one Tandoor must work with
+      - run: cargo build --release --locked --manifest-path ../Cargo.toml -p tandoor && echo "$PWD/../target/release" >> "$GITHUB_PATH"
       - name: Build on a machine that has nothing yet
         run: |
-          time kiln build --locked
-          tools="$ANDROID_HOME/build-tools/36.0.0"; apk=.kiln/debug/app/app-debug.apk
-          "$tools/apksigner" verify --verbose "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='kiln.example.MainActivity'"
+          time tandoor build --locked
+          tools="$ANDROID_HOME/build-tools/36.0.0"; apk=.tandoor/debug/app/app-debug.apk
+          "$tools/apksigner" verify --verbose "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='tandoor.example.MainActivity'"
           if [ -e ~/.gradle/caches ]; then echo "something used Gradle"; exit 1; fi
       - name: Build it for users
         run: |
-          time kiln build --locked --variant release
-          tools="$ANDROID_HOME/build-tools/36.0.0"; apk=.kiln/release/app/app-release.apk
-          "$tools/apksigner" verify "$apk" && "$tools/zipalign" -c 4 "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='kiln.example.MainActivity'"
+          time tandoor build --locked --variant release
+          tools="$ANDROID_HOME/build-tools/36.0.0"; apk=.tandoor/release/app/app-release.apk
+          "$tools/apksigner" verify "$apk" && "$tools/zipalign" -c 4 "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='tandoor.example.MainActivity'"
           if [ "$(stat -c %s "$apk")" -gt 3000000 ]; then echo "R8 left too much"; exit 1; fi
-          kiln build --locked --variant release | grep '^0 steps'
+          tandoor build --locked --variant release | grep '^0 steps'
       - name: Make the bundle for Google Play and let Google's tool judge it
         run: |
-          kiln build --locked --variant release --bundle --steps | tee bundle.txt && grep '^[1-3] steps' bundle.txt
-          aab=.kiln/release/app/app-release.aab
+          tandoor build --locked --variant release --bundle --steps | tee bundle.txt && grep '^[1-3] steps' bundle.txt
+          aab=.tandoor/release/app/app-release.aab
           curl -sSfL --retry 3 -o "$RUNNER_TEMP/bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c
           java -jar "$RUNNER_TEMP/bundletool.jar" validate --bundle="$aab" > /dev/null
           jarsigner -verify "$aab" | grep '^jar verified'
           java -jar "$RUNNER_TEMP/bundletool.jar" build-apks --mode=universal --bundle="$aab" --output="$RUNNER_TEMP/app.apks" && unzip -q -d "$RUNNER_TEMP/apks" "$RUNNER_TEMP/app.apks"
-          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$RUNNER_TEMP/apks/universal.apk" | grep "launchable-activity: name='kiln.example.MainActivity'"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$RUNNER_TEMP/apks/universal.apk" | grep "launchable-activity: name='tandoor.example.MainActivity'"
       - name: Change a line and build again
         run: |
-          sed -i 's/Pressed once/Pressed a single time/' greeting/src/main/kotlin/kiln/example/greeting/Greeting.kt
-          kiln build --locked --json | tee again.json
+          sed -i 's/Pressed once/Pressed a single time/' greeting/src/main/kotlin/tandoor/example/greeting/Greeting.kt
+          tandoor build --locked --json | tee again.json
           python3 -c 'import json; s = [x["step"] for x in json.load(open("again.json"))["steps"]]; assert ":greeting kotlin" in s and ":app kotlin" not in s, s'
-          kiln build --locked | grep '^0 steps'
+          tandoor build --locked | grep '^0 steps'
           git checkout greeting
       - name: Run JUnit 4 and Jupiter together and catch a missing engine
         run: python3 ../tests/junit.py
@@ -242,10 +242,10 @@ jobs:
         run: python3 ../tests/legacy_signing.py
       - name: Run the tests, then only what a change can reach
         run: |
-          kiln test --locked --steps | tee tests.txt && grep '^2 tests: 2 passed' tests.txt
-          kiln test --locked | grep '^nothing new for 1 module with 2 tests'
-          sed -i 's/"Pressed once"/"Pressed one"/' greeting/src/main/kotlin/kiln/example/greeting/Greeting.kt
-          if kiln test --locked --json > failed.json; then echo "a wrong text went unnoticed"; exit 1; fi
+          tandoor test --locked --steps | tee tests.txt && grep '^2 tests: 2 passed' tests.txt
+          tandoor test --locked | grep '^nothing new for 1 module with 2 tests'
+          sed -i 's/"Pressed once"/"Pressed one"/' greeting/src/main/kotlin/tandoor/example/greeting/Greeting.kt
+          if tandoor test --locked --json > failed.json; then echo "a wrong text went unnoticed"; exit 1; fi
           python3 -c 'import json; f = json.load(open("failed.json"))["failures"]; assert [(x["name"], x["at"]) for x in f] == [("once", "GreetingTest.kt:7")], f'
 
   warm:
@@ -263,7 +263,7 @@ jobs:
       - run: |
           curl -fsSL -o gradle.zip "https://services.gradle.org/distributions/gradle-${{ matrix.gradle }}-bin.zip"
           unzip -q gradle.zip -d "$RUNNER_TEMP" && rm gradle.zip
-          KILN_WARM=true KILN_WARM_ROUNDS=4 python3 tests/run.py --warm "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
+          TANDOOR_WARM=true TANDOOR_WARM_ROUNDS=4 python3 tests/run.py --warm "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
 
   # The real thing: one machine saves, another one that has never seen the project must reuse it.
   save:
@@ -281,10 +281,10 @@ jobs:
         with: { distribution: temurin, java-version: 21 }
       - uses: gradle/actions/setup-gradle@v6
         with: { cache-cleanup: never }
-      - name: Kiln runs a command
+      - name: Tandoor runs a command
         uses: ./
         with: { job: example, project: example, tasks: test, encryption-key: "${{ env.EXAMPLE_KEY }}" }
-      - name: Kiln only sets up
+      - name: Tandoor only sets up
         uses: ./
         with: { job: example-axiom, project: example, save: prepare, encryption-key: "${{ env.EXAMPLE_KEY }}", hide-env: "${{ env.HIDE }}" }
       - uses: aglose/axiom@v0.11.0
@@ -299,7 +299,7 @@ jobs:
         with: { path: example/.axiom/golden.axb, key: "golden-${{ github.sha }}-${{ github.run_attempt }}" }
       - name: Save the setup of the command only pull requests run
         working-directory: example
-        run: kiln prepare --job example-axiom --axiom-compile="$COMPILE" --axiom-export="$EXPORT"
+        run: tandoor prepare --job example-axiom --axiom-compile="$COMPILE" --axiom-export="$EXPORT"
 
   reuse:
     name: Reuse on another machine
@@ -314,12 +314,12 @@ jobs:
         with: { distribution: temurin, java-version: 21 }
       - uses: gradle/actions/setup-gradle@v6
         with: { cache-cleanup: never, cache-read-only: true }   # so it takes what the save job just stored
-      - id: kiln
+      - id: tandoor
         uses: ./
         with: { job: example, project: example, tasks: test, save: false, skip: true, encryption-key: "${{ env.EXAMPLE_KEY }}" }
       - name: It was reused
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'   # a pull request may change Kiln itself or the build
-        env: { REUSED: "${{ steps.kiln.outputs.reused }}", SAVED_ON: "${{ needs.save.outputs.image }}" }
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'   # a pull request may change Tandoor itself or the build
+        env: { REUSED: "${{ steps.tandoor.outputs.reused }}", SAVED_ON: "${{ needs.save.outputs.image }}" }
         run: if [ "$SAVED_ON" = "$ImageVersion" ]; then test "$REUSED" = true; else echo "the two machines have different images, $SAVED_ON and $ImageVersion"; fi
       - uses: ./
         with: { job: example-axiom, project: example, save: false, encryption-key: "${{ env.EXAMPLE_KEY }}", hide-env: "${{ env.HIDE }}" }
@@ -328,10 +328,10 @@ jobs:
         with: { path: example/.axiom/golden.axb, key: "golden-${{ github.sha }}-${{ github.run_attempt }}", restore-keys: golden- }
       - name: Change one module, as a pull request would
         run: sed -i 's/return 1;/return Math.abs(-1);/' example/feature/src/main/java/feature/Feature.java
-      - name: axiom with Kiln underneath
+      - name: axiom with Tandoor underneath
         if: github.event_name != 'pull_request' || steps.golden.outputs.cache-matched-key != ''
         uses: aglose/axiom@v0.11.0
-        with: { mode: pr, repo: example, golden: example/.axiom/golden.axb, gradle-command: kilnw, compile-tasks: "${{ env.COMPILE }}", export-tasks: "${{ env.EXPORT }}" }
+        with: { mode: pr, repo: example, golden: example/.axiom/golden.axb, gradle-command: tandoorw, compile-tasks: "${{ env.COMPILE }}", export-tasks: "${{ env.EXPORT }}" }
       - name: axiom chose the changed module's test, and the setup was reused
         if: github.event_name != 'pull_request' || steps.golden.outputs.cache-matched-key != ''
         env: { SAVED_ON: "${{ needs.save.outputs.image }}" }
@@ -339,4 +339,4 @@ jobs:
           cat .axiom/selected.txt; grep -q 'feature.FeatureTest#one' .axiom/selected.txt
           if [ "$GITHUB_EVENT_NAME" = pull_request ] || [ "$GITHUB_REF" != refs/heads/main ]; then exit 0; fi
           if grep -q CoreTest .axiom/selected.txt; then echo "axiom chose too much"; exit 1; fi
-          if [ "$SAVED_ON" = "$ImageVersion" ]; then grep -q '"reused": true' "$KILN_REPORT"; fi
+          if [ "$SAVED_ON" = "$ImageVersion" ]; then grep -q '"reused": true' "$TANDOOR_REPORT"; fi

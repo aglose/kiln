@@ -2,10 +2,10 @@
 
 mod common;
 use common::Dir;
-use kiln_android::apk::{Entry, Source};
-use kiln_android::javares::{self, Input, Scope};
-use kiln_android::packaging::{Rules, APK_EXCLUDES, DEFAULT_MERGES};
-use kiln_android::{aar, assets, native};
+use tandoor_android::apk::{Entry, Source};
+use tandoor_android::javares::{self, Input, Scope};
+use tandoor_android::packaging::{Rules, APK_EXCLUDES, DEFAULT_MERGES};
+use tandoor_android::{aar, assets, native};
 use std::path::PathBuf;
 
 const MANIFEST: &[u8] = b"<manifest package=\"a.lib\" xmlns:android=\"http://schemas.android.com/apk/res/android\"/>";
@@ -160,7 +160,7 @@ fn merges_native_libraries() {
 
 #[test]
 fn one_scan_keeps_java_and_native_precedence_and_apk_bytes() {
-    use kiln_android::apk;
+    use tandoor_android::apk;
     let d = Dir::new();
     let a = d.zip("a.jar", &[
         ("lib/x86/first.so", b"a"), ("lib/arm64-v8a/skip.so", b"arm"),

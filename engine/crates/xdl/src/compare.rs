@@ -14,14 +14,14 @@ pub struct Line {
     pub what: String,
     /// None when only the other side has it.
     pub gradle: Option<String>,
-    pub kiln: Option<String>,
+    pub tandoor: Option<String>,
     /// Why they may differ; empty when nobody knows.
     pub reason: &'static str,
 }
 
 impl Line {
     pub fn same(&self) -> bool {
-        self.gradle == self.kiln
+        self.gradle == self.tandoor
     }
 }
 
@@ -38,7 +38,7 @@ pub fn compare(model: &Json, p: &Project) -> Vec<Line> {
     for t in &theirs {
         let path = t["path"].as_str().unwrap_or_default();
         let Some(m) = p.module(path) else {
-            out.push(Line { module: path.into(), what: "module".into(), gradle: Some("exists".into()), kiln: None, reason: "" });
+            out.push(Line { module: path.into(), what: "module".into(), gradle: Some("exists".into()), tandoor: None, reason: "" });
             continue;
         };
         let mut c = Compare { p, m, out: vec![] };
@@ -47,7 +47,7 @@ pub fn compare(model: &Json, p: &Project) -> Vec<Line> {
         out.append(&mut c.out);
     }
     for m in p.modules.iter().filter(|m| !theirs.iter().any(|t| t["path"] == m.path.as_str())) {
-        out.push(Line { module: m.path.clone(), what: "module".into(), gradle: None, kiln: Some("exists".into()), reason: "" });
+        out.push(Line { module: m.path.clone(), what: "module".into(), gradle: None, tandoor: Some("exists".into()), reason: "" });
     }
     out
 }
@@ -72,19 +72,19 @@ fn shown(v: &Json) -> Option<String> {
 }
 
 impl Compare<'_> {
-    fn line(&mut self, what: &str, gradle: Option<String>, kiln: Option<String>, reason: &'static str) {
-        let reason = if gradle == kiln { "" } else { reason };
-        self.out.push(Line { module: self.m.path.clone(), what: what.into(), gradle, kiln, reason });
+    fn line(&mut self, what: &str, gradle: Option<String>, tandoor: Option<String>, reason: &'static str) {
+        let reason = if gradle == tandoor { "" } else { reason };
+        self.out.push(Line { module: self.m.path.clone(), what: what.into(), gradle, tandoor, reason });
     }
 
     /// Each value of two sets on its own.
-    fn sets(&mut self, what: &str, gradle: Vec<String>, kiln: Vec<String>, reason: impl Fn(&str, bool) -> &'static str) {
-        let (a, b): (BTreeSet<_>, BTreeSet<_>) = (gradle.iter().cloned().collect(), kiln.iter().cloned().collect());
+    fn sets(&mut self, what: &str, gradle: Vec<String>, tandoor: Vec<String>, reason: impl Fn(&str, bool) -> &'static str) {
+        let (a, b): (BTreeSet<_>, BTreeSet<_>) = (gradle.iter().cloned().collect(), tandoor.iter().cloned().collect());
         for v in a.union(&b) {
             let (g, k) = (a.contains(v), b.contains(v));
             self.line(what, g.then(|| v.clone()), k.then(|| v.clone()), reason(v, g));
         }
-        for (list, set, gradle) in [(&gradle, &a, true), (&kiln, &b, false)] {
+        for (list, set, gradle) in [(&gradle, &a, true), (&tandoor, &b, false)] {
             for v in set.iter().filter(|v| list.iter().filter(|x| x == v).count() > 1) {
                 let twice = Some(format!("{v} (again)"));
                 let reason = if gradle { "Gradle's script names it twice; once says the same" } else { "" };
@@ -302,7 +302,7 @@ impl Compare<'_> {
         }
         let on = |b: bool| b.then(|| "true".to_string());
         // Gradle has nothing where nothing was said, and that is off.
-        self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Kiln has no such second switch");
+        self.line("compose", shown(&g["features"]["compose"]).filter(|v| v == "true"), on(self.m.features.compose.is_some()), "only the compiler plugin is applied; the setting of the Android plugin is off, and Tandoor has no such second switch");
         self.line("BuildConfig", shown(&g["features"]["buildConfig"]).filter(|v| v == "true"), on(a.build_config.is_some()), "");
         self.line("aidl", shown(&g["features"]["aidl"]).filter(|v| v == "true"), on(self.m.features.aidl), "");
         self.line("dataBinding", shown(&g["features"]["dataBinding"]).filter(|v| v == "true"), on(self.m.features.data_binding.is_some()), "");

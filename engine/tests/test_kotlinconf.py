@@ -73,7 +73,7 @@ class KotlinConfChecks(unittest.TestCase):
         bad = None
 
         def measure(root, session, label, **kwargs):
-            out = Path(session[1]["KILN_OUT"])
+            out = Path(session[1]["TANDOOR_OUT"])
             state = out / "debug/state.json"
             state.parent.mkdir(exist_ok=True)
             if label != "unchanged" or bad == "state":
@@ -100,7 +100,7 @@ class KotlinConfChecks(unittest.TestCase):
             return memory.profile(self.root, rounds=2, check_reuse=True, clean_all=True)
 
         with patch.object(memory.subprocess, "run"), patch.object(memory, "measure", measure), \
-                patch.object(memory, "server", lambda root, out: nullcontext((None, {"KILN_OUT": out}))):
+                patch.object(memory, "server", lambda root, out: nullcontext((None, {"TANDOOR_OUT": out}))):
             rows = run()
             self.assertEqual((rows[2]["dex_seconds"], rows[2]["apk_seconds"]), (0.2, 0.1))
             self.assertNotIn("dex_seconds", rows[1])
@@ -118,7 +118,7 @@ class KotlinConfChecks(unittest.TestCase):
         bad = None
 
         def build(root, *args, env):
-            apk = Path(env["KILN_OUT"]) / "app.apk"
+            apk = Path(env["TANDOOR_OUT"]) / "app.apk"
             text = source.read_bytes()
             fresh = not apk.exists()
             apk.write_bytes(b"bad" if fresh and bad == "parity" else text)
@@ -126,8 +126,8 @@ class KotlinConfChecks(unittest.TestCase):
             step = dict(step=":app:ui-components kotlin", why="KMP string edit" if isolated else "full")
             return dict(apk=str(apk), signed=True, steps=[step])
 
-        with patch.object(memory, "kiln", build), \
-                patch.object(memory, "server", lambda root, out: nullcontext((None, {"KILN_OUT": out}))):
+        with patch.object(memory, "tandoor", build), \
+                patch.object(memory, "server", lambda root, out: nullcontext((None, {"TANDOOR_OUT": out}))):
             self.assertEqual(len(memory.mixed_edits(self.root)), 4)
             for bad, cause in [("fallback", "isolated edit"), ("parity", "clean build")]:
                 with self.assertRaisesRegex(ValueError, cause):

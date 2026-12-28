@@ -13,7 +13,7 @@ from tempfile import TemporaryDirectory
 import time
 from zipfile import ZipFile
 
-from kmp import KILN, write
+from kmp import TANDOOR, write
 from kmp_incremental import COMMON, GRAPH
 
 
@@ -28,8 +28,8 @@ fun Banner(item: Item, prefix: String = label(), render: @Composable (String) ->
 
 
 def fixture(root, files):
-    write(root, "kiln.xdl", 'project { name "sharedEdit", tools { kotlin "2.5.0" } }')
-    write(root, "shared/kiln.xdl", '''kmpLibrary {
+    write(root, "tandoor.xdl", 'project { name "sharedEdit", tools { kotlin "2.5.0" } }')
+    write(root, "shared/tandoor.xdl", '''kmpLibrary {
   jvm { java 21 }
   android { namespace "sample.shared", compileSdk 36, minSdk 28 }
   kotlin {
@@ -105,7 +105,7 @@ def run(root, binary, label, target, args):
             command.append("--offline")
         start = time.monotonic()
         # Compare the normal build with a single-thread, empty-output build.
-        env = dict(os.environ, KILN_THREADS="1" if phase in ("clean", "serial") else "2")
+        env = dict(os.environ, TANDOOR_THREADS="1" if phase in ("clean", "serial") else "2")
         proc = subprocess.run(command, cwd=root, env=env, text=True, stdout=subprocess.PIPE)
         elapsed = time.monotonic() - start
         assert proc.returncode == 0, proc.stdout
@@ -113,13 +113,13 @@ def run(root, binary, label, target, args):
         steps = [s for s in report["steps"] if s["step"].endswith(" kotlin")]
         archive = Path(report["jar" if target == "jvm" else "aar"])
         sha = digest(archive, target, marker)
-        state, = (root / ".kiln").glob("*/state.json")
+        state, = (root / ".tandoor").glob("*/state.json")
         outputs = json.loads(state.read_text())["outs"]
         snapshot, = [Path(v["snap"]) for name, v in outputs.items() if name.endswith(" kotlin")]
         snap_sha = hashlib.sha256(snapshot.read_bytes()).hexdigest()
         assert snapshot.name == snap_sha[:32] + ".snap", snapshot
         if phase == "serial":
-            assert not steps, f"Changing only Kiln's thread budget recompiled Kotlin: {steps}"
+            assert not steps, f"Changing only Tandoor's thread budget recompiled Kotlin: {steps}"
             return dict(sha256=sha, snapshot_sha256=snap_sha)
         step, = steps
         assert not step["why"].startswith("restored"), step
@@ -142,7 +142,7 @@ def run(root, binary, label, target, args):
     # and each clean compilation sees an empty output tree and a unique revision.
     for row in samples[2:]:
         subprocess.run([binary, "stop"], cwd=root, check=True)
-        shutil.rmtree(root / ".kiln")
+        shutil.rmtree(root / ".tandoor")
         clean = build(row["edit"], "clean")
         for key in ("sha256", "snapshot_sha256"):
             assert row[key] == clean[key], (target, row, clean)
@@ -157,7 +157,7 @@ def run(root, binary, label, target, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=["jvm", "android"])
-    parser.add_argument("--baseline", type=Path, help="also run this Kiln binary and compare every archive")
+    parser.add_argument("--baseline", type=Path, help="also run this Tandoor binary and compare every archive")
     parser.add_argument("--files", type=int, default=64, help="number of Compose screen sources")
     parser.add_argument("--rounds", type=int, default=3, help="fresh edits after one warmup")
     parser.add_argument("--check-backend", action="store_true", help="check compiler settings across thread budgets")
@@ -167,16 +167,16 @@ if __name__ == "__main__":
         parser.error("--files and --rounds must be positive")
     if args.check_backend and args.files < 64:
         parser.error("use at least 64 screens to cover the former parallel backend threshold")
-    os.environ["KILN_CACHE"] = "off"
-    for name in ("KILN_OUT", "CI", "KILN_REMOTE_CACHE_URL"):
+    os.environ["TANDOOR_CACHE"] = "off"
+    for name in ("TANDOOR_OUT", "CI", "TANDOOR_REMOTE_CACHE_URL"):
         os.environ.pop(name, None)
     bins = {"baseline": args.baseline.resolve(strict=True)} if args.baseline else {}
-    bins["candidate"] = Path(shutil.which(KILN) or KILN).resolve(strict=True)
+    bins["candidate"] = Path(shutil.which(TANDOOR) or TANDOOR).resolve(strict=True)
     results = {}
     for target in ([args.target] if args.target else ["jvm", "android"]):
         runs = results[target] = {}
         for label, binary in bins.items():
-            with TemporaryDirectory(prefix="kiln-shared-") as tmp:
+            with TemporaryDirectory(prefix="tandoor-shared-") as tmp:
                 root = Path(tmp).resolve()
                 try:
                     runs[label] = run(root, binary, label, target, args)

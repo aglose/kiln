@@ -21,15 +21,15 @@ def sha(path):
 
 def compare(project, binaries, command, pairs):
     env = dict(os.environ, CI="true")
-    env.pop("KILN_REMOTE_CACHE_URL", None)
+    env.pop("TANDOOR_REMOTE_CACHE_URL", None)
     rows = []
     reference = None
 
     def build(label, phase):
         nonlocal reference
-        with TemporaryDirectory(prefix="kiln-ci-restore-") as tmp:
+        with TemporaryDirectory(prefix="tandoor-ci-restore-") as tmp:
             out = Path(tmp).resolve()
-            env.update(KILN_OUT=str(out), KILN_CACHE="off" if phase == "reference" else "on")
+            env.update(TANDOOR_OUT=str(out), TANDOOR_CACHE="off" if phase == "reference" else "on")
             start = time.monotonic()
             run = subprocess.run([binaries[label], *command], cwd=project, env=env,
                                  text=True, stdout=subprocess.PIPE)

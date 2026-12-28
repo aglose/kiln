@@ -39,15 +39,15 @@ DESKTOP_XDL = '''jvmLibrary {
 '''
 
 
-def add_desktop(gradle, kiln):
-    shutil.copytree(gradle / MODULE / "src", kiln / MODULE / "src")
-    (kiln / MODULE / "kiln.xdl").write_text(DESKTOP_XDL)
+def add_desktop(gradle, tandoor):
+    shutil.copytree(gradle / MODULE / "src", tandoor / MODULE / "src")
+    (tandoor / MODULE / "tandoor.xdl").write_text(DESKTOP_XDL)
 
 
 def prepare(source, tmp):
-    gradle, kiln = prepare_shared(source, tmp, android=False)
-    add_desktop(gradle, kiln)
-    return kiln
+    gradle, tandoor = prepare_shared(source, tmp, android=False)
+    add_desktop(gradle, tandoor)
+    return tandoor
 
 
 def inspect(jar, env):
@@ -62,9 +62,9 @@ def inspect(jar, env):
     return files, api
 
 
-def check(kiln, reference, binary, env, offline):
+def check(tandoor, reference, binary, env, offline):
     original, api = inspect(reference, env)
-    source = kiln / STRINGS
+    source = tandoor / STRINGS
     before = source.read_bytes()
     if before.count(b">KotlinConf<") != 1:
         raise ValueError("Unexpected desktop string resource")
@@ -72,19 +72,19 @@ def check(kiln, reference, binary, env, offline):
 
     def build(setup=False):
         args = command if setup and not offline else [*command, "--offline"]
-        proc = subprocess.run(args, cwd=kiln, env=env, stdout=subprocess.PIPE, text=True)
+        proc = subprocess.run(args, cwd=tandoor, env=env, stdout=subprocess.PIPE, text=True)
         if proc.returncode:
             raise RuntimeError(f"Desktop build failed\n{proc.stdout[-3000:]}")
         result = json.loads(proc.stdout)
         return Path(result["jar"]), result["steps"]
 
     setup = ["--offline"] if offline else []
-    run(kiln, [binary, "lock", *setup], env)
+    run(tandoor, [binary, "lock", *setup], env)
     try:
         jar, _ = build(setup=True)
         baseline = sha(jar.read_bytes())
-        files, kiln_api = inspect(jar, env)
-        if original.keys() != files.keys() or api != kiln_api:
+        files, tandoor_api = inspect(jar, env)
+        if original.keys() != files.keys() or api != tandoor_api:
             raise ValueError("Desktop JAR entry names or public signatures differ from Gradle")
         # The generated Kotlin sources have different line numbers. Check
         # their public API above and require identical bytes everywhere else.
@@ -102,8 +102,8 @@ def check(kiln, reference, binary, env, offline):
         changed = contents(jar)
         if b64encode(b"Desktop check") not in changed[VALUES] or changed[VALUES] == original[VALUES]:
             raise ValueError("Edited app title missing from the desktop JAR")
-        run(kiln, [binary, "stop"], env)
-        shutil.rmtree(kiln / ".kiln")
+        run(tandoor, [binary, "stop"], env)
+        shutil.rmtree(tandoor / ".tandoor")
         if sha(build()[0].read_bytes()) != edited:
             raise ValueError("Incremental desktop JAR differs from clean offline build")
         source.write_bytes(before)
@@ -111,20 +111,20 @@ def check(kiln, reference, binary, env, offline):
             raise ValueError("Desktop title undo did not reproduce the baseline JAR")
         print("Desktop title edit, clean rebuild and undo passed")
         return {"revision": REVISION, "gradle_jar_sha256": sha(reference.read_bytes()),
-                "kiln_jar_sha256": baseline, "edited_jar_sha256": edited, "public_api_sha256": sha(api),
+                "tandoor_jar_sha256": baseline, "edited_jar_sha256": edited, "public_api_sha256": sha(api),
                 "edit_steps": [step["step"] for step in steps],
                 "different_generated_classes": sorted(n for n in original if original[n] != files[n])}
     finally:
         source.write_bytes(before)
-        run(kiln, [binary, "stop"], env)
+        run(tandoor, [binary, "stop"], env)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="clone of JetBrains/kotlinconf-app at the pinned revision")
     parser.add_argument("--reference", type=Path, help="prebuilt :app:desktopApp:jar output from that revision")
-    parser.add_argument("--kiln", type=Path, default=os.getenv("KILN") or
-                        Path(__file__).resolve().parents[1] / "target/release/kiln")
+    parser.add_argument("--tandoor", type=Path, default=os.getenv("TANDOOR") or
+                        Path(__file__).resolve().parents[1] / "target/release/tandoor")
     parser.add_argument("--offline", action="store_true", help="also require offline lock and first build")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -135,16 +135,16 @@ def main():
         parser.error(f"expected {REVISION} or an explicit --reference JAR from that revision")
     if not reference.is_file():
         parser.error(f"missing prebuilt Gradle JAR {reference}")
-    env = dict(os.environ, KILN_CACHE="off")
-    env.setdefault("KILN_THREADS", "2")
-    for key in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+    env = dict(os.environ, TANDOOR_CACHE="off")
+    env.setdefault("TANDOOR_THREADS", "2")
+    for key in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         env.pop(key, None)
     if not env.get("JAVA_HOME"):
         parser.error("set JAVA_HOME to JDK 21")
     env["PATH"] = os.pathsep.join([str(Path(env["JAVA_HOME"]) / "bin"), env["PATH"]])
-    with TemporaryDirectory(prefix="kiln-kotlinconf-desktop-") as work:
-        kiln = prepare(source, Path(work).resolve())
-        result = check(kiln, reference.resolve(), str(args.kiln.resolve()), env, args.offline)
+    with TemporaryDirectory(prefix="tandoor-kotlinconf-desktop-") as work:
+        tandoor = prepare(source, Path(work).resolve())
+        result = check(tandoor, reference.resolve(), str(args.tandoor.resolve()), env, args.offline)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(result, indent=2) + "\n")

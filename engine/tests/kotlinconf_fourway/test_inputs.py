@@ -18,7 +18,7 @@ class StageInputs(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         base = Path(tmp.name)
         self.root = base / "project"
-        self.lock = base / "kiln.lock"
+        self.lock = base / "tandoor.lock"
         self.store = base / "store"
         gradle = base / "gradle"
         env = patch.dict(os.environ, GRADLE_USER_HOME=str(gradle))
@@ -74,7 +74,7 @@ g:plugin:1
         stage(self.root, self.lock, self.store)
         self.assertEqual((self.root / "tools/deps/0000-dep.jar").read_bytes(), b"dep")
 
-    def test_damaged_kiln_entry_cannot_fall_back_to_gradle(self):
+    def test_damaged_tandoor_entry_cannot_fall_back_to_gradle(self):
         self.sources["dep"].write_bytes(b"wrong")
         path = self.cache / "b/dep.jar"
         path.parent.mkdir(parents=True)

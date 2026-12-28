@@ -19,9 +19,9 @@ def default_gradle_home():
     return matches[0]
 
 
-def kiln(root, *args, env=None, ok=True):
+def tandoor(root, *args, env=None, ok=True):
     result = subprocess.run(
-        ["kiln", *args, "--json"],
+        ["tandoor", *args, "--json"],
         cwd=root,
         text=True,
         stdout=subprocess.PIPE,
@@ -139,11 +139,11 @@ public final class Hello {
         )
 
         args = ["import"] + (["--offline"] if offline else [])
-        report = kiln(root, *args, env=env, ok=True)
+        report = tandoor(root, *args, env=env, ok=True)
         assert report["gaps"] == [], report
         assert any(note.startswith("Gradle supplies the Kotlin DSL accessors report") for note in report["advice"]), report
 
-        model = json.loads((root / ".kiln/gradle.json").read_text(encoding="utf-8"))
+        model = json.loads((root / ".tandoor/gradle.json").read_text(encoding="utf-8"))
         plugin_cls = "org.gradle.kotlin.dsl.provider.plugins.KotlinScriptBasePlugin_Decorated"
         assert plugin_cls in model["plugins"], model["plugins"]
         assert plugin_cls in model["inactiveTools"], model["inactiveTools"]
@@ -154,12 +154,12 @@ public final class Hello {
         assert plugin_cls in extra_mod["plugins"], extra_mod["plugins"]
         assert plugin_cls in extra_mod["inactiveTools"], extra_mod["inactiveTools"]
 
-        # Verify local repository URI was normalized to file:/// (no single-slash file:/ in kiln.xdl).
-        root_xdl = (root / "kiln.xdl").read_text(encoding="utf-8")
+        # Verify local repository URI was normalized to file:/// (no single-slash file:/ in tandoor.xdl).
+        root_xdl = (root / "tandoor.xdl").read_text(encoding="utf-8")
         assert "file:///" in root_xdl and '"file:/' not in root_xdl.replace('"file:///', ''), root_xdl
 
-        # Verify the imported project builds cleanly with Kiln without gaps.
-        built = kiln(root, "build", "--once", "--locked", "--offline", env=env, ok=True)
+        # Verify the imported project builds cleanly with Tandoor without gaps.
+        built = tandoor(root, "build", "--once", "--locked", "--offline", env=env, ok=True)
         assert built["ok"], built
 
     # 2. A custom user plugin sharing the simple name KotlinScriptBasePlugin MUST still be rejected.
@@ -220,7 +220,7 @@ java {
         )
 
         args = ["import"] + (["--offline"] if offline else [])
-        refused = kiln(root, *args, env=env, ok=False)
+        refused = tandoor(root, *args, env=env, ok=False)
         messages = [e["message"] for e in refused["errors"]]
         assert any("the plugin KotlinScriptBasePlugin (:lib)" in m for m in messages), messages
 

@@ -12,12 +12,12 @@ androidLibrary {
 }
 ```
 
-Run `kiln lock` for the target and review the two lists for the module in `kiln.lock`. The normal `[compile]` list keeps Gradle’s resolved order and remains the basis for import comparison. The extra `[strictCompile]` list shows what Kotlin and javac will receive. Setting `strictDeps false`, the default, restores the ordinary classpath. Changing the setting requires a new lock and invalidates previous compilation results.
+Run `tandoor lock` for the target and review the two lists for the module in `tandoor.lock`. The normal `[compile]` list keeps Gradle’s resolved order and remains the basis for import comparison. The extra `[strictCompile]` list shows what Kotlin and javac will receive. Setting `strictDeps false`, the default, restores the ordinary classpath. Changing the setting requires a new lock and invalidates previous compilation results.
 
 ## Which dependencies stay visible
 
-- Kiln keeps direct dependencies, local files, and dependencies exported by project modules through `api` or `compileOnlyApi`. Project `implementation` entries are already private with the default setting.
-- Kiln also follows explicit `java-api` exports from Gradle Module Metadata and follows redirects to their selected artifacts.
+- Tandoor keeps direct dependencies, local files, and dependencies exported by project modules through `api` or `compileOnlyApi`. Project `implementation` entries are already private with the default setting.
+- Tandoor also follows explicit `java-api` exports from Gradle Module Metadata and follows redirects to their selected artifacts.
 - A Maven POM’s compile scope cannot distinguish public API from an implementation detail. Strict mode stops at a resolved POM artifact. A dependency of that artifact is visible only if a direct declaration or another exported path reaches it.
 
 Resolution still considers the full graph for version selection, substitutions, excludes and conflict resolution. Runtime packaging, lint, KSP, kapt, processor discovery, unit tests, test fixtures and the module’s `src/androidTest` compilation keep their regular lists. The Kotlin compiler and its plugins, javac and its annotation processors see the reduced compile inputs. A separate `androidTest` module may opt in for its own main sources.

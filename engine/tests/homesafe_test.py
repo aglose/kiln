@@ -26,7 +26,7 @@ def host_fixture(reference, project):
                               ("fake-frigate", "test", ["server"])]:
         module = Path(path).name
         write_suite(reference / path / "build/test-results" / task, *names)
-        folder = project / ".kiln/debug" / (module + "@test") / "results"
+        folder = project / ".tandoor/debug" / (module + "@test") / "results"
         write_suite(folder, *reversed(names))
         report["modules"].append(dict(module=":" + module, same=False, passed=len(names),
                                       failed=0, skipped=0, xml=str(folder)))
@@ -71,20 +71,20 @@ class Readiness(unittest.TestCase):
         with self.assertRaisesRegex(homesafe.Blocked, "source checkout not found"):
             homesafe.checkout(self.root / "no-such-repo", self.root / "bad-src", env, None)
 
-        # Committed nested kiln.xdl fails fresh-checkout validation.
-        (source / "androidApp/kiln.xdl").write_text("androidApplication {}")
-        git("add", "androidApp/kiln.xdl")
-        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "kiln")
+        # Committed nested tandoor.xdl fails fresh-checkout validation.
+        (source / "androidApp/tandoor.xdl").write_text("androidApplication {}")
+        git("add", "androidApp/tandoor.xdl")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "tandoor")
         with self.assertRaisesRegex(homesafe.Blocked, "fresh Gradle checkout"):
             homesafe.checkout(source, self.root / "not-fresh", env, None)
 
         def commit_model():
-            git("add", "kiln.lock", "kiln.xdl", "androidApp/kiln.xdl")
+            git("add", "tandoor.lock", "tandoor.xdl", "androidApp/tandoor.xdl")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                 "commit", "-m", "model")
 
-        (source / "kiln.xdl").write_text("project {}")
-        lock = source / "kiln.lock"
+        (source / "tandoor.xdl").write_text("project {}")
+        lock = source / "tandoor.lock"
         lock.write_text("v1\n[import]\nrelease\nstamp\n[import scope]\nandroid\n")
         commit_model()
         with self.assertRaisesRegex(homesafe.Blocked, "fresh Gradle checkout"):
@@ -93,13 +93,13 @@ class Readiness(unittest.TestCase):
         commit_model()
         fresh = self.root / "reimport"
         homesafe.checkout(source, fresh, env, None)
-        self.assertFalse((fresh / "kiln.lock").exists())
-        self.assertFalse(list(fresh.rglob("kiln.xdl")))
+        self.assertFalse((fresh / "tandoor.lock").exists())
+        self.assertFalse(list(fresh.rglob("tandoor.xdl")))
         self.assertEqual((fresh / "androidApp/build.gradle.kts").read_text(), "tracked")
         self.assertTrue(lock.is_file())
-        self.assertTrue((source / "androidApp/kiln.xdl").is_file())
-        (source / "androidApp/kiln.xdl").unlink()
-        (source / "androidApp/kiln.xdl").symlink_to("build.gradle.kts")
+        self.assertTrue((source / "androidApp/tandoor.xdl").is_file())
+        (source / "androidApp/tandoor.xdl").unlink()
+        (source / "androidApp/tandoor.xdl").symlink_to("build.gradle.kts")
         commit_model()
         with self.assertRaisesRegex(homesafe.Blocked, "regular Android debug"):
             homesafe.checkout(source, self.root / "linked", env, None)
@@ -113,7 +113,7 @@ class Readiness(unittest.TestCase):
         }), "private")
         with patch.object(homesafe.subprocess, "run", return_value=result) as mocked, \
                 patch.object(homesafe, "checkout"), \
-                patch.dict(os.environ, JAVA_HOME="/jdk", KILN_REMOTE_CACHE_URL="private",
+                patch.dict(os.environ, JAVA_HOME="/jdk", TANDOOR_REMOTE_CACHE_URL="private",
                            ANDROID_KEYSTORE_PASSWORD="secret"):
             with self.assertRaises(homesafe.Blocked) as error:
                 homesafe.gate(self.root, self.root, "release", None, True)
@@ -122,11 +122,11 @@ class Readiness(unittest.TestCase):
             self.assertNotIn("secret", str(error.exception))
             self.assertEqual(mocked.call_count, 1)
             self.assertEqual(mocked.call_args.args[0],
-                             ["kiln", "import", "--android-only", "--variant", "release", "--json"])
+                             ["tandoor", "import", "--android-only", "--variant", "release", "--json"])
             env = mocked.call_args.kwargs["env"]
-            self.assertNotIn("KILN_REMOTE_CACHE_URL", env)
+            self.assertNotIn("TANDOOR_REMOTE_CACHE_URL", env)
             self.assertNotIn("ANDROID_KEYSTORE_PASSWORD", env)
-            self.assertEqual(env["KILN_STRICT_IMPORT"], "1")
+            self.assertEqual(env["TANDOOR_STRICT_IMPORT"], "1")
             self.assertEqual(env["ANDROID_USER_HOME"], str(self.root / "android-home"))
             self.assertTrue(env["PATH"].startswith("/jdk/bin" + os.pathsep))
 
@@ -140,7 +140,7 @@ class Readiness(unittest.TestCase):
         }))
         with patch.object(homesafe.subprocess, "run", return_value=build_fail):
             with self.assertRaises(homesafe.Blocked) as error:
-                homesafe.kiln(self.root, {}, "build", "debug", ":androidApp", "--once", "--locked")
+                homesafe.tandoor(self.root, {}, "build", "debug", ":androidApp", "--once", "--locked")
             text = str(error.exception)
             self.assertIn("failed={'kotlin': 1, 'dex': 1}", text)
             self.assertIn("'processor': 1", text)
@@ -148,18 +148,18 @@ class Readiness(unittest.TestCase):
             self.assertNotIn("Secret", text)
 
         unknown_opt = CompletedProcess([], 1, json.dumps({
-            "ok": False, "errors": [{"message": "unknown option --android-only\nkiln build ..."}]
+            "ok": False, "errors": [{"message": "unknown option --android-only\ntandoor build ..."}]
         }))
         with patch.object(homesafe.subprocess, "run", return_value=unknown_opt):
             with self.assertRaisesRegex(homesafe.Blocked, "'cli': 1"):
-                homesafe.kiln(self.root, {}, "import", "debug", "--android-only")
+                homesafe.tandoor(self.root, {}, "import", "debug", "--android-only")
 
         scope_err = CompletedProcess([], 1, json.dumps({
             "ok": False, "errors": [{"message": ":private depends on :desktop, which is outside the Android import"}]
         }))
         with patch.object(homesafe.subprocess, "run", return_value=scope_err):
             with self.assertRaises(homesafe.Blocked) as error:
-                homesafe.kiln(self.root, {}, "import", "debug", "--android-only")
+                homesafe.tandoor(self.root, {}, "import", "debug", "--android-only")
             self.assertIn("'android-scope': 1", str(error.exception))
             self.assertNotIn("private", str(error.exception))
             self.assertNotIn("desktop", str(error.exception))
@@ -167,11 +167,11 @@ class Readiness(unittest.TestCase):
         invalid_json = CompletedProcess([], 137, b"")
         with patch.object(homesafe.subprocess, "run", return_value=invalid_json):
             with self.assertRaisesRegex(homesafe.Blocked, r"no valid JSON report \(exit=137\)"):
-                homesafe.kiln(self.root, {}, "import", "debug", "--android-only")
+                homesafe.tandoor(self.root, {}, "import", "debug", "--android-only")
 
         with patch.object(homesafe.subprocess, "run", side_effect=FileNotFoundError):
             with self.assertRaisesRegex(homesafe.Blocked, "executable not found"):
-                homesafe.kiln(self.root, {}, "import", "debug", "--android-only")
+                homesafe.tandoor(self.root, {}, "import", "debug", "--android-only")
 
     def test_even_success_must_have_complete_matching_comparison(self):
         valid = dict(ok=True, variant="debug", gaps=[], order=[])
@@ -184,7 +184,7 @@ class Readiness(unittest.TestCase):
         ]:
             result = CompletedProcess([], 0, json.dumps({**valid, **change}))
             with patch.object(homesafe.subprocess, "run", return_value=result), self.assertRaises(homesafe.Blocked):
-                homesafe.kiln(self.root, {}, "check", "debug", "--android-only")
+                homesafe.tandoor(self.root, {}, "check", "debug", "--android-only")
 
     def test_host_multiplicity_and_module_must_match_without_disclosing_names(self):
         reference, project = self.root / "ref", self.root / "project"
@@ -227,7 +227,7 @@ class Readiness(unittest.TestCase):
         failure = CompletedProcess([], 1, json.dumps(dict(ok=False, failed=1, failures=[dict(name="private")])))
         with patch.object(homesafe.subprocess, "run", return_value=failure):
             with self.assertRaises(homesafe.Blocked) as error:
-                homesafe.kiln(self.root, {}, "test", "debug")
+                homesafe.tandoor(self.root, {}, "test", "debug")
             self.assertNotIn("private", str(error.exception))
 
     def test_gate_uses_distinct_trees_and_checks_lock_before_parity(self):
@@ -239,18 +239,18 @@ class Readiness(unittest.TestCase):
             envs.append(options.get("env", {}))
             if args[0] == "git":
                 Path(args[-1]).mkdir()
-            if args[:2] == ["kiln", "import"]:
-                (cwd / "kiln.xdl").write_text("project {}\n")
-                (cwd / "kiln.lock").write_text("[import]\ndebug\nstamp\n\n[import scope]\nandroid\n")
-                (cwd / ".kiln").mkdir(exist_ok=True)
-                (cwd / ".kiln/gradle.json").write_text("{}")
+            if args[:2] == ["tandoor", "import"]:
+                (cwd / "tandoor.xdl").write_text("project {}\n")
+                (cwd / "tandoor.lock").write_text("[import]\ndebug\nstamp\n\n[import scope]\nandroid\n")
+                (cwd / ".tandoor").mkdir(exist_ok=True)
+                (cwd / ".tandoor/gradle.json").write_text("{}")
             if ":androidApp:assembleDebug" in args:
                 folder = cwd / "androidApp/build/outputs/apk/debug"
                 folder.mkdir(parents=True)
                 (folder / "reference.apk").touch()
-            if args[:2] == ["kiln", "build"]:
+            if args[:2] == ["tandoor", "build"]:
                 (cwd / "debug.apk").touch()
-            if args[:2] == ["kiln", "test"]:
+            if args[:2] == ["tandoor", "test"]:
                 return CompletedProcess(args, 0, json.dumps(host_fixture(cwd.parent / "reference", cwd)))
             return CompletedProcess(args, 0, json.dumps(dict(ok=True, variant="debug", gaps=[], order=[],
                                                             signed=True, apk="debug.apk")))
@@ -274,7 +274,7 @@ class Readiness(unittest.TestCase):
             self.assertIn("--no-build-cache", commands[5][0])
             self.assertEqual(commands[6][0][2:5], ["--again", "--once", "--locked"])
             lint.assert_called_once_with(commands[3][1], commands[4][1], envs[4],
-                                         homesafe.run, homesafe.kiln, homesafe.Blocked)
+                                         homesafe.run, homesafe.tandoor, homesafe.Blocked)
             self.assertEqual(envs[3]["ANDROID_USER_HOME"], envs[4]["ANDROID_USER_HOME"])
             self.assertTrue((self.root / "android-home").is_dir())
             compare.assert_called_once()
@@ -284,22 +284,22 @@ class Readiness(unittest.TestCase):
             def fake(args, cwd, **options):
                 if args[0] == "git":
                     Path(args[-1]).mkdir()
-                if args[:2] == ["kiln", "import"]:
-                    (cwd / "kiln.xdl").write_text("project {}\n")
-                    (cwd / "kiln.lock").write_text("[import scope]\nandroid\n" if scoped else "v1\n")
-                    (cwd / ".kiln").mkdir(exist_ok=True)
-                    (cwd / ".kiln/gradle.json").write_text("{}")
+                if args[:2] == ["tandoor", "import"]:
+                    (cwd / "tandoor.xdl").write_text("project {}\n")
+                    (cwd / "tandoor.lock").write_text("[import scope]\nandroid\n" if scoped else "v1\n")
+                    (cwd / ".tandoor").mkdir(exist_ok=True)
+                    (cwd / ".tandoor/gradle.json").write_text("{}")
                     if pending:
-                        (cwd / ".kiln/import-pending").write_text("pending")
-                if mutate_in and args[:2] == ["kiln", mutate_in]:
-                    (cwd / "kiln.lock").write_text("v2\n")
+                        (cwd / ".tandoor/import-pending").write_text("pending")
+                if mutate_in and args[:2] == ["tandoor", mutate_in]:
+                    (cwd / "tandoor.lock").write_text("v2\n")
                 if ":androidApp:assembleDebug" in args:
                     folder = cwd / "androidApp/build/outputs/apk/debug"
                     folder.mkdir(parents=True)
                     (folder / "reference.apk").touch()
-                if args[:2] == ["kiln", "build"]:
+                if args[:2] == ["tandoor", "build"]:
                     (cwd / "debug.apk").touch()
-                if args[:2] == ["kiln", "test"]:
+                if args[:2] == ["tandoor", "test"]:
                     return CompletedProcess(args, 0, json.dumps(host_fixture(cwd.parent / "reference", cwd)))
                 return CompletedProcess(args, 0, json.dumps(dict(ok=True, variant="debug", gaps=[], order=[],
                                                                 signed=True, apk="debug.apk")))
@@ -314,26 +314,26 @@ class Readiness(unittest.TestCase):
                 homesafe.gate(self.root, self.root / "w0", "debug", None, True)
 
         with patch.object(homesafe.subprocess, "run", side_effect=make_fake(mutate_in="check")):
-            with self.assertRaisesRegex(homesafe.Blocked, "check: kiln.lock changed"):
+            with self.assertRaisesRegex(homesafe.Blocked, "check: tandoor.lock changed"):
                 homesafe.gate(self.root, self.root / "w2", "debug", None, True)
 
         with patch.object(homesafe.subprocess, "run", side_effect=make_fake(mutate_in="build")), \
                 patch.object(homesafe, "compare"):
-            with self.assertRaisesRegex(homesafe.Blocked, "build: kiln.lock changed"):
+            with self.assertRaisesRegex(homesafe.Blocked, "build: tandoor.lock changed"):
                 homesafe.gate(self.root, self.root / "w3", "debug", None, False)
 
         with patch.object(homesafe.subprocess, "run", side_effect=make_fake(mutate_in="test")), \
                 patch.object(homesafe, "compare"):
-            with self.assertRaisesRegex(homesafe.Blocked, "test: kiln.lock changed"):
+            with self.assertRaisesRegex(homesafe.Blocked, "test: tandoor.lock changed"):
                 homesafe.gate(self.root, self.root / "w4", "debug", None, False)
 
         def mutate_lock(reference, project, *args):
-            (project / "kiln.lock").write_text("v2")
+            (project / "tandoor.lock").write_text("v2")
 
         with patch.object(homesafe.subprocess, "run", side_effect=make_fake()), \
                 patch.object(homesafe, "compare"), \
                 patch.dict("sys.modules", homesafe_lint=SimpleNamespace(check_lint=mutate_lock)):
-            with self.assertRaisesRegex(homesafe.Blocked, "lint: kiln.lock changed"):
+            with self.assertRaisesRegex(homesafe.Blocked, "lint: tandoor.lock changed"):
                 homesafe.gate(self.root, self.root / "w5", "debug", None, False, lint=True)
 
     def test_lint_requires_debug_comparison(self):
@@ -427,7 +427,7 @@ class Readiness(unittest.TestCase):
 
             apk(b, b"ok", extra=[("res/layout/main.xml", b"\x03\x00\x08\x00RIGHT")])
             dex.side_effect = [(1, base_classes | {b"LA;"}), (1, base_classes | {b"LB;"})]
-            with self.assertRaisesRegex(homesafe.Blocked, r"DEX classes differ \(only_gradle=1 only_kiln=1\)"):
+            with self.assertRaisesRegex(homesafe.Blocked, r"DEX classes differ \(only_gradle=1 only_tandoor=1\)"):
                 homesafe.compare(a, b, env)
 
             dex.side_effect = ValueError("Missing DEX class b'Lprivate/MainActivity;'")

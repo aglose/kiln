@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn split_apks_align_sign_and_reuse_state_deterministically() {
-        let dir = std::env::temp_dir().join(format!("kiln-apk-splits-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tandoor-apk-splits-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let ks = dir.join("debug.keystore");

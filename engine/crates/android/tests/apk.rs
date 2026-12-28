@@ -3,9 +3,9 @@
 
 mod common;
 use common::Dir;
-use kiln_android::apk::{self, Entry, Options, Source};
-use kiln_android::sign::{debug_signer, Signer};
-use kiln_android::zip::{Archive, DEFLATED, STORED};
+use tandoor_android::apk::{self, Entry, Options, Source};
+use tandoor_android::sign::{debug_signer, Signer};
+use tandoor_android::zip::{Archive, DEFLATED, STORED};
 use rsa::pkcs8::DecodePublicKey;
 use sha2::{Digest, Sha256};
 use std::path::Path;

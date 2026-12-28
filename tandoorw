@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Use this in place of ./gradlew: same arguments, same result, with the setup carried over from the main branch.
+It runs every task. Only with TANDOOR_BASE set does it skip what a change cannot affect.
+Settings: TANDOOR_JOB, TANDOOR_STORE, TANDOOR_SAVE=true (main branch), TANDOOR_BASE, TANDOOR_HIDE_ENV. Whatever goes wrong with Tandoor, plain ./gradlew runs."""
+import sys
+sys.dont_write_bytecode = True
+
+# Transition for existing wrapper installations. New settings take precedence.
+import os
+for key in tuple(os.environ):
+    if key.startswith("KILN_"):
+        os.environ.setdefault("TANDOOR_" + key[5:], os.environ.pop(key))
+
+args = sys.argv[1:]
+PLAIN = {"--stop", "--status", "--version", "-v", "-V", "--show-version", "--help", "-h", "-?", "--no-configuration-cache", "--continuous", "-t", "-p", "--project-dir", "--write-verification-metadata", "-M", "init", "wrapper", "help"}
+
+
+def plain():
+    if os.environ.get("TANDOOR_HOME") and sys.version_info >= (3, 9):  # Gradle's downloads, from an earlier step
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        from tandoorlib.home import arrive
+        arrive(lambda m: print("tandoor: " + m, file=sys.stderr, flush=True), os.environ.get("GRADLE_USER_HOME") or os.path.expanduser("~/.gradle"))
+    cmd = ["./gradlew"] if os.access("gradlew", os.X_OK) else ["bash", "./gradlew"]
+    os.execvp(cmd[0], cmd + args)
+
+
+if sys.version_info < (3, 9) or not args or PLAIN & {a.split("=")[0] for a in args} or not any(os.path.exists(s) for s in ("settings.gradle", "settings.gradle.kts")):
+    plain()
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tandoorlib.core import TandoorError
+from tandoorlib.run import run, started
+try:
+    code = run(Path.cwd(), args, os.environ.get("TANDOOR_JOB"), os.environ.get("TANDOOR_BASE") or None, do_save=os.environ.get("TANDOOR_SAVE") == "true", report=os.environ.get("TANDOOR_REPORT"))
+except Exception as e:
+    if started() and not isinstance(e, TandoorError):
+        raise  # never run twice
+    print(f"tandoor: {e}; plain Gradle runs", file=sys.stderr, flush=True); plain()
+sys.exit(code)

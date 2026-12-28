@@ -13,6 +13,16 @@ class FourWayReport(unittest.TestCase):
     def setUpClass(cls):
         path = Path(__file__).resolve().parents[1] / "benchmarks/kotlinconf/jvm-fourway.json"
         cls.report = json.loads(path.read_text())
+        # The recorded trial used the original executable name. Keep raw evidence intact.
+        if "kiln" in cls.report["baseline"]:
+            for field in ("baseline", "median_seconds"):
+                table = cls.report[field]
+                if "tandoor" in table:
+                    raise ValueError("ambiguous benchmark tool names")
+                table["tandoor"] = table.pop("kiln")
+            for sample in cls.report["samples"]:
+                if sample["tool"] == "kiln":
+                    sample["tool"] = "tandoor"
 
     def test_inventory_and_restoration(self):
         report = self.report

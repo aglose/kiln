@@ -14,7 +14,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
-from duckduckgo_build import checkout, kiln, prepare
+from duckduckgo_build import checkout, tandoor, prepare
 
 # 5.308.0 release merge. Keep debug measurements on the original baseline.
 RELEASE_REVISION = "ac02b6ba945cd6f6c316b70dd765725767cfd960"
@@ -89,16 +89,16 @@ def compare_resources(reference, apk):
 
     def check(name, left, right):
         if left != right:
-            diff = unified_diff(left.split("\n"), right.split("\n"), "Gradle", "Kiln", lineterm="")
+            diff = unified_diff(left.split("\n"), right.split("\n"), "Gradle", "Tandoor", lineterm="")
             errors.append(name + "\n" + "\n".join(islice(diff, 18)))
 
     check("resources.arsc", resource_table(reference), resource_table(apk))
-    with ZipFile(reference) as gradle, ZipFile(apk) as kiln:
+    with ZipFile(reference) as gradle, ZipFile(apk) as tandoor:
         count = 0
         for name in sorted(gradle.namelist()):
             if name != "AndroidManifest.xml" and not name.startswith("res/"):
                 continue
-            left, right = gradle.read(name), kiln.read(name)
+            left, right = gradle.read(name), tandoor.read(name)
             # AAPT2 shortens paths. Identify compiled XML by its chunk
             # header, including files with no extension. Raw XML stays raw.
             if name == "AndroidManifest.xml" or left.startswith(b"\x03\x00\x08\x00") or right.startswith(b"\x03\x00\x08\x00"):
@@ -128,15 +128,15 @@ def sidecars(reference, apk):
         name, = item["baselineProfiles"]
         gradle[api] = directory / name
     assert set(gradle.values()) == set(directory.rglob("*.dm")), "Gradle .dm inventory differs from output metadata"
-    kiln = {api: apk.parent / "profile" / str(api) / apk.with_suffix(".dm").name for api in (28, 31)}
-    kiln = {api: path for api, path in kiln.items() if path.is_file()}
-    assert set(kiln.values()) == set((apk.parent / "profile").rglob("*.dm")), "Unexpected Kiln .dm"
-    assert gradle.keys() == kiln.keys(), f"Different .dm API levels: Gradle {sorted(gradle)}, Kiln {sorted(kiln)}"
-    return [reference, gradle.get(28, ""), gradle.get(31, ""), apk, kiln.get(28, ""), kiln.get(31, "")]
+    tandoor = {api: apk.parent / "profile" / str(api) / apk.with_suffix(".dm").name for api in (28, 31)}
+    tandoor = {api: path for api, path in tandoor.items() if path.is_file()}
+    assert set(tandoor.values()) == set((apk.parent / "profile").rglob("*.dm")), "Unexpected Tandoor .dm"
+    assert gradle.keys() == tandoor.keys(), f"Different .dm API levels: Gradle {sorted(gradle)}, Tandoor {sorted(tandoor)}"
+    return [reference, gradle.get(28, ""), gradle.get(31, ""), apk, tandoor.get(28, ""), tandoor.get(31, "")]
 
 
 def sdk_classpath():
-    lib = Path(os.environ["ANDROID_HOME"]) / "cmdline-tools" / os.getenv("KILN_CMDLINE_TOOLS", "latest") / "lib"
+    lib = Path(os.environ["ANDROID_HOME"]) / "cmdline-tools" / os.getenv("TANDOOR_CMDLINE_TOOLS", "latest") / "lib"
     return os.pathsep.join(str(lib / f"{tool}-classpath.jar") for tool in ("apkanalyzer", "profgen"))
 
 
@@ -171,7 +171,7 @@ def rules(file):
 def compare_shrinker(mapping, app):
     keep, groups = mapping_entries(mapping / "mapping.txt")
     kept, generated = mapping_entries(app / "mapping.txt")
-    print(f"R8 class names: {len(keep & kept)} shared, {len(keep - kept)} Gradle only, {len(kept - keep)} Kiln only")
+    print(f"R8 class names: {len(keep & kept)} shared, {len(keep - kept)} Gradle only, {len(kept - keep)} Tandoor only")
     assert keep == kept, sorted(keep ^ kept)[:20]
     assert groups and groups == generated, (list(groups - generated)[:3], list(generated - groups)[:3])
     print(f"Identical Compose stack trace entries: {sum(groups.values())}")
@@ -204,7 +204,7 @@ def compare(gradle, apk, variant):
     assert identity(reference) == identity(apk), "Package, version or supported SDKs differ"
     expected, libraries, methods = inventory(reference)
     actual, native, packed = inventory(apk)
-    print(f"Non-dex entries: Gradle {len(expected)}, Kiln {len(actual)}")
+    print(f"Non-dex entries: Gradle {len(expected)}, Tandoor {len(actual)}")
     print(f"Identical native libraries: {sum(native.get(k) == v for k, v in libraries.items())}/{len(libraries)}")
     assert libraries == native, sorted(k for k in libraries.keys() | native.keys() if libraries.get(k) != native.get(k))
     assert expected == actual, sorted(expected ^ actual)[:40]
@@ -222,14 +222,14 @@ def run(source, workspace, variant):
     # The upstream build looks under HOME for its CI release keystores and
     # version overrides. Use a clean home for both sides of the comparison.
     os.environ.setdefault("GRADLE_USER_HOME", str(Path.home() / ".gradle"))
-    os.environ.setdefault("KILN_STORE", str(Path.home() / ".cache/kiln"))
+    os.environ.setdefault("TANDOOR_STORE", str(Path.home() / ".cache/tandoor"))
     home = workspace / "home"
     home.mkdir()
     os.environ["HOME"] = str(home)
     reference = workspace / "reference"
     root = workspace / "migrated"
     task = ":app:assemble" + variant[0].upper() + variant[1:]
-    # Keep only the reference outputs while Kiln builds. Both full build
+    # Keep only the reference outputs while Tandoor builds. Both full build
     # trees together can exhaust the free space on a hosted runner.
     with TemporaryDirectory(dir=workspace) as clone:
         gradle = Path(clone)
@@ -240,18 +240,18 @@ def run(source, workspace, variant):
         shutil.move(gradle / "app/build/outputs", reference / "app/build/outputs")
     print(f"Gradle built {variant}. Starting the strict migration.", flush=True)
     prepare(source, root, variant, RELEASE_REVISION)
-    lock = (root / "kiln.lock").read_bytes()
+    lock = (root / "tandoor.lock").read_bytes()
     flags = ["--once", "--locked"]
-    cold = kiln(root, variant, "build", *flags)
+    cold = tandoor(root, variant, "build", *flags)
     assert not cold["signed"] and cold["steps"]
     apk = root / cold["apk"]
-    print(f"Kiln built {variant} in {cold['seconds']:.1f}s", flush=True)
+    print(f"Tandoor built {variant} in {cold['seconds']:.1f}s", flush=True)
     compare(reference, apk, variant)
     digest = hashlib.sha256(apk.read_bytes()).digest()
-    warm = kiln(root, variant, "build", *flags, "--offline")
+    warm = tandoor(root, variant, "build", *flags, "--offline")
     assert not warm["steps"], warm["steps"][:5]
     assert digest == hashlib.sha256(apk.read_bytes()).digest()
-    assert (root / "kiln.lock").read_bytes() == lock
+    assert (root / "tandoor.lock").read_bytes() == lock
     print(f"Unchanged offline build ran zero of {warm['planned']} steps and preserved APK and lock")
 
 

@@ -1,7 +1,7 @@
 # KotlinConf migration and benchmarks
 
 [Compare JVM edits across four tools](#jvm-library-comparison-across-four-build-systems),
-[build the five-module application](#build-the-application-with-kiln) or
+[build the five-module application](#build-the-application-with-tandoor) or
 [compare its products with Gradle](#compare-the-application-with-gradle).
 The measurements immediately below cover only the core library.
 
@@ -14,21 +14,21 @@ JS, Wasm, physical iOS devices and Apple framework linking.
 
 ## Run on Apple silicon
 
-Use a release build of Kiln, JDK 21, Android SDK platform 37.2, Xcode,
+Use a release build of Tandoor, JDK 21, Android SDK platform 37.2, Xcode,
 Kotlin/Native 2.5.0 and Python 3.9 or newer. Set `JAVA_HOME` and
 `ANDROID_HOME`. Check that `~/.konan/kotlin-native-prebuilt-macos-aarch64-2.5.0`
-contains the compiler or set `KILN_KONAN_HOME`. Keep other builds idle.
+contains the compiler or set `TANDOOR_KONAN_HOME`. Keep other builds idle.
 
 ```sh
 git clone https://github.com/JetBrains/kotlinconf-app.git /tmp/kotlinconf-app
-cargo build --release --locked --manifest-path engine/Cargo.toml -p kiln
+cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
 python3 -u engine/tests/kotlinconf_core.py /tmp/kotlinconf-app \
-  --kiln engine/target/release/kiln --rounds 5 --out /tmp/kotlinconf-core.json
+  --tandoor engine/target/release/tandoor --rounds 5 --out /tmp/kotlinconf-core.json
 ```
 
 The script reads the pinned Git commit using `git archive`. Both projects
 are disposable. Local changes in the clone stay untouched. The Gradle side
-uses its original project, plugins and 9.9.1 wrapper. Kiln gets a hand-written
+uses its original project, plugins and 9.9.1 wrapper. Tandoor gets a hand-written
 [KMP library](KMP.md) declaration and the same four Kotlin source files. Both
 select Kotlin 2.5.0, AGP 9.3.3, JVM 21, Android bytecode 11, Android SDK 37.2 and
 minSdk 28. Their build graphs and compiler flags can still differ.
@@ -37,10 +37,10 @@ The initial untimed setup can fetch dependencies. Pass `--offline` to require
 cached setup dependencies as well. Provision the Gradle wrapper distribution
 and Kotlin/Native dependencies beforehand for an offline host. Each tool
 runs an untimed offline warm-up before its rounds. Timed invocations use
-`--offline` with the Gradle build cache and Kiln shared action cache disabled.
+`--offline` with the Gradle build cache and Tandoor shared action cache disabled.
 Gradle's configuration cache, local incremental outputs and warm workers
-remain enabled. By default Kiln runs first. Add `--gradle-first` to reverse the order.
-The runner stops its own Kiln server and leaves existing Gradle daemons alone.
+remain enabled. By default Tandoor runs first. Add `--gradle-first` to reverse the order.
+The runner stops its own Tandoor server and leaves existing Gradle daemons alone.
 It records the one-minute system load at the start of each timed command.
 The [manual macOS job](../.github/workflows/engine-kmp-profile.yml) saves
 the raw measurements as an artifact.
@@ -48,10 +48,10 @@ the raw measurements as an artifact.
 ## Work and checks
 
 Each invocation produces a JVM JAR, Android AAR and iOS Simulator arm64
-KLIB. Kiln's `--klib` suppresses linking even though a framework is
+KLIB. Tandoor's `--klib` suppresses linking even though a framework is
 declared. Gradle runs `:core:jvmJar`, `:core:bundleAndroidMainAar` and
 `:core:compileKotlinIosSimulatorArm64`. The harness rejects a framework
-in Kiln's target directory.
+in Tandoor's target directory.
 
 Each round builds unchanged sources, changes `EVENT_TIME_ZONE` in
 `EventTimeZone.kt` from Berlin to a new city, then restores Berlin and
@@ -75,21 +75,21 @@ The two runs used the same release binary built from `05a7fb6` on a 12-core Appl
 24 GiB of memory, macOS 26.1 and JDK 21.0.6. Setup was offline. Each row
 below gives median wall time in milliseconds. The last two rows pool the
 individual samples from both runs. The links include all 60 timings, the
-commands, load readings, output hashes and Kiln binary digest.
+commands, load readings, output hashes and Tandoor binary digest.
 
 | Run order | Tool | Unchanged | Edit | Undo |
 |---|---|---:|---:|---:|
-| [Kiln first](benchmarks/kotlinconf-core/kiln-first.json) | Kiln | 58 | 470 | 385 |
-| Kiln first | Gradle | 546 | 765 | 801 |
-| [Gradle first](benchmarks/kotlinconf-core/gradle-first.json) | Kiln | 57 | 472 | 521 |
+| [Tandoor first](benchmarks/kotlinconf-core/tandoor-first.json) | Tandoor | 58 | 470 | 385 |
+| Tandoor first | Gradle | 546 | 765 | 801 |
+| [Gradle first](benchmarks/kotlinconf-core/gradle-first.json) | Tandoor | 57 | 472 | 521 |
 | Gradle first | Gradle | 537 | 735 | 749 |
-| Both orders, 10 samples per cell | Kiln | 57 | 471 | 468 |
+| Both orders, 10 samples per cell | Tandoor | 57 | 471 | 468 |
 | Both orders, 10 samples per cell | Gradle | 540 | 746 | 760 |
 
-The median edit took 275 ms less with Kiln. All three products reflected
+The median edit took 275 ms less with Tandoor. All three products reflected
 each edit and returned to their original payload hashes on undo. Other
 work was running on this Mac. The one-minute load ranged from 5.87 to
-6.20, and the Kiln undo median varied by 136 ms across runs. Treat these
+6.20, and the Tandoor undo median varied by 136 ms across runs. Treat these
 as observations for this library on this machine. Whole-app and cold
 builds need separate measurements.
 
@@ -98,7 +98,7 @@ builds need separate measurements.
 The [four-way runner](tests/kotlinconf_jvm.py) uses the four real Kotlin
 sources in `:core` from the same pinned KotlinConf commit. It builds only
 the JVM library. See the [Android comparison](#compare-the-application-with-gradle)
-for the separate full APK results with Kiln and Gradle.
+for the separate full APK results with Tandoor and Gradle.
 
 On 26 December 2026 the four tools produced **identical bytes for all 78
 class files** on the baseline and after every build, including generated
@@ -109,13 +109,13 @@ across eight rounds on the same M4 Pro with JBR 21.0.6.
 
 | Tool | Unchanged | Time zone edit | Undo | Edit range |
 |---|---:|---:|---:|---:|
-| Kiln | 10 | 406 | 379 | 366–796 |
+| Tandoor | 10 | 406 | 379 | 366–796 |
 | Bazel 9.4.0 | 83 | 537 | 481 | 446–667 |
 | Buck2 2026-12-25 | 126 | 638 | 543 | 519–734 |
 | Gradle 9.9.1 | 601 | 777 | 743 | 692–910 |
 
 The tools rotated through all four starting positions twice. Each round
-used a new time zone. Kiln had the lowest median in each column of timings.
+used a new time zone. Tandoor had the lowest median in each column of timings.
 The edit ranges overlap and one-minute machine load ranged from 7.14 to
 8.44 on 12 cores. The Android app below has a different result for Kotlin
 edits. Neither comparison measures a cold build or memory usage.
@@ -130,16 +130,16 @@ Gradle cache. The adapter verifies each transport JAR against its
 
 ```sh
 python3 -u engine/tests/kotlinconf_jvm.py /tmp/kotlinconf-app \
-  --kiln engine/target/release/kiln --rounds 8 --out /tmp/kotlinconf-jvm.json
+  --tandoor engine/target/release/tandoor --rounds 8 --out /tmp/kotlinconf-jvm.json
 ```
 
 Each tool gets its own temporary project. Gradle runs the original KMP
-build with configuration reuse. Kiln uses the core XDL with Gradle's
+build with configuration reuse. Tandoor uses the core XDL with Gradle's
 module name. Both run offline with shared build caches disabled. Each
 [custom Bazel](tests/kotlinconf_fourway/bazel.bzl) and
 [Buck2 rule](tests/kotlinconf_fourway/buck/rules.bzl) invokes a persistent
 Kotlin 2.5.0 compiler worker with the serialization plugin. Both consume
-the [same verified JARs](tests/kotlinconf_fourway/inputs.py) from Kiln's
+the [same verified JARs](tests/kotlinconf_fourway/inputs.py) from Tandoor's
 lock. These minimal rules cover one JVM target. They omit Android
 packaging, full KMP configuration and dependency resolution. Bazel may
 fetch its distribution and module metadata during setup.
@@ -152,7 +152,7 @@ public signatures at baseline and compares the digest of the sorted class
 names and class bytes after each command. ZIP timestamps, manifests and
 Kotlin module metadata outside class files are excluded.
 
-## Build the application with Kiln
+## Build the application with Tandoor
 
 The [migration script](tests/kotlinconf_migrate.py) takes the same pinned
 Git revision and writes a new project outside the clone. It uses handwritten
@@ -166,20 +166,20 @@ new destination with an existing parent directory.
 
 ```sh
 export PATH="$PWD/engine/target/release:$PATH"
-python3 -u engine/tests/kotlinconf_migrate.py /tmp/kotlinconf-app /tmp/kotlinconf-kiln
+python3 -u engine/tests/kotlinconf_migrate.py /tmp/kotlinconf-app /tmp/kotlinconf-tandoor
 (
   set -e
-  cd /tmp/kotlinconf-kiln
-  kiln lock
-  kiln build :app:androidApp --locked
-  kiln build :app:desktopApp --locked
-  kiln test :app:shared --target jvm --locked
-  kiln build :app:shared --target iosSimulatorArm64 --klib --locked
-  kiln build :app:shared --target iosSimulatorArm64 --framework --variant debug --locked
+  cd /tmp/kotlinconf-tandoor
+  tandoor lock
+  tandoor build :app:androidApp --locked
+  tandoor build :app:desktopApp --locked
+  tandoor test :app:shared --target jvm --locked
+  tandoor build :app:shared --target iosSimulatorArm64 --klib --locked
+  tandoor build :app:shared --target iosSimulatorArm64 --framework --variant debug --locked
 )
 ```
 
-Kiln generates the Compose accessors and processed resources from source.
+Tandoor generates the Compose accessors and processed resources from source.
 The [AboutLibraries model](tests/kotlinconf_about.py) checks the pinned
 build inputs before deriving the Android resource. The plugin looks for
 the variant prefix `androidMain`, while the classpath names start with
@@ -192,11 +192,11 @@ stops on unreviewed configuration or a need for dependency collection.
 
 Use a separate clean reference clone at the pinned revision. These Gradle
 tasks write build outputs there. Each comparison creates its own temporary
-Kiln project. The [manual macOS job](../.github/workflows/engine-kmp-profile.yml)
+Tandoor project. The [manual macOS job](../.github/workflows/engine-kmp-profile.yml)
 also runs the standalone migration and saves JSON reports.
 
 ```sh
-export KILN="$PWD/engine/target/release/kiln"
+export TANDOOR="$PWD/engine/target/release/tandoor"
 ref=/tmp/kotlinconf-app
 git -C "$ref" checkout --detach 2e543d696f2916d1de652fd6df1772d370f7c65d
 (
@@ -216,13 +216,13 @@ The [APK timing runner](tests/kotlinconf_profile.py) uses the dependencies
 cached by those comparisons. Each round alternates which tool goes first.
 It times unchanged builds, a shared Kotlin edit, a shared asset edit and
 each undo offline. It checks the string in DEX and the asset inside the APK
-after each build. Kiln must restore its original signed APK checksum.
+after each build. Tandoor must restore its original signed APK checksum.
 The [40 local measurements](benchmarks/kotlinconf/android-profile.json)
 used the release binary built for the resource migration, JBR 21, two
-Kiln threads and a two-worker Gradle limit. The following medians are
+Tandoor threads and a two-worker Gradle limit. The following medians are
 milliseconds across four alternating rounds on 26 December 2026.
 
-| Warm Android debug APK | Kiln | Gradle |
+| Warm Android debug APK | Tandoor | Gradle |
 |---|---:|---:|
 | Unchanged | 51 | 749 |
 | Shared Kotlin edit | 3,626 | 2,691 |
@@ -232,7 +232,7 @@ milliseconds across four alternating rounds on 26 December 2026.
 
 This Mac had background activity, with one-minute load from 6.10 to
 6.96 on 12 cores. Each cell has four observations. These numbers describe
-this particular machine and workload. A separate Kiln trace of a second
+this particular machine and workload. A separate Tandoor trace of a second
 shared string edit spent 3.095 seconds compiling the shared module,
 0.146 seconds on D8 and 0.076 seconds packaging. The Kotlin compiler
 currently processes the entire KMP module after a source change.
@@ -240,7 +240,7 @@ currently processes the entire KMP module after a source change.
 ### Server memory and undo
 
 The [offline profile](tests/kotlinconf_memory.py) builds the five-module
-migration with two Kiln threads, a warm dependency store and no action
+migration with two Tandoor threads, a warm dependency store and no action
 cache. Each run starts a new server with empty project outputs. It checks
 the signed APK and the DEX string after every edit, undoes each change
 and reproduces the final edit from scratch on a second server. The
@@ -303,17 +303,17 @@ for both workers. Use `--threads N` to change the two-thread budget for both
 binaries together.
 
 ```sh
-python3 -u engine/tests/kotlinconf_edits.py "$ref" "$before/bin/kiln" "$after/bin/kiln" \
+python3 -u engine/tests/kotlinconf_edits.py "$ref" "$before/bin/tandoor" "$after/bin/tandoor" \
   --rounds 8 --out /tmp/edits.json
 ```
 
 **Historical experiment.** The measured update enabled two Kotlin backend
-threads. Kiln removed that override after [a separate Compose test](KMP.md#jvm-and-android-edits)
+threads. Tandoor removed that override after [a separate Compose test](KMP.md#jvm-and-android-edits)
 found missing methods in successful compilations. These timings apply only
 to the binaries measured here.
 
 The [paired Android results](benchmarks/kotlinconf/android-shared-edits.json)
-compare `21b4348` with `e896e8f` on an M4 Pro with JBR 21.0.6, two Kiln
+compare `21b4348` with `e896e8f` on an M4 Pro with JBR 21.0.6, two Tandoor
 threads and the default worker heap. These are eight new edits per binary
 on 26 December 2026. The first build and final clean check are excluded.
 
@@ -338,7 +338,7 @@ clean build matched all three as well.
 
 ### Reusing shared files across edits
 
-Kiln now records the common roots during source discovery. On the migrated
+Tandoor now records the common roots during source discovery. On the migrated
 `:app:shared` module, collecting 118 source paths and building the common
 source argument took 503–646 µs per pass, down from 724–1,043 µs.
 This isolated Rust measurement ran four batches of 100 passes in
@@ -355,7 +355,7 @@ the history in isolation. The compiler JVM dominates server memory.
 
 The [paired app run](benchmarks/kotlinconf/android-shared-reuse.json)
 compared `6e6b86e` with `0f83886` on the same M4 Pro with JBR 21.0.6,
-two Kiln threads and the default heap. Both binaries used the now-removed
+two Tandoor threads and the default heap. Both binaries used the now-removed
 two-thread Kotlin backend. These timings predate the correctness fix. Each row summarizes eight fresh edits
 per binary, excluding initial and clean builds.
 
@@ -393,7 +393,7 @@ shared libraries. The core timings above used an earlier binary.
 - [Desktop](benchmarks/kotlinconf/desktop.json) matched JAR entry names,
   public signatures, application bytecode and resources. Eight generated
   resource classes differed internally. A title edit matched a clean
-  build. Undo restored the original Kiln JAR.
+  build. Undo restored the original Tandoor JAR.
 - [Android](benchmarks/kotlinconf/android.json) matched all 2,278 KotlinConf
   class names, decoded manifest and resource table, and 838 non-DEX
   entries including compression, 272 Compose assets and eight native
@@ -402,9 +402,9 @@ shared libraries. The core timings above used an earlier binary.
   packaging and matched a clean signed APK. Undo restored its original hash.
 
 Gradle produced 29,090 classes in 17 DEX files and a 51,486,724-byte APK.
-Kiln produced 29,205 in 186 files and a 53,857,520-byte APK. The inventory
+Tandoor produced 29,205 in 186 files and a 53,857,520-byte APK. The inventory
 differences were D8-generated helpers, seven unique to Gradle and 122 to
-Kiln.
+Tandoor.
 
 ### Fresh edits in a mixed Compose file
 
@@ -430,7 +430,7 @@ and snapshot hashes across the four sessions. The final title edit also
 matched a separate empty-output build with the original binary.
 
 The runs alternated order across two pairs on a shared M4 Pro with JBR 21,
-one Kiln thread, two JVM processors, a 2560 MiB heap and the action cache
+one Tandoor thread, two JVM processors, a 2560 MiB heap and the action cache
 disabled. Disk pressure interrupted an additional session after its clean
 build. The raw data retains that result outside the pairs. Host load
 varied, especially during the baseline sessions. The 85.7% reduction is
@@ -447,7 +447,7 @@ verification and checks the resumed activity and Compose controls.
 Each fresh install displayed the privacy notice and reached notification
 setup after **Reject**. The driver removes each installation and refuses
 to replace existing app data. Use a disposable English API 36 AVD named
-`kiln`. With the reference APK built as above, export the verified APK to a new file first.
+`tandoor`. With the reference APK built as above, export the verified APK to a new file first.
 
 ```sh
 python3 -u engine/tests/kotlinconf_android.py "$ref" --export-apk /tmp/kotlinconf-debug.apk
@@ -470,8 +470,8 @@ builder in another new directory, use the explicit override and relock.
 ```sh
 python3 -u engine/tests/kotlinconf_migrate.py "$ref" /tmp/kotlinconf-builder --android-builder 9.5.3
 (
-  cd /tmp/kotlinconf-builder && kiln lock :app:androidApp --variant debug &&
-  kiln build :app:androidApp --locked --variant debug --json
+  cd /tmp/kotlinconf-builder && tandoor lock :app:androidApp --variant debug &&
+  tandoor build :app:androidApp --locked --variant debug --json
 )
 ```
 

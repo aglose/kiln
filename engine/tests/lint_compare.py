@@ -1,4 +1,4 @@
-"""Compare Gradle lintDebug with Kiln SDK lint on an app, dynamic feature and libraries."""
+"""Compare Gradle lintDebug with Tandoor SDK lint on an app, dynamic feature and libraries."""
 import argparse
 from collections import Counter
 import json
@@ -25,7 +25,7 @@ buildscript {
     dependencies { classpath "com.android.tools.build:gradle:9.3.2" }
 }
 """)
-    write(root / "kiln.xdl", """\
+    write(root / "tandoor.xdl", """\
 project {
   name "comparison"
   defaultVariant "debug"
@@ -36,7 +36,7 @@ project {
     write(root / "app/build.gradle", """\
 plugins { id "com.android.application" }
 android {
-    namespace "kiln.parity.app"
+    namespace "tandoor.parity.app"
     compileSdk 36
     dynamicFeatures = [":maps"]
     defaultConfig {
@@ -56,10 +56,10 @@ dependencies {
     implementation project(":legacy")
 }
 """)
-    write(root / "app/kiln.xdl", """\
+    write(root / "app/tandoor.xdl", """\
 androidApplication {
-  namespace "kiln.parity.app"
-  applicationId "kiln.parity.app"
+  namespace "tandoor.parity.app"
+  applicationId "tandoor.parity.app"
   dynamicFeatures [:projects.maps]
   targetSdk 36
   versionCode 1
@@ -71,15 +71,15 @@ androidApplication {
     write(root / "shared/build.gradle", """\
 plugins { id "com.android.library" }
 android {
-    namespace "kiln.parity.shared"
+    namespace "tandoor.parity.shared"
     compileSdk 36
     defaultConfig { minSdk 24 }
 }
 """)
     # :shared does not set xmlReport; it must still share :app's combined report.
-    write(root / "shared/kiln.xdl", """\
+    write(root / "shared/tandoor.xdl", """\
 androidLibrary {
-  namespace "kiln.parity.shared"
+  namespace "tandoor.parity.shared"
 }
 """)
     # :legacy has incompatible module-specific lint settings and must be reported separately
@@ -87,7 +87,7 @@ androidLibrary {
     write(root / "legacy/build.gradle", """\
 plugins { id "com.android.library" }
 android {
-    namespace "kiln.parity.legacy"
+    namespace "tandoor.parity.legacy"
     compileSdk 36
     defaultConfig { minSdk 24 }
     lint {
@@ -98,9 +98,9 @@ android {
 }
 dependencies { implementation project(":shared") }
 """)
-    write(root / "legacy/kiln.xdl", """\
+    write(root / "legacy/tandoor.xdl", """\
 androidLibrary {
-  namespace "kiln.parity.legacy"
+  namespace "tandoor.parity.legacy"
   lint { disable ["HardcodedText"], xmlReport true }
   dependencies { implementation [:projects.shared] }
 }
@@ -108,7 +108,7 @@ androidLibrary {
     write(root / "maps/build.gradle", """\
 plugins { id "com.android.dynamic-feature" }
 android {
-    namespace "kiln.parity.maps"
+    namespace "tandoor.parity.maps"
     compileSdk 36
     defaultConfig { minSdk 24 }
 }
@@ -118,22 +118,22 @@ dependencies {
     implementation project(":shared")
 }
 """)
-    write(root / "maps/kiln.xdl", """\
+    write(root / "maps/tandoor.xdl", """\
 dynamicFeature {
-  namespace "kiln.parity.maps"
+  namespace "tandoor.parity.maps"
   dependencies { implementation [:projects.app, :projects.tiles, :projects.shared] }
 }
 """)
     write(root / "tiles/build.gradle", """\
 plugins { id "com.android.library" }
 android {
-    namespace "kiln.parity.tiles"
+    namespace "tandoor.parity.tiles"
     compileSdk 36
     defaultConfig { minSdk 24 }
     lint { xmlReport = true; htmlReport = false }
 }
 """)
-    write(root / "tiles/kiln.xdl", 'androidLibrary { namespace "kiln.parity.tiles" }\n')
+    write(root / "tiles/tandoor.xdl", 'androidLibrary { namespace "tandoor.parity.tiles" }\n')
     write(root / "tiles/src/main/AndroidManifest.xml", "<manifest/>")
     write(root / "maps/src/main/AndroidManifest.xml", """\
 <manifest xmlns:dist="http://schemas.android.com/apk/distribution">
@@ -158,12 +158,12 @@ android {
     android:layout_height="wrap_content"
     android:text="Map tile" />
 """)
-    write(root / "maps/src/main/java/kiln/parity/maps/MapView.java", """\
-package kiln.parity.maps;
+    write(root / "maps/src/main/java/tandoor/parity/maps/MapView.java", """\
+package tandoor.parity.maps;
 public class MapView {
-    void inspect() { kiln.parity.shared.Api.answer(); }
-    int layout() { return kiln.parity.app.R.layout.map_frame; }
-    int tile() { return kiln.parity.tiles.R.layout.map_tile; }
+    void inspect() { tandoor.parity.shared.Api.answer(); }
+    int layout() { return tandoor.parity.app.R.layout.map_frame; }
+    int tile() { return tandoor.parity.tiles.R.layout.map_tile; }
 }
 """)
     write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
@@ -188,24 +188,24 @@ public class MapView {
 package androidx.annotation;
 public @interface CheckResult {}
 """)
-    write(root / "shared/src/main/java/kiln/parity/shared/Api.java", """\
-package kiln.parity.shared;
+    write(root / "shared/src/main/java/tandoor/parity/shared/Api.java", """\
+package tandoor.parity.shared;
 public class Api {
     @androidx.annotation.CheckResult public static int answer() { return 42; }
     public static void inspect() { answer(); }
 }
 """)
-    write(root / "app/src/main/java/kiln/parity/app/Caller.java", """\
-package kiln.parity.app;
+    write(root / "app/src/main/java/tandoor/parity/app/Caller.java", """\
+package tandoor.parity.app;
 public class Caller {
-    void inspect() { kiln.parity.shared.Api.answer(); }
-    int layout() { return kiln.parity.shared.R.layout.consumed; }
+    void inspect() { tandoor.parity.shared.Api.answer(); }
+    int layout() { return tandoor.parity.shared.R.layout.consumed; }
 }
 """)
-    write(root / "legacy/src/main/java/kiln/parity/legacy/LegacyCaller.java", """\
-package kiln.parity.legacy;
+    write(root / "legacy/src/main/java/tandoor/parity/legacy/LegacyCaller.java", """\
+package tandoor.parity.legacy;
 public class LegacyCaller {
-    void inspect() { kiln.parity.shared.Api.answer(); }
+    void inspect() { tandoor.parity.shared.Api.answer(); }
 }
 """)
     write(root / "legacy/src/main/res/layout/legacy_icon.xml", """\
@@ -233,16 +233,16 @@ def findings(root, module, report, *, gradle=False):
     return result
 
 
-def compare(gradle, kiln, required, *, label="combined"):
-    for finding in sorted((gradle & kiln).elements()):
+def compare(gradle, tandoor, required, *, label="combined"):
+    for finding in sorted((gradle & tandoor).elements()):
         print(f"Both ({label}): {finding}")
     used = ("res/layout/consumed.xml:", "res/layout/map_frame.xml:", "res/layout/map_tile.xml:",
             "app/src/main/res/values/strings.xml:")
-    differences = [f"Used resource marked unused ({label}): {key}" for key in gradle | kiln
+    differences = [f"Used resource marked unused ({label}): {key}" for key in gradle | tandoor
                    if "[UnusedResources]" in key and any(path in key for path in used)]
     for category, delta in [(f"Missing Gradle control ({label})", required - gradle),
-                            (f"Only Gradle ({label})", gradle - kiln),
-                            (f"Only Kiln ({label})", kiln - gradle)]:
+                            (f"Only Gradle ({label})", gradle - tandoor),
+                            (f"Only Tandoor ({label})", tandoor - gradle)]:
         differences.extend(f"{category}: {item}" for item in sorted(delta.elements()))
     if differences:
         raise AssertionError("\n".join(differences))
@@ -259,20 +259,20 @@ def check(gradle, offline):
         app_ref = findings(root, "app", root / "app/build/reports/lint-results-debug.xml", gradle=True)
         # Gradle's :app:lintDebug also includes :legacy's findings; compare :legacy separately.
         combined_ref = Counter({k: v for k, v in app_ref.items() if not k.startswith("legacy/")})
-        # AGP 9.3.2 omits the feature-only library from :app's report. Kiln
+        # AGP 9.3.2 omits the feature-only library from :app's report. Tandoor
         # checks it with checkDependencies, so get its Gradle findings directly.
         tiles_ref = findings(root, "tiles", root / "tiles/build/reports/lint-results-debug.xml", gradle=True)
         combined_ref |= tiles_ref
         legacy_ref = findings(root, "legacy", root / "legacy/build/reports/lint-results-debug.xml", gradle=True)
-        process = subprocess.run(["kiln", "lint", "--once", "--json", *flags], cwd=root,
+        process = subprocess.run(["tandoor", "lint", "--once", "--json", *flags], cwd=root,
                                  stdout=subprocess.PIPE, text=True, timeout=300)
         if process.returncode:
-            raise AssertionError(f"Kiln lint failed ({process.returncode}): {process.stdout}")
+            raise AssertionError(f"Tandoor lint failed ({process.returncode}): {process.stdout}")
         data = json.loads(process.stdout)
         reports = {r["module"]: r for r in data["reports"]}
         if not data["ok"] or set(reports) != {":app", ":legacy"}:
             raise AssertionError(f"Expected combined :app and separate :legacy reports: {data}")
-        model = ET.parse(root / ".kiln/debug/app/lint/project.xml")
+        model = ET.parse(root / ".tandoor/debug/app/lint/project.xml")
         if Counter(m.get("name") for m in model.findall("module")) != Counter([":app", ":shared", ":maps", ":tiles"]):
             raise AssertionError("Expected the app, feature and their compatible libraries exactly once")
         for module, deps in {":app": {":shared", ":maps"}, ":maps": {":shared", ":tiles"}}.items():
@@ -282,25 +282,25 @@ def check(gradle, offline):
         [legacy_xml] = reports[":legacy"]["files"]
         # Independent controls catch a skipped module or a detector disabled in both tools.
         combined_required = Counter([
-            "app/src/main/java/kiln/parity/app/Caller.java:3 Warning [CheckResult]",
-            "shared/src/main/java/kiln/parity/shared/Api.java:4 Warning [CheckResult]",
+            "app/src/main/java/tandoor/parity/app/Caller.java:3 Warning [CheckResult]",
+            "shared/src/main/java/tandoor/parity/shared/Api.java:4 Warning [CheckResult]",
             "app/src/main/res/layout/app_title.xml:4 Warning [HardcodedText]",
             "shared/src/main/res/layout/shared_title.xml:4 Warning [HardcodedText]",
             "app/src/main/res/layout/app_title.xml:1 Warning [UnusedResources]",
             "shared/src/main/res/layout/shared_title.xml:1 Warning [UnusedResources]",
-            "maps/src/main/java/kiln/parity/maps/MapView.java:3 Warning [CheckResult]",
+            "maps/src/main/java/tandoor/parity/maps/MapView.java:3 Warning [CheckResult]",
             "maps/src/main/res/layout/maps_title.xml:4 Warning [HardcodedText]",
             "maps/src/main/res/layout/maps_title.xml:1 Warning [UnusedResources]",
             "tiles/src/main/res/layout/map_tile.xml:4 Warning [HardcodedText]",
         ])
         legacy_required = Counter([
-            "legacy/src/main/java/kiln/parity/legacy/LegacyCaller.java:3 Warning [CheckResult]",
+            "legacy/src/main/java/tandoor/parity/legacy/LegacyCaller.java:3 Warning [CheckResult]",
             "legacy/src/main/res/layout/legacy_icon.xml:1 Warning [ContentDescription]",
         ])
         compare(combined_ref, findings(root, "app", Path(app_xml)), combined_required, label="combined app and feature")
-        legacy_kiln = findings(root, "legacy", Path(legacy_xml))
-        assert not any("[HardcodedText]" in k for k in legacy_kiln), legacy_kiln
-        compare(legacy_ref, legacy_kiln, legacy_required, label="separate :legacy")
+        legacy_tandoor = findings(root, "legacy", Path(legacy_xml))
+        assert not any("[HardcodedText]" in k for k in legacy_tandoor), legacy_tandoor
+        compare(legacy_ref, legacy_tandoor, legacy_required, label="separate :legacy")
 
 
 if __name__ == "__main__":

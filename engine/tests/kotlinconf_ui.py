@@ -93,25 +93,25 @@ class Check {
 
 
 def prepare(source, tmp):
-    gradle, kiln = tmp / "gradle", tmp / "kiln"
+    gradle, tandoor = tmp / "gradle", tmp / "tandoor"
     gradle.mkdir()
     archive = tmp / "project.zip"
     subprocess.run(["git", "-C", source, "archive", "--format=zip", "-o", archive, REVISION], check=True)
     with ZipFile(archive) as z:
         z.extractall(gradle)
     (gradle / "gradlew").chmod(0o755)
-    shutil.copytree(gradle / MODULE / "src", kiln / MODULE / "src")
-    (kiln / "gradle").mkdir()
-    shutil.copyfile(gradle / "gradle/libs.versions.toml", kiln / "gradle/libs.versions.toml")
-    (kiln / "kiln.xdl").write_text(ROOT_XDL.replace("kotlinconf-core", "kotlinconf-ui"))
-    (kiln / MODULE / "kiln.xdl").write_text(UI_XDL)
+    shutil.copytree(gradle / MODULE / "src", tandoor / MODULE / "src")
+    (tandoor / "gradle").mkdir()
+    shutil.copyfile(gradle / "gradle/libs.versions.toml", tandoor / "gradle/libs.versions.toml")
+    (tandoor / "tandoor.xdl").write_text(ROOT_XDL.replace("kotlinconf-core", "kotlinconf-ui"))
+    (tandoor / MODULE / "tandoor.xdl").write_text(UI_XDL)
     (tmp / "Check.java").write_text(COLLECTORS)
-    return gradle, kiln
+    return gradle, tandoor
 
 
 def runtime(env):
     # Both runtimes come from the pinned Gradle build. Check the exact files before
-    # launching the same JVM probe against Gradle's and Kiln's JARs.
+    # launching the same JVM probe against Gradle's and Tandoor's JARs.
     modules = Path(env.get("GRADLE_USER_HOME", Path.home() / ".gradle")) / "caches/modules-2/files-2.1"
     jars = []
     for path, sha256 in [
@@ -138,8 +138,8 @@ def compare_files(label, left, right):
 
 
 def inspect(root, env):
-    if root.name == "kiln":
-        out = root / ".kiln"
+    if root.name == "tandoor":
+        out = root / ".tandoor"
         jar = out / "debug/app/ui-components@jvm/ui-components.jar"
         aar = out / "debug/app/ui-components/ui-components-debug.aar"
         klib = out / "iosSimulatorArm64/app/ui-components/ui-components.klib"
@@ -155,7 +155,7 @@ def inspect(root, env):
         raise ValueError(f"{jar} expected 118 resource files including {GERMAN}, found {len(resources)}")
     prefix = "assets/" + PREFIX
     compare_files(f"{aar} assets", resources, {n[len(prefix):]: b for n, b in android.items() if n.startswith(prefix)})
-    if root.name == "kiln":
+    if root.name == "tandoor":
         native_resources = klib.parent / "compose-resources" / PREFIX
         compare_files("native staged resources", resources, contents(native_resources))
 
@@ -167,7 +167,7 @@ def inspect(root, env):
     if len(items.splitlines()) != 176:
         raise ValueError(f"{jar} expected 176 collector entries")
     result = {"collector_sha256": sha(items), "resource_sha256": digest(resources)}
-    if root.name == "kiln":
+    if root.name == "tandoor":
         result["archive_sha256"] = {p.suffix[1:]: sha(p.read_bytes()) for p in (jar, aar, klib)}
     classes_jar = root.parent / f"{root.name}-classes.jar"
     classes_jar.write_bytes(android["classes.jar"])
@@ -186,7 +186,7 @@ def inspect(root, env):
             "inventory_sha256": sha("\n".join(names).encode()),
             "public_api_sha256": sha(api),
         }
-    home = Path(env.get("KILN_KONAN_HOME", Path.home() / ".konan/kotlin-native-prebuilt-macos-aarch64-2.5.0"))
+    home = Path(env.get("TANDOOR_KONAN_HOME", Path.home() / ".konan/kotlin-native-prebuilt-macos-aarch64-2.5.0"))
     native = contents(klib)
     manifest = native["default/manifest"].splitlines()
     if b"native_targets=ios_simulator_arm64" not in manifest or b"compiler_version=2.5.0" not in manifest:
@@ -196,21 +196,21 @@ def inspect(root, env):
     return result, resources
 
 
-def compare(gradle, kiln):
-    left, right = gradle[0], kiln[0]
-    compare_files("Gradle and Kiln resources", gradle[1], kiln[1])
+def compare(gradle, tandoor):
+    left, right = gradle[0], tandoor[0]
+    compare_files("Gradle and Tandoor resources", gradle[1], tandoor[1])
     for key in ("collector_sha256", "native_abi_sha256"):
         if left[key] != right[key]:
-            raise ValueError(f"Gradle and Kiln differ in {key}")
+            raise ValueError(f"Gradle and Tandoor differ in {key}")
     for platform in ("jvm", "android"):
         for key in ("inventory_sha256", "public_api_sha256", "source_class_sha256"):
             if left[platform][key] != right[platform][key]:
-                raise ValueError(f"Gradle and Kiln differ in {platform} {key}")
+                raise ValueError(f"Gradle and Tandoor differ in {platform} {key}")
 
 
-def check(gradle, kiln, binary, env, offline):
+def check(gradle, tandoor, binary, env, offline):
     setup = ["--offline"] if offline else []
-    run(kiln, [binary, "lock", *setup], env)
+    run(tandoor, [binary, "lock", *setup], env)
     command = [binary, "build", ":app:ui-components", *TARGETS, "--locked"]
     results = {}
     original = (gradle / SOURCE).read_bytes()
@@ -221,14 +221,14 @@ def check(gradle, kiln, binary, env, offline):
         for phase, data in [("baseline", original), ("edit", edited), ("undo", original)]:
             flags = setup if phase == "baseline" else ["--offline"]
             pair = []
-            for root, args in ((gradle, GRADLE), (kiln, command)):
+            for root, args in ((gradle, GRADLE), (tandoor, command)):
                 print(f"{phase} {root.name}", flush=True)
                 if phase != "baseline":
                     (root / SOURCE).write_bytes(data)
                 run(root, [*args, *flags], env)
                 pair.append(inspect(root, env))
             compare(*pair)
-            results[phase] = {"gradle": pair[0][0], "kiln": pair[1][0]}
+            results[phase] = {"gradle": pair[0][0], "tandoor": pair[1][0]}
             if phase == "baseline":
                 resources = pair[0][1]
             elif phase == "edit":
@@ -236,44 +236,44 @@ def check(gradle, kiln, binary, env, offline):
                     raise ValueError("German edit did not reach the packaged files")
                 compare_files("Unedited resources", {**resources, GERMAN: pair[0][1][GERMAN]}, pair[0][1])
                 for key in ("collector_sha256", "native_sha256"):
-                    if results[phase]["kiln"][key] == results["baseline"]["kiln"][key]:
+                    if results[phase]["tandoor"][key] == results["baseline"]["tandoor"][key]:
                         raise ValueError(f"Stale {key} after the edit")
-                run(kiln, [binary, "stop"], env)
-                shutil.rmtree(kiln / ".kiln")
-                run(kiln, [*command, "--offline"], env)
-                compare_files("Incremental and clean Kiln builds", pair[1][0], inspect(kiln, env)[0])
+                run(tandoor, [binary, "stop"], env)
+                shutil.rmtree(tandoor / ".tandoor")
+                run(tandoor, [*command, "--offline"], env)
+                compare_files("Incremental and clean Tandoor builds", pair[1][0], inspect(tandoor, env)[0])
             else:
-                compare_files("Kiln baseline and undo", results["baseline"]["kiln"], results[phase]["kiln"])
+                compare_files("Tandoor baseline and undo", results["baseline"]["tandoor"], results[phase]["tandoor"])
     finally:
-        run(kiln, [binary, "stop"], env)
+        run(tandoor, [binary, "stop"], env)
     return results
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="clone of JetBrains/kotlinconf-app")
-    parser.add_argument("--kiln", type=Path, default=os.getenv("KILN") or
-                        Path(__file__).resolve().parents[1] / "target/release/kiln")
+    parser.add_argument("--tandoor", type=Path, default=os.getenv("TANDOOR") or
+                        Path(__file__).resolve().parents[1] / "target/release/tandoor")
     parser.add_argument("--offline", action="store_true", help="require cached dependencies at setup too")
     parser.add_argument("--out", type=Path, help="write product digests as JSON")
     args = parser.parse_args()
-    env = dict(os.environ, KILN_CACHE="off")
-    env.setdefault("KILN_THREADS", "2")
-    for key in ("CI", "KILN_OUT", "KILN_REMOTE_CACHE_URL"):
+    env = dict(os.environ, TANDOOR_CACHE="off")
+    env.setdefault("TANDOOR_THREADS", "2")
+    for key in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
         env.pop(key, None)
     if not env.get("JAVA_HOME") or not env.get("ANDROID_HOME"):
         parser.error("set JAVA_HOME to JDK 21 and ANDROID_HOME to an SDK with platform 37.2")
     env["PATH"] = os.pathsep.join([str(Path(env["JAVA_HOME"]) / "bin"), env["PATH"]])
-    binary = str(args.kiln.resolve())
+    binary = str(args.tandoor.resolve())
     binary_hash = sha(Path(binary).read_bytes())
-    with TemporaryDirectory(prefix="kiln-kotlinconf-ui-") as work:
+    with TemporaryDirectory(prefix="tandoor-kotlinconf-ui-") as work:
         roots = prepare(args.source.resolve(), Path(work).resolve())
         result = check(*roots, binary, env, args.offline)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         if sha(Path(binary).read_bytes()) != binary_hash:
-            raise ValueError("The Kiln binary changed during the comparison")
-        report = {"revision": REVISION, "kiln_sha256": binary_hash, "phases": result}
+            raise ValueError("The Tandoor binary changed during the comparison")
+        report = {"revision": REVISION, "tandoor_sha256": binary_hash, "phases": result}
         args.out.write_text(json.dumps(report, indent=2) + "\n")
     print("KotlinConf UI resources, collectors, JVM/Android APIs and iOS simulator ABI passed edit, clean and undo checks.")
 

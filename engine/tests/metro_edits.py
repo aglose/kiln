@@ -11,7 +11,7 @@ import tempfile
 import time
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
 def write(path, text):
@@ -20,28 +20,28 @@ def write(path, text):
 
 
 def project(root, count):
-    write(root / "kiln.xdl", """project {
+    write(root / "tandoor.xdl", """project {
   name "metro"
   defaultVariant "debug"
   tools { kotlin "2.4.21", androidBuildTools "36.0.0" }
   defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
 }
 """)
-    write(root / "core/kiln.xdl", """androidLibrary {
+    write(root / "core/tandoor.xdl", """androidLibrary {
   namespace "demo.core"
   metro { version "1.6.0" }
 }
 """)
     features = [f"feature{n}" for n in range(4)]
     for name in features:
-        write(root / name / "kiln.xdl", f"""androidLibrary {{
+        write(root / name / "tandoor.xdl", f"""androidLibrary {{
   namespace "demo.{name}"
   metro {{ version "1.6.0" }}
   dependencies {{ implementation [:projects.core] }}
 }}
 """)
     deps = ", ".join(f":projects.{name}" for name in features)
-    write(root / "app/kiln.xdl", f"""androidApplication {{
+    write(root / "app/tandoor.xdl", f"""androidApplication {{
   namespace "demo.app"
   applicationId "demo.app"
   versionCode 1
@@ -96,7 +96,7 @@ import dev.zacsweers.metro.Inject
 
 def build(root, label, *flags, check_restore=False):
     start = time.monotonic()
-    proc = subprocess.run(["kiln", "build", "--json", *flags], cwd=root,
+    proc = subprocess.run(["tandoor", "build", "--json", *flags], cwd=root,
                           stdout=subprocess.PIPE, text=True)
     elapsed = time.monotonic() - start
     if proc.returncode:
@@ -110,7 +110,7 @@ def build(root, label, *flags, check_restore=False):
         assert restored == (label in ("app undo", "app redo")), (label, steps)
     detail = " ".join(f"{k} {t:.3f}" for k, t in compiled.items())
     print(f"{label:20} {elapsed:.3f}s  {detail}" + ("  restored" if restored else ""), flush=True)
-    out = root / ".kiln/debug"
+    out = root / ".tandoor/debug"
     files = [p for d in out.glob("*/kotlin") for p in d.rglob("*") if p.is_file()]
     versions = json.loads((out / "state.json").read_text())["outs"]
     for name, version in versions.items():
@@ -157,7 +157,7 @@ def run(root, args):
         edit(root, graph, *inputs)
         if args.check_steps and label == "app redo":
             # A restore must remove obsolete files and recover missing state.
-            at = root / ".kiln/debug/app"
+            at = root / ".tandoor/debug/app"
             (at / "names").unlink()
             shutil.rmtree(at / "ic")
             write(at / "kotlin/demo/app/Stale.class", "damaged")
@@ -178,7 +178,7 @@ def run(root, args):
         print(f"{label} median {statistics.median(samples):.3f}s", flush=True)
     for label, inputs, outputs in expected:
         edit(root, graph, *inputs)
-        shutil.rmtree(root / ".kiln/debug")
+        shutil.rmtree(root / ".tandoor/debug")
         _, modules, clean = build(root, "clean " + label, *flags, check_restore=True)
         assert len(modules) == 6
         assert outputs == clean, (label, [p for p in outputs.keys() | clean.keys() if outputs.get(p) != clean.get(p)][:10])
@@ -191,9 +191,9 @@ if __name__ == "__main__":
     parser.add_argument("--check-steps", action="store_true", help="check undo, redo and cache misses")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        os.environ["KILN_OUT"] = str(root / ".kiln")
+        os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
         os.environ.pop("CI", None)  # Exercise the warm server, including in CI.
         try:
             run(root, parser.parse_args())
         finally:
-            subprocess.run(["kiln", "stop"], cwd=root, check=True)
+            subprocess.run(["tandoor", "stop"], cwd=root, check=True)

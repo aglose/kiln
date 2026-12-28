@@ -11,12 +11,12 @@ from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 # A clean build to compare with must not come from the action cache.
-os.environ.setdefault("KILN_CACHE", "off")
+os.environ.setdefault("TANDOOR_CACHE", "off")
 
 
-def kiln(root, *args, env=None, ok=True):
+def tandoor(root, *args, env=None, ok=True):
     result = subprocess.run(
-        ["kiln", *args, "--json"],
+        ["tandoor", *args, "--json"],
         cwd=root,
         text=True,
         stdout=subprocess.PIPE,
@@ -80,13 +80,13 @@ def check(sdk):
         shutil.copytree(
             Path(__file__).resolve().parents[1] / "example",
             root,
-            ignore=shutil.ignore_patterns(".kiln"),
+            ignore=shutil.ignore_patterns(".tandoor"),
         )
         app = root / "app"
         cpp_dir = app / "src/main/cpp"
-        cpp, hdr = write_native_sources(cpp_dir, "KILN_CPP_ALPHA_01", "KILN_HDR_ALPHA_01")
+        cpp, hdr = write_native_sources(cpp_dir, "TANDOOR_CPP_ALPHA_01", "TANDOOR_HDR_ALPHA_01")
 
-        xdl = app / "kiln.xdl"
+        xdl = app / "tandoor.xdl"
         original_xdl = xdl.read_text(encoding="utf-8")
         xdl.write_text(
             original_xdl.rstrip()[:-1]
@@ -103,15 +103,15 @@ def check(sdk):
         )
 
         # 1. Cold build.
-        cold = kiln(root, "build", "--once", "--locked", env=env)
+        cold = tandoor(root, "build", "--once", "--locked", env=env)
         apk = root / cold["apk"]
         assert any(s["step"] == ":app native" for s in cold["steps"]), cold["steps"]
         lib = so_bytes(apk)
-        assert b"KILN_CPP_ALPHA_01" in lib and b"KILN_HDR_ALPHA_01" in lib
+        assert b"TANDOOR_CPP_ALPHA_01" in lib and b"TANDOOR_HDR_ALPHA_01" in lib
         baseline_sha = sha256(apk)
 
         # Unchanged warm build does zero work.
-        warm = kiln(root, "build", "--once", "--locked", "--offline", env=env)
+        warm = tandoor(root, "build", "--once", "--locked", "--offline", env=env)
         assert not warm["steps"], warm["steps"]
         assert sha256(apk) == baseline_sha
 
@@ -119,7 +119,7 @@ def check(sdk):
         now = time.time()
         cpp.write_text(
             """#include "value.h"
-extern "C" const char* demo_cpp_marker() { return "KILN_CPP_BRAVO_02"; }
+extern "C" const char* demo_cpp_marker() { return "TANDOOR_CPP_BRAVO_02"; }
 extern "C" const char* demo_hdr_marker() { return hdr_marker(); }
 """,
             encoding="utf-8",
@@ -128,63 +128,63 @@ extern "C" const char* demo_hdr_marker() { return hdr_marker(); }
         os.utime(cpp, (older_cpp, older_cpp))
         before_cpp_mtime = cpp.stat().st_mtime_ns
 
-        rebuilt_cpp = kiln(root, "build", "--once", "--locked", "--offline", env=env)
+        rebuilt_cpp = tandoor(root, "build", "--once", "--locked", "--offline", env=env)
         assert any(s["step"] == ":app native" for s in rebuilt_cpp["steps"]), rebuilt_cpp["steps"]
-        # User source file mtime must never be mutated by Kiln.
+        # User source file mtime must never be mutated by Tandoor.
         assert cpp.stat().st_mtime_ns == before_cpp_mtime, (cpp.stat().st_mtime_ns, before_cpp_mtime)
         lib = so_bytes(apk)
-        assert b"KILN_CPP_BRAVO_02" in lib and b"KILN_CPP_ALPHA_01" not in lib
+        assert b"TANDOOR_CPP_BRAVO_02" in lib and b"TANDOOR_CPP_ALPHA_01" not in lib
         rebuilt_cpp_sha = sha256(apk)
         assert rebuilt_cpp_sha != baseline_sha
 
         # Compare rebuilt APK byte-for-byte with a clean build at the same output path.
-        shutil.rmtree(root / ".kiln")
-        clean_cpp = kiln(root, "build", "--once", "--locked", "--offline", env=env)
+        shutil.rmtree(root / ".tandoor")
+        clean_cpp = tandoor(root, "build", "--once", "--locked", "--offline", env=env)
         clean_cpp_sha = sha256(root / clean_cpp["apk"])
         assert rebuilt_cpp_sha == clean_cpp_sha, (rebuilt_cpp_sha, clean_cpp_sha)
 
         # 3. Replace header file with different content AND an OLDER mtime (t - 120s).
         hdr.write_text(
-            '#pragma once\ninline const char* hdr_marker() { return "KILN_HDR_CHARLIE3"; }\n',
+            '#pragma once\ninline const char* hdr_marker() { return "TANDOOR_HDR_CHARLIE3"; }\n',
             encoding="utf-8",
         )
         older_hdr = int(now) - 120
         os.utime(hdr, (older_hdr, older_hdr))
         before_hdr_mtime = hdr.stat().st_mtime_ns
 
-        rebuilt_hdr = kiln(root, "build", "--once", "--locked", "--offline", env=env)
+        rebuilt_hdr = tandoor(root, "build", "--once", "--locked", "--offline", env=env)
         assert any(s["step"] == ":app native" for s in rebuilt_hdr["steps"]), rebuilt_hdr["steps"]
         assert hdr.stat().st_mtime_ns == before_hdr_mtime, (hdr.stat().st_mtime_ns, before_hdr_mtime)
         lib = so_bytes(apk)
-        assert b"KILN_HDR_CHARLIE3" in lib and b"KILN_HDR_ALPHA_01" not in lib
+        assert b"TANDOOR_HDR_CHARLIE3" in lib and b"TANDOOR_HDR_ALPHA_01" not in lib
         rebuilt_hdr_sha = sha256(apk)
         assert rebuilt_hdr_sha != rebuilt_cpp_sha
 
-        shutil.rmtree(root / ".kiln")
-        clean_hdr = kiln(root, "build", "--once", "--locked", "--offline", env=env)
+        shutil.rmtree(root / ".tandoor")
+        clean_hdr = tandoor(root, "build", "--once", "--locked", "--offline", env=env)
         clean_hdr_sha = sha256(root / clean_hdr["apk"])
         assert rebuilt_hdr_sha == clean_hdr_sha, (rebuilt_hdr_sha, clean_hdr_sha)
 
         # 4. Normal forward-mtime edit runs Ninja incrementally (keeps build.ninja) and still matches clean build.
-        build_ninja = root / ".kiln/debug/app/native/arm64-v8a/build.ninja"
+        build_ninja = root / ".tandoor/debug/app/native/arm64-v8a/build.ninja"
         ninja_ino_before = build_ninja.stat().st_ino
         time.sleep(0.05)
         cpp.write_text(
             """#include "value.h"
-extern "C" const char* demo_cpp_marker() { return "KILN_CPP_DELTA_04"; }
+extern "C" const char* demo_cpp_marker() { return "TANDOOR_CPP_DELTA_04"; }
 extern "C" const char* demo_hdr_marker() { return hdr_marker(); }
 """,
             encoding="utf-8",
         )
-        inc = kiln(root, "build", "--once", "--locked", "--offline", env=env)
+        inc = tandoor(root, "build", "--once", "--locked", "--offline", env=env)
         assert any(s["step"] == ":app native" for s in inc["steps"]), inc["steps"]
         assert build_ninja.stat().st_ino == ninja_ino_before, "expected incremental Ninja reuse on forward-mtime edit"
         lib = so_bytes(apk)
-        assert b"KILN_CPP_DELTA_04" in lib and b"KILN_CPP_BRAVO_02" not in lib
+        assert b"TANDOOR_CPP_DELTA_04" in lib and b"TANDOOR_CPP_BRAVO_02" not in lib
         inc_sha = sha256(apk)
 
-        shutil.rmtree(root / ".kiln")
-        clean_inc = kiln(root, "build", "--once", "--locked", "--offline", env=env)
+        shutil.rmtree(root / ".tandoor")
+        clean_inc = tandoor(root, "build", "--once", "--locked", "--offline", env=env)
         clean_inc_sha = sha256(root / clean_inc["apk"])
         assert inc_sha == clean_inc_sha, (inc_sha, clean_inc_sha)
 

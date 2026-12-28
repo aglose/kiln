@@ -11,12 +11,12 @@ mkdir -p "$ANDROID_AVD_HOME"
 device=()
 if [[ -n "${AVD_DEVICE:-}" ]]; then device=(--device "$AVD_DEVICE"); fi
 echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd "${device[@]}" \
-  --name kiln --package "$SYSTEM_IMAGE"
-"$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx kiln
+  --name tandoor --package "$SYSTEM_IMAGE"
+"$ANDROID_HOME/emulator/emulator" -list-avds | grep -Fx tandoor
 serial=emulator-5554
 log="$RUNNER_TEMP/emulator.log"
 adb start-server
-"$ANDROID_HOME/emulator/emulator" -avd kiln -port 5554 -accel on -gpu swiftshader \
+"$ANDROID_HOME/emulator/emulator" -avd tandoor -port 5554 -accel on -gpu swiftshader \
   -no-window -no-audio -no-boot-anim -no-snapshot > "$log" 2>&1 &
 pid=$!
 trap 'kill "$pid" 2>/dev/null || true' EXIT

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Alternate two warm Kiln binaries on fresh KotlinConf edits, verifying every APK."""
+"""Alternate two warm Tandoor binaries on fresh KotlinConf edits, verifying every APK."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -58,7 +58,7 @@ def run(root, binaries, rounds):
             for n in ([1, 0] if i % 2 else [0, 1]):
                 label = ["before", "after"][n]
                 session = sessions[n]
-                out = Path(session[1]["KILN_OUT"])
+                out = Path(session[1]["TANDOOR_OUT"])
                 load = os.getloadavg()[0]
                 row = measure(root, session, f"{label} {i}", variant="debug", targets=(APP,))
                 apk, = out.rglob("*.apk")
@@ -99,16 +99,16 @@ if __name__ == "__main__":
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("--rounds", type=int, choices=range(2, 21, 2), default=6)
-    parser.add_argument("--threads", type=int, default=2, help="Kiln thread budget for both binaries")
+    parser.add_argument("--threads", type=int, default=2, help="Tandoor thread budget for both binaries")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     bins = [p.resolve(strict=True) for p in (args.before, args.after)]
-    if any(p.name != "kiln" or not os.access(p, os.X_OK) for p in bins):
-        parser.error("Use two executable binaries named kiln in separate directories")
+    if any(p.name != "tandoor" or not os.access(p, os.X_OK) for p in bins):
+        parser.error("Use two executable binaries named tandoor in separate directories")
     if args.threads < 1:
         parser.error("--threads must be positive")
-    os.environ.update(KILN_CACHE="off", KILN_THREADS=str(args.threads))
-    for name in ("KILN_OUT", "CI", "KILN_REMOTE_CACHE_URL"):
+    os.environ.update(TANDOOR_CACHE="off", TANDOOR_THREADS=str(args.threads))
+    for name in ("TANDOOR_OUT", "CI", "TANDOOR_REMOTE_CACHE_URL"):
         os.environ.pop(name, None)
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve() / "app"
@@ -117,7 +117,7 @@ if __name__ == "__main__":
         version = subprocess.check_output([java, "-version"], stderr=subprocess.STDOUT, text=True)
         samples, clean = run(root, bins, args.rounds)
         report = dict(revision=REVISION, platform=platform.platform(), threads=args.threads,
-                      java=version.splitlines()[0], heap_override=os.getenv("KILN_HEAP"),
+                      java=version.splitlines()[0], heap_override=os.getenv("TANDOOR_HEAP"),
                       before=sha256(bins[0]), after=sha256(bins[1]), samples=samples, clean=clean)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2) + "\n")

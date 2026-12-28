@@ -21,8 +21,8 @@ class ReferenceApks(unittest.TestCase):
         model = {"modules": [{"path": ":app", "effective": {"applicationId": "sample"},
                               "android": {"versionCode": 100, "splits": {"abi": {"versionCodeOffsets": self.offsets}}},
                               "licensee": {"sha256": hashlib.sha256(b"[]").hexdigest()}}]}
-        (self.root / ".kiln").mkdir()
-        (self.root / ".kiln/gradle.json").write_text(json.dumps(model))
+        (self.root / ".tandoor").mkdir()
+        (self.root / ".tandoor/gradle.json").write_text(json.dumps(model))
         for abi in [*self.offsets, "universal"]:
             self.apk(abi)
 

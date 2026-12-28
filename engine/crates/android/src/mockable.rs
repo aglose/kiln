@@ -15,7 +15,7 @@ pub fn jar(from: &Path, defaults: bool, threads: usize) -> Result<Vec<u8>> {
     let all: Vec<_> = a.entries.iter().filter(|e| !skip(&e.name)).collect();
     let out = crate::par_map(&all, threads, |e| {
         let b = a.read(e)?;
-        let b = if e.name.ends_with(".class") { class(&b, defaults).ok_or_else(|| Error::new(format!("{}: {} is not a class file that Kiln can read", from.display(), e.name)))? } else { b };
+        let b = if e.name.ends_with(".class") { class(&b, defaults).ok_or_else(|| Error::new(format!("{}: {} is not a class file that Tandoor can read", from.display(), e.name)))? } else { b };
         Ok((e.name.clone(), b))
     })?;
     zip::stored(&out)

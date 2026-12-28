@@ -1,4 +1,4 @@
-"""Prepare a standalone Bazel workspace with the same locked Kotlin compiler as Kiln."""
+"""Prepare a standalone Bazel workspace with the same locked Kotlin compiler as Tandoor."""
 import json
 import os
 from pathlib import Path

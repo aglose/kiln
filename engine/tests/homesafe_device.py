@@ -1,6 +1,6 @@
-"""Private Android device qualification gate for matched Gradle and Kiln APK pairs.
+"""Private Android device qualification gate for matched Gradle and Tandoor APK pairs.
 
-Run on a trusted checkout with the engine kiln in PATH, JAVA_HOME, ANDROID_HOME,
+Run on a trusted checkout with the engine tandoor in PATH, JAVA_HOME, ANDROID_HOME,
 and a headless apksim runner (either a local instrument.py script or a pinned
 apksim Linux Docker image):
 
@@ -9,7 +9,7 @@ apksim Linux Docker image):
   python3 -B engine/tests/homesafe_device.py --pairs PAIRS.json --instrument-script PATH
 
 Runs E2E application and KMP library device suites strictly headless on matched
-Gradle and Kiln APK pairs. Fails on missing tests, timeouts, skipped tests,
+Gradle and Tandoor APK pairs. Fails on missing tests, timeouts, skipped tests,
 one-sided failures, or shared failures. Emits only fixed labels and counts to
 stdout/stderr so private names and credentials never reach CI logs.
 """
@@ -69,8 +69,8 @@ class ApkPair:
     suite: SuiteSpec
     gradle_app: Path
     gradle_test: Path
-    kiln_app: Path
-    kiln_test: Path
+    tandoor_app: Path
+    tandoor_test: Path
 
 
 @dataclass(frozen=True)
@@ -90,7 +90,7 @@ class TestCase:
 
 @dataclass(frozen=True)
 class ToolRun:
-    tool: str  # "gradle" | "kiln"
+    tool: str  # "gradle" | "tandoor"
     returncode: int
     wall_seconds: float
     process_timed_out: bool
@@ -123,7 +123,7 @@ class SuiteVerdict:
     suite: SuiteSpec
     passed: bool
     gradle: ToolRun
-    kiln: ToolRun
+    tandoor: ToolRun
     counts: dict[str, int]
     reasons: tuple[str, ...]
     hints: tuple[str, ...]
@@ -144,13 +144,13 @@ def sanitized_env(work=None):
     # Force headless simulator behavior and disable mutable local timing caches.
     env["APKSIM_CANVAS_PREVIEW"] = "0"
     env["APKSIM_TIMINGS"] = "off"
-    env["KILN_STRICT_IMPORT"] = "1"
-    env["KILN_CACHE"] = "off"
+    env["TANDOOR_STRICT_IMPORT"] = "1"
+    env["TANDOOR_CACHE"] = "off"
     if work is not None:
         android_home = work / "android-home"
         android_home.mkdir(parents=True, exist_ok=True)
         env.update(
-            KILN_STORE=str(work / "store"),
+            TANDOOR_STORE=str(work / "store"),
             ANDROID_USER_HOME=str(android_home),
             GRADLE_USER_HOME=str(work / "gradle-home"),
             GRADLE_OPTS="-Dorg.gradle.daemon=false",
@@ -403,15 +403,15 @@ def _single_apk(directory, label):
     return apks[0].resolve()
 
 
-def _resolve_kiln_apk(project, rel_value, label):
+def _resolve_tandoor_apk(project, rel_value, label):
     if not isinstance(rel_value, str) or not rel_value:
-        raise Blocked(f"{label}: missing Kiln APK path")
+        raise Blocked(f"{label}: missing Tandoor APK path")
     try:
         resolved = (project / rel_value).resolve(strict=True)
     except OSError:
-        raise Blocked(f"{label}: Kiln APK not found") from None
+        raise Blocked(f"{label}: Tandoor APK not found") from None
     if not resolved.is_file() or not resolved.is_relative_to(project.resolve()):
-        raise Blocked(f"{label}: Kiln APK outside workspace")
+        raise Blocked(f"{label}: Tandoor APK outside workspace")
     return resolved
 
 
@@ -419,22 +419,22 @@ def validate_apk_pair(pair):
     for label, path in (
         ("gradle app", pair.gradle_app),
         ("gradle test", pair.gradle_test),
-        ("kiln app", pair.kiln_app),
-        ("kiln test", pair.kiln_test),
+        ("tandoor app", pair.tandoor_app),
+        ("tandoor test", pair.tandoor_test),
     ):
         if not path.is_file():
             raise Blocked(f"{pair.suite.redacted_id}: missing {label} APK")
     try:
-        same_app = pair.gradle_app.samefile(pair.kiln_app)
-        same_test = pair.gradle_test.samefile(pair.kiln_test)
+        same_app = pair.gradle_app.samefile(pair.tandoor_app)
+        same_test = pair.gradle_test.samefile(pair.tandoor_test)
     except OSError:
         raise Blocked(f"{pair.suite.redacted_id}: unreadable APK pair") from None
     if same_app or same_test:
-        raise Blocked(f"{pair.suite.redacted_id}: Gradle and Kiln APKs must be distinct files")
+        raise Blocked(f"{pair.suite.redacted_id}: Gradle and Tandoor APKs must be distinct files")
 
 
 def assemble_pairs(project, reference, suites, env, *, lock_bytes, verify_app_apk=False):
-    lock_file = project / "kiln.lock"
+    lock_file = project / "tandoor.lock"
     gradle_tasks = []
     if any(s.kind == "kmp" for s in suites):
         gradle_tasks.append("assembleAndroidDeviceTest")
@@ -460,29 +460,29 @@ def assemble_pairs(project, reference, suites, env, *, lock_bytes, verify_app_ap
             gradle_test = _single_apk(ref_dir / "build/outputs/apk/androidTest", f"{suite.redacted_id} gradle test")
             gradle_app = gradle_test
 
-        kiln_args = [suite.module, "--assemble-only", "--once", "--locked"]
+        tandoor_args = [suite.module, "--assemble-only", "--once", "--locked"]
         if suite.orchestrator:
-            kiln_args.append("--orchestrator")
-        report = homesafe.kiln(project, env, "device-test", "debug", *kiln_args)
+            tandoor_args.append("--orchestrator")
+        report = homesafe.tandoor(project, env, "device-test", "debug", *tandoor_args)
         if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
-            raise Blocked(f"{suite.redacted_id}: kiln.lock changed during device-test assembly")
+            raise Blocked(f"{suite.redacted_id}: tandoor.lock changed during device-test assembly")
 
-        kiln_test = _resolve_kiln_apk(project, report.get("testApk"), f"{suite.redacted_id} test")
+        tandoor_test = _resolve_tandoor_apk(project, report.get("testApk"), f"{suite.redacted_id} test")
         if suite.kind == "e2e":
-            kiln_app = _resolve_kiln_apk(project, report.get("apk"), f"{suite.redacted_id} app")
+            tandoor_app = _resolve_tandoor_apk(project, report.get("apk"), f"{suite.redacted_id} app")
         else:
-            kiln_app = kiln_test
+            tandoor_app = tandoor_test
 
         pair = ApkPair(
             suite=suite,
             gradle_app=gradle_app,
             gradle_test=gradle_test,
-            kiln_app=kiln_app,
-            kiln_test=kiln_test,
+            tandoor_app=tandoor_app,
+            tandoor_test=tandoor_test,
         )
         validate_apk_pair(pair)
         if verify_app_apk and suite.kind == "e2e":
-            homesafe.compare(gradle_app, kiln_app, env)
+            homesafe.compare(gradle_app, tandoor_app, env)
         pairs.append(pair)
     return pairs
 
@@ -545,7 +545,7 @@ def load_pairs_manifest(manifest_path, *, suite_kind="all"):
             return app_path, test_path
 
         gradle_app, gradle_test = resolve_tool_apks("gradle")
-        kiln_app, kiln_test = resolve_tool_apks("kiln")
+        tandoor_app, tandoor_test = resolve_tool_apks("tandoor")
         suite = SuiteSpec(
             index=counters[kind],
             name=name,
@@ -561,8 +561,8 @@ def load_pairs_manifest(manifest_path, *, suite_kind="all"):
             suite=suite,
             gradle_app=gradle_app,
             gradle_test=gradle_test,
-            kiln_app=kiln_app,
-            kiln_test=kiln_test,
+            tandoor_app=tandoor_app,
+            tandoor_test=tandoor_test,
         )
         validate_apk_pair(pair)
         pairs.append(pair)
@@ -785,25 +785,25 @@ def run_suite_tool(runner, suite, tool, app_apk, test_apk, out_dir, env, *, gran
     )
 
 
-def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
+def evaluate_suite(suite, gradle_run, tandoor_run, *, grant_permissions):
     reasons = []
     hints = []
     details = {
         "shared_failures": [],
-        "kiln_only_failures": [],
+        "tandoor_only_failures": [],
         "gradle_only_failures": [],
         "shared_timeouts": [],
         "timeouts_gradle": [],
-        "timeouts_kiln": [],
+        "timeouts_tandoor": [],
         "skipped_gradle": [],
-        "skipped_kiln": [],
-        "missing_in_kiln": [],
+        "skipped_tandoor": [],
+        "missing_in_tandoor": [],
         "missing_in_gradle": [],
         "missing_expected": [],
     }
 
     runner_errors = 0
-    for label, run_result in (("gradle", gradle_run), ("kiln", kiln_run)):
+    for label, run_result in (("gradle", gradle_run), ("tandoor", tandoor_run)):
         if run_result.process_timed_out:
             runner_errors += 1
             reasons.append(f"{label}-process-timeout")
@@ -818,36 +818,36 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
             reasons.append(f"{label}-xml-count-mismatch")
 
     g_real = [c for c in gradle_run.cases if not c.synthetic]
-    k_real = [c for c in kiln_run.cases if not c.synthetic]
+    k_real = [c for c in tandoor_run.cases if not c.synthetic]
     synthetic_gradle = sum(1 for c in gradle_run.cases if c.synthetic)
-    synthetic_kiln = sum(1 for c in kiln_run.cases if c.synthetic)
+    synthetic_tandoor = sum(1 for c in tandoor_run.cases if c.synthetic)
     if synthetic_gradle:
         reasons.append("gradle-synthetic-crash")
-    if synthetic_kiln:
-        reasons.append("kiln-synthetic-crash")
+    if synthetic_tandoor:
+        reasons.append("tandoor-synthetic-crash")
 
     if len(g_real) < suite.min_tests:
         reasons.append("gradle-missing-tests")
     if len(k_real) < suite.min_tests:
-        reasons.append("kiln-missing-tests")
+        reasons.append("tandoor-missing-tests")
 
     g_multiset = Counter(c.test_id for c in g_real)
     k_multiset = Counter(c.test_id for c in k_real)
-    missing_in_kiln = 0
+    missing_in_tandoor = 0
     missing_in_gradle = 0
     for tid in sorted(g_multiset.keys() | k_multiset.keys()):
         g_count = g_multiset[tid]
         k_count = k_multiset[tid]
         if g_count > k_count:
             diff = g_count - k_count
-            missing_in_kiln += diff
-            details["missing_in_kiln"].extend([tid] * diff)
+            missing_in_tandoor += diff
+            details["missing_in_tandoor"].extend([tid] * diff)
         elif k_count > g_count:
             diff = k_count - g_count
             missing_in_gradle += diff
             details["missing_in_gradle"].extend([tid] * diff)
-    if missing_in_kiln:
-        reasons.append("missing-in-kiln")
+    if missing_in_tandoor:
+        reasons.append("missing-in-tandoor")
     if missing_in_gradle:
         reasons.append("missing-in-gradle")
 
@@ -859,14 +859,14 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
         k_by_id.setdefault(c.test_id, []).append(c)
 
     shared_failures = 0
-    kiln_only_failures = 0
+    tandoor_only_failures = 0
     gradle_only_failures = 0
     shared_timeouts = 0
     shared_empty_logs = 0
     timeouts_gradle = 0
-    timeouts_kiln = 0
+    timeouts_tandoor = 0
     skipped_gradle = 0
-    skipped_kiln = 0
+    skipped_tandoor = 0
     shared_skipped = 0
     passed_both = 0
     any_perm_hint = False
@@ -887,8 +887,8 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
             timeouts_gradle += 1
             details["timeouts_gradle"].append(tid)
         if k_to:
-            timeouts_kiln += 1
-            details["timeouts_kiln"].append(tid)
+            timeouts_tandoor += 1
+            details["timeouts_tandoor"].append(tid)
         if g_to and k_to:
             shared_timeouts += 1
             if all(c.empty_request_log for c in (*g_cases, *k_cases) if c.timed_out):
@@ -899,8 +899,8 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
             skipped_gradle += 1
             details["skipped_gradle"].append(tid)
         if k_skip:
-            skipped_kiln += 1
-            details["skipped_kiln"].append(tid)
+            skipped_tandoor += 1
+            details["skipped_tandoor"].append(tid)
         if g_skip and k_skip:
             shared_skipped += 1
 
@@ -908,8 +908,8 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
             shared_failures += 1
             details["shared_failures"].append(tid)
         elif k_failed:
-            kiln_only_failures += 1
-            details["kiln_only_failures"].append(tid)
+            tandoor_only_failures += 1
+            details["tandoor_only_failures"].append(tid)
         elif g_failed:
             gradle_only_failures += 1
             details["gradle_only_failures"].append(tid)
@@ -919,14 +919,14 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
     # Catch testsuite header failures/errors/skips even if testcase children omitted them.
     if gradle_run.header_skipped > skipped_gradle:
         skipped_gradle = gradle_run.header_skipped
-    if kiln_run.header_skipped > skipped_kiln:
-        skipped_kiln = kiln_run.header_skipped
+    if tandoor_run.header_skipped > skipped_tandoor:
+        skipped_tandoor = tandoor_run.header_skipped
     g_failed_cases = sum(1 for c in gradle_run.cases if c.status == "failed")
-    k_failed_cases = sum(1 for c in kiln_run.cases if c.status == "failed")
+    k_failed_cases = sum(1 for c in tandoor_run.cases if c.status == "failed")
     if gradle_run.header_failures + gradle_run.header_errors > g_failed_cases:
         reasons.append("gradle-header-failures")
-    if kiln_run.header_failures + kiln_run.header_errors > k_failed_cases:
-        reasons.append("kiln-header-failures")
+    if tandoor_run.header_failures + tandoor_run.header_errors > k_failed_cases:
+        reasons.append("tandoor-header-failures")
 
     missing_expected = 0
     for expected in suite.expected_tests:
@@ -938,19 +938,19 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
     if missing_expected:
         reasons.append("missing-expected-tests")
 
-    if skipped_gradle or skipped_kiln:
+    if skipped_gradle or skipped_tandoor:
         reasons.append("skipped-tests")
-    if timeouts_gradle or timeouts_kiln:
+    if timeouts_gradle or timeouts_tandoor:
         reasons.append("test-timeouts")
     if shared_failures:
         reasons.append("shared-failures")
-    if kiln_only_failures:
-        reasons.append("kiln-only-failures")
+    if tandoor_only_failures:
+        reasons.append("tandoor-only-failures")
     if gradle_only_failures:
         reasons.append("gradle-only-failures")
 
     # Classify local diagnostic hints without exposing private names or messages.
-    if gradle_run.process_timed_out or kiln_run.process_timed_out:
+    if gradle_run.process_timed_out or tandoor_run.process_timed_out:
         hints.append("runner-inactivity-timeout")
     if shared_timeouts > 0:
         hints.append("test-assertion-timeout")
@@ -962,37 +962,37 @@ def evaluate_suite(suite, gradle_run, kiln_run, *, grant_permissions):
         hints.append("permission-reference-with-pregrant" if grant_permissions else "permission-reference")
     if shared_failures > 0 and shared_timeouts == 0:
         hints.append("shared-suite-failure")
-    if kiln_only_failures > 0:
-        hints.append("kiln-regression")
+    if tandoor_only_failures > 0:
+        hints.append("tandoor-regression")
     if gradle_only_failures > 0:
         hints.append("gradle-only-failure")
 
     counts = {
         "gradle_tests": len(g_real),
-        "kiln_tests": len(k_real),
+        "tandoor_tests": len(k_real),
         "passed_both": passed_both,
         "shared_failures": shared_failures,
-        "kiln_only_failures": kiln_only_failures,
+        "tandoor_only_failures": tandoor_only_failures,
         "gradle_only_failures": gradle_only_failures,
         "timeouts_gradle": timeouts_gradle,
-        "timeouts_kiln": timeouts_kiln,
+        "timeouts_tandoor": timeouts_tandoor,
         "shared_timeouts": shared_timeouts,
         "shared_empty_request_logs": shared_empty_logs,
         "skipped_gradle": skipped_gradle,
-        "skipped_kiln": skipped_kiln,
+        "skipped_tandoor": skipped_tandoor,
         "shared_skipped": shared_skipped,
-        "missing_in_kiln": missing_in_kiln,
+        "missing_in_tandoor": missing_in_tandoor,
         "missing_in_gradle": missing_in_gradle,
         "missing_expected": missing_expected,
         "synthetic_gradle": synthetic_gradle,
-        "synthetic_kiln": synthetic_kiln,
+        "synthetic_tandoor": synthetic_tandoor,
         "runner_errors": runner_errors,
     }
     return SuiteVerdict(
         suite=suite,
         passed=not reasons,
         gradle=gradle_run,
-        kiln=kiln_run,
+        tandoor=tandoor_run,
         counts=counts,
         reasons=tuple(dict.fromkeys(reasons)),
         hints=tuple(dict.fromkeys(hints)),
@@ -1017,7 +1017,7 @@ def format_report(verdicts, *, grant_permissions, runner, include_test_names=Fal
             "reasons": list(v.reasons),
             "hints": list(v.hints),
             "gradle_seconds": v.gradle.wall_seconds,
-            "kiln_seconds": v.kiln.wall_seconds,
+            "tandoor_seconds": v.tandoor.wall_seconds,
         }
         if include_test_names:
             entry["name"] = v.suite.name
@@ -1054,11 +1054,11 @@ def qualify_pairs(pairs, runner, work, env, *, report_path=None, include_test_na
             runner, pair.suite, "gradle", pair.gradle_app, pair.gradle_test,
             run_dir, env, grant_permissions=grant_permissions,
         )
-        kiln_run = run_suite_tool(
-            runner, pair.suite, "kiln", pair.kiln_app, pair.kiln_test,
+        tandoor_run = run_suite_tool(
+            runner, pair.suite, "tandoor", pair.tandoor_app, pair.tandoor_test,
             run_dir, env, grant_permissions=grant_permissions,
         )
-        verdicts.append(evaluate_suite(pair.suite, gradle_run, kiln_run, grant_permissions=grant_permissions))
+        verdicts.append(evaluate_suite(pair.suite, gradle_run, tandoor_run, grant_permissions=grant_permissions))
 
     report = format_report(verdicts, grant_permissions=grant_permissions, runner=runner,
                            include_test_names=include_test_names)
@@ -1073,11 +1073,11 @@ def qualify_pairs(pairs, runner, work, env, *, report_path=None, include_test_na
             f"failed_suites={len(failed)}/{len(verdicts)}",
             f"shared_failures={totals['shared_failures']}",
             f"empty_request_logs_both={totals['shared_empty_request_logs']}",
-            f"kiln_only={totals['kiln_only_failures']}",
+            f"tandoor_only={totals['tandoor_only_failures']}",
             f"gradle_only={totals['gradle_only_failures']}",
-            f"timeouts={totals['timeouts_gradle']}/{totals['timeouts_kiln']}",
-            f"skipped={totals['skipped_gradle']}/{totals['skipped_kiln']}",
-            f"missing={totals['missing_in_kiln']}/{totals['missing_in_gradle']}/{totals['missing_expected']}",
+            f"timeouts={totals['timeouts_gradle']}/{totals['timeouts_tandoor']}",
+            f"skipped={totals['skipped_gradle']}/{totals['skipped_tandoor']}",
+            f"missing={totals['missing_in_tandoor']}/{totals['missing_in_gradle']}/{totals['missing_expected']}",
         ]
         failed_ids = ",".join(f"{v.suite.redacted_id}({';'.join(v.reasons)})" for v in failed)
         detail = f"device qualification failed: {' '.join(parts)} suites=[{failed_ids}]"
@@ -1096,19 +1096,19 @@ def qualify_source(source, work, runner, *, services=None, suite_kind="all", mod
     homesafe.checkout(source, project, env, services)
     shutil.copytree(project, reference, symlinks=True)
 
-    homesafe.kiln(project, env, "import", "debug", "--android-only")
-    lock_file = project / "kiln.lock"
-    model_file = project / ".kiln/gradle.json"
-    if (not (project / "kiln.xdl").is_file() or not lock_file.is_file()
-            or not model_file.is_file() or (project / ".kiln/import-pending").exists()):
+    homesafe.tandoor(project, env, "import", "debug", "--android-only")
+    lock_file = project / "tandoor.lock"
+    model_file = project / ".tandoor/gradle.json"
+    if (not (project / "tandoor.xdl").is_file() or not lock_file.is_file()
+            or not model_file.is_file() or (project / ".tandoor/import-pending").exists()):
         raise Blocked("import: missing generated files or pending import marker")
     lock_bytes = lock_file.read_bytes()
     if b"[import scope]\nandroid\n" not in lock_bytes:
-        raise Blocked("import: missing android-only scope in kiln.lock")
+        raise Blocked("import: missing android-only scope in tandoor.lock")
 
-    homesafe.kiln(project, env, "check", "debug", "--android-only", "--offline", "--model", ".kiln/gradle.json")
+    homesafe.tandoor(project, env, "check", "debug", "--android-only", "--offline", "--model", ".tandoor/gradle.json")
     if not lock_file.is_file() or lock_file.read_bytes() != lock_bytes:
-        raise Blocked("check: kiln.lock changed")
+        raise Blocked("check: tandoor.lock changed")
 
     try:
         model = json.loads(model_file.read_text(encoding="utf-8"))
@@ -1125,7 +1125,7 @@ def qualify_source(source, work, runner, *, services=None, suite_kind="all", mod
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("source", nargs="?", type=Path, help="Trusted local Git checkout to clone and qualify")
-    parser.add_argument("--pairs", type=Path, help="JSON manifest of prebuilt matched Gradle/Kiln APK pairs")
+    parser.add_argument("--pairs", type=Path, help="JSON manifest of prebuilt matched Gradle/Tandoor APK pairs")
     parser.add_argument("--services", type=Path, help="Optional local google-services.json for source mode")
     parser.add_argument("--suite-kind", choices=("all", "e2e", "kmp"), default="all",
                         help="Suites to qualify (default: all, requiring both E2E and KMP)")

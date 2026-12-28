@@ -540,7 +540,7 @@ mod tests {
 
     #[test]
     fn a_written_package_can_be_used() {
-        let d = std::env::temp_dir().join(format!("kiln-prefab-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("tandoor-prefab-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let want = Want { abi: "x86_64", api: 24, stl: "c++_shared", ndk: 27 };
         let abi = abi_json(&want, false).unwrap();

@@ -119,10 +119,10 @@ android {
 
 
 def build(root, clean=False):
-    out = root / ".kiln/debug"
+    out = root / ".tandoor/debug"
     if clean:
         shutil.rmtree(out)
-    run(root, "kiln", "build", "--once", "--offline", "--locked", KILN_STRICT_IMPORT="1")
+    run(root, "tandoor", "build", "--once", "--offline", "--locked", TANDOOR_STRICT_IMPORT="1")
     return (out / "app/app-debug.apk").read_bytes()
 
 
@@ -131,19 +131,19 @@ def check(root, gradle, offline):
     jar, digest = publish(root, 1)
     env = {"PATH": str(gradle / "bin") + os.pathsep + os.environ["PATH"]}
     flags = ["--offline"] if offline else []
-    report = run(root, "kiln", "import", *flags, **env)
+    report = run(root, "tandoor", "import", *flags, **env)
     assert "same libraries, versions, files and order" in report, report
-    data = json.loads((root / ".kiln/gradle.json").read_text())
+    data = json.loads((root / ".tandoor/gradle.json").read_text())
     assert {m["path"] for m in data["modules"]} == {":app", ":stuff:base", ":stuff:lib", ":ui"}
     assert not list((root / "vendor").glob("*/build/libs/*.jar"))
-    assert not (root / "vendor/unused/kiln.xdl").exists()
-    xdl = (root / "kiln.xdl").read_text()
+    assert not (root / "vendor/unused/tandoor.xdl").exists()
+    xdl = (root / "tandoor.xdl").read_text()
     assert ":projects.stuff.lib" in xdl and ":projects.ui" in xdl and "vendor/base" in xdl, xdl
-    lock = root / "kiln.lock"
+    lock = root / "tandoor.lock"
     old = lock.read_text()
     assert jar.name in old and digest in old and "[compile :stuff:lib]\n:stuff:base" in old
     assert "sample:message:1-SNAPSHOT message-1-SNAPSHOT.jar " + digest in old
-    assert "../ui" in xdl and not (root / "vendor/kiln.xdl").exists()
+    assert "../ui" in xdl and not (root / "vendor/tandoor.xdl").exists()
     run(root, gradle / "bin/gradle", ":app:assembleDebug", "-q", "--no-configuration-cache", *flags)
     print(f"Gradle {data['gradle']} assembled the app and matched every imported classpath", flush=True)
     before = build(root)
@@ -161,8 +161,8 @@ def check(root, gradle, offline):
         script = root / name
         original = script.read_text()
         write(script, original + "\n// edit\n")
-        run(root, "kiln", "build", "--once", "--offline", "--locked", error="Gradle build files have changed",
-            KILN_STRICT_IMPORT="1")
+        run(root, "tandoor", "build", "--once", "--offline", "--locked", error="Gradle build files have changed",
+            TANDOOR_STRICT_IMPORT="1")
         write(script, original)
     second, updated = publish(root, 2)
     assert build(root, clean=True) == before and lock.read_text() == old
@@ -170,12 +170,12 @@ def check(root, gradle, offline):
     contents = metadata.read_text()
     metadata.unlink()
     assert build(root, clean=True) == before
-    run(root, "kiln", "lock", "--offline", error="maven-metadata.xml")
+    run(root, "tandoor", "lock", "--offline", error="maven-metadata.xml")
     write(metadata, contents.replace("1-20261201.010202-2", "1-SNAPSHOT"))
-    run(root, "kiln", "lock", "--offline", error="unpinned")
+    run(root, "tandoor", "lock", "--offline", error="unpinned")
     assert lock.read_text() == old
     write(metadata, contents)
-    run(root, "kiln", "lock", *flags)
+    run(root, "tandoor", "lock", *flags)
     new = lock.read_text()
     assert second.name in new and updated in new and digest not in new and "[included builds]" in new
     refreshed = build(root)

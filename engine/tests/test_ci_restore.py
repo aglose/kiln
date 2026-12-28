@@ -20,13 +20,13 @@ class RestoreChecks(unittest.TestCase):
             bad = None
 
             def build(args, cwd, env, **kwargs):
-                out = Path(env["KILN_OUT"])
+                out = Path(env["TANDOOR_OUT"])
                 self.assertEqual(cwd, project)
                 self.assertNotIn(out, roots)
                 self.assertEqual(env["CI"], "true")
-                self.assertNotIn("KILN_REMOTE_CACHE_URL", env)
+                self.assertNotIn("TANDOOR_REMOTE_CACHE_URL", env)
                 roots.add(out)
-                calls.append((args[0].name, env["KILN_CACHE"]))
+                calls.append((args[0].name, env["TANDOOR_CACHE"]))
                 hit = len(calls) > 3
                 jar = out / "core.jar"
                 jar.write_bytes(b"bad" if hit and bad == "contents" else b"good")

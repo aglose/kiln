@@ -27,12 +27,12 @@ class Download(unittest.TestCase):
         self.version = "v1.2.3"
         self.commit = "a" * 40
         self.platform = "linux-x64"
-        self.name = f"kiln-{self.version}-{self.platform}"
+        self.name = f"tandoor-{self.version}-{self.platform}"
         self.archive = self.root / (self.name + ".tar.gz")
 
     def package(self, platform=None, mode=0o755, kind=tarfile.REGTYPE, extra=False, write_single_sum=True):
         platform = platform or self.platform
-        name = f"kiln-{self.version}-{platform}"
+        name = f"tandoor-{self.version}-{platform}"
         archive = self.root / f"{name}.tar.gz"
         with tarfile.open(archive, "w:gz") as tar:
             directory = tarfile.TarInfo(name)
@@ -42,13 +42,13 @@ class Download(unittest.TestCase):
                 "COMMIT": (self.commit + "\n").encode(),
                 "VERSION": (self.version + "\n").encode(),
                 "LICENSE": (Path(__file__).resolve().parents[2] / "LICENSE").read_bytes(),
-                "kiln": f"executable-{platform}".encode(),
+                "tandoor": f"executable-{platform}".encode(),
             }
             if extra:
                 files["unexpected"] = b"extra"
             for entry_name, data in files.items():
                 entry = tarfile.TarInfo(f"{name}/{entry_name}")
-                if entry_name == "kiln":
+                if entry_name == "tandoor":
                     entry.mode, entry.type = mode, kind
                     if kind == tarfile.SYMTYPE:
                         entry.linkname = "VERSION"
@@ -146,7 +146,7 @@ class Download(unittest.TestCase):
             ("duplicate", f"{linux_sum}  {linux_archive.name}\n{linux_sum}  {linux_archive.name}\n"),
             ("traversal", f"{linux_sum}  ../{linux_archive.name}\n"),
             ("bad_hex", f"not-a-sha256  {linux_archive.name}\n"),
-            ("missing_file", f"{linux_sum}  kiln-v1.2.3-missing.tar.gz\n"),
+            ("missing_file", f"{linux_sum}  tandoor-v1.2.3-missing.tar.gz\n"),
         ]:
             with self.subTest(case=label), self.assertRaises(ValueError):
                 bundle.write_text(bad_text, encoding="utf-8")
@@ -284,7 +284,7 @@ class Download(unittest.TestCase):
                 verify_signature(
                     bundle,
                     cosign_bundle,
-                    cert_identity="https://github.com/aglose/kiln/.github/workflows/engine-binaries.yml@refs/tags/v1.2.3",
+                    cert_identity="https://github.com/aglose/tandoor/.github/workflows/engine-binaries.yml@refs/tags/v1.2.3",
                     cert_oidc_issuer="https://token.actions.githubusercontent.com",
                 ),
                 "cosign",

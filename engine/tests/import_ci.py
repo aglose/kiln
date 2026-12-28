@@ -5,7 +5,7 @@ import time
 
 
 def refused(root, *command, advice=None):
-    process = subprocess.run(["kiln", *command, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
+    process = subprocess.run(["tandoor", *command, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
     data = json.loads(process.stdout)
     if process.returncode != 1 or data["ok"]:
         raise AssertionError(f"Expected {command[0]} to refuse, got exit {process.returncode}")
@@ -20,18 +20,18 @@ def retry_import(root, variant, messages, delay):
         return None
     if (messages[0].startswith("Gradle failed,")
             and any("Received status code 429" in m for m in messages)
-            and not (root / "kiln.xdl").exists()):
+            and not (root / "tandoor.xdl").exists()):
         phase = "Gradle"
         command = ("import", "--variant", variant)
     elif (all(m.endswith(": the server says 429 Too Many Requests") for m in messages)
-          and (root / ".kiln/gradle.json").is_file()
-          and (root / ".kiln/import-pending").is_file()
-          and (root / "kiln.xdl").is_file()
-          and not (root / "kiln.lock").exists()):
-        # Gradle already succeeded. Resume Kiln resolution with this
+          and (root / ".tandoor/gradle.json").is_file()
+          and (root / ".tandoor/import-pending").is_file()
+          and (root / "tandoor.xdl").is_file()
+          and not (root / "tandoor.lock").exists()):
+        # Gradle already succeeded. Resume Tandoor resolution with this
         # checkout's model and generated files, without running Gradle again.
-        phase = "Kiln"
-        command = ("import", "--model", ".kiln/gradle.json")
+        phase = "Tandoor"
+        command = ("import", "--model", ".tandoor/gradle.json")
     else:
         return None
     print(f"{phase} dependency download rate limited. Retrying in {delay}s.", flush=True)

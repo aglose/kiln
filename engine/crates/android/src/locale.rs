@@ -57,7 +57,7 @@ pub fn resolve_default_locale(res_dirs: &[PathBuf], configured: Option<&str>) ->
     let from_xdl = configured.map(validate_locale).transpose()?;
     match (from_props, from_xdl) {
         (Some(p), Some(x)) if p != x => Err(Error::new(format!(
-            "conflicting defaultLocale: kiln.xdl says '{x}', but {PROPERTIES_FILE} says '{p}'"
+            "conflicting defaultLocale: tandoor.xdl says '{x}', but {PROPERTIES_FILE} says '{p}'"
         ))),
         (Some(p), _) => Ok(p),
         (None, Some(x)) => Ok(x),
@@ -438,7 +438,7 @@ mod tests {
         assert_eq!(parse_unqualified_res_locale("! comment\nunqualifiedResLocale: fr\n").as_deref(), Some("fr"));
         assert_eq!(parse_unqualified_res_locale("other=1\n"), None);
 
-        let root = std::env::temp_dir().join(format!("kiln-locale-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("tandoor-locale-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let d1 = root.join("main/res");
         let d2 = root.join("flavor/res");

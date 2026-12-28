@@ -197,14 +197,14 @@ pub fn write(out: &Path, mut entries: Vec<Entry>, signing: Option<(&SignFile<'_>
     }
     let mut all = crate::par_map(&entries, threads, |e| pack(&e.name, &e.source.read()?))?;
     let mut first = if let Some((signer, alias)) = signing {
-        let mut manifest = String::from("Manifest-Version: 1.0\r\nCreated-By: Kiln\r\n\r\n");
+        let mut manifest = String::from("Manifest-Version: 1.0\r\nCreated-By: Tandoor\r\n\r\n");
         let mut sections = String::new();
         for p in &all {
             let part = section(&p.name, &p.sum);
             sections += &section(&p.name, &base64(&Sha256::digest(&part)));
             manifest += &part;
         }
-        let sf = format!("Signature-Version: 1.0\r\nCreated-By: Kiln\r\nSHA-256-Digest-Manifest: {}\r\n\r\n{sections}", base64(&Sha256::digest(&manifest)));
+        let sf = format!("Signature-Version: 1.0\r\nCreated-By: Tandoor\r\nSHA-256-Digest-Manifest: {}\r\n\r\n{sections}", base64(&Sha256::digest(&manifest)));
         let name: String = alias.to_uppercase().chars().take(8).map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
         let signature = signer(sf.as_bytes())?;
         // Java wants the manifest first.
