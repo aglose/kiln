@@ -9,7 +9,7 @@ import re
 import subprocess
 from zipfile import ZipFile
 
-from duckduckgo_build import tandoor
+from import_ci import tandoor
 
 
 REVISION = "608f229d28723c9d22af28c4be198c80e0c5e534"

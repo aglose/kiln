@@ -11,7 +11,8 @@ import tempfile
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
-from duckduckgo import compare_graph, tandoor
+from duckduckgo import compare_graph
+from import_ci import tandoor
 
 # A clean build to compare with must not come from the action cache.
 os.environ.setdefault("TANDOOR_CACHE", "off")

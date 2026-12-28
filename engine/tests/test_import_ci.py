@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import call, patch
 
 import import_ci
-from duckduckgo_build import tandoor
+from import_ci import tandoor
 
 
 GRADLE = ["Gradle failed, and without it Tandoor cannot see the project",
@@ -21,8 +21,8 @@ class ImportRetries(unittest.TestCase):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        self.start = call(self.root, "import", "--variant", "playDebug", advice=None)
-        self.resume = call(self.root, "import", "--model", ".tandoor/gradle.json", advice=None)
+        self.start = ["tandoor", "import", "--variant", "playDebug", "--json"]
+        self.resume = ["tandoor", "import", "--model", ".tandoor/gradle.json", "--json"]
 
     def pending(self):
         (self.root / ".tandoor").mkdir()
@@ -30,10 +30,15 @@ class ImportRetries(unittest.TestCase):
             (self.root / name).touch()
 
     def check(self, responses, commands, waits):
-        with patch.object(import_ci, "refused", side_effect=responses) as run, \
+        failures = [json.dumps({"ok": False, "errors": [{"message": m} for m in messages]})
+                    for messages in responses]
+        attempts = [subprocess.CompletedProcess([], 1, data) for data in failures]
+        with patch.object(import_ci.subprocess, "run", side_effect=attempts) as run, \
                 patch.object(import_ci.time, "sleep") as sleep:
-            self.assertEqual(import_ci.import_variant(self.root, "playDebug"), responses[-1])
-        self.assertEqual(run.call_args_list, commands)
+            with self.assertRaises(RuntimeError) as error:
+                tandoor(self.root, "playDebug", "import")
+        self.assertIn(failures[-1], str(error.exception))
+        self.assertEqual([c.args[0] for c in run.call_args_list], commands)
         self.assertEqual(sleep.call_args_list, [call(delay) for delay in waits])
 
     def test_gradle_restarts_before_writing_files(self):

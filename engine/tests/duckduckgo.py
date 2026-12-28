@@ -1,10 +1,9 @@
 """Compare a disposable checkout of the pinned DuckDuckGo revision with Gradle."""
 import argparse
 import json
-import subprocess
 from pathlib import Path
 
-from import_ci import retry_import
+from import_ci import tandoor
 
 
 # Ordered application compile/runtime counts and instrumentation compile/runtime counts.
@@ -14,27 +13,6 @@ GRAPHS = {
     "fdroidRelease": (329, 373, 0, 0),
     "internalDebug": (361, 434, 390, 131),
 }
-
-
-def tandoor(root, variant, *command, env=None):
-    args = (*command, "--variant", variant)
-    for delay in (60, 120, None):
-        result = subprocess.run(["tandoor", *args, "--json"],
-                                cwd=root, text=True, stdout=subprocess.PIPE, env=env)
-        data = json.loads(result.stdout)
-        if command not in (("import",), ("import", "--accept-gaps")) or result.returncode != 1 or data["ok"]:
-            break
-        errors = [error["message"] for error in data.get("errors", [])]
-        args = retry_import(root, variant, errors, delay, command[1:])
-        if args is None:
-            break
-    if result.returncode or not data["ok"]:
-        # Repeated per-module diagnostics can hide lint's final error.
-        detail = result.stdout
-        if len(detail) > 6000:
-            detail = detail[:3000] + "\n...\n" + detail[-3000:]
-        raise RuntimeError(f"{command[0]} failed\n{detail}")
-    return data
 
 
 def compare_graph(root, variant):
