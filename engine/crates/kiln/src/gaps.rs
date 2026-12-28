@@ -253,7 +253,12 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             l.push("Licensee asset metadata could not be verified".into());
         }
         let licensee_edges = licensee.then(|| crate::licensee::edges(path, x["variant"].as_str().unwrap()));
+        let google = m.features.google_services && x["verifiedGoogleServicesRelease"] == true
+            && x["variant"] == "release" && x["kind"] == "androidApplication"
+            && words(&x["plugins"]).contains(&"com.google.gms.googleservices.GoogleServicesPlugin");
         for work in words(&x["extraWork"]) {
+            if google && ["extractDeepLinksRelease", "mapReleaseSourceSetPaths", "mergeReleaseResources", "packageReleaseResources"]
+                .iter().any(|task| work == format!("task {path}:processReleaseGoogleServices wired to {path}:{task}")) { continue; }
             if licensee_edges.as_ref().is_some_and(|edges| edges.iter().any(|e| e == work)) { continue; }
             if !generators.contains(work) { l.push(format!("Kiln cannot verify Gradle's {work}")); }
         }
@@ -2127,5 +2132,15 @@ mod tests {
         let gs = r#"{"plugins":["com.google.gms.googleservices.GoogleServicesPlugin"],"extraWork":["task :app:processDebugGoogleServices wired to :app:extractDeepLinksDebug","task :app:processDebugGoogleServices wired to :app:mapDebugSourceSetPaths","task :app:processDebugGoogleServices wired to :app:mergeDebugResources","task :app:processDebugGoogleServices wired to :app:packageDebugResources"]}"#;
         assert!(gaps_with(gs, "googleServices {}").iter().any(|g| g.contains("processDebugGoogleServices")));
         assert!(gaps(gs).iter().any(|g| g.contains("processDebugGoogleServices")));
+        let mut release: Value = serde_json::from_str(&gs.replace("Debug", "Release")).unwrap();
+        release["kind"] = "androidApplication".into();
+        release["variant"] = "release".into();
+        let blocked = |model: &Value, feature| gaps_with(&model.to_string(), feature).iter().any(|g| g.contains("processReleaseGoogleServices"));
+        assert!(blocked(&release, "googleServices {}"));
+        release["verifiedGoogleServicesRelease"] = true.into();
+        assert!(!blocked(&release, "googleServices {}"));
+        assert!(blocked(&release, ""));
+        release["extraWork"].as_array_mut().unwrap().push("task :app:processReleaseGoogleServices wired to :app:compileReleaseKotlin".into());
+        assert!(blocked(&release, "googleServices {}"));
     }
 }
