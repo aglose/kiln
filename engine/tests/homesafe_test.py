@@ -121,6 +121,17 @@ class Readiness(unittest.TestCase):
         self.assertEqual((fresh / "androidApp/build.gradle.kts").read_text(), "tracked")
         self.assertTrue(lock.is_file())
         self.assertTrue((source / "androidApp/tandoor.xdl").is_file())
+        # A model written by hand has no import record, only the scope.
+        lock.write_text("v1\n[import scope]\nall\n")
+        commit_model()
+        with self.assertRaisesRegex(homesafe.Blocked, "fresh Gradle checkout"):
+            homesafe.checkout(source, self.root / "wrong-scope", env, None)
+        lock.write_text("v1\n[import scope]\nandroid\n")
+        commit_model()
+        owned = self.root / "owned"
+        homesafe.checkout(source, owned, env, None)
+        self.assertFalse((owned / "tandoor.lock").exists())
+        self.assertFalse(list(owned.rglob("tandoor.xdl")))
         (source / "androidApp/tandoor.xdl").unlink()
         (source / "androidApp/tandoor.xdl").symlink_to("build.gradle.kts")
         commit_model()
