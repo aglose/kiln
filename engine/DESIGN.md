@@ -389,6 +389,8 @@ For AboutLibraries 15.3.0, `tandoor import` can write `aboutLibrariesResource "r
 
 `tandoor.lock` keeps each library and license record with the class path fingerprint and the index checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. The `collect.configPath` folder must be inside the project and contain no symbolic links. Its files are recorded by checksum, so adding, removing or editing a definition requires another import. So does a new variant, a changed Gradle input or a lock refresh.
 
+A library may also use Paparazzi. Import accepts the verified index task as a dependency of `preparePaparazziDebugResources`, and [the combined fixture](tests/combined_import.py) checks that its tests see the same index as with Gradle. Any other added dependency still blocks the import.
+
 Unless `offlineMode` is on, the plugin downloads SPDX license texts from the network, and it ignores a failed download. Tandoor pins the texts that import received and refuses an index with a missing one. A later Gradle build can receive a text that has changed since. Import also refuses an index if a POM or parent POM is missing. `includeMetaData`, `fetchRemoteLicense`, `fetchRemoteFunding`, a custom output outside `res/raw`, and an index that `StrictMode.FAIL` rejects remain gaps.
 
 ### ABI split versions

@@ -1166,6 +1166,8 @@ def paparazzi = { p, m ->
     typed(field(source, "transformer") ?: field(source, "combiner"))[1]
   }
   def prepare = p.tasks.getByName(m.paparazziResources), run = p.tasks.getByName("test${name}UnitTest"), asm = p.tasks.getByName("transform${name}UnitTestClassesWithAsm")
+  // The module's own AboutLibraries index is a resource like any other, once its task is verified.
+  def index = m.aboutLibraries ? p.tasks.getByName("prepareLibraryDefinitions${name}") : null
   def runtime = p.configurations.getByName("${v}RuntimeClasspath")
   def artifacts = { type -> runtime.incoming.artifactView { it.attributes.attribute(Attribute.of("artifactType", String), type) }.artifacts.artifacts }
   def named = { l -> l.collect { componentName(it.id.componentIdentifier) }.unique() }
@@ -1178,7 +1180,7 @@ def paparazzi = { p, m ->
   [plugin: typed(plugin)[1],
    prepare: [type: typed(prepare), actions: actions(prepare),
      plain: prepare.enabled && prepare.onlyIf.specs*.description == ["Task is enabled"] && prepare.finalizedBy.getDependencies(prepare).empty &&
-       prepare.taskDependencies.getDependencies(prepare).every { rawClass(it).name.startsWith("com.android.build.") },
+       prepare.taskDependencies.getDependencies(prepare).every { it.is(index) || rawClass(it).name.startsWith("com.android.build.") },
      lists: ["projectResourceDirs", "moduleResourceDirs", "aarExplodedDirs", "projectAssetDirs", "aarAssetDirs"].collectEntries { [it, maker(prepare."$it")] },
      package: prepare.packageName.get(), targetSdk: prepare.targetSdkVersion.get(), nonTransitive: prepare.nonTransitiveRClassEnabled.get(),
      sameArtifacts: prepare.artifactFiles.files.toList() == symbols*.file.unique(),
@@ -2246,6 +2248,11 @@ def describe = { p ->
   }
   m.processors = classpath(p, "ksp${cap(v)}KotlinProcessorClasspath", "jar") ?: classpath(p, "kspKotlinProcessorClasspath", "jar")
   m.apt = classpath(p, a ? "${v}AnnotationProcessorClasspath".toString() : "annotationProcessor", "jar")
+  // Before the tests: Paparazzi reads this index too.
+  if (m.kind in ["androidApplication", "androidLibrary"]) {
+    def about = attempt { aboutLibraries(p, v) }
+    if (about) m.aboutLibraries = about
+  }
   // Modules whose tests on this computer have sources.
   if (new File(p.projectDir, "src").listFiles()?.any { d -> def any = false; if (d.name ==~ /test([A-Z].*)?/ && d.name != "testFixtures") d.eachFileRecurse { any |= it.name ==~ /.*\.(kt|java)/ }; any }) {
     def u = a ? "${v}UnitTest" : "test"; def run = attempt { p.tasks.named(a ? "test${v.capitalize()}UnitTest" as String : "test", Test).get() }
@@ -2288,10 +2295,6 @@ def describe = { p ->
         attempt { googleServicesRelease(p, m) } == true) m.verifiedGoogleServicesRelease = true
     def data = attempt { licensee(p, v) }
     if (data) m.licensee = data
-  }
-  if (m.kind in ["androidApplication", "androidLibrary"]) {
-    def about = attempt { aboutLibraries(p, v) }
-    if (about) m.aboutLibraries = about
   }
   m.tasks = tasksOf(p, v)
   kaptModel(p, m, a ? v : "", m.testCompile != null)

@@ -141,6 +141,8 @@ jobs:
         run: env -u CI python3 -u engine/tests/compose_resources.py
       - name: Check AboutLibraries indexes against Gradle and reject unsupported tasks
         run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/aboutlibraries.py "$RUNNER_TEMP/gradle-9.9.4"
+      - name: Verify Paparazzi, AboutLibraries and an imperative generator in one import
+        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/combined_import.py "$RUNNER_TEMP/gradle-9.9.4"
       - name: Check test-only plugin isolation and changes of scope
         run: python3 -u engine/tests/plugin_scope.py
       - name: Verify expect and actual edits against clean JVM and Android builds
