@@ -135,6 +135,8 @@ class Readiness(unittest.TestCase):
             "the key privateCompose: only RSA keys are supported, and this one cannot be read as one (private)",
             "the key private: its certificate belongs to another key",
             "the key private: there is no certificate for it",
+            "cannot read the certificate of the key",
+            "there is no key with the alias privateCompose; the keystore has hiddenRoom, hiddenKSP",
             "the protection of the key is not known",
             "the key is damaged",
             "the password of the key private is wrong",
@@ -147,8 +149,9 @@ class Readiness(unittest.TestCase):
         with patch.object(homesafe.subprocess, "run", return_value=CompletedProcess([], 1, json.dumps(report))):
             with self.assertRaises(homesafe.Blocked) as error:
                 homesafe.tandoor(self.root, {}, "build", "release", ":androidApp", "--bundle", "--once", "--locked")
-        self.assertIn("errors={'signing': 8}", str(error.exception))
+        self.assertIn("errors={'signing': 10}", str(error.exception))
         self.assertNotIn("private", str(error.exception))
+        self.assertNotIn("hidden", str(error.exception))
         self.assertEqual(homesafe.classify_message("unsupported RSA key type in a map"), "other")
 
     def test_release_step_labels_use_the_operation_only(self):

@@ -82,6 +82,8 @@ def classify_message(message):
         "only RSA keys are supported, and this one cannot be read as one (",
         "its certificate belongs to another key",
         "there is no certificate for it",
+        "cannot read the certificate of the key",
+        "there is no key with the alias ",
         "the protection of the key is not known",
         "the key is damaged",
         "the password of the key ",
