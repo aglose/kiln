@@ -1828,6 +1828,16 @@ def composeDesktopApp = { p ->
   da
 }
 
+// The compiler options of one KMP compilation; without what is unset. Null if they cannot be read.
+def kotlinArguments = { compilation ->
+  attempt {
+    def o = compilation.compileTaskProvider.get().compilerOptions
+    [free: o.freeCompilerArgs.get().toList(), optIn: o.optIn.get().toList(), progressive: o.progressiveMode.get(),
+     warningsAsErrors: o.allWarningsAsErrors.get(), language: o.languageVersion.orNull?.version, api: o.apiVersion.orNull?.version,
+     jvmDefault: attempt { o.jvmDefault.orNull?.toString() }].findAll { it.value }
+  }
+}
+
 def describe = { p ->
   def v = V
   def a = p.extensions.findByName("android"); def m = [path: p.buildTreePath, pluginJars: p.plugins.collect { x -> attempt { new File(x.class.protectionDomain.codeSource.location.path).name } }.findAll().unique(), dir: gradle.rootProject.rootDir.toPath().relativize(p.projectDir.toPath()).toString(), plugins: p.plugins.collect { it.class.name }.unique()]
@@ -1882,6 +1892,15 @@ def describe = { p ->
       def kind = androidKmp && logical == "android" ? "jar" : "android-classes-jar"
       def cfg = [compile: classpath(p, c.compileDependencyConfigurationName, kind)]
       if (logical == "jvm" && name != "jvm") cfg.targetName = name
+      // What each compiler task that Tandoor stands in for ends up with, whether
+      // the module, the target, the compilation or a source set asked for it.
+      def tests = logical != "android" ? [test: "test"] :
+        legacy ? [hostTest: m.variant + "UnitTest"] : [hostTest: "hostTest", deviceTest: "deviceTest"]
+      cfg.kotlin = ([main: c.name] + tests).collectEntries { label, compilation ->
+        def one = t.compilations.findByName(compilation)
+        one == null ? [:] : [(label): kotlinArguments(one)]
+      }
+      if (cfg.kotlin.values().any { it == null }) gaps << "unverified Kotlin compiler arguments of KMP target $name".toString()
       if (logical in ["jvm", "android"]) {
         cfg.runtime = classpath(p, c.runtimeDependencyConfigurationName, kind)
         def ct = attempt { c.compileTaskProvider.get() }

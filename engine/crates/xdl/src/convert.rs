@@ -36,6 +36,68 @@ pub const MERGES: [&str; 2] = ["/META-INF/services/**", "jacoco-agent.properties
 /// Arguments that the Android Gradle plugin adds by itself; they belong to the compile step, not to the build file.
 pub(crate) const PLUGIN_ARGUMENTS: [&str; 2] = ["-Xuse-inline-scopes-numbers", "-Xallow-unstable-dependencies"];
 
+const HOT_RELOAD_PLUGIN: &str = "org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin";
+const HOT_RELOAD_ARGUMENT: &str = "-P=plugin:androidx.compose.compiler.plugins.kotlin:generateFunctionKeyMetaAnnotations=true";
+
+/// Kotlin arguments in one form, to compare them: `-name=value` in one piece, one marker for each `-opt-in`,
+/// and without what goes without saying. `x` is Gradle's view of the KMP module they belong to.
+pub fn kotlin_arguments(x: &Json, given: impl IntoIterator<Item = String>) -> Vec<String> {
+    let release = x["versions"]["kotlin"].as_str().and_then(|v| v.rsplit_once('.')).map_or("", |v| v.0);
+    let metro = x["kmp"]["metro"].is_object();
+    let hot_reload = list(x, "plugins").any(|p| p == HOT_RELOAD_PLUGIN);
+    let mut out: Vec<String> = vec![];
+    let mut given = given.into_iter();
+    while let Some(mut arg) = given.next() {
+        if matches!(arg.as_str(), "-P" | "-opt-in" | "-language-version" | "-api-version" | "-jvm-default") {
+            if let Some(value) = given.next() { arg = format!("{arg}={value}"); }
+        }
+        let each: Vec<String> = match arg.strip_prefix("-opt-in=") {
+            Some(names) => names.split(',').map(|n| format!("-opt-in={n}")).collect(),
+            None => vec![arg],
+        };
+        for arg in each {
+            let implied = PLUGIN_ARGUMENTS.contains(&arg.as_str())
+                || metro && Metro::order().contains(&arg)
+                || hot_reload && arg == HOT_RELOAD_ARGUMENT
+                || arg == "-jvm-default=enable"
+                || arg.strip_prefix("-language-version=").or(arg.strip_prefix("-api-version=")) == Some(release);
+            if !implied && !out.contains(&arg) { out.push(arg); }
+        }
+    }
+    out
+}
+
+/// Whether Compose Hot Reload adds an argument to this module's compilations that Tandoor leaves out.
+pub fn hot_reload_argument(x: &Json) -> bool {
+    let targets = x["kmp"]["targets"].as_object().into_iter().flat_map(|t| t.values());
+    list(x, "plugins").any(|p| p == HOT_RELOAD_PLUGIN)
+        && targets.flat_map(|t| t["kotlin"].as_object().into_iter().flat_map(|c| c.values()))
+            .any(|c| list(c, "free").any(|a| a.as_str() == HOT_RELOAD_ARGUMENT.strip_prefix("-P=")))
+}
+
+/// The compiler options of a KMP module or of one of its compilations, as Gradle has them.
+pub fn gradle_kotlin_arguments(x: &Json, options: &Json) -> Vec<String> {
+    let text = |key: &str, name: &str| options[key].as_str().map(|v| format!("-{name}={v}"));
+    let given = list(options, "free").filter_map(Json::as_str).map(String::from)
+        .chain(list(options, "optIn").filter_map(Json::as_str).map(|n| format!("-opt-in={n}")))
+        .chain((options["progressive"] == true).then(|| "-progressive".into()))
+        .chain(text("language", "language-version")).chain(text("api", "api-version"))
+        .chain(text("jvmDefault", "jvm-default").map(|v| v.to_lowercase().replace('_', "-")));
+    kotlin_arguments(x, given)
+}
+
+/// The compiler options that all compilations of a KMP module have, which is all a build file can say, and whether
+/// warnings are errors in all of them. Older models only have what the build script says for the whole module.
+fn common_kotlin_options(x: &Json) -> (Vec<String>, bool) {
+    let k = &x["kmp"];
+    let mut each: Vec<&Json> = k["targets"].as_object().into_iter().flat_map(|t| t.values())
+        .flat_map(|t| t["kotlin"].as_object().into_iter().flat_map(|c| c.values())).collect();
+    if each.is_empty() { each.push(&k["kotlinOptions"]); }
+    let lists: Vec<Vec<String>> = each.iter().map(|o| gradle_kotlin_arguments(x, o)).collect();
+    let common = lists[0].iter().filter(|a| lists.iter().all(|l| l.contains(a))).cloned().collect();
+    (common, each.iter().all(|o| o["warningsAsErrors"] == true))
+}
+
 /// What only the compile steps show.
 const COMPILER: [&str; 4] = ["kotlin.", "java", "compose.", "processorOptions"];
 
@@ -944,20 +1006,17 @@ impl Names<'_> {
                     facts.push(Fact::one("room.version", ver.to_string()));
                 }
             }
+            let (arguments, warnings_as_errors) = common_kotlin_options(m);
+            for arg in &arguments {
+                facts.push(match arg.strip_prefix("-opt-in=") {
+                    Some(name) => Fact::of("kotlin.optIn", quote(name)),
+                    None => Fact::of("kotlin.compilerArguments", quote(arg)),
+                });
+            }
+            if warnings_as_errors {
+                facts.push(Fact::one("kotlin.warningsAsErrors", "true"));
+            }
             if let Some(ko) = k["kotlinOptions"].as_object() {
-                for arg in list(&k["kotlinOptions"], "free").filter_map(Json::as_str) {
-                    if let Some(name) = arg.strip_prefix("-opt-in=") {
-                        facts.push(Fact::of("kotlin.optIn", quote(name)));
-                    } else if !PLUGIN_ARGUMENTS.contains(&arg) {
-                        facts.push(Fact::of("kotlin.compilerArguments", quote(arg)));
-                    }
-                }
-                for o in list(&k["kotlinOptions"], "optIn").filter_map(Json::as_str) {
-                    facts.push(Fact::of("kotlin.optIn", quote(o)));
-                }
-                if ko.get("warningsAsErrors").and_then(Json::as_bool) == Some(true) {
-                    facts.push(Fact::one("kotlin.warningsAsErrors", "true"));
-                }
                 let default_module = if path == ":" { Some(self.project_name) } else { path.rsplit(':').next() };
                 if let Some(mn) = ko.get("moduleName").and_then(Json::as_str).filter(|n| Some(*n) != default_module) {
                     facts.push(Fact::one("kotlin.moduleName", quote(mn)));
@@ -2360,6 +2419,22 @@ mod tests {
             assert!(compose_resources(&model["modules"][0]).is_none());
             assert!(!unknown_plugins(&model["modules"][0]).is_empty());
         }
+    }
+
+    #[test]
+    fn kmp_options_of_all_compilations_become_build_file_arguments() {
+        let of = |free: &[&str], opt_in: &[&str], strict: bool| serde_json::json!({"free": free, "optIn": opt_in, "warningsAsErrors": strict});
+        let x = serde_json::json!({"versions": {"kotlin": "2.4.21"}, "kmp": {
+            "kotlinOptions": {"free": ["-Xmodule"]},
+            "targets": {"android": {"kotlin": {"main": of(&["-Xmodule", "-Xandroid", "-Xmain"], &["a.B"], true), "hostTest": of(&["-Xmodule", "-Xandroid"], &["a.B"], true)}}}}});
+        assert_eq!(common_kotlin_options(&x), (vec!["-Xmodule".into(), "-Xandroid".into(), "-opt-in=a.B".into()], true));
+        // A build file has no words for a single target, so this is left for the comparison to report.
+        let mut two = x.clone();
+        two["kmp"]["targets"]["iosArm64"] = serde_json::json!({"kotlin": {"main": of(&["-Xmodule"], &[], false)}});
+        assert_eq!(common_kotlin_options(&two), (vec!["-Xmodule".into()], false));
+        let mut old = x;
+        old["kmp"]["targets"] = serde_json::json!({"android": {}});
+        assert_eq!(common_kotlin_options(&old), (vec!["-Xmodule".into()], false));
     }
 
     #[test]
