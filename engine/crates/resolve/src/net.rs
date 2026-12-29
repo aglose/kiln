@@ -59,7 +59,12 @@ impl Net {
                 Ok(Reply::Content(b)) => return Ok(Some(b)),
                 Ok(Reply::Nothing) => return Ok(None),
                 Ok(Reply::Refused(e)) => return Err(Failure::Refused(e)),
-                Ok(Reply::Throttled(_, e)) => { last = e; continue; }
+                Ok(Reply::Throttled(_, e)) => {
+                    if round + 1 == ATTEMPTS {
+                        last = self.busy.lock().unwrap()[&host].final_throttle(Instant::now(), e);
+                    }
+                    continue;
+                }
                 Ok(Reply::Later(s, e)) => { last = e; s }
                 Err(e) => { last = e; None }
             };

@@ -25,6 +25,16 @@ impl Host {
     #[cfg(test)]
     pub(super) fn cooling(&self) -> bool { self.deadline.is_some() }
 
+    // import_ci.py retries only the exact server diagnostic, after at least
+    // 60 seconds. A new process would otherwise lose our shared deadline.
+    pub(super) fn final_throttle(&self, now: Instant, reason: String) -> String {
+        if self.resume.is_some_and(|at| at > now + Duration::from_secs(60)) {
+            "HTTP 429 cooldown exceeds the import retry interval".into()
+        } else {
+            reason
+        }
+    }
+
     pub(super) fn admit(&mut self, now: Instant, request_deadline: Instant) -> Admission {
         if let Some(deadline) = self.deadline {
             let limit = deadline.min(request_deadline);
@@ -79,6 +89,19 @@ mod tests {
 
     fn limited(seconds: u64) -> Result<Reply, String> {
         Ok(Reply::Throttled(Some(seconds), String::new()))
+    }
+
+    #[test]
+    fn final_throttle_respects_the_longest_shared_retry_after() {
+        let now = Instant::now();
+        let original = "the server says 429 Too Many Requests";
+        for (seconds, other, retryable) in [(60, 0, true), (61, 0, false), (1, 90, false), (u64::MAX, 0, false)] {
+            let mut host = Host::default();
+            for _ in 0..2 { assert_eq!(host.admit(now, now + BUDGET), Start); }
+            host.finish(now, &limited(other));
+            host.finish(now, &limited(seconds));
+            assert_eq!(host.final_throttle(now, original.into()) == original, retryable);
+        }
     }
 
     #[test]
