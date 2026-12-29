@@ -79,9 +79,11 @@ class Benchmark(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(b.Blocked):
                 b.environment(self.root, dict(ENV, **{name: "untrusted-value"}))
         env = b.environment(self.root, dict(ENV, HOME="/untrusted-value", GITHUB_TOKEN="untrusted-value",
+                                             TANDOOR_THREADS="32", TANDOOR_HEAP="12g",
                                              JAVA_TOOL_OPTIONS="untrusted-value", GRADLE_USER_HOME="/untrusted-value"))
         self.assertNotIn("untrusted-value", str(env))
         self.assertEqual(env["TANDOOR_STRICT_IMPORT"], "1")
+        self.assertEqual((env["TANDOOR_THREADS"], env["TANDOOR_HEAP"]), ("2", "3g"))
 
     def test_startup_fixture_and_key_pins(self):
         raw = "test.serverUrl=http://localhost:1\ntest.username=test\ntest.password=stub\n"

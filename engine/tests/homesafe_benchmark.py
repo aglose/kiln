@@ -47,6 +47,7 @@ def environment(work, source):
     home.mkdir()
     # Native launchers and Java use different mechanisms to find user settings.
     env.update(HOME=str(home), TMPDIR=str(work), JAVA_TOOL_OPTIONS=f"-Duser.home={home}",
+               TANDOOR_THREADS="2", TANDOOR_HEAP="3g",
                GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
     return env
 
