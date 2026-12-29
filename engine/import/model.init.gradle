@@ -1379,6 +1379,9 @@ def describe = { p ->
         if (ct != null && firstKotlinCompile == null) firstKotlinCompile = ct
         def jvm = attempt { ct.compilerOptions.jvmTarget.orNull.target }
         if (jvm) cfg.java = jvm.tokenize('.').last().toInteger()
+        // Kotlin mangles internal JVM names with it, so it reaches the bytecode.
+        cfg.moduleName = attempt { ct.compilerOptions.moduleName.orNull }
+        if (!cfg.moduleName) gaps << "unverified Kotlin module name of KMP target $name".toString()
       } else {
         if (t.compilations.any { !it.cinterops.empty }) gaps << "KMP cinterop for $name".toString()
         def frameworks = t.binaries.findAll { it.outputKind.toString().equalsIgnoreCase("framework") }.collect { fw ->
@@ -1639,9 +1642,15 @@ def describe = { p ->
         testNamespace: attempt { a.testNamespace != a.namespace + ".test" ? a.testNamespace : null },
         execution: attempt { a.testOptions.execution.toString().toUpperCase(Locale.ROOT) } ?: "UNKNOWN",
         noAnimations: attempt { a.testOptions.animationsDisabled }, devices: attempt { a.testOptions.managedDevices.localDevices.collectEntries { [it.name, [device: it.device, apiLevel: it.apiLevel, image: it.systemImageSource]] } }],
-      lint: [baseline: attempt { a.lint.baseline ? p.projectDir.toPath().relativize(a.lint.baseline.toPath()).toString() : null }, xml: attempt { a.lint.xmlReport },
+      lint: [baseline: attempt { a.lint.baseline ? p.projectDir.toPath().relativize(a.lint.baseline.toPath()).toString() : null },
+        lintConfig: attempt { a.lint.lintConfig ? p.projectDir.toPath().relativize(a.lint.lintConfig.toPath()).toString() : null },
+        xml: attempt { a.lint.xmlReport },
         release: attempt { a.lint.checkReleaseBuilds }, warningsAsErrors: attempt { a.lint.warningsAsErrors }, abortOnError: attempt { a.lint.abortOnError },
-        disable: attempt { a.lint.disable.toList() }, sarif: attempt { a.lint.sarifReport }, dependencies: attempt { a.lint.checkDependencies },
+        checkAllWarnings: attempt { a.lint.checkAllWarnings }, ignoreWarnings: attempt { a.lint.ignoreWarnings },
+        disable: attempt { a.lint.disable.toList() }, enable: attempt { a.lint.enable.toList() }, checkOnly: attempt { a.lint.checkOnly.toList() },
+        fatal: attempt { a.lint.fatal.toList() }, error: attempt { a.lint.error.toList() }, warning: attempt { a.lint.warning.toList() },
+        informational: attempt { a.lint.informational.toList() },
+        sarif: attempt { a.lint.sarifReport }, dependencies: attempt { a.lint.checkDependencies },
         ignoreTestSources: attempt { a.lint.ignoreTestSources }],
       placeholders: holders(attempt { a.defaultConfig.manifestPlaceholders }), packaging: attempt { [
         ndk: attempt { app ? a.ndkVersion : null }, customNdk: attempt { app && a.ndkPath != null },

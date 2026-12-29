@@ -27,6 +27,17 @@ fn same_registry(left: &Path, right: &Path) -> Res<bool> {
     Ok(!service.is_empty() && read(right)?.as_ref() == Some(&service))
 }
 
+/// The app's JAR for the same artifact. A multiplatform library publishes its
+/// AAR as `name` in some versions and as `name-android` in others. Nothing
+/// looser is safe: two unrelated libraries may name their registries alike,
+/// and swapping those would silently drop one library's checks.
+fn resolved_twin<'a>(resolved: &'a BTreeMap<String, PathBuf>, id: &str) -> Option<&'a PathBuf> {
+    resolved.get(id).or_else(|| match id.strip_suffix("-android") {
+        Some(base) => resolved.get(base),
+        None => resolved.get(&format!("{id}-android")),
+    })
+}
+
 pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out) -> Res {
     let _guard = crate::alone(root, out)?;
     let mut p = crate::load(root)?;
@@ -99,16 +110,23 @@ fn incompatibility(
     if a.baseline.is_some() || l.baseline.is_some() {
         reasons.push("separate baseline");
     }
-    if app_lint_xml || m_lint_xml {
+    if app_lint_xml || m_lint_xml || a.lint_config.is_some() || l.lint_config.is_some() {
         reasons.push("module lint.xml");
     }
     if m_checks != app_checks {
         reasons.push("different custom lint checks");
     }
-    let a_disable: BTreeSet<&str> = a.disable.iter().map(String::as_str).collect();
-    let l_disable: BTreeSet<&str> = l.disable.iter().map(String::as_str).collect();
-    if l_disable != a_disable {
+    let same_set = |x: &[String], y: &[String]| {
+        x.iter().map(String::as_str).collect::<BTreeSet<_>>() == y.iter().map(String::as_str).collect::<BTreeSet<_>>()
+    };
+    if !same_set(&l.disable, &a.disable) {
         reasons.push("different disabled checks");
+    }
+    if !same_set(&l.enable, &a.enable) || !same_set(&l.check_only, &a.check_only)
+        || !same_set(&l.fatal, &a.fatal) || !same_set(&l.error, &a.error)
+        || !same_set(&l.warning, &a.warning) || !same_set(&l.informational, &a.informational)
+        || l.check_all_warnings != a.check_all_warnings || l.ignore_warnings != a.ignore_warnings {
+        reasons.push("different lint policy");
     }
     if l.warnings_as_errors != a.warnings_as_errors {
         reasons.push("different warningsAsErrors");
@@ -255,7 +273,7 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
             if m.path == app.path { continue; }
             let local = checks.get_mut(&m.path).unwrap();
             for (id, jar) in rules(m, local) {
-                let Some(preferred) = resolved.get(&id) else { continue; };
+                let Some(preferred) = resolved_twin(&resolved, &id) else { continue; };
                 if preferred != &jar && same_registry(&jar, preferred)? {
                     local.remove(&jar);
                     local.insert(preferred.clone());
@@ -276,6 +294,11 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
             for feature in features.iter().filter(|f| !shared_set.contains(f.path.as_str())) {
                 e.notes.lock().unwrap().insert(format!("{}: UnusedResources may flag resources used only by {} because lint ran separately", app.path, feature.path));
             }
+        }
+        // Gradle reports these with the app. An isolated library cannot see its users.
+        if app.lint.check_dependencies && !vital && !app.lint.disable.iter().any(|id| id == "UnusedResources")
+            && targets.iter().any(|m| m.kind == ModuleKind::AndroidLibrary && !m.is_feature() && !shared_set.contains(m.path.as_str())) {
+            e.notes.lock().unwrap().insert(format!("{}: UnusedResources is not checked in libraries that lint ran separately", app.path));
         }
         let mut by_reason: BTreeMap<String, Vec<&str>> = BTreeMap::new();
         for (path, reasons) in &plan.separate {
@@ -370,37 +393,75 @@ fn consumer_manifest(text: &str) -> Res<String> {
 }
 
 // An isolated library otherwise sees only its own manifest. Include the
-// consuming app's unconditional declarations when checking that app. Never
-// treat SDK-limited, flag-bearing or placeholder permissions as unconditional.
+// consuming app's unconditional permissions and targetSdkVersion (when absent on
+// the library) so nested isolated modules match consumer-rooted lint checks.
+// Never treat SDK-limited, flag-bearing or placeholder values as unconditional.
 fn lint_library_manifest(manifest: &Path, app: &Path) -> Res<PathBuf> {
     const ANDROID: &str = "http://schemas.android.com/apk/res/android";
     let text = fs::read_to_string(app).map_err(err(app))?;
     let doc = roxmltree::Document::parse(&text).map_err(|e| format!("{}: {e}", app.display()))?;
     let mut names = BTreeSet::new();
-    for permission in doc.root_element().children().filter(|n| n.has_tag_name("uses-permission")) {
-        if permission.attributes().len() != 1 { continue; }
-        if let Some(name) = permission.attribute((ANDROID, "name")) {
-            if !name.is_empty() && !name.contains('$') { names.insert(name); }
+    let mut app_target_sdk = None;
+    for node in doc.root_element().children().filter(|n| n.is_element()) {
+        if node.has_tag_name("uses-permission") && node.attributes().len() == 1 {
+            if let Some(name) = node.attribute((ANDROID, "name")) {
+                if !name.is_empty() && !name.contains('$') { names.insert(name); }
+            }
+        } else if node.has_tag_name("uses-sdk") && app_target_sdk.is_none() {
+            if let Some(sdk) = node.attribute((ANDROID, "targetSdkVersion")) {
+                if !sdk.is_empty() && !sdk.contains('$') { app_target_sdk = Some(sdk); }
+            }
         }
     }
-    if names.is_empty() { return Ok(manifest.to_owned()); }
+    if names.is_empty() && app_target_sdk.is_none() { return Ok(manifest.to_owned()); }
     let mut merged = fs::read_to_string(manifest).map_err(err(manifest))?;
     let library = roxmltree::Document::parse(&merged).map_err(|e| format!("{}: {e}", manifest.display()))?;
     let root = library.root_element();
-    for node in root.children().filter(|n| n.has_tag_name("uses-permission")) {
-        if let Some(name) = node.attribute((ANDROID, "name")) { names.remove(name); }
+    let mut uses_sdk = None;
+    let mut has_target_sdk = false;
+    for node in root.children().filter(|n| n.is_element()) {
+        if node.has_tag_name("uses-permission") {
+            if let Some(name) = node.attribute((ANDROID, "name")) { names.remove(name); }
+        } else if node.has_tag_name("uses-sdk") {
+            if node.attribute((ANDROID, "targetSdkVersion")).is_some() { has_target_sdk = true; }
+            if uses_sdk.is_some() { return Err("multiple uses-sdk elements in library manifest".into()); }
+            uses_sdk = Some(node);
+        }
     }
-    if names.is_empty() { return Ok(manifest.to_owned()); }
+    let inject_target = app_target_sdk.filter(|_| !has_target_sdk);
+    if names.is_empty() && inject_target.is_none() { return Ok(manifest.to_owned()); }
     let mut extra = String::new();
     for name in names {
         writeln!(extra, r#"<uses-permission xmlns:android="{ANDROID}" android:name="{}"/>"#, escape(name)).unwrap();
     }
+    let mut target_in_existing = None;
+    if let Some(target) = inject_target {
+        if let Some(node) = uses_sdk {
+            // Insert at the tag name, even when an attribute value contains '>'.
+            let start = node.range().start;
+            if !merged[start..].starts_with("<uses-sdk") { return Err("unexpected uses-sdk tag".into()); }
+            let (prefix, ns) = match node.lookup_prefix(ANDROID) {
+                Some(prefix) => (prefix, String::new()),
+                None if node.lookup_namespace_uri(Some("android")).is_none() =>
+                    ("android", format!(r#" xmlns:android="{ANDROID}""#)),
+                None => return Err("unexpected android namespace in library manifest".into()),
+            };
+            target_in_existing = Some((start + "<uses-sdk".len(), format!(r#"{ns} {prefix}:targetSdkVersion="{}""#, escape(target))));
+        } else {
+            writeln!(extra, r#"<uses-sdk xmlns:android="{ANDROID}" android:targetSdkVersion="{}"/>"#, escape(target)).unwrap();
+        }
+    }
     let end = root.range().end;
-    if merged[..end].ends_with("/>") {
-        merged.replace_range(end-2..end, &format!(">{extra}</manifest>"));
-    } else {
-        let close = merged[..end].rfind("</manifest").ok_or("missing closing manifest tag")?;
-        merged.insert_str(close, &extra);
+    if !extra.is_empty() {
+        if merged[..end].ends_with("/>") {
+            merged.replace_range(end - 2..end, &format!(">{extra}</manifest>"));
+        } else {
+            let close = merged[..end].rfind("</manifest").ok_or("missing closing manifest tag")?;
+            merged.insert_str(close, &extra);
+        }
+    }
+    if let Some((pos, attr)) = target_in_existing {
+        merged.insert_str(pos, &attr);
     }
     let file = manifest.with_file_name("lint-manifest").join("AndroidManifest.xml");
     files::put(&file, merged.as_bytes())?;
@@ -410,8 +471,9 @@ fn lint_library_manifest(manifest: &Path, app: &Path) -> Res<PathBuf> {
 // An AGP checkDependencies baseline stores library locations relative to
 // each module. Replaying the complete file in every isolated invocation can
 // suppress a new finding in another library with the same source path.
-// Project only unambiguous source entries and let SDK lint match their IDs,
-// messages and locations. A module's explicit baseline always takes priority.
+// Project only unambiguous source entries (single or multi-location within one
+// module) and let SDK lint match their IDs, messages and locations. A module's
+// explicit baseline always takes priority.
 fn dependency_baselines(root: &Path, app: &Module, targets: &[&Module]) -> Res<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     let Some(file) = &app.lint.baseline else { return Ok(result); };
@@ -422,56 +484,78 @@ fn dependency_baselines(root: &Path, app: &Module, targets: &[&Module]) -> Res<B
     let issues = doc.root_element();
     if !issues.has_tag_name("issues") || issues.attribute("format") != Some("6")
         || issues.attribute("client") != Some("gradle") || issues.attribute("dependencies") != Some("true") { return Ok(result); }
+    let Ok(base) = root.canonicalize() else { return Ok(result); };
     let mut entries = BTreeMap::<&str, Vec<String>>::new();
     for issue in issues.children().filter(|n| n.has_tag_name("issue")) {
-        let mut locations = issue.children().filter(|n| n.has_tag_name("location"));
-        let Some(attr) = locations.next().and_then(|n| n.attribute_node("file")) else { continue; };
-        if locations.next().is_some() { continue; }
-        let path = Path::new(attr.value());
-        // Some Gradle findings name a sibling's source relative to the app.
-        // Require an explicit target and a source file inside its tree. Never
-        // reinterpret a traversal within src or project it by suffix alone.
-        if path.starts_with("..") {
-            let mut relative = PathBuf::from(&app.dir);
-            let mut rest = path;
-            while let Ok(tail) = rest.strip_prefix("..") {
-                if !relative.pop() { break; }
-                rest = tail;
+        let loc_nodes: Vec<_> = issue.children().filter(|n| n.has_tag_name("location")).collect();
+        if loc_nodes.is_empty() { continue; }
+        let attrs: Vec<_> = loc_nodes.iter().filter_map(|n| n.attribute_node("file")).collect();
+        if attrs.len() != loc_nodes.len() { continue; }
+        let any_parent = attrs.iter().any(|a| Path::new(a.value()).starts_with(".."));
+        let all_parent = attrs.iter().all(|a| Path::new(a.value()).starts_with(".."));
+        if any_parent && !all_parent { continue; }
+        if all_parent {
+            // Some Gradle findings name a sibling's source relative to the app.
+            // Require every location to resolve unambiguously into the same
+            // target module's src tree. Never reinterpret traversal within src.
+            let mut owner: Option<&Module> = None;
+            let mut rewrites: Vec<(std::ops::Range<usize>, String)> = vec![];
+            let mut valid = true;
+            for attr in &attrs {
+                let mut relative = PathBuf::from(&app.dir);
+                let mut rest = Path::new(attr.value());
+                while let Ok(tail) = rest.strip_prefix("..") {
+                    if !relative.pop() { break; }
+                    rest = tail;
+                }
+                if !rest.components().all(|c| matches!(c, std::path::Component::Normal(_))) { valid = false; break; }
+                relative.push(rest);
+                let mut owners = targets.iter().filter_map(|m| {
+                    let local = relative.strip_prefix(&m.dir).ok()?;
+                    local.starts_with("src").then_some((*m, local.to_path_buf()))
+                });
+                let Some((found, local)) = owners.next() else { valid = false; break; };
+                if owners.next().is_some() || found.path == app.path || found.lint.baseline.is_some() { valid = false; break; }
+                if let Some(prev) = owner {
+                    if prev.path != found.path { valid = false; break; }
+                } else {
+                    owner = Some(found);
+                }
+                let Ok(source) = root.join(&relative).canonicalize() else { valid = false; break; };
+                if source != base.join(&relative) || !source.is_file() { valid = false; break; }
+                rewrites.push((attr.range_value(), escape(&local.to_string_lossy()).replace('\'', "&apos;")));
             }
-            if !rest.components().all(|c| matches!(c, std::path::Component::Normal(_))) { continue; }
-            relative.push(rest);
-            let mut owners = targets.iter().filter_map(|m| {
-                let local = relative.strip_prefix(&m.dir).ok()?;
-                local.starts_with("src").then_some((m, local))
-            });
-            let Some((owner, local)) = owners.next() else { continue; };
-            if owners.next().is_some() || owner.path == app.path || owner.lint.baseline.is_some() { continue; }
-            let Ok(source) = root.join(&relative).canonicalize() else { continue; };
-            let Ok(base) = root.canonicalize() else { continue; };
-            if source != base.join(&relative) || !source.is_file() { continue; }
+            let (Some(owner), true) = (owner, valid) else { continue; };
             let mut entry = text[issue.range()].to_owned();
-            let value = attr.range_value();
             let start = issue.range().start;
-            entry.replace_range(value.start - start..value.end - start,
-                &escape(&local.to_string_lossy()).replace('\'', "&apos;"));
+            rewrites.sort_by(|a, b| b.0.start.cmp(&a.0.start));
+            for (span, local) in rewrites {
+                entry.replace_range(span.start - start..span.end - start, &local);
+            }
             entries.entry(&owner.path).or_default().push(entry);
             continue;
         }
         // AGP also emits module-local build script findings. A script
         // basename alone cannot identify its owner, even if only one of
         // the targets still uses that particular Gradle DSL.
-        let script = matches!(attr.value(), "build.gradle" | "build.gradle.kts");
-        if (!path.starts_with("src") && !script)
-            || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) { continue; }
-        let mut owners: Vec<_> = targets.iter().filter(|m| root.join(&m.dir).join(path).is_file()).collect();
+        let script = attrs.len() == 1 && matches!(attrs[0].value(), "build.gradle" | "build.gradle.kts");
+        let paths_ok = attrs.iter().all(|a| {
+            let p = Path::new(a.value());
+            (p.starts_with("src") || script) && p.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        });
+        if !paths_ok { continue; }
+        let mut owners: Vec<_> = targets.iter()
+            .filter(|m| attrs.iter().all(|a| root.join(&m.dir).join(a.value()).is_file()))
+            .collect();
         if owners.len() > 1 || script {
             // Many modules have src/main/AndroidManifest.xml. A literal
             // source line can distinguish them. Any uncertainty fails open
             // for diagnostics: keep the finding visible.
             let Some(line) = issue.attribute("errorLine1").filter(|l| !l.trim().is_empty()) else { continue; };
+            let primary = attrs[0].value();
             let mut matched = vec![];
             for owner in &owners {
-                let source = root.join(&owner.dir).join(path);
+                let source = root.join(&owner.dir).join(primary);
                 let Ok(contents) = fs::read_to_string(&source) else { matched.clear(); break; };
                 if contents.lines().any(|l| l == line) { matched.push(*owner); }
             }
@@ -479,6 +563,11 @@ fn dependency_baselines(root: &Path, app: &Module, targets: &[&Module]) -> Res<B
         }
         let [owner] = owners.as_slice() else { continue; };
         if owner.path == app.path || owner.lint.baseline.is_some() { continue; }
+        // As for sibling locations, never replay a baseline through a symlink.
+        if !attrs.iter().all(|a| {
+            let source = base.join(&owner.dir).join(a.value());
+            source.canonicalize().is_ok_and(|path| path == source && path.starts_with(&base))
+        }) { continue; }
         entries.entry(&owner.path).or_default().push(text[issue.range()].to_owned());
     }
     for (module, entries) in entries {
@@ -490,17 +579,117 @@ fn dependency_baselines(root: &Path, app: &Module, targets: &[&Module]) -> Res<B
     Ok(result)
 }
 
-fn disabled_checks(m: &Module, report: &Report, manifest_versioned: bool, root: &Module) -> Vec<String> {
-    let mut disabled = m.lint.disable.clone();
-    // Each isolated SDK invocation reads the same project wrapper. Respect
-    // the app's decision for that one project-wide check. Library source
-    // checks and standalone library invocations keep their own policy.
-    if root.kind == ModuleKind::AndroidApplication && root.lint.check_dependencies
+fn inherit_root_policy(m: &Module, report: &Report, root: &Module) -> bool {
+    root.kind == ModuleKind::AndroidApplication && root.lint.check_dependencies
         && m.path != root.path && matches!(report, Report::Module)
-        && root.lint.disable.iter().any(|id| id == "GradleVersion")
-        && !disabled.iter().any(|id| id == "GradleVersion") {
-        disabled.push("GradleVersion".into());
+}
+
+/// What one SDK lint invocation is told, after combining a dependency's own
+/// settings with those of the app that reports it.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Policy {
+    disable: Vec<String>,
+    enable: Vec<String>,
+    check_only: Vec<String>,
+    /// In the order fatal, error, warning, informational.
+    severity: [Vec<String>; 4],
+    allow_errors: bool,
+    warnings_as_errors: bool,
+    check_all_warnings: bool,
+    ignore_warnings: bool,
+}
+
+impl Policy {
+    /// Within one module AGP lets an explicit severity win over `disable`.
+    fn of(m: &Module) -> Res<Policy> {
+        let l = &m.lint;
+        let severity = [&l.fatal, &l.error, &l.warning, &l.informational].map(Clone::clone);
+        let mut seen = BTreeSet::new();
+        for list in &severity {
+            for id in list.iter().collect::<BTreeSet<_>>() {
+                if !seen.insert(id) { return Err(format!("{}: lint {id} has more than one severity", m.path)); }
+            }
+        }
+        Ok(Policy {
+            disable: l.disable.iter().filter(|id| !seen.contains(id)).cloned().collect(),
+            enable: l.enable.clone(), check_only: l.check_only.clone(),
+            allow_errors: l.allow_errors, warnings_as_errors: l.warnings_as_errors,
+            check_all_warnings: l.check_all_warnings, ignore_warnings: l.ignore_warnings, severity,
+        })
     }
+
+    /// AGP analyzes a dependency with the dependency's settings and reports it
+    /// with the app's. So the app can hide or reclassify a finding, but cannot
+    /// start a check there, and a check that only the dependency enables stays
+    /// hidden. `own_xml` holds what the dependency's own lint.xml classifies:
+    /// the app can hide that, but not reclassify it. `own_config` holds the same for its
+    /// lintConfig, which the app does override in Gradle but not in SDK lint.
+    /// Combinations that one SDK invocation cannot express are errors, never
+    /// guesses. One excess remains: SDK lint cannot be told a severity without
+    /// also enabling a check that is off by default.
+    fn reported_by(mut self, m: &Module, app: &Module, own_xml: &BTreeSet<String>, own_config: &BTreeSet<String>, app_config: bool) -> Res<Policy> {
+        let refuse = |own: &str, theirs: &str| Err(format!(
+            "{}: lint cannot combine its {own} with {theirs} of {}; use the same lint settings in both", m.path, app.path));
+        let mut a = Policy::of(app)?;
+        if a.severity.iter().any(|l| !l.is_empty()) && own_xml.contains("all") { return refuse("lint.xml rule for all checks", "the check severities"); }
+        for list in &mut a.severity { list.retain(|id| !own_xml.contains(id)); }
+        if a.severity.iter().flatten().chain(&a.disable).any(|id| own_config.contains(id) || own_config.contains("all")) {
+            return refuse("lintConfig", "the check settings");
+        }
+        let own_severity = self.severity.iter().any(|l| !l.is_empty());
+        if app_config && m.lint.lint_config.is_some() { return refuse("lintConfig", "the lint configuration file"); }
+        if app_config && own_severity { return refuse("check severities", "the lint configuration file"); }
+        if app_config && self.warnings_as_errors && !a.warnings_as_errors { return refuse("warningsAsErrors", "the lint configuration file"); }
+        if a.ignore_warnings {
+            if m.lint.lint_config.is_some() { return refuse("lintConfig", "ignoreWarnings"); }
+            // The app sees the default severity, whatever the library raised it to.
+            self.severity[0].clear();
+            self.severity[1].clear();
+            self.warnings_as_errors = false;
+        }
+        if self.warnings_as_errors && !a.warnings_as_errors && !a.severity[2].is_empty() {
+            return refuse("warningsAsErrors", "the warning severities");
+        }
+        for list in &mut a.severity { list.retain(|id| !self.disable.contains(id)); }
+        let overridden: BTreeSet<&String> = a.severity.iter().flatten().chain(&a.disable).collect();
+        for list in &mut self.severity { list.retain(|id| !overridden.contains(id)); }
+        for (own, theirs) in self.severity.iter_mut().zip(&a.severity) { own.extend(theirs.iter().cloned()); }
+        if self.check_all_warnings && !a.check_all_warnings {
+            self.enable.extend(a.enable.iter().filter(|id| !self.enable.contains(id)).cloned().collect::<Vec<_>>());
+            self.check_all_warnings = false;
+        }
+        self.enable.retain(|id| !a.disable.contains(id) && (a.check_all_warnings
+            || a.enable.iter().chain(a.severity.iter().flatten()).chain(&a.check_only).any(|x| x == id)));
+        for id in a.disable { if !self.disable.contains(&id) { self.disable.push(id); } }
+        // Names may be categories. Only a plain subset has a certain intersection.
+        if self.check_only.is_empty() || !a.check_only.is_empty() && a.check_only.iter().all(|id| self.check_only.contains(id)) {
+            self.check_only = a.check_only;
+        } else if !a.check_only.is_empty() && !self.check_only.iter().all(|id| a.check_only.contains(id)) {
+            return refuse("checkOnly", "the checkOnly list");
+        }
+        self.allow_errors = a.allow_errors;
+        self.warnings_as_errors |= a.warnings_as_errors;
+        self.ignore_warnings |= a.ignore_warnings;
+        // The app may name a check from a registry that this library does not
+        // load. SDK lint reports such a name against the library, and with
+        // warningsAsErrors that fails it. AGP reports only the app's unknown
+        // names, and only against the app.
+        if !self.disable.iter().any(|id| id == "UnknownIssueId") { self.disable.push("UnknownIssueId".into()); }
+        Ok(self)
+    }
+}
+
+/// The checks whose severity a lint.xml file sets.
+fn configured_checks(file: &Path) -> Res<BTreeSet<String>> {
+    if !file.is_file() { return Ok(BTreeSet::new()); }
+    let text = fs::read_to_string(file).map_err(err(file))?;
+    let doc = roxmltree::Document::parse(&text).map_err(|e| format!("{}: {e}", file.display()))?;
+    Ok(doc.root_element().children().filter(|n| n.has_tag_name("issue") && n.has_attribute("severity"))
+        .flat_map(|n| n.attribute("id").unwrap_or_default().split(',')).map(|id| id.trim().to_owned()).collect())
+}
+
+fn disabled_checks(m: &Module, report: &Report, manifest_versioned: bool, policy: &Policy) -> Vec<String> {
+    let mut disabled = policy.disable.clone();
     if !matches!(report, Report::Test) && (m.kind == ModuleKind::AndroidApplication || m.is_feature()) && manifest_versioned
         && !disabled.iter().any(|s| s == "MissingVersion") {
         disabled.push("MissingVersion".into());
@@ -681,6 +870,11 @@ impl Engine {
             }
             let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
             if generated.is_file() { item(r#"resource generated="true""#, &generated); }
+            if m.features.google_services {
+                for f in files::list(&at.join("generated-res/google-services"), &|n| n.ends_with(".xml")) {
+                    item(r#"resource generated="true""#, &f);
+                }
+            }
             if m.android.is_some() && (m.fixtures_of.is_none() || m.fixtures_android_resources()) {
                 for set in self.sets(m) {
                     let file = dir.join("src").join(set).join("AndroidManifest.xml");
@@ -739,20 +933,43 @@ impl Engine {
         // Lint otherwise prints library paths relative to each possibly
         // different module, making an aggregate report ambiguous.
         let root_lint = &root.lint;
+        let inherit = inherit_root_policy(m, &report, root);
         let aggregate_xml = !matches!(report, Report::Test) && root_lint.check_dependencies && root_lint.xml_report;
         if matches!(report, Report::Combined) || aggregate_xml { cmd.arg("--fullpath"); }
         if offline { cmd.arg("--offline"); }
         if vital { cmd.arg("--fatalOnly"); }
-        if !l.allow_errors { cmd.arg("--exitcode"); }
-        if l.warnings_as_errors { cmd.arg("-Werror"); }
+        let app_config = root_lint.lint_config.as_ref().map(|f| self.p.root.join(&root.dir).join(f))
+            .or_else(|| Some(self.p.root.join(&root.dir).join("lint.xml")).filter(|f| f.is_file()));
+        let mut policy = Policy::of(m)?;
+        if inherit {
+            if root_lint.lint_config.is_some() && self.p.root.join(&root.dir).join("lint.xml").is_file() {
+                return Err(format!("{}: lint cannot combine lintConfig and lint.xml for {}; keep one", root.path, m.path));
+            }
+            let own_config = l.lint_config.as_ref().map(|f| configured_checks(&dir.join(f))).transpose()?.unwrap_or_default();
+            policy = policy.reported_by(m, root, &configured_checks(&dir.join("lint.xml"))?, &own_config, app_config.is_some())?;
+        }
+        if !policy.allow_errors { cmd.arg("--exitcode"); }
+        if policy.warnings_as_errors { cmd.arg("-Werror"); }
+        if policy.check_all_warnings { cmd.arg("-Wall"); }
+        if policy.ignore_warnings { cmd.arg("--nowarn"); }
         let manifest_versioned = if !matches!(report, Report::Test) && (m.kind == ModuleKind::AndroidApplication || m.is_feature()) {
             let manifest = at.join("AndroidManifest.xml");
             versioned(&fs::read_to_string(&manifest).map_err(err(&manifest))?)
         } else {
             false
         };
-        let disabled = disabled_checks(m, &report, manifest_versioned, root);
+        let disabled = disabled_checks(m, &report, manifest_versioned, &policy);
         if !disabled.is_empty() { cmd.arg("--disable").arg(disabled.join(",")); }
+        let [fatal, error, warning, info] = &policy.severity;
+        for (flag, ids) in [("--enable", &policy.enable), ("--check", &policy.check_only),
+            ("--fatal", fatal), ("--error", error), ("--warning", warning), ("--info", info)] {
+            if !ids.is_empty() { cmd.arg(flag).arg(ids.join(",")); }
+        }
+        let config_file = l.lint_config.as_ref().map(|f| dir.join(f)).or(app_config.filter(|_| inherit));
+        if let Some(file) = config_file {
+            if !file.is_file() { return Err(format!("lint config is missing: {}", file.display())); }
+            cmd.arg("--config").arg(file);
+        }
         if let Some(f) = &l.baseline {
             let file = dir.join(f);
             if !file.is_file() { return Err(format!("lint baseline is missing: {}", file.display())); }
@@ -838,20 +1055,40 @@ mod tests {
         let app = root.join("app/AndroidManifest.xml");
         let lib = root.join("lib/AndroidManifest.xml");
         crate::files::write(&app, br#"<manifest xmlns:a="http://schemas.android.com/apk/res/android">
+            <uses-sdk a:minSdkVersion="24" a:targetSdkVersion="37"/>
             <uses-permission a:name="granted"/>
             <uses-permission a:name="limited" a:maxSdkVersion="28"/>
             <uses-permission-sdk-23 a:name="versioned"/>
             <uses-permission a:name="${unknown}"/>
         </manifest>"#).unwrap();
-        for original in ["<manifest/>", "<manifest><application/></manifest>"] {
+        for original in [
+            "<manifest/>",
+            "<manifest><application/></manifest>",
+            r#"<manifest><uses-sdk data="a>b"></uses-sdk></manifest>"#,
+            r#"<manifest><uses-sdk xmlns:a="http://schemas.android.com/apk/res/android" a:minSdkVersion="26"/></manifest>"#,
+            r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-sdk android:minSdkVersion="26"/><application/></manifest>"#,
+        ] {
             crate::files::write(&lib, original.as_bytes()).unwrap();
             let projected = super::lint_library_manifest(&lib, &app).unwrap();
             let text = std::fs::read_to_string(projected).unwrap();
             let doc = roxmltree::Document::parse(&text).unwrap();
-            let names: Vec<_> = doc.descendants().filter_map(|n| n.attribute(("http://schemas.android.com/apk/res/android", "name"))).collect();
+            let names: Vec<_> = doc.descendants().filter(|n| n.has_tag_name("uses-permission"))
+                .filter_map(|n| n.attribute(("http://schemas.android.com/apk/res/android", "name"))).collect();
             assert_eq!(names, ["granted"]);
+            let target_sdks: Vec<_> = doc.descendants().filter(|n| n.has_tag_name("uses-sdk"))
+                .filter_map(|n| n.attribute(("http://schemas.android.com/apk/res/android", "targetSdkVersion"))).collect();
+            assert_eq!(target_sdks, ["37"]);
             assert_eq!(std::fs::read_to_string(&lib).unwrap(), original);
         }
+        // Existing library targetSdkVersion is preserved, never overwritten.
+        let own_target = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/></manifest>"#;
+        crate::files::write(&lib, own_target.as_bytes()).unwrap();
+        let projected = super::lint_library_manifest(&lib, &app).unwrap();
+        let text = std::fs::read_to_string(projected).unwrap();
+        let doc = roxmltree::Document::parse(&text).unwrap();
+        let target_sdks: Vec<_> = doc.descendants().filter(|n| n.has_tag_name("uses-sdk"))
+            .filter_map(|n| n.attribute(("http://schemas.android.com/apk/res/android", "targetSdkVersion"))).collect();
+        assert_eq!(target_sdks, ["35"]);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -887,8 +1124,14 @@ mod tests {
 
     #[test]
     fn isolated_library_lint_disables_unused_resources_without_affecting_combined_reports() {
-        use super::{disabled_checks, Report};
+        use super::{disabled_checks, inherit_root_policy, Policy, Report};
         use tandoor_xdl::project::{Lint, Module, ModuleKind};
+
+        let disabled = |m: &Module, report: &Report, versioned: bool, root: &Module| {
+            let mut policy = Policy::of(m).unwrap();
+            if inherit_root_policy(m, report, root) { policy = policy.reported_by(m, root, &Default::default(), &Default::default(), false).unwrap(); }
+            disabled_checks(m, report, versioned, &policy)
+        };
 
         let make = |kind: ModuleKind, disable: Vec<String>| Module {
             replace: vec![], path: ":m".into(), dir: "m".into(), file: "m/tandoor.xdl".into(),
@@ -897,24 +1140,24 @@ mod tests {
             lint: Lint { disable, ..Default::default() }, android: None, features: Default::default(),
         };
         let lib = make(ModuleKind::AndroidLibrary, vec!["HardcodedText".into()]);
-        assert_eq!(disabled_checks(&lib, &Report::Module, false, &lib), ["HardcodedText", "UnusedResources"]);
+        assert_eq!(disabled(&lib, &Report::Module, false, &lib), ["HardcodedText", "UnusedResources"]);
         // Does not duplicate when already disabled.
         let lib_dup = make(ModuleKind::AndroidLibrary, vec!["UnusedResources".into()]);
-        assert_eq!(disabled_checks(&lib_dup, &Report::Module, false, &lib_dup), ["UnusedResources"]);
+        assert_eq!(disabled(&lib_dup, &Report::Module, false, &lib_dup), ["UnusedResources"]);
         // Combined app reports keep UnusedResources enabled so cross-module resource use is checked.
         let app = make(ModuleKind::AndroidApplication, vec![]);
-        assert_eq!(disabled_checks(&app, &Report::Combined, true, &app), ["MissingVersion"]);
-        assert_eq!(disabled_checks(&app, &Report::Module, false, &app), Vec::<String>::new());
+        assert_eq!(disabled(&app, &Report::Combined, true, &app), ["MissingVersion"]);
+        assert_eq!(disabled(&app, &Report::Module, false, &app), Vec::<String>::new());
         let mut consumer = make(ModuleKind::AndroidApplication, vec!["GradleVersion".into(), "MissingPermission".into()]);
         consumer.path = ":consumer".into();
         consumer.lint.check_dependencies = true;
-        assert_eq!(disabled_checks(&lib, &Report::Module, false, &consumer),
-            ["HardcodedText", "GradleVersion", "UnusedResources"]);
+        assert_eq!(disabled(&lib, &Report::Module, false, &consumer),
+            ["HardcodedText", "GradleVersion", "MissingPermission", "UnknownIssueId", "UnusedResources"]);
         consumer.lint.check_dependencies = false;
-        assert_eq!(disabled_checks(&lib, &Report::Module, false, &consumer), ["HardcodedText", "UnusedResources"]);
+        assert_eq!(disabled(&lib, &Report::Module, false, &consumer), ["HardcodedText", "UnusedResources"]);
         // Test-only reports do not add MissingVersion or UnusedResources.
-        assert_eq!(disabled_checks(&lib, &Report::Test, false, &lib), ["HardcodedText"]);
-        assert_eq!(disabled_checks(&app, &Report::Test, true, &app), Vec::<String>::new());
+        assert_eq!(disabled(&lib, &Report::Test, false, &lib), ["HardcodedText"]);
+        assert_eq!(disabled(&app, &Report::Test, true, &app), Vec::<String>::new());
     }
 
     #[test]
@@ -996,6 +1239,9 @@ mod tests {
             <issue id="SharedPath"><location file="src/AndroidManifest.xml"/></issue>
             <issue id="SharedText" errorLine1="shared"><location file="src/AndroidManifest.xml"/></issue>
             <issue id="WrongModule"><location file="src/Other.kt"/></issue>
+            <issue id="ManySame"><location file="src/OnlyHere.kt" line="1"/><location file="src/AndroidManifest.xml" line="2"/></issue>
+            <issue id="ManySibling"><location file="../compat/src/OnlyHere.kt" line="1"/><location file="../compat/src/AndroidManifest.xml" line="2"/></issue>
+            <issue id="ManyCross"><location file="../compat/src/OnlyHere.kt"/><location file="../strict/src/AndroidManifest.xml"/></issue>
             <issue id="Many"><location file="src/OnlyHere.kt"/><location file="src/Other.kt"/></issue>
             <issue id="Traversal"><location file="src/../src/OnlyHere.kt"/></issue>
             <issue id="Sibling"><location file="../compat/src/AndroidManifest.xml" line="2"/></issue>
@@ -1017,11 +1263,14 @@ mod tests {
         assert_eq!(projected.len(), 1);
         let doc = roxmltree::Document::parse(&projected[":compat"]).unwrap();
         let ids: Vec<_> = doc.descendants().filter_map(|n| n.attribute("id")).collect();
-        assert_eq!(ids, ["UnsafeOptInUsageError", "MissingClass", "Sibling", "Script"]);
+        assert_eq!(ids, ["UnsafeOptInUsageError", "MissingClass", "ManySame", "ManySibling", "Sibling", "Script"]);
         let sibling = doc.descendants().find(|n| n.attribute("id") == Some("Sibling")).unwrap();
         let location = sibling.first_element_child().unwrap();
         assert_eq!(location.attribute("file"), Some("src/AndroidManifest.xml"));
         assert_eq!(location.attribute("line"), Some("2"));
+        let many_sibling = doc.descendants().find(|n| n.attribute("id") == Some("ManySibling")).unwrap();
+        let many_files: Vec<_> = many_sibling.children().filter_map(|n| n.attribute("file")).collect();
+        assert_eq!(many_files, ["src/OnlyHere.kt", "src/AndroidManifest.xml"]);
         crate::files::write(&file, xml.replace("true", "false").as_bytes()).unwrap();
         assert!(super::dependency_baselines(&root, &app_with_baseline, &targets).unwrap().is_empty());
 
@@ -1076,5 +1325,93 @@ mod tests {
         assert_eq!(e.linked_deps(app, &bridged), BTreeSet::from([":leaf".to_string()]));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dependency_policy_matches_what_agp_reports_under_check_dependencies() {
+        use super::{incompatibility, Policy};
+        use tandoor_xdl::project::{Lint, Module, ModuleKind};
+        use std::collections::BTreeSet;
+
+        let make = |path: &str, kind: ModuleKind, lint: Lint| Module {
+            replace: vec![], path: path.into(), dir: path.trim_start_matches(':').into(),
+            file: format!("{}/tandoor.xdl", path.trim_start_matches(':')), kind, tests: None, fixtures_of: None, preset: None,
+            java: 17, kotlin: Default::default(), steps: vec![], processor_options: vec![], dependencies: vec![],
+            sources: vec![], testing: Default::default(), lint, android: None, features: Default::default(),
+        };
+        let ids = |s: &str| s.split_whitespace().map(String::from).collect::<Vec<_>>();
+        let try_with = |own: Lint, theirs: Lint, xml: &str, config: bool| {
+            let lib = make(":lib", ModuleKind::AndroidLibrary, own);
+            let app = make(":app", ModuleKind::AndroidApplication, Lint { check_dependencies: true, ..theirs });
+            Policy::of(&lib).unwrap().reported_by(&lib, &app, &ids(xml).into_iter().collect(), &Default::default(), config)
+        };
+        let with = |own, theirs| try_with(own, theirs, "", false).unwrap();
+        let none = Lint::default;
+
+        // The app hides and reclassifies findings, but never starts a check.
+        let p = with(none(), Lint { enable: ids("X"), check_all_warnings: true, disable: ids("D"), ..none() });
+        assert_eq!(p, Policy { disable: ids("D UnknownIssueId"), ..Default::default() });
+        // A check enabled by the library alone stays hidden.
+        for (own, theirs, enable, all) in [("X", "", "", false), ("X", "X Y", "X", false), ("X", "", "X", true)] {
+            let p = with(Lint { enable: ids(own), ..none() }, Lint { enable: ids(theirs), check_all_warnings: all, ..none() });
+            assert_eq!((p.enable, p.check_all_warnings), (ids(enable), false));
+        }
+        let p = with(Lint { check_all_warnings: true, ..none() }, Lint { enable: ids("X"), ..none() });
+        assert_eq!((p.enable, p.check_all_warnings), (ids("X"), false));
+        let p = with(Lint { error: ids("D E"), enable: ids("D"), disable: ids("O"), ..none() },
+            Lint { disable: ids("D"), warning: ids("E"), fatal: ids("O"), ..none() });
+        assert_eq!((p.disable, p.enable, p.severity), (ids("O D UnknownIssueId"), vec![], [vec![], vec![], ids("E"), vec![]]));
+        // In one module an explicit severity wins over disable.
+        assert_eq!(with(none(), Lint { disable: ids("D"), error: ids("D"), ..none() }).disable, ids("UnknownIssueId"));
+        // Both sides limit the checks.
+        let only = |s: &str| Lint { check_only: ids(s), ..none() };
+        for (own, theirs, both) in [("", "A", "A"), ("A", "", "A"), ("A B", "B", "B"), ("A", "B A", "A")] {
+            assert_eq!(with(only(own), only(theirs)).check_only, ids(both));
+        }
+        assert!(try_with(only("A"), only("B"), "", false).is_err());
+        // The app alone decides if errors fail its report.
+        assert!(!with(Lint { allow_errors: true, ..none() }, none()).allow_errors);
+        assert!(with(none(), Lint { allow_errors: true, ..none() }).allow_errors);
+        // ignoreWarnings goes by the severity the app sees.
+        let p = with(Lint { error: ids("E"), warning: ids("W"), warnings_as_errors: true, ..none() }, Lint { ignore_warnings: true, ..none() });
+        assert_eq!((p.warnings_as_errors, p.ignore_warnings, p.severity), (false, true, [vec![], vec![], ids("W"), vec![]]));
+        assert!(with(none(), Lint { warnings_as_errors: true, ..none() }).warnings_as_errors);
+        // A library's own lint.xml keeps its severity, but the app can hide the check.
+        let p = try_with(none(), Lint { disable: ids("D X"), error: ids("E Y"), ..none() }, "X Y", false).unwrap();
+        assert_eq!((p.disable, p.severity), (ids("D X UnknownIssueId"), [vec![], ids("E"), vec![], vec![]]));
+        // One SDK invocation cannot express these.
+        let lib = make(":lib", ModuleKind::AndroidLibrary, none());
+        for theirs in [Lint { disable: ids("C"), ..none() }, Lint { error: ids("C"), ..none() }] {
+            let app = make(":app", ModuleKind::AndroidApplication, theirs);
+            assert!(Policy::of(&lib).unwrap().reported_by(&lib, &app, &BTreeSet::new(), &ids("C").into_iter().collect(), false).is_err());
+        }
+        assert!(try_with(none(), Lint { error: ids("D"), ..none() }, "all", false).is_err());
+        assert!(try_with(Lint { error: ids("E"), ..none() }, none(), "", true).is_err());
+        assert!(try_with(Lint { lint_config: Some("l.xml".into()), ..none() }, none(), "", true).is_err());
+        assert!(try_with(Lint { warnings_as_errors: true, ..none() }, Lint { warning: ids("W"), ..none() }, "", false).is_err());
+        assert!(Policy::of(&make(":lib", ModuleKind::AndroidLibrary, Lint { error: ids("E"), fatal: ids("E"), ..none() })).is_err());
+
+        let app = make(":app", ModuleKind::AndroidApplication, Lint { error: ids("E"), lint_config: Some("r.xml".into()), ..none() });
+        let lib = make(":lib", ModuleKind::AndroidLibrary, none());
+        assert_eq!(incompatibility(&app, &lib, false, false, &BTreeSet::new(), &BTreeSet::new()), ["module lint.xml", "different lint policy"]);
+    }
+
+    #[test]
+    fn lint_xml_names_only_the_checks_it_classifies() {
+        let file = std::env::temp_dir().join(crate::files::unique()).join("lint.xml");
+        assert!(super::configured_checks(&file).unwrap().is_empty());
+        crate::files::write(&file, br#"<lint><issue id="A, B" severity="error"/><issue id="C"><ignore path="x"/></issue></lint>"#).unwrap();
+        assert_eq!(super::configured_checks(&file).unwrap().into_iter().collect::<Vec<_>>(), ["A", "B"]);
+        crate::files::write(&file, b"<lint>").unwrap();
+        assert!(super::configured_checks(&file).is_err());
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn registries_align_only_across_names_of_one_artifact() {
+        let resolved = [("g:a", "a.jar"), ("g:b-android", "b.jar")].map(|(k, v)| (k.to_owned(), v.into())).into();
+        let twin = |id: &str| super::resolved_twin(&resolved, id).and_then(|p| p.to_str());
+        assert_eq!([twin("g:a"), twin("g:a-android"), twin("g:b"), twin("g:c"), twin("h:a")],
+            [Some("a.jar"), Some("a.jar"), Some("b.jar"), None, None]);
     }
 }

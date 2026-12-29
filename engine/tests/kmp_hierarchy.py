@@ -27,7 +27,7 @@ include ':shared'
     id 'com.android.kotlin.multiplatform.library' version '9.3.2'
 }
 kotlin {
-    jvm()
+    jvm { compilerOptions { moduleName.set("desktopShared") } }
     android { namespace = 'sample.shared'; compileSdk = 36; minSdk = 24 }
     iosSimulatorArm64()
     iosArm64()
@@ -49,13 +49,14 @@ kotlin {
     def source(name, body):
         return write(root, f"shared/src/{name}Main/kotlin/{name}.kt", "package sample\n" + body + "\n")
 
-    source("common", "class Common")
+    # Kotlin puts the name of the module into the name of an internal member.
+    source("common", "class Common { internal fun hidden() = 1 }")
     source("nonWeb", "expect fun target(): String\nfun job() = kotlinx.coroutines.Job().isActive")
     extra = source("nonAndroid", 'fun other() = "one"')
     source("jvm", 'actual fun target() = other()')
     source("ios", 'actual fun target() = other()')
     source("android", 'actual fun target() = "android"')
-    subprocess.run(["./gradlew", ":shared:jvmJar", "--no-configuration-cache", "-q"], cwd=root, check=True)
+    subprocess.run(["./gradlew", ":shared:jvmJar", ":shared:bundleAndroidMainAar", "--no-configuration-cache", "-q"], cwd=root, check=True)
     result = tandoor(root, "import")
     assert not result["gaps"], result
     config = root / "shared/tandoor.xdl"
@@ -67,16 +68,30 @@ kotlin {
     def build(target, offline=False):
         return tandoor(root, "build", ":shared", "--target", target, "--locked", *(["--offline"] if offline else []))
 
+    def inspect_jar(path):
+        with ZipFile(path) as jar:
+            return jar.namelist(), jar.read("sample/Common.class")
+
+    def inspect(path):
+        if path.suffix == ".aar":
+            with ZipFile(path) as aar:
+                return inspect_jar(io.BytesIO(aar.read("classes.jar")))
+        return inspect_jar(path)
+
+    gradle_build = root / "shared/build"
+    theirs = {
+        "jvm": inspect(gradle_build / "libs/shared-jvm.jar")[1],
+        "android": inspect(gradle_build / "outputs/aar/shared.aar")[1],
+    }
+    assert b"hidden$desktopShared" in theirs["jvm"]
+    assert b"hidden$hierarchy_shared" in theirs["android"]
+
     def hashes(offline=False):
         jars = {}
         for target, product in [("android", "aar"), ("jvm", "jar")]:
             output = Path(build(target, offline)[product])
-            with ZipFile(output) as package:
-                if target == "android":
-                    with ZipFile(io.BytesIO(package.read("classes.jar"))) as classes:
-                        members = classes.namelist()
-                else:
-                    members = package.namelist()
+            members, ours = inspect(output)
+            assert ours == theirs[target], f"{target}: Common differs from Gradle's"
             assert "sample/NonWebKt.class" in members, members
             assert ("sample/NonAndroidKt.class" in members) == (target == "jvm"), members
             jars[target] = hashlib.sha256(output.read_bytes()).hexdigest()
@@ -105,6 +120,13 @@ kotlin {
     changed = write(root, "changed.json", json.dumps(data))
     error = tandoor(root, "check", "--model", str(changed), ok=False)
     assert "jvm main source set hierarchy differs" in str(error), error
+    for target in ["android", "jvm"]:
+        data = json.loads(model.read_text())
+        shared = next(m for m in data["modules"] if m["path"] == ":shared")
+        shared["kmp"]["targets"][target]["moduleName"] += "x"
+        changed = write(root, "changed.json", json.dumps(data))
+        error = tandoor(root, "check", "--model", str(changed), ok=False)
+        assert f"KMP {target} Kotlin module name differs" in str(error), error
     print("KMP custom hierarchy import, target isolation, edit, clean, undo and drift checks passed.")
 
 

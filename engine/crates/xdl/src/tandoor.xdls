@@ -440,12 +440,18 @@ record Kotlin {
 record Lint {
   /// Existing Android lint baseline, relative to the module.
   baseline: String?
+  /// Lint XML configuration file, relative to the module.
+  lintConfig: String?
   /// Run fatal checks before packaging a non-debuggable app.
   checkReleaseBuilds: Bool = false
   /// Treat lint warnings as errors.
   warningsAsErrors: Bool = false
   /// Report errors without stopping the lint command.
   allowErrors: Bool = false
+  /// Check all warnings, including those off by default.
+  checkAllWarnings: Bool = false
+  /// Ignore all warnings and report errors only.
+  ignoreWarnings: Bool = false
   /// Writes what it finds as XML.
   xmlReport: Bool = false
   /// Writes what it finds as SARIF, which code hosts show.
@@ -456,6 +462,18 @@ record Lint {
   ignoreTestSources: Bool = false
   /// Checks that are not run.
   disable: [String]?
+  /// Checks enabled in addition to the defaults.
+  enable: [String]?
+  /// Run only these specific checks.
+  checkOnly: [String]?
+  /// Checks promoted to fatal severity.
+  fatal: [String]?
+  /// Checks promoted to error severity.
+  error: [String]?
+  /// Checks set to warning severity.
+  warning: [String]?
+  /// Checks set to informational severity.
+  informational: [String]?
   /// More checks: modules or libraries that hold them.
   checks: [Notation]?
   /// The module with lint checks that this library brings to those who use it.
@@ -1184,6 +1202,8 @@ record KmpAndroid with Android {
   deviceTest: Bool = false
   /// Instrumentation runner for this target's device tests.
   deviceRunner: String?
+  /// Name used in this target's Kotlin metadata and internal JVM member names. Overrides `kotlin.moduleName`.
+  moduleName: String?
   /// Required resource prefix.
   resourcePrefix: ResourcePrefix?
   /// Shrinker rules for the consuming application.
@@ -1198,6 +1218,8 @@ record KmpJvm {
   java: Int?
   /// Custom JVM target name (for example "desktop" for jvm("desktop")). Defaults to "jvm".
   name: String?
+  /// Name used in this target's Kotlin metadata and internal JVM member names. Overrides `kotlin.moduleName`.
+  moduleName: String?
 }
 
 /// Linux native library.

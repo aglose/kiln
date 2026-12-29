@@ -253,9 +253,7 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             l.push("Licensee asset metadata could not be verified".into());
         }
         let licensee_edges = licensee.then(|| crate::licensee::edges(path, x["variant"].as_str().unwrap()));
-        let google = m.features.google_services && x["verifiedGoogleServicesRelease"] == true
-            && x["variant"] == "release" && x["kind"] == "androidApplication"
-            && words(&x["plugins"]).contains(&"com.google.gms.googleservices.GoogleServicesPlugin");
+        let google = verified_google_services_release(x, m);
         for work in words(&x["extraWork"]) {
             if google && ["extractDeepLinksRelease", "mapReleaseSourceSetPaths", "mergeReleaseResources", "packageReleaseResources"]
                 .iter().any(|task| work == format!("task {path}:processReleaseGoogleServices wired to {path}:{task}")) { continue; }
@@ -335,6 +333,12 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
     covered
 }
 
+fn verified_google_services_release(x: &Value, m: &Module) -> bool {
+    m.features.google_services && x["verifiedGoogleServicesRelease"] == true
+        && x["variant"] == "release" && x["kind"] == "androidApplication"
+        && words(&x["plugins"]).contains(&"com.google.gms.googleservices.GoogleServicesPlugin")
+}
+
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
     let generated = base.join("build/generated");
     // The JVM Compose plugin registers these roots even when no resources
@@ -364,30 +368,51 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
 }
 
 // The resolved test graph can still contain an older transitive copy after a
-// direct request disappears from an existing XDL file. Compare declarations
-// in the device source set, not the resolved class path or inherited sets.
+// direct request disappears from an existing XDL file. Compare declarations in
+// both directions in the device source set, not the resolved class path or inherited sets.
 fn kmp_device_dependencies(set: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     use tandoor_xdl::project::{Bucket, Scope};
     for (name, bucket) in [("api", Bucket::Api), ("implementation", Bucket::Implementation),
                           ("compileOnly", Bucket::CompileOnly), ("runtimeOnly", Bucket::RuntimeOnly)] {
-        let Some(declared) = set.get(name) else { continue };
-        let matches = declared.as_array().is_some_and(|deps| deps.iter().all(|dep| {
-            let mut ours = m.dependencies.iter().filter(|d| d.scope == Scope::Device && d.bucket == bucket
-                && d.source_set.as_deref() == Some("androidDeviceTest") && d.test_fixtures == (dep["testFixtures"] == true));
+        let ours: Vec<_> = m.dependencies.iter().filter(|d| d.scope == Scope::Device && d.bucket == bucket
+            && d.source_set.as_deref() == Some("androidDeviceTest")).collect();
+        let declared = match set.get(name) {
+            None => &[][..],
+            Some(Value::Array(deps)) => deps.as_slice(),
+            Some(_) => {
+                out.push(format!("KMP androidDeviceTest {name} dependency missing or different in XDL"));
+                continue;
+            }
+        };
+        let dep_matches = |dep: &Value, d: &tandoor_xdl::project::Dependency| -> bool {
+            if d.test_fixtures != (dep["testFixtures"] == true) { return false; }
             if let Some(files) = dep["files"].as_array() {
-                return files.iter().all(|f| f.as_str().is_some_and(|path| {
+                return files.iter().any(|f| f.as_str().is_some_and(|path| {
                     let relative = Path::new(path).strip_prefix(root).unwrap_or(Path::new(path));
-                    ours.clone().any(|d| matches!(&d.on, On::File(file) if Path::new(file) == relative))
+                    matches!(&d.on, On::File(file) if Path::new(file) == relative)
                 }));
             }
-            ours.any(|d| match &d.on {
+            match &d.on {
                 On::Module(path) => dep["module"].as_str() == Some(p.module(path).map_or(path.as_str(), Module::project_path)),
                 On::Library(lib) | On::Platform(lib) => dep["lib"] == lib.to_string()
                     && (dep["bom"] == true) == matches!(&d.on, On::Platform(_)),
                 On::File(_) => false,
-            })
-        }));
-        if !matches { out.push(format!("KMP androidDeviceTest {name} dependency missing or different in XDL")); }
+            }
+        };
+        let gradle_covered = declared.iter().all(|dep| {
+            if let Some(files) = dep["files"].as_array() {
+                return files.iter().all(|f| f.as_str().is_some_and(|path| {
+                    let relative = Path::new(path).strip_prefix(root).unwrap_or(Path::new(path));
+                    ours.iter().any(|d| d.test_fixtures == (dep["testFixtures"] == true)
+                        && matches!(&d.on, On::File(file) if Path::new(file) == relative))
+                }));
+            }
+            ours.iter().any(|d| dep_matches(dep, d))
+        });
+        let xdl_covered = ours.iter().all(|d| declared.iter().any(|dep| dep_matches(dep, d)));
+        if !gradle_covered || !xdl_covered {
+            out.push(format!("KMP androidDeviceTest {name} dependency missing or different in XDL"));
+        }
     }
 }
 
@@ -432,6 +457,13 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
             }
         }
         if !cfg.is_object() { out.push(format!("Gradle has no KMP target {}",k.target)); continue; }
+        if matches!(k.target, "jvm" | "android") {
+            // It is part of the names of internal members, and so of the bytecode.
+            let ours = crate::compile::name(module);
+            if cfg["moduleName"].as_str().is_some_and(|n| n != ours) {
+                out.push(format!("KMP {} Kotlin module name differs", k.target));
+            }
+        }
         if k.target == "jvm" {
             let expected_name = cfg["targetName"].as_str().unwrap_or("jvm");
             if k.target_name != expected_name {
@@ -608,6 +640,8 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
                         .any(|(name, path)| *name == k && crate::files::plain(&base.join(path)) == crate::files::plain(d))
             }) { continue; }
             if generated(x, m, &base, d) || k == "assets" && asset_dirs.contains(&files::plain(d)) { continue; }
+            if k == "res" && d == base.join("build/generated/res/processReleaseGoogleServices")
+                && verified_google_services_release(x, m) { continue; }
             if kind == "kotlin" && m.features.sql_delight.as_ref().is_some_and(|sql| {
                 x["variant"].as_str().is_some_and(|v| d == base.join("build/generated/sqldelight/code").join(&sql.database).join(v))
                     && tandoor_xdl::sqldelight::model(x).as_ref() == Some(sql)
@@ -1084,9 +1118,25 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
         let lint = &a["lint"];
         if lint.is_object() {
             check("lint baseline", lint["baseline"].as_str() != m.lint.baseline.as_deref());
-            check("lint disable", lint["disable"].is_array() && words(&lint["disable"]).into_iter().collect::<BTreeSet<_>>() != m.lint.disable.iter().map(String::as_str).collect());
-            for (name, value) in [("release", m.lint.check_release_builds), ("dependencies", m.lint.check_dependencies), ("warningsAsErrors", m.lint.warnings_as_errors), ("abortOnError", !m.lint.allow_errors)] {
-                check(&format!("lint {name}"), lint[name].as_bool().is_some_and(|x| x != value));
+            check("lint lintConfig", lint["lintConfig"].as_str() != m.lint.lint_config.as_deref());
+            for (field, ours) in [
+                ("disable", &m.lint.disable), ("enable", &m.lint.enable), ("checkOnly", &m.lint.check_only),
+                ("fatal", &m.lint.fatal), ("error", &m.lint.error), ("warning", &m.lint.warning),
+                ("informational", &m.lint.informational),
+            ] {
+                let malformed = !lint[field].is_null() && !lint[field].as_array().is_some_and(|ids| ids.iter().all(Value::is_string));
+                check(&format!("lint {field}"), malformed
+                    || words(&lint[field]).into_iter().collect::<BTreeSet<_>>() != ours.iter().map(String::as_str).collect());
+            }
+            for (name, value) in [
+                ("release", m.lint.check_release_builds), ("dependencies", m.lint.check_dependencies),
+                ("warningsAsErrors", m.lint.warnings_as_errors), ("abortOnError", !m.lint.allow_errors),
+                ("ignoreTestSources", m.lint.ignore_test_sources), ("checkAllWarnings", m.lint.check_all_warnings),
+                ("ignoreWarnings", m.lint.ignore_warnings),
+            ] {
+                // A missing flag has the same default as a fresh conversion.
+                check(&format!("lint {name}"), if lint[name].is_null() { value != (name == "abortOnError") }
+                    else { lint[name].as_bool() != Some(value) });
             }
         }
         check("compileSdkMinor", a["compileSdkMinor"].as_i64().unwrap_or(0) != k.compile_sdk_minor.unwrap_or(0));
@@ -1257,6 +1307,31 @@ mod tests {
         }
         assert!(!check(serde_json::json!({"runtimeOnly":[{"lib":"a:device:2"}]})).is_empty());
         assert!(!check(serde_json::json!({"implementation":[{"lib":"a:device:2","bom":true}]})).is_empty());
+        // Removing a dependency in Gradle while it remains in XDL must also fail closed.
+        assert_eq!(check(serde_json::json!({})), ["KMP androidDeviceTest implementation dependency missing or different in XDL"]);
+        files::remove(&dir).unwrap();
+    }
+    #[test]
+    fn kmp_module_names_must_match_for_each_target() {
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        files::write(&dir.join("tandoor.xdl"), br#"project {
+            name "demo"
+            tools { kotlin "2.4.21", androidPlugin "9.6.0-alpha08" }
+        }"#).unwrap();
+        files::write(&dir.join("core/tandoor.xdl"), br#"kmpLibrary {
+            android { namespace "a.core", compileSdk 37, minSdk 33, moduleName "demo:core" }
+            jvm {}
+        }"#).unwrap();
+        let p = tandoor_xdl::load(&dir, &[]).unwrap();
+        let check = |android: &str, jvm: &str| {
+            let mut gaps = vec![];
+            let model = serde_json::json!({"kmp": {"targets": {"android": {"moduleName": android}, "jvm": {"moduleName": jvm}}, "sourceSets": {}, "gaps": []}});
+            kmp(&model, p.module(":core").unwrap(), &p, dir.to_str().unwrap(), &mut gaps);
+            gaps.retain(|g| g.contains("module name")); gaps
+        };
+        assert!(check("demo:core", "core").is_empty());
+        assert_eq!(check("core", "core"), ["KMP android Kotlin module name differs"]);
+        assert_eq!(check("demo:core", "demo:core"), ["KMP jvm Kotlin module name differs"]);
         files::remove(&dir).unwrap();
     }
     #[test]
@@ -2140,7 +2215,49 @@ mod tests {
         release["verifiedGoogleServicesRelease"] = true.into();
         assert!(!blocked(&release, "googleServices {}"));
         assert!(blocked(&release, ""));
+        // Verified Google Services 4.6.0 release resource output directory is accepted only when verified.
+        release["variantSources"] = serde_json::json!({"res": ["ROOT/app/build/generated/res/processReleaseGoogleServices"]});
+        let has_res_gap = |model: &Value, feature| gaps_with(&model.to_string(), feature).iter()
+            .any(|g| g.contains("generated/res/processReleaseGoogleServices"));
+        assert!(!has_res_gap(&release, "googleServices {}"));
+        assert!(has_res_gap(&release, ""));
+        let mut unverified_res = release.clone();
+        unverified_res["verifiedGoogleServicesRelease"] = false.into();
+        assert!(has_res_gap(&unverified_res, "googleServices {}"));
+        let mut wrong_kind = release.clone();
+        wrong_kind["variantSources"] = serde_json::json!({"assets": ["ROOT/app/build/generated/res/processReleaseGoogleServices"]});
+        assert!(has_res_gap(&wrong_kind, "googleServices {}"));
+        let mut nested_res = release.clone();
+        nested_res["variantSources"] = serde_json::json!({"res": ["ROOT/app/build/generated/res/processReleaseGoogleServices/extra"]});
+        assert!(has_res_gap(&nested_res, "googleServices {}"));
         release["extraWork"].as_array_mut().unwrap().push("task :app:processReleaseGoogleServices wired to :app:compileReleaseKotlin".into());
         assert!(blocked(&release, "googleServices {}"));
+    }
+
+    #[test]
+    fn lint_policy_settings_fail_closed_on_drift() {
+        let model = r#"{"android":{"lint":{"baseline":"lint-baseline.xml","lintConfig":"custom-lint.xml","ignoreTestSources":true,"checkAllWarnings":true,"ignoreWarnings":false,"disable":["A"],"enable":["B"],"checkOnly":["C"],"fatal":["D"],"error":["E"],"warning":["F"],"informational":["G"]}}}"#;
+        let xdl = r#"lint { baseline "lint-baseline.xml", lintConfig "custom-lint.xml", ignoreTestSources true, checkAllWarnings true, disable ["A"], enable ["B"], checkOnly ["C"], fatal ["D"], error ["E"], warning ["F"], informational ["G"] }"#;
+        assert!(gaps_with(model, xdl).is_empty(), "{:?}", gaps_with(model, xdl));
+        for malformed in [r#"{"ignoreWarnings":"false"}"#, r#"{"enable":[42]}"#, r#"{"error":"E"}"#] {
+            let change = format!(r#"{{"android":{{"lint":{malformed}}}}}"#);
+            assert!(gaps_with(&change, "").iter().any(|g| g.contains("lint ")));
+        }
+        assert!(gaps_with(r#"{"android":{"lint":{}}}"#, "lint { ignoreWarnings true }").iter().any(|g| g.contains("lint ignoreWarnings")));
+        for drop_piece in [
+            r#"ignoreTestSources true, "#,
+            r#"lintConfig "custom-lint.xml", "#,
+            r#"checkAllWarnings true, "#,
+            r#"enable ["B"], "#,
+            r#"checkOnly ["C"], "#,
+            r#"fatal ["D"], "#,
+            r#"error ["E"], "#,
+            r#"warning ["F"], "#,
+            r#"informational ["G"]"#,
+        ] {
+            let drifted = xdl.replace(drop_piece, "");
+            let found = gaps_with(model, &drifted);
+            assert!(found.iter().any(|g| g.contains("lint ")), "{drop_piece}: {found:?}");
+        }
     }
 }

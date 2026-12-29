@@ -395,6 +395,12 @@ inside `android {}` for libraries with no Android resources or R class.
 An import reads the Android plugin setting. Supplying Android res files
 with the switch off fails the build.
 
+Gradle can name the Kotlin module of each target differently, for example
+`demo:core` for Android. Kotlin puts that name into internal member names and
+metadata, so the import writes `moduleName` into `android {}` or `jvm {}` when
+it is not the last part of the module's path, and reports a difference.
+Models imported by older versions lack it: import again.
+
 Native builds apply the locked Metro compiler plugin and its options
 before Compose and serialization. Metro runs in a standalone compiler.
 The KLIB records the short module name and KDoc used in Objective-C headers.

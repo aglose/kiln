@@ -1404,6 +1404,40 @@ class ReleaseQualificationTests(unittest.TestCase):
             hr.main(["diagnose", "--reference", str(self.ref_aab), "--candidate", str(self.cand_aab)])
         self.assertIn("no static AAB parity differences found", hbuf.getvalue())
 
+    def test_diagnose_external_reports_require_both_sides_and_redact_all_drift(self):
+        self._make_matching_pair(
+            ref={"r8_dir_mapping": "org.private.StaleReference -> a:\n"},
+            cand={"r8_dir_mapping": "org.private.StaleCandidate -> b:\n",
+                  "r8_dir_config": "-keep class org.private.Rule { *; }\n",
+                  "r8_dir_seeds": "org.private.Seed\n"},
+        )
+        args = ["diagnose", "--reference", str(self.ref_aab), "--candidate", str(self.cand_aab),
+                "--reference-r8", str(self.ref_r8), "--json"]
+
+        def blocked(argv):
+            buf = io.StringIO()
+            with redirect_stdout(buf), self.assertRaises(SystemExit) as exited:
+                hr.main(argv)
+            self.assertEqual(exited.exception.code, 1)
+            self.assertNotIn("org.private", buf.getvalue())
+            self.assertNotIn(str(self.root), buf.getvalue())
+            result = json.loads(buf.getvalue())
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["authorizes_qualification"])
+            self.assertEqual(result["scope"], "static-aab-diagnostics-only")
+            return result
+
+        self.assertIn("both", blocked(args)["error"])
+        args.extend(["--candidate-r8", str(self.cand_r8)])
+        result = blocked(args)
+        self.assertTrue(result["external_r8_checked"])
+        self.assertEqual([f["category"] for f in result["findings"]],
+                         ["r8_reports", "r8_reports", "r8_configuration", "r8_seeds"])
+        (self.cand_r8 / "r8/seeds.txt").unlink()
+        self.assertIn("presence differs", blocked(args)["findings"][-1]["message"])
+        (self.cand_r8 / "mapping.txt").unlink()
+        self.assertIn("missing R8 mapping", blocked(args)["error"])
+
     def test_gate_clones_cleanly_strips_secrets_and_wires_release_qualification(self):
         # Verify checkout excludes ignored credentials and uncommitted edits.
         source = self.root / "source"
@@ -1469,7 +1503,7 @@ class ReleaseQualificationTests(unittest.TestCase):
         with patch.object(homesafe.subprocess, "run", side_effect=fake_subproc), \
                 patch.object(hr, "qualify", return_value={"ok": True, "unverified_limits": list(hr.UNVERIFIED_RUNTIME_LIMITS)}) as q, \
                 patch.dict(os.environ, JAVA_HOME="/jdk", ANDROID_KEYSTORE_PASSWORD="top-secret",
-                           TANDOOR_REMOTE_CACHE_URL="https://private.invalid"):
+                           TANDOOR_CMDLINE_TOOLS="24.0", TANDOOR_REMOTE_CACHE_URL="https://private.invalid"):
             work = self.root / "w-gate"
             work.mkdir()
             res = hr.gate(source, work, expected_cert_sha256=SYNTHETIC_FP)
@@ -1477,16 +1511,113 @@ class ReleaseQualificationTests(unittest.TestCase):
         self.assertEqual([args[1] for args, _ in commands], ["clone", "import", "check", "--no-daemon", "build"])
         self.assertIn("--android-only", commands[1][0])
         self.assertIn("--offline", commands[2][0])
+        self.assertIn("--no-build-cache", commands[3][0])
         self.assertEqual(commands[3][0][-1], ":androidApp:bundleRelease")
         self.assertIn("--bundle", commands[4][0])
         self.assertIn("--locked", commands[4][0])
         for env in envs:
             self.assertNotIn("ANDROID_KEYSTORE_PASSWORD", env)
             self.assertNotIn("TANDOOR_REMOTE_CACHE_URL", env)
+            self.assertEqual(env.get("TANDOOR_CMDLINE_TOOLS"), "24.0")
         self.assertEqual(q.call_count, 1)
         self.assertEqual(q.call_args.kwargs["expected_cert_sha256"], SYNTHETIC_FP)
         self.assertTrue(str(q.call_args.kwargs["reference_r8"]).endswith("androidApp/build/outputs/mapping/release"))
         self.assertTrue(str(q.call_args.kwargs["candidate_r8"]).endswith(".tandoor/release/androidApp"))
+
+    def test_diagnose_source_checks_unsigned_aabs_and_r8_reports_without_authorizing(self):
+        source = self.root / "src-diag"
+        source.mkdir()
+        self._make_matching_pair(
+            ref={"include_sig": False},
+            cand={"include_sig": False},
+        )
+        # diagnose_aabs with allow_unsigned=True tolerates symmetric unsigned AABs (noting it)
+        # while catching one-sided signing or R8 configuration/seeds differences.
+        ok_diag = hr.diagnose_aabs(
+            self.ref_aab, self.cand_aab,
+            reference_r8=self.ref_r8, candidate_r8=self.cand_r8,
+            allow_unsigned=True,
+        )
+        self.assertTrue(ok_diag["ok"])
+        self.assertFalse(ok_diag["authorizes_qualification"])
+        self.assertEqual(ok_diag["scope"], "static-aab-diagnostics-only")
+        self.assertTrue(any("unsigned" in n for n in ok_diag["notes"]))
+        self.assertTrue(ok_diag["external_r8_checked"])
+        self.assertFalse(hr.diagnose_aabs(self.ref_aab, self.cand_aab)["ok"])
+        with self._mock_jdk(), self.assertRaisesRegex(hr.Blocked, "missing META-INF/MANIFEST.MF"):
+            hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                       reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env)
+
+        # R8 configuration mismatch is reported in diagnose_aabs when R8 dirs are supplied.
+        (self.cand_r8 / "r8/configuration.txt").write_text("-keep class org.private.OnlyInTandoor { *; }\n", encoding="utf-8")
+        bad_cfg = hr.diagnose_aabs(
+            self.ref_aab, self.cand_aab,
+            reference_r8=self.ref_r8, candidate_r8=self.cand_r8,
+            allow_unsigned=True,
+        )
+        self.assertFalse(bad_cfg["ok"])
+        self.assertTrue(any(f["category"] == "r8_configuration" for f in bad_cfg["findings"]))
+        self.assertNotIn("OnlyInTandoor", json.dumps(bad_cfg))
+
+        # One-sided unsigned AAB fails closed even with allow_unsigned=True.
+        self._make_matching_pair(ref={"include_sig": True}, cand={"include_sig": False})
+        one_sided = hr.diagnose_aabs(self.ref_aab, self.cand_aab, allow_unsigned=True)
+        self.assertFalse(one_sided["ok"])
+        self.assertTrue(any(f["category"] == "signing_structure" for f in one_sided["findings"]))
+
+        # diagnose-source wires end-to-end build + diagnose_aabs(allow_unsigned=True) and rejects debug variants.
+        with self.assertRaisesRegex(hr.Blocked, "non-debug variant"):
+            hr.diagnose_source(source, self.root / "w-diag-debug", variant="debug")
+
+        def fake_subproc(args, cwd, **options):
+            if args[0] == "git":
+                Path(args[-1]).mkdir()
+            elif args[:2] == ["tandoor", "import"]:
+                (cwd / "tandoor.xdl").write_text("project {}\n")
+                (cwd / "tandoor.lock").write_text("[import]\nrelease\nstamp\n\n[import scope]\nandroid\n")
+                (cwd / ".tandoor").mkdir(exist_ok=True)
+                (cwd / ".tandoor/gradle.json").write_text("{}")
+            elif args[0] == "./gradlew":
+                out = cwd / "androidApp/build/outputs/bundle/release"
+                out.mkdir(parents=True)
+                (out / "app-release-unsigned.aab").touch()
+                (cwd / "androidApp/build/outputs/mapping/release").mkdir(parents=True)
+            elif args[:2] == ["tandoor", "build"]:
+                out = cwd / ".tandoor/release/androidApp"
+                out.mkdir(parents=True)
+                (out / "androidApp-release-unsigned.aab").touch()
+            return CompletedProcess(
+                args,
+                0,
+                json.dumps({
+                    "ok": True,
+                    "variant": "release",
+                    "gaps": [],
+                    "order": [],
+                    "signed": False,
+                    "bundle": ".tandoor/release/androidApp/androidApp-release-unsigned.aab",
+                }),
+            )
+
+        # The signed gate rejects the very build report used by source diagnostics.
+        with patch.object(homesafe.subprocess, "run", side_effect=fake_subproc), patch.object(hr, "qualify") as qualify:
+            with self.assertRaisesRegex(hr.Blocked, "invalid Tandoor AAB output"):
+                hr.gate(source, self.root / "w-unsigned", expected_cert_sha256=SYNTHETIC_FP)
+            qualify.assert_not_called()
+
+        fake_diag = {"ok": True, "scope": "static-aab-diagnostics-only", "authorizes_qualification": False,
+                     "findings": [], "notes": [], "summary": {}, "unverified_limits": list(hr.UNVERIFIED_RUNTIME_LIMITS)}
+        with patch.object(homesafe.subprocess, "run", side_effect=fake_subproc), \
+                patch.object(hr, "diagnose_aabs", return_value=fake_diag) as diag_mock:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                hr.main(["diagnose-source", str(source), "--json"])
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertFalse(payload["authorizes_qualification"])
+            self.assertTrue(diag_mock.call_args.kwargs["allow_unsigned"])
+            self.assertTrue(str(diag_mock.call_args.kwargs["reference_r8"]).endswith("androidApp/build/outputs/mapping/release"))
+            self.assertTrue(str(diag_mock.call_args.kwargs["candidate_r8"]).endswith(".tandoor/release/androidApp"))
 
     def test_cli_outputs_human_and_json_with_unverified_limits(self):
         self._make_matching_pair()

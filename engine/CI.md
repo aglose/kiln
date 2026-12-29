@@ -212,8 +212,12 @@ module, class, method and multiplicity. Failed or skipped cases, missing
 reports and changes to the lock block migration. For `debug-lint`, add
 `--lint` to the local debug command above. This compares both full lint
 runs before Greenlight filters the checks. It checks detector, severity,
-message, source locations including columns, and filtered baseline totals
-across module reports.
+message, ordered source locations including columns, and filtered baseline
+totals across module reports. When an app checks dependencies, Tandoor
+projects a baseline entry into a library only if its locations identify one
+module. It blocks combinations of app and library policies that it knows
+SDK lint cannot express. Review warnings about isolated libraries separately.
+Those runs cannot check resource usage across the whole app.
 The SDK may report a baseline entry as fixed in one module because another
 module owns it. The comparison omits those informational hints. Keep the
 existing Greenlight job until the private comparison and handoff both pass.
@@ -224,9 +228,12 @@ successful import says nothing about the signing identity or runtime.
 ### Headless device tests
 
 The private `device` job runs the app end-to-end tests and Android device
-suites declared by the KMP libraries. It pairs each Gradle APK with its own
-test APK and does the same for Tandoor. The debug import locks the declared KMP
-device dependencies before assembly. Full suite discovery checks the fresh
+suites declared by KMP and Android libraries. It pairs each app APK with
+its own test APK. Library suites use their test APK for both roles. The
+driver selects `assembleAndroidDeviceTest` for KMP and the module’s
+`assembleDebugAndroidTest` for Android libraries. A full run requires both
+app and KMP suites. The debug import checks direct KMP device dependencies
+in both directions before assembly. Full suite discovery checks the fresh
 reference checkout for explicit `withDeviceTestBuilder` calls, so a missing
 module cannot silently drop its declared suite from both builds. This check
 does not cover suites registered only through convention plugins.
@@ -242,7 +249,7 @@ Both runners use `--headless`. The macOS launcher uses `--no-network` and
 Linux uses Docker's `--network none` to allow only loopback traffic.
 For app suites that declare AndroidX Test Orchestrator, each test runs in
 isolation. Use `--e2e-mode one-process` to reproduce the older shared process.
-The Linux job pins the same apksim 0.95.0 image as the reference workflow. A timeout or shared failure
+The Linux job pins the same apksim 0.104.0 image as the reference workflow. A timeout or shared failure
 blocks qualification even if both tools report the same failing test.
 The simulator check does not establish parity on a physical device.
 
@@ -252,17 +259,26 @@ Import the release variant separately. When the Android baseline profile
 plugin is applied, Tandoor reads the selected R8 task's startup profile input
 to determine whether to optimize DEX layout.
 
-To diagnose differences before signing qualification, run this on a private
-runner. It compares bundle contents, startup optimization, kept classes and
-profile binding, and emits counts without naming application classes.
+On a private runner, use `diagnose` for existing bundles or `diagnose-source`
+to build both from committed HEAD. The private action offers the latter as
+`check: release-diagnose`. Both compare bundle contents, startup optimization,
+kept classes and profile binding. The reports give counts without naming
+application classes. For existing bundles, supply both R8 directories to
+compare the external mappings, rules and seeds, or omit both to inspect only
+the embedded evidence. Source diagnostics always require both directories.
 
 ```sh
 python3 -B engine/tests/homesafe_release.py diagnose \
-  --reference "$GRADLE_AAB" --candidate "$TANDOOR_AAB" --json
+  --reference "$GRADLE_AAB" --candidate "$TANDOOR_AAB" \
+  --reference-r8 "$GRADLE_MAPPING_DIR" --candidate-r8 "$TANDOOR_RELEASE_MODULE_DIR" --json
+python3 -B engine/tests/homesafe_release.py diagnose-source "$HOMESAFE" --json
 ```
 
-Even a clean diagnostic result cannot qualify a release. It checks signing
-structure only. The following comparison verifies the signer and R8 reports.
+Diagnostics inspect signing structure only. Source diagnostics can compare two
+unsigned bundles and flag that in the output. A one-sided signature or a
+difference in the evidence fails the check. Even a clean diagnostic result
+cannot qualify a release. The following comparison verifies both signatures,
+the pinned signer and the R8 reports.
 
 Use the private runner's prebuilt bundles and R8 evidence. Supply the independently
 trusted upload certificate fingerprint (SHA-256), never a private key or password.

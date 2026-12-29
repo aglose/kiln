@@ -122,6 +122,7 @@ class DeviceQualificationTests(unittest.TestCase):
             "DISPLAY": ":0",
             "ANDROID_KEYSTORE_PASSWORD": "secret",
             "TANDOOR_REMOTE_CACHE_URL": "https://private.invalid",
+            "TANDOOR_CMDLINE_TOOLS": "24.0",
             "JAVA_HOME": "/jdk",
         }):
             env = hd.sanitized_env(self.root / "work")
@@ -130,6 +131,7 @@ class DeviceQualificationTests(unittest.TestCase):
             self.assertNotIn("DISPLAY", env)
             self.assertNotIn("ANDROID_KEYSTORE_PASSWORD", env)
             self.assertNotIn("TANDOOR_REMOTE_CACHE_URL", env)
+            self.assertEqual(env["TANDOOR_CMDLINE_TOOLS"], "24.0")
             self.assertEqual(env["APKSIM_CANVAS_PREVIEW"], "0")
             self.assertEqual(env["APKSIM_TIMINGS"], "off")
             self.assertEqual(env["TANDOOR_STRICT_IMPORT"], "1")
@@ -289,6 +291,37 @@ class DeviceQualificationTests(unittest.TestCase):
         e2e_only = {"modules": [model["modules"][0]]}
         with self.assertRaisesRegex(hd.Blocked, "no KMP device suites"):
             hd.discover_suites(project, e2e_only, suite_kind="all")
+
+    def test_android_library_uses_its_own_task_and_cannot_replace_kmp_coverage(self):
+        library = {"path": ":legacy", "dir": "legacy", "kind": "androidLibrary",
+                   "android": {"tests": {"runner": "sample.Runner"}}}
+        app = {"path": ":app", "dir": "app", "kind": "androidApplication",
+               "android": {"tests": {"runner": "sample.Runner"}}}
+        model = {"modules": [app, library]}
+        with self.assertRaisesRegex(hd.Blocked, "no KMP device suites"):
+            hd.discover_suites(self.root, model)
+        suites = hd.discover_suites(self.root, model, modules=[":legacy"])
+        project = self.root / "project"
+        project.mkdir()
+        (project / "tandoor.lock").write_bytes(b"locked")
+        (project / "test.apk").touch()
+        output = self.root / "legacy/build/outputs/apk/androidTest"
+        (output / "debug").mkdir(parents=True)
+        (output / "stale.apk").touch()
+        apk = output / "debug/legacy.apk"
+        apk.touch()
+        with patch.object(homesafe, "run") as gradle, patch.object(homesafe, "tandoor", return_value={"testApk": "test.apk"}):
+            pair, = hd.assemble_pairs(project, self.root, suites, {}, lock_bytes=b"locked")
+            self.assertEqual(gradle.call_args.args[2][-1], ":legacy:assembleDebugAndroidTest")
+            self.assertNotIn("assembleAndroidDeviceTest", gradle.call_args.args[2])
+            self.assertEqual((pair.gradle_app, pair.gradle_test), (apk, apk))
+            apk.unlink()
+            with self.assertRaisesRegex(hd.Blocked, "expected 1 APK"):
+                hd.assemble_pairs(project, self.root, suites, {}, lock_bytes=b"locked")
+
+        (self.root / "legacy/build.gradle.kts").write_text("withDeviceTestBuilder {}")
+        with self.assertRaisesRegex(hd.Blocked, "unrepresented device suite"):
+            hd.check_source_coverage(self.root, suites)
 
     def test_qualify_pairs_passes_only_when_both_tools_pass_exact_inventory(self):
         e2e = self.make_pair(kind="e2e", index=1, name="secret-e2e", expected_tests=("sample.E2eTest#launch",))
@@ -538,6 +571,12 @@ class DeviceQualificationTests(unittest.TestCase):
                     "kind": "kmpLibrary",
                     "kmp": {"targets": {"android": {"compileSdk": 37, "deviceTest": True}}},
                 },
+                {
+                    "path": ":legacyLib",
+                    "dir": "legacyLib",
+                    "kind": "androidLibrary",
+                    "android": {"compileSdk": 37, "tests": {"runner": "androidx.test.runner.AndroidJUnitRunner"}},
+                },
             ]
         }
 
@@ -562,6 +601,7 @@ class DeviceQualificationTests(unittest.TestCase):
                     "androidApp/build/outputs/apk/debug/app-debug.apk",
                     "androidApp/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk",
                     "shared/build/outputs/apk/androidTest/shared-androidTest.apk",
+                    "legacyLib/build/outputs/apk/androidTest/debug/legacyLib-debug-androidTest.apk",
                 ):
                     out = cwd / rel
                     out.parent.mkdir(parents=True, exist_ok=True)
@@ -574,9 +614,10 @@ class DeviceQualificationTests(unittest.TestCase):
                     (cwd / "tandoor-e2e-test.apk").write_bytes(b"tandoor-e2e-test")
                     return CompletedProcess(args, 0, json.dumps(dict(
                         ok=True, apk="tandoor-app.apk", testApk="tandoor-e2e-test.apk", orchestrator=True)), b"")
-                (cwd / "tandoor-shared-test.apk").write_bytes(b"tandoor-shared-test")
+                stem = mod.lstrip(":")
+                (cwd / f"tandoor-{stem}-test.apk").write_bytes(f"tandoor-{stem}-test".encode())
                 return CompletedProcess(args, 0, json.dumps(dict(
-                    ok=True, testApk="tandoor-shared-test.apk")), b"")
+                    ok=True, testApk=f"tandoor-{stem}-test.apk")), b"")
             raise AssertionError(f"unexpected homesafe command: {args}")
 
         device_cmds = []
@@ -595,22 +636,27 @@ class DeviceQualificationTests(unittest.TestCase):
             verdicts = hd.qualify_source(
                 self.root, self.root / "work", runner, verify_app_apk=True)
 
-        self.assertEqual(len(verdicts), 2)
+        self.assertEqual(len(verdicts), 3)
         self.assertTrue(all(v.passed for v in verdicts))
-        self.assertEqual(len(device_cmds), 4)
+        report = hd.format_report(verdicts, grant_permissions=True, runner=runner)
+        self.assertEqual([s["android_library"] for s in report["suites"]], [False, True, False])
+        self.assertEqual(len(device_cmds), 6)
         for cmd in device_cmds:
             self.assertEqual(cmd[-3:], ["--", "--headless", "--no-network"])
         compare.assert_called_once()
-        # Gradle assembled both KMP and E2E tasks in one invocation.
+        # Gradle assembled KMP, androidLibrary, and E2E tasks without build cache in one invocation.
         gradlew_cmd = next(args for args, _ in commands if args[0] == "./gradlew")
+        self.assertIn("--no-build-cache", gradlew_cmd)
         self.assertIn("assembleAndroidDeviceTest", gradlew_cmd)
         self.assertIn(":androidApp:assembleDebug", gradlew_cmd)
         self.assertIn(":androidApp:assembleDebugAndroidTest", gradlew_cmd)
-        # Tandoor passed --orchestrator for :androidApp and omitted it for :shared.
+        self.assertIn(":legacyLib:assembleDebugAndroidTest", gradlew_cmd)
+        # Tandoor passed --orchestrator for :androidApp and omitted it for library suites.
         tandoor_dt = [args for args, _ in commands if args[:2] == ["tandoor", "device-test"]]
-        self.assertEqual(len(tandoor_dt), 2)
+        self.assertEqual(len(tandoor_dt), 3)
         self.assertIn("--orchestrator", tandoor_dt[0])
         self.assertNotIn("--orchestrator", tandoor_dt[1])
+        self.assertNotIn("--orchestrator", tandoor_dt[2])
 
     def test_cli_include_test_names_only_writes_to_report_never_stdout(self):
         e2e = self.make_pair(kind="e2e", index=1, name="private-e2e")

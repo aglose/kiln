@@ -342,14 +342,23 @@ impl Default for Kapt {
 #[derive(Clone, Debug, Default)]
 pub struct Lint {
     pub baseline: Option<String>,
+    pub lint_config: Option<String>,
     pub check_release_builds: bool,
     pub warnings_as_errors: bool,
     pub allow_errors: bool,
+    pub check_all_warnings: bool,
+    pub ignore_warnings: bool,
     pub xml_report: bool,
     pub sarif_report: bool,
     pub check_dependencies: bool,
     pub ignore_test_sources: bool,
     pub disable: Vec<String>,
+    pub enable: Vec<String>,
+    pub check_only: Vec<String>,
+    pub fatal: Vec<String>,
+    pub error: Vec<String>,
+    pub warning: Vec<String>,
+    pub informational: Vec<String>,
     pub checks: Vec<On>,
     /// The module whose checks go into this library.
     pub publish: Option<String>,
@@ -2374,6 +2383,10 @@ impl<'e, 'a> Build<'e, 'a> {
         let java = target.as_ref().filter(|t| t.0.target == "jvm").and_then(|t| self.int(t.1, "java")).or_else(|| self.int(r, "java")).unwrap_or_default();
         let device_runner = target.as_ref().filter(|t| t.0.device_test)
             .and_then(|t| self.text(t.1, "deviceRunner"));
+        // Gradle names each target's compilation by itself; the native ones follow other rules.
+        if let Some(name) = target.as_ref().filter(|t| matches!(t.0.target, "jvm" | "android")).and_then(|t| self.text(t.1, "moduleName")) {
+            kotlin.module_name = Some(name);
+        }
         kotlin.kmp = target.map(|t| t.0);
         let publishing = self.rec(r, "publishing").map(|p| {
             let check_coord = |b: &mut Self, name: &str| -> Option<String> {
@@ -2399,14 +2412,23 @@ impl<'e, 'a> Build<'e, 'a> {
         let lint = match self.rec(r, "lint") {
             Some(l) => Lint {
                 baseline: self.text(l, "baseline"),
+                lint_config: self.text(l, "lintConfig"),
                 check_release_builds: self.flag(l, "checkReleaseBuilds"),
                 warnings_as_errors: self.flag(l, "warningsAsErrors"),
                 allow_errors: self.flag(l, "allowErrors"),
+                check_all_warnings: self.flag(l, "checkAllWarnings"),
+                ignore_warnings: self.flag(l, "ignoreWarnings"),
                 xml_report: self.flag(l, "xmlReport"),
                 sarif_report: self.flag(l, "sarifReport"),
                 check_dependencies: self.flag(l, "checkDependencies"),
                 ignore_test_sources: self.flag(l, "ignoreTestSources"),
                 disable: self.texts(l, "disable"),
+                enable: self.texts(l, "enable"),
+                check_only: self.texts(l, "checkOnly"),
+                fatal: self.texts(l, "fatal"),
+                error: self.texts(l, "error"),
+                warning: self.texts(l, "warning"),
+                informational: self.texts(l, "informational"),
                 checks: self.notations(l, "checks"),
                 publish: self.module_in(l, "publish"),
             },
