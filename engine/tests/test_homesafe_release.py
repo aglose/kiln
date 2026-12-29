@@ -715,6 +715,15 @@ class ReleaseQualificationTests(unittest.TestCase):
         self.assertTrue(any("runtime" in item.lower() for item in result["unverified_limits"]))
         self.assertTrue(any("play" in item.lower() for item in result["unverified_limits"]))
 
+    def test_bundletool_waits_for_r8(self):
+        self._make_matching_pair(cand={"r8_dir_mapping": "incorrect mapping"})
+        with self._mock_jdk(), patch("homesafe_splits.compare_splits") as probe:
+            with self.assertRaisesRegex(hr.Blocked, "candidate R8 mapping.txt"):
+                hr.qualify(self.ref_aab, self.cand_aab, expected_cert_sha256=SYNTHETIC_FP,
+                           reference_r8=self.ref_r8, candidate_r8=self.cand_r8, env=self.env,
+                           bundletool=self.root / "bundletool.jar")
+            probe.assert_not_called()
+
     def test_signing_fail_closed_fingerprint_debug_cert_and_jarsigner(self):
         self._make_matching_pair()
 
@@ -1620,7 +1629,7 @@ class ReleaseQualificationTests(unittest.TestCase):
             self.assertTrue(str(diag_mock.call_args.kwargs["candidate_r8"]).endswith(".tandoor/release/androidApp"))
 
     def test_cli_outputs_human_and_json_with_unverified_limits(self):
-        self._make_matching_pair()
+        self._make_matching_pair(abis=("arm64-v8a", "x86_64"))
         argv = [
             "compare",
             "--reference", str(self.ref_aab),
@@ -1644,6 +1653,33 @@ class ReleaseQualificationTests(unittest.TestCase):
             payload = json.loads(jbuf.getvalue())
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["unverified_limits"], list(hr.UNVERIFIED_RUNTIME_LIMITS))
+
+            self.assertNotIn("bundletool", payload["checks"])
+            jar = self.root / "bundletool.jar"
+            split_args = [*argv, "--bundletool", str(jar), "--json"]
+            counts = {"devices": 2, "apks": 6}
+            with patch("homesafe_splits.compare_splits", return_value=counts) as probe:
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    hr.main(split_args)
+                probe.assert_called_once_with(
+                    self.ref_aab, self.cand_aab, bundletool=jar, expected_package="org.example.release",
+                    expected_version_code=42, expected_abis={"arm64-v8a", "x86_64"}, env=self.env,
+                )
+                payload = json.loads(buf.getvalue())
+                self.assertEqual(payload["checks"]["bundletool"], counts)
+                self.assertIn("matched_apk_pairs=6", hr._format_human_summary(payload))
+                self.assertIn("Play Store", hr._format_human_summary(payload))
+
+                probe.side_effect = hr.Blocked("split verification failed")
+                buf = io.StringIO()
+                with redirect_stdout(buf), self.assertRaises(SystemExit) as exited:
+                    hr.main(split_args)
+                self.assertEqual(exited.exception.code, 1)
+                payload = json.loads(buf.getvalue())
+                self.assertFalse(payload["ok"])
+                self.assertFalse(payload["authorizes_qualification"])
+                self.assertEqual(payload["error"], "split verification failed")
 
         # Failure in --json mode exits 1 with redacted error and unverified_limits.
         with patch.dict(os.environ, self.env, clear=True), self._mock_jdk(keytool_cand=keytool_output(OTHER_FP)):
