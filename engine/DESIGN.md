@@ -29,6 +29,31 @@ The scoped import rejects classpath order differences and cannot be combined
 with `--accept-gaps`. Build and test the resulting XDL normally. To change
 scope use a fresh checkout, since import preserves existing XDL.
 
+### When the application leaves Gradle
+
+A project can build its application with Tandoor alone and keep the shared
+Kotlin Multiplatform modules in both builds, because Gradle still builds iOS
+and desktop. Name every module that Gradle no longer has:
+
+```
+tandoor check --gradle --android-only --variant debug \
+  --tandoor-only :androidApp --tandoor-only :baselineprofile
+```
+
+The named modules are not compared, and the output lists them (`tandoorOnly`
+with `--json`). Everything else is compared as before. The list must be exact:
+a module that is missing from Gradle without being named fails the check, and so
+does a named module that Gradle has or that the build files do not. Modules that
+only Gradle has are treated as without the option. `--tandoor-only` also works
+with `--model`, and `import` does not take it.
+
+The variant is the application's, from `--variant` or `defaultVariant`. KMP
+Android targets have no variants of their own, so any variant of the application
+works, `benchmarkRelease` too. If Gradle still has ordinary Android libraries or
+`com.android.test` modules, one of them must have a variant of that name, and
+each library must end up with the variant that the application takes in Tandoor.
+Otherwise the check fails.
+
 ## The build file
 
 The language is [XDL](https://github.com/gradle/xdl), the open data language that replaced Declarative Gradle's own on 17 December 2026. Tandoor has its own parser in Rust and its own schema, published as a real `tandoor.xdls`. Files are named `tandoor.xdl`, so a project can keep its Gradle files while it tries Tandoor.
