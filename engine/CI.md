@@ -125,7 +125,7 @@ For the production import check, use JDK 21 and a fresh disposable checkout of [
 
 To reduce Maven Central requests, the DuckDuckGo job reuses the pinned revision's Gradle distribution, public dependencies and repository metadata from a successful main build. Each run generates a fresh model and lockfile. For Maven Central artifacts of at least 8 MiB without a checksum in the dependency metadata, Tandoor checks Gradle's cached copy against the repository's SHA-256 before reusing it. A missing or mismatched checksum falls back to the normal download.
 
-The scale job also restores Tandoor's Maven Central POMs and Gradle module descriptors before the first import. Only a successful push to `main` seeds this separate cache. The key requires an exact match on the pinned app revision, runner, JDK and resolver inputs. CI checks the relative paths and contents against a SHA-256 digest saved with the cache before exposing them to the resolver. It logs the descriptor count and uncompressed bytes. Empty descriptors and `.none` markers would preserve failed lookups, so CI omits them. It also excludes artifact files, checksum pointers, models and locks. Uncached dependencies still use normal repository resolution.
+The DuckDuckGo job also restores Tandoor's Maven Central POMs and Gradle module descriptors before the first import. Only a successful push to `main` seeds this separate cache. The key requires an exact match on the pinned app revision, runner, JDK and resolver inputs. CI checks the relative paths and contents against a SHA-256 digest saved with the cache before exposing them to the resolver. It logs the descriptor count and uncompressed bytes. Empty descriptors and `.none` markers would preserve failed lookups, so CI omits them. It also excludes artifact files, checksum pointers, models and locks. Uncached dependencies still use normal repository resolution.
 
 Both production import checks retry HTTP 429 responses after 60 seconds and again after 120 seconds. A failure during Gradle setup restarts the import. If Gradle completed and Tandoor was still resolving dependencies, the retry uses the same checkout's pending model. Comparison failures stop the job immediately.
 
@@ -145,7 +145,7 @@ This measures the signed APK job on a provisioned runner with warm local caches.
 
 ### Build and test DuckDuckGo
 
-The DuckDuckGo job in [Engine at scale](../.github/workflows/engine-scale.yml) builds two disposable clones of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.
+The [DuckDuckGo builds](../.github/workflows/engine-duckduckgo.yml) workflow runs after engine changes land on `main`, weekly, and on pull requests that change the check itself. To check another engine change before merging, run `gh workflow run engine-duckduckgo.yml --ref BRANCH`. It builds two disposable clones of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.
 
 ```sh
 python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant playDebug

@@ -4,6 +4,11 @@ on:
   pull_request:
   workflow_dispatch:
 permissions: { contents: read }
+# A newer push to a pull request cancels its older run. On main the current run finishes, then only the newest waiting
+# push is tested, so frequent merges cannot keep main from ever completing a run.
+concurrency:
+  group: test-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # Not a secret: it protects the setup of example/, a public project. In your own project this is a repository secret.
