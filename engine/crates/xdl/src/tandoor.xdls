@@ -407,6 +407,8 @@ record Sources {
   jniLibs: [String]?
   /// AIDL interface and parcelable definitions (`*.aidl`).
   aidl: [String]?
+  /// Additional folders of baseline and startup profile rules for this source set.
+  baselineProfiles: [String]?
 }
 
 record Kapt {
@@ -639,6 +641,8 @@ record BuildType {
   like: Symbol?
   /// A debugger can look into the app. `debug` is, the others are not.
   debuggable: Bool?
+  /// Allow profiling the application from the Android shell.
+  profileable: Bool?
   /// Generate en-XA and ar-XB pseudo-locales for testing translated layouts.
   pseudoLocalesEnabled: Bool?
   /// Shrinks, optimizes and renames the code with R8.

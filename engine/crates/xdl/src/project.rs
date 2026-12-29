@@ -534,6 +534,8 @@ pub struct BuildType {
     pub consumer_keep_rules: Vec<String>,
     pub name: String,
     pub debuggable: bool,
+    /// An explicit false can override a profileable build type inherited with `like`.
+    pub profileable: Option<bool>,
     pub minify: Option<Given<bool>>,
     pub shrink_resources: Option<Given<bool>>,
     pub keep_rules: Vec<KeepRules>,
@@ -2464,7 +2466,7 @@ impl<'e, 'a> Build<'e, 'a> {
             kotlin,
             processor_options: self.map(r, "processorOptions").filter_map(|(k, v)| Some((k, text_of(v)?))).collect(),
             dependencies: deps,
-            sources: self.map(r, "sources").filter_map(|(k, i)| if let Val::Rec(x) = &i.val { Some((k, See(x))) } else { None }).map(|(k, x)| (k, ["kotlin", "resources", "assets", "res", "jniLibs", "aidl"].into_iter().flat_map(|w| self.texts(x, w).into_iter().map(move |d| (w, d))).collect())).collect(),
+            sources: self.map(r, "sources").filter_map(|(k, i)| if let Val::Rec(x) = &i.val { Some((k, See(x))) } else { None }).map(|(k, x)| (k, ["kotlin", "resources", "assets", "res", "jniLibs", "aidl", "baselineProfiles"].into_iter().flat_map(|w| self.texts(x, w).into_iter().map(move |d| (w, d))).collect())).collect(),
             testing,
             lint,
             android,
@@ -2804,6 +2806,9 @@ impl<'e, 'a> Build<'e, 'a> {
             });
         }
         a.build_types = self.build_types(r, deps);
+        if kind != ModuleKind::AndroidApplication && a.build_types.iter().any(|b| b.profileable == Some(true)) {
+            self.error(r.0.at, "profileable requires an Android application", "");
+        }
         for (name, item) in self.map(r, "variants") {
             if !a.variants().iter().any(|v| v.name == name) {
                 self.error(item.at, format!("no such variant '{name}'"), "");
@@ -3036,6 +3041,9 @@ impl<'e, 'a> Build<'e, 'a> {
                     if self.get(x, "pseudoLocalesEnabled").is_some() { b.pseudo_locales_enabled = self.flag(x, "pseudoLocalesEnabled"); }
                     if self.get(x, "debuggable").is_some() {
                         b.debuggable = self.flag(x, "debuggable");
+                    }
+                    if self.get(x, "profileable").is_some() {
+                        b.profileable = Some(self.flag(x, "profileable"));
                     }
                     if self.get(x, "abiFilters").is_some() { b.abi_filters = self.texts(x, "abiFilters"); }
                     if let Some(level) = self.text(x, "debugSymbolLevel") {
