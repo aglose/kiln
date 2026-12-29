@@ -1215,8 +1215,12 @@ impl Engine {
         }
         // Android's signer also supports JCEKS stores, irrespective of the filename.
         let signed_apk = !bundle && !self.unsigned(app);
-        let jceks = !self.unsigned(app) && self.jceks(app)?;
-        if bundle && jceks { k.extend(["jdk-jceks".into(), s(&self.java)]); }
+        // Read configured release stores with the JDK just as Gradle does. Debug
+        // bundles keep the native signer except for the existing JCEKS case.
+        let release_bundle = bundle && a.signing_for(&self.variant(app)).is_some_and(|name| name != "debug");
+        let jceks = !release_bundle && !self.unsigned(app) && self.jceks(app)?;
+        let jdk_bundle = release_bundle || (bundle && jceks);
+        if jdk_bundle { k.extend(["jdk-bundle-rsa-v2".into(), s(&self.java)]); }
         let apksigner = if signed_apk && (self.min_sdk(app) < 24 || jceks) {
             let version = self.p.android_build_tools.as_deref().unwrap_or("36.0.0");
             if version.is_empty() || !version.starts_with(|c: char| c.is_ascii_digit())
@@ -1266,7 +1270,8 @@ impl Engine {
             base.extend(android(assets::merge(&layers, &pk.no_compress))?); let (name, meta) = generated::app_metadata(self.p.android_plugin.version()); base.push(Entry { name: name.into(), source: Source::Bytes(meta.into_bytes()), stored: false });
             // Android reads the profile straight from the package.
             for (n, b) in more { base.push(Entry { name: n.into(), stored: n.starts_with("assets/dexopt/"), source: Source::Bytes(b) }); }
-            base.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?); let signer = (!jceks && apksigner.is_none() && !self.unsigned(app)).then(|| self.signer(app)).transpose()?;
+            base.extend(android(apk::dex_files(&dex.iter().filter(|d| d.is_dir()).cloned().collect::<Vec<_>>(), !bundle && !pk.compress_dex.unwrap_or(self.min_sdk(app) < 28)))?);
+            let signer = (!jdk_bundle && apksigner.is_none() && !self.unsigned(app)).then(|| self.signer(app)).transpose()?;
             if !bundle { let more = self.packs_in_apk(app, &base)?; base.extend(more); }
             if bundle {
                 base.extend(n.entries);
@@ -1359,20 +1364,30 @@ impl Engine {
     fn sign_bundle_file(&self, (store, password, alias, key_password): &(PathBuf, String, String, String), bytes: &[u8]) -> Res<Vec<u8>> {
         use std::{io::Write, process::{Command, Stdio}};
         let java = self.java.join("bin/java");
-        let mut child = Command::new(&java).arg("-cp").arg(self.java_part()?).arg("tandoor.BundleSign")
-            .arg(store).arg(alias).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        let store = store.to_str().ok_or("bundle signing needs a UTF-8 keystore path")?;
+        let mut child = Command::new(&java)
+            .env_clear().env("LC_ALL", "C.UTF-8")
+            .arg("-cp").arg(self.java_part()?).arg("tandoor.BundleSign")
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
             .spawn().map_err(err(&java))?;
         let sent = (|| -> std::io::Result<()> {
             let mut input = child.stdin.take().unwrap();
-            for value in [password, key_password] {
-                input.write_all(&(value.len() as u32).to_be_bytes())?;
+            for value in [store, alias, password, key_password] {
+                let size = i32::try_from(value.len()).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+                input.write_all(&size.to_be_bytes())?;
                 input.write_all(value.as_bytes())?;
             }
             input.write_all(bytes)
         })();
         let output = child.wait_with_output().map_err(err(&java))?;
         if sent.is_err() || !output.status.success() {
-            return Err("JCEKS bundle signing failed. Check the RSA key, alias and passwords".into());
+            let stage = match output.status.code() {
+                Some(11) => "store",
+                Some(12) => "entry",
+                Some(13) => "certificate",
+                _ => "operation",
+            };
+            return Err(format!("JDK bundle signing failed ({stage})"));
         }
         let invalid = "invalid JDK signing result";
         let (size, data) = output.stdout.split_first_chunk::<4>().ok_or(invalid)?;

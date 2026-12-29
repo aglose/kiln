@@ -250,6 +250,14 @@ class Readiness(unittest.TestCase):
             homesafe.compare_hosts(reference, project, report)
         self.assertNotIn("private", str(error.exception))
 
+    def test_bundle_signing_stages_require_exact_messages(self):
+        for stage in ("store", "entry", "certificate", "operation"):
+            message = f"JDK bundle signing failed ({stage})"
+            self.assertEqual(homesafe.classify_message(message), f"signing-{stage}")
+            self.assertEqual(homesafe.classify_message(message + " private"), "signing")
+        self.assertEqual(homesafe.classify_message("JDK bundle signing failed (private)"), "signing")
+        self.assertEqual(homesafe.classify_message("private keystore"), "signing")
+
     def test_hosts_reject_stale_inconsistent_or_empty_reports(self):
         reference, project = self.root / "ref", self.root / "project"
         report = host_fixture(reference, project)
