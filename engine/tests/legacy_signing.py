@@ -1,4 +1,4 @@
-"""Verify APK signature selection and replacement with the Android SDK."""
+"""Verify APK signing with the Android SDK and bundle signing with the JDK."""
 import hashlib
 import json
 import os
@@ -6,12 +6,70 @@ from pathlib import Path
 import secrets
 import shutil
 import subprocess
+import sys
 import tempfile
+
+from homesafe import classify_message
 
 # A clean build to compare with must not come from the action cache.
 os.environ.setdefault("TANDOOR_CACHE", "off")
 
 tools = Path(os.environ["ANDROID_HOME"]) / "build-tools/36.0.0"
+jdk = Path(os.environ["JAVA_HOME"]) / "bin"
+
+# keytool's PKCS12 generator uses the store password for both protections.
+# The public KeyStore API can write a separate key password, which exercises
+# the case that a reader accepting only a store password cannot handle.
+FIXTURE = r"""
+import java.io.*;
+import java.security.KeyStore;
+import java.util.jar.JarFile;
+
+class BundleFixture {
+    static final char[] storePass = System.getenv("STORE_PASSWORD").toCharArray();
+    static final char[] keyPass = System.getenv("KEY_PASSWORD").toCharArray();
+    static final String alias = "fixture";
+
+    static KeyStore load(String file) throws Exception {
+        String type = file.endsWith(".store") ? "JCEKS" : file.endsWith(".p12") ? "PKCS12" : "JKS";
+        var store = KeyStore.getInstance(type);
+        try (var input = new FileInputStream(file)) { store.load(input, storePass); }
+        return store;
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args[0].equals("create")) {
+            var source = load(args[1]);
+            for (String type : new String[]{"PKCS12", "JKS"}) {
+                var out = KeyStore.getInstance(type);
+                out.load(null, null);
+                // The negative JKS pairs a valid RSA key with a different certificate.
+                var chain = type.equals("PKCS12") ? source : load(args[2]);
+                out.setKeyEntry(alias, source.getKey(alias, keyPass), keyPass, chain.getCertificateChain(alias));
+                try (var stream = new FileOutputStream(type.equals("PKCS12") ? args[3] : args[4])) {
+                    out.store(stream, storePass);
+                }
+            }
+            return;
+        }
+        var expected = load(args[1]).getCertificate(alias);
+        try (var jar = new JarFile(args[2], true)) {
+            if (jar.getEntry("BundleConfig.pb") == null || jar.getEntry("base/manifest/AndroidManifest.xml") == null)
+                throw new AssertionError("missing bundle payload");
+            for (var it = jar.entries(); it.hasMoreElements();) {
+                var entry = it.nextElement();
+                if (entry.isDirectory() || entry.getName().matches("META-INF/(MANIFEST[.]MF|[^/]+[.](SF|RSA))")) continue;
+                // JDK verification runs while the entire entry is consumed.
+                try (var stream = jar.getInputStream(entry)) { stream.transferTo(OutputStream.nullOutputStream()); }
+                var signers = entry.getCodeSigners();
+                if (signers == null || signers.length != 1 ||
+                    !expected.equals(signers[0].getSignerCertPath().getCertificates().get(0)))
+                    throw new AssertionError("unsigned entry or unexpected signer");
+            }
+        }
+    }
+}
+"""
 
 
 def verify(apk, minimum):
@@ -25,12 +83,59 @@ def verify(apk, minimum):
 def build(variant, *flags, success=True):
     result = subprocess.run(["tandoor", "build", "--variant", variant, "--once", "--json", *flags],
                             env=env, cwd=root, text=True, capture_output=True)
-    for key in ("STORE_PASSWORD", "KEY_PASSWORD"):
+    for key in ("STORE_PASSWORD", "KEY_PASSWORD", "KEY_ALIAS"):
         if env[key] in result.stdout + result.stderr:
             raise AssertionError("Signing credentials appeared in Tandoor output")
     data = json.loads(result.stdout)
     assert (result.returncode == 0) == data["ok"] == success, data
     return data
+
+
+def signing_failure(report, stage):
+    steps = report["failed"]
+    assert len(steps) == 1 and steps[0]["step"] == ":app bundle"
+    messages = [error["message"] for error in steps[0]["errors"]]
+    assert [classify_message(message) for message in messages] == ["signing-" + stage]
+    assert messages == [f"JDK bundle signing failed ({stage})"]
+
+
+def verify_bundles():
+    java = root / "BundleFixture.java"
+    java.write_text(FIXTURE)
+    subprocess.run([jdk / "javac", "-d", root, java], check=True)
+    fixture = [jdk / "java", "-cp", root, "BundleFixture"]
+    jks, jceks = module / "test key.jks", module / "release.store"
+    p12, wrong = module / "split.p12", module / "mismatched.jks"
+    subprocess.run([*fixture, "create", jks, jceks, p12, wrong], env=env, check=True)
+    flags = ("--bundle", "--offline", "--locked")
+    for store in (jks, p12, jceks):
+        config.write_text(original.replace("test key.jks", store.name).replace(
+            'keyAlias "fixture"', 'keyAlias { env "KEY_ALIAS" }'))
+        report = build("release", *flags)
+        assert report["signed"]
+        bundle = Path(report["bundle"])
+        saved = bundle.read_bytes()
+        subprocess.run([*fixture, "verify", store, bundle], env=env, check=True)
+        check = subprocess.check_output([jdk / "jarsigner", "-J-Duser.language=en", "-verify", bundle], text=True)
+        assert "jar verified." in check and "unsigned entries" not in check, check
+        assert not build("release", *flags)["steps"]
+        shutil.rmtree(root / ".tandoor")
+        build("release", *flags)
+        assert bundle.read_bytes() == saved
+        for key in ("KEY_PASSWORD", "STORE_PASSWORD", "KEY_ALIAS"):
+            old = env[key]
+            env[key] = secrets.token_hex(12)
+            try:
+                stage = "store" if key == "STORE_PASSWORD" else "entry"
+                signing_failure(build("release", *flags, success=False), stage)
+                assert bundle.read_bytes() == saved
+            finally:
+                env[key] = old
+        if store == jks:
+            config.write_text(original.replace("test key.jks", wrong.name))
+            signing_failure(build("release", *flags, success=False), "certificate")
+            assert bundle.read_bytes() == saved
+        assert not list(bundle.parent.glob(".sign-*"))
 
 
 with tempfile.TemporaryDirectory() as folder:
@@ -47,7 +152,8 @@ with tempfile.TemporaryDirectory() as folder:
     example = Path(__file__).resolve().parents[1] / "example"
     (root / "tandoor.xdl").write_text((example / "tandoor.xdl").read_text())
     shutil.copytree(example / "gradle", root / "gradle")
-    env = dict(os.environ, STORE_PASSWORD=secrets.token_hex(12), KEY_PASSWORD=secrets.token_hex(12))
+    env = dict(os.environ, STORE_PASSWORD=secrets.token_hex(12), KEY_PASSWORD=secrets.token_hex(12),
+               KEY_ALIAS="FiXtUrE", TANDOOR_CACHE="off")
     def create_key(path, kind):
         subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/keytool", "-genkeypair", "-alias", "fixture",
                         "-keystore", path, "-storetype", kind, "-keyalg", "RSA",
@@ -71,6 +177,11 @@ with tempfile.TemporaryDirectory() as folder:
 }
 """
     config.write_text(original)
+    create_key(module / "release.store", "JCEKS")
+    if sys.argv[1:] == ["--bundles-only"]:
+        build("release", "--bundle")
+        verify_bundles()
+        sys.exit(0)
     verify(Path(build("debug")["apk"]), 24)
     for minimum, variant in [(21, "debug"), (23, "release")]:
         config.write_text(original.replace("targetSdk", f"minSdk {minimum}\n  targetSdk"))
@@ -84,27 +195,20 @@ with tempfile.TemporaryDirectory() as folder:
         shutil.rmtree(root / ".tandoor")
         build(variant, *flags)
         assert apk.read_bytes() == saved
-    create_key(module / "release.store", "JCEKS")
+    verify_bundles()
     config.write_text(original.replace("test key.jks", "release.store"))
     result = build("release")
     apk = Path(result["apk"])
     verify(apk, 24)
     saved = apk.read_bytes()
-    bundle = Path(build("release", "--bundle", *flags)["bundle"])
-    check = subprocess.check_output([Path(os.environ["JAVA_HOME"]) / "bin/jarsigner",
-                                     "-J-Duser.language=en", "-verify", bundle], text=True)
-    assert "jar verified." in check and "unsigned entries" not in check, check
-    bundle_saved = bundle.read_bytes()
     shutil.rmtree(root / ".tandoor")
     build("release", *flags)
     assert apk.read_bytes() == saved
-    build("release", "--bundle", *flags)
-    assert bundle.read_bytes() == bundle_saved
+    correct = env["KEY_PASSWORD"]
     env["KEY_PASSWORD"] = secrets.token_hex(12)
     assert "apksigner failed" in str(build("release", *flags, success=False))
     assert apk.read_bytes() == saved
-    assert "JCEKS bundle signing failed" in str(build("release", "--bundle", *flags, success=False))
-    assert bundle.read_bytes() == bundle_saved
+    env["KEY_PASSWORD"] = correct
     assert not list(apk.parent.glob(".sign-*"))
     config.write_text(original.replace("targetSdk", "minSdk 23\n  targetSdk").replace("signing :local", "unsigned true"))
     assert not build("release")["signed"]

@@ -106,6 +106,13 @@ def classify_message(message):
         ("variant", "variant"),
     ):
         if needle in message:
+            if label == "signing":
+                return {
+                    "JDK bundle signing failed (store)": "signing-store",
+                    "JDK bundle signing failed (entry)": "signing-entry",
+                    "JDK bundle signing failed (certificate)": "signing-certificate",
+                    "JDK bundle signing failed (operation)": "signing-operation",
+                }.get(message, label)
             return label
     return "other"
 
