@@ -75,14 +75,17 @@ This measures the signed APK job on a provisioned runner with warm local caches.
 
 ### Build and test DuckDuckGo
 
-The same job builds two disposable migrations of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.
+The DuckDuckGo job in [Engine at scale](../.github/workflows/engine-scale.yml) builds two disposable clones of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.
 
 ```sh
 python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant playDebug
 python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant internalDebug
 ```
 
-The [fixture](tests/duckduckgo_build.py) selects the public fallback fonts and runs the original config patch task with fixed inputs. Play uses none. Internal uses two synthetic JSON files in a specified order. The fixture verifies the generator script digest and output bytes before replacing its imperative action with a declarative copy in the clone.
+The [fixture](tests/duckduckgo_build.py) selects the public fallback fonts and checks the pinned generator script and Gradle’s output bytes. The two commands exercise different paths.
+
+- `internalDebug` keeps the original `copyConfigPatches` action. The Gradle reference run passes both synthetic paths with `-Pconfig_patches`. For import and offline builds the module’s `local.properties` selects the same files in order, `second.json` then `first.json`. Leave `config_patches` unset in your environment and Gradle properties because project properties override this file. The fixture removes Gradle’s generated copies before import. Tandoor must package both inputs in the APK used for the launch test.
+- `playDebug` selects no patches and replaces the action with a declarative copy in the clone. Both variants use this replacement when you pass `--migrate-to`.
 
 To keep a migrated checkout, choose a new destination outside the pinned source checkout. Supply `--patch` once per JSON file in the desired order for internal debug. Omitting it selects no patches. The clone contains the patch bytes under `privacy-config/privacy-config-internal/config-patches` and stores the selected names in `local.properties`. Use public inputs appropriate for packaging in the APK. Repeat the migration to change the selection.
 
@@ -92,7 +95,7 @@ python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant internalDeb
 (cd /tmp/ddg-imported && TANDOOR_STRICT_IMPORT=1 tandoor build :app --variant internalDebug --locked)
 ```
 
-Each fresh import must match Gradle’s ordered app class paths with no accepted gaps. The locked build must produce a signed, aligned APK with four native architectures and the expected assets. A second locked build runs offline and must preserve the checksum with zero executed steps. The internal build must preserve the config patch order in Gradle’s and Tandoor’s generated `BuildConfig`. Editing and reverting one patch must run only packaging and restore the original APK checksum.
+Each fresh import must match Gradle’s ordered app class paths with no accepted gaps. The locked build must produce a signed, aligned APK with four native architectures and the expected assets. A second locked build runs offline and must preserve the checksum with zero executed steps. The internal build must preserve the config patch order in Gradle’s and Tandoor’s generated `BuildConfig`. Only asset staging and APK packaging may run when the fixture edits a patch and again when it reverts the edit. The revert must restore the original APK checksum.
 
 The offline `:settings-api` run must pass the same 14 test methods as Gradle’s `:settings-api:testDebugUnitTest`. The internal variant also compares `:privacy-config-internal` (16 tests), and both variants now compare 4 additional store modules (both Android and pure JVM, with warm reuse). The script compares JUnit XML by class and method and verifies the lock is unchanged.
 

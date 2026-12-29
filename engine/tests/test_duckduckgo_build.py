@@ -1,4 +1,4 @@
-"""Verify the declarative copyConfigPatches migration and multi-module JUnit comparison."""
+"""Verify both copyConfigPatches paths and multi-module JUnit comparison."""
 from contextlib import redirect_stdout
 import hashlib
 import io
@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from zipfile import ZipFile, ZipInfo
 
 import duckduckgo_build as fixture
 
@@ -107,6 +108,147 @@ class Migration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unexpected"):
             fixture.snapshot(self.module, {"a.json": b"{}"})
         self.assertEqual(self.script.read_text(), SCRIPT)
+
+
+class OriginalGenerator(unittest.TestCase):
+    def setUp(self):
+        environment = patch.dict(fixture.os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        fixture.os.environ.pop("ORG_GRADLE_PROJECT_config_patches", None)
+        directory = tempfile.TemporaryDirectory(prefix="ddg test ")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        (self.root / "gradle").mkdir()
+        self.module = self.root / fixture.MODULE
+        self.module.mkdir(parents=True)
+        self.script = self.module / "build.gradle"
+        self.script.write_text(SCRIPT)
+        self.local = self.module / "local.properties"
+        self.inputs = self.module / "config-patches"
+        self.generated = self.module / "build/generated/assets/configPatches"
+        self.targets = fixture.test_modules("internalDebug")
+        digest = patch.object(fixture, "SCRIPT_SHA", hashlib.sha256(SCRIPT.encode()).hexdigest())
+        digest.start()
+        self.addCleanup(digest.stop)
+        gradle = patch.object(fixture.subprocess, "run", side_effect=self.copy_patches)
+        self.gradle = gradle.start()
+        self.addCleanup(gradle.stop)
+
+    def copy_patches(self, args, *, cwd, check):
+        self.assertEqual(cwd, self.root)
+        self.assertTrue(check)
+        self.assertIn(":privacy-config-internal:copyConfigPatches", args)
+        self.assertEqual(self.script.read_text(), SCRIPT)
+        paths = [self.inputs / name for name in ("second.json", "first.json")]
+        selection = "config_patches=" + ",".join(map(str, paths))
+        self.assertEqual(self.local.read_text().splitlines(), [selection])
+        self.assertEqual([arg for arg in args if arg.startswith("-Pconfig_patches=")], ["-P" + selection])
+        self.generated.mkdir(parents=True)
+        for path in paths:
+            (self.generated / path.name).write_bytes(path.read_bytes())
+
+    def test_only_internal_debug_uses_original_generator(self):
+        source = self.root / "source"
+        with patch.object(fixture, "prepare") as prepare, patch.object(fixture, "build"):
+            for variant, original in (("internalDebug", True), ("playDebug", False)):
+                fixture.run(source, self.root, variant)
+                prepare.assert_called_with(source, self.root, variant, original_generator=original)
+        with patch.object(fixture, "checkout") as checkout:
+            for variant, options in (("playDebug", {}), ("internalDebug", {"revision": "unknown"}),
+                                     ("internalDebug", {"patches": {"custom.json": b"{}"}})):
+                with self.subTest(variant=variant, options=options), self.assertRaises(ValueError):
+                    fixture.prepare(source, self.root, variant, original_generator=True, **options)
+            checkout.assert_not_called()
+
+    def test_original_inputs_survive_reference_and_edit_restore(self):
+        fixture.original_generator_reference(self.root, self.targets)
+        self.gradle.assert_called_once()
+        self.assertFalse(self.generated.exists())
+        self.assertFalse((self.root / "local.properties").exists())
+        self.assertEqual((self.root / "gradle/tandoor-inputs.txt").read_text(), "app/version/version.properties\n")
+        local = self.local.read_bytes()
+        apk = self.root / "app.apk"
+        contents = []
+
+        def package(*args):
+            with ZipFile(apk, "w") as archive:
+                for name in fixture.PATCHES:
+                    data = (self.inputs / name).read_bytes()
+                    archive.writestr(ZipInfo("assets/" + name), data)
+                    contents.append(data)
+            return {"steps": [{"step": ":privacy-config-internal assets"}, {"step": ":app apk"}]}
+
+        package()
+        digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+        with patch.object(fixture, "tandoor", side_effect=package), redirect_stdout(io.StringIO()):
+            fixture.edit_patch(self.root, "internalDebug", apk, digest)
+        original = list(fixture.PATCHES.values())
+        self.assertEqual(contents, original + [b'{"value":42}\n', original[1]] + original)
+        self.assertEqual(self.local.read_bytes(), local)
+        self.assertEqual(self.script.read_text(), SCRIPT)
+
+    def test_reject_inherited_patch_selection_before_gradle(self):
+        with patch.dict(fixture.os.environ, ORG_GRADLE_PROJECT_config_patches="/unrelated/patch.json"):
+            with self.assertRaisesRegex(ValueError, "Unset ORG_GRADLE_PROJECT_config_patches"):
+                fixture.original_generator_reference(self.root, self.targets)
+        self.gradle.assert_not_called()
+        self.assertFalse(self.local.exists())
+        self.assertFalse(self.inputs.exists())
+
+    def test_preserve_existing_inputs(self):
+        self.local.write_text("config_patches=/user/patch.json\n")
+        with self.assertRaises(ValueError):
+            fixture.original_generator_reference(self.root, self.targets)
+        self.gradle.assert_not_called()
+        self.assertEqual(self.local.read_text(), "config_patches=/user/patch.json\n")
+        self.assertFalse(self.inputs.exists())
+
+    def test_changed_script_before_reference(self):
+        self.script.write_text(SCRIPT + "// changed")
+        with self.assertRaises(ValueError):
+            fixture.original_generator_reference(self.root, self.targets)
+        self.gradle.assert_not_called()
+
+    def test_changed_script_during_reference(self):
+        def change(*args, **kwargs):
+            self.copy_patches(*args, **kwargs)
+            self.script.write_text(SCRIPT + "// changed")
+
+        self.gradle.side_effect = change
+        with self.assertRaises(ValueError):
+            fixture.original_generator_reference(self.root, self.targets)
+
+    def test_preserve_existing_patch(self):
+        self.inputs.mkdir()
+        path = self.inputs / "second.json"
+        path.write_bytes(b"user input")
+        with self.assertRaises(ValueError):
+            fixture.original_generator_reference(self.root, self.targets)
+        self.gradle.assert_not_called()
+        self.assertEqual(path.read_bytes(), b"user input")
+        self.assertFalse(self.local.exists())
+
+    def test_reject_ambiguous_paths(self):
+        root = self.root / "one,two"
+        module = root / fixture.MODULE
+        module.mkdir(parents=True)
+        (module / "build.gradle").write_text(SCRIPT)
+        with self.assertRaises(ValueError):
+            fixture.original_generator_reference(root, self.targets)
+        self.gradle.assert_not_called()
+        self.assertFalse((module / fixture.PATCH_DIR).exists())
+
+    def test_bad_reference_output_is_preserved(self):
+        def corrupt(*args, **kwargs):
+            self.copy_patches(*args, **kwargs)
+            (self.generated / "first.json").write_bytes(b"unexpected")
+
+        self.gradle.side_effect = corrupt
+        with self.assertRaises(ValueError):
+            fixture.original_generator_reference(self.root, self.targets)
+        self.assertEqual((self.generated / "first.json").read_bytes(), b"unexpected")
+        self.assertEqual((self.inputs / "first.json").read_bytes(), fixture.PATCHES["first.json"])
 
 
 class MultiModuleTests(unittest.TestCase):
