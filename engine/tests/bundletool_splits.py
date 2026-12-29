@@ -26,7 +26,7 @@ MANIFEST = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/andro
 </manifest>"""
 
 
-def build(root, jar, env, *, change_native=False, change_asset=False):
+def build(root, jar, env, *, change_native=False, change_asset=False, change_spanish=False):
     root.mkdir()
     sdk = Path(env["ANDROID_HOME"])
     aapt = sdk / "build-tools/36.0.0/aapt2"
@@ -34,7 +34,8 @@ def build(root, jar, env, *, change_native=False, change_asset=False):
     for locale in ("values", "values-en", "values-es"):
         directory = root / "res" / locale
         directory.mkdir(parents=True)
-        (directory / "strings.xml").write_text(f'<resources><string name="title">{locale}</string></resources>')
+        title = "modificado" if change_spanish and locale == "values-es" else locale
+        (directory / "strings.xml").write_text(f'<resources><string name="title">{title}</string></resources>')
     subprocess.run([aapt, "compile", "--dir", "res", "-o", "res.zip"], cwd=root, env=env, check=True)
     subprocess.run([aapt, "link", "--proto-format", "--manifest", "AndroidManifest.xml",
                     "-I", sdk / "platforms/android-36/android.jar", "-o", "base.apk", "res.zip"],
@@ -86,7 +87,16 @@ def main():
                 raise
         else:
             raise AssertionError("accepted changed x86_64 library")
-        print("Matched seven APK pairs and rejected changed asset and x86_64 library")
+        # English and the entire arm64 selection are unchanged.
+        changed_text = build(root / "changed-text", jar, env, change_spanish=True)
+        try:
+            compare_splits(reference, changed_text, **options)
+        except Blocked as exc:
+            if str(exc) != "split text resources differ":
+                raise
+        else:
+            raise AssertionError("accepted changed Spanish title")
+        print("Matched seven APK pairs and rejected changed asset, x86_64 library and Spanish title")
 
 
 if __name__ == "__main__":

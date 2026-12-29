@@ -11,6 +11,7 @@ from zipfile import BadZipFile, ZipFile
 import zlib
 
 from homesafe import Blocked
+from homesafe_split_text import parse_text
 from homesafe_release import (
     ANDROID_NS, KNOWN_ABIS, LAUNCHER_CATEGORY, MAIN_ACTION, _proto_fields,
     _resolve_component, validate_expected_identity,
@@ -230,15 +231,29 @@ def _payload(apk, split):
             libraries[name] = _digest(archive, name)
     if abi and not libraries:
         raise Blocked("empty native split")
-    return libraries, assets
+    return libraries, assets, "resources.arsc" in entries
 
 
-def compare_archives(ref_apks, cand_apks, *, abi, expected_package, expected_version_code, env):
+def _require_locales(text, locales):
+    for locale in locales:
+        # HomeSafe's English split contains regional qualifiers such as en-rGB.
+        rows = text.get("config." + locale, {})
+        if not any(re.match(rf"      \({locale}(?:-r[A-Z]{{2}})?\) ", line)
+                   for values in rows.values() for line in values):
+            raise Blocked("missing localized split text")
+
+
+def compare_archives(ref_apks, cand_apks, *, abi, expected_package, expected_version_code, env, required_locales=()):
     """Return the number of verified APKs per side. Both builds use one fresh key."""
     validate_expected_identity(expected_package, expected_version_code)
     if not expected_package or not expected_version_code or (abi is not None and abi not in KNOWN_ABIS):
         raise Blocked("missing or invalid split identity")
+    if (not isinstance(required_locales, (list, tuple))
+            or any(locale not in ("en", "es") for locale in required_locales)
+            or len(set(required_locales)) != len(required_locales)):
+        raise Blocked("invalid required split locales")
     signer = None
+    reference_text = None
     reference = None
     reference_assets = None
     try:
@@ -247,6 +262,7 @@ def compare_archives(ref_apks, cand_apks, *, abi, expected_package, expected_ver
             apk = Path(work) / "split.apk"
             for source in (ref_apks, cand_apks):
                 result = {}
+                text = {}
                 assets = {}
                 with ZipFile(source) as archive:
                     inventory = _inventory(archive, expected_package)
@@ -256,16 +272,24 @@ def compare_archives(ref_apks, cand_apks, *, abi, expected_package, expected_ver
                     for split, name in inventory.items():
                         with archive.open(name) as src, apk.open("wb") as dst:
                             shutil.copyfileobj(src, dst)
-                        libs, assets[split] = _payload(apk, split)
+                        libs, assets[split], resources = _payload(apk, split)
                         cert, launchers = _verify(apk, env, expected_package, expected_version_code, split)
                         if signer is not None and signer != cert:
                             raise Blocked("split signer differs")
                         signer = cert
                         result[split] = (launchers, libs)
+                        if resources:
+                            aapt = Path(env["ANDROID_HOME"]) / "build-tools/36.0.0/aapt2"
+                            output = _sdk(apk.parent, env, [aapt, "dump", "resources", apk], "split APK resources")
+                            text[split] = parse_text(output, expected_package)
+                _require_locales(text, required_locales)
                 if reference is not None and reference != result:
                     raise Blocked("APK splits, launchers or native libraries differ")
                 if reference_assets is not None and reference_assets != assets:
                     raise Blocked("split assets differ")
+                if reference_text is not None and reference_text != text:
+                    raise Blocked("split text resources differ")
+                reference_text = text
                 reference = result
                 reference_assets = assets
             return len(reference)
