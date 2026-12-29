@@ -105,6 +105,15 @@ jobs:
         run: |
           echo "GRADLE_USER_HOME=$RUNNER_TEMP/ddg-gradle" >> "$GITHUB_ENV"
           echo "TANDOOR_STORE=$RUNNER_TEMP/ddg-store" >> "$GITHUB_ENV"
+      - run: python3 -B -m unittest discover -s engine/tests -p test_duckduckgo_metadata.py
+      - uses: actions/cache/restore@v5
+        id: central
+        with:
+          path: ${{ runner.temp }}/ddg-central
+          key: ddg-central-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}-${{ hashFiles('engine/Cargo.lock', 'engine/crates/resolve/src/**', 'engine/crates/tandoor/src/solve.rs', 'engine/crates/tandoor/src/lock.rs', 'engine/crates/xdl/src/**', 'engine/import/**', 'engine/tests/duckduckgo_metadata.py') }}
+      - name: Verify and restore Maven Central descriptors before the first import
+        if: steps.central.outputs.cache-hit == 'true'
+        run: python3 -B engine/tests/duckduckgo_metadata.py restore
       - name: Check Play, F-Droid and internal class paths and the original asset generator
         run: |
           # Share downloads, never the model, generated files or lock.
@@ -158,3 +167,11 @@ jobs:
         with:
           path: *duckduckgo-downloads
           key: ${{ steps.downloads.outputs.cache-primary-key }}
+      - name: Stage only positive Maven Central descriptors
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.central.outputs.cache-hit != 'true'
+        run: python3 -B engine/tests/duckduckgo_metadata.py save
+      - uses: actions/cache/save@v5
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.central.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/ddg-central
+          key: ${{ steps.central.outputs.cache-primary-key }}
