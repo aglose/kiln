@@ -73,9 +73,10 @@ tandoor format [MODULE...] [--steps] [--json] [--offline] [--locked]
       let ktlint, and detekt with `autoCorrect true`, correct the Kotlin sources, and fail if they cannot correct everything
 tandoor run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
-tandoor device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--profile-output NEW_DIR] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
+tandoor device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--profile-output NEW_DIR [--keep-profile-inputs]] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
       build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
       --profile-output saves AndroidX profiles from selected self-instrumenting tests. Use --only Class#method
+      --keep-profile-inputs also saves the original dated reports under NEW_DIR/inputs/
       --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator helper (1.5.0 or 1.6.1) and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
 tandoor test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--export-axiom NEW_FILE | --capture-axiom NEW_DIR --axiom-home DIR] [--variant NAME] [--json] [--once] [--offline] [--locked]
@@ -208,6 +209,9 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
+        Some(o @ "keep-profile-inputs") => {
+            if opt.insert(o, String::new()).is_some() { return Err("pass --keep-profile-inputs once".into()); }
+        }
         Some("profile-output") => {
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--profile-output needs a new directory")?;
             if opt.insert("profile-output", path.clone()).is_some() { return Err("pass --profile-output once".into()); }
@@ -253,7 +257,9 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         if opt.contains_key(o) && plain != ["cache", "gc"] { return Err(format!("--{o} is for tandoor cache gc")); }
     }
     let instrument = plain.first() == Some(&"device-test");
-    let profile = opt.get("profile-output").map(Path::new);
+    let keep_inputs = opt.contains_key("keep-profile-inputs");
+    let profile = opt.get("profile-output").map(|dir| instrument::ProfileOutput { dest: Path::new(dir), keep_inputs });
+    if keep_inputs && profile.is_none() { return Err("--keep-profile-inputs requires --profile-output".into()); }
     if profile.is_some() && (!instrument || opt.contains_key("assemble-only") || opt.contains_key("orchestrator")) {
         return Err("--profile-output requires device-test without --assemble-only or --orchestrator".into());
     }
@@ -944,6 +950,7 @@ mod tests {
     fn profile_output_requires_a_single_device_run_destination() {
         let out: Out = Arc::new(|_, _| panic!("unexpected output"));
         for args in [
+            "device-test --keep-profile-inputs", "build --keep-profile-inputs",
             "device-test --profile-output", "device-test --profile-output --json",
             "device-test --profile-output a --profile-output b", "device-test --profile-output a --assemble-only",
             "device-test --profile-output a --orchestrator", "build --profile-output a",

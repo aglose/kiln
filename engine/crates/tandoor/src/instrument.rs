@@ -463,7 +463,10 @@ fn build_apk(e: &Engine, path: &str) -> Res<PathBuf> {
         .map_err(|failures| failures.into_iter().map(|(step, msg)| format!("{step}: {msg}")).collect::<Vec<_>>().join("\n"))
 }
 
-pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], profile: Option<&Path>, assemble: bool, orchestrate: bool, out: &Out) -> Res {
+#[derive(Clone, Copy)]
+pub struct ProfileOutput<'a> { pub dest: &'a Path, pub keep_inputs: bool }
+
+pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], profile: Option<ProfileOutput<'_>>, assemble: bool, orchestrate: bool, out: &Out) -> Res {
     for pattern in only {
         let (class, method) = pattern.split_once('#').map_or((pattern.as_str(), None), |(c,m)| (c, Some(m)));
         if !valid_name(class) || method.is_some_and(|m| !valid_name(m) || m.contains('.')) {
@@ -508,7 +511,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     runner(&test_mod)?;
     let orchestrate = orchestrate || test_mod.testing.orchestrator;
     check_execution(orchestrate, kind, &test_mod)?;
-    if let Some(dest) = profile {
+    if let Some(ProfileOutput { dest, .. }) = profile {
         if !matches!(tested_standalone, Some((_, _, true))) || orchestrate || assemble {
             return Err("--profile-output requires a self-instrumenting androidTest run without Orchestrator".into());
         }
@@ -742,7 +745,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         adb.install(&test_apk, true)?;
         let selector = (!only.is_empty()).then(|| format!("'{}'", only.join(",")));
         let component = shell_word(&format!("{test_id}/{runner_name}"))?;
-        let capture = profile.map(|dest| profiles::Capture::start(&adb, dest, &test_id, &mut extras)).transpose()?;
+        let capture = profile.map(|p| profiles::Capture::start(&adb, p.dest, &test_id, &mut extras, p.keep_inputs)).transpose()?;
         let args = instrument_args(&component, &extras, selector.as_deref(), t.testing.animations_disabled, orchestrate);
         let log = adb.run(&args, "instrument")?;
         files::put(&transcript, log.as_bytes())?;

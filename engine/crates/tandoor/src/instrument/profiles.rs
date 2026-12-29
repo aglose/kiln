@@ -2,7 +2,7 @@
 use super::{shell_word, Case};
 use crate::{device::Adb, engine::Res, files};
 use rustix::fs::{renameat_with, RenameFlags, CWD};
-use std::{collections::BTreeSet, fs, os::unix::fs::DirBuilderExt, path::{Path, PathBuf}};
+use std::{collections::BTreeSet, fs, os::unix::fs::{DirBuilderExt, PermissionsExt}, path::{Path, PathBuf}};
 
 const ARG: &str = "additionalTestOutputDir";
 const KEY: &str = "additionalTestOutputFile_";
@@ -174,10 +174,11 @@ pub(super) struct Capture<'a> {
     dest: &'a Path,
     stage: PathBuf,
     remote: String,
+    keep_inputs: bool,
 }
 
 impl<'a> Capture<'a> {
-    pub fn start(adb: &'a Adb<'a>, dest: &'a Path, id: &str, extras: &mut Vec<(String, String)>) -> Res<Self> {
+    pub fn start(adb: &'a Adb<'a>, dest: &'a Path, id: &str, extras: &mut Vec<(String, String)>, keep_inputs: bool) -> Res<Self> {
         if !super::valid_name(id) || id.contains('$') { return Err("invalid profile test package".into()); }
         let base = format!("/sdcard/Android/media/{id}");
         let remote = format!("{base}/tandoor-{}", files::unique());
@@ -188,7 +189,7 @@ impl<'a> Capture<'a> {
             let _ = fs::remove_dir(&stage);
             return Err(e);
         }
-        let capture = Self { adb, dest, stage, remote };
+        let capture = Self { adb, dest, stage, remote, keep_inputs };
         extras.push((shell_word(ARG)?, shell_word(&capture.remote)?));
         Ok(capture)
     }
@@ -204,6 +205,10 @@ impl<'a> Capture<'a> {
     pub fn finish(mut self, log: &str, cases: &[Case], only: &[String]) -> Res<Vec<Saved>> {
         let mut inputs = vec![];
         let local = self.stage.join("input");
+        let originals = self.stage.join("inputs");
+        if self.keep_inputs {
+            fs::DirBuilder::new().mode(0o700).create(&originals).map_err(|_| "cannot stage AndroidX profile inputs")?;
+        }
         for (remote, startup) in artifacts(&self.remote, log, cases, only)? {
             self.adb.run(&["shell", "test", "-f", &remote, "&&", "test", "!", "-L", &remote], "check profile file")?;
             self.adb.run(&["pull", &remote, local.to_str().ok_or("invalid staging path")?], "pull profile")?;
@@ -211,7 +216,16 @@ impl<'a> Capture<'a> {
             let text = fs::read_to_string(&local).map_err(files::err(&local))?;
             if text.trim().is_empty() { return Err("empty AndroidX profile file".into()); }
             inputs.push((text, startup));
-            fs::remove_file(&local).map_err(files::err(&local))?;
+            if self.keep_inputs {
+                // artifacts accepts only dated basenames. Keep the actual bytes pulled,
+                // but publish them only once all the rules below have been validated.
+                let name = Path::new(&remote).file_name().ok_or(BAD)?;
+                fs::set_permissions(&local, fs::Permissions::from_mode(0o600)).map_err(|_| "cannot protect AndroidX profile input")?;
+                renameat_with(CWD, &local, CWD, originals.join(name), RenameFlags::NOREPLACE)
+                    .map_err(|_| "cannot retain AndroidX profile input")?;
+            } else {
+                fs::remove_file(&local).map_err(files::err(&local))?;
+            }
         }
         self.clean()?;
         let mut saved = vec![];
@@ -240,7 +254,7 @@ impl Drop for Capture<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::fs::symlink;
 
     const SELECT: &str = "demo.Outer$Generator#collect";
     const NAME: &str = "Generator_collect-startup-prof-2026-12-25-12-30-59.txt";
@@ -311,9 +325,10 @@ case "$1 $2" in
   "shell mkdir") [ "$4" = /sdcard/Android/media/demo.test ] || exit 4
     case "$7" in "$4"/tandoor-*) ;; *) exit 5 ;; esac ;;
   "shell rm"|"shell test") ;;
-  "pull "*/Generator_collect-startup-prof-*.txt) echo 'Lstartup;' > "$3" ;;
+  "pull "*/Generator_collect-startup-prof-*.txt) printf 'Lstartup;\r\nLstartup;\r\n' > "$3" ;;
   "pull "*/Generator_collect-baseline-prof-*.txt)
     [ ! -f "$base/fail" ] || exit 6
+    if [ -f "$base/invalid-marker" ]; then echo 'invalid' > "$3"; exit; fi
     echo 'Lbaseline;' > "$3" ;;
   *) exit 7 ;;
 esac
@@ -321,19 +336,22 @@ esac
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         let adb = Adb { path: &path, serial: Some("selected") };
         let base = NAME.replace("startup", "baseline");
-        for mode in ["mixed", "startup", "baseline", "race", "bad", "failed"] {
+        for mode in ["mixed", "startup", "baseline", "kept", "race", "bad", "invalid", "failed"] {
             let dest = root.join(mode);
             let mut args = vec![];
-            let cap = Capture::start(&adb, &dest, "demo.test", &mut args).unwrap();
+            let keep = !matches!(mode, "mixed" | "startup" | "baseline");
+            let cap = Capture::start(&adb, &dest, "demo.test", &mut args, keep).unwrap();
             let dir = cap.remote.clone();
             assert_eq!(args, [(format!("'{ARG}'"), format!("'{dir}'"))]);
             let names = match mode {
-                "mixed" | "failed" => vec![NAME, base.as_str()],
+                "mixed" | "failed" | "invalid" => vec![NAME, base.as_str()],
+                "kept" => vec!["Generator_collect-startup-prof.txt", NAME, base.as_str()],
                 "baseline" => vec![base.as_str()],
                 "bad" => vec!["../bad.txt"],
                 _ => vec!["Generator_collect-startup-prof.txt", NAME],
             };
             if mode == "race" { fs::create_dir(&dest).unwrap(); }
+            if mode == "invalid" { fs::write(root.join("invalid-marker"), "").unwrap(); }
             if mode == "failed" { fs::write(root.join("fail"), "").unwrap(); }
             let text = log(&dir, &names);
             let result = cap.finish(&text, &super::super::parse(&text).unwrap(), &[SELECT.into()]);
@@ -342,17 +360,32 @@ esac
             assert!(!calls.contains("startup-prof.txt"));
             assert!(!calls.contains("bad.txt"));
             assert!(!root.read_dir().unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".tandoor-")));
-            if matches!(mode, "race" | "bad" | "failed") {
+            if matches!(mode, "race" | "bad" | "invalid" | "failed") {
                 assert!(result.is_err());
                 if mode == "race" { assert_eq!(dest.read_dir().unwrap().count(), 0); }
                 else { assert!(!dest.exists()); }
                 continue;
             }
             let saved = result.unwrap();
+            let originals = dest.join("inputs");
+            if keep {
+                assert_eq!(originals.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+                assert_eq!(originals.read_dir().unwrap().count(), 2);
+                assert_eq!(fs::read(originals.join(NAME)).unwrap(), b"Lstartup;\r\nLstartup;\r\n");
+                assert_eq!(fs::read(originals.join(&base)).unwrap(), b"Lbaseline;\n");
+                for name in [NAME, base.as_str()] {
+                    assert_eq!(originals.join(name).metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                }
+                assert_eq!(saved.len(), 2);
+                let json = serde_json::to_string(&saved).unwrap();
+                assert!(!json.contains("inputs") && !json.contains("Generator_collect"));
+            } else {
+                assert!(!originals.exists());
+            }
             assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-            assert_eq!(saved[0].rules, if mode == "mixed" {2} else {1});
+            assert_eq!(saved[0].rules, if matches!(mode, "mixed" | "kept") {2} else {1});
             assert_eq!(fs::read_to_string(dest.join("baseline-prof.txt")).unwrap(), match mode {
-                "mixed" => "Lbaseline;\nLstartup;", "baseline" => "Lbaseline;", _ => "Lstartup;",
+                "mixed" | "kept" => "Lbaseline;\nLstartup;", "baseline" => "Lbaseline;", _ => "Lstartup;",
             });
             if mode != "baseline" { assert_eq!(fs::read_to_string(dest.join("startup-prof.txt")).unwrap(), "Lstartup;"); }
             else { assert!(!dest.join("startup-prof.txt").exists()); }
