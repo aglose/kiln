@@ -148,15 +148,15 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--export-axiom needs a new file")?;
             if want.export_axiom.replace(PathBuf::from(path)).is_some() { return Err("pass --export-axiom once".into()); }
         }
-        Some("profile-output") => {
-            let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--profile-output needs a new directory")?;
-            if opt.insert("profile-output", path.clone()).is_some() { return Err("pass --profile-output once".into()); }
-        }
         Some("helper-apk") => {
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--helper-apk needs a file")?;
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
+        Some("profile-output") => {
+            let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--profile-output needs a new directory")?;
+            if opt.insert("profile-output", path.clone()).is_some() { return Err("pass --profile-output once".into()); }
+        }
         Some("target") => {
             let name = i.next().filter(|n| !n.is_empty() && !n.starts_with("--")).ok_or("--target needs a value")?;
             if targets.contains(name) { return Err(format!("duplicate target {name}")); }
@@ -774,20 +774,6 @@ impl std::fmt::Display for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn profile_output_requires_a_single_device_run_destination() {
-        let out: Out = Arc::new(|_, _| panic!("unexpected output"));
-        for args in [
-            "device-test --profile-output", "device-test --profile-output --json",
-            "device-test --profile-output a --profile-output b", "device-test --profile-output a --assemble-only",
-            "device-test --profile-output a --orchestrator", "build --profile-output a",
-        ] {
-            let args = args.split_whitespace().map(String::from).collect::<Vec<_>>();
-            assert!(go(&args, &mut None, &out).unwrap_err().contains("--profile-output"));
-        }
-    }
-
     #[cfg(target_os = "macos")]
     #[test]
     fn unsupported_project_lock_is_an_error() {
@@ -824,6 +810,19 @@ mod tests {
             assert_eq!(e.sets(e.p.module(":ui").unwrap()), sets);
         }
         files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn profile_output_requires_a_single_device_run_destination() {
+        let out: Out = Arc::new(|_, _| panic!("unexpected output"));
+        for args in [
+            "device-test --profile-output", "device-test --profile-output --json",
+            "device-test --profile-output a --profile-output b", "device-test --profile-output a --assemble-only",
+            "device-test --profile-output a --orchestrator", "build --profile-output a",
+        ] {
+            let args = args.split_whitespace().map(String::from).collect::<Vec<_>>();
+            assert!(go(&args, &mut None, &out).unwrap_err().contains("--profile-output"));
+        }
     }
 
     #[test] fn takes_messages_apart() {
