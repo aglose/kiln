@@ -130,19 +130,45 @@ class Readiness(unittest.TestCase):
             self.assertEqual(env["ANDROID_USER_HOME"], str(self.root / "android-home"))
             self.assertTrue(env["PATH"].startswith("/jdk/bin" + os.pathsep))
 
+    def test_release_step_labels_use_the_operation_only(self):
+        for step, label in (
+            (":androidApp shrink", "r8"),
+            (":androidApp profile rules", "r8"),
+            (":androidApp profile", "other"),
+            (":androidApp bundle", "package"),
+            (":androidApp link", "resources"),
+            (":androidApp bundle resources", "resources"),
+            (":androidApp small resources", "resources"),
+            (":androidApp library dex", "dex"),
+            (":androidApp java files", "java"),
+            (":androidApp compose mapping", "compose"),
+            (":compose:kotlinSign bundle", "package"),
+            ("org.example:compose:1.0 res", "resources"),
+            (":ksp:resources javac", "java"),
+            (":androidApp class index", "other"),
+            (":androidApp step shrink", "other"),
+            (":private:sign", "other"),
+            ("profile rules", "r8"),
+            ("R8", "r8"),
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(homesafe.classify_step(step), label)
+
     def test_build_failure_and_cli_errors_are_classified_and_redacted(self):
         build_fail = CompletedProcess([], 1, json.dumps({
             "ok": False,
             "failed": [
                 {"step": ":privateFeature kotlin", "errors": [{"message": "private/Secret.kt: KSP processor failed"}]},
                 {"step": ":androidApp d8", "errors": [{"message": "private/Bad.class: dex error"}]},
+                {"step": ":privateCompose shrink", "errors": [{"message": "private rule"}]},
+                {"step": ":privateSign bundle", "errors": [{"message": "private path"}]},
             ],
         }))
         with patch.object(homesafe.subprocess, "run", return_value=build_fail):
             with self.assertRaises(homesafe.Blocked) as error:
                 homesafe.tandoor(self.root, {}, "build", "debug", ":androidApp", "--once", "--locked")
             text = str(error.exception)
-            self.assertIn("failed={'kotlin': 1, 'dex': 1}", text)
+            self.assertIn("failed={'kotlin': 1, 'dex': 1, 'r8': 1, 'package': 1}", text)
             self.assertIn("'processor': 1", text)
             self.assertNotIn("private", text)
             self.assertNotIn("Secret", text)

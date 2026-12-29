@@ -110,27 +110,46 @@ def classify_message(message):
     return "other"
 
 
+# build.rs names steps "<module or library> <operation>". Only the operation
+# identifies the stage. Module names can contain words like "compose" or "sign".
+STEP_LABELS = {
+    "ksp": "ksp",
+    "compose": "compose",
+    "compose mapping": "compose",
+    "manifest": "manifest",
+    "aapt": "resources",
+    "aapt2": "resources",
+    "resource": "resources",
+    "resources": "resources",
+    "res": "resources",
+    "link": "resources",
+    "bundle resources": "resources",
+    "small resources": "resources",
+    "kotlin": "kotlin",
+    "javac": "java",
+    "java": "java",
+    "java files": "java",
+    "d8": "dex",
+    "dex": "dex",
+    "r dex": "dex",
+    "one dex": "dex",
+    "fixed dex": "dex",
+    "library dex": "dex",
+    "r8": "r8",
+    "shrink": "r8",
+    "profile rules": "r8",  # Input to shrink, distinct from the later profile step.
+    "package": "package",
+    "apk": "package",
+    "bundle": "package",
+    "sign": "sign",
+    "signing": "sign",
+}
+
+
 def classify_step(step):
     lower = step.lower()
-    for needle, label in (
-        ("ksp", "ksp"),
-        ("compose", "compose"),
-        ("manifest", "manifest"),
-        ("aapt", "resources"),
-        ("resource", "resources"),
-        ("kotlin", "kotlin"),
-        ("javac", "java"),
-        ("java", "java"),
-        ("d8", "dex"),
-        ("dex", "dex"),
-        ("r8", "r8"),
-        ("package", "package"),
-        ("apk", "package"),
-        ("sign", "sign"),
-    ):
-        if needle in lower:
-            return label
-    return "other"
+    operation = lower if lower in STEP_LABELS else lower.partition(" ")[2]
+    return STEP_LABELS.get(operation, "other")
 
 
 def tandoor(root, env, stage, variant, *args):
