@@ -4,13 +4,50 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
+import time
 from zipfile import ZipFile
+
+from model_rate_limit import rate_limited
 
 
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def run_model(command, root, env):
+    """Only the first online classpath resolution can retry a Central throttle."""
+    if "--offline" in command:
+        subprocess.run(command, cwd=root, check=True, timeout=360, env=env)
+        return
+    model = Path(env["TANDOOR_MODEL"])
+    if model != root / "model.json" or os.path.lexists(model):
+        raise ValueError("Expected a fresh Gradle model destination")
+    deadline = time.monotonic() + 360
+    for delay in (60, 120, None):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(command, 360)
+        try:
+            result = subprocess.run(command, cwd=root, check=False, timeout=remaining,
+                                    env=env, stderr=subprocess.PIPE)
+        except subprocess.TimeoutExpired as error:
+            sys.stderr.write((error.stderr or b"").decode("utf-8", "replace"))
+            raise
+        diagnostic = result.stderr.decode("utf-8", "replace")
+        sys.stderr.write(diagnostic)
+        if (result.returncode == 1 and delay is not None and rate_limited(diagnostic)
+                and time.monotonic() + delay < deadline):
+            model.unlink(missing_ok=True)
+            print(f"Maven Central throttled Gradle classpath resolution. Retrying in {delay}s.", file=sys.stderr)
+            time.sleep(delay)
+            continue
+        result.check_returncode()
+        if model.is_symlink() or not model.is_file() or model.stat().st_nlink != 1:
+            raise ValueError("Missing or redirected Gradle model")
+        return
 
 
 def check(gradle, offline):
@@ -199,7 +236,7 @@ tasks.register("unrelated") { doLast guard }
         if offline:
             command.append("--offline")
         env = dict(os.environ, TANDOOR_MODEL=str(model), FIXTURE_VALUE="private-fixture-value")
-        subprocess.run(command, cwd=root, check=True, timeout=360, env=dict(env, TANDOOR_VARIANT="debug"))
+        run_model(command, root, dict(env, TANDOOR_VARIANT="debug"))
         data = json.loads(model.read_text(encoding="utf-8"))
         modules = {mod["path"]: mod for mod in data["modules"]}
         app = modules[":app"]
