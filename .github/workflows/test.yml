@@ -37,7 +37,9 @@ jobs:
         run: python3 tests/test_ci_fastpath.py
       - name: Check cross-project Android task detection
         if: matrix.gradle == '9.9.4' && matrix.part == '--main'
-        run: python3 engine/tests/import_work.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
+        run: |
+          python3 -m unittest discover -s engine/tests -p test_model_rate_limit.py
+          python3 engine/tests/import_work.py "$RUNNER_TEMP/gradle-${{ matrix.gradle }}"
       - name: Compare Gradle and Tandoor lint on an app, feature and libraries
         if: matrix.gradle == '9.9.4' && matrix.part == '--main'
         run: |
