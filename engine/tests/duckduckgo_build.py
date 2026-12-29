@@ -130,6 +130,56 @@ def patch_inputs(paths):
     return patches
 
 
+def gradle_reference(root, targets, paths):
+    # Pin the task inputs even if a user Gradle property overrides the module file.
+    subprocess.run(["./gradlew", "--no-configuration-cache", "--no-scan", "--quiet",
+                    "-Pconfig_patches=" + ",".join(paths),
+                    ":privacy-config-internal:copyConfigPatches", *gradle_reference_args(targets)],
+                   cwd=root, check=True)
+
+
+def track_version(root):
+    # versioning.gradle reads this file outside conventional Gradle directories.
+    with (root / "gradle/tandoor-inputs.txt").open("x") as inputs:
+        inputs.write("app/version/version.properties\n")
+
+
+def original_generator_reference(root, targets):
+    """Keep the pinned internalDebug generator and its inputs live across offline edits."""
+    if "ORG_GRADLE_PROJECT_config_patches" in os.environ:
+        raise ValueError("Unset ORG_GRADLE_PROJECT_config_patches to use the fixture's module inputs")
+    module = root / MODULE
+    script = module / "build.gradle"
+    local = module / "local.properties"
+    patch_dir = module / PATCH_DIR
+    generated = module / "build/generated/assets/configPatches"
+    if hashlib.sha256(script.read_bytes()).hexdigest() != SCRIPT_SHA:
+        raise ValueError("Review the changed copyConfigPatches task before building")
+    if any(p.exists() or p.is_symlink() for p in (local, patch_dir, generated, module / "src/main/assets")):
+        raise ValueError("Expected a fresh checkout without config patch inputs or outputs")
+    paths = [str(patch_dir.resolve() / name) for name in PATCHES]
+    if any(not path.isascii() or any(c in path for c in ",\\\r\n") for path in paths):
+        raise ValueError("Expected absolute ASCII patch paths without commas, backslashes or line breaks")
+    patch_dir.mkdir()
+    for name, data in PATCHES.items():
+        (patch_dir / name).write_bytes(data)
+    with local.open("x", encoding="ascii") as properties:
+        properties.write("config_patches=" + ",".join(paths) + "\n")
+    gradle_reference(root, targets, paths)
+    if hashlib.sha256(script.read_bytes()).hexdigest() != SCRIPT_SHA:
+        raise ValueError("Gradle changed the original copyConfigPatches script")
+    if (generated.is_symlink() or not generated.is_dir()
+            or {p.name for p in generated.iterdir()} != PATCHES.keys()
+            or any(p.is_symlink() or not p.is_file() or p.read_bytes() != PATCHES[p.name]
+                   for p in generated.iterdir())):
+        raise ValueError("Unexpected config patch output from Gradle")
+    # Tandoor must package the inputs itself, without Gradle's generated files.
+    for name in PATCHES:
+        (generated / name).unlink()
+    generated.rmdir()
+    track_version(root)
+
+
 def migrate(root, patches, targets=None):
     if targets is None:
         targets = (*COMMON_TEST_MODULES, *INTERNAL_TEST_MODULES) if patches else COMMON_TEST_MODULES
@@ -145,14 +195,9 @@ def migrate(root, patches, targets=None):
             with path.open("xb") as f:
                 f.write(data)
             paths.append(str(path))
-        subprocess.run(["./gradlew", "--no-configuration-cache", "--no-scan", "--quiet",
-                        "-Pconfig_patches=" + ",".join(paths),
-                        ":privacy-config-internal:copyConfigPatches", *gradle_reference_args(targets)],
-                       cwd=root, check=True)
+        gradle_reference(root, targets, paths)
     snapshot(root / MODULE, patches)
-    # versioning.gradle reads this file outside conventional Gradle directories.
-    with (root / "gradle/tandoor-inputs.txt").open("x") as inputs:
-        inputs.write("app/version/version.properties\n")
+    track_version(root)
     if patches:
         # The importer keeps dynamically computed strings out of XDL.
         with (root / "local.properties").open("x") as local:
@@ -347,11 +392,16 @@ def checkout(source, root, revision=REVISION):
     os.environ.update(TANDOOR_STRICT_IMPORT="1", ORG_GRADLE_PROJECT_useProprietaryFont="false")
 
 
-def prepare(source, root, variant, revision=REVISION, *, patches=None):
+def prepare(source, root, variant, revision=REVISION, *, patches=None, original_generator=False):
+    if original_generator and (variant != "internalDebug" or revision != REVISION or patches is not None):
+        raise ValueError("The original generator check requires the pinned internalDebug fixture")
     checkout(source, root, revision)
     if patches is None:
         patches = PATCHES if variant == "internalDebug" else {}
-    migrate(root, patches, targets=test_modules(variant))
+    if original_generator:
+        original_generator_reference(root, test_modules(variant))
+    else:
+        migrate(root, patches, targets=test_modules(variant))
     imported = tandoor(root, variant, "import")
     assert imported["variant"] == variant and not imported["gaps"]
     compare_graph(root, variant)
@@ -369,21 +419,32 @@ def prepare(source, root, variant, revision=REVISION, *, patches=None):
     assert (root / "tandoor.lock").read_bytes() == lock
     print(f"{variant} strict comparison found {len(report['order'])} class path order differences")
     xdl = (root / MODULE / "tandoor.xdl").read_text()
-    expected = '{ localProperty "CONFIG_PATCHES" }' if patches else '""'
-    assert f"CONFIG_PATCHES: {expected}" in xdl
     assert "generatedAssets" in xdl and "copyConfigPatches:" in xdl, xdl
-    if patches:
-        for name in patches:
-            assert f'"{PATCH_DIR.as_posix()}/{name}"' in xdl, xdl
+    if original_generator:
+        model = json.loads((root / ".tandoor/gradle.json").read_text())
+        module = next(m for m in model["modules"] if m["path"] == ":privacy-config-internal")
+        rule, = [r for r in module["generatedAssets"] if r["name"] == "copyConfigPatches"]
+        assert rule["from"] == [str((root / MODULE / PATCH_DIR).resolve() / name) for name in PATCHES], (
+            "Gradle did not select the fixture patches in order. Check for a config_patches override."
+        )
+        assert 'copyConfigPatches: { fromProperty "config_patches" }' in xdl, xdl
+        assert 'CONFIG_PATCHES: { assetNames "copyConfigPatches" }' in xdl, xdl
+        assert not (root / MODULE / "build/generated/assets/configPatches").exists()
     else:
-        assert "from []" in xdl, xdl
+        expected = '{ localProperty "CONFIG_PATCHES" }' if patches else '""'
+        assert f"CONFIG_PATCHES: {expected}" in xdl
+        if patches:
+            for name in patches:
+                assert f'"{PATCH_DIR.as_posix()}/{name}"' in xdl, xdl
+        else:
+            assert "from []" in xdl, xdl
     if os.environ.get("GITHUB_ACTIONS") == "true":
         subprocess.run(["./gradlew", "--stop"], cwd=root, check=True)
     return patches
 
 
 def run(source, root, variant):
-    patches = prepare(source, root, variant)
+    patches = prepare(source, root, variant, original_generator=variant == "internalDebug")
     return build(root, variant, patches)
 
 
