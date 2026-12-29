@@ -367,13 +367,22 @@ class StandaloneDeviceTest {
         val inst = InstrumentationRegistry.getInstrumentation()
         check(dir.startsWith("/sdcard/Android/media/${inst.context.packageName}/tandoor-"))
         check(File(dir).isDirectory)
-        val name = "StandaloneDeviceTest_${method}-startup-prof-2026-12-25-12-00-00.txt"
-        val file = File(dir, name)
+        val prefix = "StandaloneDeviceTest_${method}-startup-prof"
+        val dated = "$prefix-2026-12-25-12-00-00.txt"
         val activity = "Ltandoor/example/MainActivity;"
         val onCreate = "HSP${activity}->onCreate(Landroid/os/Bundle;)V"
-        file.writeText("$onCreate\n$activity\n$onCreate\n")
+        // A valid stable alias must not rescue a mismatched dated report.
+        for (name in listOf("$prefix.txt", dated)) {
+            val file = File(dir, name)
+            file.writeText("$onCreate\n$activity\n$onCreate\n")
+            val path = if (mismatchedPath && name == dated) "$dir/other.txt" else file.path
+            inst.sendStatus(2, Bundle().apply {
+                putString("additionalTestOutputFile_$name", path)
+            })
+        }
         inst.sendStatus(2, Bundle().apply {
-            putString("additionalTestOutputFile_$name", if (mismatchedPath) "$dir/other.txt" else file.path)
+            putString("android.studio.v3display.benchmark.outputDirPath", dir)
+            putString("android.studio.v3display.benchmark", "Startup profile: [$dated](file://$dated)")
         })
     }
 }
