@@ -13,6 +13,9 @@ from import_ci import tandoor
 GRADLE = ["Gradle failed, and without it Tandoor cannot see the project",
           "Received status code 429 from server: Too Many Requests"]
 TANDOOR = ["https://repo.maven.apache.org/maven2/example.jar: the server says 429 Too Many Requests"]
+CONTEXT = ("\n  used by :ad-blocking-impl, :ad-blocking-impl@test, :common-test, :common-utils"
+           " and 15 more")
+POM = "org.example:lib:1: https://repo.maven.apache.org/maven2/lib.pom: the server says 429 Too Many Requests"
 GAPS = ["Tandoor would build something else than Gradle here:", "- unexpected difference"]
 
 
@@ -49,6 +52,45 @@ class ImportRetries(unittest.TestCase):
         self.check([TANDOOR, GAPS], [self.start, self.resume], [60])
         self.check([TANDOOR] * 3, [self.start, self.resume, self.resume], [60, 120])
 
+    def test_contextualized_pom_failures_resume_with_the_existing_budget(self):
+        self.pending()
+        messages = [POM + CONTEXT, POM + "\n  used by :features:weather, org.example:parent:1.0-alpha",
+                    POM + "\n  used by :common-test", *TANDOOR]
+        self.check([messages, messages, GAPS], [self.start, self.resume, self.resume], [60, 120])
+
+    def test_only_classified_overflow_after_twenty_real_rate_limits(self):
+        self.pending()
+        diagnostic = POM + ("\n  used by :ad-blocking-api, androidx.databinding:viewbinding:9.5.3, "
+                            ":common-utils, :navigation-api and 458 more")
+        summary = "and 117 more: the server says 429 Too Many Requests"
+        visible = [diagnostic] * 20
+        self.check([visible + [summary], GAPS], [self.start, self.resume], [60])
+        for errors in ([summary], visible[:-1] + [summary], visible + [diagnostic, summary],
+                       [summary] + visible, visible + ["and 117 more"], visible + [summary.replace("117", "0")],
+                       visible[1:] + ["checksum mismatch", summary]):
+            self.check([errors], [self.start], [])
+
+    def test_mixed_truncated_or_unsupported_diagnostics_never_resume(self):
+        self.pending()
+        exhausted = POM.replace("the server says 429 Too Many Requests", "HTTP 429 retry budget exhausted")
+        for messages in ([POM + CONTEXT, "checksum mismatch"], [POM + CONTEXT, *GAPS], [exhausted + CONTEXT],
+                         [POM + CONTEXT] * 20 + ["and 5 more"], ["other error\n" + POM],
+                         [POM + CONTEXT + "\n  checksum mismatch"], [POM + "\n  used by :x and 2 more"],
+                         [POM + "\n  used by :a, :b, :c, :d, :e"], [POM + "\n  used by unexpected error"],
+                         [POM + "\n  used by :x\n  used by :y"], [POM + "\n"], [POM + "\n  unknown"]):
+            with self.subTest(messages=messages):
+                self.check([messages], [self.start], [])
+
+    def test_structured_gaps_block_resume_even_with_rate_limit_messages(self):
+        self.pending()
+        failure = json.dumps({"ok": False, "errors": [{"message": POM + CONTEXT}], "gaps": ["mismatch"]})
+        with patch("subprocess.run", return_value=subprocess.CompletedProcess([], 1, failure)) as run, \
+                patch("import_ci.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "mismatch"):
+                tandoor(self.root, "playDebug", "import")
+            run.assert_called_once()
+            sleep.assert_not_called()
+
     def test_strict_release_import_resumes_and_returns_the_actual_report(self):
         self.pending()
         report = {"ok": True, "variant": "fdroidRelease", "gaps": [], "order": []}
@@ -71,7 +113,7 @@ class ImportRetries(unittest.TestCase):
 
         # Gradle is limited first. The restarted import then writes its files
         # and is limited while Tandoor resolves, so it resumes from the model.
-        attempts = iter([lambda: reply(GRADLE), lambda: (self.pending(), reply(TANDOOR))[1],
+        attempts = iter([lambda: reply(GRADLE), lambda: (self.pending(), reply([POM + CONTEXT]))[1],
                          lambda: subprocess.CompletedProcess([], 0, json.dumps(report))])
         with patch("subprocess.run", side_effect=lambda *a, **k: next(attempts)()) as run, \
                 patch("import_ci.time.sleep") as sleep:
