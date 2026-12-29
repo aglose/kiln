@@ -176,6 +176,30 @@ fn modules_are_fully_evaluated() {
 }
 
 #[test]
+fn profileable_distinguishes_absence_inheritance_and_explicit_opt_out() {
+    let app = r#"androidApplication {
+  namespace "sample.app"
+  applicationId "sample.app"
+  buildTypes [
+    benchmarkRelease: { like :release, profileable true },
+    inherited: { like :benchmarkRelease },
+    normal: { like :benchmarkRelease, profileable false },
+  ]
+}"#;
+    let sources = sources_with(ROOT, &[("app", app)]).unwrap();
+    let p = Evaluated::new(&sources).project().unwrap();
+    let types = &p.module(":app").unwrap().android.as_ref().unwrap().build_types;
+    let value = |name: &str| types.iter().find(|t| t.name == name).unwrap().profileable;
+    assert_eq!(value("debug"), None);
+    assert_eq!(value("release"), None);
+    assert_eq!(value("benchmarkRelease"), Some(true));
+    assert_eq!(value("inherited"), Some(true));
+    assert_eq!(value("normal"), Some(false));
+    let library = r#"androidLibrary { namespace "sample.lib", buildTypes [release: { profileable true }] }"#;
+    assert!(errors(ROOT, &[("core/data", library)]).contains("profileable requires an Android application"));
+}
+
+#[test]
 fn about_libraries_is_one_raw_android_json_resource() {
     let load = |path: &str| {
         let data = DATA.replacen('{', &format!("{{\n  aboutLibrariesResource \"{path}\""), 1);

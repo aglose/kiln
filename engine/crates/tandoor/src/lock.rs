@@ -318,10 +318,15 @@ impl Lock {
         (!bad.is_empty()).then(|| { let l: Vec<&str> = bad.iter().take(5).copied().collect(); format!("the dependencies of {}{} changed", l.join(", "), if bad.len() > 5 { format!(" and {} more", bad.len() - 5) } else { String::new() }) })
     }
 
+    #[cfg(test)]
+    pub fn against(&self, m: &Value) -> (Vec<String>, Vec<String>) {
+        self.against_project(m, &Project::default())
+    }
+
     /// Where the class paths differ from what Gradle ended up with, as `import/model.init.gradle` writes it.
     ///
     /// The second list says less: these class paths of the compilers only have another order. It counts for nothing unless two libraries have the same class.
-    pub fn against(&self, m: &Value) -> (Vec<String>, Vec<String>) {
+    pub fn against_project(&self, m: &Value, project: &Project) -> (Vec<String>, Vec<String>) {
         let (mut out, mut order) = (vec![], vec![]);
         // Gradle names a project once, even when several target compilations
         // have independent class paths. Compare each with its own lock section.
@@ -338,16 +343,33 @@ impl Lock {
                 for (target, cfg) in targets {
                     let native = !matches!(target.as_str(), "android" | "jvm");
                     let name = if target == "jvm" && targets.contains_key("android") { format!("{path}@jvm") } else { path.into() };
-                    let variant = if native { target } else if target == "android" { v } else { "" };
+                    let mut variant = if native { target.as_str() } else if target == "android" { v } else { "" }.to_owned();
+                    // AGP's variantless Android target carries the application's
+                    // requested name. Use the same fallback as the solver, never
+                    // a guessed lock section (even when only one is present).
+                    if variantless_android && target == "android" && m["variant"] == v {
+                        if let Some(module) = project.module(path) {
+                            let selected: BTreeSet<_> = crate::solve::apps(project).into_iter().filter_map(|app| {
+                                let requested = project.module(app)?.variants().into_iter().find(|a| a.name == v)?;
+                                Some(crate::compile::variant_of(project, app, &requested, module).name)
+                            }).collect();
+                            if selected.len() > 1 {
+                                out.push(format!("{path}: ambiguous Android KMP variant for {v}"));
+                            } else if let Some(name) = selected.into_iter().next() {
+                                variant = name;
+                            }
+                        }
+                    }
                     if !cfg["compile"].is_array() || !native && !cfg["runtime"].is_array() {
                         out.push(format!("{path}: missing Gradle class path for {target}"));
                     }
                     paths.push((cfg, name.clone(), variant, native, variantless_android && target == "android"));
                     aliases.insert(format!("{path}@{target}"), path);
                 }
-            } else { paths.push((x, path.to_string(), v, false, false)); }
+            } else { paths.push((x, path.to_string(), v.to_owned(), false, false)); }
         }
         for (x, name, v, native, variantless_android) in paths {
+            let v = v.as_str();
             let path = name.as_str();
             // Older Gradle snapshots could select a disabled flavor and
             // serialize null instead of a classpath. Empty arrays are valid.
@@ -760,6 +782,65 @@ fn kapt_paths_are_checked_in_order_for_both_compilations() {
     assert_eq!(errors.len(), 2);
     assert!(errors.iter().any(|e| e.contains(":app@test") && e.contains("order")));
     assert!(warnings.is_empty());
+}
+
+#[test]
+fn variantless_kmp_compares_the_selected_variant_and_keeps_order_and_missing_checks() {
+    use crate::files::{remove, unique, write};
+    let root = std::env::temp_dir().join(format!("tandoor-variantless-{}", unique()));
+    write(&root.join("tandoor.xdl"), br#"project { name "test", tools { kotlin "2.5.0" } }"#).unwrap();
+    write(&root.join("app/tandoor.xdl"), br#"androidApplication {
+        namespace "test.app"
+        applicationId "test.app"
+        compileSdk 36
+        minSdk 24
+        buildTypes [benchmarkRelease: { fallbacks [:release] }]
+        dependencies { implementation [:projects.shared] }
+    }"#).unwrap();
+    let load = |extra: &str| {
+        write(&root.join("shared/tandoor.xdl"), format!(r#"kmpLibrary {{
+            android {{ namespace "test.shared", compileSdk 36, minSdk 24 {extra} }}
+        }}"#).as_bytes()).unwrap();
+        tandoor_xdl::load(&root, &[]).unwrap()
+    };
+    let p = load("");
+    let exact = load(", buildTypes [benchmarkRelease: {}]");
+    write(&root.join("second/tandoor.xdl"), br#"androidApplication {
+        namespace "test.second"
+        applicationId "test.second"
+        compileSdk 36
+        minSdk 24
+        buildTypes [benchmarkRelease: { fallbacks [:debug] }]
+        dependencies { implementation [:projects.shared] }
+    }"#).unwrap();
+    let ambiguous = load("");
+    remove(&root).unwrap();
+    let mut model = serde_json::json!({"variant":"benchmarkRelease", "modules": [{
+        "path": ":shared", "variant": "benchmarkRelease",
+        "plugins": ["com.android.build.gradle.api.KotlinMultiplatformAndroidPlugin"],
+        "kmp": {"targets": {"android": {
+            "compile": [{"module":":one"}, {"module":":two"}], "runtime": []
+        }}}
+    }]});
+    let mut lock = Lock::default();
+    let release = key("compile", ":shared", "release");
+    let benchmark = key("compile", ":shared", "benchmarkRelease");
+    let deps = vec![":one".to_owned(), ":two".to_owned()];
+    lock.lists.insert(key("runtime", ":shared", "debug"), vec![]);
+    lock.lists.insert(key("compile", ":shared", "debug"), deps.clone());
+    assert!(lock.against_project(&model, &p).0[0].contains("missing compile release"));
+    lock.lists.insert(release.clone(), deps.clone());
+    assert_eq!(lock.against_project(&model, &p), (vec![], vec![]));
+    assert!(lock.against_project(&model, &ambiguous).0[0].contains("ambiguous Android KMP variant"));
+    assert!(lock.against_project(&model, &exact).0[0].contains("missing compile benchmarkRelease"));
+    lock.lists.insert(benchmark, deps);
+    lock.lists.get_mut(&release).unwrap().reverse();
+    assert_eq!(lock.against_project(&model, &exact), (vec![], vec![]));
+    assert_eq!(lock.against_project(&model, &p).1.len(), 1);
+    lock.lists.get_mut(&release).unwrap().pop();
+    assert!(lock.against_project(&model, &p).0[0].contains("only Gradle has"));
+    model["modules"][0]["plugins"].as_array_mut().unwrap().push("com.android.build.gradle.LibraryPlugin".into());
+    assert!(lock.against_project(&model, &p).0[0].contains("missing runtime benchmarkRelease"));
 }
 
 #[test]

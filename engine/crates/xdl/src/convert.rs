@@ -200,6 +200,16 @@ struct Rule {
     facts: Vec<Fact>,
 }
 
+/// Build types the baseline profile plugin creates for its own tasks. Ordinary
+/// imports leave them out. An explicit request must produce a real build type.
+pub(crate) fn profile_build_type(name: &str) -> bool {
+    matches!(name, "benchmarkRelease" | "nonMinifiedRelease")
+}
+
+pub(crate) fn selected_type(m: &Json) -> Option<&str> {
+    m["effective"]["buildType"].as_str().or_else(|| m["variant"].as_str())
+}
+
 /// Normalize Gradle's single-slash `file:/<abs>` URIs to `file:///<abs>`,
 /// preserving `file:///...`, `file://host/...`, and non-file schemes.
 pub fn normalize_file_uri(url: &str) -> String {
@@ -1312,10 +1322,28 @@ impl Names<'_> {
             if x["coverage"] == true {
                 measured.push(format!(":{name}"));
             }
-            if features.contains("baselineProfile") && matches!(name.as_str(), "benchmarkRelease" | "nonMinifiedRelease") {
+            let generated = features.contains("baselineProfile") && profile_build_type(&name);
+            if generated && selected_type(m) != Some(name.as_str()) {
                 continue;
             }
             let at = |p: &str| format!("buildTypes[{name}].{p}");
+            if generated && kind == "androidApplication" {
+                let effective = &m["effective"];
+                let profileable = x["profileable"].as_bool().ok_or_else(|| format!("{path}: missing {name} profileable setting"))?;
+                if effective["profileable"] != profileable || effective["testOnly"] != false {
+                    return Err(format!("{path}: cannot reproduce {name} profileable or testOnly manifest settings"));
+                }
+                f.push(Fact::one(at("profileable"), profileable.to_string()));
+                // The plugin adds release's generated profiles to benchmarkRelease
+                // only. Use the merge task's inputs, never infer them from a name.
+                let base = std::path::Path::new(self.root).join(&dir);
+                let release = "src/release/generated/baselineProfiles";
+                if list(effective, "profileDirectories").filter_map(Json::as_str).any(|d| std::path::Path::new(d) == base.join(release)) {
+                    f.push(Fact::of(format!("sources[{name}].baselineProfiles"), quote(release)));
+                }
+            } else if kind == "androidApplication" && x["profileable"] == true {
+                f.push(Fact::one(at("profileable"), "true"));
+            }
             if kind == "androidApplication" {
                 f.extend(quoted(x, "debugSymbolLevel").map(|v| Fact::one(at("debugSymbolLevel"), v)));
             }
@@ -2075,6 +2103,72 @@ mod tests {
                 _ => None,
             }).collect();
             assert_eq!(order, ["first", m.dir.as_str(), "last"]);
+        }
+    }
+
+    #[test]
+    fn baseline_plugin_only_imports_the_requested_generated_build_type() {
+        let mut model = json!({
+            "name": "demo", "root": "/p", "variant": "debug",
+            "modules": [{
+                "path": ":app", "dir": "app", "kind": "androidApplication", "variant": "debug",
+                "plugins": ["androidx.baselineprofile.gradle.consumer.BaselineProfileConsumerPlugin"],
+                "versions": {"kotlin": "2.3.0"}, "declared": {},
+                "android": {
+                    "namespace": "a.app", "applicationId": "a.app", "compileSdk": 36, "minSdk": 24, "targetSdk": 36,
+                    "versionCode": 1, "versionName": "1", "features": {}, "flavors": [], "packaging": {},
+                    "buildTypes": [
+                        {"name": "debug", "debuggable": true, "profileable": false},
+                        {"name": "release", "minify": true, "profileable": false},
+                        {"name": "benchmarkRelease", "minify": true, "shrink": true, "profileable": true,
+                         "signing": "debug", "fallbacks": ["release"]},
+                        {"name": "nonMinifiedRelease", "minify": false, "profileable": false,
+                         "signing": "debug", "fallbacks": ["release"]}
+                    ],
+                    "sourceSets": {"benchmarkRelease": {"res": ["/p/app/src/release/res"]}}
+                },
+                "effective": {"buildType": "debug", "profileable": false},
+                "tasks": {"java": {"source": "17", "target": "17"}}
+            }]
+        });
+        let read = |model: &Json| {
+            let done = convert(model, &Catalog::default()).unwrap();
+            let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
+            let s = Sources::parse(Path::new("."), done.files[0].1.clone(), None, files).unwrap();
+            Evaluated::new(&s).project().unwrap_or_else(|e| panic!("{}", e[0]))
+        };
+        let debug = read(&model);
+        let types = &debug.module(":app").unwrap().android.as_ref().unwrap().build_types;
+        assert_eq!(types.len(), 2);
+        assert!(types.iter().all(|b| b.profileable.is_none()));
+        assert!(compare(&model, &debug).iter().filter(|l| l.what == "build type" && !l.same()).all(|l| !l.reason.is_empty()));
+
+        for (name, enabled) in [("benchmarkRelease", true), ("nonMinifiedRelease", false)] {
+            model["variant"] = json!(name);
+            model["modules"][0]["variant"] = json!(name);
+            let mut dirs = vec!["/p/app/src/main/baselineProfiles".into(), format!("/p/app/src/{name}/baselineProfiles")];
+            if enabled { dirs.push("/p/app/src/release/generated/baselineProfiles".into()); }
+            model["modules"][0]["effective"] = json!({"buildType": name, "profileable": enabled, "testOnly": false, "profileDirectories": dirs});
+            let p = read(&model);
+            let app = p.module(":app").unwrap();
+            let types = &app.android.as_ref().unwrap().build_types;
+            assert_eq!(types.len(), 3);
+            let b = types.iter().find(|b| b.name == name).unwrap();
+            assert_eq!(b.profileable, Some(enabled));
+            assert_eq!(b.signing.as_deref(), Some("debug"));
+            assert_eq!(b.fallbacks, ["release"]);
+            assert_eq!(b.minify.is_some(), enabled);
+            assert_eq!(b.shrink_resources.is_some(), enabled);
+            let sources = &app.sources.iter().find(|s| s.0 == "benchmarkRelease").unwrap().1;
+            assert!(sources.contains(&("res".into(), "src/release/res".into())));
+            assert_eq!(sources.contains(&("baselineProfiles".into(), "src/release/generated/baselineProfiles".into())), enabled);
+            assert!(compare(&model, &p).iter().all(|l| l.what != format!("profileable {name}") || l.same()));
+            assert!(compare(&model, &debug).iter().any(|l| l.what == "build type" && !l.same() && l.reason.is_empty()));
+            for (key, value) in [("profileable", Json::Null), ("profileable", json!(!enabled)), ("testOnly", json!(true))] {
+                let mut bad = model.clone();
+                bad["modules"][0]["effective"][key] = value;
+                assert!(convert(&bad, &Catalog::default()).is_err());
+            }
         }
     }
 

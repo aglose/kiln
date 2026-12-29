@@ -98,6 +98,8 @@ jobs:
         run: python3 -u engine/tests/action_cache.py
       - name: Verify Gradle library, fixture, unit and device classpath ordering
         run: python3 -u engine/tests/import_order.py
+      - name: Import baseline profile variants and verify their Gradle inputs offline
+        run: python3 -u engine/tests/benchmark_import.py --prime
       - name: Verify Gradle import of an imperative asset generator and refusal of altered ones
         run: python3 -u engine/tests/generated_assets.py --imperative
       - name: Verify Gradle import of AndroidX Test Orchestrator execution
@@ -108,6 +110,11 @@ jobs:
         run: python3 -u engine/tests/data_binding.py --gradle "$GRADLE"
       - name: Verify ABI/density splits, pseudoLocalesEnabled and locale config
         run: python3 -u engine/tests/splits_locale.py --gradle "$GRADLE"
+      # splits_locale builds the locked example, so the worker jars are local.
+      - name: Compare incremental and clean profileable manifests
+        working-directory: engine
+        env: { TANDOOR_CACHE: 'off' }
+        run: cargo test --locked -p tandoor incremental_profileable_manifest_matches_clean_worker_output -- --ignored
       - name: Verify KMP target selection, Android API 37.2 and overlapping source sets
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.2'

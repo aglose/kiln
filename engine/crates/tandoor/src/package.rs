@@ -13,6 +13,27 @@ pub struct ApkOutput {
     pub path: PathBuf,
 }
 
+/// Application-only merger settings must not leak into the synthetic test APK
+/// or a feature split. Both manifest caches use the resulting worker request.
+fn application_manifest(mut q: Msg, m: &Module, a: &Android, build_type: &str) -> Msg {
+    if m.kind == ModuleKind::AndroidApplication && !crate::instrument::is_instrumented(m) {
+        if a.build_types.iter().any(|b| b.name == build_type && b.profileable == Some(true)) {
+            q = q.with("profileable", "true");
+        }
+        if a.packaging.generate_locale_config {
+            q = q.with("localeConfig", locale::MANIFEST_ATTR);
+        }
+    }
+    q
+}
+
+/// Include field names as well as values: e.g. versionName "true" and
+/// profileable true must never produce the same incremental key.
+fn manifest_key(q: &Msg, files: &[String], tool: &str) -> String {
+    hash(q.0.iter().flat_map(|(tag, value)| [tag.as_str(), value.as_str()])
+        .chain(files.iter().map(String::as_str)).chain([tool]))
+}
+
 /// Change the merged text before aapt2 encodes it, preserving namespace declarations and escaping literal version names.
 fn split_manifest(xml: &str, name: Option<&str>, density: Option<&str>, screens: &[String]) -> Res<String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
@@ -335,13 +356,12 @@ impl Engine {
         }
         let mut q = Msg::step("manifest").with("kind", if app { "application" } else { "library" }).with("namespace", &a.namespace).with("package", if app { &id } else { &a.namespace }).with("main", s(&files[0])).with("out", s(&out)); 
         q = q.with("minSdk", self.min_sdk(m).to_string()); if let Some(t) = self.a(owner)?.target_for(&self.variant(owner)) { q = q.with("targetSdk", t.to_string()); }
-        for (n, x) in a.placeholders_for(&self.variant(m)) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
+        let variant = self.variant(m);
+        for (n, x) in a.placeholders_for(&variant) { q = q.with("placeholder", format!("{n}\t{}", self.p.outside.text(x)?)); }
         for x in self.sets(m).iter().skip(usize::from(!instrumented)).rev() { let f = src.join(x).join("AndroidManifest.xml"); if f.is_file() { q = q.with("overlay", s(&f)); files.push(f); } }
         if app {
             q = q.with("compileSdk", a.compile_sdk.to_string()).with("debug", self.debuggable(owner).to_string()).with("legacyJni", a.packaging.compress_native.to_string()); if let Some(c) = code { q = q.with("versionCode", c.to_string()); } if let Some(n) = name { q = q.with("versionName", n); }
-            if m.kind == ModuleKind::AndroidApplication && !instrumented && a.packaging.generate_locale_config {
-                q = q.with("localeConfig", locale::MANIFEST_ATTR);
-            }
+            q = application_manifest(q, m, a, &variant.build_type);
             if base.is_some() { q = q.with("featureName", m.feature_name()).with("forBase", s(&for_base)); }
             for n in self.own_libs("manifests", m) { let f = if n.starts_with(':') { let dep = self.module(n)?; if dep.android.is_none() || (dep.fixtures_of.is_some() && !dep.fixtures_android_resources()) { continue; } self.at(n).join("AndroidManifest.xml") } else { match &self.library(n)?.1 { Some(l) => l.manifest.clone(), None => continue } }; q = q.with("dep", format!("{n}\t{}", s(&f))); files.push(f); }
             // Android learns of the components of a feature from the application, before the feature is there. A build has made these already.
@@ -350,10 +370,13 @@ impl Engine {
                 let file = self.at(&f.path).join("AndroidManifest-for-app.xml"); q = q.with("dep", format!("{}\t{}", f.path, s(&file))); files.push(file);
             }
         }
-        let mut k: Vec<String> = q.0.iter().map(|x| x.1.clone()).collect(); for f in &files { k.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() }); } k.push(self.tool_sum("manifest"));
+        let mut file_hashes = Vec::with_capacity(files.len());
+        for f in &files {
+            file_hashes.push(if f.is_file() { self.hashes.of(f)?.to_hex().to_string() } else { "none".into() });
+        }
         let mut outs = vec![out.as_path()]; if base.is_some() { outs.push(&for_base); }
         let step = format!("{} manifest", m.path);
-        let key = hash(k);
+        let key = manifest_key(&q, &file_hashes, &self.tool_sum("manifest"));
         if self.rec(&step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(()); }
         let why = if self.rec(&step).is_some() { "something it reads changed" } else { "first time" };
         self.forget(&step)?; let t = Instant::now();
@@ -371,10 +394,6 @@ impl Engine {
             }
             for dep in q.list("dep") {
                 if let Some((name, _)) = dep.split_once('\t') { ak.add("dep", [name]); }
-            }
-            let mut file_hashes = Vec::with_capacity(files.len());
-            for f in &files {
-                file_hashes.push(if f.is_file() { self.hashes.of(f).ok()?.to_hex().to_string() } else { "none".into() });
             }
             ak.add("files", file_hashes);
             Some(ak.done())
@@ -1449,6 +1468,77 @@ mod tests {
         let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
         let store = Arc::new(Store::open());
         Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn profiling_changes_the_manifest_request_and_incremental_key_for_the_app_only() {
+        let root = std::env::temp_dir().join(format!("tandoor-profileable-{}", unique()));
+        write(&root.join("tandoor.xdl"), br#"project { name "sample", tools { kotlin "2.5.0" } }"#).unwrap();
+        write(&root.join("app/tandoor.xdl"), br#"androidApplication {
+  namespace "sample.app"
+  applicationId "sample.app"
+  compileSdk 36
+  minSdk 24
+  buildTypes [
+    benchmarkRelease: { like :release, profileable true },
+    disabled: { like :benchmarkRelease, profileable false },
+  ]
+}"#).unwrap();
+        let p = tandoor_xdl::load(&root, &[]).unwrap();
+        let mut app = p.module(":app").unwrap().clone();
+        let request = |m: &Module, ty: &str| {
+            let q = Msg::step("manifest").with("compileSdk", "36").with("debug", "false");
+            application_manifest(q, m, m.android.as_ref().unwrap(), ty)
+        };
+        let key = |q: &Msg| manifest_key(q, &[], "test");
+        let before = request(&app, "release");
+        assert_eq!(before.get("profileable"), None);
+        assert_eq!(key(&request(&app, "disabled")), key(&before));
+        let enabled = request(&app, "benchmarkRelease");
+        assert_eq!(enabled.get("profileable"), Some("true"));
+        assert_ne!(key(&enabled), key(&before));
+        assert_ne!(key(&enabled), key(&before.with("versionName", "true")));
+        let android = app.android.as_mut().unwrap();
+        android.tested_app = Some(":app".into());
+        assert_eq!(request(&app, "benchmarkRelease").get("profileable"), None);
+        remove(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires the example's locked worker jars locally and TANDOOR_CACHE=off"]
+    fn incremental_profileable_manifest_matches_clean_worker_output() {
+        assert_eq!(std::env::var("TANDOOR_CACHE").as_deref(), Ok("off"));
+        assert!(std::env::var_os("TANDOOR_OUT").is_none());
+        let root = std::env::temp_dir().join(format!("tandoor-profileable-worker-{}", unique()));
+        write(&root.join("tandoor.xdl"), br#"project { name "sample", tools { kotlin "2.3.0" } }"#).unwrap();
+        write(&root.join("app/src/main/AndroidManifest.xml"),
+            br#"<manifest xmlns:android="http://schemas.android.com/apk/res/android"><application/></manifest>"#).unwrap();
+        let merge = |setting: &str, incremental: bool| {
+            write(&root.join("app/tandoor.xdl"), format!(r#"androidApplication {{
+  namespace "sample.app"
+  applicationId "sample.app"
+  compileSdk 36
+  minSdk 24
+  buildTypes [benchmarkRelease: {{ {setting} }}]
+}}"#).as_bytes()).unwrap();
+            let p = tandoor_xdl::load(&root, &[]).unwrap();
+            let v = p.module(":app").unwrap().variants().into_iter().find(|v| v.name == "benchmarkRelease").unwrap();
+            let mut lock = Lock::parse(include_str!("../../../example/tandoor.lock")).unwrap();
+            lock.lists.retain(|k, _| k.starts_with("tool "));
+            let e = Engine::open(p, lock, v, ":app", Arc::new(Store::open())).unwrap();
+            assert_eq!(e.rec(":app manifest").is_some(), incremental);
+            e.manifest(e.module(":app").unwrap()).unwrap();
+            e.save().unwrap();
+            fs::read_to_string(e.at(":app").join("AndroidManifest.xml")).unwrap()
+        };
+        let original = merge("", false);
+        assert!(!original.contains("<profileable"));
+        let edited = merge("profileable true", true);
+        assert!(edited.contains("android:shell=\"true\"") && edited.contains("android:enabled=\"true\""));
+        assert_eq!(merge("profileable false", true), original);
+        remove(&root.join(".tandoor")).unwrap();
+        assert_eq!(merge("profileable true", false), edited);
+        remove(&root).unwrap();
     }
 
     #[test]

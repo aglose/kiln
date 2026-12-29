@@ -201,7 +201,7 @@ pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, 
             }
         }
     }
-    let (more, order) = l.against(&m);
+    let (more, order) = l.against_project(&m, &p);
     let (gaps, advice) = differences(&m, &p, &l, more);
     let ok = gaps.is_empty() && order.is_empty();
     let mut messages = gaps.clone();
@@ -248,7 +248,7 @@ fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, 
         }
     }
     let mut l = write_lock(root, &mut p, &pending, targets.into_iter().collect(), &how, out)?;
-    let (more, order) = l.against(m);
+    let (more, order) = l.against_project(m, &p);
     let dirs = included_dirs(m);
     let has_license_meta = m["modules"].as_array().into_iter().flatten().any(|x| x["licensee"].is_object() || x["aboutLibraries"].is_object());
     if more.is_empty() && has_license_meta &&
