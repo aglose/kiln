@@ -6,11 +6,15 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from xml.etree import ElementTree as ET
 from zipfile import BadZipFile, ZipFile
 import zlib
 
 from homesafe import Blocked
-from homesafe_release import KNOWN_ABIS, _proto_fields, validate_expected_identity
+from homesafe_release import (
+    ANDROID_NS, KNOWN_ABIS, LAUNCHER_CATEGORY, MAIN_ACTION, _proto_fields,
+    _resolve_component, validate_expected_identity,
+)
 
 ABI_SPLITS = {"config." + abi.replace("-", "_"): abi for abi in KNOWN_ABIS}
 
@@ -82,6 +86,87 @@ def _sdk(work, env, args, stage):
     return result.stdout
 
 
+def _manifest_tree(output):
+    # aapt2 xmltree represents ancestry by indentation. Keep only launcher attributes.
+    root = ET.Element("root")
+    stack = [(-1, root)]
+    for line in output.decode("utf-8").splitlines():
+        element = re.fullmatch(r"( *)E: (\S+)(?: \(line=\d+\))?", line)
+        attr = re.fullmatch(r"( *)A: ([^\s=(]+)(?:\([^)]*\))?=(.*)", line)
+        if not element and not attr:
+            if line.strip() and not line.lstrip().startswith("N: "):
+                raise Blocked("malformed split manifest tree")
+            continue
+        indent = len((element or attr)[1])
+        while stack[-1][0] >= indent:
+            stack.pop()
+        parent = stack[-1][1]
+        if element:
+            stack.append((indent, ET.SubElement(parent, element[2])))
+            continue
+        name = attr[2]
+        if name.startswith((ANDROID_NS + ":", "android:")):
+            name = name.rsplit(":", 1)[1]
+            if name not in ("name", "enabled", "exported", "targetActivity"):
+                continue
+        elif name != "package":
+            continue
+        if parent is root or name in parent.attrib:
+            raise Blocked("ambiguous split manifest attribute")
+        value = re.fullmatch(r'"([^"]*)"(?: \(Raw: "[^"]*"\))?', attr[3])
+        parent.set(name, value[1] if value else attr[3])
+    return root
+
+
+def _flag(component, key, default):
+    value = component.get(key)
+    if value is None:
+        return default
+    if value in ("true", "(type 0x12)0xffffffff", "(type 0x12)0x1"):
+        return True
+    if value in ("false", "(type 0x12)0x0"):
+        return False
+    raise Blocked("invalid split launcher flag")
+
+
+def _launcher(output, package):
+    tree = _manifest_tree(output)
+    apps = tree.findall("manifest/application")
+    if (len(tree) != 1 or tree[0].get("package") != package or len(apps) != 1
+            or not _flag(apps[0], "enabled", True)):
+        raise Blocked("invalid split application")
+
+    def component(value):
+        if not re.fullmatch(r"\.?[\w$]+(?:\.[\w$]+)*", value):
+            raise Blocked("invalid split component name")
+        return _resolve_component(package, value)
+
+    launchers = []
+    components = {}
+    for node in apps[0]:
+        if node.tag not in ("activity", "activity-alias"):
+            continue
+        name = component(node.get("name", ""))
+        if name in components:
+            raise Blocked("duplicate split component")
+        components[name] = node
+        if not any(intent.find(f"action[@name='{MAIN_ACTION}']") is not None
+                   and intent.find(f"category[@name='{LAUNCHER_CATEGORY}']") is not None
+                   for intent in node.findall("intent-filter")):
+            continue
+        if not _flag(node, "enabled", True) or not _flag(node, "exported", False):
+            continue
+        # Android requires an alias target to be an activity declared before it.
+        target = component(node.get("targetActivity", "")) if node.tag == "activity-alias" else name
+        activity = components.get(target)
+        if activity is None or activity.tag != "activity" or not _flag(activity, "enabled", True):
+            raise Blocked("invalid split launcher target")
+        launchers.append((name, target))
+    if len(launchers) != 1:
+        raise Blocked("expected one enabled split launcher")
+    return launchers[0]
+
+
 def _verify(apk, env, package, version, split):
     tools = Path(env["ANDROID_HOME"]) / "build-tools/36.0.0"
     certs = _sdk(apk.parent, env, [
@@ -103,9 +188,15 @@ def _verify(apk, env, package, version, split):
             or re.findall(rb" split='([^']*)'", item) != ([split.encode()] if split else [])):
         raise Blocked("unexpected APK package, version or split")
     launchers = re.findall(rb"^launchable-activity: name='([\w.$]+)'", badging, re.M)
-    if bool(launchers) != (not split):
+    launcher = None
+    if not split:
+        # Badging can omit activity aliases. Check the actual MAIN/LAUNCHER filter.
+        tree = _sdk(apk.parent, env, [tools / "aapt2", "dump", "xmltree", apk, "--file",
+                                     "AndroidManifest.xml"], "split APK manifest")
+        launcher = _launcher(tree, package)
+    if launchers and (not launcher or launchers != [launcher[0].encode()]):
         raise Blocked("unexpected split launcher inventory")
-    return signers[0][1].lower(), sorted(launchers)
+    return signers[0][1].lower(), launcher
 
 
 def _libraries(apk, split):

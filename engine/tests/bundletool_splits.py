@@ -15,12 +15,13 @@ MANIFEST = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/andro
     package="{PACKAGE}" android:versionCode="1" android:versionName="1">
   <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36"/>
   <application android:label="@string/title" android:hasCode="false">
-    <activity android:name="android.app.Activity" android:exported="true">
+    <activity android:name="android.app.Activity" android:exported="false"/>
+    <activity-alias android:name=".Icon" android:targetActivity="android.app.Activity" android:exported="true">
       <intent-filter>
         <action android:name="android.intent.action.MAIN"/>
         <category android:name="android.intent.category.LAUNCHER"/>
       </intent-filter>
-    </activity>
+    </activity-alias>
   </application>
 </manifest>"""
 
