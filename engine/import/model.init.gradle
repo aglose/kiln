@@ -1,5 +1,6 @@
 // Writes what each module ends up with, after all plugins and scripts have run, as JSON. Runs inside the project's own Gradle, once, for `tandoor import`.
 // TANDOOR_MODEL: file to write. TANDOOR_VARIANT: for example demoDebug; without it the first debuggable one.
+// TANDOOR_HAS_APP: set if the build files have an application, which Gradle may not have any more. Without Android variants of its own, Gradle then takes TANDOOR_VARIANT as it is.
 import groovy.json.JsonOutput
 import org.gradle.api.artifacts.component.*
 import org.gradle.api.artifacts.result.*
@@ -46,8 +47,10 @@ def choose = {
   } else {
     def jvms = gradle.rootProject.allprojects.findAll { it.extensions.findByName("java") != null || it.plugins.hasPlugin("org.jetbrains.kotlin.multiplatform") }
     if (!jvms) throw new GradleException("no module of this project applies an Android or Java plugin")
-    if (V && V != "main") throw new GradleException("JVM-only projects have no variant $V")
-    V = ""; flavorsOf = [:]; typeOf = null
+    def hasApp = System.getenv("TANDOOR_HAS_APP") != null
+    if (V && V != "main" && !hasApp) throw new GradleException("JVM-only projects have no variant $V")
+    V = hasApp && V && V != "main" ? V : ""
+    flavorsOf = [:]; typeOf = null
   }
 }
 def variantOf = { a ->

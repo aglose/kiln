@@ -85,6 +85,39 @@ def check_runtime(root, message, model, scoped):
     lock.write_text(original)
 
 
+def check_tandoor_only_application(root, scoped):
+    """The application leaves Gradle, and the modules it shares with other builds stay."""
+    settings, shared = root / "settings.gradle", root / "shared/build.gradle"
+    original, config = settings.read_text(), shared.read_text()
+    lock = (root / "tandoor.lock").read_bytes()
+    live = ("check", "--gradle", "--offline", *scoped)
+    only = ("--tandoor-only", ":app")
+
+    listed = tandoor(root, *live, *only, ok=False)
+    assert "Gradle has this module too" in str(listed), listed
+
+    settings.write_text(original.replace("':app', ", ""))
+    assert settings.read_text() != original
+    unlisted = tandoor(root, *live, ok=False)
+    assert ":app: module is missing from the Gradle model" in str(unlisted), unlisted
+    assert "pass --tandoor-only :app" in str(unlisted), unlisted
+    result = tandoor(root, *live, *only)
+    assert result["variant"] == "debug" and result["tandoorOnly"] == [":app"], result
+    assert result["gaps"] == result["order"] == [], result
+
+    shared.write_text(config.replace("coroutines-core:1.10.2", "coroutines-core:1.11.0")
+                      .replace("minSdk = 24", "minSdk = 26"))
+    drift = tandoor(root, *live, *only, ok=False)
+    assert "kotlinx-coroutines-core" in str(drift) and "namespace or SDK differs" in str(drift), drift
+    shared.write_text(config)
+
+    settings.write_text(original.replace("':app', ", "").replace("include ':shared', ", "include "))
+    vanished = tandoor(root, *live, *only, ok=False)
+    assert "no Android targets" in str(vanished), vanished
+    settings.write_text(original)
+    assert (root / "tandoor.lock").read_bytes() == lock
+
+
 def check(root):
     gradle = os.environ.get("GRADLE") or next(
         Path.home().glob(".gradle/wrapper/dists/gradle-9.9.4-bin/*/gradle-9.9.4/bin/gradle"), None)
@@ -222,6 +255,8 @@ kotlin {
     assert "saved model does not match the Gradle inputs" in str(stale), stale
     assert (root / "tandoor.lock").read_bytes() == lock
     desktop.write_text(script)
+
+    check_tandoor_only_application(root, scoped)
 
     # A refused reimport leaves the checkout pending, so exercise it last.
     targets["android"]["namespace"] = "sample.shared"

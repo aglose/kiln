@@ -24,14 +24,14 @@ pub struct Converted {
 }
 
 /// Android's own exclude patterns, which every model repeats.
-pub(crate) const EXCLUDES: [&str; 32] = [
+pub const EXCLUDES: [&str; 32] = [
     "/META-INF/LICENSE", "/META-INF/LICENSE.txt", "/META-INF/MANIFEST.MF", "/META-INF/**/MANIFEST.MF", "/META-INF/NOTICE",
     "/META-INF/NOTICE.txt", "/META-INF/*.DSA", "/META-INF/*.EC", "/META-INF/*.SF", "/META-INF/*.RSA", "/META-INF/maven/**",
     "/META-INF/proguard/*", "/META-INF/com.android.tools/**", "/NOTICE", "/NOTICE.txt", "/LICENSE.txt", "/LICENSE",
     "**/.svn/**", "**/CVS/**", "**/SCCS/**", "**/.*/**", "**/.*", "**/*~", "**/thumbs.db", "**/picasa.ini",
     "**/about.html", "**/package.html", "**/overview.html", "**/protobuf.meta", "**/_*", "**/_*/**", "**/*.kotlin_metadata",
 ];
-pub(crate) const MERGES: [&str; 2] = ["/META-INF/services/**", "jacoco-agent.properties"];
+pub const MERGES: [&str; 2] = ["/META-INF/services/**", "jacoco-agent.properties"];
 
 /// Arguments that the Android Gradle plugin adds by itself; they belong to the compile step, not to the build file.
 pub(crate) const PLUGIN_ARGUMENTS: [&str; 2] = ["-Xuse-inline-scopes-numbers", "-Xallow-unstable-dependencies"];

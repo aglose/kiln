@@ -204,7 +204,8 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
         advice.push("androidTestUtil declares Android Test Orchestrator. To request isolation explicitly, use device-test --orchestrator with the supported application runner and helper versions.".into());
     }
     for u in unknown { plugins.entry(u).or_default().push(":"); }
-    let has_app = p.modules.iter().any(|m| m.kind == ModuleKind::AndroidApplication);
+    // Gradle may no longer have the application, and then a library answers for the version of the Android plugin.
+    let has_app = model["modules"].as_array().into_iter().flatten().filter_map(|x| p.module(x["path"].as_str()?)).any(|m| m.kind == ModuleKind::AndroidApplication);
     // Traversal records a prerequisite on the first module that reached it.
     // Only cover the exact compile edge of a verified, matching generator.
     let mut generators: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
