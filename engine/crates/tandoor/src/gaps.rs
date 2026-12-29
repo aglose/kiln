@@ -298,6 +298,10 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             l.push("Gradle test-only compiler plugin scope could not be verified".into());
         }
         if x["kind"] == "kmpLibrary" {
+            if tandoor_xdl::convert::hot_reload_argument(x) {
+                let note = "Compose Hot Reload makes Gradle annotate composables with generated function keys. Tandoor leaves them out.";
+                if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
+            }
             kmp(x, m, p, root, &mut l);
         } else {
             settings(x, m, p, root, &mut jars, &mut l);
@@ -470,6 +474,25 @@ fn kmp_device_dependencies(set: &Value, m: &Module, p: &Project, root: &str, out
     }
 }
 
+/// Where the Kotlin arguments of one KMP compilation differ. A model written before Tandoor read them has only what the
+/// script says for the whole module. Then `complete` is false, and what the build file says beyond that may be right.
+fn kmp_arguments(x: &Value, options: &Value, m: &Module, p: &Project, complete: bool) -> Option<String> {
+    let theirs = tandoor_xdl::convert::gradle_kotlin_arguments(x, options);
+    let ours = tandoor_xdl::convert::kotlin_arguments(x, m.kotlin.arguments.iter().cloned().chain(m.kotlin.opt_in.iter().map(|o| format!("-opt-in={o}"))));
+    // A path or the option of a plugin may be private.
+    let shown = |a: &String| match a.split_once('=') { Some((name @ ("-P" | "-Xplugin" | "-Xcompiler-plugin"), _)) => name.to_string(), _ => a.clone() };
+    let only = |a: &[String], b: &[String]| a.iter().filter(|x| !b.contains(x)).map(shown).collect::<Vec<_>>();
+    let (mut gradle, mut tandoor) = (only(&theirs, &ours), only(&ours, &theirs));
+    let strict = m.kotlin.warnings_as_errors.as_ref().map_or(Ok(false), |g| p.outside.switch(g));
+    if strict != Ok(options["warningsAsErrors"] == true) {
+        if options["warningsAsErrors"] == true { &mut gradle } else { &mut tandoor }.push("warningsAsErrors".into());
+    }
+    if !complete { tandoor.clear(); }
+    let said: Vec<String> = [("Gradle", gradle), ("Tandoor", tandoor)].into_iter().filter(|x| !x.1.is_empty())
+        .map(|(who, l)| format!("only {who} has {}", l.join(" "))).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
 fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     let model = &x["kmp"];
     let parents = match tandoor_xdl::convert::kmp_parents(model) {
@@ -481,6 +504,7 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     let mut names = BTreeSet::new();
     let mut target_names = BTreeSet::new();
     let mut ksp_dirs = BTreeSet::new();
+    let mut arguments: BTreeMap<String, BTreeMap<&str, Vec<&str>>> = BTreeMap::new();
     for module in p.modules.iter().filter(|n| !n.is_synthetic()) {
         let Some(k) = module.kotlin.kmp.as_ref().filter(|k| k.project == m.path) else { continue };
         let cfg = &model["targets"][k.target];
@@ -511,6 +535,15 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
             }
         }
         if !cfg.is_object() { out.push(format!("Gradle has no KMP target {}",k.target)); continue; }
+        if let Some(each) = cfg["kotlin"].as_object() {
+            for (compilation, options) in each {
+                if let Some(why) = kmp_arguments(x, options, module, p, true) {
+                    arguments.entry(why).or_default().entry(k.target).or_default().push(compilation);
+                }
+            }
+        } else if let Some(why) = kmp_arguments(x, &model["kotlinOptions"], module, p, false) {
+            arguments.entry(why).or_default().entry(k.target).or_default();
+        }
         if matches!(k.target, "jvm" | "android") {
             // It is part of the names of internal members, and so of the bytecode.
             let ours = crate::compile::name(module);
@@ -563,6 +596,10 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
                 out.push(format!("{} testModules differ", k.target));
             }
         }
+    }
+    for (why, places) in arguments {
+        let places: Vec<String> = places.into_iter().map(|(target, l)| if l.is_empty() { target.to_string() } else { format!("{target} ({})", l.join(", ")) }).collect();
+        out.push(format!("the Kotlin compiler arguments of {} differ: {why}", places.join(", ")));
     }
     for name in model["targets"].as_object().into_iter().flat_map(|t| t.keys()) {
         if !names.contains(name.as_str()) { out.push(format!("missing KMP target {name}")); }
@@ -1447,6 +1484,64 @@ mod tests {
         assert!(!check(serde_json::json!({"implementation":[{"lib":"a:device:2","bom":true}]})).is_empty());
         // Removing a dependency in Gradle while it remains in XDL must also fail closed.
         assert_eq!(check(serde_json::json!({})), ["KMP androidDeviceTest implementation dependency missing or different in XDL"]);
+        files::remove(&dir).unwrap();
+    }
+    #[test]
+    fn kmp_kotlin_arguments_must_match_for_each_compilation() {
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        let check = |kotlin: &str, edit: &dyn Fn(&mut Value)| {
+            files::write(&dir.join("tandoor.xdl"), br#"project { name "demo", tools { kotlin "2.4.21", androidPlugin "9.6.0-alpha08" } }"#).unwrap();
+            files::write(&dir.join("core/tandoor.xdl"), format!("kmpLibrary {{\n android {{ namespace \"a.core\", compileSdk 37, minSdk 33, hostTest true }}\n jvm {{}}\n {kotlin}\n}}").as_bytes()).unwrap();
+            let p = tandoor_xdl::load(&dir, &[]).unwrap();
+            let same = serde_json::json!({"free": ["-Xfoo", "-P", "plugin:a.b:c=1", "-opt-in=a.B,a.C"], "optIn": ["a.D"], "progressive": true,
+                "language": "2.4", "api": "2.3", "jvmDefault": "NO_COMPATIBILITY"});
+            let mut x = serde_json::json!({"versions": {"kotlin": "2.4.21"}, "plugins": [], "kmp": {"targets": {
+                "android": {"kotlin": {"main": same, "hostTest": same}}, "jvm": {"kotlin": {"main": same, "test": same}}}, "sourceSets": {}, "gaps": []}});
+            edit(&mut x);
+            let mut gaps = vec![];
+            kmp(&x, p.module(":core").unwrap(), &p, dir.to_str().unwrap(), &mut gaps);
+            gaps.retain(|g| g.contains("compiler arguments")); gaps
+        };
+        let ours = r#"kotlin { compilerArguments ["-Xfoo", "-P=plugin:a.b:c=1", "-progressive", "-api-version", "2.3", "-jvm-default=no-compatibility"], optIn ["a.D", "a.C", "a.B"] }"#;
+        let none: &[&str] = &[];
+        assert_eq!(check(ours, &|_| {}), none);
+        // For every compilation, whether the module, a target or a single task asked for it.
+        let everywhere = |x: &mut Value| for (t, c) in [("android", "main"), ("android", "hostTest"), ("jvm", "main"), ("jvm", "test")] {
+            x["kmp"]["targets"][t]["kotlin"][c]["free"].as_array_mut().unwrap().push("-Xcontext-parameters".into());
+        };
+        assert_eq!(check(ours, &everywhere), ["the Kotlin compiler arguments of android (main, hostTest), jvm (main, test) differ: only Gradle has -Xcontext-parameters"]);
+        let of = |key: &'static str, value: Value| move |x: &mut Value| x["kmp"]["targets"]["android"]["kotlin"]["main"][key] = value.clone();
+        for (key, value, why) in [
+            ("optIn", serde_json::json!(["a.D", "a.E"]), "only Gradle has -opt-in=a.E"),
+            ("optIn", serde_json::json!([]), "only Tandoor has -opt-in=a.D"),
+            ("progressive", false.into(), "only Tandoor has -progressive"),
+            ("language", "2.2".into(), "only Gradle has -language-version=2.2"),
+            ("api", Value::Null, "only Tandoor has -api-version=2.3"),
+            ("jvmDefault", "disable".into(), "only Gradle has -jvm-default=disable; only Tandoor has -jvm-default=no-compatibility"),
+            ("warningsAsErrors", true.into(), "only Gradle has warningsAsErrors"),
+        ] {
+            assert_eq!(check(ours, &of(key, value)), [format!("the Kotlin compiler arguments of android (main) differ: {why}")]);
+        }
+        // Not what may be private.
+        let secret = check(ours, &of("free", serde_json::json!(["-Xfoo", "-P", "plugin:a.b:c=SECRET", "-opt-in=a.B,a.C"])));
+        assert_eq!(secret, ["the Kotlin compiler arguments of android (main) differ: only Gradle has -P; only Tandoor has -P"]);
+
+        // What plugins add by themselves, and only if they are there.
+        let added = |x: &mut Value| x["kmp"]["targets"]["android"]["kotlin"]["main"]["free"].as_array_mut().unwrap().extend(
+            ["-P", "plugin:androidx.compose.compiler.plugins.kotlin:generateFunctionKeyMetaAnnotations=true"].map(Value::from)
+                .into_iter().chain(tandoor_xdl::project::Metro::order().map(Value::from)));
+        assert_eq!(check(ours, &added).len(), 1);
+        assert_eq!(check(ours, &|x| { added(x); x["kmp"]["metro"] = serde_json::json!({});
+            x["plugins"] = serde_json::json!(["org.jetbrains.compose.reload.gradle.ComposeHotReloadPlugin"]); }), none);
+
+        // An older model only has what is said for the whole module, so more in the build file may be right.
+        let old = |options: Value| move |x: &mut Value| {
+            for t in ["android", "jvm"] { x["kmp"]["targets"][t].as_object_mut().unwrap().remove("kotlin"); }
+            x["kmp"]["kotlinOptions"] = options.clone();
+        };
+        assert_eq!(check(ours, &old(serde_json::json!({"free": ["-Xfoo"]}))), none);
+        assert_eq!(check(ours, &old(Value::Null)), none);
+        assert_eq!(check(ours, &old(serde_json::json!({"free": ["-Xbar"]}))), ["the Kotlin compiler arguments of android, jvm differ: only Gradle has -Xbar"]);
         files::remove(&dir).unwrap();
     }
     #[test]

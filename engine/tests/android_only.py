@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -116,6 +117,49 @@ def check_tandoor_only_application(root, scoped):
     assert "no Android targets" in str(vanished), vanished
     settings.write_text(original)
     assert (root / "tandoor.lock").read_bytes() == lock
+
+
+def check_kotlin_arguments(root, scoped):
+    """Arguments of the shared module are compared, and import writes what all its compilations have."""
+    script, config = root / "shared/build.gradle", root / "shared/tandoor.xdl"
+    original, declared = script.read_text(), config.read_text()
+    live = ("check", "--gradle", "--offline", *scoped)
+
+    def differs(text):
+        script.write_text(text)
+        errors = tandoor(root, *live, ok=False)["gaps"]
+        script.write_text(original)
+        return [e for e in errors if "Kotlin compiler arguments" in e]
+
+    where = ":shared: the Kotlin compiler arguments of android (main, deviceTest) differ: "
+    common = original.replace("kotlin {\n", "kotlin {\n    compilerOptions { freeCompilerArgs.add('-Xcontext-parameters') }\n")
+    found = differs(common)
+    assert found == [where + "only Gradle has -Xcontext-parameters"], found
+    android = original.replace("    android {\n", """    android {
+        compilerOptions {
+            freeCompilerArgs.add('-Xno-param-assertions'); optIn.add('kotlin.ExperimentalStdlibApi'); progressiveMode = true
+        }
+""")
+    found = differs(android)
+    assert found == [where + "only Gradle has -Xno-param-assertions -opt-in=kotlin.ExperimentalStdlibApi -progressive"], found
+
+    # Import writes them, and the engine compiles with them.
+    fresh = root.parent / f"{root.name}-arguments"
+    try:
+        shutil.copytree(root, fresh, ignore=shutil.ignore_patterns(".tandoor", ".gradle", "build", "tandoor.*", "gradle.json", "drift.json"))
+        (fresh / "shared/build.gradle").write_text(android)
+        assert tandoor(fresh, "import", *scoped, "--offline")["gaps"] == []
+        text = (fresh / "shared/tandoor.xdl").read_text()
+        assert all(a in text for a in ("-Xno-param-assertions", "kotlin.ExperimentalStdlibApi", "-progressive")), text
+        tandoor(fresh, "build", ":shared", "--variant", "debug", "--locked", "--offline", "--once")
+        # Nothing in a build file says it for one compilation alone.
+        (fresh / "shared/tandoor.xdl").write_text(declared)
+        (fresh / "shared/build.gradle").write_text(
+            original + "\ntasks.named('compileAndroidMain') { compilerOptions.freeCompilerArgs.add('-Xno-call-assertions') }\n")
+        refused = tandoor(fresh, "import", *scoped, "--offline", ok=False)
+        assert "arguments of android (main) differ: only Gradle has -Xno-call-assertions" in str(refused), refused
+    finally:
+        shutil.rmtree(fresh, ignore_errors=True)
 
 
 def check(root):
@@ -257,6 +301,7 @@ kotlin {
     desktop.write_text(script)
 
     check_tandoor_only_application(root, scoped)
+    check_kotlin_arguments(root, scoped)
 
     # A refused reimport leaves the checkout pending, so exercise it last.
     targets["android"]["namespace"] = "sample.shared"

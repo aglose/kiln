@@ -427,7 +427,19 @@ targets, named source sets, dependencies and Apple framework settings. It
 compares resolved JVM and Android compile and runtime classpaths and native
 KLIBs. Both Android library plugins are recognized. The live fixture uses
 `com.android.kotlin.multiplatform.library` with Gradle 9.9.4 and AGP 9.3.3. The hierarchy fixture also checks AGP 9.3.2.
-Use `tandoor check --gradle` to repeat the comparison. Compose resource
+Use `tandoor check --gradle` to repeat the comparison.
+
+The comparison includes the Kotlin compiler arguments, opt-ins, progressive mode,
+language and API version, JVM default mode and `allWarningsAsErrors` of each
+target's main, host test and device test compilation. A `kotlin` block applies to the
+whole module, so import writes what all compared compilations share. What only
+some of them have, such as an argument of one target, is reported as a difference.
+Arguments that Metro and Compose Hot Reload add by themselves are not. Hot
+Reload's generated function key annotations are left out, with a note. A model
+saved by an older engine only has the module-wide options, and only
+those missing from the build files are reported.
+
+Compose resource
 import checks the 1.13.0 plugin, standard generation tasks, explicit
 package, visibility and resource class name. For a custom `commonMain`
 directory, both the conversion and copy tasks must use the same static
