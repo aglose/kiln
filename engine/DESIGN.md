@@ -598,6 +598,17 @@ Instrumentation sources inherit the target's Metro compiler settings. If the tar
 
 `tandoor device-test :app --variant demoDebug --device SERIAL` installs both APKs and runs instrumentation every time. Omit the serial for adb's default device. Use `--only 'demo.sample.VariantTest#target'` to select one method or repeat `--only` with class names. The raw transcript and JUnit XML go in `.tandoor/<variant>/app@androidTest/results/`. A failed test, an empty suite or an incomplete run returns a nonzero exit status. Use `--json` for counts, failures and paths.
 
+To collect profiles from a self-instrumenting `androidTest` module with AndroidX Benchmark, select each generator method explicitly. Use a dedicated test installation on a device where both the test package and adb can access its external media directory. AndroidX can clear files directly in its own staging directory at startup. Do not keep other data there.
+
+```sh
+tandoor device-test :profiles --variant nonMinifiedRelease --device SERIAL \
+  --only 'demo.ProfileGenerator#collect' --profile-output fresh-profiles --json
+```
+
+The destination must be new and its parent must exist. Repeat `--only Class#method` for multiple generators with distinct simple class and method prefixes. Leave `class` and `additionalTestOutputDir` out of the runner arguments. Tandoor supplies them for this run. This mode excludes Orchestrator and `--assemble-only`.
+
+Tandoor checks the AndroidX Benchmark 1.6.0-alpha03 status format. Each selected method must pass and report a dated profile under the fresh subdirectory Tandoor creates in `/sdcard/Android/media/<test-package>/`. Tandoor pulls only those files and removes that subdirectory. Custom file prefixes and parameterized names are unsupported. With the default consumer settings, `baseline-prof.txt` combines baseline and startup rules. Startup rules also produce `startup-prof.txt`. A startup-only generator therefore produces both files. The JSON `profiles` array lists each output’s `path` and rule count (`rules`). Review the files before copying them into the application's profile source set. Tandoor does not apply custom Gradle profile filters or edit source files.
+
 For a suite that needs other apps on the same device, provide signed, standalone APKs. Repeat `--helper-apk` for files supplied by CI. Relative command-line paths start in the working directory.
 
 ```sh

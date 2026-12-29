@@ -71,8 +71,9 @@ tandoor format [MODULE...] [--steps] [--json] [--offline] [--locked]
       let ktlint, and detekt with `autoCorrect true`, correct the Kotlin sources, and fail if they cannot correct everything
 tandoor run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
-tandoor device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
+tandoor device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--profile-output NEW_DIR] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
       build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
+      --profile-output saves AndroidX profiles from selected self-instrumenting tests. Use --only Class#method
       --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator helper (1.5.0 or 1.6.1) and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
 tandoor test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--export-axiom NEW_FILE] [--variant NAME] [--json] [--once] [--offline] [--locked]
@@ -147,6 +148,10 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--export-axiom needs a new file")?;
             if want.export_axiom.replace(PathBuf::from(path)).is_some() { return Err("pass --export-axiom once".into()); }
         }
+        Some("profile-output") => {
+            let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--profile-output needs a new directory")?;
+            if opt.insert("profile-output", path.clone()).is_some() { return Err("pass --profile-output once".into()); }
+        }
         Some("helper-apk") => {
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--helper-apk needs a file")?;
             helpers.push(PathBuf::from(path));
@@ -183,6 +188,10 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         if opt.contains_key(o) && plain != ["cache", "gc"] { return Err(format!("--{o} is for tandoor cache gc")); }
     }
     let instrument = plain.first() == Some(&"device-test");
+    let profile = opt.get("profile-output").map(Path::new);
+    if profile.is_some() && (!instrument || opt.contains_key("assemble-only") || opt.contains_key("orchestrator")) {
+        return Err("--profile-output requires device-test without --assemble-only or --orchestrator".into());
+    }
     if opt.contains_key("orchestrator") && !instrument { return Err("--orchestrator is for device-test".into()); }
     if !helpers.is_empty() && (!instrument || opt.contains_key("assemble-only")) {
         return Err("--helper-apk is for device-test without --assemble-only".into());
@@ -226,7 +235,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             };
             publish::run(&root()?, &args, &how, held, out)
         }
-        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, opt.contains_key("assemble-only"), opt.contains_key("orchestrator"), out),
+        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, profile, opt.contains_key("assemble-only"), opt.contains_key("orchestrator"), out),
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, pick_module(m)?.as_deref(), &how, opt.contains_key("vital"), out),
         ["check-style", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: opt.contains_key("fix"), only_correcting: false }, &how, out),
         ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_correcting: true }, &how, out),
@@ -765,6 +774,20 @@ impl std::fmt::Display for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_output_requires_a_single_device_run_destination() {
+        let out: Out = Arc::new(|_, _| panic!("unexpected output"));
+        for args in [
+            "device-test --profile-output", "device-test --profile-output --json",
+            "device-test --profile-output a --profile-output b", "device-test --profile-output a --assemble-only",
+            "device-test --profile-output a --orchestrator", "build --profile-output a",
+        ] {
+            let args = args.split_whitespace().map(String::from).collect::<Vec<_>>();
+            assert!(go(&args, &mut None, &out).unwrap_err().contains("--profile-output"));
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn unsupported_project_lock_is_an_error() {
