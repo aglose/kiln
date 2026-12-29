@@ -55,7 +55,14 @@ subprocess.run([os.path.join(os.environ["JAVA_HOME"], "bin", "java"),
 
 `runtimeClasspath` starts with the built JAR, followed by the runtime JARs
 in Gradle order. These absolute paths are local to the runner. Reimport
-after relocking. Keep Gradle for project or local file runtime dependencies
+after relocking.
+
+A project written in XDL, whose lock has no import record, needs no
+comparison. The order is then the one in `tandoor.lock`, and `--locked`
+refuses a lock that does not fit the build files. Any import record, recorded
+gap or application record left in the lock keeps the rule for imports.
+
+In both cases keep Gradle for project or local file runtime dependencies
 and check any custom `run` task behavior, JVM arguments and environment
 separately. The [mixed Android and JVM fixture](tests/android_only.py)
 compares the ordered dependency hashes against Gradle’s `run` task, launches
