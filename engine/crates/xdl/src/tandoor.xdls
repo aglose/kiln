@@ -1165,6 +1165,8 @@ extension ComposeResources for ComposeResourceHost {
   composeResources {
     /// Kotlin package for generated accessors and the corresponding resource directory.
     packageOfResClass: String
+    /// Optional module-relative directory replacing the default common resource directory.
+    sourceDirectory: String?
     /// Name of the generated Kotlin resource object.
     nameOfResClass: String = "Res"
     /// Expose accessors to consumers of this library.

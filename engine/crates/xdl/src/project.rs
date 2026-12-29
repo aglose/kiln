@@ -686,6 +686,19 @@ pub struct ComposeResources {
     pub package: String,
     pub class_name: String,
     pub public: bool,
+    pub source_directory: Option<String>,
+}
+
+impl ComposeResources {
+    /// Keep source paths portable between the Gradle import and native builds.
+    pub fn valid_source_directory(path: &str) -> bool {
+        !path.starts_with('~') && !path.contains([':', '\\']) && !path.chars().any(char::is_control)
+            && path.split('/').all(|part| {
+                !part.is_empty() && part.trim() == part && !part.ends_with('.')
+                    && !["build", "generated", ".gradle", ".git", ".tandoor"].iter()
+                        .any(|reserved| part.eq_ignore_ascii_case(reserved))
+            })
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -3177,7 +3190,11 @@ impl<'e, 'a> Build<'e, 'a> {
                 if !ident(&class_name) || !package.split('.').all(ident) {
                     self.error(x.0.at, "invalid Compose resource class or package", "use a class name and a dot-separated package");
                 }
-                ComposeResources { package, class_name, public: self.flag(x, "publicResClass") }
+                let source_directory = self.text(x, "sourceDirectory");
+                if source_directory.as_deref().is_some_and(|dir| !ComposeResources::valid_source_directory(dir)) {
+                    self.error(x.0.at, "invalid Compose resource sourceDirectory", "use a module-relative source directory without traversal or generated output paths");
+                }
+                ComposeResources { package, class_name, public: self.flag(x, "publicResClass"), source_directory }
             }),
             compose: on("compose").map(|x| Compose {
                 stability_files: self.texts(x, "stabilityFiles"),
@@ -3442,6 +3459,18 @@ mod tests {
             ("shared".into(), format!("kmpLibrary {{ jvm {{}}, iosArm64 {{}}, {extra} }}"))
         ]).unwrap();
         Evaluated::new(&sources).project().map_err(|e| e.into_iter().map(|d| d.to_string()).collect::<Vec<_>>().join("\n"))
+    }
+
+    #[test]
+    fn compose_resource_directory_is_module_relative_and_optional() {
+        let prefix = r#"composeResources { packageOfResClass "demo.resources""#;
+        let project = shared_project(&format!("{prefix} }}")).unwrap();
+        assert!(project.module(":shared").unwrap().features.compose_resources.as_ref().unwrap().source_directory.is_none());
+        for bad in ["", ".", "..", "src/../other", "src/./data", "src//data", "dir/", "src/ ", "/tmp/data",
+                    "C:/data", "build/inputs", "src/generated/assets", "Build/assets", ".gradle/cache", ".tandoor/out", ".git/data"] {
+            let result = shared_project(&format!(r#"{prefix}, sourceDirectory "{bad}" }}"#));
+            assert!(result.unwrap_err().contains("invalid Compose resource sourceDirectory"), "{bad:?}");
+        }
     }
 
     #[test]
