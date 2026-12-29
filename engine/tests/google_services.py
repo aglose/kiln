@@ -1,0 +1,111 @@
+"""Compare Google Services 4.6.0 resources with Gradle for two application IDs."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from aboutlibraries import import_errors, write
+from aidl_apt import tandoor, tree_hashes
+
+SETTINGS = """\
+pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+rootProject.name = "services"
+include ":app"
+"""
+APP = """\
+plugins {
+    id "com.android.application" version "9.6.0-alpha08"
+    id "com.google.gms.google-services" version "4.6.0"
+}
+android {
+    namespace "sample.services"
+    compileSdk 36
+    // Release lint adds separate task edges outside this resource comparison.
+    lint { checkReleaseBuilds = false }
+    defaultConfig {
+        applicationId "sample.services"
+        minSdk 24
+        targetSdk 36
+        versionCode 1
+        versionName "1.0"
+    }
+    buildTypes { debug { applicationIdSuffix ".debug"; signingConfig = null } }
+}
+"""
+
+
+def client(package, variant):
+    return {
+        "client_info": {
+            "mobilesdk_app_id": f"1:123456789:android:{variant}",
+            "android_client_info": {"package_name": package},
+        },
+        "api_key": [{"current_key": f"synthetic-{variant}"}],
+    }
+
+
+def check(root, gradle):
+    write(root, "gradlew", f'#!/bin/sh\nexec "{gradle}" --no-daemon --max-workers=1 "$@"\n').chmod(0o755)
+    write(root, "gradle.properties", "org.gradle.jvmargs=-Xmx768m -XX:ActiveProcessorCount=2\n")
+    write(root, "settings.gradle", SETTINGS)
+    write(root, "app/build.gradle", APP)
+    write(root, "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    config = write(root, "app/google-services.json", json.dumps({
+        "project_info": {"project_number": "123456789", "project_id": "synthetic"},
+        "client": [client("sample.services", "release"), client("sample.services.debug", "debug")],
+    }))
+    subprocess.run(["./gradlew", "-q", ":app:processDebugGoogleServices", ":app:processReleaseGoogleServices"],
+                   cwd=root, check=True)
+    # Neither import nor build should be able to reuse Gradle's generated XML.
+    baseline = (root / "app/build/generated/res").rename(root / "baseline")
+    for variant in ("debug", "release"):
+        expected = baseline / f"process{variant.title()}GoogleServices"
+        assert f"synthetic-{variant}" in (expected / "values/values.xml").read_text()
+        report = tandoor(root, "import", "--variant", variant)
+        assert report["gaps"] == report["order"] == [], report
+        tandoor(root, "check", "--model", ".tandoor/gradle.json", "--variant", variant, "--offline")
+        build = ("build", ":app", "--variant", variant, "--locked", "--offline", "--once")
+        result = tandoor(root, *build)
+        assert result["apk"].endswith("-unsigned.apk"), result
+        actual = root / f".tandoor/{variant}/app/generated-res/google-services"
+        assert tree_hashes(actual) == tree_hashes(expected), (tree_hashes(actual), tree_hashes(expected))
+        print(f"{variant} Google Services resources match Gradle")
+        if variant == "debug":
+            extra = write(root, "app/src/debug/google-services.json", config.read_text())
+            errors = tandoor(root, *build, ok=False)["errors"]
+            assert any("Google Services" in error["message"] for error in errors), errors
+            extra.unlink()
+            print("Locked build refused a new debug Google Services input")
+
+    def refused(reason):
+        errors = import_errors(root, dict(os.environ), "--variant", "debug")
+        assert any("processDebugGoogleServices" in error for error in errors), errors
+        print(f"Refused {reason}")
+
+    write(root, "app/build.gradle", APP + """
+tasks.matching { it.name == "processDebugGoogleServices" }.configureEach { enabled = false }
+""")
+    refused("disabled debug Google Services task")
+    write(root, "app/build.gradle", APP)
+    write(root, "app/src/debug/google-services.json", config.read_text())
+    refused("variant-specific Google Services input")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("gradle_home", type=Path)
+    gradle = parser.parse_args().gradle_home.resolve() / "bin/gradle"
+    with TemporaryDirectory() as directory, patch.dict(os.environ):
+        # Keep dependency caches, but isolate Firebase's App Check lookup.
+        root = Path(directory).resolve()
+        home = root / "home"
+        home.mkdir()
+        os.environ.setdefault("GRADLE_USER_HOME", str(Path.home() / ".gradle"))
+        os.environ.setdefault("TANDOOR_STORE", str(Path.home() / ".cache/tandoor"))
+        os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"))
+        os.environ["JAVA_TOOL_OPTIONS"] = os.environ.get("JAVA_TOOL_OPTIONS", "") + f' -Duser.home="{home}"'
+        check(root, gradle)

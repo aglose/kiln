@@ -159,6 +159,8 @@ jobs:
           key: ${{ steps.compose-deps.outputs.cache-primary-key }}
       - name: Verify runtime accessors and clean JAR, AAR and APK parity
         run: env -u CI python3 -u engine/tests/compose_resources.py
+      - name: Compare debug and release Google Services resources with Gradle
+        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/google_services.py "$RUNNER_TEMP/gradle-9.9.4"
       - name: Check AboutLibraries indexes against Gradle and reject unsupported tasks
         run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/aboutlibraries.py "$RUNNER_TEMP/gradle-9.9.4"
       - name: Verify Paparazzi, AboutLibraries and an imperative generator in one import
