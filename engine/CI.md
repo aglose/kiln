@@ -61,6 +61,19 @@ separately. The [mixed Android and JVM fixture](tests/android_only.py)
 compares the ordered dependency hashes against Gradle’s `run` task, launches
 the helper and checks an offline resource edit against a clean JAR.
 
+## Select device tests with Axiomatic 0.14.0
+
+For `axiom snapshot` and `axiom select` with `--repo . --target android` and no manifest, assemble all relevant modules in a clean checkout with the same output layout on both jobs.
+
+```sh
+export TANDOOR_OUT="$PWD/build/native-device"
+tandoor device-test :app --assemble-only --locked
+```
+
+Axiom scans compiled classes under `build/`. The default `.tandoor/debug/` layout can leave Axiom with zero classes and an empty selection even after a method changes. Keep unrelated builds out of the checkout and point any APK and test discovery scripts at the new output directory. Run the full suite if the expected classes are missing.
+
+The [device selection fixture](tests/axiom_device.py) records two pure Java tests on the host using the classes from APK assembly. It checks that an unchanged tree selects neither test and that editing one application method selects only its caller after both incremental and clean builds. It does not exercise Android runtime behavior.
+
 ## Reuse across machines
 
 Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful main-branch build. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
@@ -261,6 +274,22 @@ that file into the disposable checkout before making the Gradle reference
 copy. The caller owns the original file and should remove it in an
 `if: always()` step. A run without the file cannot qualify Firebase behavior.
 
+A clean HomeSafe clone normally omits `androidApp/google-services.json`,
+so HomeSafe leaves the plugin off. With the file present, strict import
+supports the standard enabled Google Services 4.6.0 task for `debug` or
+`release`. The module-root file must be the only input for that variant.
+Resource generation selects the first client matching the effective
+application ID, including the `.debug` suffix for HomeSafe debug builds.
+Strict import rejects disabled or guarded tasks, including HomeSafe's
+missing-client workaround. Debug also requires no App Check configuration
+or explicit configuration path.
+
+With `TANDOOR_STRICT_IMPORT=1`, rerun `tandoor import` for existing imports
+that included the file and whenever you add or remove it. The lock tracks
+file presence. The [synthetic fixture](tests/google_services.py) compares
+generated resources with Gradle for both variants. Credential-free checks
+cannot verify production client settings, push delivery or release signing.
+
 The default `debug` check also runs Gradle's Android host tests and JVM
 server tests and forces a fresh Tandoor test run. Each test must match by
 module, class, method and multiplicity. Failed or skipped cases, missing
@@ -352,3 +381,30 @@ Investigate differences in kept classes even when the R8 configurations
 agree. Static bundle checks cannot establish runtime behavior. Keep the
 current release job until a signed build has also passed installation,
 launch, push delivery and the app's release journeys on trusted devices.
+
+### Optional local APK split comparison
+
+Add `--bundletool "$BUNDLETOOL_JAR"` to the prebuilt `compare` command above.
+Use the bundletool-all 1.18.3 JAR pinned by SHA-256 in `.github/workflows/test.yml`,
+set `JAVA_HOME` and `ANDROID_HOME`, and install Android Build Tools 36.0.0.
+After all static checks pass, the probe builds APKs with one disposable signing
+key for arm64-v8a (API 36) and x86_64 (API 34), both at 480 dpi with English
+selected. It checks base and configuration split inventories, package and
+version code, launchers, APK signatures and selected native library bytes.
+The probe expects a single base module with configuration splits and, for
+native apps, both target ABIs. A failed probe blocks qualification.
+
+In JSON, `checks.bundletool.devices` counts device specs and
+`checks.bundletool.apks` counts matched APK pairs across those specs.
+This local sample cannot establish Play delivery, Play App Signing,
+installation, runtime behavior or equivalence of all APK contents.
+
+Run the same regression as CI with Android SDK platform 36 installed.
+
+```sh
+python3 -B engine/tests/bundletool_splits.py "$BUNDLETOOL_JAR"
+```
+
+The fixture builds independent unsigned bundles in temporary storage and
+checks that changing only the x86_64 library marker causes rejection.
+It exercises split comparison directly, outside release signing qualification.

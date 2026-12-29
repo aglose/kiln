@@ -5,6 +5,8 @@ use crate::{engine::{Engine, Res}, files, lock::{key, Lock}, server::Out, How};
 use tandoor_xdl::project::{Bucket, Features, Module, ModuleKind, On, Project, Scope, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, process::Command, sync::Arc};
 
+mod profiles;
+
 /// Synthetic `@androidTest` module of an application or library.
 pub fn target(m: &Module) -> Option<&str> {
     if m.kind != ModuleKind::AndroidApplication { return None; }
@@ -461,7 +463,7 @@ fn build_apk(e: &Engine, path: &str) -> Res<PathBuf> {
         .map_err(|failures| failures.into_iter().map(|(step, msg)| format!("{step}: {msg}")).collect::<Vec<_>>().join("\n"))
 }
 
-pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], assemble: bool, orchestrate: bool, out: &Out) -> Res {
+pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], profile: Option<&Path>, assemble: bool, orchestrate: bool, out: &Out) -> Res {
     for pattern in only {
         let (class, method) = pattern.split_once('#').map_or((pattern.as_str(), None), |(c,m)| (c, Some(m)));
         if !valid_name(class) || method.is_some_and(|m| !valid_name(m) || m.contains('.')) {
@@ -506,6 +508,12 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     runner(&test_mod)?;
     let orchestrate = orchestrate || test_mod.testing.orchestrator;
     check_execution(orchestrate, kind, &test_mod)?;
+    if let Some(dest) = profile {
+        if !matches!(tested_standalone, Some((_, _, true))) || orchestrate || assemble {
+            return Err("--profile-output requires a self-instrumenting androidTest run without Orchestrator".into());
+        }
+        profiles::validate(dest, only, test_mod.testing.runner_arguments.iter().map(|(k, _)| k.as_str()))?;
+    }
 
     // Validate project helper declarations before locking or building.
     let mut project_helper_variants: BTreeMap<String, Variant> = BTreeMap::new();
@@ -734,6 +742,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         adb.install(&test_apk, true)?;
         let selector = (!only.is_empty()).then(|| format!("'{}'", only.join(",")));
         let component = shell_word(&format!("{test_id}/{runner_name}"))?;
+        let capture = profile.map(|dest| profiles::Capture::start(&adb, dest, &test_id, &mut extras)).transpose()?;
         let args = instrument_args(&component, &extras, selector.as_deref(), t.testing.animations_disabled, orchestrate);
         let log = adb.run(&args, "instrument")?;
         files::put(&transcript, log.as_bytes())?;
@@ -742,7 +751,15 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         let skipped = cases.iter().filter(|c| matches!(c.status, -3 | -4)).count();
         let passed = cases.len() - failed - skipped;
         files::put(&xml, junit(&cases, failed, skipped).as_bytes())?;
-        report["ok"] = (failed == 0).into();
+        if let Some(capture) = capture.filter(|_| failed == 0 && skipped == 0) {
+            let saved = capture.finish(&log, &cases, only)
+                .map_err(|e| format!("{e}\nSee {}", transcript.display()))?;
+            if !how.json {
+                for file in &saved { out('o', &format!("{} rules in {}", file.rules, file.path.display())); }
+            }
+            report["profiles"] = serde_json::json!(saved);
+        }
+        report["ok"] = (failed == 0 && (profile.is_none() || skipped == 0)).into();
         report["passed"] = passed.into();
         report["failed"] = failed.into();
         report["skipped"] = skipped.into();

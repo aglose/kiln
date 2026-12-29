@@ -548,22 +548,24 @@ Import takes over both plugins only if their tasks are as the plugins made them:
 - **Not run again**: a module whose tests passed, if its classes, libraries, resources, options and the files beside its tests are the same. Tests that failed always run again. A test that reads anything else, such as the clock, the network or a file elsewhere, needs `--again`.
 - Each process gets an empty folder for temporary files, and Tandoor removes it. The results are also written as JUnit XML, in `.tandoor/<variant>/<module>@test/results`.
 
-### Run a host test again with Axiomatic
+### Run host tests with Axiomatic
 
-`--export-axiom NEW_FILE` writes a local classpath manifest for Axiomatic 0.14.0 after every requested module's full suite passes. A cached pass counts. Use the same checkout and JDK and run Axiom before editing or cleaning the build. For example, with a JVM module named `:core` and a test method named `example.ExampleTest#first`, run
+`tandoor prepare-axiom` compiles host tests and writes a local classpath manifest for Axiomatic 0.14.0. It runs no tests and records no passing results. A compile failure leaves the requested output absent. Older manifests point to build directories whose contents can change even during a failed build. Never reuse a manifest after an edit, clean or failure. Create a new temporary directory for each preparation and use `&&` to run Axiom only on success. For example, to run one method in a JVM library with JDK 21, use
 
 ```sh
-work=$(mktemp -d)
-tandoor test :core --export-axiom "$work/classpaths.tsv" &&
+work=$(mktemp -d) &&
+tandoor prepare-axiom :core --output "$work/classpaths.tsv" &&
   axiom run --manifest "$work/classpaths.tsv" --tests 'example.ExampleTest#first' \
     --strict-reconcile --reconcile-out "$work/requests.tsv" --junit-xml "$work/xml"
 ```
 
-Each row describes one module and its test task. JVM libraries use `test`, Android modules use `test<Variant>UnitTest`, KMP Android host tests use `testAndroidHostTest`, and KMP JVM targets use `<target>Test`. Select a KMP target with `--target`. Native and device tests are outside this format. Filters, `--only`, `--define`, unsupported launch settings, skipped or empty suites, and failures prevent export.
+To require a full passing suite before exporting, use `tandoor test :core --export-axiom NEW_FILE`. A cached pass counts. Skipped or empty suites and failures prevent this export. Both commands require the same checkout and JDK when running Axiom. Run it before editing or cleaning the build.
+
+Each row describes one module and its test task. JVM libraries use `test`, Android modules use `test<Variant>UnitTest`, KMP Android host tests use `testAndroidHostTest`, and KMP JVM targets use `<target>Test`. Select a KMP target with `--target` and an Android variant with `--variant`. Native and device tests are outside this format. Both commands reject filters, `--only`, `--define` and unsupported launch settings.
 
 The manifest contains absolute paths and encoded JVM settings, including system properties that may be sensitive. Keep it private and local. Tandoor creates it with mode `0600` and refuses an existing destination or `NEW_FILE.env` sidecar. Delete the temporary directory after use.
 
-Supply test IDs separately. The manifest contains neither a test selection nor a golden baseline. Axiom's reconciliation report and JUnit XML account for **requested** IDs. A class fallback can execute additional methods. To check **executed** identities, observe the methods themselves, as [the integration test](tests/axiom.py) does.
+Supply test IDs separately. Neither command records an Axiom baseline or collects coverage for test selection. Keep the existing baseline and coverage workflow for impact analysis. Axiom's reconciliation report and JUnit XML account for **requested** IDs. A class fallback can execute additional methods. To check **executed** identities, observe the methods themselves, as [the integration test](tests/axiom.py) does.
 
 ### Host test settings
 
@@ -597,6 +599,17 @@ The test APK defaults to the application ID plus `.test`. Override `applicationI
 Instrumentation sources inherit the target's Metro compiler settings. If the target enables `BuildConfig`, the test module generates its own class in the test namespace with the test application ID and the configured fields.
 
 `tandoor device-test :app --variant demoDebug --device SERIAL` installs both APKs and runs instrumentation every time. Omit the serial for adb's default device. Use `--only 'demo.sample.VariantTest#target'` to select one method or repeat `--only` with class names. The raw transcript and JUnit XML go in `.tandoor/<variant>/app@androidTest/results/`. A failed test, an empty suite or an incomplete run returns a nonzero exit status. Use `--json` for counts, failures and paths.
+
+To collect profiles from a self-instrumenting `androidTest` module with AndroidX Benchmark, select each generator method explicitly. Use a dedicated test installation on a device where both the test package and adb can access its external media directory. AndroidX can clear files directly in its own staging directory at startup. Do not keep other data there.
+
+```sh
+tandoor device-test :profiles --variant nonMinifiedRelease --device SERIAL \
+  --only 'demo.ProfileGenerator#collect' --profile-output fresh-profiles --json
+```
+
+The destination must be new and its parent must exist. Repeat `--only Class#method` for multiple generators with distinct simple class and method prefixes. Leave `class` and `additionalTestOutputDir` out of the runner arguments. Tandoor supplies them for this run. This mode excludes Orchestrator and `--assemble-only`.
+
+Tandoor checks the AndroidX Benchmark 1.6.0-alpha03 status format. Each selected method must pass and report a dated profile under the fresh subdirectory Tandoor creates in `/sdcard/Android/media/<test-package>/`. Tandoor pulls only those files and removes that subdirectory. Custom file prefixes and parameterized names are unsupported. With the default consumer settings, `baseline-prof.txt` combines baseline and startup rules. Startup rules also produce `startup-prof.txt`. A startup-only generator therefore produces both files. The JSON `profiles` array lists each output’s `path` and rule count (`rules`). Review the files before copying them into the application's profile source set. Tandoor does not apply custom Gradle profile filters or edit source files.
 
 For a suite that needs other apps on the same device, provide signed, standalone APKs. Repeat `--helper-apk` for files supplied by CI. Relative command-line paths start in the working directory.
 

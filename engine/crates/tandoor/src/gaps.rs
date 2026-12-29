@@ -283,10 +283,13 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             l.push("AboutLibraries resource metadata could not be verified".into());
         }
         let licensee_edges = licensee.then(|| crate::licensee::edges(path, x["variant"].as_str().unwrap()));
-        let google = verified_google_services_release(x, m);
+        let google_edges = verified_google_services(x, m).map(|v| {
+            [format!("extractDeepLinks{v}"), format!("map{v}SourceSetPaths"),
+             format!("merge{v}Resources"), format!("package{v}Resources")]
+                .map(|task| format!("task {path}:process{v}GoogleServices wired to {path}:{task}"))
+        });
         for work in words(&x["extraWork"]) {
-            if google && ["extractDeepLinksRelease", "mapReleaseSourceSetPaths", "mergeReleaseResources", "packageReleaseResources"]
-                .iter().any(|task| work == format!("task {path}:processReleaseGoogleServices wired to {path}:{task}")) { continue; }
+            if google_edges.as_ref().is_some_and(|edges| edges.iter().any(|e| e == work)) { continue; }
             if licensee_edges.as_ref().is_some_and(|edges| edges.iter().any(|e| e == work)) { continue; }
             if !generators.contains(work) { l.push(format!("Tandoor cannot verify Gradle's {work}")); }
         }
@@ -369,10 +372,14 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
     covered
 }
 
-fn verified_google_services_release(x: &Value, m: &Module) -> bool {
-    m.features.google_services && x["verifiedGoogleServicesRelease"] == true
-        && x["variant"] == "release" && x["kind"] == "androidApplication"
-        && words(&x["plugins"]).contains(&"com.google.gms.googleservices.GoogleServicesPlugin")
+fn verified_google_services(x: &Value, m: &Module) -> Option<&'static str> {
+    if !m.features.google_services || x["kind"] != "androidApplication"
+        || !words(&x["plugins"]).contains(&"com.google.gms.googleservices.GoogleServicesPlugin") { return None; }
+    match x["variant"].as_str()? {
+        "debug" if x["verifiedGoogleServicesDebug"] == true => Some("Debug"),
+        "release" if x["verifiedGoogleServicesRelease"] == true => Some("Release"),
+        _ => None,
+    }
 }
 
 fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
@@ -678,8 +685,8 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
                         .any(|(name, path)| *name == k && crate::files::plain(&base.join(path)) == crate::files::plain(d))
             }) { continue; }
             if generated(x, m, &base, d) || k == "assets" && asset_dirs.contains(&files::plain(d)) { continue; }
-            if k == "res" && d == base.join("build/generated/res/processReleaseGoogleServices")
-                && verified_google_services_release(x, m) { continue; }
+            if k == "res" && verified_google_services(x, m).is_some_and(|v|
+                d == base.join(format!("build/generated/res/process{v}GoogleServices"))) { continue; }
             if kind == "kotlin" && m.features.sql_delight.as_ref().is_some_and(|sql| {
                 x["variant"].as_str().is_some_and(|v| d == base.join("build/generated/sqldelight/code").join(&sql.database).join(v))
                     && tandoor_xdl::sqldelight::model(x).as_ref() == Some(sql)
@@ -2362,6 +2369,62 @@ mod tests {
             let m = format!(r#"{{"declared":{{"{cfg}":[{{"lib":"com.example:k:1"}}]}}}}"#);
             let g = gaps(&m);
             assert!(g.iter().any(|x| x.contains("kapt processor path")), "{cfg}: {g:?}");
+        }
+    }
+
+    #[test]
+    fn google_services_debug_requires_matching_proof_edges_and_output() {
+        let debug = serde_json::json!({
+            "kind": "androidApplication", "variant": "debug",
+            "plugins": ["com.google.gms.googleservices.GoogleServicesPlugin"],
+            "verifiedGoogleServicesDebug": true,
+            "variantSources": {"res": ["ROOT/app/build/generated/res/processDebugGoogleServices"]},
+            "extraWork": [
+                "task :app:processDebugGoogleServices wired to :app:extractDeepLinksDebug",
+                "task :app:processDebugGoogleServices wired to :app:mapDebugSourceSetPaths",
+                "task :app:processDebugGoogleServices wired to :app:mergeDebugResources",
+                "task :app:processDebugGoogleServices wired to :app:packageDebugResources"
+            ]
+        });
+        let blocked = |model: &Value, feature| gaps_with(&model.to_string(), feature).into_iter()
+            .filter(|g| g.contains("GoogleServices")).collect::<Vec<_>>();
+        let feature = "googleServices {}";
+        assert!(blocked(&debug, feature).is_empty());
+        let check_rejected = |model: &Value, feature| {
+            let gaps = blocked(model, feature);
+            assert!(gaps.iter().any(|g| g.contains("processDebugGoogleServices wired to")), "{gaps:?}");
+            assert!(gaps.iter().any(|g| g.contains("generated/res/processDebugGoogleServices")), "{gaps:?}");
+        };
+        check_rejected(&debug, "");
+        let mut release_only = debug.clone();
+        release_only.as_object_mut().unwrap().remove("verifiedGoogleServicesDebug");
+        release_only["verifiedGoogleServicesRelease"] = true.into();
+        check_rejected(&release_only, feature);
+        for (field, value) in [
+            ("verifiedGoogleServicesDebug", false.into()), ("verifiedGoogleServicesDebug", "true".into()),
+            ("kind", "androidLibrary".into()), ("plugins", serde_json::json!([])),
+            ("variant", "demoDebug".into()), ("variant", "release".into()),
+        ] {
+            let mut model = debug.clone();
+            model[field] = value;
+            check_rejected(&model, feature);
+        }
+        for edge in [
+            "task :app:processDebugGoogleServices wired to :app:compileDebugKotlin",
+            "task :app:processDebugGoogleServices wired to :app:mergeReleaseResources",
+            "task :app:processReleaseGoogleServices wired to :app:mergeReleaseResources",
+            "task :app:processDebugGoogleServices wired to :other:mergeDebugResources",
+            "task :other:processDebugGoogleServices wired to :app:mergeDebugResources",
+        ] {
+            let mut model = debug.clone();
+            model["extraWork"] = serde_json::json!([edge]);
+            assert!(blocked(&model, feature).iter().any(|g| g.contains(edge)), "{edge}");
+        }
+        for (kind, dir) in [("assets", "processDebugGoogleServices"), ("res", "processDebugGoogleServices/extra"),
+            ("res", "processReleaseGoogleServices")] {
+            let mut model = debug.clone();
+            model["variantSources"] = serde_json::json!({(kind): [format!("ROOT/app/build/generated/res/{dir}")]});
+            assert!(blocked(&model, feature).iter().any(|g| g.contains(dir)), "{kind} {dir}");
         }
     }
 

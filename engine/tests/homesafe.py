@@ -418,8 +418,19 @@ def compare_hosts(reference, project, report):
     return count
 
 
+def isolate_build_home(env, work):
+    # JVMs can derive user.home from the OS account even when HOME is set.
+    # Keep Gradle's App Check lookup and the native check in the same scratch
+    # directory. Quote one JVM option without accepting caller-supplied flags.
+    home = str(work.resolve() / "home")
+    if '"' in home or not home.isprintable():
+        raise Blocked("unsupported build home path")
+    Path(home).mkdir(mode=0o700, parents=True, exist_ok=True)
+    env.update(HOME=home, JAVA_TOOL_OPTIONS=f'"-Duser.home={home}"')
+
+
 def gate(source, work, variant, services, import_only, lint=False):
-    env = {k: os.environ[k] for k in ("HOME", "PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR", "TANDOOR_CMDLINE_TOOLS")
+    env = {k: os.environ[k] for k in ("PATH", "JAVA_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "LANG", "TMPDIR", "TANDOOR_CMDLINE_TOOLS")
            if k in os.environ}
     if "ANDROID_HOME" not in env and "ANDROID_SDK_ROOT" in env:
         env["ANDROID_HOME"] = env["ANDROID_SDK_ROOT"]
@@ -428,6 +439,7 @@ def gate(source, work, variant, services, import_only, lint=False):
         path_entries = env.get("PATH", "").split(os.pathsep) if env.get("PATH") else []
         if path_entries[:1] != [java_bin]:
             env["PATH"] = os.pathsep.join([java_bin, *path_entries]) if path_entries else java_bin
+    isolate_build_home(env, work)
     android_home = work / "android-home"
     android_home.mkdir(parents=True, exist_ok=True)
     env.update(TANDOOR_STRICT_IMPORT="1", TANDOOR_STORE=str(work / "store"), TANDOOR_CACHE="off",

@@ -72,6 +72,7 @@ jobs:
           curl -fsSL --retry 3 -o "$AXIOM_HOME/axiom.tar.gz" https://github.com/aglose/axiomatic/releases/download/v0.14.0/axiom-v0.14.0-x86_64-unknown-linux-gnu.tar.gz
           echo "1ac0476bcab006bcd958534ba840d7f7f02ce8973c0f2d18b30034f0c530ea7a  $AXIOM_HOME/axiom.tar.gz" | sha256sum --check
           tar -xzf "$AXIOM_HOME/axiom.tar.gz" -C "$AXIOM_HOME"
+          PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom_device.py
           PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom.py
       - name: Verify locked detekt type resolution
         run: python3 -u engine/tests/detekt_types.py
@@ -174,6 +175,8 @@ jobs:
           key: ${{ steps.compose-deps.outputs.cache-primary-key }}
       - name: Verify runtime accessors and clean JAR, AAR and APK parity
         run: env -u CI python3 -u engine/tests/compose_resources.py
+      - name: Compare debug and release Google Services resources with Gradle
+        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/google_services.py "$RUNNER_TEMP/gradle-9.9.4"
       - name: Check AboutLibraries indexes against Gradle and reject unsupported tasks
         run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/aboutlibraries.py "$RUNNER_TEMP/gradle-9.9.4"
       - name: Verify Paparazzi, AboutLibraries and an imperative generator in one import
@@ -260,6 +263,8 @@ jobs:
           jarsigner -verify "$aab" | grep '^jar verified'
           java -jar "$RUNNER_TEMP/bundletool.jar" build-apks --mode=universal --bundle="$aab" --output="$RUNNER_TEMP/app.apks" && unzip -q -d "$RUNNER_TEMP/apks" "$RUNNER_TEMP/app.apks"
           "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$RUNNER_TEMP/apks/universal.apk" | grep "launchable-activity: name='tandoor.example.MainActivity'"
+      - name: Compare device splits and reject a changed native payload
+        run: python3 -B ../tests/bundletool_splits.py "$RUNNER_TEMP/bundletool.jar"
       - name: Change a line and build again
         run: |
           sed -i 's/Pressed once/Pressed a single time/' greeting/src/main/kotlin/tandoor/example/greeting/Greeting.kt

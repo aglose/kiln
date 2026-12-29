@@ -39,6 +39,29 @@ class Readiness(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
 
+    def test_import_uses_one_isolated_home_for_gradle_and_native_checks(self):
+        work = self.root / "runner with spaces"
+        inherited = {"HOME": "/private", "JAVA_TOOL_OPTIONS": "-Duser.home=/private",
+                     "_JAVA_OPTIONS": "-Duser.home=/private", "JDK_JAVA_OPTIONS": "-Xmx256m",
+                     "GRADLE_OPTS": "-Duser.home=/private", "XDG_CONFIG_HOME": "/private/config"}
+        with patch.dict(os.environ, inherited), patch.object(homesafe, "checkout"), \
+                patch.object(homesafe, "tandoor", side_effect=homesafe.Blocked("stop")) as command:
+            with self.assertRaisesRegex(homesafe.Blocked, "stop"):
+                homesafe.gate(self.root, work, "debug", None, True)
+            self.assertEqual(os.environ["HOME"], "/private")
+        env = command.call_args.args[1]
+        self.assertEqual(env["HOME"], str(work / "home"))
+        self.assertTrue((work / "home").is_dir())
+        self.assertEqual(env["JAVA_TOOL_OPTIONS"], f'"-Duser.home={work / "home"}"')
+        self.assertEqual(env["GRADLE_OPTS"], "-Dorg.gradle.daemon=false")
+        for name in ("_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "XDG_CONFIG_HOME"):
+            self.assertNotIn(name, env)
+
+    def test_home_cannot_add_jvm_flags(self):
+        for name in ('private" -Dother="value', "private\nvalue"):
+            with self.assertRaisesRegex(homesafe.Blocked, "^unsupported build home path$"):
+                homesafe.isolate_build_home({}, self.root / name)
+
     def test_only_committed_files_and_explicit_services_are_copied(self):
         source = self.root / "source"
         source.mkdir()

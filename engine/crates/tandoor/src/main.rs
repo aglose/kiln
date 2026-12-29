@@ -73,8 +73,9 @@ tandoor format [MODULE...] [--steps] [--json] [--offline] [--locked]
       let ktlint, and detekt with `autoCorrect true`, correct the Kotlin sources, and fail if they cannot correct everything
 tandoor run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
-tandoor device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
+tandoor device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--profile-output NEW_DIR] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
       build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
+      --profile-output saves AndroidX profiles from selected self-instrumenting tests. Use --only Class#method
       --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator helper (1.5.0 or 1.6.1) and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
 tandoor test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--export-axiom NEW_FILE] [--variant NAME] [--json] [--once] [--offline] [--locked]
@@ -82,6 +83,8 @@ tandoor test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NA
       nothing new are not run again, unless --again says so. --only takes names such as FooTest, FooTest.saves or
       com.a.*, and may repeat. --define sets a property for this run, such as roborazzi.test.record=true
       --export-axiom writes a private local classpath manifest after successful unfiltered tests.
+tandoor prepare-axiom [MODULE...] --output NEW_FILE [--target NAME] [--variant NAME] [--once] [--locked] [--offline] [--json]
+      compile unfiltered JVM and Android host tests and write their private classpath manifest without running tests
 tandoor lock [MODULE | --module MODULE] [--variant NAME] [--offline]
       find the libraries again and write tandoor.lock, for all variants it knows and the one named here
 tandoor bsp [--variant NAME] [--offline] [--locked]
@@ -136,11 +139,53 @@ fn main() -> ExitCode {
 /// With `--json` an error, too, is one JSON value on the usual output.
 fn run(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     match go(a, held, out) {
-        Err(e) if !e.is_empty() && a.iter().any(|x| x == "--json") => { let v = serde_json::json!({ "ok": false, "errors": Problem::all(&root().unwrap_or_default(), &e).iter().map(Problem::json).collect::<Vec<_>>() }); out('o', &format!("{v:#}")); Err(String::new()) }
+        Err(e) if !e.is_empty() && a.iter().any(|x| x == "--json") => {
+            let mut v = serde_json::json!({ "ok": false, "errors": Problem::all(&root().unwrap_or_default(), &e).iter().map(Problem::json).collect::<Vec<_>>() });
+            if a.first().is_some_and(|x| x == "prepare-axiom") {
+                v["testsRun"] = false.into();
+                v["modulesPrepared"] = serde_json::json!([]);
+            }
+            out('o', &format!("{v:#}")); Err(String::new())
+        }
         r => r,
     }
 }
+// Keep preparation separate from every flag that can filter tests or change their execution.
+fn prepare_options(args: &[String]) -> Result<(Vec<&str>, &Path, How), String> {
+    let mut how = How::default();
+    let mut modules = vec![];
+    let mut output = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--output" | "--target" | "--variant" => {
+                let value = args.next().filter(|v| !v.is_empty() && !v.starts_with("--"))
+                    .ok_or_else(|| format!("{arg} needs a value"))?;
+                let repeated = match arg.as_str() {
+                    "--output" => output.replace(Path::new(value)).is_some(),
+                    "--target" => how.target.replace(value.clone()).is_some(),
+                    _ => how.variant.replace(value.clone()).is_some(),
+                };
+                if repeated { return Err(format!("pass {arg} once")); }
+            }
+            "--json" => how.json = true,
+            "--once" => {}
+            "--offline" => how.offline = true,
+            "--locked" => how.locked = true,
+            flag if flag.starts_with('-') => return Err(format!("unsupported option for prepare-axiom: {flag}")),
+            module => modules.push(module),
+        }
+    }
+    let path = output.ok_or("prepare-axiom requires --output NEW_FILE")?;
+    axiom::check_destination(path).map_err(|_| "--output requires a new local file with no .env sidecar")?;
+    Ok((modules, path, how))
+}
+
 fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    if a.first().is_some_and(|x| x == "prepare-axiom") {
+        let (modules, path, how) = prepare_options(&a[1..])?;
+        return run_tests(&root()?, &modules, &test::Want::default(), &how, held, out, Some(path));
+    }
     let mut targets = Vec::new();
     let mut helpers = Vec::new();
     let mut plain = vec![]; let mut want = test::Want::default(); let mut opt = std::collections::HashMap::new(); let mut i = a.iter();
@@ -156,6 +201,10 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             helpers.push(PathBuf::from(path));
         }
         Some(o @ ("only" | "define")) => { let v = i.next().ok_or_else(|| format!("--{o} needs a value"))?; if o == "only" { want.only.push(v.clone()) } else { let (a, b) = v.split_once('=').ok_or("--define needs NAME=VALUE")?; want.define.push((a.into(), b.into())) } } Some("again") => want.again = true,
+        Some("profile-output") => {
+            let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--profile-output needs a new directory")?;
+            if opt.insert("profile-output", path.clone()).is_some() { return Err("pass --profile-output once".into()); }
+        }
         Some("target") => {
             let name = i.next().filter(|n| !n.is_empty() && !n.starts_with("--")).ok_or("--target needs a value")?;
             if targets.contains(name) { return Err(format!("duplicate target {name}")); }
@@ -187,6 +236,10 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         if opt.contains_key(o) && plain != ["cache", "gc"] { return Err(format!("--{o} is for tandoor cache gc")); }
     }
     let instrument = plain.first() == Some(&"device-test");
+    let profile = opt.get("profile-output").map(Path::new);
+    if profile.is_some() && (!instrument || opt.contains_key("assemble-only") || opt.contains_key("orchestrator")) {
+        return Err("--profile-output requires device-test without --assemble-only or --orchestrator".into());
+    }
     if opt.contains_key("orchestrator") && !instrument { return Err("--orchestrator is for device-test".into()); }
     if !helpers.is_empty() && (!instrument || opt.contains_key("assemble-only")) {
         return Err("--helper-apk is for device-test without --assemble-only".into());
@@ -235,14 +288,14 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             };
             publish::run(&root()?, &args, &how, held, out)
         }
-        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, opt.contains_key("assemble-only"), opt.contains_key("orchestrator"), out),
+        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, profile, opt.contains_key("assemble-only"), opt.contains_key("orchestrator"), out),
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, pick_module(m)?.as_deref(), &how, opt.contains_key("vital"), out),
         ["check-style", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: opt.contains_key("fix"), only_correcting: false }, &how, out),
         ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_correcting: true }, &how, out),
         ["bsp"] => bsp::serve(&root()?, &how),
         ["bsp", "install"] => bsp::install(&root()?, opt.get("output").map(Path::new), &how, out),
         ["build" | "run", ref m @ ..] if m.len() < 2 => build(&root()?, pick_module(m)?.as_deref(), &targets, &how, held, out),
-        ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out),
+        ["test", ref m @ ..] => run_tests(&root()?, m, &want, &how, held, out, None),
         ["lock", ref m @ ..] if m.len() < 2 => lock_cmd(&root()?, pick_module(m)?.as_deref(), &how, out),
         ["why", ref m @ ..] if m.len() < 2 => {
             let module = pick_module(m)?.ok_or("tandoor why needs a module, such as :app")?;
@@ -707,17 +760,25 @@ fn slowest(o: &test::Outcome) -> Vec<serde_json::Value> {
     let mut c: Vec<_> = o.cases.iter().collect(); c.sort_by_key(|c| std::cmp::Reverse(c.ms));
     c.iter().take(3).map(|c| serde_json::json!({ "class": c.class, "name": c.name, "seconds": c.ms as f64 / 1000.0 })).collect()
 }
-fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut Option<Engine>, out: &Out, prepare: Option<&Path>) -> Result<(), String> {
     use test::How as H; let t = std::time::Instant::now(); let json = how.json; let _guard = alone(root, out)?; let mut p = load(root)?; with_tests(&mut p);
     let selected;
     let names;
     let of = if let Some(target) = how.target.as_deref() {
         selected = if of.is_empty() {
-            p.modules.iter().filter(|m| !m.is_synthetic() && m.kotlin.kmp.as_ref().is_some_and(|k| k.target == target && k.sets(true).iter().any(|set|
-                !files::list(&root.join(&m.dir).join("src").join(set), &|n| n.ends_with(".kt")).is_empty()))).map(|m| m.path.clone()).collect::<Vec<_>>()
+            // with_tests already found the JVM and Android host modules, including Java-only suites.
+            // Native targets have no synthetic @test module and still discover Kotlin sources here.
+            p.modules.iter().filter_map(|m| {
+                let k = m.kotlin.kmp.as_ref().filter(|k| k.target == target)?;
+                if m.konan().is_none() { return m.tests.clone(); }
+                (!m.is_synthetic() && k.sets(true).iter().any(|set|
+                    !files::list(&root.join(&m.dir).join("src").join(set), &|n| n.ends_with(".kt")).is_empty()))
+                    .then(|| m.path.clone())
+            }).collect::<Vec<_>>()
         } else { of.iter().map(|m| kmp::select(&p, Some(m), target)).collect::<Result<Vec<_>,_>>()? };
         if selected.is_empty() { return Err(format!("no KMP tests for {target}")); }
         if p.module(&selected[0]).unwrap().konan().is_some() {
+            if prepare.is_some() { return Err("prepare-axiom requires JVM or Android host tests".into()); }
             if want.export_axiom.is_some() { return Err("--export-axiom requires JVM or Android host tests".into()); }
             return kmp::run(root, p, &selected, Some(want), how, out);
         }
@@ -736,6 +797,19 @@ fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut 
     let l = locked_targets(root, &mut p, &lock_targets, how, out)?; let notes = moving::warnings(&p, &l, &v.name)?; let e = engine(p, l, v, &app, held)?; e.notes.lock().unwrap().extend(notes);
     let mut need = of.iter().map(|m| e.module(m)).collect::<Result<Vec<_>, _>>()?; let apps: Vec<_> = need.iter().filter(|m| m.kind == tandoor_xdl::project::ModuleKind::AndroidApplication).map(|m| e.module(m.tests.as_ref().unwrap())).collect::<Result<_, _>>()?; need.extend(apps);
     let (n, b) = e.fetch(&need, how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
+    if let Some(path) = prepare {
+        e.prepare_axiom(&of, path)?;
+        let notes: Vec<_> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect();
+        if json {
+            let v = serde_json::json!({ "ok": true, "testsRun": false, "modulesPrepared": of,
+                "seconds": t.elapsed().as_secs_f32(), "warnings": notes.iter().map(Problem::json).collect::<Vec<_>>() });
+            out('o', &format!("{v:#}"));
+        } else {
+            for n in &notes { out('o', &format!("warning: {n}")); }
+            out('o', &format!("prepared {} for Axiom without running tests", many(of.len(), "module")));
+        }
+        return Ok(());
+    }
     let show = |c: &test::Case| { let at = test::place(c).map_or(String::new(), |p| format!(" ({p})")); format!("  FAILED {}.{}{at}\n    {}", c.class, c.name, c.message.trim_end().replace('\n', "\n    ")) };
     let r = e.test(&of, want, &|o| if !json && !o.same && !o.cases.is_empty() { let (bad, skipped) = (o.count(H::Failed), o.count(H::Skipped)); out('o', &format!("{:6.2} s  {}: {} passed{}{}", o.seconds, o.module, o.count(H::Passed), if bad > 0 { format!(", {bad} failed") } else { String::new() }, if skipped > 0 { format!(", {skipped} skipped") } else { String::new() })); for c in o.cases.iter().filter(|c| c.how == H::Failed) { out('o', &show(c)); } })?;
     let notes: Vec<Problem> = e.notes.lock().unwrap().iter().map(|n| Problem::of(root, n)).collect(); let secs = t.elapsed().as_secs_f32(); let sum = |h: H| r.outcomes.iter().map(|o| o.count(h.clone())).sum::<usize>(); let (good, bad, skipped) = (sum(H::Passed), sum(H::Failed), sum(H::Skipped)); let none = good + bad + skipped == 0 && !want.only.is_empty() && r.broken.is_empty();
@@ -785,6 +859,30 @@ impl std::fmt::Display for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_accepts_only_build_options_and_one_new_output() {
+        let path = std::env::temp_dir().join(files::unique());
+        let args = [":lib", "--output", path.to_str().unwrap(), "--target", "android",
+            "--variant", "debug", "--once", "--locked", "--offline", "--json"].map(String::from);
+        let (modules, output, how) = prepare_options(&args).unwrap();
+        assert_eq!(modules, [":lib"]);
+        assert_eq!(output, path);
+        assert_eq!(how.target.as_deref(), Some("android"));
+        assert_eq!(how.variant.as_deref(), Some("debug"));
+        assert!(how.locked && how.offline && how.json);
+        assert!(prepare_options(&[]).is_err());
+        assert!(prepare_options(&args[..2]).is_err());
+        for flag in ["--output", "--variant", "--target", "--only", "--define", "--again", "--steps", "--export-axiom", "--bundle"] {
+            let mut invalid = args.to_vec();
+            invalid.extend([flag.into(), "extra".into()]);
+            assert!(prepare_options(&invalid).is_err(), "{flag}");
+        }
+        fs::write(&path, "existing").unwrap();
+        assert!(prepare_options(&args).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn unsupported_project_lock_is_an_error() {
@@ -821,6 +919,19 @@ mod tests {
             assert_eq!(e.sets(e.p.module(":ui").unwrap()), sets);
         }
         files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn profile_output_requires_a_single_device_run_destination() {
+        let out: Out = Arc::new(|_, _| panic!("unexpected output"));
+        for args in [
+            "device-test --profile-output", "device-test --profile-output --json",
+            "device-test --profile-output a --profile-output b", "device-test --profile-output a --assemble-only",
+            "device-test --profile-output a --orchestrator", "build --profile-output a",
+        ] {
+            let args = args.split_whitespace().map(String::from).collect::<Vec<_>>();
+            assert!(go(&args, &mut None, &out).unwrap_err().contains("--profile-output"));
+        }
     }
 
     #[test] fn takes_messages_apart() {

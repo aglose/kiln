@@ -2,7 +2,7 @@
 use crate::{files, gaps, jvm, load, lock::{self, Lock}, server::Out, solve, write_lock, How};
 use tandoor_xdl::{catalog::{self, Catalog}, convert::convert, project::FILE};
 use serde_json::Value;
-use tandoor_xdl::project::Project;
+use tandoor_xdl::project::{Module, ModuleKind, Project};
 use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}};
 
 const SCRIPT: &str = include_str!("../../../import/model.init.gradle");
@@ -145,6 +145,9 @@ fn differences(m: &Value, p: &Project, l: &Lock, more: Vec<String>) -> (Vec<Stri
     let mut gaps = together(&differences);
     gaps.extend(more);
     for module in &p.modules {
+        if let Err(reason) = google_inputs(&p.root, module, m["variant"].as_str().unwrap_or("")) {
+            gaps.push(reason);
+        }
         if crate::steps::active(module).next().is_some() {
             gaps.push(format!("{}: custom build steps have no Gradle equivalence check", module.path));
         }
@@ -338,7 +341,15 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
     }
     let mut paths = std::collections::BTreeSet::new();
     collect(root, false, &mut paths)?;
-    for dir in modules { collect(&root.join(dir), false, &mut paths)?; }
+    // A build script can apply Google Services only when this file exists.
+    // Its contents are resource inputs and never belong in the import stamp.
+    let mut services = std::collections::BTreeSet::new();
+    for dir in modules {
+        let dir = root.join(dir);
+        collect(&dir, false, &mut paths)?;
+        let file = dir.join("google-services.json");
+        if file.try_exists().map_err(files::err(&file))? { services.insert(file); }
+    }
     // Build scripts sometimes read project data outside conventional Gradle
     // paths. Track explicitly listed files without scanning the source tree.
     let manifest = root.join("gradle/tandoor-inputs.txt");
@@ -367,6 +378,9 @@ fn inputs<'a>(root: &Path, modules: impl Iterator<Item = &'a str>) -> Res<String
         }
     }
     let mut parts = vec![];
+    for f in services {
+        parts.push(format!("Google Services {}", f.strip_prefix(root).unwrap_or(&f).display()));
+    }
     for f in paths {
         parts.push(f.strip_prefix(root).unwrap_or(&f).to_string_lossy().into_owned());
         parts.push(files::sha256(&f)?);
@@ -382,6 +396,7 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
     if gradle == "unknown" { return gradle.into(); }
     let mut parts = vec![gradle.to_string()];
     for m in p.modules.iter().filter(|m| !m.is_synthetic() && crate::instrument::target(m).is_none()) {
+        if m.features.google_services { parts.push(format!("{} googleServices", m.path)); }
         if let Some(a) = m.android.as_ref().filter(|a| a.compile_sdk_minor.is_some()) {
             parts.push(serde_json::json!(["platform", m.path, a.platform()]).to_string());
         }
@@ -448,6 +463,37 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
     if parts.len() == 1 { gradle.into() } else { crate::engine::hash(parts) }
 }
 
+// An imported plain variant was compared with just the module-root JSON.
+// Recheck negative inputs even when using a saved model or a locked build.
+pub(crate) fn google_inputs(root: &Path, m: &Module, variant: &str) -> Res<()> {
+    if !m.features.google_services || m.kind != ModuleKind::AndroidApplication || m.is_synthetic() { return Ok(()); }
+    let capital = match variant { "debug" => "Debug", "release" => "Release", _ => return Ok(()) };
+    let dir = root.join(&m.dir);
+    let changed = || format!("{}: Google Services needs only the module-root google-services.json. Run `tandoor import` again", m.path);
+    if !dir.join("google-services.json").is_file() { return Err(changed()); }
+    // 4.6.0 also probes src/ and the capitalized build type. Native
+    // generation additionally searches src/main.
+    for set in ["", "main", variant, capital] {
+        let f = dir.join("src").join(set).join("google-services.json");
+        if f.try_exists().map_err(files::err(&f))? { return Err(changed()); }
+    }
+    if variant == "debug" {
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+        let xdg = std::env::var_os("XDG_CONFIG_HOME");
+        if std::env::var_os("ORG_GRADLE_PROJECT_firebase.appcheck.configFile").is_some()
+            || !no_app_check(home.as_deref().map(Path::new), xdg.as_deref().map(Path::new)) {
+            return Err(format!("{}: Google Services debug requires absent App Check configuration. Run `tandoor import` again", m.path));
+        }
+    }
+    Ok(())
+}
+
+fn no_app_check(home: Option<&Path>, xdg: Option<&Path>) -> bool {
+    let Some(home) = home.filter(|p| p.is_absolute()) else { return false; };
+    let absent = |dir: &Path| dir.is_absolute() && matches!(dir.join("configstore/firebase-appcheck.json").try_exists(), Ok(false));
+    absent(&home.join(".config")) && xdg.is_none_or(|p| p.as_os_str().is_empty() || absent(p))
+}
+
 pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
     import_notes(p, l, v, std::env::var("TANDOOR_STRICT_IMPORT").as_deref() == Ok("1"))
 }
@@ -466,6 +512,7 @@ pub(crate) fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<
     }
     let effective_v = if v.is_empty() { "main" } else { v };
     if let [variant, stamp] = l.list("import") {
+        for m in &p.modules { google_inputs(&p.root, m, effective_v)?; }
         if variant != effective_v { notes.push(format!("only {variant} was compared with Gradle. Run `tandoor import --variant {effective_v}` to check this variant")); }
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `tandoor import` to check them".into()); }
         else if comparison_stamp(p, l, &inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))?) != *stamp {
@@ -529,6 +576,59 @@ mod tests {
         write("buildSrc/src/main/kotlin/Settings.kt", "val x = 2");
         assert_eq!(import_notes(&p, &l, "release", false).unwrap().len(), 2);
         assert!(import_notes(&p, &l, "demoDebug", true).unwrap_err().contains("build files have changed"));
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn google_services_checks_layout_without_recording_configuration_contents() {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("tandoor.xdl", r#"project { name "sample", tools { kotlin "2.3.0" } }"#);
+        write("app/tandoor.xdl", r#"androidApplication { compileSdk 36, minSdk 24, applicationId "a.app", namespace "a.app" }"#);
+        let read = || tandoor_xdl::load(&root, &[]).unwrap();
+        let stamp = || inputs(&root, ["app"].into_iter()).unwrap();
+        let imported = |p: &Project| {
+            let mut lock = Lock::default();
+            lock.lists.insert("import".into(), vec!["release".into(), comparison_stamp(p, &lock, &stamp())]);
+            lock
+        };
+        let plain = read();
+        let before = imported(&plain);
+        let json = "app/google-services.json";
+        write(json, "first");
+        assert!(import_notes(&plain, &before, "release", true).is_err());
+        write("app/tandoor.xdl", r#"androidApplication { compileSdk 36, minSdk 24, applicationId "a.app", namespace "a.app", googleServices {} }"#);
+        let p = read();
+        let lock = imported(&p);
+        assert!(import_notes(&plain, &lock, "release", true).is_err());
+        write(json, "second");
+        write("app/src/debug/google-services.json", "other variant");
+        assert!(import_notes(&p, &lock, "release", true).unwrap().is_empty());
+        for set in ["src", "src/main", "src/release", "src/Release"] {
+            let path = format!("app/{set}/google-services.json");
+            write(&path, "override");
+            assert!(import_notes(&p, &lock, "release", false).unwrap_err().contains("Google Services"));
+            assert!(import_notes(&p, &Lock::default(), "release", true).unwrap().is_empty());
+            files::remove(&root.join(path)).unwrap();
+        }
+        files::remove(&root.join(json)).unwrap();
+        assert!(import_notes(&p, &lock, "release", true).is_err());
+        assert!(import_notes(&plain, &before, "release", true).unwrap().is_empty());
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn google_services_rechecks_both_debug_app_check_locations() {
+        let root = std::env::temp_dir().join(files::unique());
+        let xdg = root.join("xdg");
+        assert!(!no_app_check(None, None));
+        for config in [&xdg, &root.join(".config")] {
+            let file = config.join("configstore/firebase-appcheck.json");
+            assert!(no_app_check(Some(&root), Some(&xdg)));
+            files::write(&file, b"").unwrap();
+            assert!(!no_app_check(Some(&root), Some(&xdg)));
+            files::remove(&file).unwrap();
+        }
         files::remove(&root).unwrap();
     }
 
