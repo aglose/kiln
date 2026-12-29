@@ -34,6 +34,17 @@ pub fn resource_values(values: &BTreeMap<&str, String>) -> Result<String> {
     Ok(xml)
 }
 
+fn google_client(client: &Value) -> Option<&str> {
+    client["client_info"]["android_client_info"]["package_name"].as_str()
+}
+
+/// Whether google-services.json has a client for this application id. A file that has no list of clients is broken, which is no answer.
+pub fn has_google_client(path: &Path, json: &str, application_id: &str) -> Result<bool> {
+    let root: Value = serde_json::from_str(json).map_err(|e| Error::line(path, e.line() as u32, format!("the JSON is not valid: {e}")))?;
+    let clients = root["client"].as_array().ok_or_else(|| Error::at(path, "client is missing"))?;
+    Ok(clients.iter().any(|c| google_client(c) == Some(application_id)))
+}
+
 /// The resources of the google-services plugin (4.4) from google-services.json, for the client of this application id.
 /// `path` is only used in messages.
 pub fn google_services(path: &Path, json: &str, application_id: &str) -> Result<ResFiles> {
@@ -54,10 +65,9 @@ pub fn google_services(path: &Path, json: &str, application_id: &str) -> Result<
     if let Some(v) = text(&info["firebase_url"]) {
         values.insert("firebase_database_url", v);
     }
-    let package = |c: &Value| text(&c["client_info"]["android_client_info"]["package_name"]);
     let clients = root["client"].as_array().map_or(&[][..], |a| a);
-    let client = clients.iter().find(|c| package(c).as_deref() == Some(application_id)).ok_or_else(|| {
-        let known: Vec<String> = clients.iter().filter_map(package).collect();
+    let client = clients.iter().find(|c| google_client(c) == Some(application_id)).ok_or_else(|| {
+        let known: Vec<String> = clients.iter().filter_map(google_client).map(String::from).collect();
         Error::at(path, format!("there is no client for the application id {application_id}; the file has {}", if known.is_empty() { "none".into() } else { known.join(", ") }))
     })?;
     // Android's plugin ignores services whose status is 1 (off) and reads those with 2 (on).
@@ -288,6 +298,11 @@ mod tests {
         let e = google_services(Path::new("g.json"), JSON, "a.c").unwrap_err();
         assert_eq!(e.0, "g.json: there is no client for the application id a.c; the file has a.b");
         assert!(google_services(Path::new("g.json"), "{\n]", "a").unwrap_err().0.starts_with("g.json:2: "));
+        assert_eq!(has_google_client(Path::new("g.json"), JSON, "a.b"), Ok(true));
+        assert_eq!(has_google_client(Path::new("g.json"), JSON, "a.c"), Ok(false));
+        for broken in ["{\n]", "{}", r#"{"client": {}}"#] {
+            assert!(has_google_client(Path::new("g.json"), broken, "a.b").is_err());
+        }
     }
 
     #[test]

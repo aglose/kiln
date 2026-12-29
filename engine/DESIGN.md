@@ -105,6 +105,18 @@ generatedAssets [patches: { fromProperty "config_patches" }]
 
 `fromProperty` follows Gradle's precedence: `-P`, `ORG_GRADLE_PROJECT_config_patches`, then `gradle.properties`. An empty project property still wins over `local.properties`. Paths must be absolute and ASCII, since a script resolves relative ones in the working directory of the Gradle daemon. A listed file that is missing is an error, where the Gradle action only prints a warning.
 
+### Builds without Firebase
+
+`googleServices {}` needs a `google-services.json` with a client for the application ID, in every build type. Often the file is kept out of the repository, or Firebase knows only the ID of the store's app. Name the build types that may go without:
+
+```
+googleServices { optionalIn [:debug, :preview] }
+```
+
+Without the file, or without a client for their application ID, these are built without Firebase's resources, and each build says so in a warning. With both they get the resources like any other. A build type that is not in the list fails, so a new one starts out strict. `like` does not pass the permission on. A file that is not valid fails everywhere.
+
+`tandoor.lock` is the same with and without the file. In `tandoor check --gradle`, a listed build type without the file equals a Gradle project that does not apply the plugin, as scripts do that test whether the file exists. If Gradle does apply it, that is a difference. Import writes `googleServices {}` as before.
+
 ### Libraries
 
 Repositories are asked in the order of the file. One may have a login and rules:

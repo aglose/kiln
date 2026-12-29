@@ -184,7 +184,7 @@ impl Engine {
     /// Resources that plugins of an application generate, as folders. Weaker than none: they come after the app's own.
     pub fn generated_res(&self, m: &Module) -> Res<Vec<PathBuf>> {
         if m.is_synthetic() || crate::instrument::target(m).is_some() { return Ok(vec![]); }
-        let at = self.at(&m.path).join("generated-res"); let dir = self.p.root.join(&m.dir); let mut out = vec![]; let debug = self.debuggable(m); let bytes = |l: generated::ResFiles| -> Vec<(String, Vec<u8>)> { l.into_iter().map(|(n, t)| (n, t.into_bytes())).collect() };
+        let at = self.at(&m.path).join("generated-res"); let mut out = vec![]; let debug = self.debuggable(m); let bytes = |l: generated::ResFiles| -> Vec<(String, Vec<u8>)> { l.into_iter().map(|(n, t)| (n, t.into_bytes())).collect() };
         let mut add = |n: &str, files: &[(String, Vec<u8>)]| -> Res { let d = at.join(n); let want: BTreeSet<PathBuf> = files.iter().map(|f| d.join(&f.0)).collect(); for f in list(&d, &|_| true) { if !want.contains(&f) { remove(&f)?; } } for (f, t) in files { put(&d.join(f), t)?; } out.push(d); Ok(()) };
         let values = self.a(m)?.res_values_for(&self.variant(m)).into_iter()
             .map(|(name, value)| self.p.outside.text(value).map(|text| (name, text)))
@@ -212,13 +212,30 @@ impl Engine {
             remove(&at.join("aboutlibraries"))?;
         }
         if m.kind != ModuleKind::AndroidApplication { return Ok(out); }
-        if m.features.google_services {
+        if let Some(services) = &m.features.google_services {
             if self.lock.list("import").len() == 2 {
                 crate::moving::google_inputs(&self.p.root, m, &self.variant(m).name)?;
             }
-            let mut places: Vec<PathBuf> = self.sets(m).iter().rev().map(|x| dir.join("src").join(x)).collect(); places.push(dir.clone());
-            let f = places.iter().map(|d| d.join("google-services.json")).find(|f| f.is_file()).ok_or_else(|| format!("{}: googleServices needs google-services.json in {}", m.path, m.dir))?;
-            add("google-services", &bytes(android(generated::google_services(&f, &fs::read_to_string(&f).map_err(err(&f))?, &self.app_id(m)?.0))?))?;
+            let v = self.variant(m);
+            let id = self.app_id(m)?.0;
+            let found = match m.google_services_file(&self.p.root, &v) {
+                Some(f) => { let text = fs::read_to_string(&f).map_err(err(&f))?; Some((f, text)) }
+                None => None,
+            };
+            // Only what the file does not have may be left out. A broken file fails in every build type.
+            let missing = match &found {
+                _ if !services.optional_in.contains(&v.build_type) => None,
+                None => Some("there is no google-services.json".to_string()),
+                Some((f, text)) => (!android(generated::has_google_client(f, text, &id))?).then(|| format!("google-services.json has no client for {id}")),
+            };
+            if let Some(why) = missing {
+                // An earlier build may have had them, and lint reads the folder.
+                remove(&at.join("google-services"))?;
+                self.notes.lock().unwrap().insert(format!("{}: {why}, so {} is built without Firebase", m.path, v.name));
+            } else {
+                let (f, text) = found.ok_or_else(|| format!("{}: googleServices needs google-services.json in {}", m.path, m.dir))?;
+                add("google-services", &bytes(android(generated::google_services(&f, &text, &id))?))?;
+            }
         }
         if m.features.crashlytics.is_some() { if !debug && self.minified(m)? && self.p.outside.switch(&m.features.crashlytics.as_ref().unwrap().upload_mappings)? { self.notes.lock().unwrap().insert(format!("{}: Tandoor does not send R8's mapping to Crashlytics, so crash reports of this build show short names; the mapping is in {}", m.path, self.at(&m.path).join("mapping.txt").display())); } let mut c = bytes(generated::crashlytics_debug()); if !debug { c[1].1 = generated::crashlytics_version(&self.version_control()).into_bytes(); } add("crashlytics-version", &c[1..])?; add("crashlytics-mapping", &c[..1])?; }
         if m.features.oss_licenses { if debug { add("licenses", &bytes(generated::oss_licenses_debug()))?; } else { let d = at.join("licenses"); self.licences(m, &d)?; out.push(d); } }
@@ -1486,6 +1503,80 @@ mod tests {
         let v = p.module(":app").unwrap().variants().into_iter().next().unwrap();
         let store = Arc::new(Store::open());
         Engine::open(p, Lock::default(), v, ":app", store).unwrap()
+    }
+
+    #[test]
+    fn google_services_may_be_missing_only_where_the_build_file_says_so() {
+        let root = std::env::temp_dir().join(format!("tandoor-services-{}", unique()));
+        write(&root.join("tandoor.xdl"), br#"project { name "sample", tools { kotlin "2.5.0" } }"#).unwrap();
+        let app = |services: &str| write(&root.join("app/tandoor.xdl"), format!(r#"androidApplication {{
+  namespace "sample.app"
+  applicationId "sample.app"
+  compileSdk 36
+  minSdk 24
+  buildTypes [debug: {{ applicationIdSuffix ".debug" }}, preview: {{ like :release, applicationIdSuffix ".preview" }}, nightly: {{ like :debug }}]
+  googleServices {{ {services} }}
+}}"#).as_bytes()).unwrap();
+        let open = |variant: &str, lock: &Lock| {
+            let p = tandoor_xdl::load(&root, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+            let v = p.module(":app").unwrap().variants().into_iter().find(|v| v.name == variant).unwrap();
+            Engine::open(p, lock.clone(), v, ":app", Arc::new(Store::open())).unwrap()
+        };
+        // The files that the variant gets, and what the build says about it.
+        let build = |e: &Engine| {
+            e.notes.lock().unwrap().clear();
+            let dirs = e.generated_res(e.module(":app").unwrap())?;
+            let notes = e.notes.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("; ");
+            let made = e.at(":app").join("generated-res/google-services");
+            assert_eq!(dirs.contains(&made), made.exists(), "a folder that no build uses must not stay for lint");
+            Ok::<_, String>((dirs.len(), notes))
+        };
+        let json = |ids: &[&str]| {
+            let clients: Vec<_> = ids.iter().map(|id| serde_json::json!({"client_info": {"mobilesdk_app_id": "1:2:3",
+                "android_client_info": {"package_name": id}}, "api_key": [{"current_key": "K"}]})).collect();
+            let text = serde_json::json!({"project_info": {"project_number": "1", "project_id": "p"}, "client": clients}).to_string();
+            write(&root.join("app/google-services.json"), text.as_bytes()).unwrap();
+        };
+        let hand = Lock::default();
+        let mut imported = Lock::default();
+        imported.lists.insert("import".into(), vec!["debug".into(), "gradle-inputs".into()]);
+
+        app("");
+        for variant in ["debug", "release"] {
+            assert!(build(&open(variant, &hand)).unwrap_err().contains("needs google-services.json"), "{variant}");
+        }
+        app("optionalIn [:debug, :preview]");
+        let [debug, preview, release, nightly] = ["debug", "preview", "release", "nightly"].map(|v| open(v, &hand));
+        for (variant, e) in [("debug", &debug), ("preview", &preview), ("debug", &open("debug", &imported))] {
+            let (dirs, note) = build(e).unwrap();
+            assert!(dirs == 0 && note.contains("no google-services.json") && note.contains(variant) && note.contains("without Firebase"), "{note}");
+        }
+        for e in [&release, &nightly] {
+            assert!(build(e).unwrap_err().contains("needs google-services.json"));
+        }
+
+        // A client for the store's application ID only, then one for each, then back.
+        json(&["sample.app"]);
+        assert_eq!(build(&release).unwrap(), (1, String::new()));
+        assert!(build(&debug).unwrap().1.contains("no client for sample.app.debug"));
+        assert!(build(&nightly).unwrap_err().contains("no client for the application id sample.app.debug"));
+        json(&["sample.app", "sample.app.debug"]);
+        assert_eq!(build(&debug).unwrap(), (1, String::new()));
+        json(&["sample.app.debug"]);
+        assert!(build(&release).unwrap_err().contains("no client for the application id sample.app;"));
+        json(&["sample.app"]);
+        assert_eq!(build(&debug).unwrap().0, 0);
+
+        // Optional is not careless: a file that cannot be read as one fails everywhere.
+        for broken in ["{", "{}"] {
+            write(&root.join("app/google-services.json"), broken.as_bytes()).unwrap();
+            for e in [&debug, &release] { assert!(build(e).is_err(), "{broken}"); }
+        }
+        // The file of the variant counts before that of the module.
+        json(&["sample.app.debug"]);
+        write(&root.join("app/src/debug/google-services.json"), br#"{"client": []}"#).unwrap();
+        assert_eq!(build(&debug).unwrap().0, 0);
+        remove(&root).unwrap();
     }
 
     #[test]

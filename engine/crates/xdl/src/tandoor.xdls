@@ -1035,6 +1035,9 @@ extension Protobuf with Feature for Module {
 /// Turns `google-services.json` into resources.
 extension GoogleServices with Feature for AndroidApplication {
   googleServices {
+    /// Build types that may go without Firebase, such as `[:debug]`. When there is no `google-services.json`, or it has no client
+    /// for their application ID, they are built without its resources and with a warning. In all other build types that is an error.
+    optionalIn: [Symbol]?
   }
 }
 

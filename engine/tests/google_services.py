@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from aboutlibraries import import_errors, write
-from aidl_apt import sha256, tandoor, tree_hashes
+from aidl_apt import sha256, tandoor, tandoor_bin, tree_hashes
 
 SETTINGS = """\
 pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -117,6 +117,64 @@ tasks.matching { it.name == "processDebugGoogleServices" }.configureEach { enabl
     write(root, "app/build.gradle", APP)
     write(root, "app/src/debug/google-services.json", config.read_text())
     refused("variant-specific Google Services input")
+    (root / "app/src/debug/google-services.json").unlink()
+    optional(root, config)
+
+
+def optional(root, config):
+    """A project that owns its lock, whose debug build may go without the file."""
+    # Such a script leaves the plugin off in a fresh clone.
+    write(root, "app/build.gradle", APP.replace('version "4.6.0"', 'version "4.6.0" apply false').replace(
+        "\nandroid {", '\nif (file("google-services.json").exists()) apply plugin: "com.google.gms.google-services"\nandroid {', 1))
+    services = config.read_text()
+    config.unlink()
+    (root / ".tandoor/import-pending").unlink()
+    script = root / "app/tandoor.xdl"
+    strict = script.read_text()
+    assert strict.count("googleServices {}") == 1, strict
+    # Keep what the import locked, such as the device tests, but no import.
+    file = root / "tandoor.lock"
+    file.write_text("\n\n".join(s for s in file.read_text().split("\n\n") if not s.startswith("[import]")))
+
+    def build(variant, output, ok=True):
+        return tandoor(root, "build", ":app", "--variant", variant, "--locked", "--once", ok=ok,
+                       env={"TANDOOR_OUT": str(root / output), "TANDOOR_CACHE": "off"})
+
+    def lock(text):
+        script.write_text(text)
+        for variant in ("debug", "release"):
+            subprocess.run([tandoor_bin(), "lock", "--variant", variant], cwd=root, check=True)
+        return file.read_bytes()
+
+    locked = lock(strict)
+    assert b"[import]" not in locked
+    assert "needs google-services.json" in str(build("debug", "strict", ok=False))
+    # Going without does not change what is locked, and neither does the file.
+    assert lock(strict.replace("googleServices {}", "googleServices { optionalIn [:debug] }")) == locked
+    for variant, same in (("debug", True), ("release", False)):
+        report = tandoor(root, "check", "--gradle", "--variant", variant, ok=same)
+        assert same or "GoogleServices" in str(report), report
+    assert "needs google-services.json" in str(build("release", "owned", ok=False))
+    without = build("debug", "owned")
+    assert any("without Firebase" in warning["message"] for warning in without["warnings"]), without
+    original = sha256(Path(without["apk"]))
+
+    config.write_text(services)
+    full = build("debug", "owned")
+    assert not full["warnings"] and sha256(Path(full["apk"])) != original, full
+    assert sha256(Path(build("debug", "clean-full")["apk"])) == sha256(Path(full["apk"]))
+    build("release", "owned")
+    data = json.loads(services)
+    data["client"] = [client("sample.services", "release")]
+    config.write_text(json.dumps(data))
+    assert sha256(Path(build("debug", "owned")["apk"])) == original
+    config.write_text(services)
+    build("debug", "owned")
+    config.unlink()
+    assert sha256(Path(build("debug", "owned")["apk"])) == original
+    assert sha256(Path(build("debug", "clean-without")["apk"])) == original
+    assert file.read_bytes() == locked
+    print("Debug builds with and without Google Services equal their clean builds, and release needs the file")
 
 
 if __name__ == "__main__":

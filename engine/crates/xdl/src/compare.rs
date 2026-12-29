@@ -264,6 +264,8 @@ impl Compare<'_> {
 
     fn features(&mut self, t: &Json) {
         let f = &self.m.features;
+        // Gradle scripts apply this plugin only when its file is there. A variant that may go without is the same then.
+        let without = self.m.variants().iter().any(|v| t["variant"] == v.name.as_str() && self.m.without_google_services(&self.p.root, v));
         let ours = [
             ("ComposeCompilerGradleSubplugin", f.compose.is_some()),
             // Without Android, Hilt is only a processor.
@@ -273,7 +275,7 @@ impl Compare<'_> {
             ("ParcelizeSubplugin", f.parcelize),
             ("MetroGradleSubplugin", f.metro.is_some()),
             ("ProtobufPlugin", f.protobuf.is_some()),
-            ("GoogleServicesPlugin", f.google_services),
+            ("GoogleServicesPlugin", f.google_services.is_some() && !without),
             ("FirebasePerfPlugin", f.firebase_performance),
             ("CrashlyticsPlugin", f.crashlytics.is_some()),
             ("OssLicensesPlugin", f.oss_licenses),

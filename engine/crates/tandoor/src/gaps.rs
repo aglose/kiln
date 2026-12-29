@@ -373,7 +373,7 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
 }
 
 fn verified_google_services(x: &Value, m: &Module) -> Option<&'static str> {
-    if !m.features.google_services || x["kind"] != "androidApplication"
+    if m.features.google_services.is_none() || x["kind"] != "androidApplication"
         || !words(&x["plugins"]).contains(&"com.google.gms.googleservices.GoogleServicesPlugin") { return None; }
     match x["variant"].as_str()? {
         "debug" if x["verifiedGoogleServicesDebug"] == true => Some("Debug"),
@@ -414,7 +414,7 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
         || (d.starts_with(generated.join("ap_generated_sources")) || d.starts_with(generated.join("sources/annotationProcessor")))
             && m.dependencies.iter().any(|d| d.bucket == tandoor_xdl::project::Bucket::AnnotationProcessor)
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
-        || d.starts_with(generated.join("res/google-services")) && m.features.google_services
+        || d.starts_with(generated.join("res/google-services")) && m.features.google_services.is_some()
         || x["aboutLibraries"]["taskVariant"].as_str().is_some_and(|tv| d == generated.join("aboutLibraries").join(tv).join("res"))
             && m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some())
         || d.starts_with(generated.join("res/localeConfig")) && m.android.as_ref().is_some_and(|a| a.packaging.generate_locale_config)
@@ -2462,6 +2462,23 @@ mod tests {
         let blocked = gaps(&bad, feature);
         assert!(blocked.iter().any(|g| g.contains("mergeReleaseResources")));
         assert!(blocked.iter().any(|g| g.contains("generated/res/processReleaseGoogleServices")));
+    }
+
+    #[test]
+    fn google_services_without_a_file_equal_a_plugin_that_gradle_did_not_apply() {
+        let model = |variant: &str, applied: bool| serde_json::json!({
+            "kind": "androidApplication", "variant": variant, "effective": {"buildType": variant, "sets": ["main", variant]},
+            "plugins": if applied { vec!["com.google.gms.googleservices.GoogleServicesPlugin"] } else { vec![] },
+        }).to_string();
+        let differs = |variant: &str, applied: bool, feature: &str| gaps_with(&model(variant, applied), feature).iter()
+            .any(|g| g.contains("feature GoogleServicesPlugin"));
+        let optional = "googleServices { optionalIn [:debug] }";
+        assert!(!differs("debug", false, optional));
+        assert!(differs("debug", true, optional));
+        assert!(differs("release", false, optional));
+        assert!(!differs("release", true, optional));
+        assert!(differs("debug", false, "googleServices {}"));
+        assert!(!differs("debug", true, "googleServices {}"));
     }
 
     #[test]

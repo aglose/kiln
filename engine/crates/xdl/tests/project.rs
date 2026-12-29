@@ -200,6 +200,21 @@ fn profileable_distinguishes_absence_inheritance_and_explicit_opt_out() {
 }
 
 #[test]
+fn google_services_are_needed_unless_a_build_type_is_listed() {
+    let app = |services: &str| format!("androidApplication {{\n  namespace \"a.app\"\n  applicationId \"a.app\"\n  buildTypes [preview: {{ like :debug, fallbacks [:debug] }}]\n{services}}}\n");
+    let read = |services: &str| {
+        let sources = Sources::parse(Path::new("."), ROOT.into(), Some(CATALOG), vec![("app".into(), app(services))]).unwrap();
+        Evaluated::new(&sources).project().map(|p| p.module(":app").unwrap().features.google_services.clone())
+    };
+    assert_eq!(read("").unwrap(), None);
+    assert_eq!(read("  googleServices {}\n").unwrap(), Some(GoogleServices::default()));
+    // `preview` is like debug, and still not optional.
+    assert_eq!(read("  googleServices { optionalIn [:debug] }\n").unwrap().unwrap().optional_in, ["debug"]);
+    let e = read("  googleServices { optionalIn [:debug, :previw] }\n").unwrap_err();
+    assert!(e[0].to_string().contains("there is no build type ':previw'") && e[0].to_string().contains("'preview'"), "{}", e[0]);
+}
+
+#[test]
 fn about_libraries_is_one_raw_android_json_resource() {
     let load = |path: &str| {
         let data = DATA.replacen('{', &format!("{{\n  aboutLibrariesResource \"{path}\""), 1);

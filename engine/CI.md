@@ -337,6 +337,11 @@ Strict import rejects disabled or guarded tasks, including HomeSafe's
 missing-client workaround. Debug also requires no App Check configuration
 or explicit configuration path.
 
+A project that owns its `tandoor.xdl` files can say which build types may go
+without the file or a matching client, with `googleServices { optionalIn
+[:debug] }`. Release then still fails without them. See
+[Builds without Firebase](DESIGN.md#builds-without-firebase).
+
 With `TANDOOR_STRICT_IMPORT=1`, rerun `tandoor import` for existing imports
 that included the file and whenever you add or remove it. The lock tracks
 file presence. The [synthetic fixture](tests/google_services.py) compares

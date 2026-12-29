@@ -402,7 +402,10 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
     if gradle == "unknown" { return gradle.into(); }
     let mut parts = vec![gradle.to_string()];
     for m in p.modules.iter().filter(|m| !m.is_synthetic() && crate::instrument::target(m).is_none()) {
-        if m.features.google_services { parts.push(format!("{} googleServices", m.path)); }
+        if let Some(g) = &m.features.google_services {
+            parts.push(format!("{} googleServices", m.path));
+            if !g.optional_in.is_empty() { parts.push(format!("{} googleServices optional in {:?}", m.path, g.optional_in)); }
+        }
         if let Some(a) = m.android.as_ref().filter(|a| a.compile_sdk_minor.is_some()) {
             parts.push(serde_json::json!(["platform", m.path, a.platform()]).to_string());
         }
@@ -475,13 +478,15 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
 // An imported plain variant was compared with just the module-root JSON.
 // Recheck negative inputs even when using a saved model or a locked build.
 pub(crate) fn google_inputs(root: &Path, m: &Module, variant: &str) -> Res<()> {
-    if !m.features.google_services || m.kind != ModuleKind::AndroidApplication || m.is_synthetic() { return Ok(()); }
+    if m.features.google_services.is_none() || m.kind != ModuleKind::AndroidApplication || m.is_synthetic() { return Ok(()); }
     let capital = match variant {
         "debug" => "Debug",
         "release" => "Release",
         "nonMinifiedRelease" => "NonMinifiedRelease",
         _ => return Ok(()),
     };
+    // Presence of the file is part of the import stamp, which reports a change on its own.
+    if m.variants().iter().any(|v| v.name == variant && m.without_google_services(root, v)) { return Ok(()); }
     let dir = root.join(&m.dir);
     let changed = || format!("{}: Google Services needs only the module-root google-services.json. Run `tandoor import` again", m.path);
     if !dir.join("google-services.json").is_file() { return Err(changed()); }
@@ -628,6 +633,46 @@ mod tests {
         files::remove(&root.join(json)).unwrap();
         assert!(import_notes(&p, &lock, "release", true).is_err());
         assert!(import_notes(&plain, &before, "release", true).unwrap().is_empty());
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn optional_google_services_keep_the_import_stamp_and_every_other_check() {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("tandoor.xdl", r#"project { name "sample", tools { kotlin "2.3.0" } }"#);
+        let read = |services: &str| {
+            write("app/tandoor.xdl", &format!(r#"androidApplication {{ compileSdk 36, minSdk 24, applicationId "a.app", namespace "a.app", googleServices {{ {services} }} }}"#));
+            tandoor_xdl::load(&root, &[]).unwrap()
+        };
+        let stamp = |p: &Project| comparison_stamp(p, &Lock::default(), &inputs(&root, ["app"].into_iter()).unwrap());
+        let imported = |p: &Project, v: &str| {
+            let mut lock = Lock::default();
+            lock.lists.insert("import".into(), vec![v.into(), stamp(p)]);
+            lock
+        };
+        let strict = read("");
+        assert!(google_inputs(&root, strict.module(":app").unwrap(), "debug").is_err());
+        let p = read("optionalIn [:debug]");
+        let app = p.module(":app").unwrap();
+        // Projects imported before keep their stamp; saying optionalIn needs a new comparison.
+        assert_eq!(stamp(&strict), crate::engine::hash([inputs(&root, ["app"].into_iter()).unwrap(), ":app googleServices".into()]));
+        assert_ne!(stamp(&strict), stamp(&p));
+        assert!(google_inputs(&root, app, "debug").is_ok());
+        assert!(google_inputs(&root, app, "release").is_err());
+        let without = imported(&p, "debug");
+        assert!(import_notes(&p, &without, "debug", true).unwrap().is_empty());
+        // An override alone is no missing file.
+        write("app/src/debug/google-services.json", "{}");
+        assert!(google_inputs(&root, app, "debug").is_err());
+        files::remove(&root.join("app/src/debug/google-services.json")).unwrap();
+        // The file appearing or disappearing makes the comparison stale, as ever.
+        write("app/google-services.json", "{}");
+        assert!(import_notes(&p, &without, "release", true).is_err());
+        let with = imported(&p, "release");
+        assert!(import_notes(&p, &with, "release", true).unwrap().is_empty());
+        files::remove(&root.join("app/google-services.json")).unwrap();
+        assert!(import_notes(&p, &with, "debug", true).unwrap_err().contains("build files have changed"));
         files::remove(&root).unwrap();
     }
 
