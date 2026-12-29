@@ -2256,6 +2256,19 @@ def describe = { p ->
     m.desugarLib = classpath(p, "coreLibraryDesugaring", "jar")
   } else {
     m.kind = "jvmLibrary"; m.compile = classpath(p, "compileClasspath")
+    if (p.plugins.hasPlugin("application") && !p.plugins.hasPlugin("org.jetbrains.compose")) {
+      m.jvmApplication = true
+      m.runtime = classpath(p, "runtimeClasspath")
+      // A lenient artifact view can drop failed downloads. For a standalone
+      // application also inspect the strict configuration in JVM search order.
+      if (m.runtime != null && !m.runtime.any { it.module || it.local }) {
+        m.runtimeFiles = attempt {
+          p.configurations.getByName("runtimeClasspath").files.collect { f ->
+            [file: f.name, sha256: snapshotSum(f.path)]
+          }
+        }
+      }
+    }
     m.sourceSets = [main: [java: p.sourceSets.main.java.srcDirs*.path, kotlin: attempt { p.sourceSets.main.kotlin.srcDirs*.path }, resources: p.sourceSets.main.resources.srcDirs*.path]]
     def tfSet = attempt { p.sourceSets.findByName("testFixtures") }
     if (tfSet != null) {

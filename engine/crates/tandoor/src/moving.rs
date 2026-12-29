@@ -1,5 +1,5 @@
 //! `tandoor import`: from a Gradle project to one that Tandoor builds, and what is different then.
-use crate::{files, gaps, load, lock::{self, Lock}, server::Out, solve, write_lock, How};
+use crate::{files, gaps, jvm, load, lock::{self, Lock}, server::Out, solve, write_lock, How};
 use tandoor_xdl::{catalog::{self, Catalog}, convert::convert, project::FILE};
 use serde_json::Value;
 use tandoor_xdl::project::{Module, ModuleKind, Project};
@@ -94,9 +94,9 @@ fn included_dirs(model: &Value) -> Vec<String> {
     model["includedDirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(String::from)).collect()
 }
 
-fn targets(p: &Project, v: &str) -> Res<Vec<(String, String)>> {
+fn targets(p: &Project, v: &str, model: &Value) -> Res<Vec<(String, String)>> {
     let app_paths = solve::apps(p);
-    let targets: Vec<(String, String)> = if !app_paths.is_empty() {
+    let mut targets: Vec<(String, String)> = if !app_paths.is_empty() {
         let apps: Vec<(String, String)> = app_paths.into_iter().filter_map(|a| p.module(a)).filter(|a| a.variants().iter().any(|x| x.name == v)).map(|a| (a.path.clone(), v.to_string())).collect();
         if apps.is_empty() { return Err(format!("no application has the variant {v}")); }
         apps
@@ -128,6 +128,15 @@ fn targets(p: &Project, v: &str) -> Res<Vec<(String, String)>> {
         }
         chosen
     };
+    for x in jvm::applications(model) {
+        let path = x["path"].as_str().ok_or("missing JVM application path")?;
+        if !p.module(path).is_some_and(|m| m.kind == tandoor_xdl::project::ModuleKind::JvmLibrary
+            && m.kotlin.kmp.is_none() && !m.is_synthetic() && m.features.desktop_application.is_none()) {
+            return Err(format!("{path}: expected an ordinary JVM module for Gradle application"));
+        }
+        let target = (path.to_string(), String::new());
+        if !targets.contains(&target) { targets.push(target); }
+    }
     Ok(targets)
 }
 
@@ -188,7 +197,7 @@ pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, 
     if model.is_some() && m["gradleInputs"] != inputs(root, real().map(|x| x.dir.as_str()).chain(dirs.iter().map(String::as_str)))? {
         return Err("saved model does not match the Gradle inputs. Run tandoor check --gradle".into());
     }
-    for (path, variant) in targets(&p, v)? {
+    for (path, variant) in targets(&p, v, &m)? {
         // Target-specific paths are checked together in Lock::against.
         if p.module(&path).is_some_and(|m| m.kotlin.kmp.is_some()) { continue; }
         let target = modules.iter().find(|x| x["path"] == path).ok_or_else(|| format!("missing Gradle target {path}"))?;
@@ -204,6 +213,7 @@ pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, 
             }
         }
     }
+    jvm::check_model(&l, &m)?;
     let (more, order) = l.against_project(&m, &p);
     let (gaps, advice) = differences(&m, &p, &l, more);
     let ok = gaps.is_empty() && order.is_empty();
@@ -233,7 +243,7 @@ fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, 
         x.kotlin.kmp.as_ref().is_some_and(|k| k.target != "android")) {
         return Err("existing XDL contains non-Android targets. Import in a fresh checkout".into());
     }
-    let targets = targets(&p, &v)?;
+    let targets = targets(&p, &v, m)?;
     let mut pending = Lock::default();
     pending.lists.insert("import".into(), vec!["pending".into()]);
     let mut how = how.clone();
@@ -291,6 +301,9 @@ fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, 
     if !dirs.is_empty() { l.lists.insert("included builds".into(), dirs); }
     let recorded_variant = if v.is_empty() { "main".to_string() } else { v };
     l.lists.insert("import".into(), vec![recorded_variant, comparison_stamp(&p, &l, m["gradleInputs"].as_str().unwrap_or("unknown"))]);
+    if l.list("gaps").is_empty() && order.is_empty() && l.list("import")[1] != "unknown" {
+        jvm::record(&mut l, m);
+    }
     files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     if how.json {
         out('o', &serde_json::json!({"ok":true, "variant":l.list("import")[0], "gaps":l.list("gaps"), "order":order, "advice":advice}).to_string());
@@ -487,7 +500,7 @@ pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
 
 /// The lock can be current for Tandoor while its Gradle comparison is out of date.
 /// Projects written directly in XDL have no import record to check.
-fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>> {
+pub(crate) fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>> {
     let mut notes: Vec<_> = l.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")).collect();
     let licensee = p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()));
     let about_libs = p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some()));

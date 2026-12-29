@@ -16,6 +16,7 @@ mod engine;
 mod features;
 mod gaps;
 mod files;
+mod jvm;
 mod lock;
 mod ksp;
 mod kmp;
@@ -49,9 +50,10 @@ use server::Out;
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
-tandoor build [MODULE | --module MODULE] [--target NAME]... [--klib | --framework] [--variant NAME] [--bundle] [--steps] [--json] [--once] [--offline] [--locked]
+tandoor build [MODULE | --module MODULE] [--target NAME]... [--klib | --framework] [--variant NAME] [--bundle] [--runtime-classpath] [--steps] [--json] [--once] [--offline] [--locked]
       build an application or library; without a module, builds the application or all libraries when there is no app.
       --steps shows every step that ran, and why. --once keeps no process alive afterwards (also when CI is set).
+      --runtime-classpath requires a single imported JVM application, --locked and --json. It lists the application JAR and its external runtime JARs in order.
       When the dependencies changed, Tandoor finds the libraries and writes tandoor.lock; with --locked, for CI, it refuses instead.
       Repeat --target to build multiple platforms of a KMP library. --klib skips Apple framework linking.
       --offline uses only what is on this machine.
@@ -199,6 +201,8 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--export-axiom needs a new file")?;
             if want.export_axiom.replace(PathBuf::from(path)).is_some() { return Err("pass --export-axiom once".into()); }
         }
+        Some(o @ "runtime-classpath") => { opt.insert(o, String::new()); }
+        Some("module") if opt.contains_key("module") => return Err("pass --module once".into()),
         Some("helper-apk") => {
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--helper-apk needs a file")?;
             helpers.push(PathBuf::from(path));
@@ -272,7 +276,12 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     if (klib || opt.contains_key("framework")) && (plain.first() != Some(&"build") || targets.is_empty()) {
         return Err("--klib and --framework require build --target".into());
     }
-    let how = How { target: targets.first().cloned(), klib, framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
+    let runtime_classpath = opt.contains_key("runtime-classpath");
+    if runtime_classpath && (plain.first() != Some(&"build") || plain.len() == 1 && !opt.contains_key("module")
+        || !opt.contains_key("locked") || !opt.contains_key("json") || !targets.is_empty() || opt.contains_key("bundle") || opt.contains_key("variant")) {
+        return Err("use tandoor build MODULE --runtime-classpath --locked --json for one JVM application".into());
+    }
+    let how = How { runtime_classpath, target: targets.first().cloned(), klib, framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     let pick_module = |pos: &[&str]| -> Result<Option<String>, String> {
         match (pos.first(), opt.get("module")) {
             (Some(_), Some(_)) => Err("pass a module either positionally or with --module, not both".into()),
@@ -390,7 +399,7 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
     Ok(guard)
 }
 /// How a command was asked for.
-#[derive(Default, Clone)] struct How { target: Option<String>, klib: bool, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
+#[derive(Default, Clone)] struct How { runtime_classpath: bool, target: Option<String>, klib: bool, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
     bundle: bool }
 fn write_lock(root: &Path, p: &mut tandoor_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
     // Licensee and AboutLibraries also resolve POM-only components and apply project policy.
@@ -594,6 +603,10 @@ fn build(root: &Path, module: Option<&str>, targets: &[String], how: &How, held:
     if !how.run {
         if let Some(m) = module {
             let found = p.module(m).ok_or_else(|| format!("there is no module {m}"))?;
+            if how.runtime_classpath && (found.kind != tandoor_xdl::project::ModuleKind::JvmLibrary ||
+                found.is_synthetic() || found.kotlin.kmp.is_some() || found.features.desktop_application.is_some()) {
+                return Err("--runtime-classpath needs an ordinary JVM application".into());
+            }
             if !found.is_feature() && !found.is_asset_pack() && matches!(found.kind, tandoor_xdl::project::ModuleKind::AndroidLibrary | tandoor_xdl::project::ModuleKind::JvmLibrary) {
                 if how.bundle { return Err(format!("{} is not an application and cannot build an app bundle", found.path)); }
                 let path = found.path.clone();
@@ -689,7 +702,10 @@ fn build_platforms(root: &Path, mut p: tandoor_xdl::project::Project, module: Op
 fn build_libraries(root: &Path, mut p: tandoor_xdl::project::Project, anchor: String, v: tandoor_xdl::project::Variant, targets: Vec<(String, String)>, native: Vec<String>, how: &How, held: &mut Option<Engine>, out: &Out, t: std::time::Instant) -> Result<(), String> {
     let (steps, json) = (how.steps, how.json);
     let l = locked_targets(root, &mut p, &targets, how, out)?;
-    let notes = moving::warnings(&p, &l, &v.name)?;
+    let notes = if how.runtime_classpath {
+        jvm::verified(&l, &anchor)?;
+        moving::import_notes(&p, &l, &l.list("import")[0], true)?
+    } else { moving::warnings(&p, &l, &v.name)? };
     let e: &Engine = engine(p, l, v, &anchor, held)?;
     e.notes.lock().unwrap().extend(notes);
     let mods: Vec<_> = targets.iter().map(|(m, _)| e.module(m)).collect::<Result<Vec<_>, _>>()?;
@@ -724,6 +740,10 @@ fn build_libraries(root: &Path, mut p: tandoor_xdl::project::Project, anchor: St
                     "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(),
                     "warnings": list(&notes),
                 });
+                if how.runtime_classpath {
+                    let [(_, "jar", jar)] = &b.artifacts[..] else { return Err("expected one JVM application JAR".into()) };
+                    obj["runtimeClasspath"] = serde_json::json!(jvm::classpath(e, &anchor, jar)?);
+                }
                 if !reports.is_empty() {
                     kmp::combine(&mut obj, reports, t);
                 } else if let [(m, k, f)] = &b.artifacts[..] {
