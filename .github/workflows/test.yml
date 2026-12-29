@@ -72,6 +72,7 @@ jobs:
           curl -fsSL --retry 3 -o "$AXIOM_HOME/axiom.tar.gz" https://github.com/aglose/axiomatic/releases/download/v0.14.0/axiom-v0.14.0-x86_64-unknown-linux-gnu.tar.gz
           echo "1ac0476bcab006bcd958534ba840d7f7f02ce8973c0f2d18b30034f0c530ea7a  $AXIOM_HOME/axiom.tar.gz" | sha256sum --check
           tar -xzf "$AXIOM_HOME/axiom.tar.gz" -C "$AXIOM_HOME"
+          PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom_device.py
           PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom.py
       - name: Verify locked detekt type resolution
         run: python3 -u engine/tests/detekt_types.py

@@ -33,6 +33,19 @@ For projects with `lint.checkDependencies`, collect the app report alongside any
 
 The [signing fixture](tests/legacy_signing.py) verifies v1 and v2 on API 21 and 23 APKs, v2 on API 24 and the signatures of both the test and target APKs. It verifies a JCEKS-signed app bundle with `jarsigner` and checks that incorrect passwords leave the previous APK and bundle intact. The [device job](../.github/workflows/engine-device.yml) checks that Android 16 compiled a release fixture using the supplied dex metadata. No signing keys or APKs are uploaded by these checks.
 
+## Select device tests with Axiomatic 0.14.0
+
+For `axiom snapshot` and `axiom select` with `--repo . --target android` and no manifest, assemble all relevant modules in a clean checkout with the same output layout on both jobs.
+
+```sh
+export TANDOOR_OUT="$PWD/build/native-device"
+tandoor device-test :app --assemble-only --locked
+```
+
+Axiom scans compiled classes under `build/`. The default `.tandoor/debug/` layout can leave Axiom with zero classes and an empty selection even after a method changes. Keep unrelated builds out of the checkout and point any APK and test discovery scripts at the new output directory. Run the full suite if the expected classes are missing.
+
+The [device selection fixture](tests/axiom_device.py) records two pure Java tests on the host using the classes from APK assembly. It checks that an unchanged tree selects neither test and that editing one application method selects only its caller after both incremental and clean builds. It does not exercise Android runtime behavior.
+
 ## Reuse across machines
 
 Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful main-branch build. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
