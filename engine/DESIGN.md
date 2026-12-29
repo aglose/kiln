@@ -548,6 +548,25 @@ Import takes over both plugins only if their tasks are as the plugins made them:
 - **Not run again**: a module whose tests passed, if its classes, libraries, resources, options and the files beside its tests are the same. Tests that failed always run again. A test that reads anything else, such as the clock, the network or a file elsewhere, needs `--again`.
 - Each process gets an empty folder for temporary files, and Tandoor removes it. The results are also written as JUnit XML, in `.tandoor/<variant>/<module>@test/results`.
 
+### Run a host test again with Axiomatic
+
+`--export-axiom NEW_FILE` writes a local classpath manifest for Axiomatic 0.14.0 after every requested module's full suite passes. A cached pass counts. Use the same checkout and JDK and run Axiom before editing or cleaning the build. For example, with a JVM module named `:core` and a test method named `example.ExampleTest#first`, run
+
+```sh
+work=$(mktemp -d)
+tandoor test :core --export-axiom "$work/classpaths.tsv" &&
+  axiom run --manifest "$work/classpaths.tsv" --tests 'example.ExampleTest#first' \
+    --strict-reconcile --reconcile-out "$work/requests.tsv" --junit-xml "$work/xml"
+```
+
+Each row describes one module and its test task. JVM libraries use `test`, Android modules use `test<Variant>UnitTest`, KMP Android host tests use `testAndroidHostTest`, and KMP JVM targets use `<target>Test`. Select a KMP target with `--target`. Native and device tests are outside this format. Filters, `--only`, `--define`, unsupported launch settings, skipped or empty suites, and failures prevent export.
+
+The manifest contains absolute paths and encoded JVM settings, including system properties that may be sensitive. Keep it private and local. Tandoor creates it with mode `0600` and refuses an existing destination or `NEW_FILE.env` sidecar. Delete the temporary directory after use.
+
+Supply test IDs separately. The manifest contains neither a test selection nor a golden baseline. Axiom's reconciliation report and JUnit XML account for **requested** IDs. A class fallback can execute additional methods. To check **executed** identities, observe the methods themselves, as [the integration test](tests/axiom.py) does.
+
+### Host test settings
+
 Checked with Now in Android: the same 173 tests as Gradle, by name, with the same result for each, including three comparisons of screenshots that fail on this machine with both. Class paths, their order and the manifests of the tests are Gradle's.
 
 Gradle's test class file patterns go in `testing.unit.includeClasses` and `excludeClasses`. They match paths such as `example/LoginTest.class` before classes are split into JVMs. A single star stays within a folder and a whole `**` segment covers any number of folders. Exclusions win. Method filters and categories still need separate handling.
