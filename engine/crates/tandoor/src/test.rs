@@ -27,12 +27,33 @@ pub fn discovery_roots(at: &Path) -> impl Iterator<Item = PathBuf> {
     ["kotlin", "javac"].map(|name| at.join(name)).into_iter().filter(|d| d.is_dir())
 }
 
+struct TestLaunch {
+    platform: bool,
+    cp: Vec<PathBuf>,
+    args: Vec<String>,
+    inputs: Vec<String>,
+}
+
 const TEST: &str = "org/junit/Test";
 const RUN_WITH: &str = "org/junit/runner/RunWith";
 
 impl Engine {
     /// Compiles and runs the tests of these modules (`:core:data@test`). `tell` hears of each module as soon as it is done.
     pub fn test(&self, of: &[&str], want: &Want, tell: &(dyn Fn(&Outcome) + Sync)) -> Res<Tested> {
+        self.test_plan(of, want, tell, None)
+    }
+
+    /// Compile the same inputs as a full host run. No test step or test-result cache participates.
+    pub fn prepare_axiom(&self, of: &[&str], path: &Path) -> Res {
+        if of.iter().collect::<BTreeSet<_>>().len() != of.len() {
+            return Err("duplicate Axiom test module".into());
+        }
+        let plan = self.test_plan(of, &Want::default(), &|_| unreachable!(), Some(path))?;
+        if plan.broken.is_empty() { return Ok(()); }
+        Err(plan.broken.into_iter().map(|(step, e)| format!("{step} failed:\n{e}")).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn test_plan(&self, of: &[&str], want: &Want, tell: &(dyn Fn(&Outcome) + Sync), prepare: Option<&Path>) -> Res<Tested> {
         let tests: Vec<&Module> = of.iter().map(|m| self.module(m)).collect::<Res<_>>()?; let mut roots: Vec<&Module> = vec![]; let mut wants_manifest: BTreeSet<&str> = BTreeSet::new(); let mut apps: Vec<&Module> = vec![];
         for t in &tests {
             let (used, _) = self.parts(t)?; if self.sees_resources(t) { wants_manifest.extend(used.iter().filter(|m| m.fixtures_of.is_none() || m.fixtures_android_resources()).map(|m| m.path.as_str())); }
@@ -63,13 +84,34 @@ impl Engine {
                 p.add(self, n(a, "manifest"), below(t, "manifest")?, 0.3, 50, move || self.manifest(t)); wait.push(n(a, "manifest"));
                 if t.kind != ModuleKind::AndroidApplication { p.add(self, n(a, "link"), below(t, "resources")?.into_iter().chain([n(a, "manifest")]).chain(self.parts(t)?.1.iter().map(|l| n(l, "res"))), 0.5, 50, move || self.link(t)); wait.push(n(a, "link")); } else { wait.push(n(t.tests.as_ref().unwrap(), "link")); }
             }
+            if prepare.is_some() {
+                let rows = &launches;
+                p.add(self, n(a, "prepare-axiom"), wait, 0.2, 100, move || {
+                    let run = self.test_launch(t, want)?;
+                    let launch = crate::axiom::Launch::prepare(t, &run.cp, &run.args, run.platform)?;
+                    if !run.platform {
+                        if !self.libs("runtime", t).iter().any(|l| l.starts_with("junit:junit:")) {
+                            return Err("Axiom preparation requires JUnit on the test runtime class path".into());
+                        }
+                        if self.test_classes(t)?.is_empty() { return Err("no JUnit 4 test classes found".into()); }
+                    }
+                    rows.lock().unwrap().insert(t.path.clone(), launch);
+                    Ok(())
+                });
+                continue;
+            }
             p.add(self, n(a, "test"), wait, 5.0, { let h = megabytes(t.testing.heap.as_deref()); if self.sees_resources(t) || t.features.paparazzi { h + 500 } else { h / 2 + 200 } }, move || { let o = self.run_tests(t, want, export)?; tell(&o); done.lock().unwrap().push(o); Ok(()) });
         }
         // One module that does not compile says nothing about the others.
         let limits = Limits { at_once: self.threads, memory: (machine_memory() / 3).max(2600) }; let r = sched::run(&p.steps, &limits, true, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the tests were at work, so the result may be a mix; test again: {}", moved[..moved.len().min(5)].join(", "))); } self.save()?;
         let mut broken = match r { Ok(_) => vec![], Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect() }; self.tidy();
         let mut outcomes = std::mem::take(&mut *done.lock().unwrap()); outcomes.sort_by(|a, b| a.module.cmp(&b.module));
-        if let Some(path) = &want.export_axiom {
+        if let Some(path) = prepare {
+            if broken.is_empty() {
+                if !moved.is_empty() { return Err("inputs changed during Axiom preparation, please retry".into()); }
+                self.export_axiom(path, &tests, &launches.lock().unwrap())?;
+            }
+        } else if let Some(path) = &want.export_axiom {
             if broken.is_empty() && outcomes.iter().all(|o| o.count(How::Failed) == 0) {
                 let complete = moved.is_empty() && outcomes.len() == tests.len()
                     && outcomes.iter().all(|o| !o.cases.is_empty() && o.count(How::Skipped) == 0);
@@ -195,10 +237,10 @@ impl Engine {
         Ok(None)
     }
 
-    fn run_tests(&self, t: &Module, want: &Want, export: Option<&Mutex<BTreeMap<String, crate::axiom::Launch>>>) -> Res<Outcome> {
+    fn test_launch(&self, t: &Module, want: &Want) -> Res<TestLaunch> {
         let platform = framework(t.testing.junit_platform, self.libs("compile", t), self.libs("runtime", t))?;
         check_filter_framework(platform, &t.testing)?;
-        let step = format!("{} test", t.path); let at = self.at(&t.path); let m = self.tested(t)?; let (cp, mut k) = self.test_class_path(t)?; let dir = self.p.root.join(&m.dir); let xml = at.join("results"); let said = at.join("results.txt");
+        let at = self.at(&t.path); let m = self.tested(t)?; let (cp, mut k) = self.test_class_path(t)?; let dir = self.p.root.join(&m.dir);
         let mut o: Vec<String> = [&format!("-Xmx{}", t.testing.heap.as_deref().unwrap_or("512m")), "-ea", "-Dfile.encoding=UTF-8", "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC"].iter().map(|x| x.to_string()).collect(); if t.android.is_some() { o.extend(["-Djava.awt.headless=true".into(), "--add-opens=java.base/java.io=ALL-UNNAMED".into()]); } o.extend(t.testing.jvm_arguments.iter().cloned());
         if t.features.roborazzi { let b = at.join("roborazzi"); o.extend([("output.dir", b.join("images")), ("compare.output.dir", b.join("images")), ("result.dir", b.join("results")), ("project.path", dir.clone())].iter().map(|(n, d)| format!("-Droborazzi.{n}={}", d.display()))); }
         let mut drawn = vec![];
@@ -206,6 +248,13 @@ impl Engine {
         if t.features.paparazzi { let (props, saw) = self.paparazzi(t, m)?; k.extend(saw); drawn = props; }
         let tmp = at.join("tmp"); o.push(format!("-Djava.io.tmpdir={}", tmp.display()));
         o.extend(t.testing.system_properties.iter().chain(&drawn).chain(&want.define).map(|(a, b)| format!("-D{a}={b}")));
+        Ok(TestLaunch { platform, cp, args: o, inputs: k })
+    }
+
+    fn run_tests(&self, t: &Module, want: &Want, export: Option<&Mutex<BTreeMap<String, crate::axiom::Launch>>>) -> Res<Outcome> {
+        let TestLaunch { platform, cp, args: mut o, inputs: mut k } = self.test_launch(t, want)?;
+        let step = format!("{} test", t.path); let at = self.at(&t.path); let m = self.tested(t)?;
+        let dir = self.p.root.join(&m.dir); let xml = at.join("results"); let said = at.join("results.txt"); let tmp = at.join("tmp");
         // A test may read any file beside the sources, such as a picture to compare with.
         for x in self.sets(t) { let d = dir.join("src").join(x); for (f, h) in self.hashes.tree(&d)? { if !f.ends_with(".kt") && !f.ends_with(".java") { k.push(f); k.push(h.to_hex().to_string()); } } }
         let batch = t.testing.fork_every;

@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 from tempfile import TemporaryDirectory
@@ -22,6 +23,50 @@ def export(name, *extra, success=True):
         return report["modules"][0]["same"]
     assert (dest.read_bytes() if dest.exists() else None) == before
     return result
+
+
+def prepare(name, *extra, success=True):
+    dest = root / name
+    result = subprocess.run(["tandoor", "prepare-axiom", ":core", "--once", "--json",
+                             "--output", name, *extra], cwd=root, text=True,
+                            capture_output=True, timeout=180)
+    assert (result.returncode == 0) == success, (result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    assert report["ok"] is success and report["testsRun"] is False, report
+    assert report["modulesPrepared"] == ([":core@test"] if success else []), report
+    if success:
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o600
+        return dest
+    assert report["errors"] and not dest.exists(), report
+
+
+def run_first(manifest, expected):
+    requests = manifest.stem + "-requests.tsv"
+    executed = manifest.stem + "-executed"
+    # Ask for just one method and check both the request outcome and actual execution.
+    # Axiom can report the requested ID even when falling back to a whole class.
+    ran.write_text("")
+    requested = "example.ExampleTest#first"
+    subprocess.run(["axiom", "run", "--manifest", str(manifest), "--tests", requested,
+                    "--threads", "1", "--worker-heap", "256m", "--heavy-heap", "256m",
+                    "--strict-reconcile",
+                    "--reconcile-out", requests, "--junit-xml", executed],
+                   cwd=root, check=True, timeout=60,
+                   env=dict(os.environ, JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=2 -Xmx256m"))
+    assert ran.read_text() == expected
+    outcome, = (root / requests).read_text().splitlines()[1:]
+    assert outcome.split("\t")[:2] == [requested, "passed"], outcome
+    cases = [(case.attrib["classname"], case.attrib["name"])
+             for xml in (root / executed).rglob("*.xml")
+             for case in ET.parse(xml).iter("testcase")]
+    assert cases == [("example.ExampleTest", "first")], cases
+
+
+def classes():
+    out = root / ".tandoor"
+    files = {p.relative_to(out): p.read_bytes() for p in out.rglob("*.class")}
+    assert any(p.name == "ExampleTest.class" for p in files)
+    return files
 
 
 with TemporaryDirectory() as directory:
@@ -51,7 +96,20 @@ public class ExampleTest {
     @org.junit.Test public void second() throws Exception { record("second"); }
 }
 """)
+    ran = root / "ran.txt"
+    ran.touch()
+    original = source.read_text()
+    prepared = prepare("prepared.tsv")
+    incremental = prepare("incremental.tsv", "--locked", "--offline")
+    assert prepared.read_bytes() == incremental.read_bytes()
+    assert not ran.read_text() and not list((root / ".tandoor").rglob("results.txt"))
+    run_first(incremental, "first")
+
+    # Neither preparation nor a selected Axiom run can stand in for a passing suite.
+    ran.write_text("")
     assert not export("cold.tsv")
+    assert ran.read_text() in ("firstsecond", "secondfirst")
+    assert prepared.read_bytes() == (root / "cold.tsv").read_bytes()
     assert export("cached.tsv")
     cached = root / "cached.tsv"
     assert cached.read_bytes() == (root / "cold.tsv").read_bytes()
@@ -69,24 +127,34 @@ public class ExampleTest {
     for name in ("repaired.tsv", "verified.tsv"):
         assert (root / name).read_bytes() == cached.read_bytes()
 
-    # Ask for just one method and check both the request outcome and actual execution.
-    # Axiom can report the requested ID even when falling back to a whole class.
-    ran = root / "ran.txt"
-    ran.touch()
-    requested = "example.ExampleTest#first"
-    subprocess.run(["axiom", "run", "--manifest", str(cached), "--tests", requested,
-                    "--threads", "1", "--worker-heap", "256m", "--heavy-heap", "256m",
-                    "--strict-reconcile",
-                    "--reconcile-out", "requests.tsv", "--junit-xml", "executed"],
-                   cwd=root, check=True, timeout=60,
-                   env=dict(os.environ, JAVA_TOOL_OPTIONS="-XX:ActiveProcessorCount=2 -Xmx256m"))
-    assert ran.read_text() == "first"
-    outcome, = (root / "requests.tsv").read_text().splitlines()[1:]
-    assert outcome.split("\t")[:2] == [requested, "passed"], outcome
-    cases = [(case.attrib["classname"], case.attrib["name"])
-             for xml in (root / "executed").rglob("*.xml")
-             for case in ET.parse(xml).iter("testcase")]
-    assert cases == [("example.ExampleTest", "first")], cases
+    run_first(cached, "first")
+
+    # An edited method must reach Axiom even with a previous full pass on disk.
+    changed = original.replace('record("first")', 'record("edited")')
+    source.write_text(changed)
+    ran.write_text("")
+    edited = prepare("edited.tsv")
+    assert not ran.read_text()
+    run_first(edited, "edited")
+    incremental_classes = classes()
+
+    # A prior pass for the old bytecode must not carry over to the new input.
+    ran.write_text("")
+    ordinary = subprocess.run(["tandoor", "test", ":core", "--once", "--json"],
+                              cwd=root, text=True, capture_output=True, check=True, timeout=180)
+    report = json.loads(ordinary.stdout)
+    assert report["passed"] == 2 and not report["modules"][0]["same"], report
+    assert ran.read_text() in ("editedsecond", "secondedited")
+
+    source.write_text("invalid Java")
+    prepare("broken.tsv", success=False)
+
+    source.write_text(changed)
+    shutil.rmtree(root / ".tandoor")
+    clean = prepare("clean.tsv")
+    assert clean.read_bytes() == edited.read_bytes()
+    assert classes() == incremental_classes
+    source.write_text(original)
 
     existing = root / "existing.tsv"
     existing.write_text("keep")
