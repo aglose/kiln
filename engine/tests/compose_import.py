@@ -12,6 +12,22 @@ from zipfile import ZipFile
 from kmp import TANDOOR, tandoor, write
 
 
+# Keep this in the fixture settings so Tandoor imports the same order as Gradle.
+CENTRAL_MIRROR = "https://maven-central.storage-download.googleapis.com/maven2/"
+REPOSITORIES = f"maven {{ url = uri('{CENTRAL_MIRROR}') }}; mavenCentral(); google()"
+SETTINGS = f"""pluginManagement {{ repositories {{ {REPOSITORIES}; gradlePluginPortal() }} }}
+dependencyResolutionManagement {{ repositories {{ {REPOSITORIES} }} }}
+rootProject.name = 'resource-fixture'
+include ':shared'
+"""
+
+
+def check_repositories(project):
+    # The XDL formatter can wrap the repository list.
+    expected = f'repositories ["{CENTRAL_MIRROR}", :mavenCentral, :google'
+    assert "".join(expected.split()) in "".join(project.split()), "Imported repository order changed"
+
+
 def resources(archive, prefix=""):
     with ZipFile(archive) as package:
         return {name.removeprefix(prefix): package.read(name) for name in package.namelist()
@@ -71,11 +87,7 @@ def check(root):
         Path.home().glob(".gradle/wrapper/dists/gradle-9.9.4-bin/*/gradle-9.9.4/bin/gradle"), None)
     assert gradle, "Set GRADLE to the Gradle 9.9.4 executable"
     write(root, "gradlew", f'#!/bin/sh\nexec "{gradle}" "$@"\n').chmod(0o755)
-    write(root, "settings.gradle", """pluginManagement { repositories { mavenCentral(); google(); gradlePluginPortal() } }
-dependencyResolutionManagement { repositories { mavenCentral(); google() } }
-rootProject.name = 'resource-fixture'
-include ':shared'
-""")
+    write(root, "settings.gradle", SETTINGS)
     # Hot reload adds a separate plugin and a jvmDev compilation.
     properties = write(root, "gradle.properties", "org.jetbrains.compose.hot.reload.disable=true\n")
     script = write(root, "shared/build.gradle", """plugins {
@@ -112,6 +124,7 @@ fun greeting() = UiRes.string.hello
                              for path in ("values/strings.commonMain.cvr", "files/sample.txt")}, expected
     result = tandoor(root, "import")
     assert not result["gaps"], result
+    check_repositories((root / "tandoor.xdl").read_text())
     xdl = root / "shared/tandoor.xdl"
     original = xdl.read_text()
     settings = [('packageOfResClass "sample.generated.resources"', 'packageOfResClass "other.resources"'),
