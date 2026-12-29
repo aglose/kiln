@@ -77,6 +77,18 @@ def checkout(source, dest, env, services):
 
 
 def classify_message(message):
+    # sign.rs can include a private alias and a nested error in these messages.
+    if any(fragment in message for fragment in (
+        "only RSA keys are supported, and this one cannot be read as one (",
+        "its certificate belongs to another key",
+        "there is no certificate for it",
+        "the protection of the key is not known",
+        "the key is damaged",
+        "the password of the key ",
+        "cannot sign: ",
+        "cannot sign the APK: ",
+    )):
+        return "signing"
     for needle, label in (
         ("unknown option", "cli"),
         ("outside the Android import", "android-scope"),

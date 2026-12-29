@@ -130,6 +130,27 @@ class Readiness(unittest.TestCase):
             self.assertEqual(env["ANDROID_USER_HOME"], str(self.root / "android-home"))
             self.assertTrue(env["PATH"].startswith("/jdk/bin" + os.pathsep))
 
+    def test_signer_errors_use_a_fixed_label_without_exposing_the_alias(self):
+        errors = [
+            "the key privateCompose: only RSA keys are supported, and this one cannot be read as one (private)",
+            "the key private: its certificate belongs to another key",
+            "the key private: there is no certificate for it",
+            "the protection of the key is not known",
+            "the key is damaged",
+            "the password of the key private is wrong",
+            "cannot sign: private",
+            "cannot sign the APK: private",
+        ]
+        report = {"ok": False, "failed": [
+            {"step": ":androidApp bundle", "errors": [{"message": message} for message in errors]},
+        ]}
+        with patch.object(homesafe.subprocess, "run", return_value=CompletedProcess([], 1, json.dumps(report))):
+            with self.assertRaises(homesafe.Blocked) as error:
+                homesafe.tandoor(self.root, {}, "build", "release", ":androidApp", "--bundle", "--once", "--locked")
+        self.assertIn("errors={'signing': 8}", str(error.exception))
+        self.assertNotIn("private", str(error.exception))
+        self.assertEqual(homesafe.classify_message("unsupported RSA key type in a map"), "other")
+
     def test_release_step_labels_use_the_operation_only(self):
         for step, label in (
             (":androidApp shrink", "r8"),
