@@ -552,21 +552,30 @@ fn only_a_matching_external_signing_store_becomes_portable() {
 
     // Preserve literal paths unless the environment, declared key and
     // selected variant agree. A shared prefix alone does not imply ancestry.
-    let unchanged = |model: &Value, value: Option<&str>| {
-        let result = convert_with_store_files(model, &catalog, &|_| value.map(str::to_owned)).unwrap();
+    let unchanged = |model: &Value, lookup: &dyn Fn(&str) -> Option<String>| {
+        let result = convert_with_store_files(model, &catalog, lookup).unwrap();
         let original = convert(model, &catalog).unwrap();
         assert_eq!(result.files, original.files);
         assert_eq!(result.notes, original.notes);
     };
-    unchanged(&data, None);
-    unchanged(&data, Some("/other/team store.jks"));
-    for file in ["keys/release.jks", "/p/keys/release.jks", "/other/../fixture.ks", "/other/./fixture.ks"] {
-        unchanged(&signed(file), Some(file));
+    unchanged(&data, &|_| None);
+    unchanged(&data, &|_| Some("/other/team store.jks".into()));
+    let forbidden = |_: &str| -> Option<String> { panic!("unexpected signing store lookup") };
+    let mut shared = data.clone();
+    shared["modules"][0]["android"]["keys"]["upload"] = json!(external);
+    unchanged(&shared, &forbidden);
+    for root in ["p", "/p/.", "/p/../p", "/p//project"] {
+        let mut other = data.clone();
+        other["root"] = json!(root);
+        unchanged(&other, &forbidden);
+    }
+    for file in ["keys/release.jks", "/p/keys/release.jks", "/other/../fixture.ks", "/other/./fixture.ks", "/other//fixture.ks"] {
+        unchanged(&signed(file), &forbidden);
     }
     for effective in [json!({}), json!({"file":"/other/team store.jks"})] {
         let mut other = data.clone();
         other["modules"][0]["effective"]["signing"] = effective;
-        unchanged(&other, Some(external));
+        unchanged(&other, &forbidden);
     }
     let mut debug = signed(external);
     debug["variant"] = json!("demoDebug");
@@ -577,7 +586,7 @@ fn only_a_matching_external_signing_store_becomes_portable() {
     app["android"]["standardDebugCredentials"] = json!(true);
     app["android"]["buildTypes"][0]["signing"] = json!("debug");
     app["android"]["buildTypes"][1]["signing"] = Value::Null;
-    unchanged(&debug, Some(external));
+    unchanged(&debug, &forbidden);
 }
 
 #[test]
