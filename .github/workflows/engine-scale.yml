@@ -1,17 +1,13 @@
 name: Engine at scale
+# engine-full.yml runs this every night.
 on:
   pull_request:
-    paths: ['engine/**', '.github/workflows/engine-scale.yml']
-  push:
-    branches: [main]
-    paths: ['engine/**', '.github/workflows/engine-scale.yml']
+    paths: ['engine/tests/scale.py', '.github/workflows/engine-scale.yml']
+  workflow_call:
   workflow_dispatch:
-  schedule:
-    - cron: '17 6 * * 4'
 permissions: { contents: read }
-# A newer push cancels a pull request's older run. On main the current run finishes, then only the newest waiting push runs.
 concurrency:
-  group: engine-scale-${{ github.ref }}-${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'clean' || 'regular' }}
+  group: engine-scale-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

@@ -2,7 +2,7 @@ name: Compare Element X
 # Check changes to this fixture on PRs. Other PRs don't need the external nightly SDK.
 on:
   pull_request:
-    paths: ['engine/tests/paparazzi.py', 'engine/crates/xdl/src/paparazzi.rs', 'engine/crates/tandoor/src/paparazzi.rs', 'engine/tests/element_x.py', 'engine/tests/test_element_x.py', 'engine/tests/import_ci.py', '.github/workflows/engine-element.yml']
+    paths: ['engine/tests/paparazzi.py', 'engine/tests/element_x.py', '.github/workflows/engine-element.yml']
   workflow_dispatch:
   schedule:
     - cron: '23 6 * * 2'

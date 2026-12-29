@@ -1,10 +1,9 @@
 name: Android instrumentation
+# engine-full.yml runs this every night.
 on:
   pull_request:
-    paths: ['engine/**', '.github/workflows/engine-device.yml']
-  push:
-    branches: [main]
-    paths: ['engine/**', '.github/workflows/engine-device.yml']
+    paths: ['engine/tests/device.py', 'engine/tests/device_orchestrator.py', 'engine/tests/headless.sh', '.github/workflows/engine-device.yml']
+  workflow_call:
   workflow_dispatch:
     inputs:
       suite:
@@ -57,7 +56,8 @@ jobs:
         env:
           TANDOOR_STORE: ${{ runner.temp }}/tandoor-store
           GRADLE_USER_HOME: ${{ runner.temp }}/empty-gradle
-          SUITE: ${{ inputs.suite || 'all' }}
+          # engine-full.yml has its own suite names, so a call always runs all of them.
+          SUITE: ${{ contains(fromJSON('["core","extended"]'), inputs.suite) && inputs.suite || 'all' }}
         run: |
           bash engine/tests/headless.sh bash -ec '
             python3 -u engine/tests/device.py --suite "$SUITE" "$@"
@@ -66,7 +66,7 @@ jobs:
             fi
           ' device-tests --expect-avd tandoor --expect-api "$API_LEVEL"
       - uses: actions/cache/save@v5
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.api == 36 && steps.store.outputs.cache-hit != 'true'
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && matrix.api == 36 && steps.store.outputs.cache-hit != 'true'
         with:
           path: *device-store
           key: ${{ steps.store.outputs.cache-primary-key }}
