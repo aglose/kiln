@@ -415,9 +415,13 @@ Add `--bundletool "$BUNDLETOOL_JAR"` to the prebuilt `compare` command above.
 Use the bundletool-all 1.18.3 JAR pinned by SHA-256 in `.github/workflows/test.yml`,
 set `JAVA_HOME` and `ANDROID_HOME`, and install Android Build Tools 36.0.0.
 After all static checks pass, the probe builds APKs with one disposable signing
-key for arm64-v8a (API 36) and x86_64 (API 34), both at 480 dpi with English
-selected. It checks base and configuration split inventories, package and
-version code, launchers, APK signatures and selected native library bytes.
+key for arm64-v8a (API 36, English) and x86_64 (API 34, English and Spanish),
+both at 480 dpi. It checks base and configuration split inventories, package
+and version code, launchers, APK signatures and selected native library bytes.
+For each split it compares asset names, compression methods and contents.
+For the ART profile files `assets/dexopt/baseline.prof` and
+`assets/dexopt/baseline.profm`, the split check compares only presence and
+compression because the files depend on each build’s DEX.
 The probe expects a single base module with configuration splits and, for
 native apps, both target ABIs. A failed probe blocks qualification.
 
@@ -433,5 +437,7 @@ python3 -B engine/tests/bundletool_splits.py "$BUNDLETOOL_JAR"
 ```
 
 The fixture builds independent unsigned bundles in temporary storage and
-checks that changing only the x86_64 library marker causes rejection.
+expects seven APK pairs. Each device gets the master, English and ABI splits,
+and x86_64 also gets Spanish. Separate checks reject a changed asset on
+arm64-v8a and a changed native library on x86_64.
 It exercises split comparison directly, outside release signing qualification.

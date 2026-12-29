@@ -79,12 +79,13 @@ class SplitProbeTest(unittest.TestCase):
     def test_device_pairs_and_isolation(self):
         self.assertEqual(self.probe(), {"devices": 2, "apks": 7})
         self.assertEqual(self.run_tool.call_count, 5)
-        for i, (abi, sdk) in enumerate((("arm64-v8a", 36), ("x86_64", 34))):
+        devices = (("arm64-v8a", 36, ["en"]), ("x86_64", 34, ["en", "es"]))
+        for i, (abi, sdk, locales) in enumerate(devices):
             pair = self.calls[2 * i:2 * i + 2]
             self.assertEqual(tuple(item[0] for item in pair), self.bundles)
             for _, spec, _ in pair:
                 self.assertEqual(spec, dict(supportedAbis=[abi], sdkVersion=sdk,
-                                            screenDensity=480, supportedLocales=["en"]))
+                                            screenDensity=480, supportedLocales=locales))
             comparison = splits.compare_archives.call_args_list[i]
             self.assertEqual(comparison.args, tuple(item[2] for item in pair))
             self.assertEqual(comparison.kwargs, dict(abi=abi, expected_package="private.app",
@@ -134,6 +135,15 @@ class SplitProbeTest(unittest.TestCase):
                 self.assertEqual(logs.getvalue(), "")
                 self.assertFalse(self.run_tool.call_args.kwargs["cwd"].exists())
                 splits.compare_archives.assert_not_called()
+
+    def test_asset_mismatch_stops_on_arm64(self):
+        splits.compare_archives.side_effect = Blocked("split assets differ")
+        with self.assertRaisesRegex(Blocked, "^split assets differ$"):
+            self.probe()
+        splits.compare_archives.assert_called_once()
+        self.assertEqual(splits.compare_archives.call_args.kwargs["abi"], "arm64-v8a")
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.key.parent.exists())
 
     def test_no_partial_result_on_second_device(self):
         splits.compare_archives.side_effect = [3, 0]

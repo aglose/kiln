@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import warnings
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from homesafe import Blocked
 from homesafe_split_compare import _launcher, compare_archives
@@ -52,7 +52,7 @@ def zipped(entries):
 
 
 def device(configs=("en", "arm64_v8a"), *, master=True, lib=LIB, payload=b"elf",
-           missing=None, extra=(), inner=(), toc=None):
+           missing=None, extra=(), inner=(), toc=None, split_entries=None):
     apk_set = pb(1, pb(1, "base"))
     files = []
     for suffix in (("master",) if master else ()) + configs:
@@ -60,7 +60,7 @@ def device(configs=("en", "arm64_v8a"), *, master=True, lib=LIB, payload=b"elf",
         metadata = _pb_varint(2, 1) if suffix == "master" else pb(1, "config." + suffix)
         apk_set += pb(2, pb(2, path) + pb(3, metadata))
         if suffix != missing:
-            entries = [("AndroidManifest.xml", suffix.encode()), *inner]
+            entries = [("AndroidManifest.xml", suffix.encode()), *inner, *(split_entries or {}).get(suffix, ())]
             if suffix == "arm64_v8a":
                 entries.append((lib, payload))
             files.append((path, zipped(entries)))
@@ -133,6 +133,47 @@ class SplitComparison(unittest.TestCase):
         for invalid in (device(()), device(("en",), inner=[(LIB, b"elf")])):
             with self.assertRaises(Blocked):
                 self.compare(invalid, invalid, None)
+
+    def assert_asset_mismatch(self, reference, candidate):
+        with self.assertRaises(Blocked) as error:
+            self.compare(device(split_entries=reference), device(split_entries=candidate))
+        # Neither a private asset path nor the bytes or their hashes may escape.
+        self.assertEqual(str(error.exception), "split assets differ")
+        self.assertFalse(list(Path(self.env["TMPDIR"]).iterdir()))
+
+    def test_assets_match_per_split_by_path_bytes_and_compression(self):
+        name = "assets/composeResources/private.package/values/strings.commonMain.cvr"
+        data = b"private finding"
+        reference = {"master": [(name, data)]}
+        compressed = ZipInfo(name)
+        compressed.compress_type = ZIP_DEFLATED
+        for candidate in ({}, {"master": [(name, b"private changed")]},
+                          {"master": [(name + ".old", data)]},
+                          {"master": [(name, data), ("assets/private.txt", b"private")]},
+                          {"master": [(compressed, data)]}, {"en": [(name, data)]},
+                          {"master": [(name, data)], "arm64_v8a": [(name, data)]}):
+            self.assert_asset_mismatch(reference, candidate)
+        # Compare the tail too, even with the same length and a shared first chunk.
+        prefix = b"x" * (1024 * 1024)
+        self.assert_asset_mismatch({"en": [(compressed, prefix + b"a")]},
+                                   {"en": [(compressed, prefix + b"b")]})
+        entries = [(compressed, data), ("assets/private.txt", b"private")]
+        self.assertEqual(self.compare(device(split_entries={"master": entries}),
+                                      device(split_entries={"master": entries[::-1]})), 3)
+
+    def test_only_exact_dexopt_profile_contents_are_allowed_to_differ(self):
+        for path in ("assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm"):
+            reference = {"master": [(path, b"reference")]}
+            candidate = {"master": [(path, b"different DEX identifiers")]}
+            self.assertEqual(self.compare(device(split_entries=reference), device(split_entries=candidate)), 3)
+            compressed = ZipInfo(path)
+            compressed.compress_type = ZIP_DEFLATED
+            self.assert_asset_mismatch(reference, {})
+            self.assert_asset_mismatch({}, candidate)
+            self.assert_asset_mismatch(reference, {"en": candidate["master"]})
+            self.assert_asset_mismatch(reference, {"master": [(compressed, b"reference")]})
+            for other in (path + ".bak", path.replace("dexopt", "private"), path.replace("baseline", "other")):
+                self.assert_asset_mismatch({"master": [(other, b"private")]}, {"master": [(other, b"changed")]})
 
     def test_alias_without_badging_and_disabled_alternative(self):
         disabled = ALIAS.replace(b"Icon", b"Other").replace(
