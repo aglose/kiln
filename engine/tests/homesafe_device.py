@@ -154,6 +154,7 @@ def sanitized_env(work=None):
     env["TANDOOR_STRICT_IMPORT"] = "1"
     env["TANDOOR_CACHE"] = "off"
     if work is not None:
+        homesafe.isolate_build_home(env, work)
         android_home = work / "android-home"
         android_home.mkdir(parents=True, exist_ok=True)
         env.update(

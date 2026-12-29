@@ -124,8 +124,17 @@ class DeviceQualificationTests(unittest.TestCase):
             "TANDOOR_REMOTE_CACHE_URL": "https://private.invalid",
             "TANDOOR_CMDLINE_TOOLS": "24.0",
             "JAVA_HOME": "/jdk",
+            "JAVA_TOOL_OPTIONS": "-Duser.home=/private",
+            "_JAVA_OPTIONS": "-Duser.home=/private",
+            "JDK_JAVA_OPTIONS": "-Duser.home=/private",
         }):
-            env = hd.sanitized_env(self.root / "work")
+            work = self.root / "device work"
+            env = hd.sanitized_env(work)
+            self.assertEqual(env["HOME"], str(work / "home"))
+            self.assertEqual(shlex.split(env["JAVA_TOOL_OPTIONS"]), [f"-Duser.home={env['HOME']}"])
+            self.assertNotIn("_JAVA_OPTIONS", env)
+            self.assertNotIn("JDK_JAVA_OPTIONS", env)
+            self.assertNotIn("JAVA_TOOL_OPTIONS", hd.sanitized_env(None))
             self.assertNotIn("APKSIM_WINDOW", env)
             self.assertNotIn("APKSIM_FLOAT_ON_TOP", env)
             self.assertNotIn("DISPLAY", env)

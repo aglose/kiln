@@ -233,6 +233,22 @@ that file into the disposable checkout before making the Gradle reference
 copy. The caller owns the original file and should remove it in an
 `if: always()` step. A run without the file cannot qualify Firebase behavior.
 
+A clean HomeSafe clone normally omits `androidApp/google-services.json`,
+so HomeSafe leaves the plugin off. With the file present, strict import
+supports the standard enabled Google Services 4.6.0 task for `debug` or
+`release`. The module-root file must be the only input for that variant.
+Resource generation selects the first client matching the effective
+application ID, including the `.debug` suffix for HomeSafe debug builds.
+Strict import rejects disabled or guarded tasks, including HomeSafe's
+missing-client workaround. Debug also requires no App Check configuration
+or explicit configuration path.
+
+With `TANDOOR_STRICT_IMPORT=1`, rerun `tandoor import` for existing imports
+that included the file and whenever you add or remove it. The lock tracks
+file presence. The [synthetic fixture](tests/google_services.py) compares
+generated resources with Gradle for both variants. Credential-free checks
+cannot verify production client settings, push delivery or release signing.
+
 The default `debug` check also runs Gradle's Android host tests and JVM
 server tests and forces a fresh Tandoor test run. Each test must match by
 module, class, method and multiplicity. Failed or skipped cases, missing
