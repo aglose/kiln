@@ -2061,6 +2061,7 @@ def describe = { p ->
     def vs = attempt { app ? a.applicationVariants : a.libraryVariants }
     m.android = [namespace: a.namespace, compileSdk: attempt { a.compileSdk }, compileSdkMinor: attempt { a.compileSdkMinor }, minSdk: a.defaultConfig.minSdk, targetSdk: attempt { a.defaultConfig.targetSdk } ?: attempt { a.targetSdk }, applicationId: attempt { a.defaultConfig.applicationId }, versionCode: attempt { a.defaultConfig.versionCode }, versionName: attempt { a.defaultConfig.versionName },
       targetProjectPath: testMod ? attempt { a.targetProjectPath } : null,
+      androidResources: lib ? attempt { a.androidResources.enable } : null,
       buildTools: attempt { a.buildToolsVersion }, resourcePrefix: attempt { a.resourcePrefix }, desugar: a.compileOptions.coreLibraryDesugaringEnabled,
       features: [compose: attempt { a.buildFeatures.compose }, buildConfig: attempt { a.buildFeatures.buildConfig }, resValues: attempt { a.buildFeatures.resValues }, viewBinding: attempt { a.buildFeatures.viewBinding }, dataBinding: attempt { a.buildFeatures.dataBinding }, aidl: attempt { a.buildFeatures.aidl }, renderScript: attempt { a.buildFeatures.renderScript }, prefab: attempt { a.buildFeatures.prefab }, prefabPublishing: attempt { a.buildFeatures.prefabPublishing }, mlModelBinding: attempt { a.buildFeatures.mlModelBinding }],
       prefabPackage: attempt { lib && a.buildFeatures.prefabPublishing ? [name: p.name, version: p.version.toString(), modules: a.prefab.collect { x -> [name: x.name, headers: x.headers == null ? null : p.file(x.headers).path, libraryName: x.libraryName, headerOnly: x.headerOnly] }] : null },
@@ -2673,7 +2674,9 @@ if (gradle.parent == null) {
       result
     }
     def rootConventions = attempt { elementConventions(root) }
+    def noSymbols = mods.findAll { it.kind == "androidLibrary" && it.android?.androidResources == false }*.path as Set
     mods.each { m ->
+      if (m.paparazzi) m.paparazzi.withoutSymbols = m.paparazzi.resources.findAll { noSymbols.contains(it) }
       def proj = projectsByPath[m.path]
       def conventions = attempt { elementConventions(proj) }
       if (conventions) m.elementConventions = conventions

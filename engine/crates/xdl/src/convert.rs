@@ -1060,6 +1060,7 @@ impl Names<'_> {
         if a["compileSdkMinor"].as_i64().unwrap_or(0) != 0 { one("compileSdkMinor", number(a, "compileSdkMinor")); }
         one("minSdk", number(a, "minSdk"));
         one("targetSdk", number(a, "targetSdk"));
+        if kind == "androidLibrary" && a["androidResources"] == false { one("androidResources", Some("false".into())); }
         // A feature has the same words for these, and no prefix.
         let prefix = text(a, "resourcePrefix").filter(|_| kind != "dynamicFeature");
         one("resourcePrefix", prefix.map(|p| if p == crate::project::prefix_from(if path == ":" { self.project_name } else { &path }) { ":fromModulePath".into() } else { quote(&p) }));

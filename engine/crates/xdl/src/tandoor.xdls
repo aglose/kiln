@@ -826,6 +826,8 @@ type Delivery = String where it in ["install-time", "fast-follow", "on-demand"]
 /// Code and resources that apps and other libraries use.
 root AndroidLibrary with Android & Module {
   androidLibrary {
+    /// Generate Android resources and an R class. Assets remain separate.
+    androidResources: Bool = true
     /// What the names of its resources must start with. `:fromModulePath` makes `core_data_` for `core/data`.
     resourcePrefix: ResourcePrefix?
     /// What R8 must keep when an app uses this library: files in this module's folder.

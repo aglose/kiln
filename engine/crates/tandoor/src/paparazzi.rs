@@ -32,10 +32,10 @@ pub fn host() -> &'static str {
 /// layoutlib as this computer needs it: its native part, and the resources of Android.
 pub fn layoutlib() -> [String; 2] { [format!("{}:{}", known::LAYOUTLIB_RUNTIME, host()), known::LAYOUTLIB_RESOURCES.0.into()] }
 
-/// The modules and libraries of a list that have an R class.
-pub fn packages<'a>(p: &Project, lock: &'a Lock, list: &'a [String]) -> Vec<&'a str> {
+/// Android dependencies in Paparazzi order, including modules without an R class.
+pub fn inputs<'a>(p: &Project, lock: &Lock, list: &'a [String]) -> Vec<&'a str> {
     list.iter().filter(|n| match p.module(n) {
-        Some(m) => m.android.as_ref().is_some_and(|a| a.android_resources),
+        Some(m) => m.android.is_some(),
         None => lock.libraries.get(*n).is_some_and(|l| l.iter().any(|e| e.file.ends_with(".aar"))),
     }).map(String::as_str).collect()
 }
@@ -97,11 +97,14 @@ impl Engine {
         // Android's plugin merges the folders of a module, and the strongest file wins.
         let mut layers = vec![];
         let store = |d: &Path| s(d.strip_prefix(&self.store.dir).unwrap_or(d));
-        for n in packages(&self.p, &self.lock, self.libs("paparazzi", m)) {
+        for n in inputs(&self.p, &self.lock, self.libs("paparazzi", m)) {
             if n.starts_with(':') {
                 let x = self.module(n)?;
-                c.resource_package_names.push(self.a(x)?.namespace.clone());
-                for d in self.folders(x, "res").into_iter().chain(self.generated_res(x)?).rev() { folder(&d, &mut k)?; c.module_resource_dirs.push(near(&d)); }
+                let android = self.a(x)?;
+                if android.android_resources {
+                    c.resource_package_names.push(android.namespace.clone());
+                    for d in self.folders(x, "res").into_iter().chain(self.generated_res(x)?).rev() { folder(&d, &mut k)?; c.module_resource_dirs.push(near(&d)); }
+                }
                 let dirs = self.module_assets(x)?;
                 if dirs.iter().any(|d| !crate::files::list(d, &|_| true).is_empty()) { layers.push((n, dirs)); }
             } else {

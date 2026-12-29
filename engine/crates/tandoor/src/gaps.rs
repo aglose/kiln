@@ -34,8 +34,8 @@ fn separate_tool(class: &str) -> Option<(&'static str, &'static str)> {
         "com.google.firebase.appdistribution.gradle.AppDistributionPlugin" =>
             ("52e91e9d87cef96d9b75f6c440b1122a3ce0fe10a72c9bc61c0f5784c54cb8d8",
              "Firebase App Distribution 5.3.1 runs separately. Keep Gradle for distribution."),
-        "kotlinx.kover.gradle.plugin.KoverGradlePlugin" =>
-            ("617753b30fab53058713a9cda39a021ac523abcb0daee9ca0980c74926d069f4",
+        tandoor_xdl::paparazzi::KOVER_PLUGIN =>
+            (tandoor_xdl::paparazzi::KOVER_JAR,
              "Kover 0.9.11 instrumentation was disabled at import. Keep Gradle for coverage."),
         "com.skydoves.compose.stability.gradle.StabilityAnalyzerGradlePlugin" =>
             ("93b9df0e8500eb929d725869fff9be993e34e4eed8bd8a2fee64dce6408b029c",
@@ -1013,7 +1013,13 @@ fn paparazzi(x: &Value, m: &Module, p: &Project, lock: &Lock, out: &mut Vec<Stri
     let v = x["variant"].as_str().unwrap_or("");
     if let Some(why) = crate::paparazzi::unsupported(p, lock, m, v) { out.push(why); }
     let list = lock.list(&crate::lock::key("paparazzi", &m.path, v));
-    let ours: Vec<&str> = crate::paparazzi::packages(p, lock, list).into_iter().map(|n| n.split('#').next().unwrap()).collect();
+    let inputs = crate::paparazzi::inputs(p, lock, list);
+    let modules: Vec<_> = inputs.iter().copied().filter(|n| n.starts_with(':')).collect();
+    if modules != tandoor_xdl::paparazzi::resource_modules(x) {
+        out.push("Paparazzi resource or asset modules differ from Gradle or are in another order".into());
+    }
+    let ours: Vec<_> = inputs.into_iter().filter(|n| p.module(n).is_none_or(|m| m.android.as_ref().is_some_and(|a| a.android_resources)))
+        .map(|n| n.split('#').next().unwrap()).collect();
     let gradle = tandoor_xdl::paparazzi::packages(x);
     if ours != gradle {
         let i = ours.iter().zip(&gradle).take_while(|(a, b)| a == b).count();

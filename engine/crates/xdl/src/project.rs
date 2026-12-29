@@ -2740,7 +2740,7 @@ impl<'e, 'a> Build<'e, 'a> {
             self.error(self.get(r, "compileSdkMinor").unwrap().at, "compileSdkMinor must be nonnegative", "");
         }
         let mut a = Android {
-            android_resources: &*self.e.s.scopes[r.0.scope].name != "KmpAndroid" || self.flag(r, "androidResources"),
+            android_resources: !matches!(&*self.e.s.scopes[r.0.scope].name, "KmpAndroid" | "AndroidLibrary") || self.flag(r, "androidResources"),
             compile_sdk_minor: minor.filter(|n| *n > 0),
             namespace: self.text(r, "namespace").unwrap_or_default(),
             compile_sdk: self.int(r, "compileSdk").unwrap_or_default(),

@@ -23,6 +23,9 @@ pub const ELEMENT_JAR: &str = "e1fac7689d2e006630740f0c12c5d5d6cfc1ab99a815e042c
 const ELEMENT_COMMON: &str = "Io_element_androidCommonPlugin";
 /// Deletes old Paparazzi reports before the tests. Tandoor always starts with none.
 const ELEMENT_ACTION: &str = "extension.CommonConventionsKt$configureScreenshots$1$2$1";
+pub const KOVER_PLUGIN: &str = "kotlinx.kover.gradle.plugin.KoverGradlePlugin";
+pub const KOVER_JAR: &str = "617753b30fab53058713a9cda39a021ac523abcb0daee9ca0980c74926d069f4";
+const KOVER_CLEANUP: &str = "kotlinx.kover.gradle.plugin.appliers.instrumentation.JvmTestTaskConfiguratorKt$instrument$1$1";
 
 fn strings(v: &Value) -> Option<Vec<&str>> { v.as_array()?.iter().map(Value::as_str).collect() }
 
@@ -57,6 +60,14 @@ pub fn importable(m: &Value) -> Result<(), String> {
 
     let t = &e["test"];
     let mut actions = t["actions"].as_array().ok_or("the actions of the unit tests are unknown")?.clone();
+    // Kover 0.9.11 keeps this doFirst even with instrumentation disabled.
+    // It only deletes its previous binary coverage report. The model records
+    // inactiveTools only after checking disabledForAll and the task graph.
+    if actions.first() == Some(&serde_json::json!([KOVER_CLEANUP, KOVER_JAR]))
+        && m["inactiveTools"][KOVER_PLUGIN] == KOVER_JAR
+        && m["plugins"].as_array().is_some_and(|l| l.iter().any(|p| p == KOVER_PLUGIN)) {
+        actions.remove(0);
+    }
     if m["elementConventions"][ELEMENT_COMMON] == ELEMENT_JAR {
         if let Some(i) = actions.iter().take(2).position(|a| a[1] == ELEMENT_JAR && a[0] == ELEMENT_ACTION) { actions.remove(i); }
     }
@@ -76,11 +87,20 @@ pub fn importable(m: &Value) -> Result<(), String> {
     if strings(&e["layoutlib"]) != Some(vec![LAYOUTLIB_RUNTIME, LAYOUTLIB_RESOURCES.0]) { return Err("it uses another layoutlib".into()); }
     if e["snapshots"] != "src/test/snapshots" { return Err("its snapshots are not in src/test/snapshots".into()); }
     let Some([packages, resources, assets]) = lists(m) else { return Err("the order of its resources is unknown".into()) };
-    // Each library may lack resources or assets, but no module does, and nothing may come in another order.
+    // AGP publishes resource and asset directories even for Android modules
+    // with no R class. The lock check verifies all of those modules in order.
+    if modules(&resources) != modules(&assets) { return Err("its resource and asset modules differ".into()); }
+    let disabled = match e.get("withoutSymbols") {
+        None => vec![],
+        Some(v) => strings(v).ok_or("its modules without an R class are unknown")?,
+    };
+    if disabled.iter().any(|n| !n.starts_with(':') || !resources.contains(n)) {
+        return Err("its modules without an R class differ from its resource modules".into());
+    }
     for l in [resources, assets] {
-        let modules = |l: &[&'_ str]| l.iter().filter(|n| n.starts_with(':')).map(|n| n.to_string()).collect::<Vec<_>>();
+        let with_symbols: Vec<_> = l.into_iter().filter(|n| !disabled.contains(n)).collect();
         let mut rest = packages.iter();
-        if modules(&l) != modules(&packages) || !l.iter().all(|n| rest.any(|p| p == n)) { return Err("its resources have another order than their packages".into()); }
+        if modules(&with_symbols) != modules(&packages) || !with_symbols.iter().all(|n| rest.any(|p| p == n)) { return Err("its resources have another order than their packages".into()); }
     }
     Ok(())
 }
@@ -91,6 +111,8 @@ fn lists(m: &Value) -> Option<[Vec<&str>; 3]> {
     Some([strings(&e["packages"])?, strings(&e["resources"])?, strings(&e["assets"])?])
 }
 pub fn packages(m: &Value) -> Vec<&str> { lists(m).map(|[p, ..]| p).unwrap_or_default() }
+fn modules<'a>(list: &[&'a str]) -> Vec<&'a str> { list.iter().copied().filter(|n| n.starts_with(':')).collect() }
+pub fn resource_modules(m: &Value) -> Vec<&str> { lists(m).map(|[_, r, _]| modules(&r)).unwrap_or_default() }
 
 /// A model of a module as Gradle gives it with the untouched plugin, for tests.
 #[doc(hidden)]
@@ -163,6 +185,48 @@ mod tests {
         assert!(importable(&m).is_err());
         m["paparazzi"]["prepare"]["targetSdk"] = json!("35");
         importable(&m).unwrap();
+    }
+
+    #[test]
+    fn an_asset_module_needs_explicit_evidence_to_omit_its_r_class() {
+        let mut m = sample();
+        for field in ["resources", "assets"] {
+            m["paparazzi"][field].as_array_mut().unwrap().insert(1, json!(":icons"));
+        }
+        assert!(importable(&m).is_err());
+        m["paparazzi"]["withoutSymbols"] = json!([":icons"]);
+        importable(&m).unwrap();
+        assert_eq!(resource_modules(&m), [":theme", ":icons", ":base"]);
+        assert!(!packages(&m).contains(&":icons"));
+        m["paparazzi"]["assets"].as_array_mut().unwrap().swap(0, 1);
+        assert!(importable(&m).is_err());
+    }
+
+    #[test]
+    fn element_with_disabled_kover_only_accepts_the_reviewed_cleanup() {
+        let mut m = sample();
+        m["plugins"] = json!([PLUGIN, ELEMENT_COMMON, KOVER_PLUGIN]);
+        m["elementConventions"] = json!({(ELEMENT_COMMON): ELEMENT_JAR});
+        m["inactiveTools"] = json!({(KOVER_PLUGIN): KOVER_JAR});
+        let actions = m["paparazzi"]["test"]["actions"].as_array_mut().unwrap();
+        actions.insert(1, json!([ELEMENT_ACTION, ELEMENT_JAR]));
+        actions.insert(0, json!([KOVER_CLEANUP, KOVER_JAR]));
+        importable(&m).unwrap();
+        for at in ["/plugins/2", "/inactiveTools/kotlinx.kover.gradle.plugin.KoverGradlePlugin",
+                   "/paparazzi/test/actions/0/0", "/paparazzi/test/actions/0/1", "/elementConventions"] {
+            for value in [Value::Null, json!("other")] {
+                let mut n = m.clone();
+                set(&mut n, at, value);
+                assert!(importable(&n).is_err(), "{at}");
+            }
+        }
+        for i in 1..5 {
+            let mut n = m.clone();
+            n["paparazzi"]["test"]["actions"].as_array_mut().unwrap().swap(0, i);
+            assert!(importable(&n).is_err());
+        }
+        m["paparazzi"]["test"]["actions"].as_array_mut().unwrap().insert(0, json!([KOVER_CLEANUP, KOVER_JAR]));
+        assert!(importable(&m).is_err());
     }
 
     #[test]

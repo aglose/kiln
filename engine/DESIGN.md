@@ -391,6 +391,10 @@ For AboutLibraries 15.3.0, `tandoor import` can write `aboutLibrariesResource "r
 
 A library may also use Paparazzi. Import accepts the verified index task as a dependency of `preparePaparazziDebugResources`, and [the combined fixture](tests/combined_import.py) checks that its tests see the same index as with Gradle. Any other added dependency still blocks the import.
 
+An Android library with `androidResources false` can supply assets without generating an R class. Import checks the order of all Android modules in Paparazzi's resource and asset lists, then checks the package list separately against the modules with resource generation enabled. The combined fixture changes a generated asset in such a library and compares the rendered result with a clean build.
+
+Kover 0.9.11 still deletes its previous coverage report before unit tests when instrumentation is disabled. Paparazzi import accepts that leading cleanup action only with the reviewed class and JAR and evidence that the plugin is inactive. Keep Gradle for coverage.
+
 Unless `offlineMode` is on, the plugin downloads SPDX license texts from the network, and it ignores a failed download. Tandoor pins the texts that import received and refuses an index with a missing one. A later Gradle build can receive a text that has changed since. Import also refuses an index if a POM or parent POM is missing. `includeMetaData`, `fetchRemoteLicense`, `fetchRemoteFunding`, a custom output outside `res/raw`, and an index that `StrictMode.FAIL` rejects remain gaps.
 
 ### ABI split versions

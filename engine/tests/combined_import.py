@@ -64,7 +64,8 @@ def project(root, gradle):
         "android.compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }\n")))
     for module in ("app", "gen"):
         write(f"{module}/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
-    write("gen/build.gradle", imperative("gen", "items"))
+    # As in Element X, an Android library can contribute assets without an R class.
+    write("gen/build.gradle", imperative("gen", "items") + "\nandroid.androidResources.enable = false\n")
     for name in ("one.json", "two.json"):
         write(f"inputs/{name}", name)
     write("gen/local.properties", f"items={root}/inputs/two.json,{root}/inputs/one.json\n")
@@ -87,6 +88,7 @@ def check(root, gradle):
     original = build.read_text()
     subprocess.run([gradle, "-q", "--max-workers=2", ":ui:testDebugUnitTest", ":app:assembleDebug"], cwd=root, check=True, stdout=subprocess.DEVNULL)
     config = json.loads((root / "ui/build/intermediates/paparazzi/debug/resources.json").read_text())
+    assert "org.example.gen" not in config["resourcePackageNames"]
     assert config["projectResourceDirs"][-1] == "build/generated/aboutLibraries/debug/res", config
     home = Path(os.environ.get("GRADLE_USER_HOME", Path.home() / ".gradle"))
     lines = paparazzi.said(paparazzi.printed(root / "ui/build/test-results/testDebugUnitTest"))[0]
@@ -100,6 +102,9 @@ def check(root, gradle):
     assert report["gaps"] == report["order"] == [], report
     model = {m["path"]: m for m in json.loads((root / ".tandoor/gradle.json").read_text())["modules"]}
     assert model[":ui"]["aboutLibraries"] and model[":ui"]["paparazzi"] and model[":gen"]["generatedAssets"][0]["fromProperty"] == "items"
+    assert model[":gen"]["android"]["androidResources"] is False
+    assert model[":ui"]["paparazzi"]["withoutSymbols"] == [":gen"]
+    assert ":gen" in model[":ui"]["paparazzi"]["assets"] and ":gen" not in model[":ui"]["paparazzi"]["packages"]
 
     def run(out):
         env = {"TANDOOR_OUT": str(out)}
@@ -111,6 +116,7 @@ def check(root, gradle):
         at = out / "debug/ui@test"
         ours = json.loads((at / "paparazzi/resources.json").read_text())
         assert ours["resourcePackageNames"] == config["resourcePackageNames"], ours
+        assert not (out / "debug/gen/R.jar").exists()
         assert (root / "ui" / ours["projectResourceDirs"][-1] / "raw/aboutlibraries.json").read_bytes() == index, ours
         store = Path(os.environ.get("TANDOOR_STORE", Path.home() / ".cache/tandoor"))
         assert [paparazzi.tree_hashes(store / d) for d in ours["aarExplodedDirs"]] == aars
