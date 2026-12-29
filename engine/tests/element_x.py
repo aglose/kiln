@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+from xml.etree import ElementTree
 from zipfile import ZipFile
 
 from import_ci import tandoor
@@ -16,9 +17,19 @@ REVISION = "608f229d28723c9d22af28c4be198c80e0c5e534"
 VARIANT = "fdroidDebug"
 
 
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def compare(root, report):
     if report.get("variant") != VARIANT or report.get("gaps") != [] or (root / ".tandoor/import-pending").exists():
         raise AssertionError("Expected a resolved, gap-free Element X import")
+    if report.get("order") != []:
+        raise AssertionError(f"Expected Gradle classpath order in every module, got {report.get('order')}")
     model = json.loads((root / ".tandoor/gradle.json").read_text())
     modules = model["modules"]
     expected = {"androidApplication": 1, "androidLibrary": 264, "jvmLibrary": 5, "none": 92}
@@ -99,11 +110,7 @@ def compare(root, report):
     sdk = "org.matrix.rustcomponents:sdk-android:26.12.20-nightly"
     checksum = "eaa33833f9f14b57da01ecd3a9d3041b13020bc9596755bd290f7142ea7ff27b"
     archive, = next(entry["files"] for entry in app["runtime"] if entry.get("lib") == sdk)
-    digest = hashlib.sha256()
-    with open(archive, "rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    if digest.hexdigest() != checksum or f"library {sdk} {Path(archive).name} {checksum} " not in lock:
+    if file_sha256(archive) != checksum or f"library {sdk} {Path(archive).name} {checksum} " not in lock:
         raise AssertionError("Matrix SDK artifact changed or is missing from the lock")
 
     for field, section, count in [
@@ -118,8 +125,7 @@ def compare(root, report):
             tandoor.remove(":app")  # Gradle supplies the tested app separately.
         if len(gradle) != count or Counter(gradle) != Counter(tandoor):
             raise AssertionError(f"{field} changed: expected {count}, Gradle {len(gradle)}, Tandoor {len(tandoor)}")
-        # The unit test runtime order already differs at this revision.
-        if field != "testRuntime" and tandoor != gradle:
+        if tandoor != gradle:
             raise AssertionError(f"{field} order differs from Gradle")
     print("270 modules, 465 ordered runtime entries, 6 reviewed conventions, 2 Paparazzi libraries imported")
 
@@ -162,8 +168,61 @@ def reference_apks(root):
         raise ValueError(f"Missing splits {sorted(expected)} or unexpected app IDs {sorted(packages)}")
 
 
+def verify_paparazzi_order(module, modules, lock, aars, config):
+    """Reconstruct the three ordered inputs from the locked Android dependencies."""
+    section = f"[paparazzi {module['path']} debug]\n"
+    order = lock.split(section)[1].split("\n[")[0].strip().splitlines()
+    archives = {coord: (filename, digest) for coord, filename, digest in
+                re.findall(r"^library (\S+) (\S+\.aar) (\S+) ", lock, re.MULTILINE)}
+    spec = module["paparazzi"]
+    packages = [module["android"]["namespace"]]
+    expected = {"packages": [], "resources": [], "assets": []}
+    projects = []
+    external = {"resources": [], "assets": []}
+    for coord in order:
+        if coord.startswith(":"):
+            dep = modules[coord]
+            if dep["kind"] == "jvmLibrary":
+                continue
+            if coord not in spec["withoutSymbols"]:
+                expected["packages"].append(coord)
+                packages.append(dep["android"]["namespace"])
+            projects.append(os.path.relpath(dep["dir"], module["dir"]))
+            expected["resources"].append(coord)
+            expected["assets"].append(coord)
+        elif coord in archives:
+            filename, digest = archives[coord]
+            aar = Path(aars[coord])
+            if aar.name != filename or file_sha256(aar) != digest:
+                raise AssertionError(f"Gradle AAR differs from lock for {coord}")
+            with ZipFile(aar) as archive:
+                expected["packages"].append(coord)
+                packages.append(ElementTree.fromstring(archive.read("AndroidManifest.xml")).attrib["package"])
+                for key, directory in [("resources", "res"), ("assets", "assets")]:
+                    if any(name.startswith(directory + "/") for name in archive.namelist()):
+                        expected[key].append(coord)
+                        external[key].append(f"{aar.stem}/{directory}")
+
+    for key, entries in expected.items():
+        assert entries == spec[key], (module["path"], "lock", key)
+    assert packages == config["resourcePackageNames"], (module["path"], "resourcePackageNames")
+    assert config["projectResourceDirs"] == ["src/main/res", "src/debug/res"]
+    assert config["projectAssetDirs"][:2] == ["src/main/assets", "src/debug/assets"]
+    # AGP can use a different producer for a module with no resources.
+    for field, prefix, start in [("moduleResourceDirs", "packaged_res", 0), ("projectAssetDirs", "assets", 2)]:
+        dirs = [d.split(f"/build/intermediates/{prefix}/debug/")[0] for d in config[field][start:]]
+        assert dirs == projects, (module["path"], field)
+    # Compare the exploded archive name and directory, independent of the cache root and transform hash.
+    for field, key in [("aarExplodedDirs", "resources"), ("aarAssetDirs", "assets")]:
+        dirs = ["/".join(Path(d).parts[-2:]) for d in config[field]]
+        assert dirs == external[key], (module["path"], field)
+
+
 def verify_test_resources(root):
-    # Gradle transform directory hashes and iteration order are machine-specific.
+    model = json.loads((root / ".tandoor/gradle.json").read_text())
+    by_path = {m["path"]: m for m in model["modules"]}
+    lock = (root / "tandoor.lock").read_text()
+    aars = json.loads((root / ".tandoor/audit-aars.json").read_text())
     for module, package, counts in [
         ("libraries/compound", "io.element.android.compound", (58, 2, 0, 34, 2, 0)),
         ("tests/uitests", "ui", (292, 2, 189, 93, 191, 5)),
@@ -174,7 +233,8 @@ def verify_test_resources(root):
         assert config["mainPackage"] == config["resourcePackageNames"][0] == package
         assert str(config["targetSdkVersion"]) == "37"
         assert tuple(len(config[key]) for key in fields) == counts, module
-        print(f"{module}: verified Paparazzi resource inputs for {package}")
+        verify_paparazzi_order(by_path[":" + module.replace("/", ":")], by_path, lock, aars, config)
+        print(f"{module}: verified ordered Paparazzi resource inputs for {package}")
 
 
 def verify_tasks(root, build_apks=False):
@@ -191,13 +251,23 @@ gradle.projectsEvaluated {
 gradle.taskGraph.whenReady {
     if (gradle.parent != null) return
     def root = gradle.rootProject
+    def archives = [:]
     [":libraries:compound", ":tests:uitests"].each { path ->
         def p = root.project(path)
         def test = p.tasks.getByName("testDebugUnitTest")
         assert "**/screenshot/**" in test.excludes
         assert "preparePaparazziDebugResources" in test.taskDependencies.getDependencies(test)*.name
         assert p.tasks.names.containsAll(["removeOldSnapshots", "pruneObsoleteSnapshots"])
+        def external = p.configurations.debugRuntimeClasspath.incoming.artifactView {
+            componentFilter { it instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier }
+        }
+        external.artifacts.artifacts.each { artifact ->
+            if (artifact.file.name.endsWith(".aar")) {
+                archives[artifact.id.componentIdentifier.displayName] = artifact.file.absolutePath
+            }
+        }
     }
+    root.file(".tandoor/audit-aars.json").text = groovy.json.JsonOutput.toJson(archives)
     assert root.tasks.names.contains("koverVerifyAll")
     root.allprojects.each { p ->
         if (p.plugins.hasPlugin("io.element.android-common")) assert p.tasks.names.contains("detektFull")

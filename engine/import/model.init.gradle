@@ -128,8 +128,11 @@ def classpath = { p, name, kind = "android-classes-jar" ->
   files.findAll { !(it.key[0] instanceof ModuleComponentIdentifier) }.each { order << [lib: it.key[0].displayName, files: it.value, local: true] }
   // The graph above is in the order it was walked. The compilers and the manifest merger get Gradle's order: whoever uses something before what it uses.
   def rank = [:]; def type = org.gradle.api.attributes.Attribute.of("artifactType", String)
-  (p.extensions.findByName("android") != null && kind != "jar" ? [kind, "jar"] : ["jar"]).each { t ->
-    attempt { c.incoming.artifactView { it.lenient = true; it.attributes.attribute(type, t) }.artifacts.artifacts.each { a ->
+  // Ordinary JVM classpaths use the configuration's own artifacts. Filtering by
+  // artifactType=jar drops JARs with other Maven packaging (e.g. multi-release-jar).
+  def types = kind == "jar" ? ["jar"] : p.extensions.findByName("android") != null ? [kind, "jar"] : [null]
+  types.each { t ->
+    attempt { c.incoming.artifactView { it.lenient = true; if (t != null) it.attributes.attribute(type, t) }.artifacts.artifacts.each { a ->
       def i = a.id.componentIdentifier; def tf = isFixturesVariant(a.variant)
       def key = componentName(i) + (tf ? "@testFixtures" : "")
       rank.putIfAbsent(key, rank.size())
