@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from aboutlibraries import import_errors, write
-from aidl_apt import tandoor, tree_hashes
+from aidl_apt import sha256, tandoor, tree_hashes
 
 SETTINGS = """\
 pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
@@ -68,15 +68,28 @@ def check(root, gradle):
         report = tandoor(root, "import", "--variant", variant)
         assert report["gaps"] == report["order"] == [], report
         tandoor(root, "check", "--model", ".tandoor/gradle.json", "--variant", variant, "--offline")
-        build = ("build", ":app", "--variant", variant, "--locked", "--offline", "--once")
-        result = tandoor(root, *build)
-        assert result["apk"].endswith("-unsigned.apk"), result
-        actual = root / f".tandoor/{variant}/app/generated-res/google-services"
-        assert tree_hashes(actual) == tree_hashes(expected), (tree_hashes(actual), tree_hashes(expected))
-        print(f"{variant} Google Services resources match Gradle")
+        # Gradle's XML tasks do not fetch platform tools such as AAPT2. Prime the
+        # dependency store, then rebuild offline without reusing any build output.
+        build = ("build", ":app", "--variant", variant, "--locked", "--once")
+
+        def assemble(output, *flags):
+            assert not output.exists()
+            result = tandoor(root, *build, *flags, env={"TANDOOR_OUT": str(output), "TANDOOR_CACHE": "off"})
+            apk = Path(result["apk"])
+            assert apk.is_relative_to(output) and apk.name.endswith("-unsigned.apk"), result
+            actual = tree_hashes(output / variant / "app/generated-res/google-services")
+            assert actual == tree_hashes(expected), (actual, tree_hashes(expected))
+            return sha256(apk)
+
+        original = assemble(root / f"prime-{variant}")
+        clean = root / f"offline-{variant}"
+        rebuilt = assemble(clean, "--offline")
+        assert rebuilt == original, f"{variant} APK differed on clean offline rebuild"
+        print(f"{variant} Google Services resources match Gradle and the clean offline APK matches")
         if variant == "debug":
             extra = write(root, "app/src/debug/google-services.json", config.read_text())
-            errors = tandoor(root, *build, ok=False)["errors"]
+            errors = tandoor(root, *build, "--offline", ok=False,
+                             env={"TANDOOR_OUT": str(clean), "TANDOOR_CACHE": "off"})["errors"]
             assert any("Google Services" in error["message"] for error in errors), errors
             extra.unlink()
             print("Locked build refused a new debug Google Services input")
@@ -104,6 +117,7 @@ if __name__ == "__main__":
         root = Path(directory).resolve()
         home = root / "home"
         home.mkdir()
+        os.environ.pop("TANDOOR_OUT", None)
         os.environ.setdefault("GRADLE_USER_HOME", str(Path.home() / ".gradle"))
         os.environ.setdefault("TANDOOR_STORE", str(Path.home() / ".cache/tandoor"))
         os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"))
