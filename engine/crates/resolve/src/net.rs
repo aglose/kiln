@@ -1,10 +1,14 @@
 //! Getting files from repositories, many at a time but politely, and keeping them.
-use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}, sync::{atomic::{AtomicU32, AtomicU64, Ordering}, Condvar, Mutex}, time::Duration};
+use std::{collections::HashMap, fs, io::Read, path::{Path, PathBuf}, sync::{atomic::{AtomicU32, AtomicU64, Ordering}, Condvar, Mutex}, time::{Duration, Instant}};
 use ureq::{http::StatusCode, tls::{RootCerts, TlsConfig}, Agent};
+
+mod limit;
+#[cfg(test)]
+mod rate_tests;
 
 /// Requests at the same time to one host. Maven Central turns clients away that ask for much more.
 const AT_ONCE: usize = 24;
-pub struct Net { agent: Agent, busy: Mutex<HashMap<String, usize>>, free: Condvar, pub offline: bool, pub requests: AtomicU32, pub bytes: AtomicU64, access: Vec<Access> }
+pub struct Net { agent: Agent, busy: Mutex<HashMap<String, limit::Host>>, free: Condvar, pub offline: bool, pub requests: AtomicU32, pub bytes: AtomicU64, access: Vec<Access> }
 /// What a private repository wants to see. Never written anywhere.
 pub struct Access { pub under: String, pub header: (String, String) }
 
@@ -30,11 +34,36 @@ impl Net {
     pub fn get(&self, url: &str) -> Result<Option<Vec<u8>>, Failure> {
         if let Some(p) = url.strip_prefix("file://").or_else(|| url.strip_prefix("file:").filter(|p| p.starts_with('/') && !p.starts_with("//"))) { return match fs::read(p) { Ok(b) => Ok(Some(b)), Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None), Err(e) => Err(Failure::Down(format!("{p}: {e}"))) }; }
         if self.offline { return Err(Failure::Down(format!("{url} is needed, and this build may not use the network"))); }
-        let host = url.split('/').nth(2).unwrap_or("").to_string(); let mut last = String::new();
-        for round in 0..6u32 {
-            { let mut g = self.busy.lock().unwrap(); while *g.get(&host).unwrap_or(&0) >= AT_ONCE { g = self.free.wait(g).unwrap(); } *g.entry(host.clone()).or_default() += 1; }
-            let r = self.once(url); *self.busy.lock().unwrap().get_mut(&host).unwrap() -= 1; self.free.notify_all();
-            let wait = match r { Ok(Reply::Content(b)) => return Ok(Some(b)), Ok(Reply::Nothing) => return Ok(None), Ok(Reply::Refused(e)) => return Err(Failure::Refused(e)), Ok(Reply::Later(s, e)) => { last = e; s } Err(e) => { last = e; None } };
+        let host = url.split('/').nth(2).unwrap_or("").to_ascii_lowercase();
+        let deadline = Instant::now() + limit::BUDGET;
+        let mut last = String::new();
+        const ATTEMPTS: u32 = 6;
+        for round in 0..ATTEMPTS {
+            {
+                let mut hosts = self.busy.lock().unwrap();
+                hosts.entry(host.clone()).or_default();
+                loop {
+                    match hosts.get_mut(&host).unwrap().admit(Instant::now(), deadline) {
+                        limit::Admission::Start => break,
+                        limit::Admission::Wait(Some(wait)) => hosts = self.free.wait_timeout(hosts, wait).unwrap().0,
+                        limit::Admission::Wait(None) => hosts = self.free.wait(hosts).unwrap(),
+                        limit::Admission::Exhausted => return Err(Failure::Down(format!("{url}: HTTP 429 retry budget exhausted"))),
+                    }
+                }
+            }
+            let r = self.once(url);
+            // Release the slot and publish any cooldown together, even on the last attempt.
+            self.busy.lock().unwrap().get_mut(&host).unwrap().finish(Instant::now(), &r);
+            self.free.notify_all();
+            let wait = match r {
+                Ok(Reply::Content(b)) => return Ok(Some(b)),
+                Ok(Reply::Nothing) => return Ok(None),
+                Ok(Reply::Refused(e)) => return Err(Failure::Refused(e)),
+                Ok(Reply::Throttled(_, e)) => { last = e; continue; }
+                Ok(Reply::Later(s, e)) => { last = e; s }
+                Err(e) => { last = e; None }
+            };
+            if round + 1 == ATTEMPTS { break; }
             // Not all at the same moment again.
             let own = 250u64 << round; let jitter = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos() as u64) % (own / 2); std::thread::sleep(wait.map_or(Duration::from_millis(own + jitter), |s| Duration::from_millis(s.min(60) * 1000 + jitter)));
         }
@@ -53,7 +82,13 @@ impl Net {
         Ok(match s {
             StatusCode::OK => { let mut b = vec![]; r.body_mut().as_reader().read_to_end(&mut b).map_err(|e| e.to_string())?; self.bytes.fetch_add(b.len() as u64, Ordering::Relaxed); Reply::Content(b) }
             StatusCode::NOT_FOUND | StatusCode::GONE => Reply::Nothing,
-            StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT => Reply::Later(r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()), format!("the server says {s}")),
+            StatusCode::TOO_MANY_REQUESTS => {
+                let after = r.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::trim)
+                    .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+                    .map(|v| v.parse().unwrap_or(u64::MAX));
+                Reply::Throttled(after, format!("the server says {s}"))
+            }
+            StatusCode::REQUEST_TIMEOUT => Reply::Later(r.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()), format!("the server says {s}")),
             s if s.is_server_error() => Reply::Later(None, format!("the server says {s}")),
             s => Reply::Refused(format!("{url}: the server says {s}")),
         })
@@ -62,7 +97,7 @@ impl Net {
 /// `Refused`: this repository will not give this file, but another one may. `Down`: nobody can say what it has.
 #[derive(Debug, Clone)] pub enum Failure { Refused(String), Down(String) }
 impl std::fmt::Display for Failure { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { let (Failure::Refused(s) | Failure::Down(s)) = self; f.write_str(s) } }
-enum Reply { Content(Vec<u8>), Nothing, Later(Option<u64>, String), Refused(String) }
+enum Reply { Content(Vec<u8>), Nothing, Throttled(Option<u64>, String), Later(Option<u64>, String), Refused(String) }
 
 /// Runs `work` for each item on up to `threads` threads. Work may add more items.
 pub fn spread<T: Send>(first: Vec<T>, threads: usize, work: impl Fn(T, &dyn Fn(T)) + Sync) {
