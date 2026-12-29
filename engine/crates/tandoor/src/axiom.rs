@@ -1,6 +1,6 @@
 //! Axiomatic 0.14 classpaths.tsv for local `axiom run`. No selection or baseline is implied.
 use crate::{engine::{Engine, Res}, files::{list, unique}};
-use std::{collections::BTreeMap, fs, io::Write, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io::Write, os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt}, path::{Path, PathBuf}};
 use tandoor_resolve::net::base64;
 use tandoor_xdl::project::{upper, Module, ModuleKind, Testing};
 
@@ -102,6 +102,11 @@ fn arguments(args: &[String], launch: &mut Vec<String>) -> Res<String> {
 }
 
 impl Engine {
+    pub fn axiom_task(&self, m: &Module) -> Res<String> {
+        let target = m.kotlin.kmp.as_ref().map(|k| (k.target, k.target_name.as_str(), k.host_test));
+        task(m.kind, &self.variant(m).name, target)
+    }
+
     pub fn export_axiom(&self, path: &Path, tests: &[&Module], launches: &BTreeMap<String, Launch>) -> Res {
         if tests.is_empty() || tests.len() != launches.len() { return Err(INCOMPLETE.into()); }
         let mut rows = BTreeMap::new();
@@ -109,8 +114,7 @@ impl Engine {
             let run = launches.get(&t.path).ok_or(INCOMPLETE)?;
             let m = self.module(t.tests.as_deref().ok_or(INCOMPLETE)?)?;
             let project = field(m.project_path())?;
-            let target = m.kotlin.kmp.as_ref().map(|k| (k.target, k.target_name.as_str(), k.host_test));
-            let name = task(m.kind, &self.variant(m).name, target)?;
+            let name = self.axiom_task(m)?;
             let dir = self.p.root.join(&m.dir);
             let java = self.java.join("bin/java");
             let at = self.at(&t.path);
@@ -149,6 +153,161 @@ fn classpath(cp: &[PathBuf], at: &Path, launch: &mut Vec<String>) -> Res<String>
     }
     if !found { return Err(INCOMPLETE.into()); }
     Ok(paths.join(":"))
+}
+
+// Axiom 0.14 indexes build/classes, but silently sees zero classes under
+// the usual .tandoor tree. The output may not exist before the first build.
+pub fn check_output(root: &Path, out: &Path) -> Res {
+    const ERROR: &str = "--capture-axiom requires an absolute TANDOOR_OUT under this project's build/classes. Set TANDOOR_OUT=$PWD/build/classes/tandoor at the project root and keep it for prepare-axiom";
+    let root = root.canonicalize().map_err(|_| ERROR)?;
+    if !out.is_absolute() || out.components().any(|c| c == std::path::Component::ParentDir) {
+        return Err(ERROR.into());
+    }
+    for dir in out.ancestors() {
+        if dir.ends_with("build/classes") {
+            let project = dir.parent().and_then(Path::parent).ok_or(ERROR)?;
+            if project.canonicalize().ok().as_ref() == Some(&root)
+                && !out.ancestors().take_while(|p| *p != project).any(Path::is_symlink) {
+                return Ok(());
+            }
+        }
+    }
+    Err(ERROR.into())
+}
+
+const NEW_DIR: &str = "--capture-axiom requires a new directory under an existing local directory";
+const HOME: &str = "--axiom-home requires a trusted distribution with libexec/axiom-agent-all.jar and libexec/axiom-boot.jar";
+const MISSING: &str = "incomplete Axiom recording or test identities do not match JUnit results";
+
+fn encode(value: &str) -> String {
+    base64(value.as_bytes()).trim_end_matches('=').replace('+', "-").replace('/', "_")
+}
+
+fn private_dir(path: &Path) -> Res {
+    fs::DirBuilder::new().mode(0o700).create(path).map_err(|_| NEW_DIR.into())
+}
+
+#[derive(Debug)]
+pub struct Capture {
+    destination: PathBuf,
+    staging: PathBuf,
+    agent: String,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.staging); }
+}
+
+impl Capture {
+    pub fn new(destination: &Path, home: &Path) -> Res<Self> {
+        let lib = home.join("libexec").canonicalize().map_err(|_| HOME)?;
+        let jar = lib.join("axiom-agent-all.jar");
+        let boot = lib.join("axiom-boot.jar");
+        if !jar.is_file() || !boot.is_file() || absolute(&lib)?.contains([',', '=']) { return Err(HOME.into()); }
+        let agent = format!("-javaagent:{}=boot={}", absolute(&jar)?, absolute(&boot)?);
+        if !matches!(destination.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+            return Err(NEW_DIR.into());
+        }
+        let parent = destination.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+            .canonicalize().map_err(|_| NEW_DIR)?;
+        let destination = parent.join(destination.file_name().ok_or(NEW_DIR)?);
+        if absolute(&destination)?.contains(',') { return Err(NEW_DIR.into()); }
+        let staging = parent.join(format!(".axiom-{}", unique()));
+        private_dir(&staging)?;
+        let capture = Self { destination, staging, agent };
+        private_dir(&capture.staging.join("witnesses"))?;
+        Ok(capture)
+    }
+
+    pub fn manifest(&self) -> PathBuf { self.staging.join("classpaths.tsv") }
+
+    pub fn record(&self, dir: &Path, name: &str, module: &str) -> Res<Recording> {
+        let directory = absolute(dir)?.to_owned();
+        let identity = encode(&format!("{directory}\n{name}"));
+        let id = blake3::hash(module.as_bytes());
+        let file = self.staging.join("witnesses").join(format!("{id}.jsonl"));
+        let agent = format!("{},out={},isolation=class,taskB64={identity}", self.agent, absolute(&file)?);
+        publish(&file, b"")?;
+        Ok(Recording { file, directory, name: name.into(), agent })
+    }
+
+    // Reserve the final name exclusively, including against concurrent captures.
+    // The manifest is the last link, after the complete witness directory.
+    pub fn publish(&self, recordings: &[Option<Recording>], outcomes: &[crate::test::Outcome]) -> Res {
+        if recordings.is_empty() || recordings.len() != outcomes.len() { return Err(MISSING.into()); }
+        let witnesses = self.staging.join("witnesses");
+        // Only the requested tasks can contribute witnesses. Reject links, extra files
+        // and incomplete sets before reading data or changing permissions.
+        let mut expected: BTreeSet<_> = recordings.iter().flatten().map(|r| r.file.clone()).collect();
+        if expected.len() != outcomes.len() { return Err(MISSING.into()); }
+        for entry in fs::read_dir(&witnesses).map_err(|_| MISSING)? {
+            let entry = entry.map_err(|_| MISSING)?;
+            if !expected.remove(&entry.path()) || !entry.file_type().map_err(|_| MISSING)?.is_file() {
+                return Err(MISSING.into());
+            }
+        }
+        if !expected.is_empty() { return Err(MISSING.into()); }
+        for (r, o) in recordings.iter().zip(outcomes) {
+            if o.same { return Err(MISSING.into()); }
+            let r = r.as_ref().ok_or(MISSING)?;
+            fs::set_permissions(&r.file, fs::Permissions::from_mode(0o600)).map_err(|_| MISSING)?;
+            r.finish(&o.cases)?;
+        }
+        private_dir(&self.destination)?;
+        let target = self.destination.join("witnesses");
+        let manifest = self.destination.join("classpaths.tsv");
+        let result = fs::rename(&witnesses, &target).map_err(|_| NEW_DIR.to_string()).and_then(|_| {
+            let linked = check_destination(&manifest)
+                .and_then(|_| fs::hard_link(self.manifest(), &manifest).map_err(|_| NEW_DIR.to_string()));
+            if linked.is_err() { let _ = fs::rename(&target, &witnesses); }
+            linked
+        });
+        if result.is_err() { let _ = fs::remove_dir(&self.destination); }
+        result
+    }
+}
+
+#[derive(Clone)]
+pub struct Recording {
+    pub agent: String,
+    file: PathBuf,
+    directory: String,
+    name: String,
+}
+
+impl Recording {
+    // The native runner supplies the result ledger. A witness cannot create a passing result.
+    fn finish(&self, cases: &[crate::test::Case]) -> Res {
+        use std::io::{BufRead, BufReader};
+        #[derive(serde::Deserialize)]
+        struct Witness { test: String, task_dir: String, task_name: String, passed: bool, capture_v: u32 }
+
+        let mut ledger = format!("AXIOM1\t{}\t{}\n", encode(&self.directory), encode(&self.name));
+        if cases.is_empty() { return Err(MISSING.into()); }
+        let mut remaining = BTreeMap::new();
+        for c in cases {
+            if c.how != crate::test::How::Passed { return Err(MISSING.into()); }
+            let id = format!("{}#{}", c.class, c.name);
+            ledger += &format!("SUCCESS\t{}\n", encode(&id));
+            // Jupiter's default display name includes (), while its listener reports the method.
+            let key = id.strip_suffix("()").unwrap_or(&id);
+            *remaining.entry(key.to_owned()).or_insert(0usize) += 1;
+        }
+        ledger += &format!("END\t{}\n", cases.len());
+        let file = fs::File::open(&self.file).map_err(|_| MISSING)?;
+        for row in BufReader::new(file).lines() {
+            let w: Witness = serde_json::from_str(&row.map_err(|_| MISSING)?).map_err(|_| MISSING)?;
+            if !w.passed || w.capture_v != 5 || w.task_dir != self.directory || w.task_name != self.name {
+                return Err(MISSING.into());
+            }
+            let count = remaining.get_mut(&w.test).ok_or(MISSING)?;
+            *count = count.checked_sub(1).ok_or(MISSING)?;
+        }
+        if remaining.values().any(|&n| n != 0) { return Err(MISSING.into()); }
+        let identity = encode(&format!("{}\n{}", self.directory, self.name));
+        publish(&self.file.with_extension("jsonl.expected"), format!("EXPECTED\t{identity}\tREQUESTED").as_bytes())?;
+        publish(&self.file.with_extension("jsonl.gradle"), ledger.as_bytes())
+    }
 }
 
 #[cfg(test)]
@@ -222,5 +381,91 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"first");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn capture_requires_a_project_class_tree() {
+        let root = std::env::temp_dir().join(unique());
+        fs::create_dir(&root).unwrap();
+        assert!(check_output(&root, &root.join("build/classes/tandoor")).is_ok());
+        for invalid in [PathBuf::from("build/classes/tandoor"), root.join(".tandoor"),
+            root.join("build/classes/../other"), root.join("nested/build/classes/tandoor")] {
+            assert!(check_output(&root, &invalid).is_err());
+        }
+        symlink(root.join("external"), root.join("build")).unwrap();
+        assert!(check_output(&root, &root.join("build/classes/tandoor")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn capture_fixture() -> (PathBuf, Capture, Recording, crate::test::Outcome) {
+        use crate::test::{Case, How, Outcome};
+        let dir = std::env::temp_dir().join(unique());
+        let lib = dir.join("libexec");
+        fs::create_dir_all(&lib).unwrap();
+        let destination = dir.join("capture");
+        assert!(Capture::new(&destination, &dir).is_err());
+        for jar in ["axiom-agent-all.jar", "axiom-boot.jar"] { fs::write(lib.join(jar), []).unwrap(); }
+        let capture = Capture::new(&destination, &dir).unwrap();
+        let record = capture.record(Path::new("/repo/app"), "test", ":app@test").unwrap();
+        let cases = vec![Case { class: "C".into(), name: "method()".into(), how: How::Passed,
+            ms: 0, message: String::new(), trace: String::new() }];
+        let out = Outcome { module: ":app".into(), cases, seconds: 0.0, same: false, xml: dir.clone() };
+        (dir, capture, record, out)
+    }
+
+    const ROW: &str = r#"{"test":"C#method","passed":true,"task_dir":"/repo/app","task_name":"test","capture_v":5}"#;
+
+    #[test]
+    fn ledger_comes_from_the_runner_and_requires_matching_witnesses() {
+        let (dir, capture, record, out) = capture_fixture();
+        let file = record.file.clone();
+        let recordings = [Some(record)];
+        let outcomes = [out];
+        publish(&capture.manifest(), b"manifest").unwrap();
+        for bad in [String::new(), "{".into(), ROW.replace("true", "false"), ROW.replace("/app", "/other"),
+                    ROW.replace("method", "wrong"), format!("{ROW}\n{ROW}")] {
+            fs::write(&file, bad).unwrap();
+            assert!(capture.publish(&recordings, &outcomes).is_err());
+            assert!(!capture.destination.exists());
+        }
+        fs::write(&file, ROW).unwrap();
+        let stale = file.with_file_name("other.jsonl");
+        fs::write(&stale, ROW).unwrap();
+        assert!(capture.publish(&recordings, &outcomes).is_err());
+        fs::remove_file(stale).unwrap();
+        capture.publish(&recordings, &outcomes).unwrap();
+        let dest = &capture.destination;
+        let witness = dest.join("witnesses").join(file.file_name().unwrap());
+        assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(witness.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(witness.with_extension("jsonl.gradle")).unwrap(),
+            "AXIOM1\tL3JlcG8vYXBw\tdGVzdA\nSUCCESS\tQyNtZXRob2QoKQ\nEND\t1\n");
+        assert_eq!(fs::read_to_string(witness.with_extension("jsonl.expected")).unwrap(),
+            "EXPECTED\tL3JlcG8vYXBwCnRlc3Q\tREQUESTED");
+        assert!(Capture::new(dest, &dir).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_publication_rolls_back_only_the_new_directory() {
+        for raced in [false, true] {
+            let (dir, capture, record, out) = capture_fixture();
+            let dest = &capture.destination;
+            fs::write(&record.file, ROW).unwrap();
+            if raced {
+                private_dir(dest).unwrap();
+                fs::write(dest.join("existing"), b"keep").unwrap();
+                publish(&capture.manifest(), b"manifest").unwrap();
+            }
+            // Without the race the missing staged manifest forces the last link to fail.
+            assert!(capture.publish(&[Some(record)], &[out]).is_err());
+            assert!(!dest.join("classpaths.tsv").exists());
+            assert!(!dest.join("witnesses").exists());
+            if raced { assert_eq!(fs::read(dest.join("existing")).unwrap(), b"keep"); }
+            else { assert!(!dest.exists()); }
+            let staging = capture.staging.clone();
+            drop(capture);
+            assert!(!staging.exists());
+            fs::remove_dir_all(dir).unwrap();
+        }
     }
 }

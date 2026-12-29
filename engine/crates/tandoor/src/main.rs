@@ -76,11 +76,14 @@ tandoor device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only
       --profile-output saves AndroidX profiles from selected self-instrumenting tests. Use --only Class#method
       --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator helper (1.5.0 or 1.6.1) and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
-tandoor test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--export-axiom NEW_FILE] [--variant NAME] [--json] [--once] [--offline] [--locked]
+tandoor test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--export-axiom NEW_FILE | --capture-axiom NEW_DIR --axiom-home DIR] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
       nothing new are not run again, unless --again says so. --only takes names such as FooTest, FooTest.saves or
       com.a.*, and may repeat. --define sets a property for this run, such as roborazzi.test.record=true
       --export-axiom writes a private local classpath manifest after successful unfiltered tests.
+      --capture-axiom records fresh full suites with a trusted Axiom distribution supplied by --axiom-home.
+      Set TANDOOR_OUT=$PWD/build/classes/tandoor at the project root for capture and prepare-axiom.
+      The new private directory contains classpaths.tsv and witnesses/ for Axiom snapshot.
 tandoor prepare-axiom [MODULE...] --output NEW_FILE [--target NAME] [--variant NAME] [--once] [--locked] [--offline] [--json]
       compile unfiltered JVM and Android host tests and write their private classpath manifest without running tests
 tandoor lock [MODULE | --module MODULE] [--variant NAME] [--offline]
@@ -125,7 +128,7 @@ fn main() -> ExitCode {
     let here = |out: &Out| match run(&a, &mut None, out) { Ok(()) => 0, Err(e) => { if !e.is_empty() { out('e', &e); } 1 } };
     let code = match a.first().map(String::as_str) {
         // A relative export path belongs to the caller's working directory.
-        Some("test") if a.iter().any(|x| x == "--export-axiom") => here(&out),
+        Some("test") if a.iter().any(|x| matches!(x.as_str(), "--export-axiom" | "--capture-axiom" | "--axiom-home")) => here(&out),
         // Keep remote publishing credentials out of the long-lived build server.
         Some("publish") if a.windows(2).any(|w| w[0] == "--repo" && publish::is_remote(&w[1])) => here(&out),
         Some(c @ ("build" | "run" | "test" | "publish" | "stop")) if !a.iter().any(|x| x == "--once") && (c == "stop" || std::env::var_os("CI").is_none_or(|v| v.is_empty())) => match root().and_then(|r| server::ask(&r, &a, c != "stop")) { Ok(Some(c)) => c, Ok(None) if c == "stop" => 0, Ok(None) => here(&out), Err(e) => { eprintln!("{e}"); 1 } },
@@ -188,6 +191,10 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     let mut helpers = Vec::new();
     let mut plain = vec![]; let mut want = test::Want::default(); let mut opt = std::collections::HashMap::new(); let mut i = a.iter();
     while let Some(x) = i.next() { match x.strip_prefix("--") {
+        Some(o @ ("capture-axiom" | "axiom-home")) => {
+            let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or_else(|| format!("--{o} needs a directory"))?;
+            if opt.insert(o, path.clone()).is_some() { return Err(format!("pass --{o} once")); }
+        }
         Some("export-axiom") => {
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--export-axiom needs a new file")?;
             if want.export_axiom.replace(PathBuf::from(path)).is_some() { return Err("pass --export-axiom once".into()); }
@@ -207,6 +214,16 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             targets.push(name.clone());
         }
         Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "android-only" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+    if opt.contains_key("capture-axiom") || opt.contains_key("axiom-home") {
+        let (Some(dest), Some(home)) = (opt.remove("capture-axiom"), opt.remove("axiom-home")) else {
+            return Err("pass --capture-axiom NEW_DIR and --axiom-home DIR together".into());
+        };
+        if plain.first() != Some(&"test") || !want.only.is_empty() || !want.define.is_empty() || want.export_axiom.is_some()
+            || opt.keys().any(|k| !matches!(*k, "variant" | "once" | "offline" | "locked" | "json" | "steps")) {
+            return Err("--capture-axiom requires unfiltered tandoor test without --only, --define or --export-axiom".into());
+        }
+        want.capture = Some(axiom::Capture::new(Path::new(&dest), Path::new(&home))?);
+    }
     if let Some(path) = &want.export_axiom {
         if plain.first() != Some(&"test") { return Err("--export-axiom is for tandoor test".into()); }
         if !want.only.is_empty() || !want.define.is_empty() { return Err("--export-axiom cannot be used with --only or --define".into()); }
@@ -741,6 +758,7 @@ fn slowest(o: &test::Outcome) -> Vec<serde_json::Value> {
     c.iter().take(3).map(|c| serde_json::json!({ "class": c.class, "name": c.name, "seconds": c.ms as f64 / 1000.0 })).collect()
 }
 fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut Option<Engine>, out: &Out, prepare: Option<&Path>) -> Result<(), String> {
+    if want.capture.is_some() { axiom::check_output(root, &engine::out_dir(root))?; }
     use test::How as H; let t = std::time::Instant::now(); let json = how.json; let _guard = alone(root, out)?; let mut p = load(root)?; with_tests(&mut p);
     let selected;
     let names;
@@ -759,6 +777,7 @@ fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut 
         if selected.is_empty() { return Err(format!("no KMP tests for {target}")); }
         if p.module(&selected[0]).unwrap().konan().is_some() {
             if prepare.is_some() { return Err("prepare-axiom requires JVM or Android host tests".into()); }
+            if want.capture.is_some() { return Err("--capture-axiom requires JVM or Android host tests".into()); }
             if want.export_axiom.is_some() { return Err("--export-axiom requires JVM or Android host tests".into()); }
             return kmp::run(root, p, &selected, Some(want), how, out);
         }

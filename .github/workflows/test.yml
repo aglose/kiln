@@ -65,7 +65,7 @@ jobs:
         run: python3 -u engine/tests/steps.py
       - name: Check strict compile visibility and full runtime parity
         run: python3 -u engine/tests/strict_deps.py
-      - name: Run a cached Tandoor host test with Axiomatic 0.14.0
+      - name: Run, capture and select Tandoor host tests with Axiomatic 0.14.0
         timeout-minutes: 5
         run: |
           export AXIOM_HOME="$(mktemp -d)"
@@ -74,6 +74,7 @@ jobs:
           tar -xzf "$AXIOM_HOME/axiom.tar.gz" -C "$AXIOM_HOME"
           PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom_device.py
           PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom.py
+          PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom_capture.py
       - name: Verify locked detekt type resolution
         run: python3 -u engine/tests/detekt_types.py
       - name: Compare kapt options and generated code with Gradle

@@ -565,7 +565,33 @@ Each row describes one module and its test task. JVM libraries use `test`, Andro
 
 The manifest contains absolute paths and encoded JVM settings, including system properties that may be sensitive. Keep it private and local. Tandoor creates it with mode `0600` and refuses an existing destination or `NEW_FILE.env` sidecar. Delete the temporary directory after use.
 
-Supply test IDs separately. Neither command records an Axiom baseline or collects coverage for test selection. Keep the existing baseline and coverage workflow for impact analysis. Axiom's reconciliation report and JUnit XML account for **requested** IDs. A class fallback can execute additional methods. To check **executed** identities, observe the methods themselves, as [the integration test](tests/axiom.py) does.
+Supply test IDs separately. Neither preparation nor export records witnesses for test selection. Axiom's reconciliation report and JUnit XML account for **requested** IDs. A class fallback can execute additional methods. To check **executed** identities, observe the methods themselves, as [the integration test](tests/axiom.py) does.
+
+### Record a JVM test baseline with Axiomatic
+
+For a JVM library with JUnit 4, use JDK 21 and set `AXIOM_HOME` to a trusted Axiomatic 0.14.0 installation. Capture runs the installation's Java agent in each test JVM. Use a fresh checkout and keep the same output location for capture and selection. Capture requires an absolute `TANDOOR_OUT` under this project’s `build/classes` as shown. Keep that exact value for `prepare-axiom` after the edit. Axiom 0.14.0 hashed zero class files in the default `.tandoor` directory in the sample project. Check the class count in the snapshot log before using the baseline.
+
+```sh
+export PATH="$AXIOM_HOME/bin:$PATH"
+export TANDOOR_OUT="$PWD/build/classes/tandoor"
+work=$(mktemp -d) &&
+  tandoor test :core --capture-axiom "$work/base" --axiom-home "$AXIOM_HOME" &&
+  axiom snapshot --repo . --manifest "$work/base/classpaths.tsv" \
+    --witness-dir "$work/base/witnesses" --out "$work/golden.axg" &&
+  axiom pack --golden "$work/golden.axg" --out "$work/golden.axb"
+```
+
+Capture runs the entire requested suite even after a cached pass, with one test class per JVM. It leaves ordinary test results separate. Use a new destination each time. A failing suite leaves the destination absent. After an interruption, discard any partial destination and its sibling `.axiom-*` staging directory, then retry with a fresh name. Keep the witnesses and manifest private. Finish the snapshot before editing the project.
+
+After editing production code, compile again and ask Axiom which tests to run.
+
+```sh
+tandoor prepare-axiom :core --output "$work/current.tsv" &&
+  axiom select --repo . --golden "$work/golden.axb" \
+    --manifest "$work/current.tsv" --out "$work/selected.txt"
+```
+
+In the [capture test](tests/axiom_capture.py), Axiom selected neither of two tests on unchanged code, then selected only `PriceTest#fee` after an edit to `Price.fee()` in the same module. It does not establish coverage for Android resources, other test engines or cross-module edits. Keep running the full suite for changes outside the cases you have verified.
 
 ### Host test settings
 
