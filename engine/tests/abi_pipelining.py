@@ -21,6 +21,7 @@ def project(root):
     write(root / "tandoor.xdl", """project {
   name "pipeline"
   defaultVariant "debug"
+  repositories [:google, "https://maven-central.storage-download.googleapis.com/maven2/", :mavenCentral]
   tools { kotlin "2.4.21", ksp "2.3.12", androidBuildTools "36.0.0" }
   defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
 }
