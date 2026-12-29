@@ -47,13 +47,15 @@ def checkout(source, dest, env, services):
         raise Blocked("source checkout not found")
     # A local clone excludes ignored credentials, uncommitted edits and outputs.
     run(source, env, ["git", "clone", "--quiet", "--local", "--shared", "--", str(source), str(dest)], "clone")
-    # HomeSafe can carry a debug model alongside Gradle. Reimport independently
+    # HomeSafe carries an Android model alongside Gradle, imported for debug or
+    # written by hand with no import record. Reimport independently
     # in this disposable clone, including for release, without inheriting its lock.
     lock = dest / "tandoor.lock"
     model = dest / "tandoor.xdl"
     if lock.is_file() and model.is_file() and not lock.is_symlink() and not model.is_symlink():
         data = lock.read_bytes()
-        if b"\n[import]\ndebug\n" in data and b"\n[import scope]\nandroid\n" in data:
+        ours = b"\n[import]\ndebug\n" in data or b"\n[import]\n" not in data
+        if ours and b"\n[import scope]\nandroid\n" in data:
             files = list(dest.rglob("tandoor.xdl"))
             if any(path.is_symlink() or not path.is_file() for path in files):
                 raise Blocked("expected regular Android debug model files")
