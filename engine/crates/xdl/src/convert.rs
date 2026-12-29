@@ -223,6 +223,14 @@ pub fn normalize_file_uri(url: &str) -> String {
 
 /// `catalog` turns libraries into their names; without one they stay "group:name:version".
 pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
+    convert_with_store_files(model, catalog, &|_| None)
+}
+
+/// Allow the importer to supply the command's signing store paths, without
+/// consulting process state in the converter or requesting any passwords.
+pub fn convert_with_store_files(
+    model: &Json, catalog: &Catalog, lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Converted, String> {
     let mut notes = vec![];
     let root = text(model, "root").unwrap_or_default();
     let all = model["modules"].as_array().ok_or("the model has no list 'modules'")?;
@@ -234,7 +242,7 @@ pub fn convert(model: &Json, catalog: &Catalog) -> Result<Converted, String> {
         if text(m, "kind").is_none_or(|k| k == "none") {
             continue;
         }
-        let names = Names { catalog, dirs: &known, root: &root, project_name: &project_name };
+        let names = Names { catalog, dirs: &known, root: &root, project_name: &project_name, store_file: lookup };
         modules.push(names.module(m, &mut notes, &mut idle)?);
     }
     // Which library stands where in Gradle, before anything is shared.
@@ -504,10 +512,19 @@ fn applies(r: &Rule, i: usize, m: &Module) -> bool {
 
 struct Names<'m> {
     catalog: &'m Catalog,
+    store_file: &'m dyn Fn(&str) -> Option<String>,
     /// The folder of each module.
     dirs: &'m BTreeMap<&'m str, &'m str>,
     root: &'m str,
     project_name: &'m str,
+}
+
+// Gradle emits absolute paths. Don't normalize ambiguous spellings (even
+// internal "." or repeated separators) into an apparent environment match.
+fn normal_absolute(path: &str) -> bool {
+    path.strip_prefix('/').is_some_and(|rest| rest.split('/').all(|part| {
+        !matches!(part, "" | "." | "..") && !part.contains('\\') && !part.contains(char::is_control)
+    }))
 }
 
 /// `testDemoImplementation` as `flavors[demo].testDependencies.unit.implementation`. None for one that a plugin uses
@@ -1404,7 +1421,17 @@ impl Names<'_> {
         }
         for s in keys {
             let var = |what: &str| format!("{{ env {} }}", quote(&format!("{}_{what}", s.to_uppercase())));
-            let store = text(&a["keys"], &s).map_or_else(|| var("STORE_FILE"), |p| quote(&in_module(&p)));
+            let store = match a["keys"][&s].as_str() {
+                None => var("STORE_FILE"),
+                Some(p) if normal_absolute(self.root) && normal_absolute(p)
+                    && !std::path::Path::new(p).starts_with(self.root)
+                    && m["effective"]["signing"]["file"].as_str() == Some(p)
+                    // A shared file alone cannot identify which config Gradle used.
+                    && a["keys"].as_object().is_some_and(|keys| keys.values().filter(|v| v.as_str() == Some(p)).count() == 1)
+                    && (self.store_file)(&format!("{}_STORE_FILE", s.to_uppercase())).as_deref() == Some(p)
+                    => var("STORE_FILE"),
+                Some(p) => quote(&in_module(p)),
+            };
             f.push(Fact::one(format!("signing[{s}]"), format!("{{ storeFile {store}, storePassword {}, keyAlias {}, keyPassword {} }}", var("STORE_PASSWORD"), var("KEY_ALIAS"), var("KEY_PASSWORD"))));
             note(format!("the key {s} needs its passwords from the environment; its entry in `signing` says under which names"));
         }

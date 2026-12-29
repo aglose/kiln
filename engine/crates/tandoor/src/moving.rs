@@ -1,6 +1,6 @@
 //! `tandoor import`: from a Gradle project to one that Tandoor builds, and what is different then.
 use crate::{files, gaps, jvm, load, lock::{self, Lock}, server::Out, solve, write_lock, How};
-use tandoor_xdl::{catalog::{self, Catalog}, convert::convert, project::FILE};
+use tandoor_xdl::{catalog::{self, Catalog}, convert::convert_with_store_files, outside::{Outside, Source, SourceKind}, project::FILE};
 use serde_json::Value;
 use tandoor_xdl::project::{Module, ModuleKind, Project};
 use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}};
@@ -73,7 +73,13 @@ pub fn import(android_only: bool, model: Option<&Path>, accept: bool, how: &How,
     let say = |t: String| if !how.json { out('o', &t); };
     if !root.join(FILE).exists() {
         let toml = root.join(catalog::FILE); let text = match fs::read_to_string(&toml) { Ok(t) => t, Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), Err(e) => return Err(files::err(&toml)(e)) };
-        let done = convert(&m, &Catalog::parse(catalog::FILE, &text).map_err(|e| e.to_string())?)?;
+        let catalog = Catalog::parse(catalog::FILE, &text).map_err(|e| e.to_string())?;
+        // Use the same command environment as the signing comparison in gaps,
+        // including when a server runs the import on behalf of a client.
+        let outside = Outside::default();
+        let done = convert_with_store_files(&m, &catalog, &|name| outside.look_up(&Source {
+            kind: SourceKind::Environment, name: name.into(), otherwise: None, at: FILE.into(),
+        }).ok())?;
         // Files of somebody else are not overwritten; the project's own comes last, since with it the move counts as made.
         if let Some((f, _)) = done.files.iter().find(|(f, _)| root.join(f).exists()) { return Err(format!("{f} is there already, but no {FILE} at the top; move it away and try again")); }
         for (f, t) in done.files.iter().rev() { files::write(&root.join(f), t.as_bytes())?; }
