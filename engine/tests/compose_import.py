@@ -2,6 +2,7 @@
 """Compare Compose Multiplatform 1.13 resource import with a live Gradle build."""
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -15,6 +16,54 @@ def resources(archive, prefix=""):
     with ZipFile(archive) as package:
         return {name.removeprefix(prefix): package.read(name) for name in package.namelist()
                 if name.startswith(prefix + "composeResources/") and not name.endswith("/")}
+
+
+def resolution_issue(output):
+    """Only emit fixed categories. Gradle --info can include URLs and local paths."""
+    # A successful repository fallback can leave unrelated HTTP errors
+    # before Gradle's actual failure summary on an --info run.
+    failure = output.rpartition("FAILURE:")[2]
+    if any(marker in failure for marker in ("Compilation error", "Compilation failed", "Compilation failure")):
+        return "compilation failed", False
+    dependency = any(marker in failure for marker in (
+        "was not found in any of the following sources", "Could not resolve", "Could not download",
+    ))
+    evidence = output if dependency else failure
+    errors = set(re.findall(r"(?:status code |HTTP(?:/\d(?:\.\d)?)? )([45]\d\d)\b", evidence, re.I))
+    if errors:
+        retryable = any(status.startswith("5") or status in ("408", "429") for status in errors)
+        return "HTTP " + ", ".join(sorted(errors)), retryable
+    for marker, category in (
+        ("was not found in any of the following sources", "plugin unavailable"),
+        ("Read timed out", "read timeout"),
+        ("Connection reset", "connection reset"),
+        ("Could not resolve", "dependency unavailable"),
+        ("Could not download", "download unavailable"),
+    ):
+        if marker in evidence:
+            return category, True
+    return None, False
+
+
+def generate_resources(root):
+    cmd = ["./gradlew", ":shared:jvmJar", ":shared:generateActualResourceCollectorsForAndroidMain",
+           "--no-configuration-cache"]
+    for delay in (30, 60, None):
+        # Revalidate even cached misses on the final attempt. Keep verbose
+        # diagnostics in memory so a repository failure can be classified.
+        flags = ["-q"] if delay else ["--refresh-dependencies", "--no-daemon", "--info"]
+        done = subprocess.run(cmd + flags, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if not done.returncode:
+            return
+        issue, retryable = resolution_issue(done.stdout)
+        if not retryable or delay is None:
+            if delay is not None and issue in (None, "compilation failed"):
+                print(done.stdout[-3000:], flush=True)
+            else:
+                print(f"Compose fixture failed ({issue or 'Gradle build failure'}).", flush=True)
+            done.check_returncode()
+        print(f"Compose fixture failed ({issue}), retrying in {delay}s.", flush=True)
+        time.sleep(delay)
 
 
 def check(root):
@@ -57,21 +106,7 @@ import sample.generated.resources.*
 fun greeting() = UiRes.string.hello
 """)
     # Populate the real generated source directories before strict import.
-    cmd = ["./gradlew", ":shared:jvmJar", ":shared:generateActualResourceCollectorsForAndroidMain",
-           "--no-configuration-cache", "-q"]
-    for delay in (30, 60, None):
-        done = subprocess.run(cmd, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if not done.returncode:
-            break
-        transient = any(t in done.stdout for t in (
-            "Received status code 429", "was not found in any of the following sources", "Could not resolve",
-            "Read timed out", "Connection reset",
-        ))
-        if delay is None or not transient:
-            print(done.stdout[-3000:], flush=True)
-            done.check_returncode()
-        print(f"Gradle plugin/dependency resolution failed transiently; retrying in {delay}s.", flush=True)
-        time.sleep(delay)
+    generate_resources(root)
     expected = resources(next((root / "shared/build/libs").glob("*.jar")))
     assert set(expected) == {"composeResources/sample.generated.resources/" + path
                              for path in ("values/strings.commonMain.cvr", "files/sample.txt")}, expected
@@ -150,4 +185,5 @@ if __name__ == "__main__":
         try:
             check(root)
         finally:
-            subprocess.run([TANDOOR, "stop"], cwd=root)
+            if (root / "tandoor.xdl").is_file():
+                subprocess.run([TANDOOR, "stop"], cwd=root)

@@ -130,19 +130,69 @@ class Readiness(unittest.TestCase):
             self.assertEqual(env["ANDROID_USER_HOME"], str(self.root / "android-home"))
             self.assertTrue(env["PATH"].startswith("/jdk/bin" + os.pathsep))
 
+    def test_signer_errors_use_a_fixed_label_without_exposing_the_alias(self):
+        errors = [
+            "the key privateCompose: only RSA keys are supported, and this one cannot be read as one (private)",
+            "the key private: its certificate belongs to another key",
+            "the key private: there is no certificate for it",
+            "cannot read the certificate of the key",
+            "there is no key with the alias privateCompose; the keystore has hiddenRoom, hiddenKSP",
+            "the protection of the key is not known",
+            "the key is damaged",
+            "the password of the key private is wrong",
+            "cannot sign: private",
+            "cannot sign the APK: private",
+        ]
+        report = {"ok": False, "failed": [
+            {"step": ":androidApp bundle", "errors": [{"message": message} for message in errors]},
+        ]}
+        with patch.object(homesafe.subprocess, "run", return_value=CompletedProcess([], 1, json.dumps(report))):
+            with self.assertRaises(homesafe.Blocked) as error:
+                homesafe.tandoor(self.root, {}, "build", "release", ":androidApp", "--bundle", "--once", "--locked")
+        self.assertIn("errors={'signing': 10}", str(error.exception))
+        self.assertNotIn("private", str(error.exception))
+        self.assertNotIn("hidden", str(error.exception))
+        self.assertEqual(homesafe.classify_message("unsupported RSA key type in a map"), "other")
+
+    def test_release_step_labels_use_the_operation_only(self):
+        for step, label in (
+            (":androidApp shrink", "r8"),
+            (":androidApp profile rules", "r8"),
+            (":androidApp profile", "other"),
+            (":androidApp bundle", "package"),
+            (":androidApp link", "resources"),
+            (":androidApp bundle resources", "resources"),
+            (":androidApp small resources", "resources"),
+            (":androidApp library dex", "dex"),
+            (":androidApp java files", "java"),
+            (":androidApp compose mapping", "compose"),
+            (":compose:kotlinSign bundle", "package"),
+            ("org.example:compose:1.0 res", "resources"),
+            (":ksp:resources javac", "java"),
+            (":androidApp class index", "other"),
+            (":androidApp step shrink", "other"),
+            (":private:sign", "other"),
+            ("profile rules", "r8"),
+            ("R8", "r8"),
+        ):
+            with self.subTest(step=step):
+                self.assertEqual(homesafe.classify_step(step), label)
+
     def test_build_failure_and_cli_errors_are_classified_and_redacted(self):
         build_fail = CompletedProcess([], 1, json.dumps({
             "ok": False,
             "failed": [
                 {"step": ":privateFeature kotlin", "errors": [{"message": "private/Secret.kt: KSP processor failed"}]},
                 {"step": ":androidApp d8", "errors": [{"message": "private/Bad.class: dex error"}]},
+                {"step": ":privateCompose shrink", "errors": [{"message": "private rule"}]},
+                {"step": ":privateSign bundle", "errors": [{"message": "private path"}]},
             ],
         }))
         with patch.object(homesafe.subprocess, "run", return_value=build_fail):
             with self.assertRaises(homesafe.Blocked) as error:
                 homesafe.tandoor(self.root, {}, "build", "debug", ":androidApp", "--once", "--locked")
             text = str(error.exception)
-            self.assertIn("failed={'kotlin': 1, 'dex': 1}", text)
+            self.assertIn("failed={'kotlin': 1, 'dex': 1, 'r8': 1, 'package': 1}", text)
             self.assertIn("'processor': 1", text)
             self.assertNotIn("private", text)
             self.assertNotIn("Secret", text)
