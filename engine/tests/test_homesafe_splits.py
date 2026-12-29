@@ -89,8 +89,18 @@ class SplitProbeTest(unittest.TestCase):
             comparison = splits.compare_archives.call_args_list[i]
             self.assertEqual(comparison.args, tuple(item[2] for item in pair))
             self.assertEqual(comparison.kwargs, dict(abi=abi, expected_package="private.app",
-                             expected_version_code=42, env=self.run_tool.call_args.kwargs["env"]))
+                             expected_version_code=42, env=self.run_tool.call_args.kwargs["env"], required_locales=()))
         self.assertFalse(self.key.parent.exists())
+
+    def test_production_requires_localized_text_for_each_requested_language(self):
+        self.probe(expected_package="com.meticulouscreations.homesafe")
+        self.assertEqual([call.kwargs["required_locales"] for call in splits.compare_archives.call_args_list],
+                         [("en",), ("en", "es")])
+
+    def test_other_packages_do_not_require_language_splits(self):
+        self.probe(expected_package="com.meticulouscreations.homesafe.preview")
+        self.assertEqual([call.kwargs["required_locales"] for call in splits.compare_archives.call_args_list],
+                         [(), ()])
 
     def test_empty_abis_only_relaxes_native_check(self):
         self.probe(expected_abis=frozenset())

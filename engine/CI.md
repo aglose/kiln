@@ -419,6 +419,11 @@ key for arm64-v8a (API 36, English) and x86_64 (API 34, English and Spanish),
 both at 480 dpi. It checks base and configuration split inventories, package
 and version code, launchers, APK signatures and selected native library bytes.
 For each split it compares asset names, compression methods and contents.
+It also compares the names, configurations and values of strings and plurals
+reported by AAPT2 in each resource table. For `com.meticulouscreations.homesafe`,
+both devices must receive localized text in `config.en` (including regional
+English such as `en-rGB`), and x86_64 must also receive it in `config.es`.
+Other packages can omit language splits.
 For the ART profile files `assets/dexopt/baseline.prof` and
 `assets/dexopt/baseline.profm`, the split check compares only presence and
 compression because the files depend on each build’s DEX.
@@ -439,5 +444,5 @@ python3 -B engine/tests/bundletool_splits.py "$BUNDLETOOL_JAR"
 The fixture builds independent unsigned bundles in temporary storage and
 expects seven APK pairs. Each device gets the master, English and ABI splits,
 and x86_64 also gets Spanish. Separate checks reject a changed asset on
-arm64-v8a and a changed native library on x86_64.
+arm64-v8a, a changed native library on x86_64 and a changed Spanish title.
 It exercises split comparison directly, outside release signing qualification.
