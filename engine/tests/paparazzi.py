@@ -164,10 +164,23 @@ public class PlainTest {
     return write
 
 
-def layoutlib_font():
-    """A real font, from the layoutlib that Gradle has already downloaded."""
-    cache = Path(os.environ.get("GRADLE_USER_HOME", Path.home() / ".gradle")) / "caches/modules-2/files-2.1"
-    jar = next((cache / "com.android.tools.layoutlib/layoutlib-runtime" / LAYOUTLIB).glob("*/*.jar"))
+def layoutlib_font(root, gradle, write):
+    """Resolve the fixture font through the owning project, even on a cold runner."""
+    probe = write("font.gradle", """gradle.beforeProject { p ->
+    if (p.path == ":ui") {
+        p.tasks.register("locateLayoutlib") { task ->
+            task.inputs.files(p.configurations.getByName("layoutlibRuntime"))
+            task.doLast {
+                p.rootProject.file("runtime.txt").text = task.inputs.files.singleFile.absolutePath
+            }
+        }
+    }
+}
+""")
+    subprocess.run([gradle, "-q", "--no-daemon", "--no-configuration-cache", "-I", probe,
+                    ":ui:locateLayoutlib"], cwd=root, check=True)
+    jar = Path((root / "runtime.txt").read_text())
+    assert jar.name.startswith(f"layoutlib-runtime-{LAYOUTLIB}-"), jar
     with ZipFile(jar) as z:
         return z.read("data/fonts/CutiveMono.ttf")
 
@@ -234,16 +247,7 @@ def check(root, gradle):
     write = project(root)
     font = root / "ui/src/main/res/font/plain.ttf"
     font.parent.mkdir(parents=True)
-    try:
-        font.write_bytes(layoutlib_font())
-    except StopIteration:
-        # A cold GRADLE_USER_HOME has no layoutlib until Gradle resolves the native runtime.
-        probe = write("font.gradle", """gradle.projectsEvaluated {
-    gradle.rootProject.project(":ui").configurations.layoutlibRuntime.resolve()
-}
-""")
-        subprocess.run([gradle, "-q", "--no-daemon", "-I", probe, "help"], cwd=root, check=True)
-        font.write_bytes(layoutlib_font())
+    font.write_bytes(layoutlib_font(root, gradle, write))
     model = root / "model.json"
     init = Path(__file__).resolve().parents[1] / "import/model.init.gradle"
 
