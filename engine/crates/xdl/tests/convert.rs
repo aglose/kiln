@@ -512,6 +512,75 @@ fn project_debug_key_and_git_providers_survive_conversion() {
 }
 
 #[test]
+fn only_a_matching_external_signing_store_becomes_portable() {
+    use tandoor_xdl::convert::convert_with_store_files;
+    use tandoor_xdl::outside::{Given, SourceKind};
+
+    let catalog = Catalog::parse("libs", CATALOG).unwrap();
+    let signed = |file: &str| {
+        let mut data = model();
+        data["variant"] = json!("demoRelease");
+        let app = &mut data["modules"][0];
+        app["kind"] = json!("androidApplication");
+        app["variant"] = json!("demoRelease");
+        app["android"]["resourcePrefix"] = Value::Null;
+        app["android"]["applicationId"] = json!("org.example.app");
+        app["android"]["buildTypes"][1]["signing"] = json!("release");
+        app["android"]["keys"] = json!({"release": file});
+        app["effective"] = json!({"buildType": "release", "signing": {"file": file}});
+        data
+    };
+
+    let external = "/p-fixtures/team store.jks";
+    let data = signed(external);
+    let lookup = |name: &str| {
+        assert_eq!(name, "RELEASE_STORE_FILE");
+        Some(external.to_owned())
+    };
+    let done = convert_with_store_files(&data, &catalog, &lookup).unwrap();
+    assert!(done.files.iter().all(|(_, text)| !text.contains(external)));
+    assert!(done.files.iter().any(|(_, text)| text.contains(r#"storeFile { env "RELEASE_STORE_FILE" }"#)));
+    let files = done.files[1..].iter().map(|(f, t)| (f.trim_end_matches("/tandoor.xdl").to_string(), t.clone())).collect();
+    let sources = Sources::parse(Path::new("."), done.files[0].1.clone(), Some(CATALOG), files).unwrap();
+    let project = Evaluated::new(&sources).project().unwrap();
+    let android = project.module(":core:data").unwrap().android.as_ref().unwrap();
+    let release = android.signing.iter().find(|key| key.name == "release").unwrap();
+    let Given::From(source) = &release.store_file else { panic!("expected a deferred store path") };
+    assert_eq!(source.kind, SourceKind::Environment);
+    assert_eq!(source.name, "RELEASE_STORE_FILE");
+    assert_eq!(source.otherwise, None);
+
+    // Preserve literal paths unless the environment, declared key and
+    // selected variant agree. A shared prefix alone does not imply ancestry.
+    let unchanged = |model: &Value, value: Option<&str>| {
+        let result = convert_with_store_files(model, &catalog, &|_| value.map(str::to_owned)).unwrap();
+        let original = convert(model, &catalog).unwrap();
+        assert_eq!(result.files, original.files);
+        assert_eq!(result.notes, original.notes);
+    };
+    unchanged(&data, None);
+    unchanged(&data, Some("/other/team store.jks"));
+    for file in ["keys/release.jks", "/p/keys/release.jks", "/other/../fixture.ks", "/other/./fixture.ks"] {
+        unchanged(&signed(file), Some(file));
+    }
+    for effective in [json!({}), json!({"file":"/other/team store.jks"})] {
+        let mut other = data.clone();
+        other["modules"][0]["effective"]["signing"] = effective;
+        unchanged(&other, Some(external));
+    }
+    let mut debug = signed(external);
+    debug["variant"] = json!("demoDebug");
+    let app = &mut debug["modules"][0];
+    app["variant"] = json!("demoDebug");
+    app["effective"]["buildType"] = json!("debug");
+    app["android"]["keys"] = json!({"debug": external});
+    app["android"]["standardDebugCredentials"] = json!(true);
+    app["android"]["buildTypes"][0]["signing"] = json!("debug");
+    app["android"]["buildTypes"][1]["signing"] = Value::Null;
+    unchanged(&debug, Some(external));
+}
+
+#[test]
 fn test_fixtures_and_junit_filters_survive_import() {
     use tandoor_xdl::project::{Bucket, On, Scope};
     let mut m = model();
