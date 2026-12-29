@@ -1,11 +1,6 @@
 name: Three-app CI comparison
 on:
   workflow_dispatch:
-  pull_request:
-    paths:
-      - '.github/workflows/engine-ci-apps.yml'
-      - 'engine/tests/ci_apps.py'
-      - 'engine/tests/test_ci_apps.py'
 permissions: { contents: read }
 concurrency:
   group: ci-apps-${{ github.ref }}

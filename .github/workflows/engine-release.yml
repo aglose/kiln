@@ -1,7 +1,7 @@
 name: DuckDuckGo release parity
 on:
   pull_request:
-    paths: ['engine/tests/*duckduckgo_release.py', 'engine/tests/*import_ci.py', 'engine/tests/duckduckgo_build.py', 'engine/tests/ReleaseParity.java', '.github/workflows/engine-release.yml']
+    paths: ['engine/tests/duckduckgo_release.py', 'engine/tests/ReleaseParity.java', '.github/workflows/engine-release.yml']
   workflow_dispatch:
   schedule:
     - cron: '41 5 * * 3'

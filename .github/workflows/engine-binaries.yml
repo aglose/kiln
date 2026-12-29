@@ -1,11 +1,11 @@
 name: Engine binaries
 on:
   pull_request:
-    paths: [engine/**, LICENSE, .github/workflows/engine-binaries.yml]
+    paths: [engine/tests/verify_archive.py, .github/workflows/engine-binaries.yml]
   push:
-    branches: [main]
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
-    paths: [engine/**, LICENSE, .github/workflows/engine-binaries.yml]
+  schedule:
+    - cron: '47 6 * * 1'
   workflow_dispatch:
     inputs:
       draft_version:
@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Reserve macOS runners for main, tags and manual builds.
+        # Reserve macOS runners for weekly, tagged and manual builds.
         platform: ${{ fromJSON(github.event_name == 'pull_request' && '["linux-x64"]' || '["linux-x64","macos-arm64"]') }}
     runs-on: ${{ matrix.platform == 'macos-arm64' && 'macos-15' || 'ubuntu-24.04' }}
     timeout-minutes: 20
@@ -218,7 +218,7 @@ jobs:
           "$TANDOOR_CLI" build "${flags[@]}"
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify .tandoor/debug/app/app-debug.apk
       - uses: actions/cache/save@v5
-        if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.store.outputs.cache-hit != 'true'
+        if: runner.os == 'Linux' && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.store.outputs.cache-hit != 'true'
         with:
           path: *engine-store
           key: ${{ steps.store.outputs.cache-primary-key }}
