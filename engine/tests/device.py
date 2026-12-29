@@ -343,7 +343,9 @@ class StandaloneDeviceTest {
 
         # Switch :standalone to selfInstrumenting true and verify manifest + clean rebuild (+ live run).
         standalone_xdl.write_text(standalone_xdl.read_text().replace("androidTest {", "androidTest {\n  selfInstrumenting true"))
-        standalone_src.write_text("""package tandoor.example.standalone
+        standalone_src.write_text(r"""package tandoor.example.standalone
+import android.os.Bundle
+import java.io.File
 import org.junit.Test
 import org.junit.Assert.assertEquals
 import androidx.test.platform.app.InstrumentationRegistry
@@ -354,6 +356,25 @@ class StandaloneDeviceTest {
         assertEquals("tandoor.example.standalone", inst.targetContext.packageName)
         val info = inst.targetContext.packageManager.getApplicationInfo("tandoor.example", 0)
         assertEquals("tandoor.example", info.packageName)
+    }
+
+    // Simulate AndroidX Benchmark's file report without running ART profiling.
+    @Test fun startup() = report("startup")
+    @Test fun invalidReport() = report("invalidReport", mismatchedPath = true)
+
+    private fun report(method: String, mismatchedPath: Boolean = false) {
+        val dir = InstrumentationRegistry.getArguments().getString("additionalTestOutputDir") ?: return
+        val inst = InstrumentationRegistry.getInstrumentation()
+        check(dir.startsWith("/sdcard/Android/media/${inst.context.packageName}/tandoor-"))
+        check(File(dir).isDirectory)
+        val name = "StandaloneDeviceTest_${method}-startup-prof-2026-12-25-12-00-00.txt"
+        val file = File(dir, name)
+        val activity = "Ltandoor/example/MainActivity;"
+        val onCreate = "HSP${activity}->onCreate(Landroid/os/Bundle;)V"
+        file.writeText("$onCreate\n$activity\n$onCreate\n")
+        inst.sendStatus(2, Bundle().apply {
+            putString("additionalTestOutputFile_$name", if (mismatchedPath) "$dir/other.txt" else file.path)
+        })
     }
 }
 """)
@@ -368,8 +389,30 @@ class StandaloneDeviceTest {
         shutil.rmtree(proj / ".tandoor")
         assert digest(Path(run_in(":standalone", *locked, "--assemble-only")["testApk"])) == self_digest
         if device:
-            check_results(run_in(":standalone", *locked, "--device", device),
-                          {"tandoor.example.standalone.StandaloneDeviceTest#selfInstrumented": "passed"})
+            case = "tandoor.example.standalone.StandaloneDeviceTest#"
+            ordinary = run_in(":standalone", *dev_opts)
+            check_results(ordinary, {case + m: "passed" for m in ("selfInstrumented", "startup", "invalidReport")})
+            assert "profiles" not in ordinary, ordinary
+
+            dest = proj / "generated profiles"
+            capture = [":standalone", *dev_opts, "--profile-output", dest, "--only", case + "startup"]
+            result = run_in(*capture)
+            check_results(result, {case + "startup": "passed"})
+            files = [dest / name for name in ("baseline-prof.txt", "startup-prof.txt")]
+            assert result["profiles"] == [{"path": str(p), "rules": 2} for p in files], result
+            expected = (b"Ltandoor/example/MainActivity;\n"
+                        b"HSPLtandoor/example/MainActivity;->onCreate(Landroid/os/Bundle;)V")
+            assert {p: p.read_bytes() for p in dest.iterdir()} == dict.fromkeys(files, expected)
+            files[0].write_bytes(b"preserve this edit")
+            reject_in("--profile-output requires a new directory", *capture)
+            assert files[0].read_bytes() == b"preserve this edit" and files[1].read_bytes() == expected
+
+            # Both tests pass on device. Neither supplies a usable file report.
+            for method in ("selfInstrumented", "invalidReport"):
+                output = proj / method
+                reject_in("missing, ambiguous or invalid AndroidX profile report", ":standalone",
+                          *dev_opts, "--profile-output", output, "--only", case + method)
+                assert not output.exists()
         print("Verified Maven/project helpers, library androidTest, and standalone com.android.test"
               + (f" on {device}" if device else " (assemble-only)"), flush=True)
     finally:
