@@ -89,6 +89,8 @@ dependencyResolutionManagement { repositories {
         }
     }
     google()
+    // Google's mirror first: Maven Central can throttle a shared runner for minutes.
+    maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
     mavenCentral()
 } }
 rootProject.name = "wiring"
@@ -96,7 +98,7 @@ include ":app", ":tools", ":shared", ":strings"
 """)
         write(root / "build.gradle", """\
 buildscript {
-    repositories { google(); mavenCentral() }
+    repositories { google(); maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }; mavenCentral() }
     dependencies { classpath "com.android.tools.build:gradle:9.3.2" }
 }
 """)

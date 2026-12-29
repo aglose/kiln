@@ -2,6 +2,7 @@
 from contextlib import redirect_stderr
 from io import StringIO
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -55,6 +56,15 @@ class ModelRateLimit(unittest.TestCase):
         ):
             with self.subTest(log=log):
                 self.assertFalse(rate_limited(log))
+
+
+class Repositories(unittest.TestCase):
+    def test_mirror_precedes_central_without_displacing_google(self):
+        source = Path(import_work.__file__).read_text()
+        mirror = 'maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }'
+        order = [name for line in source.splitlines() for name in re.findall(
+            r"google\(\)|mavenCentral\(\)|" + re.escape(mirror), line)]
+        self.assertEqual(order, ["google()", mirror, "mavenCentral()"] * 2)
 
 
 class ModelAttempts(unittest.TestCase):
