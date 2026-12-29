@@ -1,19 +1,72 @@
 #!/usr/bin/env python3
 """Exercise strict Android-only import and saved-model checks with real Gradle."""
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from kmp import VERSION, tandoor, write
+
+
+def check_runtime(root, message, model, scoped):
+    helper = next(m for m in model["modules"] if m["path"] == ":helper")
+    reference = (root / "helper/runtime.sha256").read_text().splitlines()
+    assert helper["jvmApplication"] is True
+    assert [f["sha256"] for f in helper["runtimeFiles"]] == reference
+    names = [f["file"] for f in helper["runtimeFiles"]]
+    assert "commons-codec-1.17.1.jar" in names, names
+    assert not any(n.startswith(("gson-", "kotlin-test-", "junit-")) for n in names), names
+    flags = ("build", ":helper", "--runtime-classpath", "--locked", "--once")
+
+    def build(*args):
+        result = tandoor(root, *flags, *args)
+        paths = [Path(p) for p in result["runtimeClasspath"]]
+        assert all(p.is_absolute() and p.is_file() for p in paths), paths
+        assert paths[0] == Path(result["jar"]), result
+        assert [sha256(p.read_bytes()).hexdigest() for p in paths[1:]] == reference, paths
+        output = subprocess.check_output(
+            [Path(os.environ["JAVA_HOME"]) / "bin/java", "-cp", os.pathsep.join(map(str, paths)),
+             "sample.MainKt"], cwd=root, text=True, timeout=30)
+        assert output.strip() == sha256(message.read_bytes()).hexdigest(), output
+        return paths[0].read_bytes()
+
+    lock = root / "tandoor.lock"
+    original = lock.read_text()
+    baseline = build()
+    message.write_text("edited runtime resource")
+    edited = build("--offline")
+    assert edited != baseline
+    with patch.dict(os.environ, TANDOOR_OUT=str(root / "clean"), TANDOOR_CACHE="off"):
+        assert build("--offline") == edited
+    assert lock.read_text() == original
+
+    # A valid list of the same JARs in a different order is unsafe to launch.
+    section = next(s for s in original.split("\n\n") if s.startswith("[runtime :helper]"))
+    header, *entries = section.splitlines()
+    reordered = "\n".join([header, *reversed(entries)])
+    assert reordered != section.rstrip()
+    lock.write_text(original.replace(section.rstrip(), reordered))
+    refused = tandoor(root, *flags, "--offline", ok=False)
+    assert "runtime" in str(refused).lower(), refused
+    lock.write_text(original)
+
+    for key in ("runtime", "runtimeFiles"):
+        saved = helper.pop(key)
+        drift = write(root, "drift.json", json.dumps(model))
+        refusal = tandoor(root, "check", *scoped, "--model", str(drift), "--offline", ok=False)
+        assert ":helper" in str(refusal) and "runtime" in str(refusal).lower(), refusal
+        helper[key] = saved
 
 
 def check(root):
     gradle = os.environ.get("GRADLE") or next(
         Path.home().glob(".gradle/wrapper/dists/gradle-9.9.4-bin/*/gradle-9.9.4/bin/gradle"), None)
     assert gradle, "Set GRADLE to the Gradle 9.9.4 executable"
-    write(root, "gradlew", f'#!/bin/sh\nexec "{gradle}" "$@"\n').chmod(0o755)
+    write(root, "gradlew", f'#!/bin/sh\nexec "{gradle}" "$@" :helper:runtimeReport\n').chmod(0o755)
     write(root, "settings.gradle", """pluginManagement { repositories { mavenCentral(); google(); gradlePluginPortal() } }
 dependencyResolutionManagement { repositories { mavenCentral(); google() } }
 rootProject.name = 'android-scope'
@@ -37,10 +90,36 @@ dependencies { implementation project(':shared') }
     write(root, "app/src/main/AndroidManifest.xml", '<manifest><application/></manifest>')
     # Gradle chooses two variants of kotlin-test. The second contributes
     # kotlin-test-junit even though the primary artifact was already visited.
-    write(root, "helper/build.gradle", """plugins { id 'org.jetbrains.kotlin.jvm' }
-dependencies { testImplementation 'org.jetbrains.kotlin:kotlin-test:VERSION' }
+    write(root, "helper/build.gradle", """import java.security.MessageDigest
+plugins { id 'org.jetbrains.kotlin.jvm'; id 'application' }
+application { mainClass = 'sample.MainKt' }
+dependencies {
+    compileOnly 'com.google.code.gson:gson:2.10.1'
+    runtimeOnly 'commons-codec:commons-codec:1.17.1'
+    testImplementation 'org.jetbrains.kotlin:kotlin-test:VERSION'
+}
 test { useJUnit() }
+// Compute an independent reference from the class path used by JavaExec.
+tasks.register('runtimeReport') {
+    doLast {
+        def jars = tasks.run.classpath.files - sourceSets.main.output.files
+        file('runtime.sha256').text = jars.collect {
+            MessageDigest.getInstance('SHA-256').digest(it.bytes).encodeHex()
+        }.join('\\n')
+    }
+}
 """.replace("VERSION", VERSION))
+    write(root, "helper/src/main/kotlin/Compile.kt", """package sample
+fun compileOnlyType(value: com.google.gson.Gson) = value.toString()
+""")
+    write(root, "helper/src/main/kotlin/Main.kt", """package sample
+fun main() {
+    val codec = Class.forName("org.apache.commons.codec.digest.DigestUtils")
+    val text = checkNotNull(codec.classLoader.getResource("sample/message.txt")).readText()
+    println(codec.getMethod("sha256Hex", String::class.java).invoke(null, text))
+}
+""")
+    message = write(root, "helper/src/main/resources/sample/message.txt", "runtime ready")
     write(root, "helper/src/test/kotlin/HelperTest.kt", "import kotlin.test.Test\nclass HelperTest { @Test fun ok() {} }")
     desktop = write(root, "desktop/build.gradle", """plugins { id 'org.jetbrains.kotlin.multiplatform' }
 kotlin { jvm("desktop") }
@@ -99,6 +178,8 @@ kotlin {
     saved = ("--model", model, "--offline")
     verified = tandoor(root, "check", *scoped, *saved)
     assert verified["gaps"] == verified["order"] == [], verified
+    with patch.dict(os.environ, TANDOOR_STRICT_IMPORT="1"):
+        check_runtime(root, message, data, scoped)
     unscoped = tandoor(root, "check", *saved, ok=False)
     assert "scope differs" in str(unscoped), unscoped
 
@@ -112,11 +193,20 @@ kotlin {
     assert "KMP Android namespace or SDK differs" in str(mismatch), mismatch
 
     # Even a desktop Gradle script can affect Android during configuration.
-    desktop.write_text(desktop.read_text() + "\n// changed after import\n")
+    script = desktop.read_text()
+    desktop.write_text(script + "\n// changed after import\n")
     stale = tandoor(root, "check", *scoped, *saved, ok=False)
     assert "saved model does not match the Gradle inputs" in str(stale), stale
     assert (root / "tandoor.lock").read_bytes() == lock
-    print("Android-only import, full model retention, offline verification and strict refusals passed.")
+    desktop.write_text(script)
+
+    # A refused reimport leaves the checkout pending, so exercise it last.
+    targets["android"]["namespace"] = "sample.shared"
+    modules[":helper"]["runtimeFiles"][0]["sha256"] = "0" * 64
+    drift.write_text(json.dumps(data))
+    refusal = tandoor(root, "import", *scoped, "--model", str(drift), "--offline", ok=False)
+    assert ":helper" in str(refusal) and "runtime" in str(refusal).lower(), refusal
+    print("Android-only import, locked JVM application launch, offline verification and strict refusals passed.")
 
 
 if __name__ == "__main__":

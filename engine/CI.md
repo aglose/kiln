@@ -33,6 +33,34 @@ For projects with `lint.checkDependencies`, collect the app report alongside any
 
 The [signing fixture](tests/legacy_signing.py) verifies v1 and v2 on API 21 and 23 APKs, v2 on API 24 and the signatures of both the test and target APKs. It verifies a JCEKS-signed app bundle with `jarsigner` and checks that incorrect passwords leave the previous APK and bundle intact. The [device job](../.github/workflows/engine-device.yml) checks that Android 16 compiled a release fixture using the supplied dex metadata. No signing keys or APKs are uploaded by these checks.
 
+## Launch an imported JVM helper
+
+An Android-only import keeps ordinary JVM modules. For a standalone Gradle
+`application` whose runtime dependencies are external JARs, import with the
+current engine and commit the updated lock. Run the helper with its main
+class and the ordered paths returned by the build. For example, in Python
+from the project root, replace `:helper` and `sample.MainKt` with the module
+and main class used by your job.
+
+```python
+import json, os, subprocess
+
+result = json.loads(subprocess.check_output(
+    ["tandoor", "build", ":helper", "--runtime-classpath", "--locked", "--json"],
+    env=dict(os.environ, TANDOOR_STRICT_IMPORT="1")))
+subprocess.run([os.path.join(os.environ["JAVA_HOME"], "bin", "java"),
+                "-cp", os.pathsep.join(result["runtimeClasspath"]), "sample.MainKt"],
+               check=True)
+```
+
+`runtimeClasspath` starts with the built JAR, followed by the runtime JARs
+in Gradle order. These absolute paths are local to the runner. Reimport
+after relocking. Keep Gradle for project or local file runtime dependencies
+and check any custom `run` task behavior, JVM arguments and environment
+separately. The [mixed Android and JVM fixture](tests/android_only.py)
+compares the ordered dependency hashes against Gradle’s `run` task, launches
+the helper and checks an offline resource edit against a clean JAR.
+
 ## Reuse across machines
 
 Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful main-branch build. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
