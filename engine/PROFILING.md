@@ -1,6 +1,6 @@
 # Profiling incremental builds on DuckDuckGo
 
-The [incremental profile workflow](../.github/workflows/engine-profile.yml) runs weekly, on demand and on pull requests that change the harness, workflow or Kotlin compilation and delegation logic. It builds the pinned DuckDuckGo `playDebug` variant, then compares three separate Kotlin edits with clean rebuilds. Download the `duckduckgo-profile` artifact for the JSON report. The workflow checks correctness. Runner load can affect elapsed time, so it has no speed threshold.
+The [incremental profile workflow](../.github/workflows/engine-profile.yml) runs weekly, on demand and on pull requests that change the harness or workflow. It builds the pinned DuckDuckGo `playDebug` variant, then compares three separate Kotlin edits with clean rebuilds. Download the `duckduckgo-profile` artifact for the JSON report. The workflow checks correctness. Runner load can affect elapsed time, so it has no speed threshold.
 
 ## Reproduce a run
 

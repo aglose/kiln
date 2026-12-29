@@ -14,6 +14,6 @@ Tandoor makes Gradle builds start faster, without changing them. The recipes are
 
 Rules: measure before and after with the same command; change one thing at a time; never claim a gain you did not measure; never push to a main branch; never put `GRADLE_ENCRYPTION_KEY` in a file or a log.
 
-Working on the engine: `cargo test --workspace` in `engine/`. What it builds must stay equal, byte for byte, to its own clean build after any edit.
+Working on the engine: `cargo test --workspace` in `engine/`. Pull requests run only a short check, so before merging run the full suite's part that covers the change: `gh workflow run engine-full.yml --ref BRANCH -f suite=NAME` (`engine/CI.md` lists them). Put related changes in one pull request, and push when it is ready, because every push costs a run. What it builds must stay equal, byte for byte, to its own clean build after any edit.
 
 Working on Tandoor itself: `python3 tests/run.py GRADLE_FOLDER...` must pass on at least Gradle 8.6, 8.14, 9.0 and the newest. `gradle/tandoor.init.gradle` is part of Gradle's cache key, so an edit there makes every saved setup useless once. When in doubt, Tandoor must run more, never less.

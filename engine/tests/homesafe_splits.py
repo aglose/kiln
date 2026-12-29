@@ -10,8 +10,9 @@ from homesafe import Blocked
 from homesafe_release import normalize_expected_abis
 from homesafe_split_compare import compare_archives
 
-# bundletool-all 1.18.3, also pinned in .github/workflows/test.yml.
+# bundletool-all 1.18.3, also pinned in .github/workflows/engine-full.yml.
 BUNDLETOOL_SHA256 = "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"
+HOMESAFE_PACKAGE = "com.meticulouscreations.homesafe"
 DEVICES = (("arm64-v8a", 36, ("en",)), ("x86_64", 34, ("en", "es")))
 
 
@@ -107,7 +108,8 @@ def compare_splits(reference, candidate, *, bundletool, expected_package, expect
                     outputs.append(output)
                 matched = compare_archives(*outputs, abi=None if no_native else abi,
                                            expected_package=expected_package,
-                                           expected_version_code=expected_version_code, env=clean)
+                                           expected_version_code=expected_version_code, env=clean,
+                                           required_locales=locales if expected_package == HOMESAFE_PACKAGE else ())
                 if type(matched) is not int or matched < 1:
                     raise Blocked("no matched split APKs")
                 count += matched

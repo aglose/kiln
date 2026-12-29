@@ -4,25 +4,9 @@ on:
     paths:
       - '.github/workflows/engine-kotlinconf.yml'
       - 'engine/tests/*kotlinconf*.py'
-      - 'engine/tests/ci_restore.py'
       - 'engine/tests/kotlinconf_fourway/**'
-      - 'engine/benchmarks/kotlinconf/jvm-fourway.json'
-      - 'engine/tests/headless.sh'
-      - 'engine/tests/d8_metadata.py'
-      - 'engine/tests/duckduckgo_build.py'
-      - 'engine/tests/duckduckgo_profile.py'
-      - 'engine/tests/install_sdk.py'
-      - 'engine/crates/tandoor/src/compose*.rs'
-      - 'engine/crates/tandoor/src/compile.rs'
-      - 'engine/crates/tandoor/src/cache.rs'
-      - 'engine/crates/tandoor/src/engine.rs'
-      - 'engine/crates/tandoor/src/kmp.rs'
-      - 'engine/crates/tandoor/src/kotlin_history.rs'
-      - 'engine/crates/tandoor/src/kotlin_history/**'
-      - 'engine/crates/tandoor/src/lock.rs'
-      - 'engine/crates/tandoor/src/package.rs'
-      - 'engine/worker/src/tandoor/D8Tool.java'
-      - 'engine/worker/src/tandoor/Kotlin.java'
+  schedule:
+    - cron: '53 5 * * 5'
   workflow_dispatch:
 permissions: { contents: read }
 concurrency:
