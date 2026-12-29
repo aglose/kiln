@@ -328,6 +328,9 @@ impl Lock {
     /// The second list says less: these class paths of the compilers only have another order. It counts for nothing unless two libraries have the same class.
     pub fn against_project(&self, m: &Value, project: &Project) -> (Vec<String>, Vec<String>) {
         let (mut out, mut order) = (vec![], vec![]);
+        for x in crate::jvm::applications(m) {
+            if let Err(e) = crate::jvm::compare(self, x) { out.push(e); }
+        }
         // Gradle names a project once, even when several target compilations
         // have independent class paths. Compare each with its own lock section.
         let mut paths = Vec::new();
@@ -406,8 +409,9 @@ impl Lock {
                     .or_else(|| standalone_target.and_then(|t| t["runtime"].as_array()))
                     .into_iter().flatten().filter_map(|e| e["module"].as_str().or(e["lib"].as_str())).collect();
                 let mut names: Vec<(u64, usize, String)> = vec![]; let mut seen = HashSet::new();
+                let compare_local = ours == "kapt" || x["jvmApplication"] == true && theirs == "runtime";
                 for (i, e) in a.iter().enumerate() {
-                    if ours == "kapt" && e["local"] == true {
+                    if compare_local && e["local"] == true {
                         for f in e["files"].as_array().into_iter().flatten().filter_map(Value::as_str) {
                             let root = std::path::Path::new(m["root"].as_str().unwrap_or(""));
                             let name = std::path::Path::new(f).strip_prefix(root)
@@ -443,7 +447,7 @@ impl Lock {
                 }
                 for e in a.iter().filter(|e| e["unresolved"].is_string()) { let s = format!("Gradle itself does not find {} ({})", e["unresolved"].as_str().unwrap(), e["why"].as_str().unwrap_or("no reason given")); if !out.contains(&s) { out.push(s); } }
                 names.sort(); let me = if fixtures || ours == "kapt" { "-" } else { path.strip_suffix("@test").or_else(|| path.strip_suffix("@androidTest")).unwrap_or("-") }; // Gradle adds a module to the class path of its tests in different ways.
-                let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let tandoor: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| ours == "kapt" || !n.starts_with("./")).map(|n| aliases.get(n).copied().unwrap_or_else(|| n.split('#').next().unwrap())).collect(); if gradle == tandoor { continue; }
+                let gradle: Vec<&str> = names.iter().map(|n| n.2.as_str()).filter(|n| *n != me).collect(); let tandoor: Vec<&str> = mine.iter().filter(|n| *n != me).filter(|n| compare_local || !n.starts_with("./")).map(|n| aliases.get(n).copied().unwrap_or_else(|| n.split('#').next().unwrap())).collect(); if gradle == tandoor { continue; }
                 let (g, k): (BTreeSet<&str>, BTreeSet<&str>) = (gradle.iter().copied().collect(), tandoor.iter().copied().collect()); let (less, more): (Vec<&str>, Vec<&str>) = (g.difference(&k).copied().collect(), k.difference(&g).copied().collect()); let short = |l: &[&str]| l.iter().take(8).copied().collect::<Vec<_>>().join(", ") + if l.len() > 8 { " ..." } else { "" };
                 let to = if less.is_empty() && more.is_empty() && ours != "kapt" && (ours != "runtime" || unit || fixtures) { &mut order } else { &mut out }; to.push(if less.is_empty() && more.is_empty() { let i = (0..gradle.len()).find(|&i| Some(&gradle[i]) != tandoor.get(i)).unwrap_or(0); format!("{path}: the {ours} class path has another order than Gradle's, from place {} on: {} instead of {}", i + 1, tandoor.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")) } else { format!("{path}: the {ours} class path differs: only Gradle has {}; only Tandoor has {}", if less.is_empty() { "nothing".into() } else { short(&less) }, if more.is_empty() { "nothing".into() } else { short(&more) }) });
             }
