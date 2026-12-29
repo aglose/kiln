@@ -69,6 +69,13 @@ public class TaxTest {
 }
 """)
     ran = root / "ran.txt"
+    # With .tandoor, Axiom 0.14.0 reported a successful snapshot of zero classes.
+    output = env.pop("TANDOOR_OUT")
+    for invalid in (None, "build/classes/tandoor", str(root / "other/build/classes/tandoor")):
+        if invalid is not None:
+            env["TANDOOR_OUT"] = invalid
+        assert "TANDOOR_OUT" in capture("invalid", success=False)
+    env["TANDOOR_OUT"] = output
     assert json.loads(test())["passed"] == 2
     assert json.loads(test())["modules"][0]["same"] and not ran.read_text()
 
