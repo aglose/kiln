@@ -149,6 +149,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--export-axiom needs a new file")?;
             if want.export_axiom.replace(PathBuf::from(path)).is_some() { return Err("pass --export-axiom once".into()); }
         }
+        Some(o @ "runtime-classpath") => { opt.insert(o, String::new()); }
         Some("module") if opt.contains_key("module") => return Err("pass --module once".into()),
         Some("helper-apk") => {
             let path = i.next().filter(|p| !p.is_empty() && !p.starts_with("--")).ok_or("--helper-apk needs a file")?;
@@ -160,7 +161,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             if targets.contains(name) { return Err(format!("duplicate target {name}")); }
             targets.push(name.clone());
         }
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("runtime-classpath" | "framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "android-only" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "android-only" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if let Some(path) = &want.export_axiom {
         if plain.first() != Some(&"test") { return Err("--export-axiom is for tandoor test".into()); }
         if !want.only.is_empty() || !want.define.is_empty() { return Err("--export-axiom cannot be used with --only or --define".into()); }
