@@ -192,6 +192,9 @@ impl Engine {
         }
         if m.kind != ModuleKind::AndroidApplication { return Ok(out); }
         if m.features.google_services {
+            if self.lock.list("import").len() == 2 {
+                crate::moving::google_inputs(&self.p.root, m, &self.variant(m).name)?;
+            }
             let mut places: Vec<PathBuf> = self.sets(m).iter().rev().map(|x| dir.join("src").join(x)).collect(); places.push(dir.clone());
             let f = places.iter().map(|d| d.join("google-services.json")).find(|f| f.is_file()).ok_or_else(|| format!("{}: googleServices needs google-services.json in {}", m.path, m.dir))?;
             add("google-services", &bytes(android(generated::google_services(&f, &fs::read_to_string(&f).map_err(err(&f))?, &self.app_id(m)?.0))?))?;
