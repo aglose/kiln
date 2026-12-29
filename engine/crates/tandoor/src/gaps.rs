@@ -1719,6 +1719,42 @@ mod tests {
     }
 
     #[test]
+    fn profileable_is_compared_for_the_selected_build_type_only() {
+        let gradle = |variant: &str, debug: bool| serde_json::json!({
+            "variant": variant, "kind": "androidApplication",
+            "android": {"standardDebugCredentials": true, "buildTypes": [
+                {"name": "debug", "profileable": debug, "debuggable": true},
+                {"name": "release", "profileable": false},
+                {"name": "benchmarkRelease", "profileable": true, "fallbacks": ["release"]},
+                {"name": "nonMinifiedRelease", "profileable": true, "fallbacks": ["release"]},
+                {"name": "staging", "profileable": true},
+            ]},
+            "effective": {"buildType": variant, "sets": ["main", variant], "profileable": if variant == "debug" { debug } else { true }}
+        });
+        let found = |model: &Value, ours: &str| gaps_with(&model.to_string(), ours).into_iter()
+            .filter(|l| l.contains("profileable")).collect::<Vec<_>>().join("; ");
+        let ours = "baselineProfile {}
+  buildTypes [benchmarkRelease: { like :release }, nonMinifiedRelease: { like :release, profileable false }, staging: { like :release }]";
+        assert_eq!(found(&gradle("debug", false), ours), "");
+        // The selected type is still compared, both what its script says and what its manifest got.
+        assert!(found(&gradle("debug", true), ours).contains("profileable debug"));
+        for variant in ["benchmarkRelease", "nonMinifiedRelease", "staging"] {
+            let gaps = found(&gradle(variant, false), ours);
+            assert!(gaps.contains(&format!("profileable {variant}")) && gaps.contains(&format!("for {variant}")), "{gaps}");
+            assert!(!["benchmarkRelease", "nonMinifiedRelease", "staging"].iter()
+                .any(|other| *other != variant && gaps.contains(other)), "{gaps}");
+        }
+        // An old model that does not name its build type hides nothing.
+        let mut old = gradle("debug", false);
+        old["effective"]["buildType"] = Value::Null;
+        old["variant"] = "demoDebug".into();
+        let p = "baselineProfile {}
+  flavors [demo: { dimension :tier }]
+  buildTypes [staging: { like :release }]";
+        assert!(found(&old, p).contains("profileable staging"));
+    }
+
+    #[test]
     fn desktop_compose_only_accepts_verified_empty_generator_roots() {
         let root = std::env::temp_dir().join(format!("tandoor-desktop-{}", crate::files::unique()));
         let base = root.join("app");

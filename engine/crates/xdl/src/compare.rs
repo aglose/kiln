@@ -338,11 +338,15 @@ impl Compare<'_> {
         });
 
         if let Some(types) = g["buildTypes"].as_array() {
+            // The model describes one variant. A project written by hand also has the types that
+            // Gradle's plugins make for the other variants, which are compared when they are selected.
+            let known = selected.is_some_and(|s| types.iter().any(|b| b["name"] == s));
             for b in types {
                 let Some(name) = b["name"].as_str().filter(|name| !omitted(name)) else { continue };
                 let ours = a.build_types.iter().find(|bt| bt.name == name).and_then(|bt| bt.profileable);
                 if baseline && crate::convert::profile_build_type(name) && selected == Some(name) || b["profileable"] == true || ours.is_some() {
-                    self.line(&format!("profileable {name}"), shown(&b["profileable"]), ours.map(|v| v.to_string()), "");
+                    self.line(&format!("profileable {name}"), shown(&b["profileable"]), ours.map(|v| v.to_string()),
+                        if known && selected != Some(name) { "it belongs to another variant than the one this model describes" } else { "" });
                 }
             }
             self.sets("pseudoLocalesEnabled",
