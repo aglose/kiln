@@ -160,9 +160,10 @@ impl Repos {
             return self.snapshot_file(id, v, &file, false)?.map(|(bytes, repo, _)| (bytes, repo))
                 .ok_or_else(|| format!("missing snapshot POM for {file}"));
         }
+        let mut allow_gradle = false;
         for (i, r) in self.list.iter().enumerate() {
             if r.module_directory.is_some() || !r.allows(id, v) { continue; } let own = self.kept(i, id, v, "pom"); if let Ok(b) = fs::read(&own) { return Ok((b, i)); } if self.kept(i, id, v, "none").exists() { continue; }
-            if self.net.offline { if let Some(p) = self.in_gradle(id, v, &file) { return fs::read(&p).map(|b| (b, ANYWHERE)).map_err(|e| e.to_string()); } }
+            allow_gradle = self.net.offline;
             if r.url == GOOGLE && !self.net.offline && !self.at_google(&id.0) { asked.push((i, false)); continue; }
             match self.net.get(&format!("{}{}{file}", r.url, Repos::folder(id, v))) {
                 Ok(Some(b)) => { write(&own, &b)?; for (o, sure) in asked { if sure { write(&self.kept(o, id, v, "none"), b"")?; } } return Ok((b, i)); }
@@ -172,6 +173,13 @@ impl Repos {
                 // index offline, a later eligible repository can still have the POM.
                 Err(e) if self.net.offline && !r.url.starts_with("file:") => { problem.get_or_insert(e.to_string()); }
                 Err(e) => return Err(e.to_string()),
+            }
+        }
+        // A Gradle cache hit has no repository identity. Use it only after
+        // every eligible repository has had a chance to supply its own POM.
+        if allow_gradle {
+            if let Some(p) = self.in_gradle(id, v, &file) {
+                return fs::read(&p).map(|b| (b, ANYWHERE)).map_err(|e| e.to_string());
             }
         }
         if problem.is_none() { for &(i, sure) in &asked { if sure { if let Some(b) = self.surely(&format!("{}{}{file}", self.list[i].url, Repos::folder(id, v))).map_err(|e| e.to_string())? { write(&self.kept(i, id, v, "pom"), &b)?; return Ok((b, i)); } } } }
@@ -400,6 +408,32 @@ mod tests {
         assert!(repos.verified_gradle_copy(&id, "2", name, &url).is_none());
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn offline_prefers_repository_poms_to_unscoped_gradle_copies() {
+        let dir = std::env::temp_dir().join(format!("tandoor-offline-origin-{}", std::process::id()));
+        let id = ("org.example".into(), "library".into());
+        let gradle = dir.join("gradle");
+        write(&gradle.join("org.example/library/1/hash/library-1.pom"), b"unscoped").unwrap();
+        let local = Repo::new("local", &format!("file://{}", dir.join("repo").display()));
+        let mut repos = Repos::new(vec![Repo::new("google", GOOGLE), local, Repo::new("central", CENTRAL)],
+            Net::new(true, vec![]), &dir.join("metadata"), Some(gradle), HashMap::new());
+        write(&dir.join("repo/org/example/library/1/library-1.pom"), b"local").unwrap();
+        write(&repos.kept(1, &id, "1", "none"), b"").unwrap();
+        write(&repos.kept(2, &id, "1", "pom"), b"central").unwrap();
+        assert_eq!(repos.find_pom(&id, "1").unwrap(), (b"central".to_vec(), 2));
+        assert!(!repos.kept(0, &id, "1", "none").exists());
+
+        // An earlier eligible file repository still wins over a later retained POM.
+        fs::remove_file(repos.kept(1, &id, "1", "none")).unwrap();
+        assert_eq!(repos.find_pom(&id, "1").unwrap(), (b"local".to_vec(), 1));
+        for i in [1, 2] { repos.list[i].not.push("org.example".into()); }
+        assert_eq!(repos.find_pom(&id, "1").unwrap(), (b"unscoped".to_vec(), ANYWHERE));
+        write(&repos.kept(0, &id, "1", "none"), b"").unwrap();
+        assert!(repos.find_pom(&id, "1").is_err());
+        assert_eq!(repos.requests().0, 0);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn offline_looks_in_later_eligible_caches_without_gradle() {
         let dir = std::env::temp_dir().join(format!("tandoor-offline-{}", std::process::id()));
