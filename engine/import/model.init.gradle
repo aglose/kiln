@@ -1544,9 +1544,47 @@ def composeResources = { p, kmp ->
       ct.taskDependencies.getDependencies(ct).empty && ct.finalizedBy.getDependencies(ct).empty
   }
   def base = p.file("build/generated/compose/resourceGenerator")
+  def customDirs = attempt { res.'getCustomResourceDirectories$compose'() }
+  if (customDirs == null) {
+    kmp.gaps << "Compose Multiplatform resource directories"
+    return
+  }
+  def custom = null
+  if (!customDirs.isEmpty()) {
+    // Read a single concrete source tree, never a task's output. The
+    // converter and copy task must independently agree with this provider.
+    custom = attempt {
+      if (dirs || customDirs.size() != 1 || !customDirs.containsKey("commonMain")) return null
+      def provider = customDirs.commonMain
+      if (!p.files(provider).buildDependencies.getDependencies(null).empty) return null
+      def root = p.projectDir.toPath()
+      def path = provider.get().asFile.toPath()
+      if (!path.startsWith(root) || path == root || path.normalize() != path ||
+          path.startsWith(p.layout.buildDirectory.get().asFile.toPath()) ||
+          !path.toFile().isDirectory() || path.toRealPath() != root.toRealPath().resolve(root.relativize(path))) return null
+      def relative = root.relativize(path)
+      if (relative.toString().startsWith("~") || relative.any { component ->
+        def name = component.toString()
+        name.toLowerCase(Locale.ROOT) in [".git", ".gradle", ".tandoor", "build", "generated"] ||
+          name.endsWith(".") || name.contains(":") || name.contains("\\") ||
+          // Rust str::trim includes non-breaking spaces that String.strip leaves intact.
+          name.find(/(?U)^\s|\s$|\p{Cc}/)
+      }) return null
+      def regular = java.nio.file.Files.walk(path).withCloseable { stream ->
+        stream.allMatch { entry ->
+          !java.nio.file.Files.isSymbolicLink(entry) && (entry.toFile().directory || entry.toFile().file)
+        }
+      }
+      regular ? path.toFile() : null
+    }
+    if (custom == null) {
+      kmp.gaps << "Compose Multiplatform resource directories (expected one static commonMain directory inside the module)"
+      return
+    }
+  }
   def prepared = { set -> new File(base, "preparedResources/$set/composeResources") }
   def preparation = { set ->
-    def input = p.file("src/$set/composeResources")
+    def input = custom != null && set == "commonMain" ? custom : p.file("src/$set/composeResources")
     def xml = p.tasks.findByName("convertXmlValueResourcesFor" + cap(set))
     def copy = p.tasks.findByName("copyNonXmlValueResourcesFor" + cap(set))
     def prepare = p.tasks.findByName("prepareComposeResourcesTaskFor" + cap(set))
@@ -1557,11 +1595,6 @@ def composeResources = { p, kmp ->
   }
   def sets = kmp.sourceSets.keySet().findAll { it.endsWith("Main") }
   def inputs = sets.collect(prepared)
-  def customDirs = attempt { res.'getCustomResourceDirectories$compose'() }
-  if (customDirs == null) {
-    kmp.gaps << "Compose Multiplatform resource directories"
-    return
-  }
   if (res.generateResClass == res.never && dirs.isEmpty() && customDirs.isEmpty()) {
     def genKotlin = new File(base, "kotlin").toPath().toAbsolutePath().normalize()
     def hasGenKotlinDirs = kmp.sourceSets.values().any { ss ->
@@ -1601,7 +1634,7 @@ def composeResources = { p, kmp ->
     }
     return
   }
-  if (dirs != ["commonMain"] || !customDirs.isEmpty()) {
+  if (custom == null && dirs != ["commonMain"]) {
     kmp.gaps << "Compose Multiplatform resource directories (expected only src/commonMain/composeResources)"
     return
   }
@@ -1664,6 +1697,7 @@ def composeResources = { p, kmp ->
     return
   }
   kmp.composeResources = [packageOfResClass: res.packageOfResClass, nameOfResClass: res.nameOfResClass, publicResClass: res.publicResClass]
+  if (custom != null) kmp.composeResources.sourceDirectory = rel(p.projectDir, custom).replace(File.separator, "/")
 }
 
 // Extract verified Compose Desktop JVM application settings and verify that

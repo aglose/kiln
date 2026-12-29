@@ -412,6 +412,10 @@ pub fn compose_resources(m: &Json) -> Option<ComposeResources> {
         package: text(r, "packageOfResClass").filter(|s| !s.is_empty())?,
         class_name: text(r, "nameOfResClass").filter(|s| !s.is_empty())?,
         public: r["publicResClass"].as_bool()?,
+        source_directory: match r.get("sourceDirectory") {
+            None => None,
+            Some(dir) => Some(dir.as_str().filter(|s| ComposeResources::valid_source_directory(s))?.to_owned()),
+        },
     })
 }
 
@@ -946,6 +950,9 @@ impl Names<'_> {
                 facts.push(Fact::one("composeResources.packageOfResClass", quote(&res.package)));
                 facts.push(Fact::one("composeResources.nameOfResClass", quote(&res.class_name)));
                 facts.push(Fact::one("composeResources.publicResClass", res.public.to_string()));
+                if let Some(dir) = res.source_directory {
+                    facts.push(Fact::one("composeResources.sourceDirectory", quote(&dir)));
+                }
             }
             let parents = kmp_parents(k)?;
             let mut active = BTreeSet::new();
@@ -2295,6 +2302,37 @@ mod tests {
         assert!(!is_hot_reload_dev(&m, "devCompileOnly"));
         m["plugins"] = serde_json::json!(["org.gradle.thirdparty.ApplicationPlugin"]);
         assert_eq!(unknown_plugins(&m), ["ApplicationPlugin"]);
+    }
+
+    #[test]
+    fn compose_resource_directory_survives_import_and_is_part_of_model_equality() {
+        let mut model = serde_json::json!({
+            "name": "demo", "root": "/tmp/demo", "modules": [{
+                "path": ":shared", "dir": "shared", "kind": "kmpLibrary", "plugins": [COMPOSE_PLUGIN],
+                "versions": {"kotlin": "2.4.21"},
+                "kmp": {"targets": {"jvm": {"java": 17}}, "composeResources": {
+                    "plugin": COMPOSE_PLUGIN_HASHES[0], "packageOfResClass": "demo.resources",
+                    "nameOfResClass": "Res", "publicResClass": false
+                }}
+            }]
+        });
+        let default = compose_resources(&model["modules"][0]).unwrap();
+        assert_eq!(default.source_directory, None);
+        model["modules"][0]["kmp"]["composeResources"]["sourceDirectory"] = Json::from("assets/common data");
+        let done = convert(&model, &Catalog::default()).unwrap();
+        let files = vec![("shared".into(), done.files[1].1.clone())];
+        let sources = Sources::parse(Path::new("/tmp/demo"), done.files[0].1.clone(), None, files).unwrap();
+        let p = Evaluated::new(&sources).project().unwrap();
+        let settings = p.module(":shared").unwrap().features.compose_resources.as_ref().unwrap();
+        assert_eq!(settings.source_directory.as_deref(), Some("assets/common data"));
+        assert_ne!(settings, &default);
+        assert_eq!(Some(settings), compose_resources(&model["modules"][0]).as_ref());
+        for invalid in [Json::Null, Json::from(42), Json::from("../escape"), Json::from(r"src\other"),
+                        Json::from("build/generated"), Json::from("src/\nassets")] {
+            model["modules"][0]["kmp"]["composeResources"]["sourceDirectory"] = invalid;
+            assert!(compose_resources(&model["modules"][0]).is_none());
+            assert!(!unknown_plugins(&model["modules"][0]).is_empty());
+        }
     }
 
     #[test]

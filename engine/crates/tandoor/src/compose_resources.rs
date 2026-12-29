@@ -221,7 +221,8 @@ pub(super) fn children(dir: &Path) -> Res<Vec<String>> {
             .map_err(|_| "invalid UTF-8 resource filename")?;
         // Gradle excludes Finder metadata. Other dot files can reach the
         // runtime archives, but Tandoor's packaging omits hidden paths.
-        if name == ".DS_Store" {
+        let ty = entry.file_type().map_err(files::err(&entry.path()))?;
+        if name == ".DS_Store" && ty.is_file() {
             continue;
         }
         if name.starts_with('.') || name.contains('\\') {
@@ -230,7 +231,6 @@ pub(super) fn children(dir: &Path) -> Res<Vec<String>> {
                 entry.path().display()
             ));
         }
-        let ty = entry.file_type().map_err(files::err(&entry.path()))?;
         if !(ty.is_file() || ty.is_dir()) {
             return Err(format!(
                 "unsupported Compose resource {}",

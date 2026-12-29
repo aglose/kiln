@@ -5,11 +5,11 @@ use crate::{
     engine::{hash, Res},
     files,
 };
-use tandoor_xdl::project::Module;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+use tandoor_xdl::project::{ComposeResources, Module};
 
 pub fn sources(at: &Path, common: bool) -> PathBuf {
     at.join("compose-generated")
@@ -34,36 +34,81 @@ fn fingerprint(dir: &Path, hashes: &files::Hashes) -> Res<String> {
     Ok(hash(parts))
 }
 
+// Missing conventional inputs are fine. Never look through a symlink, even
+// when checking for a second tree in a platform source set.
+fn directory(path: &Path) -> Res<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => Err(format!(
+            "unsupported Compose resource symlink {}",
+            path.display()
+        )),
+        Ok(meta) => Ok(meta.is_dir()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(files::err(path)(e)),
+    }
+}
+
+fn source(root: &Path, m: &Module, custom: Option<&str>) -> Res<PathBuf> {
+    let kmp = m.kotlin.kmp.is_some();
+    let relative = if let Some(path) = custom {
+        if !kmp || !ComposeResources::valid_source_directory(path) {
+            return Err(format!(
+                "{}: invalid Compose resource sourceDirectory",
+                m.path
+            ));
+        }
+        path
+    } else if kmp {
+        "src/commonMain/composeResources"
+    } else {
+        "src/main/composeResources"
+    };
+    let module = root.join(&m.dir);
+    let mut src = root.to_owned();
+    for part in Path::new(&m.dir).join(relative).components() {
+        src.push(part);
+        if !directory(&src)? {
+            return Err(format!(
+                "{}: missing Compose resources at {}",
+                m.path,
+                module.join(relative).display()
+            ));
+        }
+    }
+    let base = module.join("src");
+    if directory(&base)? {
+        for entry in fs::read_dir(&base).map_err(files::err(&base))? {
+            let set = entry.map_err(files::err(&base))?.path();
+            if !directory(&set)? {
+                continue;
+            }
+            let dir = set.join("composeResources");
+            if (custom.is_some() || dir != src) && directory(&dir)? {
+                return Err(format!(
+                    "{}: unsupported Compose resource directory {}",
+                    m.path,
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Ok(src)
+}
+
 pub fn prepare(root: &Path, m: &Module, at: &Path, hashes: &files::Hashes) -> Res<bool> {
     let Some(opts) = &m.features.compose_resources else {
         return Ok(false);
     };
     let kmp = m.kotlin.kmp.is_some();
-    let base = root.join(&m.dir).join("src");
-    let src = base
-        .join(if kmp { "commonMain" } else { "main" })
-        .join("composeResources");
-    if !src.is_dir() {
+    let src = source(root, m, opts.source_directory.as_deref())?;
+    let out = at.join("compose-generated");
+    // TANDOOR_OUT may redirect the output tree into the module.
+    if out.starts_with(&src) || src.starts_with(&out) {
         return Err(format!(
-            "{}: missing Compose resources at {}",
-            m.path,
-            src.display()
+            "{}: Compose resources overlap generated outputs",
+            m.path
         ));
     }
-    for set in fs::read_dir(&base).map_err(files::err(&base))? {
-        let dir = set
-            .map_err(files::err(&base))?
-            .path()
-            .join("composeResources");
-        if dir != src && dir.is_dir() {
-            return Err(format!(
-                "{}: unsupported Compose resource directory {}",
-                m.path,
-                dir.display()
-            ));
-        }
-    }
-    let out = at.join("compose-generated");
     let stamp = at.join("compose-generated.inputs");
     let inputs = fingerprint(&src, hashes)?;
     // Native stamps can survive an upgrade of the Tandoor executable.
@@ -76,7 +121,7 @@ pub fn prepare(root: &Path, m: &Module, at: &Path, hashes: &files::Hashes) -> Re
         // A changed input already requires regeneration. Only traverse and
         // verify the output tree when it is a candidate for reuse.
         if let Some((previous, output)) = old.split_once(' ') {
-            if previous == key && out.is_dir() && output == fingerprint(&out, hashes)? {
+            if previous == key && directory(&out)? && output == fingerprint(&out, hashes)? {
                 return Ok(false);
             }
         }
@@ -93,7 +138,9 @@ pub fn prepare(root: &Path, m: &Module, at: &Path, hashes: &files::Hashes) -> Re
         kmp,
     )
     .map_err(|e| format!("{}: {e}", m.path))?;
-    if fingerprint(&src, hashes)? != inputs {
+    if source(root, m, opts.source_directory.as_deref())? != src
+        || fingerprint(&src, hashes)? != inputs
+    {
         return Err(format!(
             "{}: Compose resources changed during generation, build again",
             m.path
@@ -198,6 +245,110 @@ mod tests {
         assert!(run());
         assert!(!to.exists());
         assert!(!run());
+        files::remove(&root).unwrap();
+    }
+
+    fn custom_fixture() -> (PathBuf, tandoor_xdl::Project) {
+        let root = std::env::temp_dir().join(files::unique());
+        files::write(
+            &root.join("tandoor.xdl"),
+            br#"project { name "sample", tools { kotlin "2.5.0" } }"#,
+        )
+        .unwrap();
+        files::write(
+            &root.join("lib/tandoor.xdl"),
+            br#"kmpLibrary {
+                jvm {}
+                composeResources { packageOfResClass "sample.resources", sourceDirectory "art/shared" }
+            }"#,
+        )
+        .unwrap();
+        let project = tandoor_xdl::load(&root, &[]).unwrap();
+        (root, project)
+    }
+
+    #[test]
+    fn custom_tree_is_exclusive_and_invalidates_generated_outputs() {
+        let (root, project) = custom_fixture();
+        let mut module = project.module(":lib").unwrap().clone();
+        let at = root.join("out");
+        let shipped =
+            at.join("compose-generated/resources/composeResources/sample.resources/files");
+        let hashes = files::Hashes::new(&root, &at);
+        let run = |m: &Module| {
+            hashes.fresh();
+            prepare(&root, m, &at, &hashes)
+        };
+        let input = root.join("lib/art/shared/files/item");
+        files::write(&input, b"one").unwrap();
+        assert!(
+            prepare(&root, &module, &root.join("lib/art/shared"), &hashes)
+                .unwrap_err()
+                .contains("overlap")
+        );
+        assert!(run(&module).unwrap());
+        assert!(!run(&module).unwrap());
+        for set in ["commonMain", "androidMain", "jvmMain"] {
+            let extra = root.join(format!("lib/src/{set}/composeResources"));
+            fs::create_dir_all(&extra).unwrap();
+            assert!(run(&module)
+                .unwrap_err()
+                .contains("unsupported Compose resource directory"));
+            files::remove(&extra).unwrap();
+        }
+        files::remove(&input).unwrap();
+        files::remove(&root.join("lib/art/shared")).unwrap();
+        assert!(run(&module)
+            .unwrap_err()
+            .contains("missing Compose resources"));
+        let next = root.join("lib/art/next/files");
+        files::write(&next.join("item"), b"one").unwrap();
+        // The tree bytes are identical. Changing the root alone must invalidate the stamp.
+        module
+            .features
+            .compose_resources
+            .as_mut()
+            .unwrap()
+            .source_directory = Some("art/next".into());
+        assert!(run(&module).unwrap());
+        files::write(&next.join("item"), b"two").unwrap();
+        assert!(run(&module).unwrap());
+        assert_eq!(fs::read(shipped.join("item")).unwrap(), b"two");
+        fs::rename(next.join("item"), next.join("other")).unwrap();
+        assert!(run(&module).unwrap());
+        assert!(!shipped.join("item").exists());
+        assert_eq!(fs::read(shipped.join("other")).unwrap(), b"two");
+        assert!(!run(&module).unwrap());
+        assert!(source(&root, &module, Some("art/../art/next")).is_err());
+        files::remove(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_redirect_custom_inputs_or_hide_platform_trees() {
+        use std::os::unix::fs::symlink;
+        let (root, project) = custom_fixture();
+        let module = project.module(":lib").unwrap();
+        let at = root.join("out");
+        let hashes = files::Hashes::default();
+        let run = || prepare(&root, module, &at, &hashes);
+        let tree = root.join("lib/art/shared/files");
+        files::write(&tree.join("item"), b"one").unwrap();
+        assert!(run().unwrap());
+        let real = root.join("lib/art");
+        let moved = root.join("other");
+        fs::rename(&real, &moved).unwrap();
+        symlink(&moved, &real).unwrap();
+        assert!(run().unwrap_err().contains("symlink"));
+        fs::remove_file(&real).unwrap();
+        fs::rename(&moved, &real).unwrap();
+        symlink(tree.join("item"), tree.join("link")).unwrap();
+        assert!(run().unwrap_err().contains("unsupported Compose resource"));
+        fs::remove_file(tree.join("link")).unwrap();
+        let extra = root.join("lib/src/jvmMain/composeResources");
+        fs::create_dir_all(extra.parent().unwrap()).unwrap();
+        symlink(&moved, &extra).unwrap();
+        assert!(run().unwrap_err().contains("symlink"));
         files::remove(&root).unwrap();
     }
 

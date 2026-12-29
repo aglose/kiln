@@ -153,6 +153,21 @@ def check(root):
     message.write_text("alpha")
     assert parity("undo", expected()) == baseline
 
+    # Move the entire commonMain input without leaving a default tree behind.
+    shared = root / "shared"
+    old = "src/commonMain/composeResources"
+    custom = "art/shared"
+    (shared / "art").mkdir()
+    relocated = (shared / old).rename(shared / custom)
+    xdl = shared / "tandoor.xdl"
+    xdl.write_text(xdl.read_text().replace(
+        "composeResources {", f'composeResources {{ sourceDirectory "{custom}",', 1))
+    test_file = shared / "src/jvmTest/kotlin/ResourcesTest.kt"
+    test_file.write_text(test_file.read_text().replace(old, custom))
+    artifacts(root, expected())
+    (relocated / "files/nested/message.txt").write_text("delta")
+    parity("same-size edit under relocated commonMain", expected(message="delta"))
+
 
 if __name__ == "__main__":
     os.environ["TANDOOR_CACHE"] = "off"
