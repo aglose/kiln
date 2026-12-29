@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Compare Compose Multiplatform 1.13 resource import with a live Gradle build."""
+import hashlib
 import json
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -130,6 +132,7 @@ fun greeting() = UiRes.string.hello
     xdl.write_text(original)
     data = json.loads(model.read_text())
     shared = next(m for m in data["modules"] if m["path"] == ":shared")
+    assert "sourceDirectory" not in shared["kmp"]["composeResources"] and "sourceDirectory" not in original
     shared["kmp"]["composeResources"]["plugin"] = "0" * 64
     changed = write(root, "changed.json", json.dumps(data))
     error = tandoor(root, "check", "--model", str(changed), ok=False)
@@ -174,6 +177,86 @@ tasks.named('generateResourceAccessorsForCommonMain') { dependsOn extra }
     platform.parent.parent.rmdir()
     properties.write_text("")
     refused(gradle_text, "plugin ComposeHotReloadPlugin")
+    properties.write_text("org.jetbrains.compose.hot.reload.disable=true\n")
+
+    def override(path, source_set="commonMain"):
+        return gradle_text + f"""compose.resources {{
+    customDirectory('{source_set}', providers.provider {{ layout.projectDirectory.dir('{path}') }})
+}}
+"""
+
+    module = root / "shared"
+    reason = "Compose Multiplatform resource directories"
+    directory = "resources/ui"
+    custom = module / directory
+    custom.parent.mkdir()
+    default = module / "src/commonMain/composeResources"
+    default.rename(custom)
+    default.mkdir()
+    refused(override(directory), reason)
+    default.rmdir()
+    refused(override(directory, "jvmMain"), reason)
+    refused(override("missing"), reason)
+    for path in ("build/other", "generated/ui", "../outside"):
+        (module / path).mkdir(parents=True)
+        refused(override(path), reason)
+    (module / "redirect").symlink_to(custom.parent, target_is_directory=True)
+    refused(override("redirect/ui"), reason)
+    link = custom / "files/link.txt"
+    link.symlink_to("sample.txt")
+    refused(override(directory), reason)
+    link.unlink()
+    refused(gradle_text + """def producer = tasks.register('produceUi') {
+    outputs.dir('resources/ui')
+    doLast { throw new GradleException('must not run') }
+}
+compose.resources {
+    customDirectory('commonMain', producer.map { layout.projectDirectory.dir('resources/ui') })
+}
+""", reason)
+    refused(override(directory) + """tasks.named('copyNonXmlValueResourcesForCommonMain') {
+    originalResourcesDir.set(layout.projectDirectory.dir('elsewhere'))
+}
+""", "Compose Multiplatform resource preparation or packaging")
+
+    # Import writes XDL only on a fresh migration. Keep the Gradle checkout
+    # and its caches, but discard the fixture's previous generated XDL.
+    script.write_text(override(directory))
+    xdl.unlink()
+    (root / "tandoor.xdl").unlink()
+    write(custom, "files/sample.txt", "custom")
+    generate_resources(root)
+    result = tandoor(root, "import", "--offline")
+    assert not result["gaps"], result
+    shared = next(m for m in json.loads(model.read_text())["modules"] if m["path"] == ":shared")
+    assert shared["kmp"]["composeResources"]["sourceDirectory"] == directory
+    text = xdl.read_text()
+    assert f'sourceDirectory "{directory}"' in text, text
+    tandoor(root, "check", "--model", str(model))
+    xdl.write_text(text.replace(directory, "resources/other"))
+    error = tandoor(root, "check", "--model", str(model), ok=False)
+    assert "Compose resource settings differ" in str(error), error
+    xdl.write_text(text)
+
+    def artifacts():
+        expected = resources(next((module / "build/libs").glob("*.jar")))
+        assert len(expected) == 2
+        hashes = []
+        for target, key, prefix in (("jvm", "jar", ""), ("android", "aar", "assets/")):
+            path = Path(tandoor(root, "build", ":shared", "--target", target, "--locked")[key])
+            assert resources(path, prefix) == expected, target
+            hashes.append(hashlib.sha256(path.read_bytes()).digest())
+        return hashes
+
+    before = artifacts()
+    write(custom, "files/sample.txt", "updated")
+    write(custom, "values/strings.xml", '<resources><string name="hello">Updated!</string></resources>')
+    generate_resources(root)
+    edited = artifacts()
+    assert all(a != b for a, b in zip(before, edited))
+    subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+    shutil.rmtree(root / ".tandoor")
+    assert artifacts() == edited
     print("Compose resource import, JVM and Android resource bytes, settings drift and unsupported inputs passed.")
 
 
