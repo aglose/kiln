@@ -9,7 +9,8 @@ import subprocess
 import sys
 import tempfile
 
-from homesafe import classify_message
+from homesafe import Blocked, classify_message
+from homesafe_release import verify_aab_signing
 
 # A clean build to compare with must not come from the action cache.
 os.environ.setdefault("TANDOOR_CACHE", "off")
@@ -99,6 +100,24 @@ def signing_failure(report, stage):
     assert messages == [f"JDK bundle signing failed ({stage})"]
 
 
+def verify_upload_pin(bundle, store, kind):
+    # Derive the expected pin independently of the bundle and its signer output.
+    cert = subprocess.check_output([
+        jdk / "keytool", "-exportcert", "-keystore", store, "-storetype", kind,
+        "-alias", env["KEY_ALIAS"], "-storepass:env", "STORE_PASSWORD",
+    ], env=env)
+    pin = hashlib.sha256(cert).digest()
+    verified = verify_aab_signing(bundle, os.environ, pin.hex(), "candidate")
+    assert verified == pin.hex()
+    wrong = bytes([pin[0] ^ 1]) + pin[1:]
+    try:
+        verify_aab_signing(bundle, os.environ, wrong.hex(), "candidate")
+    except Blocked as error:
+        assert str(error) == "candidate AAB signing certificate fingerprint does not match expected"
+    else:
+        raise AssertionError("Accepted an incorrect upload certificate pin")
+
+
 def verify_bundles():
     java = root / "BundleFixture.java"
     java.write_text(FIXTURE)
@@ -108,7 +127,7 @@ def verify_bundles():
     p12, wrong = module / "split.p12", module / "mismatched.jks"
     subprocess.run([*fixture, "create", jks, jceks, p12, wrong], env=env, check=True)
     flags = ("--bundle", "--offline", "--locked")
-    for store in (jks, p12, jceks):
+    for store, kind in ((jks, "JKS"), (p12, "PKCS12"), (jceks, "JCEKS")):
         config.write_text(original.replace("test key.jks", store.name).replace(
             'keyAlias "fixture"', 'keyAlias { env "KEY_ALIAS" }'))
         report = build("release", *flags)
@@ -116,8 +135,7 @@ def verify_bundles():
         bundle = Path(report["bundle"])
         saved = bundle.read_bytes()
         subprocess.run([*fixture, "verify", store, bundle], env=env, check=True)
-        check = subprocess.check_output([jdk / "jarsigner", "-J-Duser.language=en", "-verify", bundle], text=True)
-        assert "jar verified." in check and "unsigned entries" not in check, check
+        verify_upload_pin(bundle, store, kind)
         assert not build("release", *flags)["steps"]
         shutil.rmtree(root / ".tandoor")
         build("release", *flags)
