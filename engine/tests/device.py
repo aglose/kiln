@@ -360,21 +360,29 @@ class StandaloneDeviceTest {
 
     // Simulate AndroidX Benchmark's file report without running ART profiling.
     @Test fun startup() = report("startup")
+    @Test fun baseline() = report("baseline")
     @Test fun invalidReport() = report("invalidReport", mismatchedPath = true)
+    @Test fun invalidRules() = report("invalidRules")
 
     private fun report(method: String, mismatchedPath: Boolean = false) {
         val dir = InstrumentationRegistry.getArguments().getString("additionalTestOutputDir") ?: return
         val inst = InstrumentationRegistry.getInstrumentation()
         check(dir.startsWith("/sdcard/Android/media/${inst.context.packageName}/tandoor-"))
         check(File(dir).isDirectory)
-        val prefix = "StandaloneDeviceTest_${method}-startup-prof"
+        val kind = if (method == "baseline") "baseline" else "startup"
+        val prefix = "StandaloneDeviceTest_${method}-$kind-prof"
         val dated = "$prefix-2026-12-25-12-00-00.txt"
         val activity = "Ltandoor/example/MainActivity;"
         val onCreate = "HSP${activity}->onCreate(Landroid/os/Bundle;)V"
         // A valid stable alias must not rescue a mismatched dated report.
         for (name in listOf("$prefix.txt", dated)) {
             val file = File(dir, name)
-            file.writeText("$onCreate\n$activity\n$onCreate\n")
+            file.writeText(when {
+                name != dated -> "Ltandoor/example/Alias;"
+                method == "baseline" -> "Ltandoor/example/Feed;\r\n"
+                method == "invalidRules" -> "Lbad"
+                else -> "$onCreate\n$activity\n$onCreate\n"
+            })
             val path = if (mismatchedPath && name == dated) "$dir/other.txt" else file.path
             inst.sendStatus(2, Bundle().apply {
                 putString("additionalTestOutputFile_$name", path)
@@ -400,7 +408,8 @@ class StandaloneDeviceTest {
         if device:
             case = "tandoor.example.standalone.StandaloneDeviceTest#"
             ordinary = run_in(":standalone", *dev_opts)
-            check_results(ordinary, {case + m: "passed" for m in ("selfInstrumented", "startup", "invalidReport")})
+            check_results(ordinary, {case + m: "passed" for m in
+                                     ("selfInstrumented", "startup", "baseline", "invalidReport", "invalidRules")})
             assert "profiles" not in ordinary, ordinary
 
             dest = proj / "generated profiles"
@@ -415,6 +424,40 @@ class StandaloneDeviceTest {
             files[0].write_bytes(b"preserve this edit")
             reject_in("--profile-output requires a new directory", *capture)
             assert files[0].read_bytes() == b"preserve this edit" and files[1].read_bytes() == expected
+
+            # Keep the exact AndroidX inputs for replay, including line endings, order and duplicates.
+            kept = proj / "private profiles"
+            replay = [":standalone", *dev_opts, "--profile-output", kept, "--keep-profile-inputs",
+                      "--only", case + "startup", "--only", case + "baseline"]
+            retained = run_in(*replay)
+            check_results(retained, {case + m: "passed" for m in ("startup", "baseline")})
+            baseline, startup = (kept / p.name for p in files)
+            inputs = kept / "inputs"
+            assert set(kept.iterdir()) == {baseline, startup, inputs}
+            assert retained["profiles"] == [{"path": str(baseline), "rules": 3},
+                                            {"path": str(startup), "rules": 2}], retained
+            assert retained.keys() == result.keys()
+            assert baseline.read_bytes() == b"Ltandoor/example/Feed;\n" + expected
+            assert startup.read_bytes() == expected
+            activity, method = expected.split(b"\n")
+            originals = {
+                inputs / "StandaloneDeviceTest_startup-startup-prof-2026-12-25-12-00-00.txt":
+                    b"\n".join((method, activity, method, b"")),
+                inputs / "StandaloneDeviceTest_baseline-baseline-prof-2026-12-25-12-00-00.txt":
+                    b"Ltandoor/example/Feed;\r\n",
+            }
+            assert not inputs.is_symlink() and all(not p.is_symlink() for p in originals)
+            assert {p: p.read_bytes() for p in inputs.iterdir()} == originals
+            edited = next(iter(originals))
+            edited.write_bytes(b"preserve raw input")
+            reject_in("--profile-output requires a new directory", *replay)
+            assert edited.read_bytes() == b"preserve raw input"
+
+            # An error during merge must not expose even the already pulled files.
+            bad = proj / "bad rules"
+            reject_in("invalid AndroidX profile descriptor", ":standalone", *dev_opts,
+                      "--profile-output", bad, "--keep-profile-inputs", "--only", case + "invalidRules")
+            assert not bad.exists()
 
             # Both tests pass on device. Neither supplies a usable file report.
             for method in ("selfInstrumented", "invalidReport"):
