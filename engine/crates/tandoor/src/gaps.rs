@@ -378,6 +378,14 @@ fn verified_google_services(x: &Value, m: &Module) -> Option<&'static str> {
     match x["variant"].as_str()? {
         "debug" if x["verifiedGoogleServicesDebug"] == true => Some("Debug"),
         "release" if x["verifiedGoogleServicesRelease"] == true => Some("Release"),
+        "nonMinifiedRelease" if x["verifiedGoogleServicesNonMinifiedRelease"] == true
+            && x["effective"]["buildType"] == "nonMinifiedRelease"
+            && x["effective"]["sets"].as_array().is_some_and(|sets|
+                sets.len() == 2 && sets[0] == "main" && sets[1] == "nonMinifiedRelease") => {
+            let mut types = x["android"]["buildTypes"].as_array()?.iter()
+                .filter(|ty| ty["name"] == "nonMinifiedRelease");
+            (types.next()?["debuggable"] == false && types.next().is_none()).then_some("NonMinifiedRelease")
+        }
         _ => None,
     }
 }
@@ -2370,6 +2378,54 @@ mod tests {
             let g = gaps(&m);
             assert!(g.iter().any(|x| x.contains("kapt processor path")), "{cfg}: {g:?}");
         }
+    }
+
+    #[test]
+    fn google_services_non_minified_release_requires_its_own_non_debug_proof() {
+        let model = serde_json::json!({
+            "kind": "androidApplication", "variant": "nonMinifiedRelease",
+            "plugins": ["com.google.gms.googleservices.GoogleServicesPlugin"],
+            "android": {"buildTypes": [{"name": "nonMinifiedRelease", "debuggable": false}]},
+            "effective": {"buildType": "nonMinifiedRelease", "sets": ["main", "nonMinifiedRelease"]},
+            "verifiedGoogleServicesNonMinifiedRelease": true,
+            "variantSources": {"res": ["ROOT/app/build/generated/res/processNonMinifiedReleaseGoogleServices"]},
+            "extraWork": [
+                "task :app:processNonMinifiedReleaseGoogleServices wired to :app:extractDeepLinksNonMinifiedRelease",
+                "task :app:processNonMinifiedReleaseGoogleServices wired to :app:mapNonMinifiedReleaseSourceSetPaths",
+                "task :app:processNonMinifiedReleaseGoogleServices wired to :app:mergeNonMinifiedReleaseResources",
+                "task :app:processNonMinifiedReleaseGoogleServices wired to :app:packageNonMinifiedReleaseResources"
+            ]
+        });
+        let gaps = |value: &Value, feature| gaps_with(&value.to_string(), feature).into_iter()
+            .filter(|g| g.contains("GoogleServices")).collect::<Vec<_>>();
+        let feature = "googleServices {}\n  buildTypes [nonMinifiedRelease: { debuggable false }]";
+        let accepted = gaps(&model, feature);
+        assert!(accepted.is_empty(), "{accepted:?}");
+        assert!(!gaps(&model, "").is_empty());
+        for (pointer, value) in [
+            ("/verifiedGoogleServicesNonMinifiedRelease", "true".into()),
+            ("/kind", "androidLibrary".into()), ("/plugins", serde_json::json!([])),
+            ("/variant", "benchmarkRelease".into()), ("/effective/buildType", "release".into()),
+            ("/effective/sets", serde_json::json!(["main", "demo", "nonMinifiedRelease"])),
+            ("/android/buildTypes/0/debuggable", true.into()),
+            ("/android/buildTypes/0/debuggable", Value::Null),
+        ] {
+            let mut bad = model.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            let blocked = gaps(&bad, feature);
+            assert!(blocked.iter().any(|g| g.contains("wired to")), "{pointer}: {blocked:?}");
+            assert!(blocked.iter().any(|g| g.contains("generated/res/")), "{pointer}: {blocked:?}");
+        }
+        let mut bad = model.clone();
+        bad.as_object_mut().unwrap().remove("verifiedGoogleServicesNonMinifiedRelease");
+        bad["verifiedGoogleServicesRelease"] = true.into();
+        assert!(!gaps(&bad, feature).is_empty());
+        let mut bad = model;
+        bad["extraWork"] = serde_json::json!(["task :app:processNonMinifiedReleaseGoogleServices wired to :app:mergeReleaseResources"]);
+        bad["variantSources"]["res"] = serde_json::json!(["ROOT/app/build/generated/res/processReleaseGoogleServices"]);
+        let blocked = gaps(&bad, feature);
+        assert!(blocked.iter().any(|g| g.contains("mergeReleaseResources")));
+        assert!(blocked.iter().any(|g| g.contains("generated/res/processReleaseGoogleServices")));
     }
 
     #[test]

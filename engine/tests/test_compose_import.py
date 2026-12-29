@@ -12,6 +12,23 @@ import compose_import
 MISSING = "Plugin [id: 'org.jetbrains.kotlin.multiplatform'] was not found in any of the following sources:"
 
 
+class ComposeRepositories(unittest.TestCase):
+    def test_mirror_precedes_central_for_plugins_and_dependencies(self):
+        plugins, dependencies = compose_import.SETTINGS.splitlines()[:2]
+        for line in (plugins, dependencies):
+            self.assertLess(line.index(compose_import.CENTRAL_MIRROR), line.index("mavenCentral()"))
+            self.assertLess(line.index("mavenCentral()"), line.index("google()"))
+        self.assertLess(plugins.index("google()"), plugins.index("gradlePluginPortal()"))
+        self.assertNotIn("gradlePluginPortal()", dependencies)
+
+    def test_import_requires_mirror_before_central_even_when_wrapped(self):
+        mirror = f'"{compose_import.CENTRAL_MIRROR}"'
+        compose_import.check_repositories(f'repositories [\n  {mirror},\n  :mavenCentral,\n  :google\n]')
+        for entries in (f':mavenCentral, {mirror}, :google', ':mavenCentral, :google', f'{mirror}, :google'):
+            with self.subTest(entries=entries), self.assertRaises(AssertionError):
+                compose_import.check_repositories(f'repositories [{entries}]')
+
+
 class ComposeResolution(unittest.TestCase):
     def setUp(self):
         self.output = StringIO()

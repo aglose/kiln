@@ -1302,11 +1302,11 @@ def staticTools = { p ->
   out ?: null
 }
 
-// Only the standard debug or release generator with a single module-root input is
+// Only the standard generator with a single module-root input is
 // modeled here. Never serialize Firebase data or run the task to inspect it.
 def googleServices = { p, m ->
   def v = m.variant
-  if (!(v in ["debug", "release"])) return false
+  if (!(v in ["debug", "release", "nonMinifiedRelease"])) return false
   def name = "process${cap(v)}GoogleServices" as String
   def plugin = p.plugins.findPlugin("com.google.gms.google-services")
   def t = p.tasks.getByName(name)
@@ -1316,16 +1316,19 @@ def googleServices = { p, m ->
   // com.google.gms:google-services:4.6.0
   if (java.security.MessageDigest.getInstance("SHA-256").digest(jar.bytes).encodeHex().toString() !=
       "9371829d9cd6abd85a3449d8979fbde97fd299fabeff359e464666fc8588de2e") return false
-  // Debug can inject an App Check token. The native build can recheck only
-  // the default candidate locations, even when an override is missing today.
-  if (v == "debug") {
+  // Reject even missing alternative inputs for debug and profile capture.
+  if (v in ["debug", "nonMinifiedRelease"]) {
     def key = "firebase.appcheck.configFile"
     if (p.providers.gradleProperty(key).isPresent() || p.providers.systemProperty(key).isPresent()) return false
-    def home = System.getenv("HOME") ?: System.getenv("USERPROFILE")
-    if (!home || System.getProperty("user.home") != home) return false
     def companion = rawClass(plugin).getField("Companion").get(null)
-    if (t.googleServicesJsonFiles.get() != companion.getJsonFiles(v, [], p.projectDir) ||
-        t.appCheckConfigFiles.get() != companion.getAppCheckConfigFiles(p)) return false
+    if (t.googleServicesJsonFiles.get() != companion.getJsonFiles(v, [], p.projectDir)) return false
+    if (v == "debug") {
+      // Only the debug task can inject an App Check token.
+      def home = System.getenv("HOME") ?: System.getenv("USERPROFILE")
+      if (!home || System.getProperty("user.home") != home ||
+          t.appCheckConfigFiles.get() != companion.getAppCheckConfigFiles(p)) return false
+    } else if (m.effective.buildType != v || m.android.buildTypes.findAll { it.name == v }*.debuggable != [false] ||
+               !t.appCheckConfigFiles.getOrElse([]).empty) return false
   }
   t.enabled && t.onlyIf.specs*.description == ["Task is enabled"] &&
     t.actions*.class*.name == ["org.gradle.api.internal.project.taskfactory.StandardTaskAction"] &&
@@ -2373,6 +2376,7 @@ def describe = { p ->
     if (p.plugins.hasPlugin("com.google.gms.google-services") && attempt { googleServices(p, m) } == true) {
       if (v == "debug") m.verifiedGoogleServicesDebug = true
       if (v == "release") m.verifiedGoogleServicesRelease = true
+      if (v == "nonMinifiedRelease") m.verifiedGoogleServicesNonMinifiedRelease = true
     }
     def data = attempt { licensee(p, v) }
     if (data) m.licensee = data

@@ -1,11 +1,12 @@
-"""Only retry dependency locks when every resolution error is an HTTP 429."""
+"""Check fixture repositories and retry only locks throttled by HTTP 429."""
 import json
 from pathlib import Path
 import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import call, patch
 
-from abi_pipelining import lock
+from abi_pipelining import lock, project
 
 
 THROTTLED = ("org.jetbrains.kotlin:kotlin-stdlib:2.4.21: https://repo.maven.apache.org/maven2/stdlib.pom"
@@ -18,6 +19,14 @@ def failed(*messages):
 
 
 class LockRetries(unittest.TestCase):
+    def test_mirror_precedes_central_without_displacing_google(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project(root)
+            config = (root / "tandoor.xdl").read_text()
+            self.assertIn('repositories [:google, "https://maven-central.storage-download.googleapis.com/maven2/", '
+                          ':mavenCentral]', config)
+
     def check(self, results, delays, *, succeeds=False):
         with patch("abi_pipelining.subprocess.run", side_effect=results) as run, \
                 patch("abi_pipelining.time.sleep") as sleep, patch("builtins.print"):

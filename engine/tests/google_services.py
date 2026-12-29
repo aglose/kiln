@@ -1,4 +1,4 @@
-"""Compare Google Services 4.6.0 resources with Gradle for two application IDs."""
+"""Compare Google Services 4.6.0 resources with Gradle for debug, release and profile capture."""
 import argparse
 import json
 import os
@@ -33,7 +33,15 @@ android {
         versionCode 1
         versionName "1.0"
     }
-    buildTypes { debug { applicationIdSuffix ".debug"; signingConfig = null } }
+    buildTypes {
+        debug { applicationIdSuffix ".debug"; signingConfig = null }
+        nonMinifiedRelease {
+            initWith release
+            debuggable = false
+            signingConfig = null
+            matchingFallbacks = ["release"]
+        }
+    }
 }
 """
 
@@ -58,13 +66,16 @@ def check(root, gradle):
         "project_info": {"project_number": "123456789", "project_id": "synthetic"},
         "client": [client("sample.services", "release"), client("sample.services.debug", "debug")],
     }))
-    subprocess.run(["./gradlew", "-q", ":app:processDebugGoogleServices", ":app:processReleaseGoogleServices"],
-                   cwd=root, check=True)
+    tasks = {name: f"process{name[0].upper() + name[1:]}GoogleServices"
+             for name in ("debug", "release", "nonMinifiedRelease")}
+    subprocess.run(["./gradlew", "-q", *(f":app:{task}" for task in tasks.values())], cwd=root, check=True)
     # Neither import nor build should be able to reuse Gradle's generated XML.
     baseline = (root / "app/build/generated/res").rename(root / "baseline")
-    for variant in ("debug", "release"):
-        expected = baseline / f"process{variant.title()}GoogleServices"
-        assert f"synthetic-{variant}" in (expected / "values/values.xml").read_text()
+    for variant, task in tasks.items():
+        expected = baseline / task
+        # Profile capture keeps the production application ID.
+        selected = "debug" if variant == "debug" else "release"
+        assert f"synthetic-{selected}" in (expected / "values/values.xml").read_text()
         report = tandoor(root, "import", "--variant", variant)
         assert report["gaps"] == report["order"] == [], report
         tandoor(root, "check", "--model", ".tandoor/gradle.json", "--variant", variant, "--offline")
@@ -86,13 +97,13 @@ def check(root, gradle):
         rebuilt = assemble(clean, "--offline")
         assert rebuilt == original, f"{variant} APK differed on clean offline rebuild"
         print(f"{variant} Google Services resources match Gradle and the clean offline APK matches")
-        if variant == "debug":
-            extra = write(root, "app/src/debug/google-services.json", config.read_text())
+        if variant in ("debug", "nonMinifiedRelease"):
+            extra = write(root, f"app/src/{variant}/google-services.json", config.read_text())
             errors = tandoor(root, *build, "--offline", ok=False,
                              env={"TANDOOR_OUT": str(clean), "TANDOOR_CACHE": "off"})["errors"]
             assert any("Google Services" in error["message"] for error in errors), errors
             extra.unlink()
-            print("Locked build refused a new debug Google Services input")
+            print(f"Locked build refused a new {variant} Google Services input")
 
     def refused(reason):
         errors = import_errors(root, dict(os.environ), "--variant", "debug")
