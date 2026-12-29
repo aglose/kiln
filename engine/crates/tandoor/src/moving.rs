@@ -476,7 +476,12 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
 // Recheck negative inputs even when using a saved model or a locked build.
 pub(crate) fn google_inputs(root: &Path, m: &Module, variant: &str) -> Res<()> {
     if !m.features.google_services || m.kind != ModuleKind::AndroidApplication || m.is_synthetic() { return Ok(()); }
-    let capital = match variant { "debug" => "Debug", "release" => "Release", _ => return Ok(()) };
+    let capital = match variant {
+        "debug" => "Debug",
+        "release" => "Release",
+        "nonMinifiedRelease" => "NonMinifiedRelease",
+        _ => return Ok(()),
+    };
     let dir = root.join(&m.dir);
     let changed = || format!("{}: Google Services needs only the module-root google-services.json. Run `tandoor import` again", m.path);
     if !dir.join("google-services.json").is_file() { return Err(changed()); }
@@ -623,6 +628,35 @@ mod tests {
         files::remove(&root.join(json)).unwrap();
         assert!(import_notes(&p, &lock, "release", true).is_err());
         assert!(import_notes(&plain, &before, "release", true).unwrap().is_empty());
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn google_services_rechecks_non_minified_release_inputs() {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("tandoor.xdl", r#"project { name "sample", tools { kotlin "2.3.0" } }"#);
+        write("app/tandoor.xdl", r#"androidApplication { compileSdk 36, minSdk 24, applicationId "a.app", namespace "a.app", googleServices {} }"#);
+        let p = tandoor_xdl::load(&root, &[]).unwrap();
+        let variant = "nonMinifiedRelease";
+        let json = "app/google-services.json";
+        write(json, "initial");
+        let stamp = inputs(&root, ["app"].into_iter()).unwrap();
+        let mut lock = Lock::default();
+        lock.lists.insert("import".into(), vec![variant.into(), comparison_stamp(&p, &lock, &stamp)]);
+        // A release fallback does not make this variant consume src/release.
+        write("app/src/release/google-services.json", "other variant");
+        write(json, "updated");
+        assert!(import_notes(&p, &lock, variant, true).unwrap().is_empty());
+        for set in ["src", "src/main", "src/nonMinifiedRelease", "src/NonMinifiedRelease"] {
+            let path = format!("app/{set}/google-services.json");
+            write(&path, "override");
+            assert!(import_notes(&p, &lock, variant, false).unwrap_err().contains("Google Services"));
+            files::remove(&root.join(path)).unwrap();
+            assert!(import_notes(&p, &lock, variant, true).unwrap().is_empty());
+        }
+        files::remove(&root.join(json)).unwrap();
+        assert!(import_notes(&p, &lock, variant, false).unwrap_err().contains("Google Services"));
         files::remove(&root).unwrap();
     }
 

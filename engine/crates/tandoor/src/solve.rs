@@ -547,7 +547,21 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
             let i = bad.iter().position(|b| b.0 == what).unwrap_or_else(|| { bad.push((what, String::new(), vec![])); bad.len() - 1 }); if let Some(l) = at { if bad[i].1.is_empty() { bad[i].1 = l; } } if let Some(b) = by { if !bad[i].2.contains(&b) { bad[i].2.push(b); } }
         } } }
     }
-    if !bad.is_empty() { let n = bad.len(); let mut l: Vec<String> = bad.into_iter().take(20).map(|(what, at, by)| { let at = if at.is_empty() { String::new() } else { format!("{at}: ") }; let more = by.len().saturating_sub(4); format!("{at}{what}{}", if by.is_empty() { String::new() } else { format!("\n  used by {}{}", by[..by.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() }) }) }).collect(); if n > 20 { l.push(format!("and {} more", n - 20)); } return Err(l.join("\n")); }
+    if !bad.is_empty() {
+        let mut lines: Vec<_> = bad.iter().take(20).map(|(what, at, by)| {
+            let at = if at.is_empty() { String::new() } else { format!("{at}: ") };
+            let mut line = format!("{at}{what}");
+            if !by.is_empty() {
+                line.push_str(&format!("\n  used by {}", by[..by.len().min(4)].join(", ")));
+                if by.len() > 4 { line.push_str(&format!(" and {} more", by.len() - 4)); }
+            }
+            line
+        }).collect();
+        if bad.len() > 20 {
+            lines.push(hidden_errors(&bad[20..]));
+        }
+        return Err(lines.join("\n"));
+    }
 
     for (j, items) in jobs.iter().zip(&got) { if j.key.starts_with("tool ktlint-") { check_ktlint(j.m, items)?; } }
 
@@ -625,6 +639,32 @@ pub fn solve(p: &Project, apps: &BTreeSet<(String, String)>, devices: &BTreeSet<
     }
     l.pin_plugins(p)?; l.tools(p, repos, store)?; l.note(p); Ok(l)
 }
+// CI can safely resume a rate-limited import only when no other error
+// was hidden by the diagnostic limit. Never infer this from the first 20.
+fn hidden_errors(hidden: &[(String, String, Vec<String>)]) -> String {
+    const LIMITED: &str = ": the server says 429 Too Many Requests";
+    let all_limited = hidden.iter().all(|(message, _, _)| {
+        if message.contains(['\n', '\r']) { return false; }
+        let Some(reason) = message.strip_suffix(LIMITED) else { return false };
+        let url = reason.rsplit(": ").next().unwrap_or_default();
+        (url.starts_with("https://") || url.starts_with("http://")) && !url.contains(char::is_whitespace)
+    });
+    format!("and {} more{}", hidden.len(), if all_limited { LIMITED } else { "" })
+}
+
+#[test]
+fn truncated_resolution_preserves_only_unambiguous_rate_limits() {
+    let error = |s: &str| (s.to_string(), String::new(), Vec::new());
+    let limited = "g:a:1: https://repo.example/a.pom: the server says 429 Too Many Requests";
+    let first = error(limited);
+    assert_eq!(hidden_errors(&[first.clone(), error(limited)]), "and 2 more: the server says 429 Too Many Requests");
+    for other in ["missing library", "checksum mismatch: the server says 429 Too Many Requests",
+                  "https://repo.example/a.pom: HTTP 429 retry budget exhausted",
+                  &format!("unexpected failure\n{limited}"), &format!("{limited}\n  more details")] {
+        assert_eq!(hidden_errors(&[first.clone(), error(other)]), "and 2 more");
+    }
+}
+
 fn bundle_edges<'a>(positions: &[Option<usize>], deps: impl Fn(usize) -> &'a [usize], root: Option<usize>) -> Vec<String> {
     let mut by_parent = BTreeMap::<Option<usize>, BTreeSet<usize>>::new();
     by_parent.entry(None).or_default();

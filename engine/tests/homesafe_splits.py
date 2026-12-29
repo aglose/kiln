@@ -10,9 +10,10 @@ from homesafe import Blocked
 from homesafe_release import normalize_expected_abis
 from homesafe_split_compare import compare_archives
 
-# bundletool-all 1.18.3, also pinned in .github/workflows/test.yml.
+# bundletool-all 1.18.3, also pinned in .github/workflows/engine-full.yml.
 BUNDLETOOL_SHA256 = "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"
-DEVICES = (("arm64-v8a", 36), ("x86_64", 34))
+HOMESAFE_PACKAGE = "com.meticulouscreations.homesafe"
+DEVICES = (("arm64-v8a", 36, ("en",)), ("x86_64", 34, ("en", "es")))
 
 
 def _pin_tool(source, jar):
@@ -69,7 +70,7 @@ def compare_splits(reference, candidate, *, bundletool, expected_package, expect
     no_native = isinstance(expected_abis, (list, tuple, set, frozenset)) and not expected_abis
     if not no_native and expected_abis is not None:
         abis = normalize_expected_abis(expected_abis)
-        if any(abi not in abis for abi, _ in DEVICES):
+        if any(abi not in abis for abi, _, _ in DEVICES):
             raise Blocked("expected ABIs do not cover both split devices")
     try:
         with tempfile.TemporaryDirectory(prefix="homesafe-splits-", dir=env.get("TMPDIR")) as directory:
@@ -88,11 +89,11 @@ def compare_splits(reference, candidate, *, bundletool, expected_package, expect
             ], "split test key generation")
 
             count = 0
-            for abi, sdk in DEVICES:
+            for abi, sdk, locales in DEVICES:
                 spec = work / f"{abi}.json"
                 spec.write_text(json.dumps({
                     "supportedAbis": [abi], "sdkVersion": sdk,
-                    "screenDensity": 480, "supportedLocales": ["en"],
+                    "screenDensity": 480, "supportedLocales": locales,
                 }))
                 outputs = []
                 for side, bundle in (("reference", reference), ("candidate", candidate)):
@@ -107,7 +108,8 @@ def compare_splits(reference, candidate, *, bundletool, expected_package, expect
                     outputs.append(output)
                 matched = compare_archives(*outputs, abi=None if no_native else abi,
                                            expected_package=expected_package,
-                                           expected_version_code=expected_version_code, env=clean)
+                                           expected_version_code=expected_version_code, env=clean,
+                                           required_locales=locales if expected_package == HOMESAFE_PACKAGE else ())
                 if type(matched) is not int or matched < 1:
                     raise Blocked("no matched split APKs")
                 count += matched

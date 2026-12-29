@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import warnings
-from zipfile import ZipFile
+from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from homesafe import Blocked
 from homesafe_split_compare import _launcher, compare_archives
@@ -52,7 +52,7 @@ def zipped(entries):
 
 
 def device(configs=("en", "arm64_v8a"), *, master=True, lib=LIB, payload=b"elf",
-           missing=None, extra=(), inner=(), toc=None):
+           missing=None, extra=(), inner=(), toc=None, split_entries=None):
     apk_set = pb(1, pb(1, "base"))
     files = []
     for suffix in (("master",) if master else ()) + configs:
@@ -60,7 +60,7 @@ def device(configs=("en", "arm64_v8a"), *, master=True, lib=LIB, payload=b"elf",
         metadata = _pb_varint(2, 1) if suffix == "master" else pb(1, "config." + suffix)
         apk_set += pb(2, pb(2, path) + pb(3, metadata))
         if suffix != missing:
-            entries = [("AndroidManifest.xml", suffix.encode()), *inner]
+            entries = [("AndroidManifest.xml", suffix.encode()), *inner, *(split_entries or {}).get(suffix, ())]
             if suffix == "arm64_v8a":
                 entries.append((lib, payload))
             files.append((path, zipped(entries)))
@@ -88,6 +88,10 @@ class SplitComparison(unittest.TestCase):
             return self.responses.get(self.sdk.call_count, subprocess.CompletedProcess(args, 0, DIRECT))
         with ZipFile(args[-1]) as apk:
             suffix = apk.read("AndroidManifest.xml")
+            if "resources" in args:
+                self.assertEqual(args[:3], [Path("/sdk/build-tools/36.0.0/aapt2"), "dump", "resources"])
+                # Use the synthetic resource table as the corresponding aapt2 dump.
+                return subprocess.CompletedProcess(args, 0, apk.read("resources.arsc"))
         if "verify" in args:
             self.assertIn(Path("/sdk/build-tools/36.0.0/lib/apksigner.jar"), args)
             self.assertIn("--print-certs", args)
@@ -97,10 +101,10 @@ class SplitComparison(unittest.TestCase):
             output = BASE + LAUNCHER if suffix == b"master" else BASE.rstrip() + b" split='config." + suffix + b"'\n"
         return self.responses.get(self.sdk.call_count, subprocess.CompletedProcess(args, 0, output))
 
-    def compare(self, ref, cand, abi=ABI):
+    def compare(self, ref, cand, abi=ABI, **options):
         self.sdk.reset_mock()
         return compare_archives(io.BytesIO(ref), io.BytesIO(cand), abi=abi,
-                                expected_package=PACKAGE, expected_version_code=7, env=self.env)
+                                expected_package=PACKAGE, expected_version_code=7, env=self.env, **options)
 
     def test_verified_pairs_ignore_order_and_allow_explicit_no_native(self):
         self.assertEqual(self.compare(device(), device(("arm64_v8a", "en"))), 3)
@@ -133,6 +137,117 @@ class SplitComparison(unittest.TestCase):
         for invalid in (device(()), device(("en",), inner=[(LIB, b"elf")])):
             with self.assertRaises(Blocked):
                 self.compare(invalid, invalid, None)
+
+    def assert_asset_mismatch(self, reference, candidate):
+        with self.assertRaises(Blocked) as error:
+            self.compare(device(split_entries=reference), device(split_entries=candidate))
+        # Neither a private asset path nor the bytes or their hashes may escape.
+        self.assertEqual(str(error.exception), "split assets differ")
+        self.assertFalse(list(Path(self.env["TMPDIR"]).iterdir()))
+
+    def test_assets_match_per_split_by_path_bytes_and_compression(self):
+        name = "assets/composeResources/private.package/values/strings.commonMain.cvr"
+        data = b"private finding"
+        reference = {"master": [(name, data)]}
+        compressed = ZipInfo(name)
+        compressed.compress_type = ZIP_DEFLATED
+        for candidate in ({}, {"master": [(name, b"private changed")]},
+                          {"master": [(name + ".old", data)]},
+                          {"master": [(name, data), ("assets/private.txt", b"private")]},
+                          {"master": [(compressed, data)]}, {"en": [(name, data)]},
+                          {"master": [(name, data)], "arm64_v8a": [(name, data)]}):
+            self.assert_asset_mismatch(reference, candidate)
+        # Compare the tail too, even with the same length and a shared first chunk.
+        prefix = b"x" * (1024 * 1024)
+        self.assert_asset_mismatch({"en": [(compressed, prefix + b"a")]},
+                                   {"en": [(compressed, prefix + b"b")]})
+        entries = [(compressed, data), ("assets/private.txt", b"private")]
+        self.assertEqual(self.compare(device(split_entries={"master": entries}),
+                                      device(split_entries={"master": entries[::-1]})), 3)
+
+    def test_only_exact_dexopt_profile_contents_are_allowed_to_differ(self):
+        for path in ("assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm"):
+            reference = {"master": [(path, b"reference")]}
+            candidate = {"master": [(path, b"different DEX identifiers")]}
+            self.assertEqual(self.compare(device(split_entries=reference), device(split_entries=candidate)), 3)
+            compressed = ZipInfo(path)
+            compressed.compress_type = ZIP_DEFLATED
+            self.assert_asset_mismatch(reference, {})
+            self.assert_asset_mismatch({}, candidate)
+            self.assert_asset_mismatch(reference, {"en": candidate["master"]})
+            self.assert_asset_mismatch(reference, {"master": [(compressed, b"reference")]})
+            for other in (path + ".bak", path.replace("dexopt", "private"), path.replace("baseline", "other")):
+                self.assert_asset_mismatch({"master": [(other, b"private")]}, {"master": [(other, b"changed")]})
+
+    def test_localized_text_matches_by_split_not_global_inventory(self):
+        header = b"Binary APK\nPackage name=private.example id=7f\n"
+        title = b"""  type string id=10 entryCount=1
+    resource 0x7f100001 string/title
+      (en) "Private title"
+"""
+        messages = b"""  type plurals id=0f entryCount=1
+    resource 0x7f0f0001 plurals/messages
+      (es) (plurals) size=2
+        one="Private message"
+        other="%d messages"
+"""
+
+        def bundle(**tables):
+            return device(("en", "es", "arm64_v8a"), split_entries={
+                key: [("resources.arsc", header + data)] for key, data in tables.items()})
+
+        ref = bundle(en=title, es=messages)
+        equivalent = bundle(en=title.replace(b"7f100001", b"7f100002"), es=messages)
+        self.assertEqual(self.compare(ref, equivalent, required_locales=("en", "es")), 4)
+        regional = bundle(en=title.replace(b"(en)", b"(en-rGB)"), es=messages.replace(b"(es)", b"(es-rUS)"))
+        self.assertEqual(self.compare(regional, regional, required_locales=("en", "es")), 4)
+        for qualifier in (b"()", b"(fr)", b"(es)"):
+            wrong = bundle(en=title.replace(b"(en)", qualifier), es=messages)
+            with self.assertRaisesRegex(Blocked, "missing localized split text"):
+                self.compare(wrong, wrong, required_locales=("en", "es"))
+        for index, cand in enumerate((
+            bundle(es=messages), bundle(en=title), bundle(en=messages, es=title),
+            bundle(master=title, es=messages), bundle(master=title, en=title, es=messages),
+            bundle(en=title.replace(b"Private title", b"Private change"), es=messages),
+            bundle(en=title.replace(b"(en)", b"(fr)"), es=messages),
+            bundle(en=title, es=messages.replace(b"Private message", b"Private change")),
+            bundle(en=title, es=messages.replace(b"one=", b"few=")),
+        )):
+            with self.subTest(index=index), self.assertRaises(Blocked) as error:
+                self.compare(ref, cand)
+            self.assertEqual(str(error.exception), "split text resources differ")
+        invalid = bundle(en=title, es=messages.replace(b"size=2", b"size=3"))
+        with self.assertRaises(Blocked) as error:
+            self.compare(invalid, invalid)
+        self.assertNotIn("Private", str(error.exception))
+        self.assertFalse(list(Path(self.env["TMPDIR"]).iterdir()))
+
+    def test_resource_table_presence_matters_even_without_text(self):
+        table = b"""Binary APK
+Package name=private.example id=7f
+  type color id=05 entryCount=1
+    resource 0x7f050001 color/background
+      () #ff123456
+"""
+        with_table = device(split_entries={"master": [("resources.arsc", table)]})
+        self.assertEqual(self.compare(with_table, with_table), 3)
+        with self.assertRaisesRegex(Blocked, "split text resources differ"):
+            self.compare(device(), with_table)
+
+    def test_required_locales_need_both_splits_even_when_the_two_sides_agree(self):
+        for invalid in ("en", ("en", "en"), ("de",), ("en|es",)):
+            with self.assertRaisesRegex(Blocked, "invalid required split locales"):
+                self.compare(device(), device(), required_locales=invalid)
+            self.sdk.assert_not_called()
+        for locale in ("en", "es"):
+            table = (f"Binary APK\nPackage name={PACKAGE} id=7f\n  type string id=10 entryCount=1\n"
+                     f'    resource 0x7f100001 string/title\n      ({locale}) "Private title"\n').encode()
+            for configs in ((locale, "arm64_v8a"), ("en", "es", "arm64_v8a")):
+                data = device(configs, split_entries={locale: [("resources.arsc", table)]})
+                self.assertEqual(self.compare(data, data), 1 + len(configs))
+                with self.subTest(configs=configs, locale=locale), self.assertRaises(Blocked) as error:
+                    self.compare(data, data, required_locales=("en", "es"))
+                self.assertEqual(str(error.exception), "missing localized split text")
 
     def test_alias_without_badging_and_disabled_alternative(self):
         disabled = ALIAS.replace(b"Icon", b"Other").replace(

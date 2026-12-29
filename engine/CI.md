@@ -103,13 +103,30 @@ The [device selection fixture](tests/axiom_device.py) records two pure Java test
 
 ## Reuse across machines
 
-Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful main-branch build. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
+Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful weekly or manual build of `main`. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
 
 - Separate stores by platform, architecture, JDK, toolchain and lockfile. Preserve the same SDK and CLI inputs for reproducible results.
 - Only share stores produced by trusted jobs. A store can contain executable code, proprietary dependencies or derived files. Use an isolated private cache when these cannot be read by everyone with access to the workflow. Do not share credentials, signing keys, Gradle state, the entire home directory or project-local `.tandoor` outputs.
-- The [scale workflow](../.github/workflows/engine-scale.yml) checks a cold build independently. It transfers an allowlist of files from the same workflow run, verifies the archive digest, then regenerates sources in a new workspace. It compares unsigned APKs to avoid depending on machine-specific signing keys.
+- The nightly [scale workflow](../.github/workflows/engine-scale.yml) checks a cold build independently. It transfers an allowlist of files from the same workflow run, verifies the archive digest, then regenerates sources in a new workspace. It compares unsigned APKs to avoid depending on machine-specific signing keys.
 
 The store also holds the [action cache](CACHE.md). Set `TANDOOR_CACHE_MAX_BYTES` so that a saved store does not grow with every run. Jobs can share single steps through `TANDOOR_REMOTE_CACHE_URL` instead of a whole store. Set `TANDOOR_REMOTE_CACHE_WRITE=1` only in trusted jobs, never for pull requests from forks.
+
+## What runs when in this repository
+
+| Change | Runs |
+|---|---|
+| A pull request or merge that touches the engine | [Engine](../.github/workflows/engine.yml): the Rust and Python tests, then debug, release, incremental and test builds of the example without Gradle. One job. |
+| A pull request that touches the Gradle plugin | [Test](../.github/workflows/test.yml) on Gradle 8.6 and 9.9.4. A merge runs all four versions. |
+| Every night, if `main` changed since the last night that passed | [Engine, full suite](../.github/workflows/engine-full.yml): comparisons with Gradle, Kotlin Multiplatform, Compose, signing, lint, emulators, 201 modules and DuckDuckGo. |
+| Every week | Binaries, Element X, KotlinConf, DuckDuckGo releases, incremental profile and clean rebuild. |
+
+A pull request therefore does not show regressions that only the full suite covers. Before merging a risky change, run the suite that covers it on the branch, and always run it after changing one of its scripts in `engine/tests`:
+
+```sh
+gh workflow run engine-full.yml --ref BRANCH -f suite=compose
+```
+
+The suites are `integration`, `roadmap`, `compose`, `native`, `example`, `lint`, `device`, `scale`, `duckduckgo` and `all`.
 
 ## Reproduce the regression checks
 
@@ -125,13 +142,15 @@ For the production import check, use JDK 21 and a fresh disposable checkout of [
 
 To reduce Maven Central requests, the DuckDuckGo job reuses the pinned revision's Gradle distribution, public dependencies and repository metadata from a successful main build. Each run generates a fresh model and lockfile. For Maven Central artifacts of at least 8 MiB without a checksum in the dependency metadata, Tandoor checks Gradle's cached copy against the repository's SHA-256 before reusing it. A missing or mismatched checksum falls back to the normal download.
 
+The DuckDuckGo job also restores Tandoor's Maven Central POMs and Gradle module descriptors before the first import. Only a successful nightly, weekly or manual run on `main` seeds this separate cache. The key requires an exact match on the pinned app revision, runner, JDK and resolver inputs. CI checks the relative paths and contents against a SHA-256 digest saved with the cache before exposing them to the resolver. It logs the descriptor count and uncompressed bytes. Empty descriptors and `.none` markers would preserve failed lookups, so CI omits them. It also excludes artifact files, checksum pointers, models and locks. Uncached dependencies still use normal repository resolution.
+
 Both production import checks retry HTTP 429 responses after 60 seconds and again after 120 seconds. A failure during Gradle setup restarts the import. If Gradle completed and Tandoor was still resolving dependencies, the retry uses the same checkout's pending model. Comparison failures stop the job immediately.
 
 The DuckDuckGo job repeats the comparison for `playDebug`, `playRelease`, `fdroidRelease` and `internalDebug`. Pass `--variant` with one of those names to reproduce a single comparison. Use a fresh checkout per variant. DuckDuckGo disables `fdroidDebug` in Gradle.
 
 ### Compare three Android build jobs
 
-Run [Three-app CI comparison](../.github/workflows/engine-ci-apps.yml) manually or change its benchmark files in a PR. Each app gets a separate Ubuntu runner. [The driver](tests/ci_apps.py) pins DuckDuckGo Play debug, KotlinConf debug and Now in Android demo debug. It prepares the original and migrated sources in disposable directories. Only this pinned Now in Android experiment accepts import gaps. Its artifact includes the differences and class path order warnings in `import.json`. That result cannot establish strict migration support.
+Run [Three-app CI comparison](../.github/workflows/engine-ci-apps.yml) manually. Each app gets a separate Ubuntu runner. [The driver](tests/ci_apps.py) pins DuckDuckGo Play debug, KotlinConf debug and Now in Android demo debug. It prepares the original and migrated sources in disposable directories. Only this pinned Now in Android experiment accepts import gaps. Its artifact includes the differences and class path order warnings in `import.json`. That result cannot establish strict migration support.
 
 On each runner the wrapper primes dependencies and both tools populate their local caches. Two distinct log messages added to the activity's Kotlin body simulate consecutive pull requests. Gradle goes first for the first edit and Tandoor first for the second. Each timed job starts by copying a fresh local source tree to the same path. It applies the edit, builds offline, verifies the signature, alignment, package and edit in DEX, then stages and hashes the APK. Gradle gets its build and configuration caches, including DuckDuckGo's project-local build cache. Tandoor gets its action cache. Neither gets a previous APK, compiler process or working tree.
 
@@ -143,7 +162,7 @@ This measures the signed APK job on a provisioned runner with warm local caches.
 
 ### Build and test DuckDuckGo
 
-The DuckDuckGo job in [Engine at scale](../.github/workflows/engine-scale.yml) builds two disposable clones of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.
+The [DuckDuckGo builds](../.github/workflows/engine-duckduckgo.yml) workflow runs every night that `main` changed, weekly with an extra clean rebuild, and on pull requests that change the check itself. To check another engine change before merging, run `gh workflow run engine-duckduckgo.yml --ref BRANCH`. It builds two disposable clones of the pinned checkout. The following commands clone the local revision into temporary directories, download its pinned submodules and run Gradle on the original code. The source checkout is untouched. Install Android platform 36, Build Tools 36.0.0, CMake 3.22.1 and NDKs 30.0.16248370 and 28.2.13676358.
 
 ```sh
 python3 engine/tests/duckduckgo_build.py /path/to/checkout --variant playDebug
@@ -189,7 +208,7 @@ The test uses an empty home directory for DuckDuckGo's optional CI signing and v
 
 ### Compare Element X
 
-The [Element X job](../.github/workflows/engine-element.yml) runs weekly, on manual dispatch and on pull requests that change its workflow or test scripts. Other pull requests do not depend on the availability of its pinned nightly Matrix SDK. With JDK 21, Android platform 37.1 and Build Tools 36.0.0 installed, run the following in a fresh workspace.
+The [Element X job](../.github/workflows/engine-element.yml) runs weekly, on manual dispatch and on pull requests that change its workflow or comparison scripts. Other pull requests do not depend on the availability of its pinned nightly Matrix SDK. With JDK 21, Android platform 37.1 and Build Tools 36.0.0 installed, run the following in a fresh workspace.
 
 ```sh
 git clone https://github.com/element-hq/element-x-android.git element-x
@@ -412,12 +431,21 @@ launch, push delivery and the app's release journeys on trusted devices.
 ### Optional local APK split comparison
 
 Add `--bundletool "$BUNDLETOOL_JAR"` to the prebuilt `compare` command above.
-Use the bundletool-all 1.18.3 JAR pinned by SHA-256 in `.github/workflows/test.yml`,
+Use the bundletool-all 1.18.3 JAR pinned by SHA-256 in `.github/workflows/engine-full.yml`,
 set `JAVA_HOME` and `ANDROID_HOME`, and install Android Build Tools 36.0.0.
 After all static checks pass, the probe builds APKs with one disposable signing
-key for arm64-v8a (API 36) and x86_64 (API 34), both at 480 dpi with English
-selected. It checks base and configuration split inventories, package and
-version code, launchers, APK signatures and selected native library bytes.
+key for arm64-v8a (API 36, English) and x86_64 (API 34, English and Spanish),
+both at 480 dpi. It checks base and configuration split inventories, package
+and version code, launchers, APK signatures and selected native library bytes.
+For each split it compares asset names, compression methods and contents.
+It also compares the names, configurations and values of strings and plurals
+reported by AAPT2 in each resource table. For `com.meticulouscreations.homesafe`,
+both devices must receive localized text in `config.en` (including regional
+English such as `en-rGB`), and x86_64 must also receive it in `config.es`.
+Other packages can omit language splits.
+For the ART profile files `assets/dexopt/baseline.prof` and
+`assets/dexopt/baseline.profm`, the split check compares only presence and
+compression because the files depend on each build’s DEX.
 The probe expects a single base module with configuration splits and, for
 native apps, both target ABIs. A failed probe blocks qualification.
 
@@ -433,5 +461,7 @@ python3 -B engine/tests/bundletool_splits.py "$BUNDLETOOL_JAR"
 ```
 
 The fixture builds independent unsigned bundles in temporary storage and
-checks that changing only the x86_64 library marker causes rejection.
+expects seven APK pairs. Each device gets the master, English and ABI splits,
+and x86_64 also gets Spanish. Separate checks reject a changed asset on
+arm64-v8a, a changed native library on x86_64 and a changed Spanish title.
 It exercises split comparison directly, outside release signing qualification.

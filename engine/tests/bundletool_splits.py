@@ -26,15 +26,16 @@ MANIFEST = f"""<manifest xmlns:android="http://schemas.android.com/apk/res/andro
 </manifest>"""
 
 
-def build(root, jar, env, *, change=False):
+def build(root, jar, env, *, change_native=False, change_asset=False, change_spanish=False):
     root.mkdir()
     sdk = Path(env["ANDROID_HOME"])
     aapt = sdk / "build-tools/36.0.0/aapt2"
     (root / "AndroidManifest.xml").write_text(MANIFEST)
-    for locale in ("values", "values-en"):
+    for locale in ("values", "values-en", "values-es"):
         directory = root / "res" / locale
         directory.mkdir(parents=True)
-        (directory / "strings.xml").write_text(f'<resources><string name="title">{locale}</string></resources>')
+        title = "modificado" if change_spanish and locale == "values-es" else locale
+        (directory / "strings.xml").write_text(f'<resources><string name="title">{title}</string></resources>')
     subprocess.run([aapt, "compile", "--dir", "res", "-o", "res.zip"], cwd=root, env=env, check=True)
     subprocess.run([aapt, "link", "--proto-format", "--manifest", "AndroidManifest.xml",
                     "-I", sdk / "platforms/android-36/android.jar", "-o", "base.apk", "res.zip"],
@@ -42,9 +43,10 @@ def build(root, jar, env, *, change=False):
     with ZipFile(root / "base.apk") as linked, ZipFile(root / "base.zip", "w") as module:
         module.writestr("manifest/AndroidManifest.xml", linked.read("AndroidManifest.xml"))
         module.writestr("resources.pb", linked.read("resources.pb"))
+        module.writestr("assets/marker.txt", b"changed" if change_asset else b"fixture")
         for abi in ABIS:
             # Opaque marker bytes exercise ABI selection and payload comparison, never loaded.
-            marker = b"changed" if change and abi == "x86_64" else abi.encode()
+            marker = b"changed" if change_native and abi == "x86_64" else abi.encode()
             module.writestr(f"lib/{abi}/libmarker.so", marker)
     subprocess.run([Path(env["JAVA_HOME"]) / "bin/java", "-XX:ActiveProcessorCount=2", "-Xmx2g",
                     f"-Duser.home={env['HOME']}", f"-Djava.io.tmpdir={root}", "-jar", jar,
@@ -66,9 +68,18 @@ def main():
         options = dict(bundletool=jar, expected_package=PACKAGE, expected_version_code=1,
                        expected_abis=ABIS, env=env)
         result = compare_splits(reference, candidate, **options)
-        if result != {"devices": 2, "apks": 6}:
-            raise AssertionError(f"expected master, en and ABI per device, got {result}")
-        changed = build(root / "changed", jar, env, change=True)
+        if result != {"devices": 2, "apks": 7}:
+            raise AssertionError(f"expected master, en and ABI per device plus es on x86_64, got {result}")
+        # The master asset differs on the first device (arm64), before x86_64.
+        changed_asset = build(root / "changed-asset", jar, env, change_asset=True)
+        try:
+            compare_splits(reference, changed_asset, **options)
+        except Blocked as exc:
+            if str(exc) != "split assets differ":
+                raise
+        else:
+            raise AssertionError("accepted changed asset")
+        changed = build(root / "changed-native", jar, env, change_native=True)
         try:
             compare_splits(reference, changed, **options)
         except Blocked as exc:
@@ -76,7 +87,16 @@ def main():
                 raise
         else:
             raise AssertionError("accepted changed x86_64 library")
-        print("Matched six APK pairs and rejected changed x86_64 library")
+        # English and the entire arm64 selection are unchanged.
+        changed_text = build(root / "changed-text", jar, env, change_spanish=True)
+        try:
+            compare_splits(reference, changed_text, **options)
+        except Blocked as exc:
+            if str(exc) != "split text resources differ":
+                raise
+        else:
+            raise AssertionError("accepted changed Spanish title")
+        print("Matched seven APK pairs and rejected changed asset, x86_64 library and Spanish title")
 
 
 if __name__ == "__main__":

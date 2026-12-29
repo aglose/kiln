@@ -2,11 +2,7 @@ name: DuckDuckGo incremental profile
 on:
   pull_request:
     paths:
-      - 'engine/tests/*duckduckgo_profile.py'
-      - 'engine/tests/*install_sdk.py'
-      - 'engine/crates/tandoor/src/ksp.rs'
-      - 'engine/crates/tandoor/src/shape.rs'
-      - 'engine/crates/tandoor/src/compile.rs'
+      - 'engine/tests/duckduckgo_profile.py'
       - '.github/workflows/engine-profile.yml'
   workflow_dispatch:
   schedule:

@@ -1,0 +1,310 @@
+# Every long engine check, once a night if main changed. A pull request does not run these. To run one suite, or all of them,
+# on a branch before merging: gh workflow run engine-full.yml --ref BRANCH -f suite=compose
+name: Engine, full suite
+on:
+  schedule:
+    - cron: '17 7 * * *'
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: 'Which checks to run'
+        type: choice
+        default: all
+        options: [all, integration, roadmap, compose, native, example, lint, device, scale, duckduckgo]
+  pull_request:
+    paths: ['.github/workflows/engine-full.yml']
+permissions: { contents: read }
+concurrency:
+  group: engine-full-${{ github.event_name }}-${{ github.ref }}-${{ inputs.suite || 'all' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Skip a night without changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: { actions: read }
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      suite: ${{ inputs.suite || 'all' }}
+    steps:
+      - id: plan
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          run=true
+          # Only a night that passed counts. After a failure, or if this lookup fails, everything runs again.
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/engine-full.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""') || passed=
+            if [ "$passed" = "$GITHUB_SHA" ]; then run=false; echo "main has not changed since the last night that passed" >> "$GITHUB_STEP_SUMMARY"; fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  engine-integration:
+    name: Build steps, compiler isolation, analysis and publishing
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'integration')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
+          echo "$PWD/engine/target/debug" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
+      - name: Compare Gradle plugin inputs, class files and edited APKs
+        run: python3 -u engine/tests/compiler_plugins.py
+      - name: Verify sandboxed generators, APK checks and clean output parity
+        run: python3 -u engine/tests/steps.py
+      - name: Check strict compile visibility and full runtime parity
+        run: python3 -u engine/tests/strict_deps.py
+      - name: Run, capture and select Tandoor host tests with Axiomatic 0.14.0
+        timeout-minutes: 5
+        run: |
+          AXIOM_HOME=$(mktemp -d); export AXIOM_HOME
+          curl -fsSL --retry 3 -o "$AXIOM_HOME/axiom.tar.gz" https://github.com/aglose/axiomatic/releases/download/v0.14.0/axiom-v0.14.0-x86_64-unknown-linux-gnu.tar.gz
+          echo "1ac0476bcab006bcd958534ba840d7f7f02ce8973c0f2d18b30034f0c530ea7a  $AXIOM_HOME/axiom.tar.gz" | sha256sum --check
+          tar -xzf "$AXIOM_HOME/axiom.tar.gz" -C "$AXIOM_HOME"
+          PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom_device.py
+          PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom.py
+          PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom_capture.py
+      - name: Verify locked detekt type resolution
+        run: python3 -u engine/tests/detekt_types.py
+      - name: Compare kapt options and generated code with Gradle
+        run: python3 -u engine/tests/kapt.py
+      - name: Compare KSP-generated Kotlin delegates after edit, undo and clean builds
+        run: env -u CI python3 -u engine/tests/ksp_edits.py --files 6 --custom
+      - name: Explain Kotlin lookup hits, skips and failed builds
+        run: python3 -u engine/tests/why.py
+      - name: Publish and consume JVM and Android libraries in a temporary repository
+        run: python3 -u engine/tests/library_publish.py
+
+  engine-roadmap:
+    name: ABI pipelining, action cache, BSP, Data Binding, splits and import order
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'roadmap')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
+          echo "$PWD/engine/target/debug" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/gradle-9.9.4/bin" >> "$GITHUB_PATH"
+      - name: Verify Kotlin ABI JARs and compilation pipelining
+        run: python3 -u engine/tests/abi_pipelining.py
+      - name: Verify local and HTTP remote content-addressed action cache and GC
+        run: python3 -u engine/tests/action_cache.py
+      - name: Verify Gradle library, fixture, unit and device classpath ordering
+        run: python3 -u engine/tests/import_order.py
+      - name: Import baseline profile variants and verify their Gradle inputs offline
+        run: python3 -u engine/tests/benchmark_import.py --prime
+      - name: Verify Gradle import of an imperative asset generator and refusal of altered ones
+        run: python3 -u engine/tests/generated_assets.py --imperative
+      - name: Verify Gradle import of AndroidX Test Orchestrator execution
+        run: python3 -u engine/tests/device_orchestrator.py --gradle "$GRADLE"
+      - name: Verify Build Server Protocol 2.1 server over stdio
+        run: python3 -u engine/tests/bsp.py
+      - name: Verify Data Binding with kapt and Gradle parity
+        run: python3 -u engine/tests/data_binding.py --gradle "$GRADLE"
+      - name: Verify ABI/density splits, pseudoLocalesEnabled and locale config
+        run: python3 -u engine/tests/splits_locale.py --gradle "$GRADLE"
+      # splits_locale builds the locked example, so the worker jars are local.
+      - name: Compare incremental and clean profileable manifests
+        working-directory: engine
+        env: { TANDOOR_CACHE: 'off' }
+        run: cargo test --locked -p tandoor incremental_profileable_manifest_matches_clean_worker_output -- --ignored
+      - name: Verify KMP target selection, Android API 37.2 and overlapping source sets
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-37.2'
+          python3 -u engine/tests/kmp.py
+          python3 -u engine/tests/kmp_hierarchy.py
+          python3 -u engine/tests/android_only.py
+      - name: Verify KMP Room 3 schema and clean Android and JVM artifacts
+        run: python3 -u engine/tests/kmp_ksp.py
+
+  compose-resources:
+    name: Compose Multiplatform resource import and incremental packaging
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'compose')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Build Tandoor and provision Gradle for the import comparison
+        run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
+          echo "TANDOOR=$PWD/engine/target/debug/tandoor" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
+      - name: Check KotlinConf migration and benchmark assertions
+        run: python3 -m unittest discover -s engine/tests -p test_kotlinconf.py
+      - name: Check Compose dependency retry and diagnostics
+        run: python3 -m unittest discover -s engine/tests -p test_compose_import.py
+      # Only public module artifacts and resolution metadata. Keep Gradle's
+      # project state, transformed artifacts and daemon files out of the cache.
+      - name: Restore Compose fixture dependencies
+        id: compose-deps
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+          key: compose-import-v1-${{ runner.os }}-gradle-9.9.4-${{ hashFiles('engine/tests/compose_import.py') }}
+      - name: Verify JVM and Android imports and reject unsupported settings
+        run: env -u CI python3 -u engine/tests/compose_import.py
+      - name: Save verified Compose fixture dependencies
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.compose-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+          key: ${{ steps.compose-deps.outputs.cache-primary-key }}
+      - name: Verify runtime accessors and clean JAR, AAR and APK parity
+        run: env -u CI python3 -u engine/tests/compose_resources.py
+      - name: Compare debug and release Google Services resources with Gradle
+        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/google_services.py "$RUNNER_TEMP/gradle-9.9.4"
+      - name: Check AboutLibraries indexes against Gradle and reject unsupported tasks
+        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/aboutlibraries.py "$RUNNER_TEMP/gradle-9.9.4"
+      - name: Verify Paparazzi, AboutLibraries and an imperative generator in one import
+        run: env -u CI PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/combined_import.py "$RUNNER_TEMP/gradle-9.9.4"
+      - name: Check test-only plugin isolation and changes of scope
+        run: python3 -u engine/tests/plugin_scope.py
+      - name: Verify expect and actual edits against clean JVM and Android builds
+        run: env -u CI python3 -u engine/tests/kmp_incremental.py
+      - name: Check platform Kotlin edits, caller invalidation and compiler cache recovery
+        run: python3 -u engine/tests/kmp_leaf.py
+      - name: Verify shared Kotlin edits and reject calls to platform-only declarations
+        run: python3 -u engine/tests/kmp_leaf.py --common-only
+      - name: Verify shared Compose methods and clean JARs and AARs across thread budgets
+        run: python3 -u engine/tests/kmp_shared.py --check-backend
+      - name: Check isolated shared Kotlin edits, diagnostics and clean output parity
+        run: python3 -u engine/tests/kmp_string_edits.py
+      - name: Verify Metro application undo, redo and changed dependencies against clean APKs
+        run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/metro_edits.py --files 8 --rounds 1 --check-steps
+      - name: Verify Metro and BuildConfig in instrumentation APKs against a clean rebuild
+        run: PATH="$PWD/engine/target/debug:$PATH" python3 -u engine/tests/device_metro.py
+
+  native-worker:
+    name: Kotlin/Native compiler reuse and clean KLIB parity
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'native')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - name: Install the pinned Linux Kotlin/Native distribution
+        run: |
+          curl -fsSL --retry 3 -o native.tar.gz https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-native-prebuilt/2.4.21/kotlin-native-prebuilt-2.4.21-linux-x86_64.tar.gz
+          echo '4935d8c8da90a2d2a8ff51da7d2c264c0d6026e1d35a8f169e218d9209965678  native.tar.gz' | sha256sum -c -
+          mkdir -p "$HOME/.konan"
+          tar -xzf native.tar.gz -C "$HOME/.konan"
+      - name: Check the warm worker against the standalone compiler
+        run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
+          TANDOOR="$PWD/engine/target/debug/tandoor" python3 -u engine/tests/konan_worker.py
+
+  example:
+    name: Bundles, signing, lint, minification and test runs of the example
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'example')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults: { run: { working-directory: engine/example } }
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 17 }   # the oldest one Tandoor must work with
+      - run: cargo build --release --locked --manifest-path ../Cargo.toml -p tandoor && echo "$PWD/../target/release" >> "$GITHUB_PATH"
+      - name: Build it for users
+        run: |
+          time tandoor build --locked --variant release
+          tools="$ANDROID_HOME/build-tools/36.0.0"; apk=.tandoor/release/app/app-release.apk
+          "$tools/apksigner" verify "$apk" && "$tools/zipalign" -c 4 "$apk" && "$tools/aapt2" dump badging "$apk" | grep "launchable-activity: name='tandoor.example.MainActivity'"
+          if [ "$(stat -c %s "$apk")" -gt 3000000 ]; then echo "R8 left too much"; exit 1; fi
+          tandoor build --locked --variant release | grep '^0 steps'
+      - name: Make the bundle for Google Play and let Google's tool judge it
+        run: |
+          tandoor build --locked --variant release --bundle --steps | tee bundle.txt && grep '^[1-3] steps' bundle.txt
+          aab=.tandoor/release/app/app-release.aab
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c
+          java -jar "$RUNNER_TEMP/bundletool.jar" validate --bundle="$aab" > /dev/null
+          jarsigner -verify "$aab" | grep '^jar verified'
+          java -jar "$RUNNER_TEMP/bundletool.jar" build-apks --mode=universal --bundle="$aab" --output="$RUNNER_TEMP/app.apks" && unzip -q -d "$RUNNER_TEMP/apks" "$RUNNER_TEMP/app.apks"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$RUNNER_TEMP/apks/universal.apk" | grep "launchable-activity: name='tandoor.example.MainActivity'"
+      - name: Compare device splits and reject a changed native payload
+        run: python3 -B ../tests/bundletool_splits.py "$RUNNER_TEMP/bundletool.jar"
+      - name: Run JUnit 4 and Jupiter together and catch a missing engine
+        run: python3 ../tests/junit.py
+      - name: Add and remove the only class in a module
+        run: python3 ../tests/empty_dex.py
+      - name: Check SDK lint and the fatal release check
+        run: python3 ../tests/lint.py
+      - name: Build the instrumentation APK and compare incremental and clean builds
+        run: python3 ../tests/device.py
+      - name: Check signing, flavors, packaging filters and release rebuilds
+        run: python3 ../tests/release.py
+      - name: Check Compose stack trace mappings in a minified APK and bundle
+        run: python3 ../tests/compose_mapping.py
+      - name: Verify APK signing from Android 5 and JCEKS bundle signatures
+        run: python3 ../tests/legacy_signing.py
+
+  lint:
+    name: Lint parity and Android task detection
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'lint')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          cargo build --locked --manifest-path engine/Cargo.toml -p tandoor
+          echo "$PWD/engine/target/debug" >> "$GITHUB_PATH"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gradle.zip" https://services.gradle.org/distributions/gradle-9.9.4-bin.zip
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+      - name: Check cross-project Android task detection
+        run: python3 engine/tests/import_work.py "$RUNNER_TEMP/gradle-9.9.4"
+      - name: Compare Gradle and Tandoor lint on an app, feature and libraries
+        run: python3 engine/tests/lint_compare.py "$RUNNER_TEMP/gradle-9.9.4"
+
+  device:
+    name: Emulators
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'device')
+    uses: ./.github/workflows/engine-device.yml
+
+  scale:
+    name: 201 modules
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'scale')
+    uses: ./.github/workflows/engine-scale.yml
+
+  duckduckgo:
+    name: DuckDuckGo
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'duckduckgo') && github.event_name != 'pull_request'
+    uses: ./.github/workflows/engine-duckduckgo.yml
+    # The weekly run also rebuilds the edited app from scratch.
+    with: { clean: false }
