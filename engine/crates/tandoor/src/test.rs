@@ -17,9 +17,15 @@ pub struct Outcome { pub module: String, pub cases: Vec<Case>, pub seconds: f32,
 impl Outcome { pub fn count(&self, h: How) -> usize { self.cases.iter().filter(|c| c.how == h).count() } }
 /// Which tests to run and how. `only`: patterns for names; `define`: properties for this run.
 #[derive(Debug, Default, Clone)]
-pub struct Want { pub only: Vec<String>, pub again: bool, pub define: Vec<(String, String)> }
+pub struct Want { pub only: Vec<String>, pub again: bool, pub define: Vec<(String, String)>, pub export_axiom: Option<PathBuf> }
 pub struct Tested { pub outcomes: Vec<Outcome>, /// Steps that failed, with their messages.
     pub broken: Vec<(String, String)>, pub planned: usize, pub worked: usize }
+
+// Only these roots participate in discovery. Other runtime entries (e.g. generated
+// Hilt or kapt classes) can supply dependencies without introducing more tests.
+pub fn discovery_roots(at: &Path) -> impl Iterator<Item = PathBuf> {
+    ["kotlin", "javac"].map(|name| at.join(name)).into_iter().filter(|d| d.is_dir())
+}
 
 const TEST: &str = "org/junit/Test";
 const RUN_WITH: &str = "org/junit/runner/RunWith";
@@ -33,6 +39,7 @@ impl Engine {
             if t.kind == ModuleKind::AndroidApplication { let a = self.tested(t)?; roots.extend(self.parts(a)?.0); wants_manifest.extend(self.parts(a)?.0.iter().map(|m| m.path.as_str())); wants_manifest.remove(a.path.as_str()); apps.push(a); }
             roots.extend(used); roots.push(t);
         }
+        let launches = Mutex::new(BTreeMap::new());
         let all = self.needed(&roots)?; let done: Mutex<Vec<Outcome>> = Mutex::new(vec![]); let done = &done; let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}");
         let mut libs: BTreeSet<&str> = BTreeSet::new(); for m in &all { libs.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); } for t in tests.iter().chain(&apps) { libs.extend(self.parts(t)?.1); }
         let libs: Vec<&str> = libs.into_iter().collect(); tandoor_android::par_map(&libs, self.threads, |l| self.library(l).map(|_| ()).map_err(tandoor_android::Error::new)).map_err(|e| e.to_string())?;
@@ -49,18 +56,29 @@ impl Engine {
         for t in tests.iter().copied().filter(|t| t.features.hilt.is_some() && t.android.is_some()) { p.add(self, n(&t.path, "hilt"), below(t, "kotlin")?.into_iter().chain(below(t, "javac")?).chain([n(t.tests.as_ref().unwrap(), "hilt")]), 2.0, 600, move || self.hilt(t)); }
         for m in all.iter().copied().filter(|m| self.changes(m)) { p.add(self, n(&m.path, "asm"), [n(&m.path, "kotlin"), n(&m.path, "javac"), n(&m.path, "hilt")].into_iter().chain(below(m, "kotlin").unwrap_or_default()), 0.2, 100, move || self.asm(m)); }
        
+        let export = want.export_axiom.as_ref().map(|_| &launches);
         for t in tests.iter().copied() {
             let a = t.path.as_str(); let mut wait = vec![]; for k in ["kotlin", "javac", "asm", "hilt", "generate", "resources", "assets"] { wait.extend(below(t, k)?); }
             if self.sees_resources(t) {
                 p.add(self, n(a, "manifest"), below(t, "manifest")?, 0.3, 50, move || self.manifest(t)); wait.push(n(a, "manifest"));
                 if t.kind != ModuleKind::AndroidApplication { p.add(self, n(a, "link"), below(t, "resources")?.into_iter().chain([n(a, "manifest")]).chain(self.parts(t)?.1.iter().map(|l| n(l, "res"))), 0.5, 50, move || self.link(t)); wait.push(n(a, "link")); } else { wait.push(n(t.tests.as_ref().unwrap(), "link")); }
             }
-            p.add(self, n(a, "test"), wait, 5.0, { let h = megabytes(t.testing.heap.as_deref()); if self.sees_resources(t) || t.features.paparazzi { h + 500 } else { h / 2 + 200 } }, move || { let o = self.run_tests(t, want)?; tell(&o); done.lock().unwrap().push(o); Ok(()) });
+            p.add(self, n(a, "test"), wait, 5.0, { let h = megabytes(t.testing.heap.as_deref()); if self.sees_resources(t) || t.features.paparazzi { h + 500 } else { h / 2 + 200 } }, move || { let o = self.run_tests(t, want, export)?; tell(&o); done.lock().unwrap().push(o); Ok(()) });
         }
         // One module that does not compile says nothing about the others.
         let limits = Limits { at_once: self.threads, memory: (machine_memory() / 3).max(2600) }; let r = sched::run(&p.steps, &limits, true, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the tests were at work, so the result may be a mix; test again: {}", moved[..moved.len().min(5)].join(", "))); } self.save()?;
-        let broken = match r { Ok(_) => vec![], Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect() }; self.tidy();
-        let mut outcomes = std::mem::take(&mut *done.lock().unwrap()); outcomes.sort_by(|a, b| a.module.cmp(&b.module)); let worked = self.ran.lock().unwrap().len(); Ok(Tested { outcomes, broken, planned: p.steps.len(), worked })
+        let mut broken = match r { Ok(_) => vec![], Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect() }; self.tidy();
+        let mut outcomes = std::mem::take(&mut *done.lock().unwrap()); outcomes.sort_by(|a, b| a.module.cmp(&b.module));
+        if let Some(path) = &want.export_axiom {
+            if broken.is_empty() && outcomes.iter().all(|o| o.count(How::Failed) == 0) {
+                let complete = moved.is_empty() && outcomes.len() == tests.len()
+                    && outcomes.iter().all(|o| !o.cases.is_empty() && o.count(How::Skipped) == 0);
+                let result = if complete { self.export_axiom(path, &tests, &launches.lock().unwrap()) }
+                    else { Err("Axiom export requires complete passing suites and unchanged inputs".into()) };
+                if let Err(e) = result { broken.push(("Axiom export".into(), e)); }
+            }
+        }
+        let worked = self.ran.lock().unwrap().len(); Ok(Tested { outcomes, broken, planned: p.steps.len(), worked })
     }
     fn tested(&self, t: &Module) -> Res<&Module> { self.module(t.tests.as_ref().ok_or_else(|| format!("{} are no tests", t.path))?) }
     fn sees_resources(&self, t: &Module) -> bool { t.android.is_some() && t.testing.include_android_resources }
@@ -154,7 +172,7 @@ impl Engine {
 
     /// The classes that hold tests, found as Gradle finds them: by JUnit's marks, also on what they inherit, without loading a class.
     fn test_classes(&self, t: &Module) -> Res<Vec<String>> {
-        let mut all: BTreeMap<String, Refs> = BTreeMap::new(); for d in ["kotlin", "javac"] { let d = self.at(&t.path).join(d); for f in list(&d, &|n| n.ends_with(".class")) { let r = shape::refs(&fs::read(&f).map_err(err(&f))?)?; all.insert(r.name.clone(), r); } }
+        let mut all: BTreeMap<String, Refs> = BTreeMap::new(); for d in discovery_roots(&self.at(&t.path)) { for f in list(&d, &|n| n.ends_with(".class")) { let r = shape::refs(&fs::read(&f).map_err(err(&f))?)?; all.insert(r.name.clone(), r); } }
         if let Some(r) = all.values().find(|r| r.declared.iter().any(|n| n.starts_with("org/junit/jupiter/") || n.starts_with("org/junit/platform/suite/"))) {
             return Err(format!("{} uses JUnit Platform. Set testing.unit.junitPlatform and add the launcher and test engines", r.name));
         }
@@ -177,7 +195,7 @@ impl Engine {
         Ok(None)
     }
 
-    fn run_tests(&self, t: &Module, want: &Want) -> Res<Outcome> {
+    fn run_tests(&self, t: &Module, want: &Want, export: Option<&Mutex<BTreeMap<String, crate::axiom::Launch>>>) -> Res<Outcome> {
         let platform = framework(t.testing.junit_platform, self.libs("compile", t), self.libs("runtime", t))?;
         check_filter_framework(platform, &t.testing)?;
         let step = format!("{} test", t.path); let at = self.at(&t.path); let m = self.tested(t)?; let (cp, mut k) = self.test_class_path(t)?; let dir = self.p.root.join(&m.dir); let xml = at.join("results"); let said = at.join("results.txt");
@@ -201,15 +219,26 @@ impl Engine {
         let reports = || -> Res<String> {
             Ok(hash(self.hashes.tree(&at.join("paparazzi/report"))?.into_iter().flat_map(|(name, sum)| [name, sum.to_hex().to_string()])))
         };
+        // Reconstruct the launch even for a cache hit. Exclude the Tandoor runner itself.
+        if let Some(rows) = export {
+            let launch = crate::axiom::Launch::prepare(t, &cp, &o, platform)?;
+            rows.lock().unwrap().insert(t.path.clone(), launch);
+        }
         if want.only.is_empty() && !want.again {
             if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) {
                 if !t.features.paparazzi || r.gives.get(1) == Some(&reports()?) {
-                    return Ok(Outcome { module: m.project_path().to_owned(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml });
+                    let cached = fs::read_to_string(&said).map_err(err(&said));
+                    let cases = if export.is_some() {
+                        cached.ok().and_then(|text| verified_results(&text, &r.gives))
+                    } else { Some(parse_results(&cached?).0) };
+                    if let Some(cases) = cases {
+                        return Ok(Outcome { module: m.project_path().to_owned(), cases, seconds: secs(&r), same: true, xml });
+                    }
                 }
             }
         }
         let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = if platform {
-            ["kotlin", "javac"].iter().map(|d| at.join(d)).filter(|d| d.is_dir()).map(|d| s(&d)).collect()
+            discovery_roots(&at).map(|d| s(&d)).collect()
         } else { self.test_classes(t)? }; remove(&xml)?; remove(&said)?; remove(&tmp)?; for d in [&xml, &tmp] { fs::create_dir_all(d).map_err(err(d))?; } let now = Instant::now();
         if classes.is_empty() { return Ok(Outcome { module: m.project_path().to_owned(), cases: vec![], seconds: 0.0, same: false, xml }); }
         if t.features.paparazzi { o.extend(self.paparazzi_begin(t)?.iter().map(|(a, b)| format!("-D{a}={b}"))); }
@@ -271,7 +300,8 @@ impl Engine {
         }
         remove(&tmp)?;
         let Some(end) = end else { return Ok(Outcome { module: m.project_path().to_owned(), cases: vec![], seconds: now.elapsed().as_secs_f32(), same: false, xml }); };
-        let (mut cases, open) = read(&said).or_else(|e| if end.success() { Err(e) } else { Ok((vec![], None)) })?;
+        let text = fs::read_to_string(&said).or_else(|e| if end.success() { Err(e) } else { Ok(String::new()) }).map_err(err(&said))?;
+        let (mut cases, open) = parse_results(&text);
         if !end.success() || open.is_some() {
             let t = fs::read_to_string(&log).unwrap_or_default(); let l: Vec<&str> = t.lines().filter(|l| !l.starts_with("Picked up ")).collect(); let tail = l[l.len().saturating_sub(20)..].join("\n");
             if cases.is_empty() && open.is_none() { return Err(format!("the process for the tests did not start ({end}):\n{tail}")); } cases.push(Case { class: open.unwrap_or_else(|| m.path.clone()), name: "the process".into(), how: How::Failed, ms: 0, message: format!("the process that ran the tests ended in the middle ({end})"), trace: tail });
@@ -279,6 +309,7 @@ impl Engine {
         let seconds = now.elapsed().as_secs_f32(); let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() {
             let mut gives = vec![seconds.to_string()];
             if t.features.paparazzi { gives.push(reports()?); }
+            gives.push(result_stamp(&text));
             self.done(&step, Rec { key, gives, ..Default::default() });
         }
         self.worked(&step, now, why); Ok(Outcome { module: m.project_path().to_owned(), cases, seconds, same: false, xml })
@@ -342,14 +373,24 @@ fn megabytes(heap: Option<&str>) -> u32 {
     let h = heap.unwrap_or("512m").trim().to_lowercase(); let (n, unit) = h.split_at(h.find(|c: char| !c.is_ascii_digit()).unwrap_or(h.len())); let n: u64 = n.parse().unwrap_or(512 << 20);
     (match unit { "g" => n << 10, "m" => n, "k" => n >> 10, _ => n >> 20 }).min(1 << 20) as u32
 }
+// A complete-looking prefix of results.txt can omit whole classes. Bind exports to
+// the bytes parsed on success. Older records without a stamp need one fresh run.
+fn result_stamp(text: &str) -> String { format!("results:{}", blake3::hash(text.as_bytes())) }
+
+fn verified_results(text: &str, gives: &[String]) -> Option<Vec<Case>> {
+    if gives.last() != Some(&result_stamp(text)) { return None; }
+    let (cases, open) = parse_results(text);
+    (open.is_none() && !cases.is_empty()).then_some(cases)
+}
+
 /// What the runner wrote, and the class that it was at when it ended too early.
-fn read(f: &Path) -> Res<(Vec<Case>, Option<String>)> {
-    let t = fs::read_to_string(f).map_err(err(f))?; let mut cases = vec![]; let mut open = None; let plain = |x: &str| { let mut o = String::new(); let mut c = x.chars(); while let Some(a) = c.next() { if a == '\\' { match c.next() { Some('n') => o.push('\n'), Some('t') => o.push('\t'), Some(b) => o.push(b), None => {} } } else { o.push(a); } } o };
+fn parse_results(t: &str) -> (Vec<Case>, Option<String>) {
+    let mut cases = vec![]; let mut open = None; let plain = |x: &str| { let mut o = String::new(); let mut c = x.chars(); while let Some(a) = c.next() { if a == '\\' { match c.next() { Some('n') => o.push('\n'), Some('t') => o.push('\t'), Some(b) => o.push(b), None => {} } } else { o.push(a); } } o };
     for l in t.lines() { let p: Vec<String> = l.split('\t').map(plain).collect(); match p.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["begin", c] => open = Some(c.to_string()), ["end", ..] => open = None,
         ["test", class, name, how, ms, message, trace] => cases.push(Case { class: class.into(), name: name.into(), how: match how { "passed" => How::Passed, "skipped" => How::Skipped, _ => How::Failed }, ms: ms.parse().unwrap_or(0), message: message.into(), trace: trace.into() }), _ => {}
     } }
-    Ok((cases, open))
+    (cases, open)
 }
 /// The line of a trace that belongs to the test itself, as `FooTest.kt:31`.
 pub fn place(c: &Case) -> Option<String> {
@@ -359,6 +400,15 @@ pub fn place(c: &Case) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn axiom_requires_the_complete_cached_result() {
+        let prefix = "begin\tA\ntest\tA\tx\tpassed\t0\t\t\nend\tA\n";
+        let full = format!("{prefix}begin\tB\ntest\tB\ty\tpassed\t0\t\t\nend\tB\n");
+        let gives = vec!["0".into(), result_stamp(&full)];
+        assert_eq!(verified_results(&full, &gives).unwrap().len(), 2);
+        assert!(verified_results(prefix, &gives).is_none());
+        assert!(verified_results(&full, &gives[..1]).is_none());
+    }
     #[test]
     fn ant_patterns_for_compiled_tests() {
         assert!(class_pattern("**/screenshot/**", "screenshot/Test.class"));
