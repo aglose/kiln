@@ -7,7 +7,7 @@ import java.util.*;
 import java.util.regex.Pattern;
 /**
  * Runs tests in a process of their own, with the class path of the module they belong to. Tandoor compiles this against the project's JUnit.
- * The only argument is a file of lines `name<TAB>value`: class (repeats, in the order to run), only (patterns, repeats), xml (folder for JUnit's XML files) and out:
+ * The first argument names a file (or - for a length-prefixed UTF-8 plan on stdin) of lines `name<TAB>value`: class (repeats, in the order to run), only (patterns, repeats), xml (folder for JUnit's XML files) and out:
  * the file for what happened, written as it happens, so that something is left when the process dies.
  *
  *   begin CLASS          test CLASS NAME passed|failed|skipped MILLISECONDS MESSAGE TRACE          end CLASS MILLISECONDS
@@ -29,7 +29,18 @@ public final class Tests {
     }
     static void all(String[] a, Framework framework) throws Exception {
         var in = new HashMap<String, List<String>>();
-        for (var l : Files.readAllLines(Path.of(a[0]))) { int t = l.indexOf('\t'); in.computeIfAbsent(l.substring(0, t), k -> new ArrayList<>()).add(l.substring(t + 1)); }
+        // Consume exactly one plan before the parent-liveness watcher takes over the same pipe.
+        // A recorder must not see the runner's own request as an application file dependency.
+        List<String> plan;
+        if (a[0].equals("-")) {
+            var input = new DataInputStream(System.in);
+            var bytes = new byte[input.readInt()];
+            input.readFully(bytes);
+            plan = new String(bytes, StandardCharsets.UTF_8).lines().toList();
+        } else {
+            plan = Files.readAllLines(Path.of(a[0]));
+        }
+        for (var l : plan) { int t = l.indexOf('\t'); in.computeIfAbsent(l.substring(0, t), k -> new ArrayList<>()).add(l.substring(t + 1)); }
         // Tandoor holds the other end. When it is gone, nobody wants the result any more.
         var end = System.in; System.setIn(new ByteArrayInputStream(new byte[0]));
         var watch = new Thread(() -> { try { while (end.read() >= 0) { } } catch (IOException e) { } Runtime.getRuntime().halt(3); }, "tandoor"); watch.setDaemon(true); watch.start();
@@ -42,6 +53,7 @@ public final class Tests {
         includeCategories = in.getOrDefault("includeCategory", List.of());
         excludeCategories = in.getOrDefault("excludeCategory", List.of());
         framework.execute(in.getOrDefault("class", List.of()), only, xml);
+        if (a[0].equals("-")) say("complete");
         to.close();
     }
 
