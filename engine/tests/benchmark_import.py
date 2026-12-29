@@ -1,11 +1,72 @@
 """Check baseline profile plugin build types against live AGP and native imports."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
+import zipfile
 from tempfile import TemporaryDirectory
+
+
+def producer(root):
+    with (root / "settings.gradle").open("a") as settings:
+        settings.write("include ':producer'\n")
+    with (root / "app/build.gradle").open("a") as app:
+        app.write("dependencies { baselineProfile project(':producer') }\n")
+    main = root / "app/src/main"
+    (main / "kotlin").mkdir()
+    (main / "kotlin/Main.kt").write_text("package example.benchmark\nclass Main : android.app.Activity()\n")
+    (main / "AndroidManifest.xml").write_text("""<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>""")
+    module = root / "producer"
+    source = module / "src/main/kotlin"
+    source.mkdir(parents=True)
+    (module / "build.gradle").write_text("""apply plugin: 'com.android.test'
+apply plugin: 'androidx.baselineprofile'
+android {
+    namespace 'example.producer'
+    compileSdk 36
+    targetProjectPath = ':app'
+    defaultConfig {
+        minSdk 24
+        targetSdk 36
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        testInstrumentationRunnerArguments targetAppId: 'example.benchmark', 'androidx.benchmark.suppressErrors': 'EMULATOR,LOW-BATTERY'
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+baselineProfile { useConnectedDevices = true }
+dependencies {
+    implementation 'androidx.benchmark:benchmark-macro-junit4:1.6.0-alpha03'
+    implementation 'androidx.test:runner:1.7.0'
+}
+""")
+    (source.parent / "AndroidManifest.xml").write_text("<manifest/>")
+    (source / "ProfileTest.kt").write_text("""package example.producer
+import androidx.benchmark.macro.junit4.BaselineProfileRule
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Rule
+import org.junit.Test
+
+class ProfileTest {
+    @get:Rule val rule = BaselineProfileRule()
+    @Test fun startup() {
+        val app = InstrumentationRegistry.getArguments().getString("targetAppId")!!
+        rule.collect(packageName = app, includeInStartupProfile = true) { startActivityAndWait() }
+    }
+}
+""")
 
 
 def project(root):
@@ -65,19 +126,24 @@ dependencies { implementation project(':lib'); implementation project(':shared')
 
 def check(root, variant, prime):
     project(root)
+    if variant == "nonMinifiedRelease":
+        producer(root)
     binary = os.environ.get("TANDOOR") or shutil.which("tandoor") or str(Path(__file__).resolve().parents[1] / "target/release/tandoor")
-    env = dict(os.environ, TANDOOR_STRICT_IMPORT="1")
+    env = dict(os.environ, TANDOOR_STRICT_IMPORT="1", TANDOOR_CACHE="off")
+    env.pop("TANDOOR_OUT", None)
     if "GRADLE" in env:
         env["PATH"] = str(Path(env["GRADLE"]).parent) + os.pathsep + env["PATH"]
 
     def run(*args, ok=True):
-        offline = [] if prime and args == ("import",) else ["--offline"]
-        proc = subprocess.run([binary, *args, "--once", *offline, "--android-only", "--variant", variant, "--json"],
-                              cwd=root, text=True, capture_output=True, env=env, timeout=180)
+        compare = args[0] in ("import", "check")
+        offline = [] if prime and args[0] != "check" and "--locked" not in args else ["--offline"]
+        scope = ["--android-only"] if compare else []
+        proc = subprocess.run([binary, *args, "--once", *offline, *scope, "--variant", variant, "--json"],
+                              cwd=root, text=True, capture_output=True, env=env, timeout=300)
         assert (proc.returncode == 0) == ok, (args, proc.stdout, proc.stderr)
         report = json.loads(proc.stdout)
         assert report["ok"] == ok, report
-        if ok:
+        if ok and compare:
             assert report["gaps"] == [] and report["order"] == [], report
         return report
 
@@ -122,12 +188,59 @@ def check(root, variant, prime):
     # A copied release manifest only matters when it exists.
     (app / "src/release/AndroidManifest.xml").write_text("<manifest/>")
     assert "manifest" in str(run("check", "--gradle", ok=False))
+    if not optimized:
+        (app / "src/release/AndroidManifest.xml").unlink()
+        check_producer(root, modules[":producer"], variant, run)
     print(f"Verified {variant} with the AGP manifest and profile tasks")
+
+
+def check_producer(root, module, variant, run):
+    effective = module["effective"]
+    assert module["variant"] == variant
+    build = next(b for b in module["android"]["buildTypes"] if b["name"] == variant)
+    assert build["debuggable"] is True and build["minify"] is False and build["signing"] == "debug"
+    assert module["android"]["selfInstrumenting"] is True
+    assert effective["applicationId"] == "example.producer"
+    xdl = (root / "producer/tandoor.xdl").read_text()
+    assert "selfInstrumenting true" in xdl and "app :projects.app" in xdl
+    assert 'targetAppId: "example.benchmark"' in xdl
+    assert '"androidx.benchmark.suppressErrors": "EMULATOR,LOW-BATTERY"' in xdl
+    tools = Path(os.environ.get("ANDROID_HOME") or os.environ["ANDROID_SDK_ROOT"]) / "build-tools/36.0.0"
+    android = "{http://schemas.android.com/apk/res/android}"
+
+    def assemble(*flags):
+        report = run("device-test", ":producer", "--assemble-only", *flags)
+        digests = {}
+        for key, identity in (("apk", "example.benchmark"), ("testApk", "example.producer")):
+            apk = Path(report[key])
+            subprocess.run([tools / "apksigner", "verify", apk], check=True)
+            badging = subprocess.check_output([tools / "aapt2", "dump", "badging", apk], text=True)
+            assert f"package: name='{identity}'" in badging
+            with zipfile.ZipFile(apk) as archive:
+                descriptor = b"Lexample/producer/ProfileTest;" if key == "testApk" else b"Lexample/benchmark/Main;"
+                assert any(descriptor in archive.read(name) for name in archive.namelist() if name.endswith(".dex"))
+            manifest = ET.parse(apk.parent / "AndroidManifest.xml")
+            assert manifest.getroot().get("package") == identity
+            if key == "testApk":
+                runner = manifest.find("instrumentation")
+                assert runner.get(android + "targetPackage") == identity
+                assert runner.get(android + "name") == "androidx.test.runner.AndroidJUnitRunner"
+            else:
+                assert manifest.find("application").get(android + "debuggable") != "true"
+                assert manifest.find("application/profileable").get(android + "shell") == "true"
+            digests[key] = hashlib.sha256(apk.read_bytes()).digest()
+        return digests
+
+    original = assemble()
+    shutil.rmtree(root / ".tandoor")
+    rebuilt = assemble("--locked")
+    assert rebuilt == original, "clean producer or target APK differed"
+    print("Verified signed target and self-instrumenting producer APKs against a clean offline build")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prime", action="store_true", help="Allow dependency downloads on import. Checks always run offline.")
+    parser.add_argument("--prime", action="store_true", help="Allow downloads on import and initial assembly. Checks and clean rebuilds run offline.")
     args = parser.parse_args()
     for name in ("benchmarkRelease", "nonMinifiedRelease", "debug", "release"):
         with TemporaryDirectory() as folder:
