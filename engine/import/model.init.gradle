@@ -1566,7 +1566,9 @@ def composeResources = { p, kmp ->
       if (relative.toString().startsWith("~") || relative.any { component ->
         def name = component.toString()
         name.toLowerCase(Locale.ROOT) in [".git", ".gradle", ".tandoor", "build", "generated"] ||
-          name.endsWith(".") || name.strip() != name || name.contains(":") || name.contains("\\") || name.find(/\p{Cc}/)
+          name.endsWith(".") || name.contains(":") || name.contains("\\") ||
+          // Rust str::trim includes non-breaking spaces that String.strip leaves intact.
+          name.find(/(?U)^\s|\s$|\p{Cc}/)
       }) return null
       def regular = java.nio.file.Files.walk(path).withCloseable { stream ->
         stream.allMatch { entry ->
