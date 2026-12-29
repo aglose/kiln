@@ -61,6 +61,33 @@ separately. The [mixed Android and JVM fixture](tests/android_only.py)
 compares the ordered dependency hashes against Gradle’s `run` task, launches
 the helper and checks an offline resource edit against a clean JAR.
 
+## Compare AndroidX profile merges
+
+Use a fresh headless emulator and a self-instrumenting generator. Set
+`PRIVATE_RESULTS` to an existing private scratch directory. The destination
+under it must be new.
+
+```sh
+tandoor device-test :baselineprofile --device emulator-5554 --locked \
+  --only 'example.baselineprofile.BaselineProfileGenerator#generate' \
+  --profile-output "$PRIVATE_RESULTS/capture" --keep-profile-inputs --json
+```
+
+By default `--profile-output` writes `baseline-prof.txt` and, when generated,
+`startup-prof.txt`. Adding `--keep-profile-inputs` preserves the original dated
+files in `capture/inputs/` with their exact names and bytes. Stable aliases are
+excluded. The JSON `profiles` array still describes only merged files by path
+and rule count. A rejected capture leaves the destination absent and an
+existing destination is never overwritten.
+
+Give only those dated files to the pinned AndroidX Gradle plugin's merge
+task in a separate output directory. Compare the merged filenames and bytes.
+Using one capture isolates merge behavior from variation between device runs.
+It does not establish that two builds exercise identical code paths.
+Raw files identify tests, app classes and methods. Keep them out of logs,
+shared caches and uploaded artifacts, and discard the private scratch
+directory after comparison.
+
 ## Select device tests with Axiomatic 0.14.0
 
 For `axiom snapshot` and `axiom select` with `--repo . --target android` and no manifest, assemble all relevant modules in a clean checkout with the same output layout on both jobs.
