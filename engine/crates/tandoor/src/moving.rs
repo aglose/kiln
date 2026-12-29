@@ -392,6 +392,9 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
         }
         if let Some(c) = &m.features.compose_resources {
             parts.push(serde_json::json!(["composeResources", m.path, c.package, c.class_name, c.public]).to_string());
+            if let Some(dir) = &c.source_directory {
+                parts.push(serde_json::json!(["composeResourcesDirectory", m.path, dir]).to_string());
+            }
         }
         if let Some(k) = &m.kotlin.kmp {
             for test in [false, true] {
@@ -669,6 +672,23 @@ mod tests {
         write("lib/tool.jar", "replacement");
         lock.pin_plugins(&read()).unwrap();
         assert!(import_notes(&read(), &lock, "main", true).is_err());
+        files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn changing_compose_source_directory_requires_a_new_comparison() {
+        let root = std::env::temp_dir().join(files::unique());
+        files::write(&root.join("tandoor.xdl"), br#"project { name "sample", tools { kotlin "2.5.0" } }"#).unwrap();
+        let stamp = |extra: &str| {
+            let xdl = format!(r#"kmpLibrary {{ jvm {{}}, composeResources {{ packageOfResClass "sample.resources"{extra} }} }}"#);
+            files::write(&root.join("lib/tandoor.xdl"), xdl.as_bytes()).unwrap();
+            comparison_stamp(&tandoor_xdl::load(&root, &[]).unwrap(), &Lock::default(), "same")
+        };
+        let original = stamp("");
+        let custom = stamp(r#", sourceDirectory "art/shared""#);
+        assert_ne!(custom, original);
+        assert_ne!(custom, stamp(r#", sourceDirectory "art/other""#));
+        assert_eq!(original, stamp(""));
         files::remove(&root).unwrap();
     }
 

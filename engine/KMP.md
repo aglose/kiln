@@ -336,8 +336,8 @@ clean standalone compile and checks error recovery and shutdown.
 
 ## Compose Multiplatform resources
 
-Use a single resource directory at `src/commonMain/composeResources` for
-a KMP library or `src/main/composeResources` for a JVM library. Add the
+The default resource directory is `src/commonMain/composeResources` for
+a KMP library and `src/main/composeResources` for a JVM library. Add the
 Compose resource runtime to the library's dependencies. This example uses
 the format verified against Compose Multiplatform 1.13.0.
 
@@ -358,6 +358,14 @@ kmpLibrary {
   }
 }
 ```
+
+To relocate shared KMP resources, move the whole directory and add
+`sourceDirectory "art/shared"` inside `composeResources`. This selects
+`art/shared` relative to the module for every target. Remove all
+`src/<sourceSet>/composeResources` directories, including empty ones.
+Use one existing static tree with forward slashes and no symlinks,
+parent references or generated build outputs. Changing this path requires
+a fresh Gradle comparison for imported projects.
 
 The package is required. The resource class defaults to `Res` with
 internal visibility. Tandoor generates Kotlin accessors and collectors for
@@ -421,11 +429,12 @@ KLIBs. Both Android library plugins are recognized. The live fixture uses
 `com.android.kotlin.multiplatform.library` with Gradle 9.9.4 and AGP 9.3.3. The hierarchy fixture also checks AGP 9.3.2.
 Use `tandoor check --gradle` to repeat the comparison. Compose resource
 import checks the 1.13.0 plugin, standard generation tasks, explicit
-package, visibility and resource class name. Custom task wiring, altered
-directories and hot reload still block import.
+package, visibility and resource class name. For a custom `commonMain`
+directory, both the conversion and copy tasks must use the same static
+input. Custom task wiring and hot reload still block import.
 
 Custom target names, JS, Wasm, project
-cinterop tasks, CocoaPods and custom Compose resource directories are outside
+cinterop tasks, CocoaPods and per-platform or generated Compose resources are outside
 this build path. Import reports unsupported targets and integrations.
 Native KSP, device or simulator test execution, XCFramework assembly and
 publishing multiplatform metadata are outside the current scope.
