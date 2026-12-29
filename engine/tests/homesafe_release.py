@@ -27,7 +27,8 @@ private paths, package names, class names, and credentials never reach logs.
 Unverified runtime limits:
 - Static structural, signing, ABI, and R8 parity does not prove bytecode or
   runtime execution equivalence.
-- Play Store APK splitting (bundletool/Play delivery), Play App Signing
+- Optional local bundletool checks cover only selected device specs.
+  Play Store APK splitting, Play App Signing
   re-signing, and device installation are not verified.
 - Physical-device launch, UI flows, release crash symbolication, push delivery,
   and backend/Firebase integrations are not verified.
@@ -115,11 +116,22 @@ JARSIGNER_ACTIONABLE_WARNINGS = (
     ("verification error", re.compile(r"\b(?:cannot be verified|securityexception)\b", re.IGNORECASE)),
 )
 
+COMMON_RUNTIME_LIMITS = (
+    "Physical-device launch, UI flows, release crash symbolication, push delivery, and backend/Firebase integrations are not verified.",
+    "Production key custody and store publishing remain outside this gate; passing this check does not authorize autonomous release publication.",
+)
+
 UNVERIFIED_RUNTIME_LIMITS = (
     "Bytecode and runtime execution equivalence are not verified (static AAB structural, signing, ABI, and R8 evidence only).",
     "Play Store APK splitting (bundletool/Play delivery), Play App Signing re-signing, and device installation are not verified.",
-    "Physical-device launch, UI flows, release crash symbolication, push delivery, and backend/Firebase integrations are not verified.",
-    "Production key custody and store publishing remain outside this gate; passing this check does not authorize autonomous release publication.",
+    *COMMON_RUNTIME_LIMITS,
+)
+
+SPLIT_RUNTIME_LIMITS = (
+    "Bytecode and runtime execution equivalence are not verified.",
+    "Local split checks cover only the selected device specs. Play Store delivery, Play App Signing "
+    "re-signing, and device installation are not verified.",
+    *COMMON_RUNTIME_LIMITS,
 )
 
 MAX_PROTO_DEPTH = 64
@@ -2050,6 +2062,7 @@ def qualify(
     expected_version_name=None,
     expected_abis=None,
     env=None,
+    bundletool=None,
 ):
     """Run strict fail-closed static qualification of candidate AAB against reference AAB."""
     expected_fp = load_expected_fingerprint(expected_cert_sha256, expected_cert_sha256_file)
@@ -2107,7 +2120,7 @@ def qualify(
     if r8_map_findings:
         raise Blocked(r8_map_findings[0]["message"])
 
-    return {
+    result = {
         "ok": True,
         "scope": "static-aab-qualification",
         "checks": {
@@ -2134,6 +2147,17 @@ def qualify(
         },
         "unverified_limits": list(UNVERIFIED_RUNTIME_LIMITS),
     }
+    if bundletool is not None:
+        from homesafe_splits import compare_splits
+
+        result["checks"]["bundletool"] = compare_splits(
+            ref_path, cand_path, bundletool=bundletool,
+            expected_package=ref["identity"]["package"],
+            expected_version_code=ref["identity"]["version_code"],
+            expected_abis=ref["abis"], env=run_env,
+        )
+        result["unverified_limits"] = list(SPLIT_RUNTIME_LIMITS)
+    return result
 
 
 def sanitized_env(work, base_env=None):
@@ -2316,8 +2340,11 @@ def _format_human_summary(result):
             f"r8_kept={checks['r8_kept_classes']} r8_compose={checks['r8_compose_entries']} "
             f"r8_seeds={checks['r8_seeds']} deps={checks['dependencies_with_digest']}"
         ),
-        "Unverified runtime limits:",
     ]
+    if "bundletool" in checks:
+        splits = checks["bundletool"]
+        lines.append(f"Local bundletool: device_specs={splits['devices']} matched_apk_pairs={splits['apks']}")
+    lines.append("Unverified runtime limits:")
     lines.extend(f"- {limit}" for limit in result["unverified_limits"])
     return "\n".join(lines)
 
@@ -2370,6 +2397,10 @@ def main(argv=None):
         required=True,
         help="Tandoor release app output directory (mapping.txt, r8/configuration.txt, optional r8/seeds.txt).",
     )
+    cmp_parser.add_argument(
+        "--bundletool", type=Path, metavar="JAR",
+        help="After static checks, compare local device splits using pinned bundletool-all 1.18.3.",
+    )
     _add_qualification_args(cmp_parser)
 
     diag_parser = subparsers.add_parser(
@@ -2418,6 +2449,7 @@ def main(argv=None):
                 expected_version_code=args.expected_version_code,
                 expected_version_name=args.expected_version_name,
                 expected_abis=args.expected_abis,
+                bundletool=args.bundletool,
             )
         elif args.command == "diagnose":
             result = diagnose_aabs(

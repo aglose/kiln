@@ -260,6 +260,8 @@ jobs:
           jarsigner -verify "$aab" | grep '^jar verified'
           java -jar "$RUNNER_TEMP/bundletool.jar" build-apks --mode=universal --bundle="$aab" --output="$RUNNER_TEMP/app.apks" && unzip -q -d "$RUNNER_TEMP/apks" "$RUNNER_TEMP/app.apks"
           "$ANDROID_HOME/build-tools/36.0.0/aapt2" dump badging "$RUNNER_TEMP/apks/universal.apk" | grep "launchable-activity: name='tandoor.example.MainActivity'"
+      - name: Compare device splits and reject a changed native payload
+        run: python3 -B ../tests/bundletool_splits.py "$RUNNER_TEMP/bundletool.jar"
       - name: Change a line and build again
         run: |
           sed -i 's/Pressed once/Pressed a single time/' greeting/src/main/kotlin/tandoor/example/greeting/Greeting.kt

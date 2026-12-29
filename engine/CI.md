@@ -324,3 +324,30 @@ Investigate differences in kept classes even when the R8 configurations
 agree. Static bundle checks cannot establish runtime behavior. Keep the
 current release job until a signed build has also passed installation,
 launch, push delivery and the app's release journeys on trusted devices.
+
+### Optional local APK split comparison
+
+Add `--bundletool "$BUNDLETOOL_JAR"` to the prebuilt `compare` command above.
+Use the bundletool-all 1.18.3 JAR pinned by SHA-256 in `.github/workflows/test.yml`,
+set `JAVA_HOME` and `ANDROID_HOME`, and install Android Build Tools 36.0.0.
+After all static checks pass, the probe builds APKs with one disposable signing
+key for arm64-v8a (API 36) and x86_64 (API 34), both at 480 dpi with English
+selected. It checks base and configuration split inventories, package and
+version code, launchers, APK signatures and selected native library bytes.
+The probe expects a single base module with configuration splits and, for
+native apps, both target ABIs. A failed probe blocks qualification.
+
+In JSON, `checks.bundletool.devices` counts device specs and
+`checks.bundletool.apks` counts matched APK pairs across those specs.
+This local sample cannot establish Play delivery, Play App Signing,
+installation, runtime behavior or equivalence of all APK contents.
+
+Run the same regression as CI with Android SDK platform 36 installed.
+
+```sh
+python3 -B engine/tests/bundletool_splits.py "$BUNDLETOOL_JAR"
+```
+
+The fixture builds independent unsigned bundles in temporary storage and
+checks that changing only the x86_64 library marker causes rejection.
+It exercises split comparison directly, outside release signing qualification.
