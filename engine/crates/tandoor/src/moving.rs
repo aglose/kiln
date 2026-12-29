@@ -15,12 +15,16 @@ fn gradle_root() -> Res<PathBuf> {
 }
 
 /// Lets the project's own Gradle say what every module ends up with.
-fn ask_gradle(root: &Path, to: &Path, how: &How, out: &Out) -> Res<()> {
+///
+/// With `have_app` the build files have an application. Gradle then describes its modules even if it has nothing
+/// that offers the variant, and the comparison says which modules are missing.
+fn ask_gradle(root: &Path, to: &Path, have_app: bool, how: &How, out: &Out) -> Res<()> {
     let own = root.join(if cfg!(windows) { "gradlew.bat" } else { "gradlew" }); let program = if own.is_file() { own } else { PathBuf::from("gradle") };
     let dir = to.parent().unwrap(); fs::create_dir_all(dir).map_err(files::err(dir))?; let script = dir.join("model.init.gradle"); files::write(&script, SCRIPT.as_bytes())?; let _ = fs::remove_file(to);
     if !how.json { out('o', "running this project's Gradle once, to see what its scripts and plugins make of every module"); }
     let mut c = Command::new(&program); c.current_dir(root).args(["tandoorModel", "-q", "--console=plain", "--no-configuration-cache", "-Dorg.gradle.isolated-projects=false", "-Dorg.gradle.unsafe.isolated-projects=false", "-Dorg.gradle.configureondemand=false", "-I"]).arg(&script).env("TANDOOR_MODEL", to).stdin(Stdio::null()).stdout(Stdio::null());
     if how.offline { c.arg("--offline"); } match &how.variant { Some(v) => c.env("TANDOOR_VARIANT", v), None => c.env_remove("TANDOOR_VARIANT") };
+    if have_app { c.env("TANDOOR_HAS_APP", "1"); } else { c.env_remove("TANDOOR_HAS_APP"); }
     let r = c.stderr(Stdio::piped()).output().map_err(|e| format!("{}: {e}", program.display()))?; let _ = fs::remove_file(&script);
     if r.status.success() && to.is_file() { return Ok(()); }
     let e = String::from_utf8_lossy(&r.stderr); let l: Vec<&str> = e.lines().skip_while(|l| !l.starts_with("* What went wrong") && !l.starts_with("FAILURE")).take_while(|l| !l.starts_with("* Try")).collect(); let l = if l.is_empty() { e.lines().collect() } else { l };
@@ -54,7 +58,7 @@ pub fn import(android_only: bool, model: Option<&Path>, accept: bool, how: &How,
             }
         }
     }
-    let file = match model { Some(m) => m.to_path_buf(), None => { let f = crate::engine::out_dir(&root).join("gradle.json"); ask_gradle(&root, &f, how, out)?; f } };
+    let file = match model { Some(m) => m.to_path_buf(), None => { let f = crate::engine::out_dir(&root).join("gradle.json"); ask_gradle(&root, &f, false, how, out)?; f } };
     let mut m: Value = serde_json::from_slice(&fs::read(&file).map_err(files::err(&file))?).map_err(|e| format!("{}: {e}", file.display()))?;
     if model.is_none() {
         let dirs = included_dirs(&m);
@@ -146,11 +150,48 @@ fn targets(p: &Project, v: &str, model: &Value) -> Res<Vec<(String, String)>> {
     Ok(targets)
 }
 
-fn differences(m: &Value, p: &Project, l: &Lock, more: Vec<String>) -> (Vec<String>, Vec<String>) {
+/// The modules of the build files that Gradle can have too, without tests and the further targets of a module.
+fn real(p: &Project) -> impl Iterator<Item = &Module> {
+    p.modules.iter().filter(|x| !x.is_synthetic() && x.kotlin.kmp.as_ref().is_none_or(|k| k.project == x.path))
+}
+
+fn in_model(m: &Value, path: &str) -> bool {
+    m["modules"].as_array().into_iter().flatten().any(|x| x["path"] == path && x["kind"] != "none")
+}
+
+/// The caller's list has to be exact. `m` is the model before it is scoped to
+/// Android, so a module that only lost its Android target still counts as Gradle's.
+fn check_tandoor_only(tandoor_only: &[String], p: &Project, m: &Value) -> Res<()> {
+    for path in tandoor_only {
+        if !real(p).any(|x| x.path == *path) { return Err(format!("--tandoor-only {path}: the build files have no such module")); }
+        if in_model(m, path) { return Err(format!("--tandoor-only {path}: Gradle has this module too. Remove the option to compare it")); }
+    }
+    Ok(())
+}
+
+/// Without the application Gradle chooses the variant of an Android library by itself.
+/// It has to be the one that the application gets from Tandoor.
+fn check_library_variants(tandoor_only: &[String], p: &Project, m: &Value, v: &str) -> Res<()> {
+    for app in solve::apps(p).into_iter().filter(|a| tandoor_only.iter().any(|t| t == a)) {
+        let Some(wanted) = p.module(app).and_then(|a| a.variants().into_iter().find(|x| x.name == v)) else { continue };
+        for lib in real(p).filter(|x| x.kind == ModuleKind::AndroidLibrary && x.kotlin.kmp.is_none()) {
+            let Some(x) = m["modules"].as_array().into_iter().flatten().find(|x| x["path"] == lib.path) else { continue };
+            let ours = crate::compile::variant_of(p, app, &wanted, lib).name;
+            if x["variant"] != ours {
+                return Err(format!("{}: Gradle describes variant {}, but {app} {v} uses {ours}", lib.path, x["variant"].as_str().unwrap_or("")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn differences(m: &Value, p: &Project, l: &Lock, more: Vec<String>, tandoor_only: &[String]) -> (Vec<String>, Vec<String>) {
     let (differences, advice) = gaps::find(m, p, l);
     let mut gaps = together(&differences);
     gaps.extend(more);
-    for module in &p.modules {
+    // The tests and targets of a module are named after it, such as :app@test.
+    let compared = |x: &&Module| !tandoor_only.iter().any(|t| x.path.split('@').next() == Some(t));
+    for module in p.modules.iter().filter(compared) {
         if let Err(reason) = google_inputs(&p.root, module, m["variant"].as_str().unwrap_or("")) {
             gaps.push(reason);
         }
@@ -163,7 +204,9 @@ fn differences(m: &Value, p: &Project, l: &Lock, more: Vec<String>) -> (Vec<Stri
 
 /// Compare against the lock as committed. Never start an import, resolve a new
 /// lock, replace the saved model or approve a previously refused comparison.
-pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()> {
+///
+/// `tandoor_only` names the modules that Gradle no longer has. All others are compared.
+pub fn verify(android_only: bool, tandoor_only: &[String], root: &Path, model: Option<&Path>, how: &How, out: &Out) -> Res<()> {
     let _guard = crate::alone(root, out)?;
     let l = crate::read_lock(root)?.ok_or("tandoor check needs an existing tandoor.lock to compare with Gradle")?;
     check(root, &l)?;
@@ -182,10 +225,16 @@ pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, 
         let dir = crate::engine::out_dir(root).join(format!("check-{}", files::unique()));
         fs::create_dir(&dir).map_err(files::err(&dir))?;
         let file = dir.join("gradle.json");
-        let result = ask_gradle(root, &file, how, out).and_then(|()| read(&file));
+        let mut how = how.clone();
+        let apps = solve::apps(&p);
+        if how.variant.is_none() && apps.iter().any(|a| tandoor_only.iter().any(|t| t == a)) {
+            how.variant = Some(p.default_variant.clone().ok_or("Gradle does not have the application to take a variant from. Pass --variant NAME")?);
+        }
+        let result = ask_gradle(root, &file, !apps.is_empty(), &how, out).and_then(|()| read(&file));
         files::remove(&dir)?;
         result?
     };
+    check_tandoor_only(tandoor_only, &p, &m)?;
     if android_only { scope_model(&mut m)?; }
     let modules = m["modules"].as_array().filter(|a| !a.is_empty()).ok_or("missing Gradle modules")?;
     let v = m["variant"].as_str().ok_or("missing Gradle variant")?;
@@ -194,16 +243,18 @@ pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, 
         if requested != name { return Err(format!("Gradle model describes {name}, expected {requested}")); }
     }
     let dirs = included_dirs(&m);
-    let real = || p.modules.iter().filter(|x| !x.is_synthetic() && x.kotlin.kmp.as_ref().is_none_or(|k| k.project == x.path));
-    for module in real() {
-        if !modules.iter().any(|x| x["path"] == module.path && x["kind"] != "none") {
-            return Err(format!("{}: module is missing from the Gradle model", module.path));
+    let shared = || real(&p).filter(|x| !tandoor_only.contains(&x.path));
+    for module in shared() {
+        if !in_model(&m, &module.path) {
+            return Err(format!("{0}: module is missing from the Gradle model. If only Tandoor should build it, pass --tandoor-only {0}", module.path));
         }
     }
-    if model.is_some() && m["gradleInputs"] != inputs(root, real().map(|x| x.dir.as_str()).chain(dirs.iter().map(String::as_str)))? {
+    check_library_variants(tandoor_only, &p, &m, v)?;
+    if model.is_some() && m["gradleInputs"] != inputs(root, shared().map(|x| x.dir.as_str()).chain(dirs.iter().map(String::as_str)))? {
         return Err("saved model does not match the Gradle inputs. Run tandoor check --gradle".into());
     }
     for (path, variant) in targets(&p, v, &m)? {
+        if tandoor_only.contains(&path) { continue; }
         // Target-specific paths are checked together in Lock::against.
         if p.module(&path).is_some_and(|m| m.kotlin.kmp.is_some()) { continue; }
         let target = modules.iter().find(|x| x["path"] == path).ok_or_else(|| format!("missing Gradle target {path}"))?;
@@ -221,13 +272,14 @@ pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, 
     }
     jvm::check_model(&l, &m)?;
     let (more, order) = l.against_project(&m, &p);
-    let (gaps, advice) = differences(&m, &p, &l, more);
+    let (gaps, advice) = differences(&m, &p, &l, more, tandoor_only);
     let ok = gaps.is_empty() && order.is_empty();
     let mut messages = gaps.clone();
     messages.extend(order.iter().map(|entry| format!("different class path order: {entry}")));
     let message = format!("Tandoor differs from Gradle for {name}:\n{}", list(&messages));
     if how.json {
         let mut report = serde_json::json!({"ok":ok, "variant":name, "gaps":gaps, "order":order, "advice":advice});
+        if !tandoor_only.is_empty() { report["tandoorOnly"] = tandoor_only.into(); }
         if !ok {
             let errors = crate::Problem::all(root, &message).iter().map(crate::Problem::json).collect::<Vec<_>>();
             report["errors"] = errors.into();
@@ -236,6 +288,7 @@ pub fn verify(android_only: bool, root: &Path, model: Option<&Path>, how: &How, 
         if !ok { return Err(String::new()); }
     } else {
         for note in &advice { out('o', note); }
+        if !tandoor_only.is_empty() { out('o', &format!("Not compared, because Gradle does not have them: {}", tandoor_only.join(", "))); }
         if !ok { return Err(message); }
         out('o', &format!("The build files and tandoor.lock match the Gradle model for {name}"));
     }
@@ -287,7 +340,7 @@ fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, 
         // Keep the inspected metadata available even if another gap blocks import.
         files::write(&root.join(lock::FILE), l.text().as_bytes())?;
     }
-    let (mut gaps, advice) = differences(m, &p, &l, more);
+    let (mut gaps, advice) = differences(m, &p, &l, more, &[]);
     if android_only {
         l.lists.insert("import scope".into(), vec!["android".into()]);
         gaps.extend(order.iter().map(|item| format!("different class path order: {item}")));
@@ -855,5 +908,83 @@ mod tests {
         assert!(check_import(&l).unwrap_err().contains("custom generator"));
         assert_eq!(import_notes(&p, &l, "debug", false).unwrap(), ["not as Gradle builds it: custom generator"]);
         files::remove(&root).unwrap();
+    }
+
+    /// `:core` and `:lib` are in both builds, and Tandoor alone has the application `:app`.
+    /// `edit` changes what Gradle reports.
+    fn check_shared(tandoor_only: &[&str], android_only: bool, edit: impl Fn(&mut Value)) -> Res<()> {
+        let root = std::env::temp_dir().join(files::unique());
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("tandoor.xdl", "project { name \"sample\", defaultVariant \"debug\", tools { kotlin \"2.3.0\" } }");
+        write("core/tandoor.xdl", "jvmLibrary { java 17 }");
+        write("lib/tandoor.xdl", "androidLibrary { namespace \"a.lib\", compileSdk 36, minSdk 24, java 11 }");
+        // Google Services without its file is a difference only where Gradle has the application.
+        write("app/tandoor.xdl", "androidApplication {\n applicationId \"a.app\"\n versionCode 1\n versionName \"1\"\n namespace \"a.app\"\n compileSdk 36\n minSdk 24\n java 11\n googleServices {}\n dependencies { implementation [:projects.core, :projects.lib] }\n}");
+        write("app/build.gradle.kts", "a leftover that Gradle does not read");
+        let mut p = load(&root).unwrap(); crate::with_tests(&mut p);
+        let mut l = Lock::default(); l.note(&p);
+        for module in [":app", ":lib"] {
+            for kind in ["compile", "runtime"] { l.lists.insert(lock::key(kind, module, "debug"), vec![]); }
+        }
+        for name in [":core", ":core@test"] {
+            for kind in ["compile", "runtime"] { l.lists.insert(lock::key(kind, name, ""), vec!["a:b:1".into()]); }
+        }
+        l.libraries.insert("a:b:1".into(), vec![lock::Entry { file: "b-1.jar".into(), sum: "0".repeat(64), from: String::new(), at: None }]);
+        if android_only { l.lists.insert("import scope".into(), vec!["android".into()]); }
+        files::write(&root.join(lock::FILE), l.text().as_bytes()).unwrap();
+        let libs = serde_json::json!([{"lib":"a:b:1", "files":["b-1.jar"]}]);
+        let mut m = serde_json::json!({"variant":"debug", "root":root, "modules":[
+            {"path":":core", "dir":"core", "kind":"jvmLibrary", "variant":"", "plugins":[], "declared":{}, "java":17, "compile":libs, "runtime":libs},
+            {"path":":lib", "dir":"lib", "kind":"androidLibrary", "variant":"debug", "agp":p.android_plugin.version(), "plugins":[], "declared":{}, "compile":[], "runtime":[],
+             "android":{"namespace":"a.lib", "compileSdk":36, "desugar":false, "packaging":{"excludes":tandoor_xdl::convert::EXCLUDES, "merges":tandoor_xdl::convert::MERGES}, "features":{}, "sourceSets":{}}, "effective":{"minSdk":24, "sets":["main", "debug"]}},
+        ]});
+        m["gradleInputs"] = inputs(&root, ["core", "lib"].into_iter()).unwrap().into();
+        edit(&mut m);
+        let file = root.join("gradle.json"); files::write(&file, m.to_string().as_bytes()).unwrap();
+        let names: Vec<String> = tandoor_only.iter().map(|s| s.to_string()).collect();
+        let out: Out = std::sync::Arc::new(|_, _| {});
+        let result = verify(android_only, &names, &root, Some(&file), &How { variant: Some("debug".into()), offline: true, ..How::default() }, &out);
+        files::remove(&root).unwrap();
+        result
+    }
+
+    #[test]
+    fn modules_that_left_gradle_must_be_named() {
+        for android_only in [false, true] {
+            check_shared(&[":app"], android_only, |_| {}).unwrap();
+            let error = check_shared(&[], android_only, |_| {}).unwrap_err();
+            assert!(error.starts_with(":app: module is missing from the Gradle model"), "{error}");
+        }
+        // A shared module that vanished is not covered by the name of another one.
+        let error = check_shared(&[":app"], false, |m| { m["modules"].as_array_mut().unwrap().remove(0); }).unwrap_err();
+        assert!(error.starts_with(":core: module is missing from the Gradle model"), "{error}");
+        let error = check_shared(&[":app"], false, |m| m["modules"][0]["kind"] = "none".into()).unwrap_err();
+        assert!(error.starts_with(":core: module is missing from the Gradle model"), "{error}");
+        let error = check_shared(&[":app", ":core"], false, |_| {}).unwrap_err();
+        assert!(error.contains("--tandoor-only :core: Gradle has this module too"), "{error}");
+        let error = check_shared(&[":app", ":typo"], false, |_| {}).unwrap_err();
+        assert!(error.contains("--tandoor-only :typo: the build files have no such module"), "{error}");
+        // --android-only drops a module without an Android target, but Gradle still has it.
+        let error = check_shared(&[":app", ":core"], true, |m| {
+            m["modules"][0]["kind"] = "kmpLibrary".into();
+            m["modules"][0]["kmp"] = serde_json::json!({"targets":{"jvm":{}}, "sourceSets":{}});
+        }).unwrap_err();
+        assert!(error.contains("--tandoor-only :core: Gradle has this module too"), "{error}");
+    }
+
+    #[test]
+    fn shared_modules_are_compared_as_strictly_without_the_application() {
+        let refused = |edit: &dyn Fn(&mut Value), why: &str| {
+            let error = check_shared(&[":app"], true, edit).unwrap_err();
+            assert!(error.contains(why), "{why}: {error}");
+        };
+        refused(&|m| m["modules"][0]["runtime"][0]["lib"] = "a:b:2".into(), "a:b:2");
+        refused(&|m| m["modules"][1]["effective"]["minSdk"] = 26.into(), ":lib: ");
+        refused(&|m| m["modules"][1]["plugins"] = serde_json::json!(["a.SecretPlugin"]), "SecretPlugin");
+        refused(&|m| m["modules"][1]["agp"] = "1.2.3".into(), "the project uses 1.2.3");
+        refused(&|m| m["modules"][1]["variant"] = "release".into(), ":lib: Gradle describes variant release, but :app debug uses debug");
+        refused(&|m| m["gradleInputs"] = "old".into(), "saved model does not match the Gradle inputs");
+        refused(&|m| { let x = serde_json::json!({"path":":new", "dir":"new", "kind":"jvmLibrary"}); m["modules"].as_array_mut().unwrap().push(x); },
+            ":new: module is missing from the build files");
     }
 }

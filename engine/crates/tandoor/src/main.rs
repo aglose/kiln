@@ -98,8 +98,9 @@ tandoor bsp install [--output FILE] [--variant NAME] [--offline] [--locked]
 tandoor why MODULE [--variant NAME] [--json]
       explain work or skipped steps for a module in the last successful build
 tandoor check                  read all build files and report every error
-tandoor check (--gradle | --model FILE) [--variant NAME] [--offline] [--json]
-      compare the build files and existing lock with a fresh Gradle model or a saved import, including class path order
+tandoor check (--gradle | --model FILE) [--android-only] [--tandoor-only MODULE]... [--variant NAME] [--offline] [--json]
+      compare the build files and existing lock with a fresh Gradle model or a saved import, including class path order.
+      --tandoor-only names a module that Gradle no longer has, such as :app, and may repeat. All others must be in both
 tandoor show [MODULE] [--json] the values in effect and where each comes from
 tandoor edit MODULE [--dry-run] [--expect HASH] OPERATIONS
       change a build file by operations, a JSON list such as [{\"op\":\"add\",\"path\":\"dependencies.implementation\",\"value\":\":libs.junit\"}].
@@ -191,6 +192,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         return run_tests(&root()?, &modules, &test::Want::default(), &how, held, out, Some(path));
     }
     let mut targets = Vec::new();
+    let mut tandoor_only = Vec::new();
     let mut helpers = Vec::new();
     let mut plain = vec![]; let mut want = test::Want::default(); let mut opt = std::collections::HashMap::new(); let mut i = a.iter();
     while let Some(x) = i.next() { match x.strip_prefix("--") {
@@ -221,6 +223,11 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             if targets.contains(name) { return Err(format!("duplicate target {name}")); }
             targets.push(name.clone());
         }
+        Some("tandoor-only") => {
+            let name = i.next().filter(|n| !n.is_empty() && !n.starts_with("--")).ok_or("--tandoor-only needs a module, such as :app")?;
+            if tandoor_only.contains(name) { return Err(format!("duplicate --tandoor-only {name}")); }
+            tandoor_only.push(name.clone());
+        }
         Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "android-only" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("capture-axiom") || opt.contains_key("axiom-home") {
         let (Some(dest), Some(home)) = (opt.remove("capture-axiom"), opt.remove("axiom-home")) else {
@@ -245,6 +252,9 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         return Err("--android-only requires import or check with --gradle or --model".into());
     }
     if android_only && opt.contains_key("accept-gaps") { return Err("--android-only requires a strict comparison".into()); }
+    if !tandoor_only.is_empty() && !(plain == ["check"] && (opt.contains_key("model") || opt.contains_key("gradle"))) {
+        return Err("--tandoor-only requires check with --gradle or --model".into());
+    }
     if opt.contains_key("accept-gaps") && plain != ["import"] { return Err("--accept-gaps is for tandoor import".into()); }
     if opt.contains_key("vital") && plain.first() != Some(&"lint") { return Err("--vital is for tandoor lint".into()); }
     if opt.contains_key("fix") && plain.first() != Some(&"check-style") { return Err("--fix is for tandoor check-style".into()); }
@@ -325,7 +335,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             why::run(&root()?, &module, how.variant.as_deref(), how.json, out)
         }
         ["check"] if opt.contains_key("gradle") || opt.contains_key("model") =>
-            moving::verify(android_only, &root()?, opt.get("model").map(Path::new), &how, out),
+            moving::verify(android_only, &tandoor_only, &root()?, opt.get("model").map(Path::new), &how, out),
         ["check"] => edit::check(&root()?, opt.contains_key("json"), out),
         ["show", ref m @ ..] if m.len() < 2 => edit::show(&root()?, pick_module(m)?.as_deref(), opt.contains_key("json"), out),
         ["fmt", ref f @ ..] if !f.is_empty() => edit::fmt(f, opt.contains_key("check")),
