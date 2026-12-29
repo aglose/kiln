@@ -58,7 +58,7 @@ jobs:
           cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
           echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
           df -h .
-      # Reuse only public downloads from the main-branch Engine at scale job.
+      # Reuse only public downloads from the main-branch DuckDuckGo builds workflow.
       - uses: actions/cache/restore@v5
         if: matrix.app == 'duckduckgo'
         with:
