@@ -199,23 +199,38 @@ def _verify(apk, env, package, version, split):
     return signers[0][1].lower(), launcher
 
 
-def _libraries(apk, split):
+def _digest(archive, name):
+    digest = hashlib.sha256()
+    with archive.open(name) as stream:
+        while chunk := stream.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _payload(apk, split):
     abi = ABI_SPLITS.get(split)
     libraries = {}
+    assets = {}
     with ZipFile(apk) as archive:
         entries = _entries(archive)
         if "AndroidManifest.xml" not in entries or not archive.getinfo("AndroidManifest.xml").file_size:
             raise Blocked("missing split manifest")
         for name in entries:
+            if name.startswith("assets/"):
+                # ART profiles depend on the build's DEX and are qualified separately.
+                profile = name in ("assets/dexopt/baseline.prof", "assets/dexopt/baseline.profm")
+                assets[name] = (archive.getinfo(name).compress_type,
+                                None if profile else _digest(archive, name))
+                continue
             if not name.startswith("lib/"):
                 continue
             if (not abi or not re.fullmatch(r"lib/[^/]+/[^/]+\.so", name)
                     or name.split("/")[1] != abi or not archive.getinfo(name).file_size):
                 raise Blocked("unexpected split native library")
-            libraries[name] = hashlib.sha256(archive.read(name)).digest()
+            libraries[name] = _digest(archive, name)
     if abi and not libraries:
         raise Blocked("empty native split")
-    return libraries
+    return libraries, assets
 
 
 def compare_archives(ref_apks, cand_apks, *, abi, expected_package, expected_version_code, env):
@@ -225,12 +240,14 @@ def compare_archives(ref_apks, cand_apks, *, abi, expected_package, expected_ver
         raise Blocked("missing or invalid split identity")
     signer = None
     reference = None
+    reference_assets = None
     try:
         with tempfile.TemporaryDirectory(dir=env["TMPDIR"]) as work:
             # Never use a ZIP path as a filesystem destination.
             apk = Path(work) / "split.apk"
             for source in (ref_apks, cand_apks):
                 result = {}
+                assets = {}
                 with ZipFile(source) as archive:
                     inventory = _inventory(archive, expected_package)
                     selected = {ABI_SPLITS[key] for key in inventory if key in ABI_SPLITS}
@@ -239,7 +256,7 @@ def compare_archives(ref_apks, cand_apks, *, abi, expected_package, expected_ver
                     for split, name in inventory.items():
                         with archive.open(name) as src, apk.open("wb") as dst:
                             shutil.copyfileobj(src, dst)
-                        libs = _libraries(apk, split)
+                        libs, assets[split] = _payload(apk, split)
                         cert, launchers = _verify(apk, env, expected_package, expected_version_code, split)
                         if signer is not None and signer != cert:
                             raise Blocked("split signer differs")
@@ -247,7 +264,10 @@ def compare_archives(ref_apks, cand_apks, *, abi, expected_package, expected_ver
                         result[split] = (launchers, libs)
                 if reference is not None and reference != result:
                     raise Blocked("APK splits, launchers or native libraries differ")
+                if reference_assets is not None and reference_assets != assets:
+                    raise Blocked("split assets differ")
                 reference = result
+                reference_assets = assets
             return len(reference)
     except (BadZipFile, OSError, KeyError, ValueError, RuntimeError, EOFError, zlib.error):
         raise Blocked("unreadable split archive or missing SDK tool") from None
