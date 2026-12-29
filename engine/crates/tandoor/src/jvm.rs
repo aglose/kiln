@@ -1,5 +1,6 @@
 //! Standalone Gradle JVM applications use the ordinary JVM library build.
-//! Only a successful comparison authorizes exporting a launch class path.
+//! In an imported project only a successful comparison authorizes exporting a
+//! launch class path. In a project written in XDL the current lock does.
 use crate::{
     engine::hash,
     files,
@@ -103,7 +104,14 @@ pub fn check_model(lock: &Lock, model: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Any trace of an import keeps the rule for imports, so that a relock, a
+/// refused comparison or an application that Gradle has not confirmed cannot
+/// pass for a project that never had one. Without a trace there is nothing to
+/// be stale against but the build files, which the caller has already checked.
 pub fn verified(lock: &Lock, path: &str) -> Result<(), String> {
+    if !lock.lists.keys().any(|k| k == "import" || k == "gaps" || k.starts_with(PREFIX)) {
+        return jars(lock, path).map(|_| ());
+    }
     if !matches!(lock.list("import"), [_, stamp] if stamp != "unknown")
         || !lock.list("gaps").is_empty()
         || lock.list(&format!("{PREFIX}{path}")) != [stamp(lock, path)]
@@ -219,5 +227,39 @@ mod tests {
         lock.lists.get_mut("runtime :server").unwrap().reverse();
         lock.lists.get_mut("import").unwrap()[1].push('!');
         assert!(verified(&lock, ":server").is_err());
+    }
+
+    #[test]
+    fn a_lock_without_an_import_exports_its_own_external_runtime() {
+        let (mut lock, model) = application();
+        lock.lists.remove("import");
+        // The scope alone does not say that Gradle was compared.
+        lock.lists.insert("import scope".into(), vec!["android".into()]);
+        let hand = Lock::parse(&lock.text()).unwrap();
+        verified(&hand, ":server").unwrap();
+        assert!(verified(&hand, ":other").unwrap_err().contains("missing runtime class path"));
+
+        // Whatever an import left behind still needs its comparison.
+        for (key, value) in [("import", vec![]), ("import", vec!["pending"]), ("import", vec!["debug", "unknown"]),
+            ("import", vec!["debug", "gradle-inputs"]), ("gaps", vec!["a plugin"]), ("jvmApplication :server", vec!["old"]),
+            ("jvmApplication :other", vec!["old"])] {
+            let mut left = hand.clone();
+            left.lists.insert(key.into(), value.iter().map(|v| v.to_string()).collect());
+            assert!(verified(&left, ":server").unwrap_err().contains("tandoor import"), "{key} {value:?}");
+        }
+        // Dropping only the record of the import does not free the application's.
+        let (mut imported, _) = application();
+        record(&mut imported, &model);
+        imported.lists.remove("import");
+        assert!(verified(&imported, ":server").is_err());
+
+        for name in [":lib", "./server/libs/local.jar", "g:unlocked:1"] {
+            let mut other = hand.clone();
+            other.lists.get_mut("runtime :server").unwrap().push(name.into());
+            assert!(verified(&other, ":server").unwrap_err().contains("external JARs"), "{name}");
+        }
+        let mut aar = hand.clone();
+        aar.libraries.get_mut("g:a:1").unwrap()[0].file = "a.aar".into();
+        assert!(verified(&aar, ":server").unwrap_err().contains("invalid locked runtime JAR"));
     }
 }

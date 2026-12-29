@@ -701,6 +701,12 @@ impl ComposeResources {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GoogleServices {
+    /// The build types that may do without the file or a client in it. Not inherited with `like`: a new one needs both.
+    pub optional_in: Vec<String>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Features {
     pub compose_resources: Option<ComposeResources>,
@@ -721,7 +727,7 @@ pub struct Features {
     pub prefab: bool,
     pub protobuf: Option<Protobuf>,
     pub sql_delight: Option<SqlDelight>,
-    pub google_services: bool,
+    pub google_services: Option<GoogleServices>,
     pub firebase_performance: bool,
     pub crashlytics: Option<Crashlytics>,
     pub oss_licenses: bool,
@@ -1085,6 +1091,23 @@ impl Module {
     pub fn variants(&self) -> Vec<Variant> {
         let Some(a) = &self.android else { return vec![Variant { name: String::new(), flavors: vec![], build_type: String::new() }] };
         a.variants()
+    }
+
+    /// The `google-services.json` that counts for a variant: that of the most specific source set, else the one in the module's folder.
+    pub fn google_services_file(&self, root: &Path, v: &Variant) -> Option<PathBuf> {
+        let dir = root.join(&self.dir);
+        let join = |parts: &[String]| parts.iter().fold(String::new(), |n, p| if n.is_empty() { p.clone() } else { n + &upper(p) });
+        let mut sets = vec![v.name.clone(), v.build_type.clone(), join(&v.flavors)];
+        sets.extend(v.flavors.iter().cloned());
+        sets.push("main".into());
+        sets.iter().filter(|s| !s.is_empty()).map(|s| dir.join("src").join(s)).chain([dir.clone()])
+            .map(|d| d.join("google-services.json")).find(|f| f.is_file())
+    }
+
+    /// Whether `googleServices` does nothing in this variant, because it may and there is no file.
+    pub fn without_google_services(&self, root: &Path, v: &Variant) -> bool {
+        self.features.google_services.as_ref().is_some_and(|g| g.optional_in.contains(&v.build_type))
+            && self.google_services_file(root, v).is_none()
     }
 
     /// A `dynamicFeature` itself, not its tests.
@@ -3161,8 +3184,9 @@ impl<'e, 'a> Build<'e, 'a> {
         let s = self.e.s;
         let on = |name: &str| rec.ext(s, name).map(See);
         let no = Given::Here(false);
-        if let (Some(x), Some(types)) = (on("coverage"), types) {
-            for i in self.items(x, "measuredIn") {
+        for (feature, list) in [("coverage", "measuredIn"), ("googleServices", "optionalIn")] {
+            let (Some(x), Some(types)) = (on(feature), types) else { continue };
+            for i in self.items(x, list) {
                 if let Some(name) = text_of(i).filter(|n| !types.contains(n)) {
                     self.error(i.at, format!("there is no build type ':{name}'{}", mean(&name, types)), "");
                 }
@@ -3245,7 +3269,7 @@ impl<'e, 'a> Build<'e, 'a> {
                 SqlDelight { database, package_name, verify_migrations: self.flag(x, "verifyMigrations") }
             }),
             protobuf: on("protobuf").and_then(|x| Some(Protobuf { protoc: self.library(x, "protoc")?, lite: self.flag(x, "lite"), kotlin: self.flag(x, "kotlin") })),
-            google_services: on("googleServices").is_some(),
+            google_services: on("googleServices").map(|x| GoogleServices { optional_in: self.texts(x, "optionalIn") }),
             firebase_performance: on("firebasePerformance").is_some(),
             crashlytics: on("crashlytics").map(|x| Crashlytics { upload_mappings: self.switch(x, "uploadMappings").unwrap_or(Given::Here(true)) }),
             oss_licenses: on("ossLicenses").is_some(),

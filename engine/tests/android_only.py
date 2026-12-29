@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from kmp import VERSION, tandoor, write
+from kmp import TANDOOR, VERSION, tandoor, write
 
 
 def check_runtime(root, message, model, scoped):
@@ -60,6 +60,29 @@ def check_runtime(root, message, model, scoped):
         refusal = tandoor(root, "check", *scoped, "--model", str(drift), "--offline", ok=False)
         assert ":helper" in str(refusal) and "runtime" in str(refusal).lower(), refusal
         helper[key] = saved
+
+    # A relock keeps the import, but not what Gradle confirmed about the application.
+    subprocess.run([TANDOOR, "lock", "--offline"], cwd=root, check=True, timeout=120)
+    assert "[import]\n" in lock.read_text() and "[import scope]\nandroid\n" in lock.read_text()
+    refused = tandoor(root, *flags, "--offline", ok=False)
+    assert "tandoor import" in str(refused), refused
+
+    # A project that owns its lock has no import to be current with. Its class
+    # path still has to be the one of Gradle's run task.
+    owned = [s for s in lock.read_text().split("\n\n") if not s.startswith(("[import]", "[included builds]"))]
+    lock.write_text("\n\n".join(owned))
+    subprocess.run([TANDOOR, "lock", "--offline"], cwd=root, check=True, timeout=120)
+    text = lock.read_text()
+    assert "[import]" not in text and "[import scope]\nandroid\n" in text
+    assert build("--offline") == edited
+    script = root / "helper/tandoor.xdl"
+    declared = script.read_text()
+    script.write_text(declared.replace("commons-codec:1.17.1", "commons-codec:1.17.0"))
+    assert script.read_text() != declared
+    refused = tandoor(root, *flags, "--offline", ok=False)
+    assert "does not fit the build files" in str(refused), refused
+    script.write_text(declared)
+    lock.write_text(original)
 
 
 def check(root):

@@ -373,7 +373,7 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
 }
 
 fn verified_google_services(x: &Value, m: &Module) -> Option<&'static str> {
-    if !m.features.google_services || x["kind"] != "androidApplication"
+    if m.features.google_services.is_none() || x["kind"] != "androidApplication"
         || !words(&x["plugins"]).contains(&"com.google.gms.googleservices.GoogleServicesPlugin") { return None; }
     match x["variant"].as_str()? {
         "debug" if x["verifiedGoogleServicesDebug"] == true => Some("Debug"),
@@ -414,7 +414,7 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
         || (d.starts_with(generated.join("ap_generated_sources")) || d.starts_with(generated.join("sources/annotationProcessor")))
             && m.dependencies.iter().any(|d| d.bucket == tandoor_xdl::project::Bucket::AnnotationProcessor)
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
-        || d.starts_with(generated.join("res/google-services")) && m.features.google_services
+        || d.starts_with(generated.join("res/google-services")) && m.features.google_services.is_some()
         || x["aboutLibraries"]["taskVariant"].as_str().is_some_and(|tv| d == generated.join("aboutLibraries").join(tv).join("res"))
             && m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some())
         || d.starts_with(generated.join("res/localeConfig")) && m.android.as_ref().is_some_and(|a| a.packaging.generate_locale_config)
@@ -1719,6 +1719,42 @@ mod tests {
     }
 
     #[test]
+    fn profileable_is_compared_for_the_selected_build_type_only() {
+        let gradle = |variant: &str, debug: bool| serde_json::json!({
+            "variant": variant, "kind": "androidApplication",
+            "android": {"standardDebugCredentials": true, "buildTypes": [
+                {"name": "debug", "profileable": debug, "debuggable": true},
+                {"name": "release", "profileable": false},
+                {"name": "benchmarkRelease", "profileable": true, "fallbacks": ["release"]},
+                {"name": "nonMinifiedRelease", "profileable": true, "fallbacks": ["release"]},
+                {"name": "staging", "profileable": true},
+            ]},
+            "effective": {"buildType": variant, "sets": ["main", variant], "profileable": if variant == "debug" { debug } else { true }}
+        });
+        let found = |model: &Value, ours: &str| gaps_with(&model.to_string(), ours).into_iter()
+            .filter(|l| l.contains("profileable")).collect::<Vec<_>>().join("; ");
+        let ours = "baselineProfile {}
+  buildTypes [benchmarkRelease: { like :release }, nonMinifiedRelease: { like :release, profileable false }, staging: { like :release }]";
+        assert_eq!(found(&gradle("debug", false), ours), "");
+        // The selected type is still compared, both what its script says and what its manifest got.
+        assert!(found(&gradle("debug", true), ours).contains("profileable debug"));
+        for variant in ["benchmarkRelease", "nonMinifiedRelease", "staging"] {
+            let gaps = found(&gradle(variant, false), ours);
+            assert!(gaps.contains(&format!("profileable {variant}")) && gaps.contains(&format!("for {variant}")), "{gaps}");
+            assert!(!["benchmarkRelease", "nonMinifiedRelease", "staging"].iter()
+                .any(|other| *other != variant && gaps.contains(other)), "{gaps}");
+        }
+        // An old model that does not name its build type hides nothing.
+        let mut old = gradle("debug", false);
+        old["effective"]["buildType"] = Value::Null;
+        old["variant"] = "demoDebug".into();
+        let p = "baselineProfile {}
+  flavors [demo: { dimension :tier }]
+  buildTypes [staging: { like :release }]";
+        assert!(found(&old, p).contains("profileable staging"));
+    }
+
+    #[test]
     fn desktop_compose_only_accepts_verified_empty_generator_roots() {
         let root = std::env::temp_dir().join(format!("tandoor-desktop-{}", crate::files::unique()));
         let base = root.join("app");
@@ -2426,6 +2462,23 @@ mod tests {
         let blocked = gaps(&bad, feature);
         assert!(blocked.iter().any(|g| g.contains("mergeReleaseResources")));
         assert!(blocked.iter().any(|g| g.contains("generated/res/processReleaseGoogleServices")));
+    }
+
+    #[test]
+    fn google_services_without_a_file_equal_a_plugin_that_gradle_did_not_apply() {
+        let model = |variant: &str, applied: bool| serde_json::json!({
+            "kind": "androidApplication", "variant": variant, "effective": {"buildType": variant, "sets": ["main", variant]},
+            "plugins": if applied { vec!["com.google.gms.googleservices.GoogleServicesPlugin"] } else { vec![] },
+        }).to_string();
+        let differs = |variant: &str, applied: bool, feature: &str| gaps_with(&model(variant, applied), feature).iter()
+            .any(|g| g.contains("feature GoogleServicesPlugin"));
+        let optional = "googleServices { optionalIn [:debug] }";
+        assert!(!differs("debug", false, optional));
+        assert!(differs("debug", true, optional));
+        assert!(differs("release", false, optional));
+        assert!(!differs("release", true, optional));
+        assert!(differs("debug", false, "googleServices {}"));
+        assert!(!differs("debug", true, "googleServices {}"));
     }
 
     #[test]

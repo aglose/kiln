@@ -870,7 +870,7 @@ impl Engine {
             }
             let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
             if generated.is_file() { item(r#"resource generated="true""#, &generated); }
-            if m.features.google_services {
+            if m.features.google_services.is_some() {
                 for f in files::list(&at.join("generated-res/google-services"), &|n| n.ends_with(".xml")) {
                     item(r#"resource generated="true""#, &f);
                 }

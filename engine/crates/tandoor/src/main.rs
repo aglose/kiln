@@ -53,7 +53,7 @@ const HELP: &str = "\
 tandoor build [MODULE | --module MODULE] [--target NAME]... [--klib | --framework] [--variant NAME] [--bundle] [--runtime-classpath] [--steps] [--json] [--once] [--offline] [--locked]
       build an application or library; without a module, builds the application or all libraries when there is no app.
       --steps shows every step that ran, and why. --once keeps no process alive afterwards (also when CI is set).
-      --runtime-classpath requires a single imported JVM application, --locked and --json. It lists the application JAR and its external runtime JARs in order.
+      --runtime-classpath requires a single JVM application, --locked and --json, and in an imported project a current comparison. It lists the application JAR and its external runtime JARs in order.
       When the dependencies changed, Tandoor finds the libraries and writes tandoor.lock; with --locked, for CI, it refuses instead.
       Repeat --target to build multiple platforms of a KMP library. --klib skips Apple framework linking.
       --offline uses only what is on this machine.
@@ -710,7 +710,8 @@ fn build_libraries(root: &Path, mut p: tandoor_xdl::project::Project, anchor: St
     let l = locked_targets(root, &mut p, &targets, how, out)?;
     let notes = if how.runtime_classpath {
         jvm::verified(&l, &anchor)?;
-        moving::import_notes(&p, &l, &l.list("import")[0], true)?
+        // A lock written from XDL has no compared variant, and JVM modules have none either.
+        moving::import_notes(&p, &l, l.list("import").first().map_or("", String::as_str), true)?
     } else { moving::warnings(&p, &l, &v.name)? };
     let e: &Engine = engine(p, l, v, &anchor, held)?;
     e.notes.lock().unwrap().extend(notes);
