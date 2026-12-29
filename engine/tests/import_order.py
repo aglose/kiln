@@ -1,11 +1,51 @@
-"""Check Android library, fixture, unit and device class paths against Gradle 9.9.4."""
+"""Check JVM and Android class paths against Gradle 9.9.4."""
+import json
 import os
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
+from zipfile import ZipFile
 
 from aidl_apt import tandoor
 from kapt import write
 from splits_locale import find_gradle
+
+
+def check_jvm(root, gradle):
+    write(root, "settings.gradle", '''rootProject.name = "order"
+include ":lib"
+dependencyResolutionManagement { repositories { maven { url = uri("repo") } } }
+''')
+    for name, packaging in [("before", "jar"), ("middle", "multi-release-jar"), ("after", "jar")]:
+        pom = write(root, f"repo/example/{name}/1/{name}-1.pom", f"""<project>
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>example</groupId><artifactId>{name}</artifactId><version>1</version>
+  <packaging>{packaging}</packaging>
+</project>""")
+        with ZipFile(pom.with_suffix(".jar"), "w") as jar:
+            jar.writestr("name", name)
+    write(root, "lib/src/test/java/Example.java", "class Example {}")
+    write(root, "lib/build.gradle", '''plugins { id "java-library" }
+dependencies {
+    testImplementation "example:before:1"
+    testImplementation "example:middle:1"
+    testImplementation "example:after:1"
+}
+afterEvaluate {
+    file("runtime.txt").text = configurations.testRuntimeClasspath.files*.path.join("\\n")
+}
+''')
+    model = root / "model.json"
+    script = Path(__file__).resolve().parents[1] / "import/model.init.gradle"
+    subprocess.run([gradle, "tandoorModel", "-q", "--offline", "--no-configuration-cache",
+                    "--max-workers=2", "-I", script], cwd=root, check=True, timeout=180,
+                   env=dict(os.environ, TANDOOR_MODEL=str(model)))
+    lib = next(m for m in json.loads(model.read_text())["modules"] if m["path"] == ":lib")
+    runtime = lib["testRuntime"]
+    expected = (root / "lib/runtime.txt").read_text().splitlines()
+    assert [Path(f).name for f in expected] == ["before-1.jar", "middle-1.jar", "after-1.jar"]
+    assert {e.get("rank") for e in runtime} == {0, 1, 2}, runtime
+    assert [f for e in sorted(runtime, key=lambda e: e["rank"]) for f in e["files"]] == expected
 
 
 def check(root, gradle):
@@ -69,5 +109,7 @@ if __name__ == "__main__":
     gradle = find_gradle(None)
     if gradle is None:
         raise SystemExit("Install Gradle 9.9.4 or put it on PATH")
+    with TemporaryDirectory() as folder:
+        check_jvm(Path(folder), gradle)
     with TemporaryDirectory() as folder:
         check(Path(folder), gradle)

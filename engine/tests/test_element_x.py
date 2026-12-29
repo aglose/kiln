@@ -11,6 +11,15 @@ import element_x
 
 
 class ImportChecks(unittest.TestCase):
+    def test_every_module_requires_gradle_order(self):
+        with TemporaryDirectory() as directory:
+            report = {"variant": element_x.VARIANT, "gaps": []}
+            for difference in (":app@test", ":tests:detekt-rules@test"):
+                with self.subTest(module=difference), self.assertRaisesRegex(AssertionError, difference):
+                    element_x.compare(Path(directory), {**report, "order": [difference]})
+            with self.assertRaisesRegex(AssertionError, "classpath order"):
+                element_x.compare(Path(directory), report)
+
     def test_unresolved_or_accepted_gaps_are_not_success(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -23,6 +32,69 @@ class ImportChecks(unittest.TestCase):
             pending.touch()
             with self.assertRaisesRegex(AssertionError, "gap-free"):
                 element_x.compare(root, {"variant": element_x.VARIANT, "gaps": []})
+
+
+class PaparazziOrder(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.aars = {}
+        self.lock = "[paparazzi :ui debug]\n:core\n:empty\ng:a:1\ng:b:1\n\n[files]\n"
+        for name in ("a", "b"):
+            aar = Path(tmp.name) / f"{name}.aar"
+            self.aars[f"g:{name}:1"] = aar
+            with ZipFile(aar, "w") as archive:
+                archive.writestr("AndroidManifest.xml", f'<manifest package="lib.{name}"/>')
+                archive.writestr("res/values/x.xml", "<resources/>")
+                archive.writestr("assets/data", name)
+            self.lock += f"library g:{name}:1 {aar.name} {hashlib.sha256(aar.read_bytes()).hexdigest()} google\n"
+        self.projects = {f":{name}": {"dir": name, "kind": "androidLibrary", "android": {"namespace": name}}
+                         for name in ("core", "empty")}
+        self.module = {"path": ":ui", "dir": "ui", "android": {"namespace": "ui"}, "paparazzi": {
+            "withoutSymbols": [":empty"], "packages": [":core", "g:a:1", "g:b:1"],
+            "resources": [":core", ":empty", "g:a:1", "g:b:1"],
+            "assets": [":core", ":empty", "g:a:1", "g:b:1"],
+        }}
+        self.config = {
+            "resourcePackageNames": ["ui", "core", "lib.a", "lib.b"],
+            "projectResourceDirs": ["src/main/res", "src/debug/res"],
+            "moduleResourceDirs": [f"../{n}/build/intermediates/packaged_res/debug/out" for n in ("core", "empty")],
+            "projectAssetDirs": ["src/main/assets", "src/debug/assets"] + [
+                f"../{n}/build/intermediates/assets/debug/out" for n in ("core", "empty")],
+            "aarExplodedDirs": [f"cache/hash/transformed/{n}/res" for n in ("a", "b")],
+            "aarAssetDirs": [f"cache/hash/transformed/{n}/assets" for n in ("a", "b")],
+        }
+
+    def check(self):
+        element_x.verify_paparazzi_order(self.module, self.projects, self.lock, self.aars, self.config)
+
+    def test_transform_paths_are_machine_specific(self):
+        self.config["aarExplodedDirs"] = [
+            f"/home/runner/work/_temp/element-gradle/caches/9.9.4/transforms/{key}/transformed/{name}/res"
+            for key, name in [("ffff", "a"), ("0000", "b")]
+        ]
+        self.check()
+
+    def test_same_counts_different_order(self):
+        self.check()
+        for field, entries in self.config.items():
+            with self.subTest(field=field), patch.dict(self.config, {field: entries[:-2] + entries[-2:][::-1]}):
+                with self.assertRaises(AssertionError):
+                    self.check()
+
+    def test_lock_and_model_must_agree(self):
+        self.module["paparazzi"]["resources"].reverse()
+        with self.assertRaisesRegex(AssertionError, "resources"):
+            self.check()
+        self.module["paparazzi"]["resources"].reverse()
+        self.lock = self.lock.replace("g:a:1\ng:b:1", "g:b:1\ng:a:1")
+        with self.assertRaisesRegex(AssertionError, "packages"):
+            self.check()
+
+    def test_changed_cached_archive(self):
+        self.aars["g:a:1"].write_bytes(b"changed")
+        with self.assertRaisesRegex(AssertionError, "g:a:1"):
+            self.check()
 
 
 class ReferenceApks(unittest.TestCase):
