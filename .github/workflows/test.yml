@@ -135,8 +135,28 @@ jobs:
           echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
       - name: Check KotlinConf migration and benchmark assertions
         run: python3 -m unittest discover -s engine/tests -p test_kotlinconf.py
+      - name: Check Compose dependency retry and diagnostics
+        run: python3 -m unittest discover -s engine/tests -p test_compose_import.py
+      # Only public module artifacts and resolution metadata. Keep Gradle's
+      # project state, transformed artifacts and daemon files out of the cache.
+      - name: Restore Compose fixture dependencies
+        id: compose-deps
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+          key: compose-import-v1-${{ runner.os }}-gradle-9.9.4-${{ hashFiles('engine/tests/compose_import.py') }}
       - name: Verify JVM and Android imports and reject unsupported settings
         run: env -u CI python3 -u engine/tests/compose_import.py
+      - name: Save verified Compose fixture dependencies
+        if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch && steps.compose-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ~/.gradle/caches/modules-2/files-2.1
+            ~/.gradle/caches/modules-2/metadata-*
+          key: ${{ steps.compose-deps.outputs.cache-primary-key }}
       - name: Verify runtime accessors and clean JAR, AAR and APK parity
         run: env -u CI python3 -u engine/tests/compose_resources.py
       - name: Check AboutLibraries indexes against Gradle and reject unsupported tasks
