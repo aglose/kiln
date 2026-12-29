@@ -97,6 +97,14 @@ With `selected=b.json, a.json` in the project's root `local.properties`, Tandoor
 
 Gradle import sees the current inputs of a verified declarative `Copy` or `Sync`. To use a property, edit the generated XDL and repeat the comparison. The ordered paths and any `BuildConfig` field must match Gradle. Changing the selection makes the comparison stale under strict import. Editing only the file bytes requires a rebuild. An XDL rule cannot authorize a Gradle `doLast` action, even if it declares the same inputs and outputs.
 
+One imperative form is imported directly. A module's Groovy `build.gradle` can read a comma-separated list of paths from a Gradle property, or else from the module's own `local.properties`, and copy those files by name into a generated `main` assets folder in a single `doLast`. The importer never runs that action. It matches the complete source of the task and of the function that reads the property, then checks that the live action was compiled from those very lines and captured the expected folder and list. Any other statement, action, dependency or condition stays a named gap. The result is
+
+```
+generatedAssets [patches: { fromProperty "config_patches" }]
+```
+
+`fromProperty` follows Gradle's precedence: `-P`, `ORG_GRADLE_PROJECT_config_patches`, then `gradle.properties`. An empty project property still wins over `local.properties`. Paths must be absolute and ASCII, since a script resolves relative ones in the working directory of the Gradle daemon. A listed file that is missing is an error, where the Gradle action only prints a warning.
+
 ### Libraries
 
 Repositories are asked in the order of the file. One may have a login and rules:
@@ -374,6 +382,20 @@ Import checks one database with the standard Android source folders, output dire
 For Licensee 1.14.1, `tandoor import` can write `licenseeAsset "app/cash/licensee/artifacts.json"` on an Android application. It checks the plugin JAR, the report and copy actions, the destination and the connection to the selected variant's asset merger. It recognizes Licensee's own copy task and the reviewed single-file copy implementation in Element X.
 
 Licensee resolves and validates the POM metadata during import. This includes modules without a runtime file and respects the project's exclusions. Tandoor keeps the normalized records in `tandoor.lock` with the runtime graph fingerprint and report checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. Import runs neither Gradle task. A new variant, changed Gradle inputs or a lock refresh requires another import. Tandoor does not run license policy checks independently.
+
+### AboutLibraries resources
+
+For AboutLibraries 15.3.0, `tandoor import` can write `aboutLibrariesResource "raw/aboutlibraries.json"` on an Android application, an Android library, or the `android` block of a KMP library. It checks the plugin JAR, the task's type, actions, conditions and dependencies, the destination, and that the selected variant's resource tasks consume it. The plugin's own collector then builds the index in memory. Import does not run the Gradle task or read its output folder.
+
+`tandoor.lock` keeps each library and license record with the class path fingerprint and the index checksum. Rust regenerates the JSON from those records and verifies the bytes before packaging. The `collect.configPath` folder must be inside the project and contain no symbolic links. Its files are recorded by checksum, so adding, removing or editing a definition requires another import. So does a new variant, a changed Gradle input or a lock refresh.
+
+A library may also use Paparazzi. Import accepts the verified index task as a dependency of `preparePaparazziDebugResources`, and [the combined fixture](tests/combined_import.py) checks that its tests see the same index as with Gradle. Any other added dependency still blocks the import.
+
+An Android library with `androidResources false` can supply assets without generating an R class. Import checks the order of all Android modules in Paparazzi's resource and asset lists, then checks the package list separately against the modules with resource generation enabled. The combined fixture changes a generated asset in such a library and compares the rendered result with a clean build.
+
+Kover 0.9.11 still deletes its previous coverage report before unit tests when instrumentation is disabled. Paparazzi import accepts that leading cleanup action only with the reviewed class and JAR and evidence that the plugin is inactive. Keep Gradle for coverage.
+
+Unless `offlineMode` is on, the plugin downloads SPDX license texts from the network, and it ignores a failed download. Tandoor pins the texts that import received and refuses an index with a missing one. A later Gradle build can receive a text that has changed since. Import also refuses an index if a POM or parent POM is missing. `includeMetaData`, `fetchRemoteLicense`, `fetchRemoteFunding`, a custom output outside `res/raw`, and an index that `StrictMode.FAIL` rejects remain gaps.
 
 ### ABI split versions
 

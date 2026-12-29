@@ -437,6 +437,7 @@ pub struct Android {
     pub signing: Vec<SigningKey>,
     pub debug_keystore: Option<String>,
     pub licensee_asset: Option<String>,
+    pub about_libraries_resource: Option<String>,
     pub bundle: Bundle,
     // Of an app.
     pub keep_rules: Vec<KeepRules>,
@@ -468,6 +469,7 @@ pub struct AssetCopy {
     pub from: Vec<Given<String>>,
     pub from_list: Option<Given<String>>,
     pub source_dir: Option<String>,
+    pub from_property: Option<String>,
     pub into: String,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
@@ -711,6 +713,8 @@ pub struct Features {
     pub baseline_profile: Option<BaselineProfile>,
     pub coverage: Option<Coverage>,
     pub roborazzi: bool,
+    /// Host tests render with Paparazzi, see [`crate::paparazzi`].
+    pub paparazzi: bool,
     pub ktlint: Option<Ktlint>,
     pub detekt: Option<Detekt>,
     /// The module is an `assetPack`: it has assets and nothing to compile.
@@ -1109,7 +1113,7 @@ impl Module {
             Scope::Device | Scope::Fixtures => false,
         });
         // Of the features only those that change how code is compiled.
-        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), compiler_plugins: self.features.compiler_plugins.clone(), roborazzi: self.features.roborazzi, coverage: self.features.coverage.clone(),
+        m.features = Features { compose: self.features.compose.clone(), hilt: self.features.hilt.clone(), kotlin_serialization: self.features.kotlin_serialization, parcelize: self.features.parcelize, metro: self.features.metro.clone(), compiler_plugins: self.features.compiler_plugins.clone(), roborazzi: self.features.roborazzi, paparazzi: self.features.paparazzi, coverage: self.features.coverage.clone(),
             data_binding: self.features.data_binding.clone().filter(|_| self.kind == ModuleKind::AndroidLibrary && self.testing.include_android_resources), ..Default::default() };
         if let Some(a) = &mut m.android {
             a.namespace.push_str(".test");
@@ -2634,8 +2638,9 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             let has_from = self.get(x, "from").is_some();
             let has_from_list = self.get(x, "fromList").is_some();
-            if !has_from && !has_from_list {
-                self.error(i.at, format!("generatedAssets '{name}' must specify 'from' or 'fromList'"), "add `from [\"...\"]` or `fromList { property \"...\", otherwise \"\" }`");
+            let has_from_property = self.get(x, "fromProperty").is_some();
+            if !has_from && !has_from_list && !has_from_property {
+                self.error(i.at, format!("generatedAssets '{name}' must specify 'from', 'fromList' or 'fromProperty'"), "add `from [\"...\"]`, `fromList { property \"...\", otherwise \"\" }` or `fromProperty \"...\"`");
                 continue;
             }
             let from = self.items(x, "from").iter().filter_map(|item| match &item.val {
@@ -2657,15 +2662,25 @@ impl<'e, 'a> Build<'e, 'a> {
             }
             let flatten = self.flag(x, "flatten");
             let source_dir = self.text(x, "sourceDir");
+            let from_property = self.text(x, "fromProperty");
             if let Some(dir) = &source_dir {
                 if dir.contains(['\\', '\0', ':']) || dir.split('/').any(|p| matches!(p, "" | "." | ".." | ".tandoor" | "build")) {
                     self.error(i.at, format!("generatedAssets '{name}' has invalid sourceDir"), "use a module-relative source folder without '..' or build outputs");
                 }
-                if from_list.is_none() || has_from || !include.is_empty() || !exclude.is_empty() || flatten {
-                    self.error(i.at, format!("generatedAssets '{name}' requires fromList alone with sourceDir"), "remove from, filters and flatten");
+                if from_list.is_none() || has_from || has_from_property || !include.is_empty() || !exclude.is_empty() || flatten {
+                    self.error(i.at, format!("generatedAssets '{name}' requires fromList alone with sourceDir"), "remove from, fromProperty, filters and flatten");
                 }
             }
-            out.push((name, AssetCopy { from, from_list, source_dir, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
+            if let Some(prop) = &from_property {
+                if prop.is_empty() || !prop.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-')) {
+                    let at = self.get(x, "fromProperty").map_or(i.at, |f| f.at);
+                    self.error(at, format!("generatedAssets '{name}' has invalid fromProperty"), "use a plain Gradle property name");
+                }
+                if has_from || has_from_list || source_dir.is_some() || !include.is_empty() || !exclude.is_empty() || flatten {
+                    self.error(i.at, format!("generatedAssets '{name}' requires fromProperty alone"), "remove from, fromList, sourceDir, filters and flatten");
+                }
+            }
+            out.push((name, AssetCopy { from, from_list, source_dir, from_property, into: into.trim_end_matches('/').into(), include, exclude, flatten }));
         }
         out
     }
@@ -2725,7 +2740,7 @@ impl<'e, 'a> Build<'e, 'a> {
             self.error(self.get(r, "compileSdkMinor").unwrap().at, "compileSdkMinor must be nonnegative", "");
         }
         let mut a = Android {
-            android_resources: &*self.e.s.scopes[r.0.scope].name != "KmpAndroid" || self.flag(r, "androidResources"),
+            android_resources: !matches!(&*self.e.s.scopes[r.0.scope].name, "KmpAndroid" | "AndroidLibrary") || self.flag(r, "androidResources"),
             compile_sdk_minor: minor.filter(|n| *n > 0),
             namespace: self.text(r, "namespace").unwrap_or_default(),
             compile_sdk: self.int(r, "compileSdk").unwrap_or_default(),
@@ -2738,6 +2753,25 @@ impl<'e, 'a> Build<'e, 'a> {
             build_config: self.get(r, "buildConfig").is_some().then(|| self.constants(r)),
             ..Android::default()
         };
+        if let Some(res) = self.text(r, "aboutLibrariesResource") {
+            let valid = res.strip_prefix("raw/").and_then(|s| s.strip_suffix(".json")).is_some_and(|stem| {
+                !stem.is_empty()
+                    && stem.as_bytes()[0].is_ascii_lowercase()
+                    && stem.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            });
+            if !valid {
+                let at = self.get(r, "aboutLibrariesResource").map_or(r.0.at, |i| i.at);
+                self.error(at, "invalid aboutLibrariesResource", "use a raw JSON resource path such as \"raw/aboutlibraries.json\"");
+            } else if !a.android_resources {
+                let at = self.get(r, "aboutLibrariesResource").map_or(r.0.at, |i| i.at);
+                self.error(at, "aboutLibrariesResource requires androidResources true", "enable androidResources on this Android target");
+            } else if !matches!(kind, ModuleKind::AndroidApplication | ModuleKind::AndroidLibrary) {
+                let at = self.get(r, "aboutLibrariesResource").map_or(r.0.at, |i| i.at);
+                self.error(at, "aboutLibrariesResource is only supported on Android applications and libraries", "");
+            } else {
+                a.about_libraries_resource = Some(res);
+            }
+        }
         for (name, i) in self.map(r, "flavors") {
             let Val::Rec(f) = &i.val else { continue };
             let f = See(f);
@@ -3199,6 +3233,7 @@ impl<'e, 'a> Build<'e, 'a> {
             }),
             coverage: on("coverage").map(|x| Coverage { measured_in: self.texts(x, "measuredIn"), jacoco: self.version(x, "jacoco"), exclude: self.texts(x, "exclude") }),
             roborazzi: on("roborazzi").is_some(),
+            paparazzi: on("paparazzi").is_some(),
             ktlint: on("ktlint").map(|x| Ktlint {
                 version: self.tool_version(x, "ktlint"),
                 rule_sets: self.tool_libraries(x, "ruleSets"),

@@ -1,3 +1,4 @@
+mod aboutlibraries;
 mod android_only;
 mod bsp;
 mod build;
@@ -25,6 +26,7 @@ mod moving;
 mod symbols;
 mod ndkbuild;
 mod package;
+mod paparazzi;
 mod prefab;
 mod maven_metadata;
 mod publish;
@@ -308,12 +310,17 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
 #[derive(Default, Clone)] struct How { target: Option<String>, klib: bool, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
     bundle: bool }
 fn write_lock(root: &Path, p: &mut tandoor_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
-    // Licensee also resolves POM-only components and applies project policy.
+    // Licensee and AboutLibraries also resolve POM-only components and apply project policy.
     // Only a fresh import can refresh that part of the lock.
     if old.list("import").first().is_none_or(|s| s != "pending") &&
         (old.lists.keys().any(|k| k.starts_with("licensee ")) ||
          p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()))) {
         return Err("Licensee assets require a fresh `tandoor import` to update the lock".into());
+    }
+    if old.list("import").first().is_none_or(|s| s != "pending") &&
+        (old.lists.keys().any(|k| k.starts_with("aboutlibraries ")) ||
+         p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some()))) {
+        return Err("AboutLibraries resources require a fresh `tandoor import` to update the lock".into());
     }
     // Who once asked for the libraries of tests keeps getting them.
     let before: BTreeSet<String> = p.modules.iter().map(|m| m.path.clone()).collect();

@@ -95,6 +95,7 @@ pub fn unknown_plugins(m: &Json) -> Vec<String> {
         if p == "com.android.build.gradle.AndroidKaptPlugin" { return true; }
         if p.starts_with("com.android.build.gradle.") && matches!(name.as_str(), "VersionCheckPlugin" | "AndroidBasePlugin" | "LibraryPlugin" | "AppPlugin" | "TestPlugin" | "DynamicFeaturePlugin" | "AssetPackPlugin" | "KotlinMultiplatformAndroidPlugin") { return true; }
         if p == "app.cash.sqldelight.gradle.SqlDelightPlugin" && crate::sqldelight::model(m).is_some() { return true; }
+        if p == crate::paparazzi::PLUGIN { return crate::paparazzi::importable(m).is_ok(); }
         if p == COMPOSE_PLUGIN {
             // Root plugins are listed on the build, with their settings on the root module.
             let module = list(m, "modules").find(|x| x["path"] == ":").unwrap_or(m);
@@ -593,6 +594,10 @@ fn constants(at: &str, all: &Json, f: &mut Vec<Fact>) {
     for (n, c) in all.as_object().into_iter().flatten() {
         let (ty, value) = (text(c, "type").unwrap_or_default(), c["value"].as_str());
         if ty == "String" && c["from"].is_null() && value.is_none() {
+            if let Some(rule) = c["assetNames"].as_str().filter(|s| !s.is_empty()) {
+                f.push(Fact::one(format!("{at}buildConfig[{n}]"), format!("{{ assetNames {} }}", quote(rule))));
+                continue;
+            }
             let git = match (c["git"].as_str(), &c["short"]) {
                 (Some("branch"), Json::Null) => Some("{ git :branch }".to_string()),
                 (Some("revision"), Json::Null) => Some("{ git :revision }".to_string()),
@@ -807,6 +812,9 @@ impl Names<'_> {
                         if cfg["androidResources"] == false {
                             facts.push(Fact::one("android.androidResources", "false"));
                         }
+                        if let Some(res) = text(&m["aboutLibraries"], "resource") {
+                            facts.push(Fact::one("android.aboutLibrariesResource", quote(&res)));
+                        }
                         if cfg["hostTest"] == true {
                             android_host_test = true;
                             facts.push(Fact::one("android.hostTest", "true"));
@@ -1012,6 +1020,7 @@ impl Names<'_> {
         for p in list(m, "plugins").filter_map(Json::as_str) {
             let class = p.trim_end_matches("_Decorated").rsplit('.').next().unwrap_or(p);
             if p == crate::sqldelight::PLUGIN && crate::sqldelight::model(m).is_some() { continue; }
+            if p == crate::paparazzi::PLUGIN && crate::paparazzi::importable(m).is_ok() { features.insert("paparazzi"); continue; }
             if !p.contains('.') {
                 conventions.insert(class.to_string());
             } else if !p.starts_with("org.gradle.") && !p.starts_with("com.android.") {
@@ -1051,6 +1060,7 @@ impl Names<'_> {
         if a["compileSdkMinor"].as_i64().unwrap_or(0) != 0 { one("compileSdkMinor", number(a, "compileSdkMinor")); }
         one("minSdk", number(a, "minSdk"));
         one("targetSdk", number(a, "targetSdk"));
+        if kind == "androidLibrary" && a["androidResources"] == false { one("androidResources", Some("false".into())); }
         // A feature has the same words for these, and no prefix.
         let prefix = text(a, "resourcePrefix").filter(|_| kind != "dynamicFeature");
         one("resourcePrefix", prefix.map(|p| if p == crate::project::prefix_from(if path == ":" { self.project_name } else { &path }) { ":fromModulePath".into() } else { quote(&p) }));
@@ -1225,10 +1235,19 @@ impl Names<'_> {
                     f.push(Fact::one("licenseeAsset", quote(&asset)));
                 }
             }
+            if matches!(kind.as_str(), "androidApplication" | "androidLibrary") {
+                if let Some(res) = text(&m["aboutLibraries"], "resource") {
+                    f.push(Fact::one("aboutLibrariesResource", quote(&res)));
+                }
+            }
             for copy in list(m, "generatedAssets") {
                 let Some(name) = text(copy, "name") else { continue };
-                let sources: Vec<String> = list(copy, "from").filter_map(Json::as_str).map(|p| quote(&in_module(p))).collect();
-                let mut parts = vec![format!("from [{}]", sources.join(", "))];
+                let mut parts = if let Some(prop) = text(copy, "fromProperty") {
+                    vec![format!("fromProperty {}", quote(&prop))]
+                } else {
+                    let sources: Vec<String> = list(copy, "from").filter_map(Json::as_str).map(|p| quote(&in_module(p))).collect();
+                    vec![format!("from [{}]", sources.join(", "))]
+                };
                 if let Some(into) = text(copy, "into").filter(|s| !s.is_empty()) {
                     parts.push(format!("into {}", quote(&into)));
                 }

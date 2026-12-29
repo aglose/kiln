@@ -59,6 +59,10 @@ impl Engine {
         dirs
     }
     fn folders_in(&self, m: &Module, kind: &str, sets: Vec<String>) -> Vec<PathBuf> {
+        self.declared_folders(m, kind, sets).into_iter().filter(|d| d.is_dir()).collect()
+    }
+    /// Source set locations in declaration order, including folders that are currently absent.
+    pub fn declared_folders(&self, m: &Module, kind: &str, sets: Vec<String>) -> Vec<PathBuf> {
         let dir = self.p.root.join(&m.dir);
         let mut dirs = vec![];
         let generated = kind == "kotlin" && m.features.compose_resources.is_some();
@@ -77,7 +81,7 @@ impl Engine {
                 dirs.push(crate::files::plain(&dir.join(d)));
             }
         }
-        dirs.into_iter().filter(|d| d.is_dir()).collect()
+        dirs
     }
     pub fn test_sources(&self, m: &Module) -> BTreeSet<PathBuf> {
         let mut sources = BTreeSet::new();
@@ -1442,8 +1446,8 @@ pub fn constant(p: &Project, m: &Module, v: &Variant, field: &Constant) -> Res<S
         }
         ConstantValue::AssetNames(name) => {
             let rule = m.android.as_ref().and_then(|a| a.generated_assets_for(v).get(name.as_str()).copied())
-                .filter(|r| r.source_dir.is_some())
-                .ok_or_else(|| format!("{}: assetNames '{name}' needs a generatedAssets rule with sourceDir", m.path))?;
+                .filter(|r| r.source_dir.is_some() || r.from_property.is_some())
+                .ok_or_else(|| format!("{}: assetNames '{name}' needs a generatedAssets rule with sourceDir or fromProperty", m.path))?;
             let files = crate::package::asset_sources(p, m, rule)?;
             let names = files.iter().map(|f| f.file_name().and_then(|s| s.to_str())
                 .ok_or("invalid generated asset filename")).collect::<Result<Vec<_>, _>>()?;

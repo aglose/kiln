@@ -176,6 +176,19 @@ fn modules_are_fully_evaluated() {
 }
 
 #[test]
+fn about_libraries_is_one_raw_android_json_resource() {
+    let load = |path: &str| {
+        let data = DATA.replacen('{', &format!("{{\n  aboutLibrariesResource \"{path}\""), 1);
+        errors(ROOT, &[("core/data", &data)])
+    };
+    assert_eq!(load("raw/about_libraries2.json"), "");
+    for path in ["../raw/index.json", "raw/../index.json", "raw/name.txt", "raw/1.json", "raw/.json", "raw/Name.json"] {
+        let e = load(path);
+        assert!(e.contains("invalid aboutLibrariesResource"), "{path}: {e}");
+    }
+}
+
+#[test]
 fn errors_say_what_and_where() {
     let one = |change: &[(&str, &str)]| errors(ROOT, change);
     assert_eq!(one(&[]), "");
@@ -485,7 +498,7 @@ fn generated_assets_parse_merge_and_validate() {
     assert!(staging_rules["shared"].flatten);
 
     for (bad, says) in [
-        (r#"generatedAssets [empty: {}]"#, "must specify 'from' or 'fromList'"),
+        (r#"generatedAssets [empty: {}]"#, "must specify 'from', 'fromList' or 'fromProperty'"),
         (r#"generatedAssets [bad: { from ["a.json"], into "../escape" }]"#, "invalid 'into'"),
         (r#"generatedAssets ["a/b": { from ["a.json"] }]"#, "invalid generatedAssets name"),
         (r#"generatedAssets [bad: { fromList "", sourceDir "../outside" }]"#, "invalid sourceDir"),
@@ -493,6 +506,11 @@ fn generated_assets_parse_merge_and_validate() {
         (r#"generatedAssets [bad: { fromList "", sourceDir "build/generated" }]"#, "invalid sourceDir"),
         (r#"generatedAssets [bad: { from [], sourceDir "cfg" }]"#, "requires fromList alone"),
         (r#"generatedAssets [bad: { fromList "", sourceDir "cfg", exclude ["*.tmp"] }]"#, "requires fromList alone"),
+        (r#"generatedAssets [bad: { fromProperty "a b" }]"#, "invalid fromProperty"),
+        (r#"generatedAssets [bad: { fromProperty "" }]"#, "invalid fromProperty"),
+        (r#"generatedAssets [bad: { fromProperty "a", from [] }]"#, "requires fromProperty alone"),
+        (r#"generatedAssets [bad: { fromProperty "a", include ["*.json"] }]"#, "requires fromProperty alone"),
+        (r#"generatedAssets [bad: { fromProperty "a", fromList "", sourceDir "cfg" }]"#, "requires fromList alone"),
     ] {
         let mod_text = format!("androidLibrary {{\n  namespace \"org.example.data\"\n  {bad}\n}}\n");
         let e = errors(ROOT, &[("core/data", &mod_text)]);

@@ -59,12 +59,40 @@ impl Outside {
         if let Some(t) = home.and_then(|h| std::fs::read_to_string(h.join("gradle.properties")).ok()) {
             o.properties.extend(properties(&t));
         }
+        // ORG_GRADLE_PROJECT_<name> acts as a Gradle project property, overriding gradle.properties and overridden by -P.
+        let named = |k: &str, v: String| k.strip_prefix("ORG_GRADLE_PROJECT_").filter(|n| !n.is_empty()).map(|n| (n.to_string(), v));
+        let env_props: Vec<_> = match &*ENVIRONMENT.read().unwrap() {
+            Some(e) => e.iter().filter_map(|(k, v)| named(k, v.clone())).collect(),
+            None => std::env::vars_os().filter_map(|(k, v)| named(k.to_str()?, v.into_string().ok()?)).collect(),
+        };
+        o.properties.extend(env_props);
         o.properties.extend(given.iter().cloned());
         Ok(o)
     }
 
     pub fn from_maps(local: HashMap<String, String>, properties: HashMap<String, String>) -> Outside {
         Outside { local, properties }
+    }
+
+    pub fn property(&self, name: &str) -> Option<&str> {
+        self.properties.get(name).map(String::as_str)
+    }
+
+    /// A non-empty property of `<module_dir>/local.properties`. Refuses what Java might read differently: Gradle's
+    /// `Properties.load` takes the bytes as Latin-1, ends a line at a lone carriage return and knows fewer blanks.
+    pub fn module_local_property(root: &Path, module_dir: &str, name: &str) -> Result<Option<String>, String> {
+        let path = root.join(module_dir).join("local.properties");
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => return Err(format!("{}: local.properties must be a regular file", path.display())),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if text.replace("\r\n", "\n").chars().any(|c| !c.is_ascii() || c.is_ascii_control() && !matches!(c, '\n' | '\t')) {
+            return Err(format!("{}: only plain ASCII text can be read here", path.display()));
+        }
+        Ok(properties(&text).remove(name).filter(|v| !v.is_empty()))
     }
 
     pub fn look_up(&self, s: &Source) -> Result<String, String> {
@@ -191,6 +219,21 @@ mod tests {
         assert_eq!(get("u"), Some("A"));
         assert_eq!(get("win"), Some("C:\\sdk"));
         assert_eq!(p.len(), 7);
+    }
+
+    #[test]
+    fn project_properties_from_the_environment_yield_to_the_command() {
+        let root = std::env::temp_dir().join(format!("tandoor-outside-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("gradle.properties"), "tandoor.test=file\ntandoor.kept=file\n").unwrap();
+        let env = [("ORG_GRADLE_PROJECT_tandoor.test", "environment"), ("ORG_GRADLE_PROJECT_", "nameless")];
+        use_environment(Some(env.map(|(k, v)| (k.to_string(), v.to_string())).into()));
+        let read = |given: &[(String, String)]| Outside::read(&root, given).unwrap();
+        let (plain, given) = (read(&[]), read(&[("tandoor.test".into(), "command".into())]));
+        use_environment(None);
+        assert_eq!((plain.property("tandoor.test"), plain.property("tandoor.kept"), plain.property("")), (Some("environment"), Some("file"), None));
+        assert_eq!(given.property("tandoor.test"), Some("command"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

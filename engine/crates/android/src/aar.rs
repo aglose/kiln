@@ -71,7 +71,20 @@ pub fn unpack(aar: &Path, dir: &Path) -> Result<Aar> {
     describe(dir, aar)
 }
 
+/// Unpacks every file of an archive into a folder that does not exist yet.
+pub fn unpack_all(archive: &Path, to: &Path) -> Result<()> {
+    let zip = Archive::open(archive)?;
+    for e in &zip.entries {
+        check_path(archive, e)?;
+    }
+    write(&zip, to, |_| true)
+}
+
 fn write_all(zip: &Archive, to: &Path) -> Result<()> {
+    write(zip, to, wanted)
+}
+
+fn write(zip: &Archive, to: &Path, wanted: impl Fn(&str) -> bool) -> Result<()> {
     std::fs::create_dir(to).at(to)?;
     let mut last = PathBuf::new();
     for e in zip.entries.iter().filter(|e| !e.is_dir() && wanted(&e.name)) {

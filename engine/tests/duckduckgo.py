@@ -3,7 +3,7 @@ import argparse
 import json
 from pathlib import Path
 
-from import_ci import import_variant, refused
+from import_ci import tandoor
 
 
 # Ordered application compile/runtime counts and instrumentation compile/runtime counts.
@@ -13,25 +13,6 @@ GRAPHS = {
     "fdroidRelease": (329, 373, 0, 0),
     "internalDebug": (361, 434, 390, 131),
 }
-
-
-def compare(root, variant, messages, advice):
-    # The internal app reaches the task through its own dependency graph.
-    owner = ":app" if variant == "internalDebug" else ":privacy-config-internal"
-    expected = {
-        f"- {owner}: Tandoor cannot verify Gradle's added actions on :privacy-config-internal:copyConfigPatches",
-        f"- {owner}: Tandoor cannot verify Gradle's task :privacy-config-internal:copyConfigPatches wired to :privacy-config-internal:preBuild",
-        "- :privacy-config-internal: Gradle adds a source or generated directory that Tandoor does not supply: privacy-config/privacy-config-internal/build/generated/assets/configPatches",
-    }
-    if (len(messages) != len(expected) + 2 or set(messages[1:-1]) != expected
-            or messages[0] != "Tandoor would build something else than Gradle here:"
-            or not messages[-1].startswith("Say it in the build files")):
-        raise AssertionError("Unexpected import result\n" + "\n".join(messages[:12])[:2400])
-    assert sorted(note.split()[0] for note in advice) == ["Fulladle", "androidTestUtil", "refreshVersions"], advice
-    compile_count, runtime_count = compare_graph(root, variant)
-    assert "last import did not pass" in refused(root, "build", "--offline", "--locked")[0]
-    print(f"{variant} matched {compile_count} compile and {runtime_count} runtime entries in order. "
-          f"{len(expected)} known asset diagnostics blocked the build.")
 
 
 def compare_graph(root, variant):
@@ -57,9 +38,19 @@ def compare_graph(root, variant):
 def check(root, variant):
     if (root / "tandoor.xdl").exists() or (root / ".tandoor").exists():
         raise ValueError("Use a fresh disposable checkout")
-    advice = []
-    messages = import_variant(root, variant, advice)
-    compare(root, variant, messages, advice)
+    report = tandoor(root, variant, "import")
+    assert report["variant"] == variant and not report["gaps"], report
+    advice = report["advice"]
+    assert sorted(note.split()[0] for note in advice) == ["Fulladle", "androidTestUtil", "refreshVersions"], advice
+    compile_count, runtime_count = compare_graph(root, variant)
+    # An empty list at import must still follow later property changes.
+    module = root / "privacy-config/privacy-config-internal"
+    xdl = (module / "tandoor.xdl").read_text()
+    assert 'copyConfigPatches: { fromProperty "config_patches" }' in xdl, xdl
+    assert 'CONFIG_PATCHES: { assetNames "copyConfigPatches" }' in xdl, xdl
+    assert not (module / "build/generated/assets/configPatches").exists()
+    print(f"{variant} imported the original generator and matched {compile_count} compile "
+          f"and {runtime_count} runtime entries in order.")
 
 
 if __name__ == "__main__":

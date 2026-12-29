@@ -250,11 +250,18 @@ fn compare(root: &Path, m: &Value, accept: bool, android_only: bool, how: &How, 
     let mut l = write_lock(root, &mut p, &pending, targets.into_iter().collect(), &how, out)?;
     let (more, order) = l.against(m);
     let dirs = included_dirs(m);
-    if more.is_empty() && m["modules"].as_array().into_iter().flatten().any(|x| x["licensee"].is_object()) &&
+    let has_license_meta = m["modules"].as_array().into_iter().flatten().any(|x| x["licensee"].is_object() || x["aboutLibraries"].is_object());
+    if more.is_empty() && has_license_meta &&
         m["gradleInputs"] == inputs(root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(dirs.iter().map(String::as_str)))? {
         for x in m["modules"].as_array().into_iter().flatten().filter(|x| x["licensee"].is_object()) {
             let Some(module) = x["path"].as_str().and_then(|name| p.module(name)) else { continue };
             if let Some((key, rows)) = crate::licensee::metadata(x, module, &l) {
+                l.lists.insert(key, rows);
+            }
+        }
+        for x in m["modules"].as_array().into_iter().flatten().filter(|x| x["aboutLibraries"].is_object()) {
+            let Some(module) = x["path"].as_str().and_then(|name| p.module(name)) else { continue };
+            if let Some((key, rows)) = crate::aboutlibraries::metadata(x, module, &l, root) {
                 l.lists.insert(key, rows);
             }
         }
@@ -411,8 +418,17 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
             for (name, rule) in rules {
                 let sources: Vec<_> = rule.from.iter().map(|s| p.outside.text(s).ok()).collect();
                 let list = rule.from_list.as_ref().map(|s| p.outside.text(s).ok());
+                let prop = rule.from_property.as_deref().map(|key| {
+                    let root_prop = p.outside.property(key).map(str::to_string);
+                    let mod_local = match tandoor_xdl::outside::Outside::module_local_property(&p.root, &m.dir, key) {
+                        Ok(val) => ("ok", val),
+                        Err(_) => ("err", None),
+                    };
+                    (root_prop, mod_local)
+                });
                 parts.push(serde_json::json!([m.path, kind, scope, name, rule.source_dir, sources,
-                    rule.from_list.is_some(), list, rule.into, rule.include, rule.exclude, rule.flatten]).to_string());
+                    rule.from_list.is_some(), list, rule.from_property, prop,
+                    rule.into, rule.include, rule.exclude, rule.flatten]).to_string());
             }
         }
     }
@@ -428,8 +444,12 @@ pub fn warnings(p: &Project, l: &Lock, v: &str) -> Res<Vec<String>> {
 fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>> {
     let mut notes: Vec<_> = l.list("gaps").iter().map(|g| format!("not as Gradle builds it: {g}")).collect();
     let licensee = p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()));
+    let about_libs = p.modules.iter().any(|m| m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some()));
     if licensee && !matches!(l.list("import"), [_, stamp] if stamp != "unknown") {
         return Err("Licensee requires a current Gradle comparison. Run `tandoor import` again".into());
+    }
+    if about_libs && !matches!(l.list("import"), [_, stamp] if stamp != "unknown") {
+        return Err("AboutLibraries requires a current Gradle comparison. Run `tandoor import` again".into());
     }
     let effective_v = if v.is_empty() { "main" } else { v };
     if let [variant, stamp] = l.list("import") {
@@ -437,6 +457,7 @@ fn import_notes(p: &Project, l: &Lock, v: &str, strict: bool) -> Res<Vec<String>
         if stamp == "unknown" { notes.push("this model has no record of Gradle's inputs. Run `tandoor import` to check them".into()); }
         else if comparison_stamp(p, l, &inputs(&p.root, p.modules.iter().filter(|m| !m.is_synthetic()).map(|m| m.dir.as_str()).chain(l.list("included builds").iter().map(String::as_str)))?) != *stamp {
             if licensee { return Err("Gradle inputs for Licensee changed. Run `tandoor import` again".into()); }
+            if about_libs { return Err("Gradle inputs for AboutLibraries changed. Run `tandoor import` again".into()); }
             notes.push("Gradle build files have changed or source sets, generated assets or compiler plugin inputs differ since the comparison. Run `tandoor import` again".into());
         }
     } else if strict && l.lists.contains_key("import") {
@@ -582,6 +603,20 @@ mod tests {
             assert!(err.contains("generated asset") && !err.contains("a,b"));
             assert_eq!(comparison_stamp(&p, &lock, "unknown"), "unknown");
         }
+        // A property that lists files is followed in the module's own local.properties.
+        write("app/tandoor.xdl", r#"androidLibrary {
+          namespace "a.b"
+          compileSdk 36
+          minSdk 24
+          generatedAssets [selected: { fromProperty "tandoor.test.files" }]
+        }"#);
+        let stamp = || comparison_stamp(&read(), &lock, &gradle);
+        write("app/local.properties", "tandoor.test.files=/a");
+        let before = stamp();
+        write("app/local.properties", "tandoor.test.files=/a\nunrelated=ignored");
+        assert_eq!(stamp(), before);
+        write("app/local.properties", "tandoor.test.files=/b");
+        assert_ne!(stamp(), before);
         files::remove(&root).unwrap();
     }
 

@@ -239,6 +239,14 @@ impl Lock {
         if sql {
             want.push(("sqldelight".into(), tandoor_xdl::sqldelight::tools().map(|(name, _)| name.to_string()).collect()));
         }
+        let paparazzi = p.modules.iter().any(|m| m.features.paparazzi);
+        if paparazzi {
+            use tandoor_xdl::paparazzi::{PLUGIN_JAR, RUNTIME};
+            let mut parts = vec![PLUGIN_JAR.0.to_string()];
+            parts.extend(TOOLS.iter().find(|t| t.0 == "transform").unwrap().1.iter().filter(|n| !n.ends_with('?')).map(|n| v.iter().fold(n.to_string(), |n, (k, v)| n.replace(k, v))));
+            want.push(("paparazzi".into(), parts));
+            if self.libraries.get(RUNTIME.0).is_some_and(|l| l.len() != 1 || l[0].sum != RUNTIME.1) { return Err(format!("Paparazzi requires the pinned JAR for {}", RUNTIME.0)); }
+        }
         let new: BTreeSet<&String> = want.iter().flat_map(|w| &w.1).filter(|n| !self.libraries.contains_key(n.split('@').next().unwrap())).collect(); let got = Mutex::new(vec![]);
         tandoor_resolve::net::spread(new.into_iter().collect(), 24, |n, _| {
             let (name, ext) = n.split_once('@').unwrap_or((n, "jar")); let q: Vec<&str> = name.split(':').collect(); let file = q.get(3).map_or(format!("{}-{}.{ext}", q[1], q[2]), |c| format!("{}-{}-{c}.{ext}", q[1], q[2])); let id: Id = (q[0].into(), q[1].into());
@@ -260,6 +268,20 @@ impl Lock {
                     return Err(format!("SQLDelight requires the pinned JAR for {name}"));
                 }
             }
+        }
+        if paparazzi {
+            use tandoor_xdl::paparazzi::{LAYOUTLIB_NATIVE, LAYOUTLIB_RESOURCES, LAYOUTLIB_RUNTIME, PLUGIN_JAR};
+            if !self.libraries.get(PLUGIN_JAR.0).is_some_and(|l| l.len() == 1 && l[0].sum == PLUGIN_JAR.1) { return Err(format!("Paparazzi requires the pinned JAR for {}", PLUGIN_JAR.0)); }
+            // Not a tool: only a test that renders gets these, and only the part for its system. The lock pins all of them.
+            let google = repos.list.iter().find(|r| r.url == tandoor_resolve::repos::GOOGLE).map_or(String::new(), |r| r.name.clone());
+            let native = LAYOUTLIB_NATIVE.iter().map(|(c, sum)| (format!("{LAYOUTLIB_RUNTIME}:{c}"), format!("-{c}"), *sum));
+            let list: Vec<String> = native.chain([(LAYOUTLIB_RESOURCES.0.to_string(), String::new(), LAYOUTLIB_RESOURCES.1)]).map(|(name, classifier, sum)| {
+                let mut w = name.split(':').skip(1);
+                let file = format!("{}-{}{classifier}.jar", w.next().unwrap(), w.next().unwrap());
+                self.libraries.insert(name.clone(), vec![Entry { file, sum: sum.into(), from: google.clone(), at: None }]);
+                name
+            }).collect();
+            self.lists.insert("layoutlib".into(), list);
         }
         for (t, l) in want { let l: Vec<String> = l.into_iter().map(|n| n.split('@').next().unwrap().to_string()).filter(|n| self.libraries.contains_key(n)).collect(); if l.is_empty() { return Err(format!("no repository has {t}")); } self.lists.insert(format!("tool {t}"), l); }
         if has_android {
@@ -453,6 +475,7 @@ fn declared(m: &Module) -> String {
         if !a.dynamic_features.is_empty() { l.push(format!("features {:?}", a.dynamic_features)); }
         if m.is_feature() { l.push("feature".into()); }
         if let Some(name) = &a.licensee_asset { l.push(format!("licensee {name}")); }
+        if let Some(name) = &a.about_libraries_resource { l.push(format!("aboutlibraries {name}")); }
         l.push(format!("{:?} {:?} {:?} {:?} {}", a.desugaring, a.missing_dimensions, a.flavors.iter().map(|f| (&f.name, &f.dimension)).collect::<Vec<_>>(), a.tested_app, a.self_instrumenting));
         for b in &a.build_types { l.push(format!("{} {:?} {:?} {}", b.name, b.fallbacks, agent(m, &b.name), !b.debuggable || b.minify.is_some())); }
     } else { l.push(m.java.to_string()); }
@@ -461,6 +484,7 @@ fn declared(m: &Module) -> String {
     if !locked_helpers.is_empty() { l.push(format!("helpers {locked_helpers:?}")); }
     if !m.lint.checks.is_empty() || m.lint.publish.is_some() { l.push(format!("lint {:?} {:?}", m.lint.checks, m.lint.publish)); }
     if m.features.sql_delight.is_some() { l.push("sqldelight 2.4.1".into()); }
+    if m.features.paparazzi { l.push(format!("paparazzi {}", tandoor_xdl::paparazzi::VERSION)); }
     if let Some(k) = &m.features.ktlint { l.push(ktlint(k)); }
     if let Some(d) = &m.features.detekt { l.push(detekt(d)); l.extend(detekt_plugins(d)); l.extend(detekt_classpath(d)); }
     let f = &m.features; l.push(format!("{} {:?} {} {} {} {} {:?}", f.parcelize, f.metro.as_ref().map(|x| &x.version), f.oss_licenses, f.compose.is_some(), f.kotlin_serialization, f.firebase_performance, f.protobuf.as_ref().map(|x| &x.protoc)));

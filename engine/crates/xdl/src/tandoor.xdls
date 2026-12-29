@@ -501,6 +501,8 @@ trait Android with ComposeHost {
   resValues: [String: Text]?
   /// Deterministic files or folders copied into `assets/` before packaging, by name.
   generatedAssets: [String: AssetCopy]?
+  /// Generate this raw Android resource (such as `"raw/aboutlibraries.json"`) from validated AboutLibraries metadata in tandoor.lock.
+  aboutLibrariesResource: String?
   /// What stands in the manifest for `${name}`.
   manifestPlaceholders: [String: Text]?
   /// Versions of the app that differ in content, by name. Modules must agree on the names in a dimension.
@@ -536,7 +538,7 @@ record Bundle {
 type BuildConfigValue = String | Bool | Int | FromLocalProperty | FromProperty | FromEnvironment | JavaConstant | GitConstant | AssetNames
 
 record AssetNames {
-  /// Name of a generatedAssets rule with sourceDir. Its selected basenames, in order, joined with commas.
+  /// Name of a generatedAssets rule with `sourceDir` or `fromProperty`. Its selected basenames, in order, joined with commas.
   assetNames: String
 }
 
@@ -564,6 +566,8 @@ record AssetCopy {
   fromList: Text?
   /// Restrict fromList to regular filenames in this module-relative directory. No from or filters.
   sourceDir: String?
+  /// Gradle property (falling back to this module's `local.properties`) naming comma-separated regular files copied flat into `into`.
+  fromProperty: String?
   /// Subfolder inside `assets/` where the copied files are placed. Empty places them at the root of `assets/`.
   into: String = ""
   /// Keep only files matching at least one of these relative glob patterns when copying a folder.
@@ -822,6 +826,8 @@ type Delivery = String where it in ["install-time", "fast-follow", "on-demand"]
 /// Code and resources that apps and other libraries use.
 root AndroidLibrary with Android & Module {
   androidLibrary {
+    /// Generate Android resources and an R class. Assets remain separate.
+    androidResources: Bool = true
     /// What the names of its resources must start with. `:fromModulePath` makes `core_data_` for `core/data`.
     resourcePrefix: ResourcePrefix?
     /// What R8 must keep when an app uses this library: files in this module's folder.
@@ -1079,6 +1085,12 @@ extension Coverage with Feature for Module {
 /// Screenshot tests with Roborazzi.
 extension Roborazzi with Feature for Android {
   roborazzi {
+  }
+}
+
+/// Screenshot tests with Paparazzi 2.0.0-alpha05.1 in an Android library. Needs Android plugin 9.5.3.
+extension Paparazzi with Feature for Android {
+  paparazzi {
   }
 }
 

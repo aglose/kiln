@@ -4,16 +4,6 @@ import subprocess
 import time
 
 
-def refused(root, *command, advice=None):
-    process = subprocess.run(["tandoor", *command, "--json"], cwd=root, text=True, stdout=subprocess.PIPE)
-    data = json.loads(process.stdout)
-    if process.returncode != 1 or data["ok"]:
-        raise AssertionError(f"Expected {command[0]} to refuse, got exit {process.returncode}")
-    if advice is not None:
-        advice.extend(data.get("advice", []))
-    return [e["message"] for e in data["errors"]]
-
-
 def retry_import(root, variant, messages, delay, flags=()):
     """Return the next safe import command, or None to surface the failure.
 
@@ -42,10 +32,22 @@ def retry_import(root, variant, messages, delay, flags=()):
     return command
 
 
-def import_variant(root, variant, advice=None):
-    command = ("import", "--variant", variant)
+def tandoor(root, variant, *command, env=None):
+    args = (*command, "--variant", variant)
     for delay in (60, 120, None):
-        messages = refused(root, *command, advice=advice)
-        command = retry_import(root, variant, messages, delay)
-        if command is None:
-            return messages
+        result = subprocess.run(["tandoor", *args, "--json"],
+                                cwd=root, text=True, stdout=subprocess.PIPE, env=env)
+        data = json.loads(result.stdout)
+        if command not in (("import",), ("import", "--accept-gaps")) or result.returncode != 1 or data["ok"]:
+            break
+        errors = [error["message"] for error in data.get("errors", [])]
+        args = retry_import(root, variant, errors, delay, command[1:])
+        if args is None:
+            break
+    if result.returncode or not data["ok"]:
+        # Repeated per-module diagnostics can hide lint's final error.
+        detail = result.stdout
+        if len(detail) > 6000:
+            detail = detail[:3000] + "\n...\n" + detail[-3000:]
+        raise RuntimeError(f"{command[0]} failed\n{detail}")
+    return data

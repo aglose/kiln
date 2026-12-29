@@ -179,6 +179,9 @@ impl Compare<'_> {
         let (g, k) = (&t["android"], &m.android);
         if let (true, Some(a)) = (g.is_object(), k) {
             self.android(g, a);
+            if t["kind"] == "androidLibrary" {
+                self.line("androidResources", Some((g["androidResources"] != false).to_string()), Some(a.android_resources.to_string()), "");
+            }
         }
         if t["kaptOptions"].is_object() || m.kotlin.kapt.is_some() {
             let opts = &t["kaptOptions"];

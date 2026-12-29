@@ -55,7 +55,7 @@ impl Engine {
                 p.add(self, n(a, "manifest"), below(t, "manifest")?, 0.3, 50, move || self.manifest(t)); wait.push(n(a, "manifest"));
                 if t.kind != ModuleKind::AndroidApplication { p.add(self, n(a, "link"), below(t, "resources")?.into_iter().chain([n(a, "manifest")]).chain(self.parts(t)?.1.iter().map(|l| n(l, "res"))), 0.5, 50, move || self.link(t)); wait.push(n(a, "link")); } else { wait.push(n(t.tests.as_ref().unwrap(), "link")); }
             }
-            p.add(self, n(a, "test"), wait, 5.0, { let h = megabytes(t.testing.heap.as_deref()); if self.sees_resources(t) { h + 500 } else { h / 2 + 200 } }, move || { let o = self.run_tests(t, want)?; tell(&o); done.lock().unwrap().push(o); Ok(()) });
+            p.add(self, n(a, "test"), wait, 5.0, { let h = megabytes(t.testing.heap.as_deref()); if self.sees_resources(t) || t.features.paparazzi { h + 500 } else { h / 2 + 200 } }, move || { let o = self.run_tests(t, want)?; tell(&o); done.lock().unwrap().push(o); Ok(()) });
         }
         // One module that does not compile says nothing about the others.
         let limits = Limits { at_once: self.threads, memory: (machine_memory() / 3).max(2600) }; let r = sched::run(&p.steps, &limits, true, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the tests were at work, so the result may be a mix; test again: {}", moved[..moved.len().min(5)].join(", "))); } self.save()?;
@@ -117,13 +117,14 @@ impl Engine {
             let mut l = vec![]; if self.changes(m) { l.push(self.at(&m.path).join("asm")); } l.extend(self.class_folders(m)); if t.tests.as_ref() == Some(&m.path) { l.extend(Some(self.at(&m.path).join("binding-classes")).filter(|d| d.is_dir())); } l.extend([self.at(&m.path).join("ksp/resources")].into_iter().filter(|d| d.is_dir())); l.extend(self.jvm_resources(m)?); if m.features.protobuf.is_some() { l.extend(self.folders(m, "proto")); }
             for d in &l { k.push(s(d)); k.extend(self.hashes.tree(d)?.into_iter().flat_map(|f| [f.0, f.1.to_hex().to_string()])); } Ok(l)
         };
+        if t.features.paparazzi { self.paparazzi_module(t)?; }
         cp.extend(own(t, &mut k)?);
-        for n in self.libs("runtime", t) { if n.starts_with(':') { cp.extend(own(self.module(n)?, &mut k)?); } else { k.push(self.sum(n)); cp.extend(self.library(n)?.0.iter().cloned()); } }
+        for n in self.libs("runtime", t) { if n.starts_with(':') { if t.features.paparazzi { self.paparazzi_module(self.module(n)?)?; } cp.extend(own(self.module(n)?, &mut k)?); } else { if t.features.paparazzi && !n.starts_with('.') { if let Some(f) = self.paparazzi_fonts(t, n)? { k.push(s(&f)); cp.push(f); } } k.push(self.sum(n)); cp.extend(self.library(n)?.0.iter().cloned()); } }
         if let Some(a) = &t.android {
             let r = if resources { let m = self.tested(t)?; self.at(if m.kind == ModuleKind::AndroidApplication { &m.path } else { &t.path }).join("R-all.jar") } else {
                 // Without resources the numbers mean nothing, but the classes must be there.
-                let (mods, libs) = self.parts(t)?; let own = self.tables_of(&mods, &libs)?; let f = self.at(&t.path).join("R-stub.jar"); let mut all = Table::default(); for x in &own { all.merge(&x.1); }
-                put(&f, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, false))?)?; f
+                let (mods, libs) = self.parts(t)?; let f = self.at(&t.path).join("R-stub.jar"); if t.features.paparazzi { put(&f, &self.numbered_r(&mods, &libs)?)?; f } else { let own = self.tables_of(&mods, &libs)?; let mut all = Table::default(); for x in &own { all.merge(&x.1); }
+                put(&f, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, false))?)?; f }
             };
             k.push(self.hashes.of(&r)?.to_hex().to_string()); cp.push(r); let f = self.mockable(a, t.testing.return_default_values)?; k.push(s(&f)); cp.push(f);
         }
@@ -182,9 +183,11 @@ impl Engine {
         let step = format!("{} test", t.path); let at = self.at(&t.path); let m = self.tested(t)?; let (cp, mut k) = self.test_class_path(t)?; let dir = self.p.root.join(&m.dir); let xml = at.join("results"); let said = at.join("results.txt");
         let mut o: Vec<String> = [&format!("-Xmx{}", t.testing.heap.as_deref().unwrap_or("512m")), "-ea", "-Dfile.encoding=UTF-8", "-XX:TieredStopAtLevel=1", "-XX:+UseSerialGC"].iter().map(|x| x.to_string()).collect(); if t.android.is_some() { o.extend(["-Djava.awt.headless=true".into(), "--add-opens=java.base/java.io=ALL-UNNAMED".into()]); } o.extend(t.testing.jvm_arguments.iter().cloned());
         if t.features.roborazzi { let b = at.join("roborazzi"); o.extend([("output.dir", b.join("images")), ("compare.output.dir", b.join("images")), ("result.dir", b.join("results")), ("project.path", dir.clone())].iter().map(|(n, d)| format!("-Droborazzi.{n}={}", d.display()))); }
+        let mut drawn = vec![];
         // Robolectric unpacks tens of megabytes for each process and does not always clean up.
+        if t.features.paparazzi { let (props, saw) = self.paparazzi(t, m)?; k.extend(saw); drawn = props; }
         let tmp = at.join("tmp"); o.push(format!("-Djava.io.tmpdir={}", tmp.display()));
-        o.extend(t.testing.system_properties.iter().chain(&want.define).map(|(a, b)| format!("-D{a}={b}")));
+        o.extend(t.testing.system_properties.iter().chain(&drawn).chain(&want.define).map(|(a, b)| format!("-D{a}={b}")));
         // A test may read any file beside the sources, such as a picture to compare with.
         for x in self.sets(t) { let d = dir.join("src").join(x); for (f, h) in self.hashes.tree(&d)? { if !f.ends_with(".kt") && !f.ends_with(".java") { k.push(f); k.push(h.to_hex().to_string()); } } }
         let batch = t.testing.fork_every;
@@ -194,11 +197,22 @@ impl Engine {
             t.testing.include_tags, t.testing.exclude_tags,
             t.testing.include_categories, t.testing.exclude_categories));
         k.extend(o.iter().cloned()); k.extend([s(&self.java), hash([RUNNER, if platform { PLATFORM } else { JUNIT4 }])]); let key = hash(k); let secs = |r: &Rec| r.gives.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
-        if want.only.is_empty() && !want.again { if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) { return Ok(Outcome { module: m.project_path().to_owned(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml }); } }
+        // The rendered images are outputs too. A surviving JUnit result alone does not prove they are intact.
+        let reports = || -> Res<String> {
+            Ok(hash(self.hashes.tree(&at.join("paparazzi/report"))?.into_iter().flat_map(|(name, sum)| [name, sum.to_hex().to_string()])))
+        };
+        if want.only.is_empty() && !want.again {
+            if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) {
+                if !t.features.paparazzi || r.gives.get(1) == Some(&reports()?) {
+                    return Ok(Outcome { module: m.project_path().to_owned(), cases: read(&said)?.0, seconds: secs(&r), same: true, xml });
+                }
+            }
+        }
         let why = if self.rec(&step).is_some() { "something they see changed" } else { "first time, or they failed" }; self.forget(&step)?; let classes = if platform {
             ["kotlin", "javac"].iter().map(|d| at.join(d)).filter(|d| d.is_dir()).map(|d| s(&d)).collect()
         } else { self.test_classes(t)? }; remove(&xml)?; remove(&said)?; remove(&tmp)?; for d in [&xml, &tmp] { fs::create_dir_all(d).map_err(err(d))?; } let now = Instant::now();
         if classes.is_empty() { return Ok(Outcome { module: m.project_path().to_owned(), cases: vec![], seconds: 0.0, same: false, xml }); }
+        if t.features.paparazzi { o.extend(self.paparazzi_begin(t)?.iter().map(|(a, b)| format!("-D{a}={b}"))); }
         // Let the engine discover nested tests and suites as usual, but
         // filter candidate classes before discovery, including before batching.
         let mut skip = BTreeSet::new();
@@ -262,7 +276,11 @@ impl Engine {
             let t = fs::read_to_string(&log).unwrap_or_default(); let l: Vec<&str> = t.lines().filter(|l| !l.starts_with("Picked up ")).collect(); let tail = l[l.len().saturating_sub(20)..].join("\n");
             if cases.is_empty() && open.is_none() { return Err(format!("the process for the tests did not start ({end}):\n{tail}")); } cases.push(Case { class: open.unwrap_or_else(|| m.path.clone()), name: "the process".into(), how: How::Failed, ms: 0, message: format!("the process that ran the tests ended in the middle ({end})"), trace: tail });
         }
-        let seconds = now.elapsed().as_secs_f32(); let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() { self.done(&step, Rec { key, gives: vec![seconds.to_string()], ..Default::default() }); }
+        let seconds = now.elapsed().as_secs_f32(); let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() {
+            let mut gives = vec![seconds.to_string()];
+            if t.features.paparazzi { gives.push(reports()?); }
+            self.done(&step, Rec { key, gives, ..Default::default() });
+        }
         self.worked(&step, now, why); Ok(Outcome { module: m.project_path().to_owned(), cases, seconds, same: false, xml })
     }
 }

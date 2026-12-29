@@ -34,8 +34,8 @@ fn separate_tool(class: &str) -> Option<(&'static str, &'static str)> {
         "com.google.firebase.appdistribution.gradle.AppDistributionPlugin" =>
             ("52e91e9d87cef96d9b75f6c440b1122a3ce0fe10a72c9bc61c0f5784c54cb8d8",
              "Firebase App Distribution 5.3.1 runs separately. Keep Gradle for distribution."),
-        "kotlinx.kover.gradle.plugin.KoverGradlePlugin" =>
-            ("617753b30fab53058713a9cda39a021ac523abcb0daee9ca0980c74926d069f4",
+        tandoor_xdl::paparazzi::KOVER_PLUGIN =>
+            (tandoor_xdl::paparazzi::KOVER_JAR,
              "Kover 0.9.11 instrumentation was disabled at import. Keep Gradle for coverage."),
         "com.skydoves.compose.stability.gradle.StabilityAnalyzerGradlePlugin" =>
             ("93b9df0e8500eb929d725869fff9be993e34e4eed8bd8a2fee64dce6408b029c",
@@ -83,7 +83,7 @@ fn versions_resolved(model: &Value) -> bool {
 // Element X 608f229d, Gradle 9.9.4. The precompiled scripts and their
 // helpers share one JAR. They configure ordinary Android/JVM, Compose,
 // dependency and test settings. Verify those separately as for other builds.
-const ELEMENT_JAR: &str = "e1fac7689d2e006630740f0c12c5d5d6cfc1ab99a815e042c207b88c0a1f4fe1";
+use tandoor_xdl::paparazzi::ELEMENT_JAR;
 const ELEMENT_COMMON: &str = "Io_element_androidCommonPlugin";
 fn element_convention(model: &Value, class: &str) -> bool {
     let evidence = &model["elementConventions"];
@@ -207,12 +207,21 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
     let has_app = p.modules.iter().any(|m| m.kind == ModuleKind::AndroidApplication);
     // Traversal records a prerequisite on the first module that reached it.
     // Only cover the exact compile edge of a verified, matching generator.
-    let generators: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
+    let mut generators: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
         let path = x["path"].as_str()?;
         let sql = tandoor_xdl::sqldelight::model(x)?;
         if p.module(path)?.features.sql_delight.as_ref()? != &sql { return None; }
         let v = tandoor_xdl::project::upper(x["variant"].as_str()?);
         Some(format!("task {path}:generate{v}{}Interface wired to {path}:compile{v}Kotlin", sql.database))
+    }).collect();
+    // A consuming app may reach a dependency's resource tasks first. Match
+    // the producer and consumer paths exactly, wherever Gradle reported them.
+    let about_modules: BTreeSet<_> = model["modules"].as_array().into_iter().flatten().filter_map(|x| {
+        let path = x["path"].as_str()?;
+        let (key, rows) = crate::aboutlibraries::metadata(x, p.module(path)?, lock, &p.root)?;
+        if lock.list(&key) != rows { return None; }
+        generators.extend(crate::aboutlibraries::edges(path, x["aboutLibraries"]["taskVariant"].as_str()?));
+        Some(path)
     }).collect();
     let mut checked_agp = false;
     for x in model["modules"].as_array().into_iter().flatten() {
@@ -223,21 +232,39 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
             let note = "Licensee 1.14.1 validated the locked metadata at import. Reimport to change dependencies, license policy or variant.";
             if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
         }
+        let about_libs = about_modules.contains(path);
+        if about_libs {
+            let note = "AboutLibraries 15.3.0 collected the locked library index at import, including any license text it downloaded. Reimport to change dependencies, definitions, license policy or variant.";
+            if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
+        }
         if path != ":" {
             let mut unknown = unknown_plugins(x, &mut advice);
-            if words(&x["plugins"]).contains(&"app.cash.paparazzi.gradle.PaparazziPlugin") {
-                if let Some(v) = x["variant"].as_str().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric())) {
-                    let v = tandoor_xdl::project::upper(v);
-                    if x["paparazziResources"] == format!("preparePaparazzi{v}Resources") {
-                        if let Some(i) = unknown.iter().position(|s| s == "PaparazziPlugin") {
-                            unknown.remove(i);
-                            out.push(format!("{path}: test{v}UnitTest requires preparePaparazzi{v}Resources. Tandoor cannot prepare Paparazzi resources, even with screenshot classes excluded"));
+            if words(&x["plugins"]).contains(&tandoor_xdl::paparazzi::PLUGIN) {
+                if let Err(why) = tandoor_xdl::paparazzi::importable(x) {
+                    if let Some(v) = x["variant"].as_str().filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric())) {
+                        let v = tandoor_xdl::project::upper(v);
+                        if x["paparazziResources"] == format!("preparePaparazzi{v}Resources") {
+                            if let Some(i) = unknown.iter().position(|s| s == "PaparazziPlugin") {
+                                unknown.remove(i);
+                                out.push(format!("{path}: test{v}UnitTest requires preparePaparazzi{v}Resources, and Tandoor cannot reproduce this use of Paparazzi, even with screenshot classes excluded: {why}"));
+                            }
                         }
                     }
+                } else {
+                    let note = "Paparazzi 2.0.0-alpha05.1 renders in unit tests. Keep Gradle to record and verify snapshots and for Paparazzi's part of Gradle's test report.";
+                    if !advice.iter().any(|a| a == note) { advice.push(note.into()); }
                 }
             }
             if licensee {
                 if let Some(i) = unknown.iter().position(|s| s == "LicenseePlugin") { unknown.remove(i); }
+            }
+            if about_libs {
+                for class in crate::aboutlibraries::PLUGINS {
+                    if words(&x["plugins"]).contains(&class) {
+                        let name = class.rsplit('.').next().unwrap();
+                        if let Some(i) = unknown.iter().position(|s| s == name) { unknown.remove(i); }
+                    }
+                }
             }
             static_tools(x, path, p, &mut unknown, &mut tools);
             for u in unknown { plugins.entry(u).or_default().push(path); }
@@ -251,6 +278,9 @@ pub fn find(model: &Value, p: &Project, lock: &Lock) -> (Vec<String>, Vec<String
         let mut l = vec![];
         if m.android.as_ref().is_some_and(|a| a.licensee_asset.is_some()) && !licensee {
             l.push("Licensee asset metadata could not be verified".into());
+        }
+        if m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some()) && !about_libs {
+            l.push("AboutLibraries resource metadata could not be verified".into());
         }
         let licensee_edges = licensee.then(|| crate::licensee::edges(path, x["variant"].as_str().unwrap()));
         let google = verified_google_services_release(x, m);
@@ -294,6 +324,8 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
         include: Vec<String>,
         exclude: Vec<String>,
         flatten: bool,
+        #[serde(default, rename = "fromProperty")]
+        from_property: Option<String>,
     }
     let mut covered = BTreeSet::new();
     let Some(a) = &m.android else { return covered };
@@ -310,6 +342,10 @@ fn verified_asset_dirs(x: &Value, m: &Module, p: &Project, base: &Path, out: &mu
             let name = task.name;
             let dest = files::plain(Path::new(&task.dest));
             let matches = rules.remove(name.as_str()).is_some_and(|rule| {
+                // The same files now can be another selection after the property changes.
+                if rule.from_property != task.from_property {
+                    return false;
+                }
                 let Ok(sources) = crate::package::asset_sources(p, m, rule) else { return false };
                 let mut include = rule.include.clone();
                 let mut exclude = rule.exclude.clone();
@@ -364,6 +400,8 @@ fn generated(x: &Value, m: &Module, base: &Path, d: &Path) -> bool {
             && m.dependencies.iter().any(|d| d.bucket == tandoor_xdl::project::Bucket::AnnotationProcessor)
         || d.starts_with(generated.join("sources/proto")) && m.features.protobuf.is_some()
         || d.starts_with(generated.join("res/google-services")) && m.features.google_services
+        || x["aboutLibraries"]["taskVariant"].as_str().is_some_and(|tv| d == generated.join("aboutLibraries").join(tv).join("res"))
+            && m.android.as_ref().is_some_and(|a| a.about_libraries_resource.is_some())
         || d.starts_with(generated.join("res/localeConfig")) && m.android.as_ref().is_some_and(|a| a.packaging.generate_locale_config)
 }
 
@@ -811,7 +849,11 @@ fn module(x: &Value, m: &Module, p: &Project, root: &str, user_home: Option<&Pat
             .filter(|n| !mine.contains_key(n)).collect();
         for (name, c) in mine {
             let expected = &theirs[name];
-            if expected[0] != c.java_type || !constant(p, m, &v, c).is_ok_and(|v| expected[1] == v) {
+            // An empty or coincidentally equal string must not freeze a selection that Gradle follows.
+            let source = a["constantsInEffect"][name]["assetNames"].as_str();
+            let wrong_rule = source.is_some_and(|rule| !matches!(&c.value,
+                tandoor_xdl::project::ConstantValue::AssetNames(actual) if actual == rule));
+            if wrong_rule || expected[0] != c.java_type || !constant(p, m, &v, c).is_ok_and(|v| expected[1] == v) {
                 odd.insert(name);
             }
         }
@@ -963,12 +1005,35 @@ impl CompilerJars<'_> {
     }
 }
 
+/// The order of the resources is Gradle's own, component by component: it decides which of two equal names a picture shows.
+fn paparazzi(x: &Value, m: &Module, p: &Project, lock: &Lock, out: &mut Vec<String>) {
+    let theirs = tandoor_xdl::paparazzi::importable(x).is_ok();
+    if theirs != m.features.paparazzi { out.push("Paparazzi differs from Gradle".into()); }
+    if !theirs || !m.features.paparazzi { return; }
+    let v = x["variant"].as_str().unwrap_or("");
+    if let Some(why) = crate::paparazzi::unsupported(p, lock, m, v) { out.push(why); }
+    let list = lock.list(&crate::lock::key("paparazzi", &m.path, v));
+    let inputs = crate::paparazzi::inputs(p, lock, list);
+    let modules: Vec<_> = inputs.iter().copied().filter(|n| n.starts_with(':')).collect();
+    if modules != tandoor_xdl::paparazzi::resource_modules(x) {
+        out.push("Paparazzi resource or asset modules differ from Gradle or are in another order".into());
+    }
+    let ours: Vec<_> = inputs.into_iter().filter(|n| p.module(n).is_none_or(|m| m.android.as_ref().is_some_and(|a| a.android_resources)))
+        .map(|n| n.split('#').next().unwrap()).collect();
+    let gradle = tandoor_xdl::paparazzi::packages(x);
+    if ours != gradle {
+        let i = ours.iter().zip(&gradle).take_while(|(a, b)| a == b).count();
+        out.push(format!("Paparazzi sees other resources than with Gradle, from place {} on: {} instead of {}", i + 1, ours.get(i).unwrap_or(&"(end)"), gradle.get(i).unwrap_or(&"(end)")));
+    }
+}
+
 /// Only report names. Arguments, properties, aliases and placeholder values can be private.
 fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJars, out: &mut Vec<String>) {
     let (a, tasks, run) = (&x["android"], &x["tasks"], &x["testRun"]);
     if tandoor_xdl::sqldelight::model(x) != m.features.sql_delight {
         out.push("SQLDelight interface generation differs from Gradle".into());
     }
+    paparazzi(x, m, p, jars.lock, out);
     let mut different = BTreeSet::new();
     if x["kind"].is_string() {
         for line in tandoor_xdl::compare::settings(x, p, m) {
@@ -1354,9 +1419,9 @@ mod tests {
     }
 
     #[test]
-    fn paparazzi_stays_blocking_with_or_without_a_resource_task() {
+    fn unverified_paparazzi_stays_blocking_with_or_without_a_resource_task() {
         let observed = gaps(r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"],"paparazziResources":"preparePaparazziDebugResources"}"#);
-        assert_eq!(observed, [":app: testDebugUnitTest requires preparePaparazziDebugResources. Tandoor cannot prepare Paparazzi resources, even with screenshot classes excluded"]);
+        assert_eq!(observed, [":app: testDebugUnitTest requires preparePaparazziDebugResources, and Tandoor cannot reproduce this use of Paparazzi, even with screenshot classes excluded: only Android libraries are supported"]);
         for missing in [
             r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"]}"#,
             r#"{"plugins":["app.cash.paparazzi.gradle.PaparazziPlugin"],"paparazziResources":"preparePaparazziReleaseResources"}"#,
@@ -2087,6 +2152,32 @@ mod tests {
         w("local.properties", "selection=PRIVATE");
         let errors = check(&model(vec![], false));
         assert!(errors.contains("generatedAssets differ") && !errors.contains("PRIVATE"), "{errors}");
+
+        // An imperative generator is matched only by the property it reads, not by the same files.
+        w("app/local.properties", &format!("selection={}", src.display()));
+        w("app/tandoor.xdl", &base_xdl(r#"generatedAssets [copyConfigPatches: { fromProperty "selection" }]"#));
+        let mut follows = model(vec![], true);
+        assert!(check(&follows).contains("generatedAssets differ"));
+        follows["modules"][0]["generatedAssets"][0]["fromProperty"] = "selection".into();
+        assert_eq!(check(&follows), "");
+        for other in [r#"fromProperty "another""#, r#"from ["patches/a.json"]"#] {
+            w("app/tandoor.xdl", &base_xdl(&format!("generatedAssets [copyConfigPatches: {{ {other} }}]\n")));
+            assert!(check(&follows).contains("generatedAssets differ"), "{other}");
+        }
+
+        let module = &mut follows["modules"][0];
+        module["android"]["features"]["buildConfig"] = true.into();
+        module["android"]["constantsInEffect"] = serde_json::json!({"FILES": {"assetNames": "copyConfigPatches"}});
+        module["effective"]["buildConfigFields"] = serde_json::json!({"FILES": ["String", "\"a.json\""]});
+        let field = |value: &str| {
+            w("app/tandoor.xdl", &base_xdl(&format!(r#"
+              generatedAssets [copyConfigPatches: {{ fromProperty "selection" }}]
+              buildConfig [FILES: {value}]
+            "#)));
+            check(&follows)
+        };
+        assert_eq!(field(r#"{ assetNames "copyConfigPatches" }"#), "");
+        assert!(field(r#""a.json""#).contains("BuildConfig"));
 
         crate::files::remove(&d).unwrap();
     }

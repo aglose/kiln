@@ -55,6 +55,61 @@ pub fn asset_sources(p: &Project, m: &Module, rule: &AssetCopy) -> Res<Vec<PathB
         }
         out.push(crate::files::plain(&base.join(text.trim())));
     }
+    if let Some(prop) = &rule.from_property {
+        // As in Gradle, a project property wins even when it is empty.
+        let raw = match p.outside.property(prop) {
+            Some(value) => value.to_string(),
+            None => tandoor_xdl::outside::Outside::module_local_property(&p.root, &m.dir, prop)?.unwrap_or_default(),
+        };
+        if raw.is_empty() { return Ok(out); }
+        // Gradle reads *.properties as Latin-1, so such a path can name another file there.
+        if !raw.is_ascii() {
+            return Err(format!("{}: fromProperty '{prop}' must contain only ASCII paths", m.path));
+        }
+        let ignored = tandoor_android::packaging::is_ignored;
+        if rule.into.split('/').any(|part| ignored(part, true)) {
+            return Err(format!("{}: Android ignores the generated asset destination", m.path));
+        }
+        let root_plain = crate::files::plain(&p.root);
+        let mod_build = crate::files::plain(&base.join("build"));
+        let mut seen = BTreeSet::new();
+        for item in raw.split(',') {
+            // What Java's String.trim removes.
+            let item = item.trim_matches(|c: char| c <= ' ');
+            if item.is_empty() {
+                return Err(format!("{}: empty generated asset path in fromProperty", m.path));
+            }
+            // A script's `new File` resolves a relative path in the Gradle daemon's
+            // working directory, which the build files do not determine.
+            let path = PathBuf::from(item);
+            if !path.is_absolute() || path.components().any(|c| c == std::path::Component::ParentDir) {
+                return Err(format!("{}: generated asset paths in fromProperty must be absolute, without '..'", m.path));
+            }
+            let path = crate::files::plain(&path);
+            if path.starts_with(&mod_build)
+                || path.strip_prefix(&root_plain).ok().is_some_and(|rel| {
+                    rel.components().any(|c| matches!(c.as_os_str().to_str(), Some("build" | ".tandoor")))
+                })
+            {
+                return Err(format!("{}: generated asset fromProperty cannot read build outputs", m.path));
+            }
+            if !path.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err(format!("{}: missing generated asset input or not a regular file", m.path));
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                return Err(format!("{}: invalid generated asset filename in fromProperty", m.path));
+            };
+            if name.is_empty() || name.contains(['/', '\\', ':']) || name.chars().any(char::is_control)
+                || ignored(name, false) || name.ends_with(".gz") {
+                return Err(format!("{}: invalid generated asset filename in fromProperty", m.path));
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                return Err(format!("{}: duplicate generated asset filename in fromProperty", m.path));
+            }
+            out.push(path);
+        }
+        return Ok(out);
+    }
     let Some(list) = &rule.from_list else { return Ok(out) };
     let text = p.outside.text(list)?;
     let names = text.split(',').map(str::trim);
@@ -106,7 +161,7 @@ impl Engine {
     }
 
     /// Resources that plugins of an application generate, as folders. Weaker than none: they come after the app's own.
-    fn generated_res(&self, m: &Module) -> Res<Vec<PathBuf>> {
+    pub fn generated_res(&self, m: &Module) -> Res<Vec<PathBuf>> {
         if m.is_synthetic() || crate::instrument::target(m).is_some() { return Ok(vec![]); }
         let at = self.at(&m.path).join("generated-res"); let dir = self.p.root.join(&m.dir); let mut out = vec![]; let debug = self.debuggable(m); let bytes = |l: generated::ResFiles| -> Vec<(String, Vec<u8>)> { l.into_iter().map(|(n, t)| (n, t.into_bytes())).collect() };
         let mut add = |n: &str, files: &[(String, Vec<u8>)]| -> Res { let d = at.join(n); let want: BTreeSet<PathBuf> = files.iter().map(|f| d.join(&f.0)).collect(); for f in list(&d, &|_| true) { if !want.contains(&f) { remove(&f)?; } } for (f, t) in files { put(&d.join(f), t)?; } out.push(d); Ok(()) };
@@ -118,6 +173,22 @@ impl Engine {
         } else {
             let xml = android(generated::resource_values(&values))?;
             add("resValues", &[("values/gradleResValues.xml".into(), xml.into_bytes())])?;
+        }
+        if let Some(rel) = self.a(m)?.about_libraries_resource.as_deref() {
+            let stem = rel.strip_prefix("raw/").and_then(|s| s.strip_suffix(".json")).unwrap_or(rel);
+            let clash = self.folders(m, "res").into_iter().any(|d| {
+                let raw = d.join("raw");
+                raw.is_dir() && list(&raw, &|_| true).into_iter().any(|f| {
+                    f.file_stem().and_then(|s| s.to_str()) == Some(stem)
+                })
+            });
+            if clash {
+                return Err(format!("{}: duplicate AboutLibraries resource '{rel}'", m.path));
+            }
+            let bytes = crate::aboutlibraries::resource(&self.lock, &self.p.root, &m.path, &self.variant(m).name, rel)?;
+            add("aboutlibraries", &[(rel.to_string(), bytes)])?;
+        } else {
+            remove(&at.join("aboutlibraries"))?;
         }
         if m.kind != ModuleKind::AndroidApplication { return Ok(out); }
         if m.features.google_services {
@@ -598,7 +669,7 @@ impl Engine {
 
     // Android reads Compose resources from assets, not from classes.jar.
     // Use the same layers for a published AAR and an in-project dependency.
-    fn module_assets(&self, m: &Module) -> Res<Vec<PathBuf>> {
+    pub fn module_assets(&self, m: &Module) -> Res<Vec<PathBuf>> {
         let mut dirs = self.folders(m, "assets");
         dirs.extend(self.generated_asset_dir(m)?);
         if m.android.is_some() { dirs.extend(self.compose_resources(m)?); }
@@ -977,8 +1048,10 @@ impl Engine {
         };
 
         let mut res_dirs = self.folders(m, "res");
-        let gen_res = at.join("generated-res/resValues");
-        if gen_res.is_dir() { res_dirs.push(gen_res); }
+        for sub in ["generated-res/resValues", "generated-res/aboutlibraries"] {
+            let gen_res = at.join(sub);
+            if gen_res.is_dir() { res_dirs.push(gen_res); }
+        }
         let mut res = BTreeMap::new();
         for (i, d) in res_dirs.iter().enumerate() {
             res.extend(collect_tree(&[d.clone()], &mut k)?);
@@ -1501,6 +1574,57 @@ mod tests {
             fs::rename(root.join("app/data"), root.join("app/elsewhere")).unwrap();
             std::os::unix::fs::symlink("elsewhere", root.join("app/data")).unwrap();
             assert!(select("a").is_err());
+        }
+        remove(&root).unwrap();
+    }
+
+    #[test]
+    fn assets_named_by_a_property_follow_gradles_precedence_and_refuse_ambiguous_paths() {
+        let root = crate::files::plain(&std::env::temp_dir().join(format!("tandoor-asset-property-{}", unique())));
+        let w = |path: &str, text: &str| write(&root.join(path), text.as_bytes()).unwrap();
+        w("tandoor.xdl", r#"project { name "assets", tools { kotlin "2.3.0" } }"#);
+        w("app/tandoor.xdl", r#"androidLibrary {
+          namespace "a.b"
+          compileSdk 36
+          minSdk 24
+          generatedAssets [selected: { fromProperty "tandoor.test.items" }]
+          buildConfig [FILES: { assetNames "selected" }]
+        }"#);
+        for file in ["data/a", "data/b", "data/.hidden", "data/x.gz", "other/a", "app/build/a", "lib/build/a"] { w(file, file); }
+        let select = |given: Option<&str>| {
+            let given: Vec<_> = given.map(|v| ("tandoor.test.items".to_string(), v.to_string())).into_iter().collect();
+            let p = tandoor_xdl::load(&root, &given).unwrap();
+            let m = p.module(":app").unwrap();
+            let a = m.android.as_ref().unwrap();
+            let v = &m.variants()[0];
+            let field = crate::compile::constant(&p, m, v, &a.build_config.as_ref().unwrap()[0]);
+            assert_eq!(asset_sources(&p, m, a.generated_assets_for(v)["selected"]).is_ok(), field.is_ok());
+            field
+        };
+        let at = |file: &str| root.join(file).to_str().unwrap().to_string();
+        let (a, b) = (at("data/a"), at("data/b"));
+        assert_eq!(select(None).unwrap(), r#""""#);
+        w("app/local.properties", &format!("# items\ntandoor.test.items={b} , {a}\n"));
+        assert_eq!(select(None).unwrap(), r#""b,a""#);
+        assert_eq!(select(Some(&a)).unwrap(), r#""a""#);
+        assert_eq!(select(Some("")).unwrap(), r#""""#);
+        for bad in ["data/a".to_string(), at("data/../data/a"), at("missing"), at("data"), at("data/.hidden"), at("data/x.gz"),
+                    at("app/build/a"), at("lib/build/a"), format!("{a},{}", at("other/a")), format!("{a},,{b}"),
+                    format!("{a},"), " ".into(), at("data/\u{e9}")] {
+            assert!(select(Some(&bad)).is_err(), "{bad}");
+        }
+        for bad in ["tandoor.test.items=/\u{e9}", "# \u{e9}\n", "a=b\rtandoor.test.items=/x"] {
+            w("app/local.properties", bad);
+            assert!(select(None).unwrap_err().contains("plain ASCII"), "{bad:?}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("a", root.join("data/link")).unwrap();
+            assert!(select(Some(&at("data/link"))).is_err());
+            w("real.properties", "");
+            remove(&root.join("app/local.properties")).unwrap();
+            std::os::unix::fs::symlink("../real.properties", root.join("app/local.properties")).unwrap();
+            assert!(select(None).is_err());
         }
         remove(&root).unwrap();
     }

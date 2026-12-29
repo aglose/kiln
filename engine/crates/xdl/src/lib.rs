@@ -8,6 +8,7 @@ pub mod edit;
 pub mod eval;
 pub mod format;
 pub mod outside;
+pub mod paparazzi;
 pub mod project;
 mod relations;
 pub mod schema;

@@ -9,25 +9,16 @@ import re
 import subprocess
 from zipfile import ZipFile
 
-from import_ci import import_variant, refused
+from import_ci import tandoor
 
 
 REVISION = "608f229d28723c9d22af28c4be198c80e0c5e534"
 VARIANT = "fdroidDebug"
 
 
-def diagnostics(messages):
-    expected = [
-        "Tandoor would build something else than Gradle here:",
-        "- :libraries:compound, :tests:uitests: testDebugUnitTest requires preparePaparazziDebugResources. "
-        "Tandoor cannot prepare Paparazzi resources, even with screenshot classes excluded",
-    ]
-    if messages[:-1] != expected or not messages[-1].startswith("Say it in the build files"):
-        raise AssertionError("Unexpected Element X import result\n" + "\n".join(messages[:12])[:2400])
-
-
-def compare(root, messages):
-    diagnostics(messages)
+def compare(root, report):
+    if report.get("variant") != VARIANT or report.get("gaps") != [] or (root / ".tandoor/import-pending").exists():
+        raise AssertionError("Expected a resolved, gap-free Element X import")
     model = json.loads((root / ".tandoor/gradle.json").read_text())
     modules = model["modules"]
     expected = {"androidApplication": 1, "androidLibrary": 264, "jvmLibrary": 5, "none": 92}
@@ -43,6 +34,8 @@ def compare(root, messages):
         module = next(m for m in modules if m["path"] == path)
         assert module["paparazziResources"] == "preparePaparazziDebugResources"
         assert "**/screenshot/**" in module["testRun"]["excludeClasses"]
+        assert module["paparazzi"]["packages"] and module["paparazzi"]["test"]["reportType"] == "legacy"
+        assert "paparazzi" in (root / path[1:].replace(":", "/") / "tandoor.xdl").read_text()
     app = next(m for m in modules if m["path"] == ":app")
     login = next(m for m in modules if m["path"] == ":features:login:impl")
     matrix = next(m for m in modules if m["path"] == ":libraries:matrix:api")
@@ -128,9 +121,7 @@ def compare(root, messages):
         # The unit test runtime order already differs at this revision.
         if field != "testRuntime" and tandoor != gradle:
             raise AssertionError(f"{field} order differs from Gradle")
-    if "last import did not pass" not in refused(root, "build", "--locked", "--offline")[0]:
-        raise AssertionError("The import refusal did not block the build")
-    print("270 modules, 465 ordered runtime entries, 6 reviewed conventions, Paparazzi still required, build blocked")
+    print("270 modules, 465 ordered runtime entries, 6 reviewed conventions, 2 Paparazzi libraries imported")
 
 
 def reference_apks(root):
@@ -243,10 +234,11 @@ def check(root):
     if ((root / ".tandoor").exists() or (root / "tandoor.xdl").exists() or (root / "tandoor.lock").exists()
             or subprocess.check_output(["git", "status", "--porcelain"], cwd=root)):
         raise ValueError("Use a fresh disposable checkout")
-    advice = []
-    compare(root, import_variant(root, VARIANT, advice))
+    report = tandoor(root, VARIANT, "import")
+    compare(root, report)
+    advice = report["advice"]
     assert sorted(note.split()[0] for note in advice) == [
-        "Dependency-Check", "Detekt", "Element", "Firebase", "Gradle", "Kover", "Licensee", "Module", "ktlint-gradle",
+        "Dependency-Check", "Detekt", "Element", "Firebase", "Gradle", "Kover", "Licensee", "Module", "Paparazzi", "ktlint-gradle",
     ], advice
 
 

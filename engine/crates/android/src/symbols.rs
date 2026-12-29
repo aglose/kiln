@@ -357,6 +357,32 @@ impl Table {
         t
     }
 
+    /// All names of these tables with the numbers that Android's build gives them for unit tests without linked resources: per type from 1 on,
+    /// in the order of the names. A styleable has the attributes of all tables, by name. Those of the platform stay 0, so the class asks `android.R`.
+    pub fn numbered<'a>(tables: impl IntoIterator<Item = &'a Table>) -> Table {
+        let mut out = Table::default();
+        let mut children: BTreeMap<&str, std::collections::BTreeSet<String>> = BTreeMap::new();
+        for t in tables {
+            for (k, names) in &t.values {
+                out.values.entry(*k).or_default().extend(names.keys().map(|n| (n.clone(), 0)));
+            }
+            for (n, c) in &t.styleables {
+                children.entry(n).or_default().extend(c.iter().map(|c| java_name(&c.0)));
+            }
+        }
+        for (k, names) in &mut out.values {
+            for (i, v) in names.values_mut().enumerate() {
+                *v = 0x7f << 24 | (*k as u32 + 1) << 16 | (i as u32 + 1);
+            }
+        }
+        let attrs = out.values.get(&Type::Attr);
+        out.styleables = children.into_iter().map(|(n, c)| {
+            let id = |c: &String| if c.starts_with("android_") { 0 } else { attrs.and_then(|a| a.get(c)).copied().unwrap_or(0) };
+            (n.to_string(), c.into_iter().map(|c| { let v = id(&c); (c, v) }).collect())
+        }).collect();
+        out
+    }
+
     pub fn is_empty(&self) -> bool {
         self.values.is_empty() && self.styleables.is_empty()
     }
@@ -389,6 +415,16 @@ mod tests {
     fn values(text: &str) -> Result<FileSymbols> {
         let mut out = FileSymbols::default();
         parse_values(Path::new("values/a.xml"), text, &mut out).map(|_| out)
+    }
+
+    #[test]
+    fn numbers_names_as_unit_tests_see_them() {
+        let one = Table::of_files([&values(r#"<resources><color name="b"/><string name="x"/><declare-styleable name="View"><attr name="size"/><attr name="android:text"/></declare-styleable></resources>"#).unwrap()]);
+        let two = Table::of_files([&values(r#"<resources><color name="a"/><declare-styleable name="View"><attr name="gap"/></declare-styleable></resources>"#).unwrap()]);
+        let t = Table::numbered([&one, &two]);
+        assert_eq!(t.values[&Type::Color], [("a".to_string(), 0x7f060001), ("b".into(), 0x7f060002)].into());
+        assert_eq!(t.values[&Type::String]["x"], 0x7f140001);
+        assert_eq!(t.styleables["View"], [("android_text".to_string(), 0), ("gap".into(), 0x7f040001), ("size".into(), 0x7f040002)]);
     }
 
     #[test]

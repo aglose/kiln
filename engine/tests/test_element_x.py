@@ -10,6 +10,21 @@ from zipfile import ZipFile
 import element_x
 
 
+class ImportChecks(unittest.TestCase):
+    def test_unresolved_or_accepted_gaps_are_not_success(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            pending = root / ".tandoor/import-pending"
+            pending.parent.mkdir()
+            for report in ({"variant": "debug", "gaps": []},
+                           {"variant": element_x.VARIANT, "gaps": ["Paparazzi"]}):
+                with self.assertRaisesRegex(AssertionError, "gap-free"):
+                    element_x.compare(root, report)
+            pending.touch()
+            with self.assertRaisesRegex(AssertionError, "gap-free"):
+                element_x.compare(root, {"variant": element_x.VARIANT, "gaps": []})
+
+
 class ReferenceApks(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()

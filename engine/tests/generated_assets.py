@@ -9,6 +9,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+from splits_locale import find_gradle
+
 # A clean build to compare with must not come from the action cache.
 os.environ.setdefault("TANDOOR_CACHE", "off")
 
@@ -294,10 +296,313 @@ afterEvaluate {
     print("Gradle model.init.gradle declarative Copy inspection check passed")
 
 
+# The shape of DuckDuckGo's copyConfigPatches at the pinned revision, with other names.
+IMPERATIVE = """\
+plugins { id "com.android.PLUGIN" }
+
+def selectedItems() {
+    def chosen = ""
+
+    // The file of this module comes first.
+    def localFile = project.file('local.properties')
+    if (localFile.exists()) {
+        def localValues = new Properties()
+        localFile.withInputStream { localValues.load(it) }
+
+        if (localValues.getProperty('PROPERTY')) {
+            chosen = localValues.getProperty('PROPERTY').toString()
+            println "Items from local.properties: $chosen"
+        }
+    }
+
+    if (project.rootProject.hasProperty('PROPERTY')) {
+        chosen = project.rootProject.property('PROPERTY').toString()
+        println "Items from the command line: $chosen"
+    }
+
+    return chosen
+}
+
+android {
+    namespace "org.example.NAME"
+    compileSdk 36
+    buildFeatures { buildConfig = true }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+    defaultConfig {
+        minSdk 24
+        SETTINGS
+        def chosen = selectedItems()
+        def chosenNames = []
+
+        if (chosen) {
+            chosen.split(',').each { itemPath ->
+                def item = new File(itemPath.trim())
+                if (item.exists()) {
+                    def itemName = item.getName()
+                    if (chosenNames.contains(itemName)) {
+                        throw new GradleException("Duplicate item: '$itemName'.")
+                    }
+                    chosenNames.add(itemName)
+                } else {
+                    println "Item not found: ${item.absolutePath}"
+                }
+            }
+        }
+
+        buildConfigField "String", "ITEMS", "\\"${chosenNames.join(',')}\\""
+    }
+}
+
+tasks.register('copyItems') {
+    def target = layout.buildDirectory.dir("generated/assets/items").get().asFile
+    def chosen = selectedItems()
+
+    doLast {
+        // remove what an earlier selection left
+        if (target.exists()) {
+            target.listFiles().each { file ->
+                if (file.name.endsWith('.json')) {
+                    file.delete()
+                    println "Removed: ${file.absolutePath}"
+                }
+            }
+            if (target.listFiles().length == 0) {
+                target.delete()
+            }
+        }
+
+        if (chosen) {
+            def names = []
+            chosen.split(',').each { itemPath ->
+                def item = new File(itemPath.trim())
+                if (item.exists()) {
+                    def itemName = item.getName()
+                    if (names.contains(itemName)) {
+                        throw new GradleException("Duplicate item: '$itemName'.")
+                    }
+                    names.add(itemName)
+
+                    if (!target.exists()) {
+                        target.mkdirs()
+                    }
+
+                    def output = new File(target, itemName)
+                    output.bytes = item.bytes
+                    println "Copied: ${item.absolutePath} -> ${output.absolutePath}"
+                } else {
+                    println "Warning: not found: ${item.absolutePath}"
+                }
+            }
+        }
+    }
+}
+
+android.sourceSets.main.assets.srcDirs += layout.buildDirectory.dir("generated/assets/items").get().asFile.path
+
+afterEvaluate {
+    tasks.matching { it.name.contains('preBuild') }.configureEach { task ->
+        task.dependsOn copyItems
+    }
+    copyItems.outputs.upToDateWhen { false }
+}
+"""
+
+
+def imperative(name, prop, plugin="library", settings="", edits=()):
+    script = IMPERATIVE
+    for old, new in edits:
+        assert old in script, (name, old)
+        script = script.replace(old, new)
+    for old, new in (("PLUGIN", plugin), ("PROPERTY", prop), ("NAME", name), ("SETTINGS", settings)):
+        script = script.replace(old, new)
+    return script
+
+
+def imperative_project(root, scripts, root_script=""):
+    includes = "".join(f'include ":{name}"\n' for name in scripts)
+    (root / "settings.gradle").write_text(
+        'dependencyResolutionManagement { repositories { google(); mavenCentral() } }\n'
+        f'rootProject.name = "imperative"\n{includes}', encoding="utf-8")
+    (root / "build.gradle").write_text("""\
+buildscript {
+    repositories { google(); mavenCentral() }
+    dependencies {
+        classpath "com.android.tools.build:gradle:9.3.2"
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0"
+    }
+}
+""" + root_script, encoding="utf-8")
+    for name, script in scripts.items():
+        (root / name / "src/main").mkdir(parents=True)
+        (root / name / "src/main/AndroidManifest.xml").write_text("<manifest><application/></manifest>", encoding="utf-8")
+        (root / name / "build.gradle").write_text(script, encoding="utf-8")
+
+
+def check_imperative_model(gradle):
+    """Only the exact, live action is recognized. Every changed one stays a named gap."""
+    action = "                    output.bytes = item.bytes\n"
+    registered = "tasks.register('copyItems') {"
+    late = "\nafterEvaluate {"
+    hidden = "\ntasks.register('copy' + 'Items') {\n    def target = layout.buildDirectory.dir('generated/assets/items').get().asFile\n    def chosen = selectedItems()\n    doLast { new File(target, chosen).text = 'other' }\n}\n"
+    altered = {
+        "extraStatement": [(action, action + "                    new File(target, 'extra.json').text = '{}'\n")],
+        "transformed": [(action, "                    output.text = item.text.trim()\n")],
+        "renamed": [("new File(target, itemName)", "new File(target, itemName.toLowerCase())")],
+        "exceptionCall": [("Duplicate item: '$itemName'.", "Duplicate item: ${itemName.toUpperCase()}")],
+        "otherHelper": [("    return chosen\n", "    return chosen.reverse()\n")],
+        "secondAction": [(late, "\ntasks.named('copyItems') { doLast { println 'more' } }\n" + late)],
+        "firstAction": [(late, "\ntasks.named('copyItems') { doFirst { println 'more' } }\n" + late)],
+        "replacedAction": [(late, "\ntasks.named('copyItems') {\n    def target = layout.buildDirectory.dir('generated/assets/items').get().asFile\n    def chosen = selectedItems()\n    actions.clear()\n    doLast { new File(target, chosen).text = 'other' }\n}\n" + late)],
+        "decoy": [(registered, "if (false) {\n" + registered),
+                  ("\nandroid.sourceSets", "\n}" + hidden + "android.sourceSets")],
+        "aliasedType": [("plugins {", "import java.lang.RuntimeException as GradleException\n\nplugins {")],
+        "ownPrintln": [("def selectedItems()", "void println(Object text) { new java.io.File('other').text = text }\n\ndef selectedItems()")],
+        "onlyIfTask": [(registered, registered + "\n    onlyIf { true }")],
+        "chained": [(late, "\ntasks.register('before') { doLast { } }\ntasks.named('copyItems') { dependsOn 'before' }\n" + late)],
+        "debugOnly": [("android.sourceSets.main", "android.sourceSets.debug")],
+        "scriptValue": [], "projectMember": [], "relativePath": [], "missingFile": [], "buildOutput": [], "emptyEntry": [],
+    }
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        for name in ("b.json", "a.json"):
+            (root / name).write_text(name, encoding="utf-8")
+        (root / "build").mkdir()
+        (root / "build/out.json").write_text("{}", encoding="utf-8")
+        both = f"{root}/b.json, {root}/a.json"
+        values = {name: both for name in altered}
+        values.update(relativePath="b.json", missingFile=f"{root}/b.json,{root}/none.json",
+                      buildOutput=f"{root}/build/out.json", emptyEntry=f"{root}/b.json,,{root}/a.json",
+                      byProperty=both, sortedField=both)
+        scripts = {name: imperative(name, "items." + name, edits=edits) for name, edits in altered.items()}
+        scripts["projectMember"] = imperative("projectMember", "description")
+        scripts["byProperty"] = imperative("byProperty", "items.byProperty")
+        scripts["byLocalFile"] = imperative("byLocalFile", "items.byLocalFile")
+        scripts["nothing"] = imperative("nothing", "items.nothing")
+        scripts["sortedField"] = imperative("sortedField", "items.sortedField",
+                                            edits=[("${chosenNames.join(',')}", "${chosenNames.sort(false).join(',')}")])
+        for unset in ("scriptValue", "projectMember"):
+            del values[unset]
+        imperative_project(root, scripts, f"ext.set('items.scriptValue', '{both}')\n")
+        (root / "byLocalFile/local.properties").write_text(f"items.byLocalFile={root}/a.json,{root}/b.json\n", encoding="utf-8")
+        model = root / "model.json"
+        subprocess.run([str(gradle), "tandoorModel", "-q", *(f"-Pitems.{k}={v}" for k, v in values.items()),
+                        "--no-configuration-cache", "--no-daemon", "-I",
+                        str(Path(__file__).resolve().parents[1] / "import/model.init.gradle")],
+                       cwd=root, check=True, stdout=subprocess.DEVNULL,
+                       env=dict(os.environ, TANDOOR_MODEL=str(model), TANDOOR_VARIANT="debug"))
+        modules = {m["path"][1:]: m for m in json.loads(model.read_text(encoding="utf-8"))["modules"]}
+        for name, files in {"byProperty": ["b.json", "a.json"], "byLocalFile": ["a.json", "b.json"],
+                            "nothing": [], "sortedField": ["b.json", "a.json"]}.items():
+            found, = modules[name]["generatedAssets"]
+            assert found["fromProperty"] == "items." + name, found
+            assert found["from"] == [str(root / f) for f in files], found
+            work = [w for w in modules[name]["extraWork"] if "copyItems" in w]
+            assert work == ([f"unverified property use for :{name}:copyItems"] if name == "sortedField" else []), work
+            field = modules[name]["android"]["constants"]["ITEMS"]
+            assert field.get("assetNames") == (None if name == "sortedField" else "copyItems"), (name, field)
+        for name in altered:
+            work = modules[name]["extraWork"]
+            assert not modules[name].get("generatedAssets"), (name, modules[name]["generatedAssets"])
+            assert f"added actions on :{name}:copyItems" in work, (name, work)
+            assert any(w.startswith(f"task :{name}:copyItems wired to ") for w in work), (name, work)
+            assert not (root / name / "build/generated/assets/items").exists(), name
+    print(f"The importer recognized 4 unmodified imperative generators and refused {len(altered)} altered ones")
+
+
+def check_imperative_build(gradle):
+    """Import an unmodified generator, follow its property, and match Gradle and clean builds."""
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve() / "project"
+        root.mkdir()
+        script = imperative("app", "items", "application", 'applicationId "org.example.app"; targetSdk 36; versionCode 1; versionName "1"')
+        imperative_project(root, {"app": script})
+        inputs = Path(directory).resolve() / "inputs"
+        inputs.mkdir()
+        for name in ("first.json", "second.json"):
+            (inputs / name).write_text(name + "\n", encoding="utf-8")
+        first, second = (str(inputs / name) for name in ("first.json", "second.json"))
+        env = {k: v for k, v in os.environ.items() if not k.startswith("ORG_GRADLE_PROJECT_")}
+        env["PATH"] = str(gradle.parent) + os.pathsep + env["PATH"]
+        local = root / "app/local.properties"
+
+        def select(*paths):
+            local.write_text("items=" + ",".join(paths) + "\n", encoding="utf-8")
+
+        def assets(apk):
+            with ZipFile(apk) as archive:
+                return {n: archive.read(n) for n in archive.namelist() if n.startswith("assets/")}
+
+        select(second, first)
+        assert not (root / "app/build").exists()
+        report = tandoor(root, "import", "--once", env=env)
+        assert report["gaps"] == report["order"] == [], report
+        xdl = (root / "app/tandoor.xdl").read_text(encoding="utf-8")
+        assert 'copyItems: { fromProperty "items" }' in xdl and '{ assetNames "copyItems" }' in xdl, xdl
+        assert str(inputs) not in xdl + (root / "tandoor.lock").read_text(encoding="utf-8")
+        assert not (root / "app/build/generated/assets/items").exists(), "The import ran the generator"
+
+        def compare(case, expected, names, env=env, with_gradle=False):
+            built = tandoor(root, "build", "--once", "--locked", "--offline", env=env)
+            apk = root / built["apk"]
+            assert assets(apk) == expected, case
+            config = root / ".tandoor/debug/app/generated/java/org/example/app/BuildConfig.java"
+            assert f'ITEMS = "{names}"' in config.read_text(encoding="utf-8"), case
+            out = Path(directory) / ("clean-" + case)
+            clean = tandoor(root, "build", "--once", "--locked", "--offline", env=dict(env, TANDOOR_OUT=str(out)))
+            assert (root / clean["apk"]).resolve().is_relative_to(out.resolve())
+            assert (root / clean["apk"]).read_bytes() == apk.read_bytes(), case
+            shutil.rmtree(out)
+            assert not tandoor(root, "build", "--once", "--locked", "--offline", env=env)["steps"], case
+            if with_gradle:
+                subprocess.run([str(gradle), ":app:assembleDebug", "-q", "--no-daemon"], cwd=root, check=True,
+                               env=env, stdout=subprocess.DEVNULL)
+                assert assets(root / "app/build/outputs/apk/debug/app-debug.apk") == expected, case
+                generated, = (root / "app/build/generated/source/buildConfig").rglob("BuildConfig.java")
+                assert f'ITEMS = "{names}"' in generated.read_text(encoding="utf-8"), case
+            return built
+
+        tandoor(root, "build", "--once", env=env)
+        both = {"assets/first.json": b"first.json\n", "assets/second.json": b"second.json\n"}
+        compare("both", both, "second.json,first.json", with_gradle=True)
+        Path(second).write_text("edited\n", encoding="utf-8")
+        edited = compare("edited", both | {"assets/second.json": b"edited\n"}, "second.json,first.json")
+        assert [s["step"] for s in edited["steps"]] == [":app assets", ":app apk"], edited["steps"]
+        select(first)
+        compare("fewer", {"assets/first.json": b"first.json\n"}, "first.json")
+        # A project property wins over the module's file, even an empty one.
+        compare("override", {"assets/second.json": b"edited\n"}, "second.json",
+                env=dict(env, ORG_GRADLE_PROJECT_items=second), with_gradle=True)
+        compare("emptyOverride", {}, "", env=dict(env, ORG_GRADLE_PROJECT_items=""), with_gradle=True)
+        local.unlink()
+        compare("none", {}, "")
+        # What the action would skip or resolve elsewhere is an error here.
+        for value, says in ((str(inputs / "none.json"), "missing generated asset"),
+                            ("inputs/first.json", "must be absolute"),
+                            (first + "," + first, "duplicate generated asset")):
+            select(value)
+            failed = tandoor(root, "build", "--once", "--locked", "--offline", env=env, ok=False)
+            assert says in json.dumps(failed), failed
+        # The same project with a changed action must not import.
+        select(first)
+        build = root / "app/build.gradle"
+        build.write_text(script.replace("output.bytes = item.bytes", "output.bytes = item.bytes.reverse()"), encoding="utf-8")
+        refused = json.dumps(tandoor(root, "check", "--gradle", "--offline", "--once", env=env, ok=False))
+        assert "added actions on :app:copyItems" in refused, refused
+    print("An imperative generator imported unmodified matched Gradle's assets and clean builds through edits")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--gradle", type=Path, help="Optional path to gradle executable for importer check")
+    parser.add_argument("--imperative", action="store_true", help="Only check the import of imperative generators, with Gradle 9.9.4")
     args = parser.parse_args()
+    if args.imperative:
+        gradle = find_gradle(args.gradle)
+        if gradle is None:
+            raise SystemExit("Install Gradle 9.9.4 or put it on PATH")
+        check_imperative_model(gradle)
+        check_imperative_build(gradle)
+        raise SystemExit
     check_engine()
     if args.gradle:
         check_gradle_import(args.gradle)
