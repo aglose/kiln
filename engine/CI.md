@@ -172,6 +172,26 @@ The public Android migration workflow runs synthetic tests of the gate.
 It never checks out HomeSafe. A green workflow alone does not qualify the app
 for migration.
 
+### Local HomeSafe benchmark APKs
+
+Run `python3 -B engine/tests/homesafe_benchmark.py "$HOMESAFE"` with the
+same prerequisites in an environment without signing or Gradle property
+overrides. Two disposable clones at the same commit use HomeSafe’s public
+debug key and the fake login from its startup script. Only the benchmark
+clone gets the local property mappings, after Gradle model extraction.
+Ordinary release login fields must remain empty. The check requires strict
+Android import, an offline model comparison with an unchanged lock, a locked
+native build and Gradle assembly. It checks package and manifest parity,
+shell profiling, signing, R8 class inventories and baseline profiles against
+each APK’s DEX files.
+
+For a local startup comparison, add `--startup-output NEW_DIRECTORY` outside
+the checkout. Pass `gradle.apk` first and `tandoor.apk` second to HomeSafe’s
+headless `scripts/ci/startup-perf.py` with its usual test services running.
+Both APKs use the release package name and a debug certificate. Keep them
+private and off devices with the production app. The harness does not
+measure startup time, verify runtime equivalence or publish either APK.
+
 ### Private Linux runner
 
 Install this workflow in the **private application repository**. Replace

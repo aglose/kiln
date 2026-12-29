@@ -1256,12 +1256,69 @@ fn prefab_publishing(x: &Value, m: &Module, p: &Project, base: &Path, out: &mut 
     }
 }
 
+/// The plugin copies some release inputs into its synthetic build types, but
+/// not all of them. Verify the selected task's inputs instead of assuming that
+/// all release files apply, or that a debug keystore implies a debug build.
+fn profile_variant(m: &Module, v: &Variant, base: &Path, b: &Value, e: &Value, out: &mut Vec<String>) {
+    let a = m.android.as_ref().unwrap();
+    let bt = a.build_types.iter().find(|b| b.name == v.build_type).unwrap();
+    if e["buildType"] != v.build_type || !v.flavors.is_empty() || words(&e["sets"]) != ["main", &v.build_type] {
+        out.push("cannot verify the baseline profile variant source sets".into());
+    }
+    if b["profileable"].as_bool().is_none() || bt.profileable != b["profileable"].as_bool() || e["profileable"] != b["profileable"] {
+        out.push(format!("profileable differs or is unknown for {}", v.name));
+    }
+    if e["testOnly"] != false { out.push(format!("testOnly is enabled or unknown for {}", v.name)); }
+    if !b["debuggable"].is_boolean() || !b["shrink"].is_boolean() || !b["minify"].is_boolean() || e["minify"] != b["minify"] {
+        out.push("cannot verify debug, minification and resource shrinking settings".into());
+    }
+    if !b["fallbacks"].as_array().is_some_and(|values| values.iter().map(Value::as_str).eq(bt.fallbacks.iter().map(|f| Some(f.as_str())))) {
+        out.push(format!("matchingFallbacks differ or are unknown for {}", v.name));
+    }
+    let signing = &e["signing"];
+    if !signing["file"].is_string() || !signing["alias"].is_string()
+        || !signing["schemes"].as_array().is_some_and(|s| s.len() == 4 && s.iter().all(|v| v.is_null() || v.is_boolean())) {
+        out.push(format!("cannot verify signing for {}", v.name));
+    }
+
+    // AGP lists conventional files even when they do not exist. Only files
+    // that participate in this merge can change the manifest.
+    let paths = |field: &str| e[field].as_array()?.iter().map(|v| v.as_str().map(Path::new)).collect::<Option<Vec<_>>>();
+    let src = base.join("src");
+    let overlay = src.join(&v.name).join("AndroidManifest.xml");
+    if !paths("manifestOverlays").is_some_and(|paths| paths.into_iter().filter(|p| p.is_file()).eq(std::iter::once(overlay.as_path()).filter(|p| p.is_file()))) {
+        out.push(format!("manifest overlays differ or are unknown for {}", v.name));
+    }
+    let sets = ["main", v.name.as_str()];
+    let mut expected = vec![];
+    for set in sets {
+        expected.push(src.join(set).join("baselineProfiles"));
+        for (_, dir) in m.sources.iter().filter(|(name, _)| name == set).flat_map(|(_, dirs)| dirs).filter(|(kind, _)| *kind == "baselineProfiles") {
+            expected.push(files::plain(&base.join(dir)));
+        }
+    }
+    for set in sets {
+        let dir = src.join(set).join("generated/baselineProfiles");
+        if holds_files(&dir) { expected.push(dir); }
+    }
+    if !paths("profileDirectories").is_some_and(|paths| paths == expected) {
+        out.push(format!("baseline profile directories differ or are unknown for {}", v.name));
+    }
+}
+
 fn variant_settings(x: &Value, m: &Module, p: &Project, v: &Variant, base: &Path, out: &mut Vec<String>) {
     let (a, e) = (&x["android"], &x["effective"]);
     let k = m.android.as_ref().unwrap();
     let bt = k.build_types.iter().find(|b| b.name == v.build_type).unwrap();
     let find = |kind: &str, name: &str| a[kind].as_array().into_iter().flatten().find(|b| b["name"] == name);
     let b = find("buildTypes", &bt.name).unwrap_or(&Value::Null);
+    if m.kind == ModuleKind::AndroidApplication {
+        if m.features.baseline_profile.is_some() && matches!(bt.name.as_str(), "benchmarkRelease" | "nonMinifiedRelease") {
+            profile_variant(m, v, base, b, e, out);
+        } else if e["profileable"].as_bool().is_some_and(|value| value != bt.profileable.unwrap_or(false)) {
+            out.push(format!("profileable differs for {}", v.name));
+        }
+    }
     let switch = |g: &Option<_>| g.as_ref().map_or(Ok(false), |g| p.outside.switch(g));
     for (n, from, ours) in [("minify", e.get("minify").unwrap_or(&b["minify"]), switch(&bt.minify)),
         ("shrinkResources", &b["shrink"], switch(&bt.shrink_resources)), ("debuggable", &b["debuggable"], Ok(bt.debuggable))] {
@@ -1620,6 +1677,39 @@ mod tests {
         fn merge(a: &mut Value, b: Value) { match (a, b) { (Value::Object(a), Value::Object(b)) => for (k, v) in b { merge(a.entry(k).or_insert(Value::Null), v) }, (a, b) => *a = b } }
         merge(&mut m["modules"][0], serde_json::from_str(&change.replace("ROOT", d.to_str().unwrap())).unwrap()); merge(&mut m, serde_json::from_str(&top.replace("ROOT", d.to_str().unwrap())).unwrap()); let p = tandoor_xdl::load(&d, &[]).unwrap_or_else(|e| panic!("{e:?}")); let r = find(&m, &p, &Lock::default()).0; crate::files::remove(&d).unwrap(); r
     }
+    #[test]
+    fn benchmark_requires_effective_manifest_signing_and_profile_inputs() {
+        let ours = r#"baselineProfile {}
+  buildTypes [benchmarkRelease: { profileable true, minify true, shrinkResources true, signing :debug, fallbacks [:release] }]
+  sources [benchmarkRelease: { baselineProfiles ["src/release/generated/baselineProfiles"] }]"#;
+        let model = serde_json::json!({
+            "variant": "benchmarkRelease",
+            "android": {"standardDebugCredentials": true, "buildTypes": [
+                {"name": "benchmarkRelease", "profileable": true, "debuggable": false, "minify": true, "shrink": true, "fallbacks": ["release"]}
+            ]},
+            "effective": {"buildType": "benchmarkRelease", "sets": ["main", "benchmarkRelease"], "minify": true,
+                "profileable": true, "testOnly": false, "signing": {"alias": "AndroidDebugKey", "schemes": [null,null,null,null]},
+                "manifestOverlays": ["ROOT/app/src/release/AndroidManifest.xml"],
+                "profileDirectories": ["ROOT/app/src/main/baselineProfiles", "ROOT/app/src/benchmarkRelease/baselineProfiles",
+                    "ROOT/app/src/release/generated/baselineProfiles"]}
+        });
+        let check = |m: &Value| gaps_with(&m.to_string(), ours);
+        assert!(check(&model).is_empty(), "{:?}", check(&model));
+        for (key, value, reason) in [
+            ("profileable", Value::Null, "profileable"), ("profileable", Value::Bool(false), "profileable"),
+            ("testOnly", Value::Bool(true), "testOnly"), ("signing", Value::Null, "signing"),
+            ("manifestOverlays", serde_json::json!(["ROOT/sources/K.kt"]), "manifest overlays"),
+            ("profileDirectories", serde_json::json!([]), "profile directories"),
+        ] {
+            let mut bad = model.clone();
+            bad["effective"][key] = value;
+            assert!(check(&bad).iter().any(|line| line.contains(reason)), "{key}: {:?}", check(&bad));
+        }
+        let mut bad = model;
+        bad["android"]["buildTypes"][0]["fallbacks"] = serde_json::json!(["debug", "release"]);
+        assert!(check(&bad).iter().any(|line| line.contains("matchingFallbacks")));
+    }
+
     #[test]
     fn desktop_compose_only_accepts_verified_empty_generator_roots() {
         let root = std::env::temp_dir().join(format!("tandoor-desktop-{}", crate::files::unique()));

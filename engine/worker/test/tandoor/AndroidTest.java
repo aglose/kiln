@@ -20,6 +20,7 @@ public final class AndroidTest {
         test("transform", AndroidTest::transform); test("transform again", AndroidTest::transformAgain); test("transform a jar", AndroidTest::transformJar); test("hilt", AndroidTest::hilt);
         test("dex again", AndroidTest::dexAgain); test("dex below 24", AndroidTest::dexOld); test("globals", AndroidTest::globals); test("l8", AndroidTest::l8);
         test("library manifest", AndroidTest::libraryManifest); test("application manifest", AndroidTest::appManifest);
+        test("profileable manifest", AndroidTest::profileableManifest);
         System.out.println(passed + " checks passed, " + failed + " failed"); System.exit(failed == 0 ? 0 : 1);
     }
 
@@ -153,6 +154,23 @@ public final class AndroidTest {
         check("names are complete, placeholders stay", has(out, "android:name=\"a.lib.Lib\"") && has(out, "${label}") && has(out, "minSdkVersion=\"24\"")); check("for aapt2 without the dollar", !has(aapt, "${label}"));
         ok(step, "tool", merger(), "kind", "library", "main", work.resolve("ml/none.xml"), "namespace", "a.lib", "package", "a.lib", "minSdk", 24, "out", out); check("a library without a manifest", has(out, "package=\"a.lib\""));
         no("is for an application", step, "tool", merger(), "kind", "library", "main", main, "namespace", "a.lib", "out", out, "debug", true);
+    }
+    static void profileableManifest() throws Exception {
+        var step = Tools.step("tandoor.Manifest", "tool");
+        var main = write("profile/main.xml", xml("", "<application/>"));
+        var out = work.resolve("profile/out.xml");
+        Object[] base = {"tool", merger(), "kind", "application", "main", main, "namespace", "a.app",
+                "package", "a.app", "minSdk", 24, "legacyJni", false, "out", out};
+        ok(step, plus(base, "compileSdk", 30));
+        var original = Files.readString(out);
+        check("no profiling by default", !original.contains("<profileable"));
+        for (int sdk : new int[]{29, 30, 36}) {
+            ok(step, plus(base, "compileSdk", sdk, "profileable", true));
+            check("shell profiling on SDK " + sdk, has(out, "<profileable") && has(out, "android:shell=\"true\""));
+            check("enabled since SDK 30", has(out, "android:enabled=\"true\"") == (sdk >= 30));
+        }
+        ok(step, plus(base, "compileSdk", 30, "profileable", false));
+        check("disabling profiling restores the original manifest", Files.readString(out).equals(original));
     }
     static void appManifest() throws Exception {
         var step = Tools.step("tandoor.Manifest", "tool"); var out = work.resolve("ma/out.xml");

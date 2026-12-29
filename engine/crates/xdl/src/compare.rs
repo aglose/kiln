@@ -178,7 +178,7 @@ impl Compare<'_> {
         self.features(t);
         let (g, k) = (&t["android"], &m.android);
         if let (true, Some(a)) = (g.is_object(), k) {
-            self.android(g, a);
+            self.android(g, a, crate::convert::selected_type(t));
             if t["kind"] == "androidLibrary" {
                 self.line("androidResources", Some((g["androidResources"] != false).to_string()), Some(a.android_resources.to_string()), "");
             }
@@ -286,7 +286,7 @@ impl Compare<'_> {
         }
     }
 
-    fn android(&mut self, g: &Json, a: &Android) {
+    fn android(&mut self, g: &Json, a: &Android, selected: Option<&str>) {
         self.line("namespace", shown(&g["namespace"]), Some(a.namespace.clone()), "");
         self.line("compileSdk", shown(&g["compileSdk"]), Some(a.compile_sdk.to_string()), "");
         self.line("compileSdkMinor", g["compileSdkMinor"].as_i64().filter(|n| *n != 0).map(|n| n.to_string()), a.compile_sdk_minor.map(|n| n.to_string()), "");
@@ -330,11 +330,21 @@ impl Compare<'_> {
         });
         let ours = a.build_types.iter().map(|b| row(&b.name, b.debuggable, self.switch(&b.minify), b.application_id_suffix.clone(), covered(&b.name)));
         let (theirs, ours) = (theirs.collect(), ours.collect());
+        let baseline = self.m.features.baseline_profile.is_some();
+        let omitted = |name: &str| baseline && crate::convert::profile_build_type(name) && selected != Some(name)
+            && !a.build_types.iter().any(|b| b.name == name);
         self.sets("build type", theirs, ours, |v, gradle| {
-            if gradle && (v.starts_with("benchmarkRelease") || v.starts_with("nonMinifiedRelease")) { "the baseline profile plugin makes it for itself; the feature baselineProfile stands for it" } else { "" }
+            if gradle && omitted(v.split_whitespace().next().unwrap_or_default()) { "the baseline profile plugin makes it for itself; the feature baselineProfile stands for it" } else { "" }
         });
 
         if let Some(types) = g["buildTypes"].as_array() {
+            for b in types {
+                let Some(name) = b["name"].as_str().filter(|name| !omitted(name)) else { continue };
+                let ours = a.build_types.iter().find(|bt| bt.name == name).and_then(|bt| bt.profileable);
+                if baseline && crate::convert::profile_build_type(name) && selected == Some(name) || b["profileable"] == true || ours.is_some() {
+                    self.line(&format!("profileable {name}"), shown(&b["profileable"]), ours.map(|v| v.to_string()), "");
+                }
+            }
             self.sets("pseudoLocalesEnabled",
                 types.iter().filter(|b| b["pseudoLocalesEnabled"] == true).filter_map(|b| shown(&b["name"])).collect(),
                 a.build_types.iter().filter(|b| b.pseudo_locales_enabled).map(|b| b.name.clone()).collect(), |_, _| "");

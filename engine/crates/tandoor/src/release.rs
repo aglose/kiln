@@ -313,6 +313,38 @@ mod tests {
     }
 
     #[test]
+    fn benchmark_uses_release_profiles_only_when_the_source_set_names_them() {
+        use crate::{files::{unique, write, Store}, lock::Lock};
+        use std::sync::Arc;
+        let root = std::env::temp_dir().join(format!("tandoor-profile-paths-{}", unique()));
+        write(&root.join("tandoor.xdl"), br#"project { name "sample", tools { kotlin "2.5.0" } }"#).unwrap();
+        write(&root.join("app/tandoor.xdl"), br#"androidApplication {
+  namespace "sample.app"
+  applicationId "sample.app"
+  compileSdk 36
+  minSdk 24
+  buildTypes [benchmarkRelease: { profileable true }, nonMinifiedRelease: {}]
+  baselineProfile { automaticGeneration false, dexLayoutOptimization true }
+  sources [benchmarkRelease: { baselineProfiles ["src/release/generated/baselineProfiles"] }]
+}"#).unwrap();
+        let dir = root.join("app/src/release/generated/baselineProfiles");
+        let baseline = dir.join("baseline-prof.txt");
+        let startup = dir.join("startup-prof.txt");
+        write(&baseline, b"Lexample/App;").unwrap();
+        write(&startup, b"Lexample/Startup;").unwrap();
+        let rules = |name: &str| {
+            let p = tandoor_xdl::load(&root, &[]).unwrap();
+            let variant = p.module(":app").unwrap().variants().into_iter().find(|v| v.name == name).unwrap();
+            let e = Engine::open(p, Lock::default(), variant, ":app", Arc::new(Store::open())).unwrap();
+            e.profile_rules(e.module(":app").unwrap()).unwrap()
+        };
+        assert_eq!(rules("nonMinifiedRelease"), (vec![], vec![]));
+        assert_eq!(rules("benchmarkRelease"), rules("release"));
+        assert_eq!(rules("benchmarkRelease"), (vec![baseline], vec![startup]));
+        remove(&root).unwrap();
+    }
+
+    #[test]
     fn compose_mapping_detects_reachable_libraries_and_reports_missing_tool() {
         use crate::{files::Store, lock::{key, Lock}};
         use tandoor_xdl::{outside::Given, project::{Android, BuildType, Compose, Features, ModuleKind, Project, Variant}};

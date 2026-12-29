@@ -761,6 +761,16 @@ def effective = { p, a, app, testMod, feature, hasAndroidTest, v, holders, resou
     ndkBuild: attempt { a.externalNativeBuild.ndkBuild.path } ? [ndk: a.ndkVersion] + ["arguments", "cFlags", "cppFlags", "targets", "abiFilters"].collectEntries { n -> [n, all { x -> x.externalNativeBuild.ndkBuild."$n" }.flatten().unique()] } : null, splits: [attempt { a.splits.abi.enable } ? "abi" : null, attempt { a.splits.density.enable } ? "density" : null].findAll(),
     parts: app ? [attempt { a.bundle.texture.enableSplit } ? "textures" : null, attempt { a.bundle.deviceTier.enableSplit } ? "device tiers" : null, attempt { a.bundle.countrySet.enableSplit } ? "countries" : null].findAll() : [],
     noCompress: ((attempt { a.androidResources.noCompress } ?: []) + none(task("process${cap(v)}Resources", "noCompress"))).unique(), locales: ((attempt { a.androidResources.localeFilters } ?: []) + all { it.resourceConfigurations }.flatten() + none(task("process${cap(v)}Resources", "localeFilters"))).unique(), localeConfig: attempt { a.androidResources.generateLocaleConfig } ?: false, pseudoLocales: attempt { type.pseudoLocalesEnabled } == true]
+  if (app) {
+    result.buildType = type.name
+    result.profileable = task(man, "profileable")
+    if (type.name in ["benchmarkRelease", "nonMinifiedRelease"]) {
+      result.testOnly = task(man, "testOnly")
+      result.manifestOverlays = attempt { task(man, "manifestOverlayFilePaths")?.collect { it.path } }
+      def merge = "merge${cap(v)}ArtProfile"
+      result.profileDirectories = attempt { task(merge, "profileSourceDirectories")?.collect { it.asFile.path } }
+    }
+  }
   // Settings that only exist as text, such as what else users of a Prefab package link.
   def options = [:]; ([attempt { a.externalNativeBuild.experimentalProperties }] + all { it.externalNativeBuild.experimentalProperties }).findAll().each { options.putAll(it) }
   if (options) result.nativeOptions = options.collectEntries { k, x -> [k.toString(), x instanceof Iterable ? x.collect { it.toString() } : x.toString()] }
@@ -1826,10 +1836,14 @@ def describe = { p ->
       targetNames[logical] = name
       def c = t.compilations.findByName(legacy && logical == "android" ? m.variant : "main")
       if (!c) { gaps << "KMP compilation $name".toString(); return }
-      def cfg = [compile: classpath(p, c.compileDependencyConfigurationName)]
+      // The standalone KMP Android plugin has no project-level android
+      // extension. Its default artifact view can omit local projects whose
+      // AARs have not been built. Rank its class JARs, as the compiler does.
+      def kind = androidKmp && logical == "android" ? "jar" : "android-classes-jar"
+      def cfg = [compile: classpath(p, c.compileDependencyConfigurationName, kind)]
       if (logical == "jvm" && name != "jvm") cfg.targetName = name
       if (logical in ["jvm", "android"]) {
-        cfg.runtime = classpath(p, c.runtimeDependencyConfigurationName)
+        cfg.runtime = classpath(p, c.runtimeDependencyConfigurationName, kind)
         def ct = attempt { c.compileTaskProvider.get() }
         if (ct != null && firstKotlinCompile == null) firstKotlinCompile = ct
         def jvm = attempt { ct.compilerOptions.jvmTarget.orNull.target }
@@ -2089,7 +2103,7 @@ def describe = { p ->
         resourceValues: resourcesOf(attempt { f.resValues }), abiFilters: attempt { f.ndk.abiFilters.toList() },
         applicationId: attempt { f.applicationId }, targetSdk: attempt { f.targetSdk }, versionCode: attempt { f.versionCode },
         versionName: attempt { f.versionName }, signing: attempt { f.signingConfig?.name }, minSdk: attempt { f.minSdk }, idSuffix: attempt { f.applicationIdSuffix }, nameSuffix: attempt { f.versionNameSuffix }, placeholders: holders(attempt { f.manifestPlaceholders }), keep: attempt { f.proguardFiles*.path }, consumerKeep: attempt { f.consumerProguardFiles*.path }, constants: constants(attempt { f.buildConfigFields })] },
-      buildTypes: a.buildTypes.collect { b -> [name: b.name, pseudoLocalesEnabled: attempt { b.pseudoLocalesEnabled } == true, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resourceValues: resourcesOf(attempt { b.resValues }), placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
+      buildTypes: a.buildTypes.collect { b -> [name: b.name, profileable: app ? attempt { b.profileable } : null, pseudoLocalesEnabled: attempt { b.pseudoLocalesEnabled } == true, debuggable: attempt { b.debuggable }, minify: attempt { b.minifyEnabled }, idSuffix: attempt { b.applicationIdSuffix }, nameSuffix: attempt { b.versionNameSuffix }, coverage: attempt { b.enableAndroidTestCoverage || b.enableUnitTestCoverage }, buildConfigFields: attempt { b.buildConfigFields.collectEntries { k, f -> [k, [f.type, f.value]] } }, resourceValues: resourcesOf(attempt { b.resValues }), placeholders: holders(attempt { b.manifestPlaceholders }), constants: constants(attempt { b.buildConfigFields }), shrink: attempt { b.shrinkResources }, signing: attempt { b.signingConfig?.name },
         abiFilters: attempt { b.ndk.abiFilters.toList() },
         debugSymbolLevel: attempt { b.ndk.debugSymbolLevel?.toString()?.toUpperCase(Locale.ROOT) },
         unsigned: attempt { (app || testMod) && b.signingConfig == null && a.defaultConfig.signingConfig == null },
