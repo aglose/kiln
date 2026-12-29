@@ -1,11 +1,35 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from homesafe_lint import check_lint, findings
+from homesafe_lint import check_lint, findings, lint_modules
+
+
+def model():
+    app = dict(path=":androidApp", kind="androidApplication", variant="debug",
+               android={"lint": {"dependencies": True}},
+               compile=[{"module": ":lib"}],
+               runtime=[{"module": ":lib"}, {"lib": "example:lib:1"}, {"module": ":lib:clean"}])
+    return dict(variant="debug", modules=[app, {"path": ":lib"}, {"path": ":lib:clean"}, {"path": ":unused"}])
 
 
 class LintParity(unittest.TestCase):
+    def test_use_only_the_resolved_debug_runtime_projects(self):
+        self.assertEqual(lint_modules(model()), {":androidApp", ":lib", ":lib:clean"})
+        for invalid in ({"module": ":lib"}, {"module": ":unknown"}, {"unresolved": "dependency"},
+                        {"module": ":lib", "lib": "example:lib:1"}, {}):
+            data = model()
+            data["modules"][0]["runtime"].append(invalid)
+            with self.assertRaises(ValueError):
+                lint_modules(data)
+        for invalid in ({"variant": "release"}, {"runtime": None}, {"runtime": []},
+                        {"android": {"lint": {"dependencies": False}}}):
+            data = model()
+            data["modules"][0].update(invalid)
+            with self.assertRaises(ValueError):
+                lint_modules(data)
+
     def test_isolated_baseline_totals_match_combined_report(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -20,7 +44,7 @@ class LintParity(unittest.TestCase):
 
     def test_baseline_and_dependency_findings_are_part_of_parity(self):
         with TemporaryDirectory() as tmp:
-            ref, app = Path(tmp) / "ref", Path(tmp) / "app"
+            ref, app = Path(tmp).resolve() / "ref", Path(tmp).resolve() / "app"
             gradle = ref / "androidApp/build/reports/lint-results-debug.xml"
             tandoor = app / ".tandoor/debug/androidApp/lint/results.xml"
             for root, report in ((ref, gradle), (app, tandoor)):
@@ -32,11 +56,37 @@ class LintParity(unittest.TestCase):
                   <issue id="Rule" severity="Warning" message="Check {root}/lib/src/File.kt"><location file="{root}/lib/src/File.kt" line="5" column="2"/></issue>
                 </issues>""")
 
-            def check():
-                check_lint(ref, app, {}, lambda *a: None,
-                           lambda *a: {"reports": [{"ok": True, "files": [str(tandoor)]}]}, RuntimeError)
+            model_file = app / ".tandoor/gradle.json"
+            model_file.write_text(json.dumps(model()))
+            rows = [dict(module=":androidApp", ok=True, files=[str(tandoor)])]
+            for name in (":lib", ":lib:clean"):
+                path = app / ".tandoor/debug" / name[1:].replace(":", "/") / "lint/results.xml"
+                path.parent.mkdir(parents=True)
+                path.write_text("<issues/>")
+                rows.append(dict(module=name, ok=True, files=[str(path.relative_to(app))]))
+
+            def check(**changes):
+                result = dict(ok=True, vital=False, reports=rows)
+                result.update(changes)
+                check_lint(ref, app, {}, lambda *a: None, lambda *a: result, RuntimeError)
 
             check()
+            for bad in (dict(ok=1), dict(vital=True), dict(vital=None),
+                        dict(reports=rows[:2]), dict(reports=rows + [rows[1]]),
+                        dict(reports=rows[:2] + [dict(rows[2], module=":unused")]),
+                        dict(reports=rows[:2] + [dict(rows[2], ok=False)]),
+                        dict(reports=[rows[0], dict(rows[1], files=rows[2]["files"]),
+                                      dict(rows[2], files=rows[1]["files"])])):
+                with self.assertRaisesRegex(RuntimeError, "invalid or failing XML evidence"):
+                    check(**bad)
+            model_file.write_text('{"private": "value"}')
+            with self.assertRaisesRegex(RuntimeError, "^lint: incomplete Gradle model$"):
+                check()
+            model_file.write_text(json.dumps(model()))
+            alias = app / "alias.xml"
+            alias.symlink_to(tandoor)
+            with self.assertRaisesRegex(RuntimeError, "invalid or failing XML evidence"):
+                check(reports=[dict(rows[0], files=[str(alias)]), *rows[1:]])
             xml = tandoor.read_text()
             tandoor.write_text(xml.replace("2 warnings", "1 warning").replace("Check ", "Private "))
             with self.assertRaisesRegex(RuntimeError, r"only_gradle=2 \(active=1 baseline_errors=0 baseline_warnings=1 baseline_hints=0\)") as failure:
