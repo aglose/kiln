@@ -1,0 +1,101 @@
+import json
+from pathlib import Path
+import re
+import sys
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clean_race as race
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def sample(tool, seconds, pair=1, place=1, **more):
+    return dict(tool=tool, seconds=seconds, pair=pair, place=place, used_mib=100, cpu_seconds=5, **more)
+
+
+def metrics(**more):
+    return dict(app="kotlinconf", case="debug", kind="offline", runner=0, engine="e", cpu="c", differences=[], **more)
+
+
+class CleanRace(unittest.TestCase):
+    def test_never_builds_off_a_hosted_runner(self):
+        with patch.dict("os.environ", {}, clear=True):
+            for command in ("prepare", "offline", "tune", "seed", "begin", "finish"):
+                with self.assertRaises(race.Failed):
+                    race.main([command])
+
+    def test_order_alternates_and_the_runners_start_differently(self):
+        g, t = race.TOOLS
+        self.assertEqual([tool for _, tool in race.schedule(3, 0)], [g, t, t, g, g, t])
+        self.assertEqual([tool for _, tool in race.schedule(3, 1)], [t, g, g, t, t, g])
+        self.assertEqual([pair for pair, _ in race.schedule(3, 1)], [1, 1, 2, 2, 3, 3])
+
+    def test_plan_lists_every_case_once_for_each_runner_and_says_no_to_others(self):
+        env = dict(APPS="all", CASES="all", KIND="both", RUNNERS="2")
+        with patch.dict("os.environ", env):
+            jobs = race.plan()
+            self.assertEqual(len(jobs), 9 * 2 * 2)
+            self.assertNotIn(("kotlinconf", "stability"), {(j["app"], j["case"]) for j in jobs})
+        with patch.dict("os.environ", dict(env, APPS="kotlinconf", CASES="stability")), self.assertRaises(race.Failed):
+            race.plan()
+
+    def test_both_tools_are_locked_to_clean_inputs(self):
+        for app, cases in race.CASES.items():
+            for case in cases:
+                with patch.dict("os.environ", dict(APP=app, CASE=case, RUNNER_TEMP="/t")):
+                    gradle, tandoor = (race.command(tool, True) for tool in race.TOOLS)
+                    self.assertTrue({"--no-build-cache", "--max-workers=4", "--offline"} <= set(gradle))
+                    self.assertTrue({"--once", "--locked", "--offline"} <= set(tandoor))
+                    self.assertNotIn("--offline", race.command("gradle", False) + race.command("tandoor", False))
+
+    def test_tandoor_does_not_see_the_downloads_of_gradle(self):
+        with patch.dict("os.environ", dict(APP="homesafe", CASE="debug", JAVA_HOME="/j", ANDROID_HOME="/a", GRADLE_USER_HOME="/g", SECRET="x")):
+            gradle, tandoor = (race.environment(tool) for tool in race.TOOLS)
+        self.assertEqual((gradle["GRADLE_USER_HOME"], tandoor["GRADLE_USER_HOME"], tandoor["TANDOOR_CACHE"]), ("/g", str(race.NOTHING), "off"))
+        self.assertNotIn("SECRET", gradle.keys() | tandoor.keys())
+
+    def test_longest_chain_uses_edges_and_adds_graphs(self):
+        rows = [[0, 0, 0, 2, [], ":a kotlin"], [0, 1, 0, 5, [], ":b dex"], [0, 2, 2, 6, [0], ":c shrink"], [9, 0, 9, 1, [], ":c apk"]]
+        found = race.analyse(rows, 12)
+        self.assertEqual(found["path"], [[":a kotlin", 2], [":c shrink", 6], [":c apk", 1]])
+        self.assertEqual((found["graph_seconds"], found["path_seconds"], found["outside_seconds"]), (10, 9, 2))
+        self.assertEqual(found["on_path"], {"R8": 6, "Kotlin": 2, "Tandoor": 1})
+
+    def test_gradle_profile_skips_totals(self):
+        tasks = race.Tasks()
+        tasks.feed("<tr><td>:app</td><td>9s</td><td>(total)</td></tr><tr><td>:app:minifyReleaseWithR8</td><td>1m2.5s</td><td></td></tr>")
+        self.assertEqual(tasks.rows, [[":app:minifyReleaseWithR8", 62.5]])
+        self.assertEqual(tasks.sums(), {"R8": 62.5})
+
+    def test_changes_are_of_pairs_and_no_pair_is_left_out(self):
+        rows = [sample("gradle", 100), sample("tandoor", 50, place=2), sample("tandoor", 220, pair=2, place=3), sample("gradle", 200, pair=2, place=4)]
+        text = "\n".join(race.summary([metrics(samples=rows)]) + race.details([metrics(samples=rows)]))
+        self.assertIn("|kotlinconf|debug|2|150.0 (100–200)|135.0 (50–220)|-20.0%|-50.0 to +10.0%|100|100|", text)
+        self.assertIn("|0|1|gradle|100.0|50.0|-50.0%|", text)
+        self.assertIn("|0|2|tandoor|200.0|220.0|+10.0%|", text)
+
+    def test_fresh_jobs_keep_the_two_caches_apart(self):
+        parts = dict(restore=1.0, build=2.0)
+        rows = [sample(tool, s, cache=cache, parts=parts) for cache, s in (("none", 10), ("usual", 5)) for tool in race.TOOLS]
+        self.assertEqual({k[2] for k in race.group([dict(metrics(samples=rows), kind="job")])}, {"none", "usual"})
+
+    def test_deletes_only_caches_of_its_own_run(self):
+        rows = [("1", "clean-race-homesafe-77", "2026-02", "1"), ("2", "clean-race-homesafe-76", "2026-02", "1"), ("3", "gradle-deps", "2026-02", "1"),
+                ("4", "gradle-deps", "2026-01", "1"), ("5", "tandoor-store", "2026-02", "1")]
+        with patch("sys.stderr"):
+            self.assertEqual(race.own_caches(rows, "2026-02", "77", True), ["1"])
+            self.assertEqual(race.own_caches(rows, "2026-02", "77", False), ["1", "3"])
+
+    def test_workflow_runs_two_pairs_of_each_cache_and_has_no_secrets(self):
+        text = (ROOT / ".github/workflows/engine-clean-race.yml").read_text()
+        arms = re.findall(r'tool: "\$\{\{ matrix\.(\w+) \}\}", pair: (\d), cache: (\w+)', text)
+        self.assertEqual(arms, [(tool, str(pair), cache) for pair, tools in ((1, ("first", "second")), (2, ("second", "first")))
+                                for cache in race.CACHES for tool in tools])
+        self.assertNotIn("secrets.", text)
+        self.assertEqual(race.PAIRS["job"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
