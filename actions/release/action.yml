@@ -1,0 +1,66 @@
+name: Release bundle
+description: >-
+  The parts of a release that need no upload key. build makes an unsigned bundle from nothing, beside the tests. receive brings it to
+  the signing job and checks its digest. check compares the signed bundle with it. Signing itself is a step of your own workflow:
+  example.yml in this folder is the whole of it, and engine/CI.md explains why.
+inputs:
+  mode: { description: "build, receive or check", required: true }
+  project: { description: "build: folder of the project", required: false, default: "." }
+  module: { description: "build: the application, such as :app", required: false, default: "" }
+  variant: { description: "build: as for `tandoor build --variant`", required: false, default: "release" }
+  tandoor: { description: "build: the tandoor program", required: false, default: "tandoor" }
+  artifact-id: { description: "receive: that output of the build job", required: false, default: "" }
+  sha256: { description: "receive: that output of the build job", required: false, default: "" }
+  mapping-sha256: { description: "receive: that output of the build job", required: false, default: "" }
+  bundle: { description: "check: the unsigned bundle", required: false, default: "" }
+  signed: { description: "check: the signed bundle", required: false, default: "" }
+  certificate-sha256: { description: "check: SHA-256 of the upload certificate, as Play Console shows it. It is not a secret", required: false, default: "" }
+outputs:
+  artifact-id: { description: "build: where the bundle is until tomorrow", value: "${{ steps.upload.outputs.artifact-id }}" }
+  sha256: { description: "build: of the unsigned bundle", value: "${{ steps.build.outputs.sha256 }}" }
+  mapping-sha256: { description: "build: of R8's mapping. Empty if the variant has none", value: "${{ steps.build.outputs.mapping-sha256 }}" }
+  bundle: { description: "build and receive: path of the unsigned bundle", value: "${{ steps.receive.outputs.bundle || steps.build.outputs.bundle }}" }
+  mapping: { description: "build and receive: path of R8's mapping, or empty", value: "${{ steps.receive.outputs.mapping || steps.build.outputs.mapping }}" }
+runs:
+  using: composite
+  steps:
+    - id: build
+      if: inputs.mode != 'receive'
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        PROJECT: ${{ inputs.project }}
+        MODULE: ${{ inputs.module }}
+        VARIANT: ${{ inputs.variant }}
+        TANDOOR: ${{ inputs.tandoor }}
+        BUNDLE: ${{ inputs.bundle }}
+        SIGNED: ${{ inputs.signed }}
+        CERTIFICATE: ${{ inputs.certificate-sha256 }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/release.py" "$MODE"
+    - id: upload
+      if: inputs.mode == 'build'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: tandoor-unsigned-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.build.outputs.name }}
+        path: ${{ steps.build.outputs.folder }}
+        if-no-files-found: error
+        retention-days: 1
+
+    - if: inputs.mode == 'receive'
+      shell: bash
+      env:
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/release.py" expect
+    - if: inputs.mode == 'receive'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        merge-multiple: true
+        path: ${{ runner.temp }}/tandoor-release
+    - id: receive
+      if: inputs.mode == 'receive'
+      shell: bash
+      env:
+        SHA256: ${{ inputs.sha256 }}
+        MAPPING_SHA256: ${{ inputs.mapping-sha256 }}
+      run: python3 -I -B "$GITHUB_ACTION_PATH/release.py" receive

@@ -1,0 +1,58 @@
+# Copy this to .github/workflows/tandoor-outputs.yml of your project and replace what is in CAPITALS. It is the only workflow that
+# fills the cache. By itself it changes no other job: run it for a while before any check gets `mode: restore` (engine/CI.md).
+name: Tandoor outputs
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  # Every night also builds from the saved outputs, unchanged and with the edit, and compares the APKs.
+  schedule:
+    - cron: '23 4 * * *'
+  # On a branch it checks and measures the same, and saves nothing.
+  workflow_dispatch:
+
+permissions: { contents: read }
+
+# A run on the default branch finishes. Of the merges that wait meanwhile, GitHub keeps the newest.
+concurrency: { group: "tandoor-outputs-${{ github.ref }}", cancel-in-progress: false }
+
+jobs:
+  outputs:
+    name: Clean build and saved outputs (${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { family: debug, variant: debug, also: 'prepare-axiom --variant debug --locked --output ../host-tests.tsv' }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: aglose/tandoor/actions/engine@TANDOOR_COMMIT
+        with: { pin-file: tandoor.pin, sdk-packages: "platforms;android-36\nbuild-tools;36.0.0" }
+      - uses: aglose/tandoor/actions/outputs@TANDOOR_COMMIT
+        with:
+          mode: save
+          family: ${{ matrix.family }}
+          module: ':APP'
+          variant: ${{ matrix.variant }}
+          also: ${{ matrix.also }}
+          edit: PATH/TO/A/FILE/IN/A/LOW/MODULE.kt
+
+  # Keeps the two newest entries of each family. After anything but success nobody trusts any of them, so all go: pull requests
+  # then compile everything until this workflow passes again. A job of its own, because the one that runs code of the project must
+  # not have this permission.
+  tidy:
+    name: Delete old or doubtful outputs
+    needs: outputs
+    if: always() && needs.outputs.result != 'skipped' && github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: { actions: write }
+    steps:
+      - uses: aglose/tandoor/actions/outputs@TANDOOR_COMMIT
+        with: { mode: delete, keep: "${{ needs.outputs.result == 'success' && '2' || '0' }}" }
