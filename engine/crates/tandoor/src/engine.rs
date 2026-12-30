@@ -85,7 +85,8 @@ pub struct Engine {
     pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Tracked>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Tandoor that make what is in the store.
     maker: String, /// The application being built.
-    pub app: String, pub actions: crate::cache::Actions, worker: OnceLock<Worker>, aapt: OnceLock<Aapt2>,
+    pub app: String, pub actions: crate::cache::Actions, worker: OnceLock<Worker>, /// The JVM's maximum heap. It stays as it is for as long as the JVM may live.
+    heap: OnceLock<String>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     shapes: Mutex<ShapeCache>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
@@ -136,7 +137,7 @@ impl Engine {
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("TANDOOR_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, app: app.into(), actions, worker: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, app: app.into(), actions, worker: OnceLock::new(), heap: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -291,12 +292,17 @@ impl Engine {
             remove(&from)
         })
     }
-    fn start_worker(&self) -> Res<&Worker> {
-        let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
-        let heap = std::env::var("TANDOOR_HEAP").unwrap_or_else(|_| {
+    fn heap(&self) -> &str {
+        self.heap.get_or_init(|| std::env::var("TANDOOR_HEAP").unwrap_or_else(|_| {
             let modules = self.p.modules.iter().filter(|m| !m.is_synthetic()).count();
             default_heap(modules, machine_memory()).into()
-        }); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
+        }))
+    }
+    /// Megabytes that the steps of a build may need together. Most of them work in the one JVM, so a larger heap has room for more of them.
+    pub fn step_memory(&self) -> u32 { step_memory(self.heap(), &std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default()) }
+    fn start_worker(&self) -> Res<&Worker> {
+        let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
+        let heap = self.heap(); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
         if !self.lock.list("tool kapt").is_empty() {
             for part in ["api", "code", "comp", "file", "jvm", "main", "model", "parser", "processing", "tree", "util"] {
@@ -593,6 +599,19 @@ fn shared_descriptions_reuse_only_exact_bytes_and_share_the_app_budget() {
     shared.insert(Kmp, digest, "original".into());
     cache.publish(Kmp, shared);
     assert!(cache.kmp.lines.is_empty());
+}
+
+/// What the steps say they need was measured with a heap of 3 GB and 2600 MB for all of them. A larger heap gives them the same share, a smaller one
+/// no less than before. `options` go to Java after the heap, and the last `-Xmx` counts.
+fn step_memory(heap: &str, options: &str) -> u32 {
+    let heap = options.split_whitespace().filter_map(|o| o.strip_prefix("-Xmx")).next_back().unwrap_or(heap);
+    (u64::from(crate::test::megabytes(Some(heap))) * 2600 / 3072).max(2600) as u32
+}
+
+#[test]
+fn steps_get_the_same_share_of_a_larger_heap() {
+    for (heap, options, memory) in [("3g", "", 2600), ("2g", "", 2600), ("nonsense", "", 2600), ("4g", "", 3466), ("6g", "", 5200), ("6144m", "", 5200), ("9g", "", 7800),
+        ("6g", "-Xmx9g -Dx=1 -Xmx3g", 2600), ("3g", "-Xmx6g", 5200)] { assert_eq!(step_memory(heap, options), memory, "{heap} {options}"); }
 }
 
 #[test]

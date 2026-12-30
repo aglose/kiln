@@ -162,7 +162,7 @@ impl Engine {
         self.compile_steps(&mut p, &all, &BTreeSet::new())?;
         // No class file depends on native code or on assets, and the first may take minutes.
         let extra = |i: usize| p.steps[i].name.ends_with(" native") || p.steps[i].name.ends_with(" assets");
-        let limits = Limits { at_once: self.threads, memory: 2600 };
+        let limits = Limits { at_once: self.threads, memory: self.step_memory() };
         let r = sched::run(&p.steps, &limits, true, |i| if extra(i) { Ok(()) } else { (p.run[i])() });
         let moved = self.drop_moved();
         if !moved.is_empty() {
@@ -206,7 +206,7 @@ impl Engine {
             let kind = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
             p.add(self, n(a, kind), wait, 0.2, 50, move || self.pack_library(m));
         }
-        let limits = Limits { at_once: self.threads, memory: 2600 };
+        let limits = Limits { at_once: self.threads, memory: self.step_memory() };
         let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
         let moved = self.drop_moved();
         if !moved.is_empty() {
@@ -276,8 +276,8 @@ impl Engine {
             }
             if small {
                 p.add(self, n(a, "java files"), code.clone(), 0.5, 100, move || self.java_files(app)); p.add(self, n(a, "profile rules"), code.clone(), 2.0, 300, move || self.whole_profile(app));
-                // R8 needs most of the memory that there is.
-                p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]).chain(features.iter().map(|f| n(&f.path, "java files"))), 40.0, 2600, move || self.shrink(app));
+                // R8 needs most of the memory that there is, so it asks for all of it and runs alone.
+                p.add(self, n(a, "shrink"), code.into_iter().chain([n(a, "java files"), n(a, "profile rules")]).chain(features.iter().map(|f| n(&f.path, "java files"))), 40.0, self.step_memory(), move || self.shrink(app));
             } else { p.add(self, n(a, "one dex"), code, 3.0, 800, move || self.one_dex(app)); }
             p.add(self, n(a, "library dex"), done.clone(), 3.0, 600, move || self.used_desugaring(app)); if !bundle { p.add(self, n(a, "small resources"), done.into_iter().chain([n(a, "link")]), 1.0, 50, move || self.small_resources(app)); }
             if small && self.compose_mapping_enabled(app) {
@@ -296,7 +296,7 @@ impl Engine {
             }
         }
 
-        let limits = Limits { at_once: self.threads, memory: 2600 }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
+        let limits = Limits { at_once: self.threads, memory: self.step_memory() }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
         let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step)?.clone(), step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
         Ok(Built { file: self.product(app, bundle), modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })

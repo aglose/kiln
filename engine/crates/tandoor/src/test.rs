@@ -460,7 +460,7 @@ fn check_filter_framework(platform: bool, testing: &tandoor_xdl::project::Testin
 }
 
 /// Megabytes of a heap written as Java takes it, such as `2g`. Java's own unit is a byte.
-fn megabytes(heap: Option<&str>) -> u32 {
+pub fn megabytes(heap: Option<&str>) -> u32 {
     let h = heap.unwrap_or("512m").trim().to_lowercase(); let (n, unit) = h.split_at(h.find(|c: char| !c.is_ascii_digit()).unwrap_or(h.len())); let n: u64 = n.parse().unwrap_or(512 << 20);
     (match unit { "g" => n << 10, "m" => n, "k" => n >> 10, _ => n >> 20 }).min(1 << 20) as u32
 }
