@@ -302,6 +302,7 @@ impl Engine {
 
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
         let (p, _) = self.apk_plan(app, bundle)?;
+        self.plan_compiler(&p);
         let app = self.module(app)?;
         let limits = Limits { at_once: self.threads, memory: self.step_memory() }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();

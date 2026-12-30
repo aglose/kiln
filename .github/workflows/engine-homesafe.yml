@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, optimized-edits, lint, lint-reads, restore, tune, r8, device, defaults, unsigned, all]
+        options: [clean-optimized, debug, optimized, optimized-edits, lint, lint-reads, restore, tune, r8, device, defaults, unsigned, all]
         default: debug
 permissions: { contents: read }
 
@@ -36,7 +36,7 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && !contains(fromJSON('["tune","r8","device","defaults","unsigned"]'), inputs.suite)) || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && !contains(fromJSON('["tune","r8","device","defaults","unsigned","clean-optimized"]'), inputs.suite)) || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -136,12 +136,12 @@ jobs:
 
   # Which thread, heap and JIT settings suit a hosted runner. Shards rotate the order and run side by side.
   tune:
-    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["tune","r8","device","defaults","unsigned"]'), inputs.suite)
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["tune","r8","device","defaults","unsigned","clean-optimized"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON(contains(fromJSON('["device","unsigned"]'), inputs.suite) && format('["{0}"]', inputs.suite) || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
-        shard: ${{ fromJSON(inputs.suite == 'unsigned' && '[0]' || '[0, 1, 2, 3]') }}
+        variant: ${{ fromJSON(inputs.suite == 'clean-optimized' && '["benchmarkRelease","release"]' || contains(fromJSON('["device","unsigned"]'), inputs.suite) && format('["{0}"]', inputs.suite) || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
+        shard: ${{ fromJSON(inputs.suite == 'clean-optimized' && '[0,1]' || inputs.suite == 'unsigned' && '[0]' || '[0, 1, 2, 3]') }}
     name: Tune ${{ matrix.variant }} (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -160,9 +160,9 @@ jobs:
           path: source
           persist-credentials: false
       - uses: actions/checkout@v6
-        if: inputs.suite == 'r8' || inputs.suite == 'device'
+        if: inputs.suite == 'r8' || inputs.suite == 'device' || inputs.suite == 'clean-optimized'
         with:
-          ref: ${{ inputs.suite == 'device' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' }}
+          ref: ${{ inputs.suite == 'clean-optimized' && '8d0652d1aa4c96b3a25df3d63b78837b2cbaa91e' || inputs.suite == 'device' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' }}
           path: baseline
           persist-credentials: false
       - name: Prepare tools outside measurements
@@ -179,6 +179,9 @@ jobs:
             cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
             rm -rf "$dir/engine/target"
           done
+      - name: Compare clean optimized APKs and release bundles
+        if: inputs.suite == 'clean-optimized'
+        run: python3 -Bu harness/engine/tests/homesafe_cold.py ${{ matrix.variant }} ${{ matrix.shard }}
       - name: Measure device APK assembly
         if: matrix.variant == 'device'
         run: python3 -Bu harness/engine/tests/homesafe_device_bench.py ${{ matrix.shard }}

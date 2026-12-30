@@ -1122,6 +1122,16 @@ impl Engine {
             if old.is_none() {
                 for d in ["kotlin", "names"] { remove(&at.join(d))?; }
             }
+            // With this verified toolchain the bundled plugins are already
+            // in the parent. Leave Metro in Kotlin's per-operation loader
+            // so its dependencies stay out of the shared compiler. Keep the
+            // original plugin arguments and order, including in the key above.
+            if self.long_compile() && m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
+                && !self.kotlin_preload(m, "kotlin").is_empty() {
+                for (kind, _) in &mut q.0 {
+                    if kind == "plugin" { *kind = "child-plugin".into(); }
+                }
+            }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
             let e = self.call(q);
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
