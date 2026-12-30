@@ -771,18 +771,26 @@ impl Engine {
         // Firebase asks for superclasses, which may be in any other library.
         let (q, k) = self.dex_request(app, false)?; let (_, libs) = self.parts(app)?; let around = if app.features.firebase_performance { hash(libs.iter().map(|l| self.sum(l))) } else { String::new() }; Ok((q, hash([k, around])))
     }
+    /// What a conversion of libraries depends on, for the action cache. `key` stands for the request without its
+    /// `android.jar`'s neighbours, which are only read for some of them (`full`).
+    fn library_action(&self, app: &Module, kind: &'static str, key: &str, full: bool) -> Option<crate::cache::Action> {
+        let mut k = self.jvm_action(kind)?; k.add("request", [key]);
+        if full { for f in &self.sdk(self.a(app).ok()?).ok()?.full { k.add("boot", [self.hashes.of(f).ok()?.to_hex().as_str()]); } }
+        Some(k.done())
+    }
     /// A library's dex files, made once per machine for the same settings.
     pub fn library_dex(&self, app: &Module, l: &str, all: &(Msg, String)) -> Res<Option<PathBuf>> {
         let lib = self.library(l)?; if lib.0.is_empty() { return Ok(None); }
-        self.shared_step(&format!("{l} dex"), "dex", &hash([&self.sum(l), &all.1]), |d| {
+        let key = hash([&self.sum(l), &all.1]); let own = if l.starts_with("./") { &lib.0[..] } else { &[] };
+        self.shared_action(&format!("{l} dex"), "dex", &key, || self.library_action(app, "librarydex", &key, app.features.firebase_performance), own, |d| {
             let mut q = all.0.clone(); if app.features.firebase_performance { let (_, libs) = self.parts(app)?; for x in &libs { for j in &self.library(x)?.0 { q = q.with("classpath", s(j)); } } } let big = lib.0.iter().filter_map(|j| fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() > 2_000_000;
             for j in &lib.0 { q = q.with("in", s(j)); } self.call(q.with("out", s(d)).with("globals", self.globals(app, d)).with("threads", if big { self.threads.to_string() } else { "1".into() }))?; Ok(())
         }).map(Some)
     }
     /// The parts of dex that depend only on versions: classes shared by all, and the library that replaces parts of `java.*`.
     pub fn fixed_dex(&self, app: &Module) -> Res<Vec<PathBuf>> {
-        let a = self.a(app)?; let sdk = self.sdk(a)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared_step(&format!("{} fixed dex", app.path), "synthetics", &k, |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))).map(|_| ()))?];
-        if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared_step(&format!("{} fixed dex", app.path), "desugaring", &k, |d| { for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))).map(|_| ()) })?); }
+        let a = self.a(app)?; let sdk = self.sdk(a)?; let (q, k) = self.d8("global-synthetics", app)?; let mut v = vec![self.shared_action(&format!("{} fixed dex", app.path), "synthetics", &k, || self.library_action(app, "synthetics", &k, false), &[], |d| self.call(q.with("library", s(&sdk.boot)).with("out", s(d))).map(|_| ()))?];
+        if let Some(c) = self.desugar_config(a)? { let (mut q, k) = self.d8("l8", app)?; v.push(self.shared_action(&format!("{} fixed dex", app.path), "desugaring", &k, || self.library_action(app, "desugaring", &k, true), &[], |d| { for l in self.desugaring() { for j in &self.library(l)?.0 { q = q.with("in", s(j)); } } for f in &sdk.full { q = q.with("library", s(f)); } self.call(q.with("desugarLib", s(&c)).with("out", s(d))).map(|_| ()) })?); }
         Ok(v)
     }
     /// The project's own classes to dex: only those that changed, then joined to one file per module. `below`: the modules this one uses, directly or not.
