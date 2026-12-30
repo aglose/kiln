@@ -128,7 +128,7 @@ class Screen{i}UiTest {{
         onNodeWithTag("count").assertTextEquals("tapped 1")
         picture("screen{i}/after")
     }}
-    @Ignore @Test fun notYet() = fail("ignored tests do not run")
+    @Ignore @Test fun notYet(): Unit = fail("ignored tests do not run")
 }}
 """)
     write(root, "desktopApp/src/main/kotlin/Main.kt", """package sample.desktop
