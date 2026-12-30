@@ -42,6 +42,8 @@ PLANS = {
                "large young": variant(heap=6144, extra=["-Xmn3g"]), "serial": variant(options=[*TIER4, "-XX:+UseSerialGC"])},
     "memo": {"today": TODAY, "no memo": variant(memo=False)},
     "gc": {"today": TODAY, "metaspace": variant(extra=["-XX:MetaspaceSize=512m"]), "metaspace, 5 GiB": variant(heap=5120, extra=["-XX:MetaspaceSize=512m"])},
+    "code": {"today": TODAY, "code": variant(extra=["-XX:SweeperThreshold=100"]), "code and metaspace": variant(extra=["-XX:SweeperThreshold=100", "-XX:MetaspaceSize=512m"]),
+             "both, 5 GiB": variant(heap=5120, extra=["-XX:SweeperThreshold=100", "-XX:MetaspaceSize=512m"])},
     # What would be gained at most if reports were made while modules still compile.
     "overlap": {"one after the other": variant(compile="before"), "overlapping": variant(compile="meanwhile")},
     "four": {"today": TODAY, "four": variant(at_once=4, heap=5120)},
@@ -251,10 +253,10 @@ def main():
                     kinds = Counter(("missing " if k not in now else "") + Path(k).name for k, v in expected.items() if now.get(k) != v)
                     print("DIFFERENT", dict(kinds), flush=True)
                     broken = Counter(m[:400] for f in root.glob(".tandoor/*/*/lint/results.xml") for m in re.findall(r'id="LintError".*?message="(.*?)"', f.read_text(), re.S))
-                    # What lint says of a file, without its path and the source below it.
+                    # What lint says beside its findings: neither paths nor anything that looks like a source.
                     talk = Counter(re.sub(r"\S*/\S*", "PATH", line)[:200] for j in jobs
                                    for line in unified_diff(said[j], j.with_suffix(".text").read_text(errors="replace").splitlines(), lineterm="", n=0)
-                                   if re.match(r"[+-](\S*/\S*:|\d+ errors)", line))
+                                   if not re.search(r"[{}();=<>]|^(---|\+\+\+|@@)", line))
                     print("SAID", talk.most_common(12), flush=True)
                     print("BROKEN", broken.most_common(4), flush=True)
                 if settings[name].get("profile"):
