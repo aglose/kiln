@@ -366,8 +366,11 @@ def whole(root, to):
 
 
 def note_commit(root, to):
-    if (root / ".git").is_dir():
-        write(to / ".git/HEAD", git(root, "rev-parse", "HEAD") + "\n")
+    head = root / ".git/HEAD"
+    if head.is_file():
+        # A copy has nothing but this file.
+        text = head.read_text().strip()
+        write(to / ".git/HEAD", (text if re.fullmatch("[0-9a-f]{40}", text) else git(root, "rev-parse", "HEAD")) + "\n")
 
 
 def copy_of(root, to, args):
