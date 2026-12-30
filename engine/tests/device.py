@@ -327,13 +327,25 @@ class StandaloneDeviceTest {
         r_app = run_in(":app", *locked, "--assemble-only")
         r_lib = run_in(":greeting", *locked, "--assemble-only")
         r_st = run_in(":standalone", *locked, "--assemble-only")
-        assert before == {
-            "app": digest(Path(r_app["apk"])),
-            "app_test": digest(Path(r_app["testApk"])),
-            "helper": digest(Path(r_app["helperApks"][-1])),
-            "lib_test": digest(Path(r_lib["testApk"])),
-            "standalone_test": digest(Path(r_st["testApk"])),
-        }, "clean rebuild APKs differed"
+
+        def check_clean_build():
+            assert before == {
+                "app": digest(Path(r_app["apk"])),
+                "app_test": digest(Path(r_app["testApk"])),
+                "helper": digest(Path(r_app["helperApks"][-1])),
+                "lib_test": digest(Path(r_lib["testApk"])),
+                "standalone_test": digest(Path(r_st["testApk"])),
+            }, "clean rebuild APKs differed"
+
+        check_clean_build()
+        # A cold batch must reproduce the single-target reports and all five APKs.
+        shutil.rmtree(proj / ".tandoor")
+        batch = ["tandoor", "device-test", "--once", "--json", *locked, "--assemble-only"]
+        reports = json.loads(subprocess.check_output([*batch, ":app", ":greeting", ":standalone"], cwd=proj))
+        assert reports == [r_app, r_lib, r_st], reports
+        check_clean_build()
+        # A later failure must yield a single error object with no partial array.
+        reject_in("there is no module :missing", ":greeting", ":missing", *locked, "--assemble-only")
 
         if device:
             dev_opts = [*locked, "--device", device]

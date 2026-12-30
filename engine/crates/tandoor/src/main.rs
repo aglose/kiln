@@ -73,8 +73,9 @@ tandoor format [MODULE...] [--steps] [--json] [--offline] [--locked]
       let ktlint, and detekt with `autoCorrect true`, correct the Kotlin sources, and fail if they cannot correct everything
 tandoor run [MODULE] [--variant NAME] [--device SERIAL] [--json] [--once] [--offline] [--locked]
       build an APK, install it with adb and start its launcher activity. Defaults to adb's selected device
-tandoor device-test [MODULE] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--profile-output NEW_DIR [--keep-profile-inputs]] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
+tandoor device-test [MODULE...] [--variant NAME] [--device SERIAL | --assemble-only] [--orchestrator] [--helper-apk FILE] [--profile-output NEW_DIR [--keep-profile-inputs]] [--only CLASS[#METHOD]] [--locked] [--offline] [--json]
       build and run Android instrumentation tests for an application, library, or androidTest module, or only build with --assemble-only
+      with --assemble-only --locked, list several modules to reuse the compiler. --json returns an array in argument order for multiple modules
       --profile-output saves AndroidX profiles from selected self-instrumenting tests. Use --only Class#method
       --keep-profile-inputs also saves the original dated reports under NEW_DIR/inputs/
       --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator helper (1.5.0 or 1.6.1) and AndroidJUnitRunner
@@ -321,7 +322,21 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             };
             publish::run(&root()?, &args, &how, held, out)
         }
-        ["device-test", ref m @ ..] if m.len() < 2 => instrument::run(&root()?, pick_module(m)?.as_deref(), &how, &want.only, &helpers, profile, opt.contains_key("assemble-only"), opt.contains_key("orchestrator"), out),
+        ["device-test", ref modules @ ..] => {
+            let assemble = opt.contains_key("assemble-only");
+            if modules.len() > 1 {
+                if !assemble || !how.locked {
+                    return Err("multiple device-test modules require --assemble-only --locked".into());
+                }
+                if modules.iter().collect::<BTreeSet<_>>().len() != modules.len() {
+                    return Err("pass each device-test module only once".into());
+                }
+            }
+            let named = pick_module(modules)?;
+            let single = named.as_deref();
+            let modules = if modules.len() > 1 { modules } else { single.as_slice() };
+            instrument::run(&root()?, modules, &how, &want.only, &helpers, profile, assemble, opt.contains_key("orchestrator"), out)
+        }
         ["lint", ref m @ ..] if m.len() < 2 => lint::run(&root()?, pick_module(m)?.as_deref(), &how, opt.contains_key("vital"), out),
         ["check-style", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: opt.contains_key("fix"), only_correcting: false }, &how, out),
         ["format", ref m @ ..] => style::run(&root()?, &style::Want { modules: m, fix: true, only_correcting: true }, &how, out),
@@ -955,6 +970,25 @@ mod tests {
             assert_eq!(e.sets(e.p.module(":ui").unwrap()), sets);
         }
         files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn device_batches_require_distinct_locked_assembly_targets() {
+        let out: Out = Arc::new(|_, _| panic!("unexpected output"));
+        for (args, message) in [
+            ("", "--assemble-only --locked"),
+            ("--locked", "--assemble-only --locked"),
+            ("--assemble-only", "--assemble-only --locked"),
+            ("--assemble-only --locked :app", "only once"),
+            ("--assemble-only --locked --module :other", "positionally"),
+            ("--assemble-only --locked --device emulator", "without --device"),
+            ("--assemble-only --locked --only Test", "without --device"),
+            ("--assemble-only --locked --profile-output dir", "--profile-output"),
+            ("--assemble-only --locked --helper-apk file.apk", "--helper-apk"),
+        ] {
+            let args = format!("device-test :app :lib {args}").split_whitespace().map(String::from).collect::<Vec<_>>();
+            assert!(go(&args, &mut None, &out).unwrap_err().contains(message), "{args:?}");
+        }
     }
 
     #[test]
