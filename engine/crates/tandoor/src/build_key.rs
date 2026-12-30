@@ -43,6 +43,11 @@ const FOR_NATIVE: [&str; 13] = ["NDK_MODULE_PATH", "CFLAGS", "CXXFLAGS", "CPPFLA
 const UNKNOWABLE: [&str; 13] = ["execute_process", "exec_program", "add_custom_command", "add_custom_target", "externalproject", "fetchcontent", "find_program",
     "$env{", "file(download", "string(timestamp", "$(shell", "import-module", "cmake_host_system_information"];
 
+/// Where the compilers look in the folder that they are started in, which is the project's: parts of Kotlin that it has in its own
+/// jar, settings of the JVM, and flags of IntelliJ. Nobody has them there. If somebody does, they count.
+const LOOKED_FOR: [&str; 8] = ["kotlin-scripting-compiler.jar", "kotlin-scripting-compiler-impl.jar", "kotlin-scripting-common.jar", "kotlin-scripting-jvm.jar",
+    "<no_path>", ".hotspotrc", ".hotspot_compiler", "some/non/existent/path/early-access-registry.txt"];
+
 #[derive(Default)]
 struct Asked { module: Option<String>, variant: Option<String>, commit: Option<String>, bundle: bool, json: bool, files: bool, ignore_commit: bool }
 
@@ -265,6 +270,7 @@ fn find(root: &Path, built: &Path, submodules: &[PathBuf], o: &Asked) -> Res<Fou
     }
     for m in &all { sources(e, app, m, &mut i); }
     for m in &packs { let part = format!("{} assets", m.path); i.add(&part, &e.pack_folder(m), None); }
+    for f in LOOKED_FOR { i.add("what compilers look for in the project's folder", &root.join(f), None); }
     let signing = signing(e, app, &mut i);
     found.signed = match e.unsigned(app) {
         true => "unsigned",
@@ -392,6 +398,8 @@ fn sources(e: &Engine, app: &Module, m: &Module, i: &mut Inputs) {
         for x in l.flatten() { i.add(&part(&format!("src/{set}/{}", x.file_name().to_string_lossy())), &x.path(), None); }
     }
     for (_, folders) in m.sources.iter().filter(|x| sets.contains(&x.0)) { for (_, d) in folders { i.add(&part(d), &dir.join(d), None); } }
+    // Two files that Android's steps look for in `src/main` even if the module has other source sets, as in Kotlin Multiplatform.
+    if m.android.is_some() { for f in ["AndroidManifest.xml", "baseline-prof.txt"] { i.add(&part(&format!("src/main/{f}")), &dir.join("src/main").join(f), None); } }
     if m.is_synthetic() { return; }
     let f = &m.features;
     if let Some(d) = f.compose_resources.as_ref().and_then(|c| c.source_directory.as_ref()) { i.add(&part(d), &dir.join(d), None); }

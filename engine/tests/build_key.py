@@ -49,6 +49,16 @@ def key(root, *args, env=None):
     return said.get("key"), said
 
 
+def key_with(root, path, args):
+    """The key while this file, which no build file could be, is here in a folder of its own."""
+    write(path, "nonsense\n")
+    try:
+        return key(root, *args)[0]
+    finally:
+        shutil.rmtree(path.parent)
+        assert key(root, *args)[0], "the copy was not left as it was"
+
+
 def moved(a, b):
     """Names of the parts in which two answers differ."""
     x, y = ({p["name"]: p["hash"] for p in said["parts"]} for said in (a, b))
@@ -421,23 +431,13 @@ def raw(text):
     return ast.literal_eval(f'b"{text}"').decode("utf-8", "surrogateescape") if text else ""
 
 
-def asked(trace, cwd):
-    """Every path with whether something was there, whether it was listed and whether it was opened."""
-    seen, begun, places = {}, {}, {}
+CHILD = re.compile(r"^(\d+) +(?:clone3?|v?fork)\((.*)\) += (\d+)")
+FOLDER = re.compile(r"^(\d+) +fchdir\(\d+<((?:[^>\\]|\\.)*)>\) += 0")
 
-    def note(line):
-        m = CALL.match(line)
-        if not m:
-            return
-        thread, call, at, folder, text, rest = m.groups()
-        base = raw(folder) or places.get(thread, str(cwd))
-        path = os.path.normpath(os.path.join(base, raw(text)))
-        failed = re.search(r"= -1 (ENOENT|ENOTDIR)", rest)
-        if call == "chdir" and not failed:
-            places[thread] = path
-        there, listed, opened = seen.get(path, (False, False, False))
-        seen[path] = (there or not failed, listed or "O_DIRECTORY" in rest and not failed, opened or call in ("open", "openat", "openat2", "execve"))
 
+def lines_of(trace):
+    """The calls in the order in which they ended, each in one piece."""
+    begun = {}
     with open(trace, encoding="utf-8", errors="surrogateescape") as lines:
         for line in lines:
             thread = line.split(" ", 1)[0]
@@ -446,9 +446,43 @@ def asked(trace, cwd):
             elif "<unfinished ...>" in line:
                 begun[thread] = line.split("<unfinished ...>")[0]
                 continue
-            note(line)
-    for line in begun.values():
-        note(line)
+            yield line
+    yield from begun.values()
+
+
+def asked(trace, cwd):
+    """Every path with whether something was there, whether it was listed and whether it was opened."""
+    seen, family = {}, {}
+    for line in lines_of(trace):
+        if m := CHILD.match(line):
+            family[m[3]] = m[1], "CLONE_FS" in m[2]
+    # A thread is in the folder of its process, and a new process starts in the folder of the one that started it.
+    places = {}
+
+    def process(thread):
+        while thread in family and family[thread][1]:
+            thread = family[thread][0]
+        return thread
+
+    def place(thread):
+        p = process(thread)
+        if p not in places:
+            places[p] = place(family[p][0]) if p in family else str(cwd)
+        return places[p]
+
+    for line in lines_of(trace):
+        if m := FOLDER.match(line):
+            places[process(m[1])] = raw(m[2])
+            continue
+        if not (m := CALL.match(line)):
+            continue
+        thread, call, at, folder, text, rest = m.groups()
+        path = os.path.normpath(os.path.join(raw(folder) or place(thread), raw(text)))
+        failed = re.search(r"= -1 (ENOENT|ENOTDIR)", rest)
+        if call == "chdir" and re.search(r"= 0", rest):
+            places[process(thread)] = path
+        there, listed, opened = seen.get(path, (False, False, False))
+        seen[path] = (there or not failed, listed or "O_DIRECTORY" in rest and not failed, opened or call in ("open", "openat", "openat2", "execve"))
     return seen
 
 
@@ -457,7 +491,7 @@ def elsewhere(path, there):
     sdk, java, home = Path(os.environ["ANDROID_HOME"]).resolve(), Path(os.environ["JAVA_HOME"]).resolve(), Path.home()
     store = Path(os.environ.get("TANDOOR_STORE") or home / ".cache/tandoor").resolve()
     p = Path(path)
-    if p == java or java in p.parents:
+    if any(p == j or j in p.parents for j in (java, Path(os.environ["JAVA_HOME"]))):
         return "the JDK, which `release` and `lib/modules` stand for"
     if re.match(re.escape(str(sdk)) + r"/platforms/[^/]+(/(android\.jar|uiautomator\.jar|optional(/.*)?))?$", path):
         return "classes of the platform, which are in the key"
@@ -469,12 +503,20 @@ def elsewhere(path, there):
         return "folders above those"
     if path in (str(home / ".hotspotrc"), str(home / ".hotspot_compiler")):
         return "files that Java only reads when an option says so"
-    if re.match(r"/(proc|sys|dev|etc|bin|lib|lib64|run|usr/(s?bin|lib|lib64|libexec|local/(s?bin|lib)|share/(locale|zoneinfo|terminfo|gcc)))(/|$)", path) or p.name.startswith("ld.so"):
+    if re.match(r"/(proc|sys|dev|etc|bin|lib|lib32|lib64|run|system|opt/rh|usr/(s?bin|lib|lib32|lib64|libexec|local/(s?bin|lib)|share/(locale|zoneinfo|terminfo|gcc)))(/|$)", path) or p.name.startswith("ld.so"):
         return "the operating system"
     if re.match(r"/(tmp|var/tmp)(/|$)", path):
         return "temporary files, which the build makes itself"
     if not there and p.parent in map(Path, os.environ["PATH"].split(":")):
         return "programs that are looked for in PATH"
+    if path == str(home / ".gradle/gradle.properties"):
+        return "Gradle's own properties, whose values are in the key like those of the project"
+    if path == str(home / ".accessibility.properties") and not there:
+        return "the JDK, which `release` and `lib/modules` stand for"
+    if not there and re.match(re.escape(str(store.parent)) + r"/lib64(/|$)", path):
+        return "libraries that the system looks for beside aapt2"
+    if there and p.is_dir() and (p == Path.cwd() or p in Path.cwd().parents):
+        return "the folder in which this test was started"
     if p == Path(shutil.which("tandoor")).resolve() or p == Path(shutil.which("tandoor")):
         return "Tandoor itself"
     return None
@@ -504,7 +546,7 @@ def reads(root, args, plain=False):
         # In the same folder, because native code notes it.
         out = root / ".tandoor"
         shutil.rmtree(out)
-        r = subprocess.run(["strace", "-f", "-qq", "-y", "--seccomp-bpf", "-s", "4096", "-e", "trace=%file", "-o", temp / "trace",
+        r = subprocess.run(["strace", "-f", "-qq", "-y", "--seccomp-bpf", "-s", "4096", "-e", "trace=%file,fchdir,clone,clone3,fork,vfork", "-o", temp / "trace",
                             "tandoor", "build", *build_args, "--once", "--locked", "--offline", "--json"], cwd=root, text=True, stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, env={**os.environ, "TANDOOR_CACHE": "off"})
         report = json.loads(r.stdout)
@@ -525,6 +567,8 @@ def reads(root, args, plain=False):
             elif root in p.parents or p == root:
                 if path in ours:
                     why["files of the key"] += 1
+                elif not there and p.name in ("gradle.properties", "local.properties"):
+                    why["properties, whose values are in the key"] += 1
                 elif not there:
                     holes.append(p)
                 elif p.is_dir():
@@ -552,6 +596,16 @@ def reads(root, args, plain=False):
                 at.write_bytes(b"probe\n")
                 changed = key(copy, *args)[0] != k
                 shutil.rmtree(first) if first.is_dir() else first.unlink()
+                if not changed and at.name == "TandoorProbe.kt":
+                    # The search for modules goes through all folders. The key makes the same one, so it finds a bad build file here.
+                    probe = at.parent / "probe"
+                    if key_with(copy, probe / "TandoorProbe.txt", args) != k:
+                        changed, what = True, "folders whose Kotlin files are no input, but other new files change the key"
+                    elif key_with(copy, probe / "tandoor.xdl", args) != k:
+                        changed, what = True, "folders that are searched for modules, by the key as well"
+                    elif p.parent.name == "src" and "composeResources" in (p.parents[1] / "tandoor.xdl").read_text():
+                        # A place that is not supported is an error, and then there is no APK.
+                        changed, what = True, "folders in which Compose looks for resources that it would refuse"
                 found["ok" if changed else "bad", what if changed else kind(str(p), root, plain) + f" ({what})"] += 1
             return found
 
