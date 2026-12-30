@@ -10,12 +10,12 @@ pub struct Limits { pub at_once: usize, pub memory: u32, /// How many steps that
     pub beside: usize }
 impl Limits {
     /// Two threads on one core get little more done than one, and each takes almost twice as long. With more steps at a
-    /// time than cores, the steps aside take no more than there are cores.
+    /// time than cores, the steps aside leave a core to the others, and start only if no other step could.
     pub fn new(at_once: usize, memory: u32) -> Limits { Limits { at_once, memory, beside: aside(at_once) } }
 }
 /// How many of `at_once` threads steps aside may take from the others on this machine.
 pub fn aside(at_once: usize) -> usize { beside(at_once, cores()) }
-fn beside(at_once: usize, cores: Option<usize>) -> usize { match cores { Some(c) if c < at_once => c.max(1), _ => at_once.max(1) } }
+fn beside(at_once: usize, cores: Option<usize>) -> usize { match cores { Some(c) if c < at_once => c.saturating_sub(1).max(1), _ => at_once.max(1) } }
 /// Cores that are more than a second thread of another one, where the system says so.
 fn cores() -> Option<usize> {
     if !cfg!(target_os = "linux") { return None; }
@@ -58,7 +58,8 @@ pub fn run<E: Send>(steps: &[Step], lim: &Limits, keep_going: bool, run: impl Fn
             let idle = s.running == [0, 0];
             if s.done == n || (!s.failed.is_empty() && !keep_going) || (idle && s.ready.iter().all(Ready::is_empty)) { wake.notify_all(); return; }
             let full = s.running[1] >= lim.beside && (s.running[0] > 0 || !s.ready[0].is_empty());
-            let next = s.ready[0].peek().max(if full { None } else { s.ready[1].peek() });
+            let side = if full { None } else { s.ready[1].peek() };
+            let next = if lim.beside < lim.at_once { s.ready[0].peek().or(side) } else { s.ready[0].peek().max(side) };
             // The most urgent step waits for memory rather than being overtaken, or it might never start. One step may always run, however much it needs.
             let i = match next { Some(&(_, std::cmp::Reverse(i))) if idle || s.memory + steps[i].memory <= lim.memory => i, _ => { s = wake.wait(s).unwrap(); continue; } };
             let aside = usize::from(steps[i].aside);
@@ -141,9 +142,15 @@ mod tests {
             // Once nothing else is left they have all threads.
             if beside == 1 { assert!(last.load(SeqCst) > 1); }
         }
+        // However long they take, they go last where they have to leave a core to the others, and by length elsewhere.
+        let st = [Step { aside: true, ..s(&[], 9.0, 0) }, s(&[], 1.0, 0), s(&[], 2.0, 0)];
+        for (at_once, beside, first) in [(1, 1, 0), (2, 1, 2)] {
+            let r = run::<()>(&st, &Limits { at_once, memory: 0, beside }, false, |_| { std::thread::sleep(Duration::from_millis(5)); Ok(()) }).unwrap();
+            assert_eq!(r.iter().min_by_key(|r| r.start).unwrap().step, first);
+        }
         let failed = run(&[Step { aside: true, ..s(&[], 1.0, 0) }, s(&[0], 1.0, 0)], &Limits { at_once: 2, memory: 0, beside: 1 }, false, |_| Err("no"));
         assert_eq!(failed.unwrap_err(), Error::Failed(vec![(0, "no")]));
-        assert_eq!([beside(4, Some(2)), beside(2, Some(2)), beside(8, Some(4)), beside(4, None), beside(3, Some(1)), beside(0, Some(2))], [2, 2, 4, 4, 1, 1]);
+        assert_eq!([beside(4, Some(2)), beside(2, Some(2)), beside(8, Some(4)), beside(4, None), beside(3, Some(1)), beside(0, Some(2))], [1, 2, 3, 4, 1, 1]);
     }
     #[test] fn failures_and_cycles() {
         let st = [s(&[], 5.0, 0), s(&[0], 1.0, 0), s(&[], 1.0, 0), s(&[2], 1.0, 0)]; let seen = Mutex::new(vec![]);
