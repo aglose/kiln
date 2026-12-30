@@ -120,6 +120,145 @@ Axiom scans compiled classes under `build/`. The default `.tandoor/debug/` layou
 
 The [device selection fixture](tests/axiom_device.py) records two pure Java tests on the host using the classes from APK assembly. It checks that an unchanged tree selects neither test and that editing one application method selects only its caller after both incremental and clean builds. It does not exercise Android runtime behavior.
 
+## Faster CI, one job at a time
+
+Two actions and a reusable workflow of this repository spare a job what another one has done: compiling the engine, compiling the app, and building the release after the tests. They come from the CI of HomeSafe, an app with 21 modules, and hold nothing of that app. Use one after another, and measure a few real runs before and after each. What they save depends on the project: see [the measurements](#what-was-measured).
+
+| Step | What to do | Go on when |
+|---|---|---|
+| 1 | One job gets the engine from [`actions/engine`](#the-engine) | It builds the same as before |
+| 2 | Shadow: [the workflow that fills the cache](#compiled-outputs) runs, and no other job reads it | It has passed every night for two weeks |
+| 3 | One check that no release depends on restores with `shadow: true`, which only fetches the outputs | The log shows an entry, and fetching it takes less time than it can save |
+| 4 | The same check without `shadow`. Then the next ones, one per pull request | The check is faster, and still fails for a change that breaks it |
+| 5 | [The release in two jobs](#a-release-in-two-jobs), at first beside the one you have and without an upload | Both bundles have the same contents |
+
+Every line `uses: aglose/tandoor/actions/NAME@TANDOOR_COMMIT` below needs a full commit of this repository, because a tag can move. That commit is the version of the action. The engine has a pin of its own.
+
+### The engine
+
+[`actions/engine`](../actions/engine/action.yml) downloads the [published binary](BINARIES.md#producing-a-build) of one commit and checks its SHA-256 and GitHub's build attestation, in every job again. It needs no checkout of Tandoor and never asks GitHub's anonymous API, whose limit hosted runners share. Downloads and the attestation are tried three times.
+
+```yaml
+- uses: actions/setup-java@v6
+  with: { distribution: temurin, java-version: 21 }
+- uses: aglose/tandoor/actions/engine@TANDOOR_COMMIT
+  with:
+    pin-file: tandoor.pin          # one line, COMMIT:SHA256
+    sdk-packages: |                # optional
+      platforms;android-36
+      build-tools;36.0.0
+```
+
+One pin file for all workflows matters: outputs of another engine are never found. `source: true` compiles the commit if the pin has no SHA-256 or the machine is not Linux x64, and keeps the program in the cache. Use it to try a commit that is not published yet. Never set it in a release job. If a published binary fails its checks, the job stops, whatever `source` says.
+
+### Compiled outputs
+
+[`actions/compiled-outputs`](../actions/compiled-outputs/action.yml) carries the [action cache](CACHE.md) from the default branch to the checks of pull requests, which then compile only what they change. Copy [`example.yml`](../actions/compiled-outputs/example.yml) into your workflows. It is the only place that saves:
+
+- A push builds the app with an empty store, compares every result with the entry before, and saves its own. So nothing passes from entry to entry.
+- Every night it also builds from the entry before, unchanged and with an edit in the file that you name as `edit`. Each APK must be the one of a clean build. Name a file in a module that many others need.
+- If anything fails, the job `tidy` deletes all entries. The log names the files that differ. A failed build or download has the same effect, which costs time and nothing else.
+- A pull request that changes this workflow or `tandoor.pin` checks and measures the same, and saves nothing. So the one that adds the workflow already shows what it can save.
+
+A check then needs one step after the engine and the JDK, and before the build:
+
+```yaml
+- uses: aglose/tandoor/actions/compiled-outputs@TANDOOR_COMMIT
+  with: { mode: restore, family: debug }        # shadow: true at first
+```
+
+A family is one set of compiler options, such as a variant. Builds of another variant find nothing. `also` lists what else the checks compile, such as host tests with `prepare-axiom` or device tests with `device-test --assemble-only`. `prepare` is a script for files that are not in Git.
+
+What holds, whatever a workflow says:
+
+| Rule | Why |
+|---|---|
+| Only the default branch saves, on `push`, `schedule` and `workflow_dispatch`, and only the commit of the run | `pull_request_target` and `workflow_run` run there too, but can have the code of a stranger |
+| Only `pull_request` and `merge_group` restore. On any other event the step does nothing | A release can be a push, a tag, a dispatch or a schedule. **Release jobs must not restore**, on a pull request either |
+| The name of an entry has the checksums of the engine and the JDK | Others could not be used |
+| More than `max-mb`, 2,000 before compression, fails | GitHub keeps 10 GB per repository, and an entry that grows pushes others out |
+
+One file may differ between clean builds: `r8/resources.txt` in the result of `shrink`. It is R8's log of why it kept each resource, and its threads decide which of several references it names. Nothing reads it. The check ignores its content and still requires that it exists. Making it stable would mean that Tandoor rewrites a log of R8.
+
+What remains: whoever can run code in a job of the default branch can write its cache directly. The next run on the default branch finds a result that was changed, unless its key is one that no clean build has. A release is not affected, because it compiles everything. Files of submodules and Git LFS are not in the clones that are compared, so fetch them in `prepare`.
+
+### A release in two jobs
+
+The reusable workflow [`release-app.yml`](../.github/workflows/release-app.yml) builds the bundle beside the tests and signs it after them. Call it twice, because only your workflow knows the tests that signing has to wait for. It uses no cache, neither `compiled-outputs` nor `saved-apk`.
+
+```yaml
+name: Release
+on:
+  push: { branches: [main] }
+permissions: { contents: read }
+concurrency: { group: release, cancel-in-progress: false }
+jobs:
+  test:                                   # your own tests, in as many jobs as you like
+    runs-on: ubuntu-24.04
+    steps: [{ run: ./test.sh }]
+
+  bundle:
+    uses: aglose/tandoor/.github/workflows/release-app.yml@TANDOOR_COMMIT
+    with:
+      mode: build
+      tandoor-commit: TANDOOR_COMMIT      # the same one again
+      module: ':app'
+      sdk-packages: "platforms;android-36\nbuild-tools;36.0.0"
+
+  sign:
+    needs: [bundle, test]                 # list every test
+    uses: aglose/tandoor/.github/workflows/release-app.yml@TANDOOR_COMMIT
+    with:
+      mode: sign
+      tandoor-commit: TANDOOR_COMMIT
+      environment: play                   # holds the four UPLOAD_ secrets, and allows only main
+      artifact-id: ${{ needs.bundle.outputs.artifact-id }}
+      sha256: ${{ needs.bundle.outputs.sha256 }}
+      mapping-sha256: ${{ needs.bundle.outputs.mapping-sha256 }}
+      certificate-sha256: UPLOAD_CERTIFICATE_SHA256
+    secrets: inherit
+```
+
+- `build` checks out the commit of the run and starts with an empty store and the action cache off. It gets no upload key: it names none of the four secrets. It stops if a variable that the build file takes its key from is set, or if there are outputs of an earlier build. It hands over the unsigned bundle and R8's mapping, for one day, with their SHA-256 as outputs.
+- `sign` is a new machine without the code of the app. It compares the digests, signs with `jarsigner`, and checks that the signature is that of the upload certificate and that nothing else changed. Its artifact has `release.aab` and `mapping.txt`, for your own upload job. If only this job fails, rerun it alone within the day.
+- `prepare` is a script for what Git does not have. It alone gets the secret `BUILD_SECRET`, for example the text of `google-services.json`, and it can set variables such as the version in `$GITHUB_ENV`.
+
+An engine with `tandoor build --unsigned` needs no key. For an older one the build makes a key for itself, passes it to the variables that the build file names, and removes the signature again. The entries of the bundle are the same either way. Leave `TANDOOR_THREADS` and `TANDOOR_HEAP` unset once your engine chooses them from the machine. On older ones, 4 and `6g` suited runners with four processors and 16 GB in HomeSafe's builds.
+
+**Whose file gets the key.** A workflow of another repository is given your upload key, so read it at the commit that you pin. GitHub also passes `secrets: inherit` only within one organization or enterprise. In both cases copy the file into your own `.github/workflows` and call it as `./.github/workflows/release-app.yml`. It works there unchanged, because it takes its scripts from `tandoor-commit`. That copy is the safer choice for any app that is not in the same organization.
+
+The workflow checks how the bundle was made and signed. It does not know what your app must contain, so keep your own checks of the version, the manifest and the services before you upload.
+
+### What was measured
+
+These are the numbers of three apps, not a promise for yours. Each is one run on a hosted `ubuntu-24.04` runner. Run the check on your own app in shadow mode first, and leave the action out if the time after an edit does not fall by more than the fetch costs.
+
+KotlinConf and the example of this repository, in [one run of the workflow for these actions](https://github.com/aglose/tandoor/actions/runs/52834684126), with 4 threads, a heap of 6 GB and downloads included:
+
+| Build, seconds | Clean | Nothing changed, from outputs | After an edit, clean | After the same edit, from outputs | Outputs |
+|---|---:|---:|---:|---:|---:|
+| KotlinConf debug, 5 modules, edit in `:core` | 71 | 42 | 70 | 60 | 23 MB |
+| KotlinConf release with R8, edit in `:core` | 160 | 2 | 156 | 143 | 147 MB |
+| Example release with R8, 2 modules, edit in `:greeting` | 40 | 1 | 39 | 39 | 37 MB |
+
+Every APK from saved outputs was the same as the clean one. The sizes are before compression. In the cache they were about 5, 15 and 4 MB, and fetching the two of KotlinConf on another machine took 3 and 5 s.
+
+HomeSafe has 21 modules. It ran its own version of this check, which these actions are made from:
+
+| Build, seconds | Clean | Nothing changed, from outputs | After an edit, clean | After the same edit, from outputs | Outputs |
+|---|---:|---:|---:|---:|---:|
+| HomeSafe debug | 128 | 29 | 126 | 80 | 69 MB |
+| HomeSafe optimized build with R8 | 319 | 3 | 318 | 264 | 54 MB |
+
+A pull request usually has an edit, so the last two columns of seconds are the ones to compare. After an edit KotlinConf gained 10 s in debug and 13 s in release, and the example nothing. HomeSafe gained 46 and 54 s. Two things limit the gain:
+
+- **Debug:** the DEX files of libraries are not in the action cache, so each new machine makes them again. In KotlinConf these were the slowest steps of the 42 s that remain with nothing changed.
+- **Release:** R8 runs again after any edit of the code. Only the compilation of modules that the edit does not reach is saved.
+
+So the gain grows with the time that your own modules take to compile, and it is small for an app with few modules or an edit in a module that all others use.
+
+The published engine starts in under 10 s in HomeSafe's jobs, where compiling it took 126 to 183 s. The release in two jobs was not timed against one job. Expect it to save about the shorter of the tests and the build, if you ran them one after the other before.
+
 ## Reuse across machines
 
 Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binary job](../.github/workflows/engine-binaries.yml) saves the public example's store only after a successful weekly or manual build of `main`. Exact cache hits must build offline. On a partial hit for the same platform, architecture and JDK, the job discards derived outputs and verifies the SHA-256 of each download against its directory name. The locked build selects files by checksum and downloads missing dependencies. A cold run downloads all required files. If an exact entry is incomplete, remove it or bump the key prefix and repopulate it from a trusted run.
@@ -230,6 +369,7 @@ The [key fixture](tests/build_key.py) checks all this with builds: it edits each
 |---|---|
 | A pull request or merge that touches the engine | [Engine](../.github/workflows/engine.yml): the Rust and Python tests, then debug, release, incremental and test builds of the example without Gradle. One job. |
 | A pull request that touches the Gradle plugin | [Test](../.github/workflows/test.yml) on Gradle 8.6 and 9.9.4. A merge runs all four versions. |
+| A pull request or merge that touches `actions/engine`, `actions/compiled-outputs` or `release-app.yml`, and every week | [Engine, CI actions](../.github/workflows/engine-actions.yml): [who may save and restore](tests/test_ci_actions.py), then KotlinConf and the example clean and from outputs, and a release in two jobs. |
 | Every night, and a pull request that touches the key or its action | [Engine, key of an APK](../.github/workflows/engine-key.yml): [the key](#reuse-a-finished-apk) against real builds of a sample and of HomeSafe, and a round trip through the action. |
 | Every night, if `main` changed since the last night that passed | [Engine, full suite](../.github/workflows/engine-full.yml): comparisons with Gradle, Kotlin Multiplatform, Compose, signing, lint, emulators, 201 modules and DuckDuckGo. |
 | Every week | Binaries, Element X, KotlinConf, DuckDuckGo releases, incremental profile and clean rebuild. |

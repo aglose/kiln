@@ -1,5 +1,7 @@
 # Download the Tandoor engine
 
+In GitHub Actions, [`actions/engine`](CI.md#the-engine) does what the next section describes, without a checkout of Tandoor.
+
 ## Pinned Linux CI builds
 
 For public Ubuntu 24.04 x64 jobs, check out `aglose/tandoor` at a reviewed full commit in
@@ -33,7 +35,8 @@ attestation stop the job. Use a read-only token for `gh` with access to public
 attestations. Release discovery uses the anonymous GitHub API quota of 60 requests an
 hour, which hosted runners share by address, so it fails at random when several jobs
 start together. For a known published build, add `--sha256 FULL_BINARY_SHA256` from the
-reviewed build log. That skips the lookup, and a missing binary is then an error. The installer checks the exact
+reviewed build log. That skips the lookup, and a missing binary is then an error. `--to FILE` writes the program there and
+needs no checkout. The installer checks the exact
 checksum line and requires GitHub build provenance for the binary from this
 repository's Linux workflow on a GitHub-hosted runner at the pinned main commit.
 It replaces `engine/target/release/tandoor` only after verification. Keep signing
