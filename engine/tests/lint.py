@@ -239,6 +239,11 @@ public class Api {
     write(root / "custom/src/main/res/layout/title.xml", """<TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Custom" />
 """)
+    # Lint never sees native code, so it must not build it. This NDK does not exist.
+    native = root / "strict/tandoor.xdl"
+    native.write_text(native.read_text().replace("androidLibrary {", """androidLibrary {
+  nativeCode { cmake "src/main/cpp/CMakeLists.txt", ndk "0.0.0", abis ["arm64-v8a"] }"""))
+    write(root / "strict/src/main/cpp/CMakeLists.txt", 'message(FATAL_ERROR "lint built native code")\n')
     # Leave a stale per-module report in :compat to verify combined mode cleans it up.
     stale = root / ".tandoor/debug/compat/lint/results.xml"
     write(stale, "<issues/>")
@@ -246,6 +251,7 @@ public class Api {
     mixed = run("lint", success=False, offline=False)
     reports = {r["module"]: r for r in mixed["reports"]}
     assert set(reports) == {":app", ":baselined", ":strict", ":custom", ":rulemod"}, reports
+    assert not (root / ".tandoor/debug/strict/native").exists()
 
     # :app combined with :compat: passes, cleans stale :compat report, keeps consumed.xml clean,
     # and reports compat_title.xml HardcodedText + UnusedResources.

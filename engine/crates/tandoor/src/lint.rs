@@ -740,7 +740,7 @@ impl Engine {
         self.compile_steps(&mut plan, &all, &manifests)?;
         plan.add(self, format!("{} manifest", app.path), manifests.iter().map(|n| format!("{n} manifest")),
             0.5, 50, || self.manifest(app));
-        let result = sched::run(&plan.steps, &Limits { at_once: self.threads, memory: 2600 }, false, |i| (plan.run[i])());
+        let result = sched::run(&plan.steps, &Limits { at_once: self.threads, memory: 2600 }, false, |i| if unread(&plan.steps[i].name) { Ok(()) } else { (plan.run[i])() });
         let moved = self.drop_moved();
         self.save()?;
         if !moved.is_empty() { return Err("sources changed during compilation. Run lint again".into()); }
@@ -1033,6 +1033,8 @@ impl Engine {
         // These hold options for the shell script to take apart.
         let options = ["JAVA_OPTS", "LINT_OPTS"].map(|v| std::env::var(v).unwrap_or_default()).join(" ");
         if all.len() < 2 || !jar.is_file() || options.contains(['"', '\'', '\\', '$', '`']) { return vec![]; }
+        // Java reads these two by itself.
+        let known = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"].iter().fold(options.clone(), |all, v| format!("{all} {}", std::env::var(v).unwrap_or_default()));
         let start = || -> Res<Vec<PathBuf>> {
             let launcher = self.dir.join("LintJobs.java");
             files::put(&launcher, JOBS.as_bytes())?;
@@ -1054,7 +1056,7 @@ impl Engine {
                 // Lint handles this error by leaving out checks. In a process of its own it may have enough.
                 .arg("-XX:+ExitOnOutOfMemoryError")
                 // Checks also fail when no room is left for compiled code.
-                .arg("-XX:ReservedCodeCacheSize=512m").arg(home_option)
+                .arg("-XX:ReservedCodeCacheSize=512m").args(lint_tuning(&known)).arg(home_option)
                 .args(options.split_whitespace()).arg("-cp").arg(&jar).arg(&launcher).arg(at_once.to_string()).args(order.iter().map(|&i| &jobs[i]))
                 .stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
             files::write(&self.dir.join("lint-jobs.log"), &[r.stdout, r.stderr].concat())?;
@@ -1068,6 +1070,23 @@ impl Engine {
             matches!(code.as_str(), "0" | "1").then(|| (code == "0", text))
         }).collect()
     }
+}
+
+/// Steps whose results lint never sees: native code, which may take minutes, and generated assets.
+/// A step that the build file declares may be called the same, but its name has one more word.
+fn unread(step: &str) -> bool {
+    step.split_once(' ').is_some_and(|(_, kind)| matches!(kind, "native" | "prefab" | "assets"))
+}
+
+/// About two fifths of the processor time of a shared lint process went into Java's thorough compiler and the default garbage
+/// collector's work in the background. Methods now have to be called four times as often before the thorough compiler
+/// takes them. Without it lint is faster on a few files, but far slower on large modules. `options` are the user's: Java
+/// refuses to start with a second collector.
+fn lint_tuning(options: &str) -> Vec<&'static str> {
+    let mut o = vec!["-XX:Tier4InvocationThreshold=20000", "-XX:Tier4MinInvocationThreshold=2400",
+        "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"];
+    if !options.split_whitespace().any(|x| x.starts_with("-XX:+Use") && x.ends_with("GC")) { o.push("-XX:+UseParallelGC"); }
+    o
 }
 
 /// How many modules one lint process looks at side by side. Each may need as much heap as lint has alone, and every
@@ -1089,6 +1108,21 @@ fn descriptor_size(modules: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::versioned;
+
+    #[test]
+    fn only_native_code_and_assets_are_left_out() {
+        for step in [":a native", ":a:b prefab", ":a assets"] { assert!(super::unread(step), "{step}"); }
+        for step in [":a kotlin", ":a javac", ":a generate", ":a manifest", ":native kotlin", ":a step assets", ":a step native"] {
+            assert!(!super::unread(step), "{step}");
+        }
+    }
+
+    #[test]
+    fn the_users_garbage_collector_is_the_only_one() {
+        let collector = |options| super::lint_tuning(options).contains(&"-XX:+UseParallelGC");
+        assert!(collector("") && collector("-Xmx4g -XX:+UseStringDeduplication"));
+        assert!(!collector("-Xmx4g -XX:+UseG1GC") && !collector("-XX:+UseZGC"));
+    }
 
     #[test]
     fn runtime_aar_checks_supplement_compile_checks_without_reloading_versions() {
