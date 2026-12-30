@@ -318,11 +318,6 @@ impl Engine {
         // One-shot Kotlin compiles are faster on C1. Resident workers keep
         // their compiled code across builds and already allow C2.
         if !allow_c2 { o.push("-XX:TieredStopAtLevel=1".into()); }
-        if allow_c2 && !crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) {
-            let extra = std::env::var("TANDOOR_SCREEN_JVM").unwrap_or_default();
-            if extra.contains("UseG1GC") { o.retain(|x| x != "-XX:+UseParallelGC"); }
-            o.extend(extra.split_whitespace().map(String::from));
-        }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?; write(&self.dir.join("worker.pid"), w.pid().to_string().as_bytes())?; Ok(w)
     }

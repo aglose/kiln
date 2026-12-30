@@ -190,3 +190,69 @@ not timed again.
 
 Not measured: lint results restored from the action cache on another runner, runs
 without `--offline`, and projects with one combined report, which runs as a whole.
+
+## Optimized builds after a Kotlin edit
+
+The original Gradle comparison recorded wall times, so the [step profile](https://github.com/aglose/tandoor/actions/runs/52810963243)
+repeated the cold build and the same `@Keep` edit on a fresh runner. This used
+the dual-build revision, Zulu 21, four workers, a 6 GiB heap, an offline store
+and no action cache. The times below belong to that runner alone. Both APK
+hashes matched their counterparts in the original comparison.
+
+| Elapsed seconds | Cold | Edit |
+|---|---:|---:|
+| Before shrink | 119.224 | 8.450 |
+| Shrink, including worker replacement | 183.808 | 193.685 |
+| From shrink completion to the end of the graph | 7.505 | 11.281 |
+| Outside the scheduled graph | 0.068 | 0.087 |
+| Whole command | 310.605 | 213.503 |
+| Longest dependency path | 310.536 | 213.415 |
+
+On the edit, R8 occupied 91% of wall time. The critical path went through
+app Kotlin (6.34 s), javac (0.11 s), profile rule expansion (1.95 s), shrink,
+library dex (1.98 s), Compose mapping (8.82 s) and APK packaging (0.48 s).
+On the cold build, eight dependent Kotlin steps accounted for 116.92 s on
+the critical path. The gap between the longest dependency path and elapsed
+graph time was under 0.01 s in both builds. The baseline profile already
+ran alongside Compose mapping. This APK path had no bundle, separate
+global synthetics or vital lint work. Optimized resource shrinking is
+inside R8.
+
+<details>
+<summary>Time summed across scheduled steps, including checks for unchanged inputs</summary>
+
+Parallel work overlaps. Counts cover scheduled nodes, including ones that
+only checked their inputs. Times are seconds.
+
+| Step | Count | Cold | Edit |
+|---|---:|---:|---:|
+| Library resources | 64 | 0.020 | 0.018 |
+| Generate | 17 | 0.142 | 0.040 |
+| Resources | 17 | 0.026 | 0.003 |
+| Manifest | 17 | 0.531 | 0.003 |
+| KSP | 1 | 9.059 | 0.003 |
+| Kotlin | 17 | 268.163 | 6.367 |
+| javac | 17 | 0.383 | 0.114 |
+| Other | 1 | 0.002 | 0.000 |
+| Link | 1 | 0.285 | 0.013 |
+| Java file merge | 1 | 0.039 | 0.009 |
+| Profile rules | 1 | 1.784 | 1.947 |
+| Shrink | 1 | 183.808 | 193.685 |
+| Library dex | 1 | 0.059 | 1.984 |
+| Small resources | 1 | 0.081 | 0.000 |
+| Compose mapping | 1 | 7.207 | 8.817 |
+| Profile | 1 | 0.490 | 0.479 |
+| APK | 1 | 0.238 | 0.481 |
+
+</details>
+
+The [instrumented revision](https://github.com/aglose/tandoor/commit/a9c477c09319922b9e29d68ceaa009d788fdba03)
+recorded dependency edges and elapsed step times. It sampled the active
+worker's Linux CPU counters every 250 ms and summed JVM pause durations.
+Each command started three JVMs. On the edit the first used 13.72 CPU-seconds
+before shrink and the last used 7.99 CPU-seconds after shrink. Although
+three scheduler slots stayed idle during shrink, R8 itself used about 3.7
+of four CPUs. Its JVM used 713.01 CPU-seconds, including 239.43 for C2,
+16.70 for C1, 384.86 for the R8 pool and 27.22 for GC threads. GC pauses
+totaled 8.09 seconds. Cold shrink used 676.44 CPU-seconds, including 234.93
+for C2, with 7.59 seconds of GC pauses.

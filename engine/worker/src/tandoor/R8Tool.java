@@ -8,8 +8,6 @@ import com.android.tools.r8.profile.art.*;
 import com.android.tools.r8.references.Reference;
 import com.android.tools.r8.startup.*;
 import java.io.*;
-import java.lang.management.ManagementFactory;
-import java.util.concurrent.Executors;
 import java.nio.charset.*;
 import java.nio.file.*;
 import java.util.*;
@@ -70,15 +68,7 @@ public final class R8Tool implements Tools.Dexer {
             b.setAndroidResourceProvider(() -> keep); b.setAndroidResourceConsumer((r, h) -> { });
             boolean both = Tools.opt(in, "optimizeRes", "true").equals("true"); b.setResourceShrinkerConfiguration(c -> { if (both) c.enableOptimizedShrinkingWithR8(); return c.setDebugConsumer(file(reports, "resources.txt")).build(); });
         }
-        try { D8Tool.go(say, "R8", () -> {
-            var command = b.build();
-            var test = System.getenv("TANDOOR_SCREEN_POOL");
-            if (test != null && !test.equals("fork")) in.put("threads", List.of(test));
-            var pool = "fork".equals(test) ? Executors.newWorkStealingPool(4) : D8Tool.pool(in);
-            var file = System.getenv("TANDOOR_SCREEN_START");
-            if (file != null) Files.writeString(Path.of(file), Long.toString(ManagementFactory.getRuntimeMXBean().getUptime()));
-            R8.run(command, pool);
-        }, in); } finally { if (rest != null) rest.close(); for (var r : splits) r.close(); }
+        try { D8Tool.go(say, "R8", () -> R8.run(b.build(), D8Tool.pool(in)), in); } finally { if (rest != null) rest.close(); for (var r : splits) r.close(); }
         for (var f : parts) f.stale();
         dex.stale(); if (!Files.exists(reports.resolve("mapping.txt"))) Files.createFile(reports.resolve("mapping.txt")); return List.of();
     }
