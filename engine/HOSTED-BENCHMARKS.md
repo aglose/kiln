@@ -1,7 +1,7 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device` or `all`. The nightly schedule measures debug on the
+`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device`, `plugin` or `all`. The nightly schedule measures debug on the
 default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The Gradle comparisons use HomeSafe
@@ -150,6 +150,43 @@ starting R8 and starts a fresh C1 JVM only if later steps need it. The
 resident server already allows C2 and keeps its shared JVM. A cache hit
 bypasses the switch. This experiment measures clean, optimized builds of
 one app. Smaller shrink jobs may recover less than the extra startup cost.
+
+## Compiler plugins with restored actions
+
+`gh workflow run engine-homesafe.yml --ref BRANCH -f suite=plugin` turns on the
+Skydoves stability plugin in 11 modules of HomeSafe
+[`915a19c`](https://github.com/codeAbode87/HomeSafe/commit/915a19c197659afcdc3ea7a8fa997384a8fb5baa),
+as its CI does. The plugin writes `stability-info.json` for each module. A first debug
+build fills the action cache. Every measured build is a new checkout that has the
+downloads and those actions, but no libraries converted to dex, so all settings convert
+them again. Baseline is the engine before `outputs` (`b1a2e6a`). Undeclared is the engine
+with this change and the same project. Declared names the report folder in
+[`outputs`](COMPILER_PLUGINS.md#declare-what-a-plugin-writes).
+
+These are the four pairs on each runner of
+[this run](https://github.com/aglose/tandoor/actions/runs/52836083267):
+
+| Runner | Setting | Seconds | Median change in pairs | Restored steps |
+|---|---|---|---:|---:|
+| [0](https://github.com/aglose/tandoor/actions/runs/52836083267/job/163557662674), 4 threads, 6 GiB | Baseline | 83.554 / 81.189 / 84.075 / 86.111 | | 46 of 372 |
+| 0 | Undeclared | 80.636 / 80.969 / 83.984 / 84.903 | -0.8% | 46 of 372 |
+| 0 | Declared | 29.344 / 29.146 / 30.215 / 30.403 | -64.4% | 57 of 372 |
+| [1](https://github.com/aglose/tandoor/actions/runs/52836083267/job/163557662692), 2 threads, 3 GiB | Baseline | 115.417 / 125.300 / 115.634 / 114.701 | | 46 of 372 |
+| 1 | Undeclared | 116.562 / 120.567 / 114.302 / 122.286 | -0.1% | 46 of 372 |
+| 1 | Declared | 43.498 / 43.573 / 44.232 / 44.058 | -62.0% | 57 of 372 |
+| [2](https://github.com/aglose/tandoor/actions/runs/52836083267/job/163557662872), 4 threads, 6 GiB | Baseline | 74.638 / 78.598 / 78.905 / 78.898 | | 46 of 372 |
+| 2 | Undeclared | 77.184 / 81.808 / 81.237 / 74.041 | +3.2% | 46 of 372 |
+| 2 | Declared | 29.201 / 29.675 / 29.345 / 27.046 | -62.5% | 57 of 372 |
+| [3](https://github.com/aglose/tandoor/actions/runs/52836083267/job/163557662452), 2 threads, 3 GiB | Baseline | 143.192 / 142.993 / 142.319 / 141.859 | | 46 of 372 |
+| 3 | Undeclared | 142.242 / 142.542 / 142.086 / 140.093 | -0.5% | 46 of 372 |
+| 3 | Declared | 53.197 / 53.221 / 52.741 / 52.186 | -62.9% | 57 of 372 |
+
+Undeclared does the same work as baseline, so its differences show the noise. The build
+that fills the cache took as long with a declaration as without one: 149.9 against
+148.3 seconds, 191.1 against 188.3, 141.6 against 142.4 and 230.2 against 233.2. The
+actions of the 11 modules take 73 MB more on disk (190.6 instead of 117.6 MB, before a
+CI cache compresses them). All 15 APKs of a runner had the same bytes, and so had the
+reports of all 11 modules, whether written or restored.
 
 ## Lint that skips
 
