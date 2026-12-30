@@ -45,6 +45,8 @@ For projects with `lint.checkDependencies`, collect the app report alongside any
 
 The [signing fixture](tests/legacy_signing.py) verifies v1 and v2 on API 21 and 23 APKs, v2 on API 24 and the signatures of both the test and target APKs. It verifies a JCEKS-signed app bundle with `jarsigner` and checks that incorrect passwords leave the previous APK and bundle intact. The [device job](../.github/workflows/engine-device.yml) checks that Android 16 compiled a release fixture using the supplied dex metadata. No signing keys or APKs are uploaded by these checks.
 
+The [unsigned fixture](tests/unsigned.py) builds a bundle and APKs with `--unsigned` in an environment without a key and compares every compressed entry with a signed build. It signs the bundle with `jarsigner`, passes it to bundletool, and checks that a missing key is an error without the option, also in a warm server. Suite `unsigned` of the [migration gate](../.github/workflows/engine-homesafe.yml) does the same with HomeSafe's optimized release bundle.
+
 ## Launch an imported JVM helper
 
 An Android-only import keeps ordinary JVM modules. For a standalone Gradle

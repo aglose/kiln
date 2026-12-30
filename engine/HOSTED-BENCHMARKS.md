@@ -1,7 +1,8 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device` or `all`. The nightly schedule measures debug on the
+`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device`, `defaults`,
+`unsigned` or `all`. The nightly schedule measures debug on the
 default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The Gradle comparisons use HomeSafe

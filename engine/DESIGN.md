@@ -475,6 +475,15 @@ buildTypes [
 
 An explicit build type key takes precedence over a flavor key. If neither supplies one, `unsigned true` on the build type leaves the APK or bundle unsigned for external signing. Imports preserve this setting when Gradle has no key. Older files without a signing choice still use the debug key. Installation and device tests require signed APKs.
 
+`tandoor build --unsigned`, with or without `--bundle`, leaves the signature out whatever the build file says. It reads neither the keystore nor its settings, so the job that builds a release never has to hold the upload key, or a throwaway one:
+
+```sh
+tandoor build :app --variant release --bundle --unsigned --once --locked --json
+jarsigner -keystore upload.jks -signedjar app-release.aab app-release-unsigned.aab upload
+```
+
+The file ends in `-unsigned.aab` or `-unsigned.apk`, and `signed` is false in the JSON report. Apart from the signature, its entries have the same order and the same compressed bytes as in a signed build of the same tree. Building one removes the other, so no old file stays beside it. Only this option and `unsigned true` leave a signature out. If a key is named and cannot be read, the build fails. Sign APKs with `apksigner`, because `jarsigner` only makes the old v1 signature, which Android 11 and later refuse in apps that target them.
+
 For an active non-debug signing configuration, import can write `storeFile { env "RELEASE_STORE_FILE" }` for a configuration named `release`. The absolute path outside the project must belong to just that configuration and match both Gradle's active store and the environment variable exactly. An unmatched external path stays literal. Project-local paths and debug stores keep their existing behavior. The uppercased configuration name also prefixes `_KEY_ALIAS`, `_STORE_PASSWORD` and `_KEY_PASSWORD`.
 
 A locked build reads the variable again, so the store can move. A fresh `tandoor check --gradle` still requires the resolved path to match Gradle's. Verify the public signing certificate fingerprint independently.
