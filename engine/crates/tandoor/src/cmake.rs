@@ -53,7 +53,7 @@ impl Engine {
     /// Where the libraries of a module are, in a folder for each kind of processor.
     pub fn native_libs(&self, m: &Module) -> PathBuf { self.at(&m.path).join("native/libs") }
     /// What CMake and Ninja, or make, may read of the module itself: everything but what others compile.
-    fn native_sources(&self, m: &Module) -> Vec<PathBuf> {
+    pub fn native_sources(&self, m: &Module) -> Vec<PathBuf> {
         let dir = self.p.root.join(&m.dir); let mut l = vec![];
         for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let (p, n) = (e.path(), e.file_name().to_string_lossy().into_owned()); if n.starts_with('.') || n == "build" { continue; } if !p.is_dir() { l.push(p); continue; }
