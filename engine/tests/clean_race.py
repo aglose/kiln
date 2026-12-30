@@ -68,11 +68,14 @@ LINT_SDK = "cmdline-tools;24.0"
 # Each is Gradle with four workers, parallel projects and the project's own configuration cache. `tune` races them.
 PARALLEL = "-XX:+UseParallelGC -Dfile.encoding=UTF-8"
 IN_PROCESS = "-Pkotlin.compiler.execution.strategy=in-process"
+# Tandoor gives its own JVM as much room for compiled code. With less, one JVM for Kotlin and R8 runs out of it.
+ROOM = "-XX:ReservedCodeCacheSize=512m"
 GRADLE = {
     "project": [],
     "6g": [f"-Dorg.gradle.jvmargs=-Xmx6g {PARALLEL}"],
     "6g, Kotlin inside": [f"-Dorg.gradle.jvmargs=-Xmx6g {PARALLEL}", IN_PROCESS],
-    "6g, Kotlin inside, C1": [f"-Dorg.gradle.jvmargs=-Xmx6g -XX:TieredStopAtLevel=1 {PARALLEL}", IN_PROCESS],
+    "6g, Kotlin inside, room": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} {PARALLEL}", IN_PROCESS],
+    "6g, Kotlin inside, room, C1": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} -XX:TieredStopAtLevel=1 {PARALLEL}", IN_PROCESS],
 }
 CHOSEN = {(app, small): "6g, Kotlin inside" for app in CASES for small in (False, True)}
 
