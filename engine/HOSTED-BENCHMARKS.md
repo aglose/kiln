@@ -1,11 +1,12 @@
 # Hosted Android benchmarks
 
-Run the Android migration gate workflow on GitHub with suite `debug`, `lint`,
-`restore` or `all`. The nightly schedule measures debug on the default
-branch. Pull requests run synthetic checks only. Each comparison uses one
+Run the Android migration gate workflow on GitHub with suite `debug`,
+`optimized`, `lint`, `restore` or `all`. The nightly schedule measures debug on the
+default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
-are needed. The source is the published revision named in homesafe_profile.py,
-the last one with both Android build definitions.
+are needed. The Gradle comparisons use HomeSafe
+[`5c903fa`](https://github.com/codeAbode87/HomeSafe/commit/5c903fafb2c5d3898e03519ec8501ad559c2d217),
+the last revision with both Android build definitions.
 
 Debug compares the checked-out Tandoor against the project's Gradle wrapper.
 Both get Zulu 21, two workers, a 4 GiB heap and an untimed online dependency
@@ -16,17 +17,59 @@ Warm repeats the command unchanged. Incremental adds a Kotlin class to core-mode
 Each command starts a new process. The gate compares the APKs, checks the added
 class and verifies byte parity against a clean Tandoor rebuild after the edit.
 
+Optimized uses the same protocol for `benchmarkRelease`, with four workers
+and a 6 GiB heap on each side. Gradle runs `:androidApp:assembleBenchmarkRelease`
+with `--no-daemon --max-workers=4 --no-build-cache`, in-process Kotlin and
+Parallel GC. The project's configuration cache remains enabled. Tandoor runs
+`build :androidApp --variant benchmarkRelease --once --locked` with
+`TANDOOR_CACHE=off`. Both use `--offline` after preparation. Each pair starts
+with fresh project directories and retains dependency stores. Warm and
+incremental commands keep the preceding project outputs.
+
+Both APKs use the tracked debug key and the reviewed fake startup fixture.
+The incremental edit adds a Kotlin class to the app with `@Keep` so R8 has
+to retain it. The gate checks the class, signer, alignment, profileable
+manifest, fixture in DEX, obfuscation, R8 class inventories and baseline
+profiles. It also checks that a clean Tandoor rebuild reproduces the edited
+APK byte for byte. This is a static comparison. It does not measure startup.
+
 Lint compares two pinned engine commits on the same published source and requires
 matching reports. Restore compares two pinned engines using the public release
 example with separate action cache keys. These manual experiments remain pinned
 so future changes to the default branch do not change the candidates.
 
-Only aggregate measurements, per-run numbers and hashes are archived. For debug
-and lint, the summary reports median elapsed time and the largest individual
-process RSS observed by GNU time, which can understate total concurrent memory.
+Only aggregate measurements, per-run numbers and hashes are archived.
+Debug and lint report median elapsed time and the largest individual process
+RSS observed by GNU time, which can understate total concurrent memory.
 A time or memory increase over 10% produces a warning. Two alternating pairs
 are a screening measurement. Repeat on another runner before attributing a
 small change to the engine. Correctness failures stop the run.
+
+## Optimized Gradle comparison
+
+In the [two-pair run](https://github.com/aglose/tandoor/actions/runs/52772300491)
+on a four-CPU Ubuntu runner, the wrapper ran first in pair 1 and Tandoor
+(`532531f`) first in pair 2. Both used Zulu 21. Gradle used its normal
+tiered compilation. Tandoor used C1 with a separate tiered JVM for R8.
+The parity checks passed for every phase. Gradle and Tandoor APKs differ
+in bytes. The two clean Tandoor APKs matched each other, and so did the two
+edited ones.
+
+| Phase | Gradle seconds (1 / 2) | Tandoor seconds (1 / 2) | Gradle median | Tandoor median | Time change |
+|---|---:|---:|---:|---:|---:|
+| Cold | 361.122 / 365.766 | 282.651 / 286.028 | 363.44 | 284.34 | -21.8% |
+| Warm | 8.407 / 8.215 | 1.669 / 1.312 | 8.31 | 1.49 | -82.1% |
+| Incremental | 199.426 / 203.032 | 182.022 / 185.205 | 201.23 | 183.61 | -8.8% |
+
+The original job reported peak process RSS of 112 / 902 / 111 MiB for
+Gradle and 5207 / 27 / 4259 MiB for Tandoor (cold / warm / incremental).
+GNU time can miss Gradle's single-use build JVM even with `--no-daemon`.
+The cold and incremental readings are consistent with measuring the wrapper
+alone. These measurements cannot establish which builder uses less memory.
+The optimized summary now omits the RSS comparison and keeps the raw values
+in the metrics file.
+
+## Tuning
 
 Suite `tune` compares thread, heap and JIT settings for clean debug and optimized
 builds. Its eight jobs run side by side, and each builds with every setting on one
@@ -42,4 +85,65 @@ On four-core runners with 16 GB, against two threads and a 3 GiB heap:
 
 At 6 GiB at least 7.5 GiB of the machine's memory was left. Java's thorough compiler
 (C2) shortens R8 itself but costs more in the Kotlin compiler, so C1 stays the default
-for a process that builds once.
+for Kotlin in a process that builds once.
+
+## Isolating R8
+
+Suite `r8` uses the tuning fixture, HomeSafe
+[`915a19c`](https://github.com/codeAbode87/HomeSafe/commit/915a19c197659afcdc3ea7a8fa997384a8fb5baa)
+and Temurin 21. Each of four fresh runners builds three alternating pairs of
+clean `benchmarkRelease` APKs offline after an untimed preparation. Two start
+with the original engine and two with the changed engine. Both get four
+threads and a 6 GiB heap. Every APK on a runner must have identical bytes.
+
+Wall time includes process startup and shutdown. The shrink step includes
+worker replacement and R8 processing. Peak RSS is the largest single process
+in each command. The minimum available memory sampled across the machine
+every half second also covers concurrent processes.
+
+The [four-runner experiment](https://github.com/aglose/tandoor/actions/runs/52772118825)
+compared `ff1650e` (one C1 JVM) with `f0d70e4` (C1 for compilation, a separate
+tiered JVM for R8). On each runner the median paired reduction in wall time
+exceeded 12%, above the 3% threshold for keeping the change. All 24 measured
+APKs and the four preparation APKs had the same SHA-256 digest,
+`cda873a2a63d20ed5cfcbdc4df761fbb5f6ae037e0d2ee2a1b8310fb10bf4853`.
+
+Each cell shows the original and changed engine, in that order. Times are
+medians in seconds, RSS is the maximum and available memory is the minimum
+in MiB. Percentage changes are medians of the three within-pair changes.
+
+| Runner | Wall (s) | Wall change | Shrink (s) | Shrink change | Peak RSS | Available |
+|---|---:|---:|---:|---:|---:|---:|
+| [0](https://github.com/aglose/tandoor/actions/runs/52772118825/job/163339302626) | 304.0 / 265.9 | -12.4% | 190.3 / 154.0 | -19.1% | 6912 / 5213 | 7728 / 9436 |
+| [1](https://github.com/aglose/tandoor/actions/runs/52772118825/job/163339302884) | 345.0 / 296.9 | -13.6% | 219.7 / 171.8 | -20.6% | 6916 / 5245 | 8018 / 9688 |
+| [2](https://github.com/aglose/tandoor/actions/runs/52772118825/job/163339303027) | 331.5 / 289.4 | -13.6% | 211.3 / 168.7 | -21.2% | 6952 / 5258 | 8000 / 9673 |
+| [3](https://github.com/aglose/tandoor/actions/runs/52772118825/job/163339302722) | 398.6 / 339.0 | -15.0% | 252.2 / 194.4 | -22.9% | 6913 / 5213 | 7992 / 9674 |
+
+<details>
+<summary>All three pairs on each runner</summary>
+
+The first column gives the runner and pair number. Values remain in
+original / changed order even when the split JVM ran first.
+
+| Pair | First | Wall (s) | Wall change | Shrink (s) | Peak RSS (MiB) | Available (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| 0.1 | C1 | 304.022 / 267.877 | -11.9% | 191.2 / 156.1 | 6908 / 5213 | 7742 / 9436 |
+| 0.2 | split | 304.822 / 265.922 | -12.8% | 190.3 / 154.0 | 6912 / 5179 | 7728 / 9479 |
+| 0.3 | C1 | 297.766 / 260.847 | -12.4% | 186.8 / 148.7 | 6673 / 5125 | 7972 / 9536 |
+| 1.1 | split | 345.360 / 292.851 | -15.2% | 219.7 / 169.7 | 6908 / 5188 | 8038 / 9768 |
+| 1.2 | C1 | 345.000 / 300.150 | -13.0% | 220.5 / 175.3 | 6916 / 5245 | 8018 / 9688 |
+| 1.3 | split | 343.588 / 296.855 | -13.6% | 216.5 / 171.8 | 6889 / 5152 | 8068 / 9790 |
+| 2.1 | C1 | 331.470 / 286.373 | -13.6% | 211.3 / 165.7 | 6906 / 5258 | 8048 / 9673 |
+| 2.2 | split | 337.369 / 291.276 | -13.7% | 215.4 / 169.7 | 6881 / 5167 | 8074 / 9790 |
+| 2.3 | C1 | 327.792 / 289.419 | -11.7% | 207.6 / 168.7 | 6952 / 5048 | 8000 / 9912 |
+| 3.1 | split | 397.749 / 341.394 | -14.2% | 252.0 / 195.9 | 6900 / 5175 | 7993 / 9740 |
+| 3.2 | C1 | 398.653 / 336.944 | -15.5% | 253.5 / 192.6 | 6889 / 5118 | 8000 / 9777 |
+| 3.3 | split | 398.608 / 338.995 | -15.0% | 252.2 / 194.4 | 6913 / 5213 | 7992 / 9674 |
+
+</details>
+
+For a one-shot build, Tandoor waits for the compiler JVM to exit before
+starting R8 and starts a fresh C1 JVM only if later steps need it. The
+resident server already allows C2 and keeps its shared JVM. A cache hit
+bypasses the switch. This experiment measures clean, optimized builds of
+one app. Smaller shrink jobs may recover less than the extra startup cost.

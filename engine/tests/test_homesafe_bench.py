@@ -28,6 +28,9 @@ class HostedBenchmark(unittest.TestCase):
         self.assertEqual(result["warm"]["tandoor"]["seconds"], 3)
         self.assertEqual(result["warm"]["time_delta_pct"], -25)
         self.assertEqual(result["cold"]["memory_delta_pct"], 20)
+        optimized = summarize(rows, names, compare_rss=False)
+        self.assertNotIn("memory_delta_pct", optimized["cold"])
+        self.assertEqual(optimized["cold"]["time_delta_pct"], -25)
 
     def test_optimized_commands_keep_the_wrapper_offline_and_kotlin_in_process(self):
         commands = build_commands(Path("/bin"), VARIANT)

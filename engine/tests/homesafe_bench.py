@@ -20,7 +20,7 @@ def order(names, index):
     return names if index % 2 == 0 else names[::-1]
 
 
-def summarize(rows, names):
+def summarize(rows, names, *, compare_rss=True):
     result = {}
     for phase in sorted({r["phase"] for r in rows}):
         stats = {}
@@ -30,7 +30,8 @@ def summarize(rows, names):
                                peak_kib=max(r["peak_kib"] for r in samples))
         left, right = [stats[n] for n in names]
         stats["time_delta_pct"] = round(100 * (right["seconds"] / left["seconds"] - 1), 1)
-        stats["memory_delta_pct"] = round(100 * (right["peak_kib"] / left["peak_kib"] - 1), 1)
+        if compare_rss:
+            stats["memory_delta_pct"] = round(100 * (right["peak_kib"] / left["peak_kib"] - 1), 1)
         result[phase] = stats
     return result
 
@@ -188,21 +189,32 @@ def main(suite):
         raise ValueError
     with TemporaryDirectory() as temp:
         names, rows = measure(suite, Path(temp).resolve())
-    summary = summarize(rows, names)
+    # The optimized Gradle wrapper can exit without reaping its single-use
+    # daemon. GNU time then sees only the launcher. Keep raw samples for diagnosis.
+    compare_rss = suite != "optimized"
+    summary = summarize(rows, names, compare_rss=compare_rss)
     metrics = dict(source=REVISION, harness=os.environ["GITHUB_SHA"], suite=suite, samples=rows,
                    summary=summary, cpu_count=os.cpu_count(), image=os.getenv("ImageVersion"))
     Path("metrics.json").write_text(json.dumps(metrics, indent=2))
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         print(f"## {names[1]} compared with {names[0]} · two alternating pairs", file=out)
-        print("Median seconds and maximum individual process RSS in MiB. Positive deltas are worse.", file=out)
-        print(f"|Phase|{names[0]} s|{names[1]} s|Time change|{names[0]} MiB|{names[1]} MiB|Memory change|", file=out)
-        print("|---|---:|---:|---:|---:|---:|---:|", file=out)
+        print("Median seconds. Positive deltas are worse.", file=out)
+        header = f"|Phase|{names[0]} s|{names[1]} s|Time change|"
+        if compare_rss:
+            print("Memory is maximum individual process RSS.", file=out)
+            header += f"{names[0]} MiB|{names[1]} MiB|Memory change|"
+        else:
+            print("GNU time can miss the Gradle build JVM, so RSS is not comparable.", file=out)
+        print("\n" + header, file=out)
+        print("|---|---:|---:|---:|" + ("---:|---:|---:|" if compare_rss else ""), file=out)
         for phase, stats in summary.items():
             a, b = [stats[n] for n in names]
-            print(f"|{phase}|{a['seconds']:.2f}|{b['seconds']:.2f}|{stats['time_delta_pct']:+}%|"
-                  f"{a['peak_kib']/1024:.0f}|{b['peak_kib']/1024:.0f}|{stats['memory_delta_pct']:+}%|", file=out)
+            row = f"|{phase}|{a['seconds']:.2f}|{b['seconds']:.2f}|{stats['time_delta_pct']:+}%|"
+            if compare_rss:
+                row += f"{a['peak_kib']/1024:.0f}|{b['peak_kib']/1024:.0f}|{stats['memory_delta_pct']:+}%|"
+            print(row, file=out)
             for key in ("time_delta_pct", "memory_delta_pct"):
-                if stats[key] > 10:
+                if stats.get(key, 0) > 10:
                     print(f"::warning::{phase} {key} increased by {stats[key]}%")
 
 
