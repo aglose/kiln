@@ -74,7 +74,7 @@ pub fn run(root: &Path, args: &[String], out: &Out) -> Res {
     let there = o.commit.as_ref().map(|c| Checkout::of(root, c)).transpose();
     let mut found = there.as_ref().map_err(String::clone).and_then(|there| {
         let (at, links) = there.as_ref().map_or((root, &[][..]), |t| (&*t.root, &t.submodules));
-        let (mut found, failed) = match find(at, links, &o) { Ok(f) => (f, None), Err(e) => (Found::default(), Some(e)) };
+        let (mut found, failed) = match find(at, root, links, &o) { Ok(f) => (f, None), Err(e) => (Found::default(), Some(e)) };
         // Messages name files of this machine, and a key may be printed where others read it.
         let places = [(Some(at.to_path_buf()), "the project"), (found.sdk.clone(), "the Android SDK"), (std::env::var_os("HOME").map(PathBuf::from), "~")];
         found.unknown = found.unknown.iter().map(|w| without(w, &places)).collect();
@@ -222,7 +222,8 @@ impl Inputs<'_> {
     }
 }
 
-fn find(root: &Path, submodules: &[PathBuf], o: &Asked) -> Res<Found> {
+/// `root` has the files, and `built` is where a build of them would run: another folder if they are those of a commit.
+fn find(root: &Path, built: &Path, submodules: &[PathBuf], o: &Asked) -> Res<Found> {
     let root = &root.canonicalize().map_err(files::err(root))?;
     let (mut p, l) = (crate::load(root)?, crate::read_lock(root)?.ok_or_else(|| format!("there is no {}: run `tandoor lock`", lock::FILE))?);
     crate::with_referenced_fixtures(&mut p);
@@ -246,10 +247,17 @@ fn find(root: &Path, submodules: &[PathBuf], o: &Asked) -> Res<Found> {
     set("what is built", hash([&*app.path, &e.v.name, if o.bundle { "bundle" } else { "apk" }]));
     set("system", hash([std::env::consts::OS, std::env::consts::ARCH]));
     set("libraries and tools", libraries(e, app, &all, o.bundle, &mut i)?);
-    for (name, text) in settings(e, root, &all, &mut found.values)? { set(&name, text); }
+    let described: Vec<&Module> = all.iter().chain(&packs).copied().collect();
+    for (name, text) in settings(e, root, &described, &mut found.values)? { set(&name, text); }
     let native = all.iter().any(|m| m.features.native_code.is_some());
     let environment = FOR_JAVA.iter().chain(FOR_NATIVE.iter().filter(|_| native));
     set("environment of the tools", hash(environment.flat_map(|n| [n.to_string(), std::env::var_os(n).map_or("-".into(), |v| format!("={}", v.to_string_lossy()))])));
+    // The debug information of C and C++ has the folders of the sources and headers in it. It is stripped, but not the build ID,
+    // which is a hash of all that.
+    if native {
+        let built = built.canonicalize().map_err(files::err(built))?;
+        set("folders, which native code notes", hash([s(&built), s(&crate::engine::out_dir(&built)), s(&e.sdk_root()?)]));
+    }
     // Android's build notes the commit in every application that is not for debugging, and Crashlytics in its resources.
     if !e.debuggable(app) {
         if o.ignore_commit { found.ignored.push("the commit that the application says it was made from"); }
@@ -355,7 +363,8 @@ fn settings(e: &Engine, root: &Path, all: &[&Module], names: &mut Vec<String>) -
         let other = |path: &str| [("buildTypes", &chosen), ("sources", &sets), ("flavors", &v.flavors.iter().cloned().collect())].iter()
             .any(|(of, wanted)| path.strip_prefix(of).and_then(|r| r.strip_prefix("[\"")).and_then(|r| r.split_once("\"]")).is_some_and(|(name, _)| !wanted.contains(name)));
         let mut k = vec![m.dir.clone(), v.name.clone(), format!("{:?}", v.flavors), format!("{sets:?}")];
-        for v in shown.shown(n).into_iter().filter(|v| !NOT_BUILT.contains(&first(&v.path).as_str()) && !other(&v.path)) { text(v.path, v.value, &mut k)?; }
+        // Test fixtures that an application uses are a module of their own, with the build file of the one they belong to.
+        for v in shown.shown(n).into_iter().filter(|v| (m.is_synthetic() || !NOT_BUILT.contains(&first(&v.path).as_str())) && !other(&v.path)) { text(v.path, v.value, &mut k)?; }
         out.push((format!("{} settings", m.path), hash(k)));
     }
     let mut k = vec![];

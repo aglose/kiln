@@ -1,6 +1,6 @@
 """Check that `tandoor key` changes exactly when the APK can, and that a build reads nothing which the key leaves out.
 
-    python3 -B tests/build_key.py [--no-build] [debug|release|files]…   the sample below: edits of a variant, a cut-down copy, strace
+    python3 -B tests/build_key.py [--no-build] [debug|release|bundle|files]…   the sample below: edits of a variant, a cut-down copy, strace
     python3 -B tests/build_key.py cut PROJECT :app ARGUMENT…     a copy with only the files of the key builds the same APK
     python3 -B tests/build_key.py reads PROJECT :app ARGUMENT…   every path a build asks for, also in vain, against the key
 
@@ -26,6 +26,7 @@ import time
 EXAMPLE = Path(__file__).resolve().parents[1] / "example"
 # What an unpacked project has besides its files.
 OUTPUTS = (".tandoor", ".git")
+FOLDERS = "folders, which native code notes"
 # False for a project that somebody names.
 SAMPLE = True
 
@@ -60,7 +61,11 @@ def build(root, *args, env=None):
     report = json.loads(r.stdout)
     # What a compiler says about somebody else's project does not belong in a log.
     assert r.returncode == 0 and report["ok"], json.dumps(report)[-3000:] + r.stderr[-3000:] if SAMPLE else "the build failed"
-    return sha256(root / report["apk"])
+    return sha256(root / made(report))
+
+
+def made(report):
+    return report.get("bundle") or report["apk"]
 
 
 def without_lint(root, args):
@@ -85,12 +90,17 @@ def ndk():
     return found[-1].name if found and cmake.is_file() else None
 
 
-def fixture(root):
+def keystore(path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["keytool", "-genkeypair", "-keystore", path, "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey",
+                    "-dname", "CN=Android Debug,O=Android,C=US", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000"], check=True, capture_output=True)
+
+
+def fixture(root, with_native=True):
     """The example with one of every kind of input that needs no other library."""
     shutil.copytree(EXAMPLE, root, ignore=shutil.ignore_patterns(".tandoor"))
-    app, native, steps = root / "app", ndk(), None
-    subprocess.run(["keytool", "-genkeypair", "-keystore", app / "debug.keystore", "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey",
-                    "-dname", "CN=Android Debug,O=Android,C=US", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000"], check=True, capture_output=True)
+    app, native, steps = root / "app", ndk() if with_native else None, None
+    keystore(app / "debug.keystore")
     shutil.copy(app / "debug.keystore", root.parent / "first.keystore")
     try:
         with TemporaryDirectory() as temp:
@@ -272,7 +282,7 @@ def release_edits(root, builds):
     e.end()
 
 
-def commits(root, builds):
+def commits(root, builds, native):
     """The key of a commit is that of a new checkout of it, whatever lies around in this one."""
     write(root / ".gitignore", ".tandoor/\nlocal.properties\n")
     git(root, "init", "-q", "-b", "main")
@@ -306,14 +316,47 @@ def commits(root, builds):
         git(copy, "checkout", "-q", "--detach", first)
         shutil.copy(root / "local.properties", copy)
         for v in (debug, release):
-            assert key(copy, *v)[0] == key(root, *v, "--commit", first)[0], f"{v}: another folder has another key"
-        if builds:
-            a, b = build(copy, *release), build(root, *release)
-            assert a != b, "two commits with the same release"
+            assert moved(key(copy, *v)[1], key(root, *v, "--commit", first)[1]) == ([FOLDERS] if native else []), v
+        if builds and not native:
+            there = Path(temp).resolve() / "there"
+            whole(copy, there)
+            assert key(there, *debug)[0] == key(copy, *debug)[0] and build(there, *debug) == build(copy, *debug), "another APK in another folder"
+            git(copy, "checkout", "-q", second)
+            assert build(there, *release) != build(copy, *release), "two commits with the same release"
     assert git(root, "status", "--porcelain") == status, "the checkout was touched"
     left = subprocess.run(["tandoor", "key", *debug, "--commit", "no-such-commit"], cwd=root, capture_output=True, text=True)
     assert left.returncode and not left.stdout and "does not have the commit" in left.stderr, left
     print("ok    commits, other folders and what is not committed", flush=True)
+
+
+def bundle_fixture(root):
+    """An application with dynamic features and asset packs, whose bundle has much that no APK has."""
+    from features_assetpacks import SOURCES, TANDOOR
+    for name, text in {**SOURCES, **TANDOOR}.items():
+        write(root / name, text.replace("tools { kotlin", 'tools { androidBuildTools "36.0.0", kotlin'))
+    app = root / "app/tandoor.xdl"
+    app.write_text(app.read_text().replace("androidApplication {", 'androidApplication {\n  debugKeystore "debug.keystore"', 1))
+    keystore(root / "app/debug.keystore")
+    subprocess.run(["tandoor", "lock", "--variant", "release"], cwd=root, check=True, stdout=subprocess.DEVNULL)
+    return SOURCES
+
+
+def bundle_edits(root, builds, sources):
+    """Every file of the features and packs, one after another."""
+    e = Edits(root, builds, ":app", "--variant", "release", "--bundle")
+    assert e.key != key(root, ":app", "--variant", "release")[0], "an APK and a bundle with one key"
+    more = {".kt": "\nclass Added%s\n", ".xml": "<!-- %s -->\n", ".java": "// %s\n", ".pro": "-keep class sample.%s\n"}
+    for name in sorted(sources):
+        module, inside = name.split("/", 1)
+        kind = "/".join(inside.split("/")[:3]) if inside.startswith("src/") else inside
+        text = more.get(Path(name).suffix, "%s\n") % "One"
+        same = "/src/test/" in name
+        # Comments change no bundle, and R8 drops a class that nobody uses.
+        e("same" if same else "new", "a file", name, lambda p, text=text: write(p, p.read_text() + text), None if same else f":{module} {'assets' if module in ('startpack', 'levels') else kind}",
+          bytes_too="assets/" in name)
+    e("new", "how a pack is delivered", "levels/tandoor.xdl", ("on-demand", "fast-follow"))
+    e("new", "a setting of a feature", "extras/tandoor.xdl", ("buildConfig [:]", 'buildConfig [MORE: "x"]'), ":extras settings", bytes_too=False)
+    e.end()
 
 
 def whole(root, to):
@@ -342,19 +385,29 @@ def copy_of(root, to, args):
 def cut(root, args):
     build_args = [a for a in args if a != "--ignore-commit"]
     with TemporaryDirectory() as temp:
-        full, copy = Path(temp).resolve() / "full", Path(temp).resolve() / "cut"
+        temp = Path(temp).resolve()
+        full, copy = temp / "full", temp / "cut"
         whole(root, full)
         k, files = copy_of(root, copy, args)
         before = sum(p.is_file() for p in full.rglob("*"))
         assert files < before, "nothing was left out"
         for r in (full, copy):
             without_lint(r, args)
-            assert key(r, *args)[0] == k, moved(key(root, *args)[1], key(r, *args)[1])
-        with ThreadPoolExecutor(2) as pool:
-            a, b = pool.map(lambda r: build(r, *build_args), (full, copy))
-        assert a == b, "another APK without the files that the key leaves out"
+            parts = moved(key(root, *args)[1], key(r, *args)[1])
+            assert parts in ([], [FOLDERS]), parts
+        shas = []
+        # Native code notes its folder, so then both are built in the same one, after another.
         for r in (full, copy):
-            assert key(r, *args)[0] == k, "a build changed the key"
+            place = temp / "same" if parts else r
+            if parts:
+                r.rename(place)
+            k = key(place, *args)[0]
+            shas.append((k, build(place, *build_args)))
+            assert key(place, *args)[0] == k, "a build changed the key"
+            if parts:
+                place.rename(temp / f"built-{r.name}")
+        (k, a), b = shas
+        assert (k, a) == b, "another APK without the files that the key leaves out"
     print(f"ok    the same APK {a[:12]} from all {before} files and from the {files} of the key", flush=True)
 
 
@@ -438,19 +491,21 @@ def reads(root, args, plain=False):
         sys.exit("needs strace")
     build_args = [a for a in args if a != "--ignore-commit"]
     with TemporaryDirectory() as temp:
-        temp, first = Path(temp).resolve(), key(root, *args)[0]
+        temp, before = Path(temp).resolve(), key(root, *args)[1]
         whole(root, temp / "project")
         root = temp / "project"
         without_lint(root, args)
         k, said = key(root, *args)
-        assert k == first and k, said["unknown"]
+        assert k and moved(before, said) in ([], [FOLDERS]), said["unknown"]
         expected = build(root, *build_args)
-        out = temp / "out"
+        # In the same folder, because native code notes it.
+        out = root / ".tandoor"
+        shutil.rmtree(out)
         r = subprocess.run(["strace", "-f", "-qq", "-y", "--seccomp-bpf", "-s", "4096", "-e", "trace=%file", "-o", temp / "trace",
                             "tandoor", "build", *build_args, "--once", "--locked", "--offline", "--json"], cwd=root, text=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, env={**os.environ, "TANDOOR_CACHE": "off", "TANDOOR_OUT": str(out)})
+                           stderr=subprocess.DEVNULL, env={**os.environ, "TANDOOR_CACHE": "off"})
         report = json.loads(r.stdout)
-        assert report["ok"] and sha256(root / report["apk"]) == expected, "another APK under strace"
+        assert report["ok"] and sha256(root / made(report)) == expected, "another APK under strace"
         seen = asked(temp / "trace", root)
         (temp / "trace").unlink()
         ours = {str(root / f) for f in {*said["files"], *said["model"]}}
@@ -464,8 +519,6 @@ def reads(root, args, plain=False):
                 why["outputs of this build"] += 1
             elif p == root / ".git" or root / ".git" in p.parents:
                 why["the commit, a part of its own"] += 1
-            elif p == root / ".tandoor" or root / ".tandoor" in p.parents:
-                why["outputs of other builds"] += 1
             elif root in p.parents or p == root:
                 if path in ours:
                     why["files of the key"] += 1
@@ -484,7 +537,7 @@ def reads(root, args, plain=False):
 
         # A file that comes to be where the build looked, or in a folder that it lists, has to change the key.
         def probe(work):
-            copy, places = work
+            copy, places, k = work
             found = Counter()
             for p, what in places:
                 at = copy / p.relative_to(root)
@@ -504,10 +557,14 @@ def reads(root, args, plain=False):
         why["folders that are only looked at"] += sum(not listed for _, listed in folders)
         n = min(8, os.cpu_count() or 2)
         copies = [temp / f"copy{i}" for i in range(n)]
+        same = []
         for c in copies:
-            assert copy_of(root, c, args)[0] == key(c, *args)[0] == k
+            copy_of(root, c, args)
+            now, answer = key(c, *args)
+            assert moved(said, answer) in ([], [FOLDERS])
+            same.append(now)
         with ThreadPoolExecutor(n) as pool:
-            for found in pool.map(probe, [(c, places[i::n]) for i, c in enumerate(copies)]):
+            for found in pool.map(probe, [(c, places[i::n], same[i]) for i, c in enumerate(copies)]):
                 for (good, what), count in found.items():
                     if good == "ok":
                         why[what] += count
@@ -537,14 +594,20 @@ def main():
         global SAMPLE
         SAMPLE = False
         return {"cut": cut, "reads": reads}[o.what[0]](Path(o.what[1]).resolve(), [*o.what[2:], *rest])
-    parts = o.what or ["debug", "release", "files"]
-    assert not rest and set(parts) <= {"debug", "release", "files"}, "unknown arguments"
+    parts = o.what or ["debug", "release", "bundle", "files"]
+    assert not rest and set(parts) <= {"debug", "release", "bundle", "files"}, "unknown arguments"
     with TemporaryDirectory() as folder:
         folder = Path(folder).resolve()
+        if "bundle" in parts:
+            root = folder / "bundle"
+            bundle_edits(root, not o.no_build, bundle_fixture(root))
+            if not o.no_build:
+                cut(root, [":app", "--variant", "release", "--bundle"])
+        if parts == ["bundle"]:
+            return
         root = folder / "project"
         steps, native = fixture(root)
-        subprocess.run(["keytool", "-genkeypair", "-keystore", folder / "second.keystore", "-storepass", "android", "-keypass", "android", "-alias", "androiddebugkey",
-                        "-dname", "CN=Android Debug,O=Android,C=US", "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000"], check=True, capture_output=True)
+        keystore(folder / "second.keystore")
         if "debug" in parts:
             debug_edits(root, not o.no_build, steps, native)
         if "release" in parts:
@@ -557,7 +620,11 @@ def main():
                         reads(root, [":app", "--variant", variant], plain=True)
                     else:
                         print("no strace here, so nothing watched what the build read", flush=True)
-            commits(root, not o.no_build)
+            commits(root, not o.no_build, native)
+            if native:
+                root = folder / "no-native"
+                fixture(root, with_native=False)
+                commits(root, not o.no_build, False)
 
 
 if __name__ == "__main__":
