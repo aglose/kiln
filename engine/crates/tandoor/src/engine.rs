@@ -99,6 +99,7 @@ impl std::ops::Deref for Engine {
 #[derive(Default)]
 struct Compiler {
     workers: Workers,
+    shared_kotlin: std::sync::atomic::AtomicBool,
     heap: OnceLock<String>,
     dirs: Mutex<BTreeSet<PathBuf>>,
 }
@@ -338,7 +339,33 @@ impl Engine {
     }
     /// Megabytes that the steps of a build may need together. Most of them work in the one JVM, so a larger heap has room for more of them.
     pub fn step_memory(&self) -> u32 { step_memory(self.heap(), &std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default()) }
-    fn start_worker(&self, allow_c2: bool) -> Res<Worker> {
+    /// The measured win requires both kinds of Kotlin modules. Do not opt
+    /// unrelated builds into a different JIT just because they are large.
+    pub fn plan_compiler(&self, plan: &crate::build::Plan<'_>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if crate::server::STAYS.load(Relaxed) || self.threads < 4 || self.step_memory() < 5200
+            || self.p.kotlin_version != "2.5.0" || self.lock.parts("metro").next().is_none()
+            || !plan.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink"))
+            || self.saved.lock().unwrap().steps.keys().any(|s| s.ends_with(" kotlin"))
+            || settings::Machine::here().threads() < 4 { return; }
+        let modules = plan.steps.iter().filter_map(|s| s.name.strip_suffix(" kotlin"))
+            .filter_map(|id| self.p.module(id)).filter(|m| !self.kotlin_preload(m, "kotlin").is_empty());
+        let sources = modules.flat_map(|m| {
+            self.written(m).into_iter().filter(|f| f.extension().is_some_and(|x| x == "kt"))
+                .filter_map(move |file| Some((m.features.metro.is_some(), fs::metadata(file).ok()?.len())))
+        });
+        self.compiler.shared_kotlin.store(large_metro_build(sources), Relaxed);
+    }
+
+    pub fn finish_compiler_plan(&self) {
+        self.compiler.shared_kotlin.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn shared_kotlin(&self) -> bool {
+        self.compiler.shared_kotlin.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn start_worker(&self, shrink: bool) -> Res<Worker> {
         let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
         let heap = self.heap(); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
@@ -349,7 +376,8 @@ impl Engine {
         }
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
-        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), allow_c2) {
+        if shrink { self.finish_compiler_plan(); }
+        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), shrink, self.shared_kotlin()) {
             o.push(flag.into());
         }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
@@ -638,18 +666,46 @@ fn shared_descriptions_reuse_only_exact_bytes_and_share_the_app_budget() {
     assert!(cache.kmp.lines.is_empty());
 }
 
-/// Resident workers reuse compiled code. For a single build Kotlin is faster
-/// with C1, and R8 spends less CPU time in C2 with a smaller hot inline limit.
-fn worker_jit(stays: bool, allow_c2: bool) -> Option<&'static str> {
-    if stays { return None; }
-    Some(if allow_c2 { "-XX:FreqInlineSize=100" } else { "-XX:TieredStopAtLevel=1" })
+/// Four MiB of Kotlin is a size heuristic. The measurements cover a larger app.
+/// Stop walking once we have seen enough source and both plugin configurations.
+fn large_metro_build(sources: impl Iterator<Item = (bool, u64)>) -> bool {
+    let (mut metro, mut regular, mut bytes) = (false, false, 0u64);
+    for (uses_metro, size) in sources {
+        metro |= uses_metro;
+        regular |= !uses_metro;
+        bytes = bytes.saturating_add(size);
+        if metro && regular && bytes >= 4 * 1024 * 1024 { return true; }
+    }
+    false
 }
 
 #[test]
-fn only_the_one_shot_shrinker_limits_hot_inlining() {
-    assert_eq!(worker_jit(false, true), Some("-XX:FreqInlineSize=100"));
-    assert_eq!(worker_jit(false, false), Some("-XX:TieredStopAtLevel=1"));
-    assert_eq!(worker_jit(true, true), None);
+fn only_large_builds_with_both_kinds_of_module_share_kotlin() {
+    let mib = 1024 * 1024;
+    assert!(!large_metro_build([(true, 9 * mib)].into_iter()));
+    assert!(!large_metro_build([(false, 9 * mib)].into_iter()));
+    assert!(!large_metro_build([(true, mib), (false, mib)].into_iter()));
+    assert!(large_metro_build([(false, 3 * mib), (true, mib)].into_iter()));
+    assert!(large_metro_build([(true, 4 * mib), (false, 1)].into_iter()));
+}
+
+/// R8 and long Kotlin compiles benefit from different hot inlining
+/// limits. Shorter tasks finish sooner without waiting for C2.
+fn worker_jit(stays: bool, shrink: bool, long: bool) -> Option<&'static str> {
+    if stays { return None; }
+    if shrink { return Some("-XX:FreqInlineSize=100"); }
+    Some(if long { "-XX:FreqInlineSize=40" } else { "-XX:TieredStopAtLevel=1" })
+}
+
+#[test]
+fn one_shot_workers_choose_jit_by_job() {
+    for long in [true, false] {
+        assert_eq!(worker_jit(false, true, long), Some("-XX:FreqInlineSize=100"));
+        assert_eq!(worker_jit(true, true, long), None);
+        assert_eq!(worker_jit(true, false, long), None);
+    }
+    assert_eq!(worker_jit(false, false, true), Some("-XX:FreqInlineSize=40"));
+    assert_eq!(worker_jit(false, false, false), Some("-XX:TieredStopAtLevel=1"));
 }
 
 /// What the steps say they need was measured with a heap of 3 GB and 2600 MB for all of them. A larger heap gives them the same share, a smaller one
