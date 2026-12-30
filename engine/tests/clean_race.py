@@ -75,6 +75,8 @@ GRADLE = {
     "6g": [f"-Dorg.gradle.jvmargs=-Xmx6g {PARALLEL}"],
     "6g, Kotlin inside": [f"-Dorg.gradle.jvmargs=-Xmx6g {PARALLEL}", IN_PROCESS],
     "6g, Kotlin inside, room": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} {PARALLEL}", IN_PROCESS],
+    # What Tandoor does itself: the quick compiler for Kotlin, the thorough one for R8, in JVMs of their own.
+    "6g, Kotlin daemon with C1": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} {PARALLEL}", f"-Pkotlin.daemon.jvmargs=-Xmx4g {ROOM} -XX:TieredStopAtLevel=1 {PARALLEL}"],
     "6g, Kotlin inside, room, C1": [f"-Dorg.gradle.jvmargs=-Xmx6g {ROOM} -XX:TieredStopAtLevel=1 {PARALLEL}", IN_PROCESS],
 }
 CHOSEN = {(app, small): "6g, Kotlin inside" for app in CASES for small in (False, True)}
@@ -548,7 +550,9 @@ def offline(tune=False):
         stop_all()
     rows = []
     if tune:
-        names = list(GRADLE)
+        names = [n for n in os.environ.get("SETTINGS", "").split(";") if n] or list(GRADLE)
+        if not set(names) <= set(GRADLE):
+            raise Failed("no such settings")
         plan = [(i // len(names) + 1, "gradle", name) for i, name in enumerate(names + names[::-1])]
     else:
         plan = [(pair, tool, None) for pair, tool in schedule(PAIRS["offline"], runner)]
@@ -858,7 +862,7 @@ def tuning(metrics):
         if m["kind"] != "tune":
             continue
         lines += [f"#### Gradle settings, {m['app']} {m['case']}, runner {m['runner']}", "", "|Settings|Seconds|Memory MiB|", "|---|---:|---:|"]
-        for name in GRADLE:
+        for name in dict.fromkeys(r["settings"] for r in m["samples"]):
             rows = [r for r in m["samples"] if r["settings"] == name]
             lines.append(f"|{name}|{' / '.join(str(r['seconds']) for r in rows)}|{max(r['used_mib'] for r in rows)}|")
         lines.append("")

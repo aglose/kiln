@@ -13,6 +13,7 @@ on:
       tandoor: { description: Commit or branch of the Tandoor engine, type: string, default: main }
       runners: { description: How many runners for each case, type: choice, options: ['1', '2', '3', '4'], default: '2' }
       parallel: { description: How many jobs of each kind at once, type: string, default: '4' }
+      settings: { description: "tune: names from GRADLE in clean_race.py, with ; between them. Empty for all", type: string, default: "" }
 permissions: { contents: read }
 
 jobs:
@@ -97,7 +98,7 @@ jobs:
           chmod +x "$RUNNER_TEMP"/engine/*
           python3 -Bu harness/engine/tests/clean_race.py prepare
       - name: Race
-        env: { KIND: "${{ matrix.kind }}" }
+        env: { KIND: "${{ matrix.kind }}", SETTINGS: "${{ inputs.settings }}" }
         run: python3 -Bu harness/engine/tests/clean_race.py "$KIND"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "metrics-${{ matrix.app }}-${{ matrix.case }}-${{ matrix.kind }}-${{ matrix.runner }}", path: metrics.json, if-no-files-found: error, retention-days: 30 }
