@@ -1,0 +1,67 @@
+name: Linux engine prebuilt
+on:
+  pull_request:
+    paths: [.github/workflows/engine-prebuilt.yml, engine/install_prebuilt.py, engine/tests/test_install_prebuilt.py]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Attest and publish a Linux x64 prerelease for this main commit
+        type: boolean
+        default: false
+
+permissions: { contents: read }
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - run: python3 -m unittest discover -s engine/tests -p test_install_prebuilt.py
+      - name: Build and smoke-test the locked CLI
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(uname -sm)" = 'Linux x86_64'
+          cargo build --locked --release --manifest-path engine/Cargo.toml -p tandoor
+          mkdir dist
+          cp engine/target/release/tandoor dist/tandoor-linux-x64
+          (cd engine/example && ../../dist/tandoor-linux-x64 check)
+          cd dist
+          sha256sum tandoor-linux-x64 | tee tandoor-linux-x64.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: linux-engine
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.repository == 'aglose/tandoor' && github.ref == 'refs/heads/main'
+    concurrency: engine-prebuilt-${{ github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: linux-engine }
+      - name: Check transferred bytes
+        run: cmp <(sha256sum tandoor-linux-x64) tandoor-linux-x64.sha256
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with: { subject-path: tandoor-linux-x64 }
+      - name: Verify provenance before creating a new prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh attestation verify tandoor-linux-x64 --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_WORKFLOW_REF%@*}" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          gh release create "engine-$GITHUB_SHA" tandoor-linux-x64 tandoor-linux-x64.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "Linux x64 engine $GITHUB_SHA" --notes "Ubuntu 24.04. Verify with engine/install_prebuilt.py."
