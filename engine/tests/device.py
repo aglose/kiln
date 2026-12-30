@@ -344,8 +344,21 @@ class StandaloneDeviceTest {
         reports = json.loads(subprocess.check_output([*batch, ":app", ":greeting", ":standalone"], cwd=proj))
         assert reports == [r_app, r_lib, r_st], reports
         check_clean_build()
+        lock_bytes = (proj / "tandoor.lock").read_bytes()
+        reverse = [*batch, ":standalone", ":greeting", ":app"]
+        assert json.loads(subprocess.check_output(reverse, cwd=proj)) == reports[::-1]
+        check_clean_build()
         # A later failure must yield a single error object with no partial array.
         reject_in("there is no module :missing", ":greeting", ":missing", *locked, "--assemble-only")
+        original = lib_test.read_text()
+        lib_test.write_text(original + "\nfun broken() = noSuchDeviceMethod()\n")
+        reject_in(":greeting@androidTest kotlin", ":app", ":greeting", ":standalone", *locked, "--assemble-only")
+        check_clean_build()  # no incomplete APK replaced the last successful one
+        lib_test.write_text(original)
+        assert json.loads(subprocess.check_output(reverse, cwd=proj)) == reports[::-1]
+        check_clean_build()
+        assert (proj / "tandoor.lock").read_bytes() == lock_bytes
+        assert not (proj / ".tandoor/debug/busy").exists()
 
         if device:
             dev_opts = [*locked, "--device", device]

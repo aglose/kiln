@@ -1,7 +1,7 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `lint-reads`, `restore` or `all`. The nightly schedule measures debug on the
+`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device` or `all`. The nightly schedule measures debug on the
 default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The Gradle comparisons use HomeSafe
@@ -151,6 +151,186 @@ resident server already allows C2 and keeps its shared JVM. A cache hit
 bypasses the switch. This experiment measures clean, optimized builds of
 one app. Smaller shrink jobs may recover less than the extra startup cost.
 
+## Optimized builds after a Kotlin edit
+
+The original Gradle comparison recorded wall times, so the [step profile](https://github.com/aglose/tandoor/actions/runs/52810963243)
+repeated the cold build and the same `@Keep` edit on a fresh runner. This used
+the dual-build revision, Zulu 21, four workers, a 6 GiB heap, an offline store
+and no action cache. The times below belong to that runner alone. Both APK
+hashes matched their counterparts in the original comparison.
+
+| Elapsed seconds | Cold | Edit |
+|---|---:|---:|
+| Before shrink | 119.224 | 8.450 |
+| Shrink, including worker replacement | 183.808 | 193.685 |
+| From shrink completion to the end of the graph | 7.505 | 11.281 |
+| Outside the scheduled graph | 0.068 | 0.087 |
+| Whole command | 310.605 | 213.503 |
+| Longest dependency path | 310.536 | 213.415 |
+
+On the edit, R8 occupied 91% of wall time. The critical path went through
+app Kotlin (6.34 s), javac (0.11 s), profile rule expansion (1.95 s), shrink,
+library dex (1.98 s), Compose mapping (8.82 s) and APK packaging (0.48 s).
+On the cold build, eight dependent Kotlin steps accounted for 116.92 s on
+the critical path. The gap between the longest dependency path and elapsed
+graph time was under 0.01 s in both builds. The baseline profile already
+ran alongside Compose mapping. This APK path had no bundle, separate
+global synthetics or vital lint work. Optimized resource shrinking is
+inside R8.
+
+<details>
+<summary>Time summed across scheduled steps, including checks for unchanged inputs</summary>
+
+Parallel work overlaps. Counts cover scheduled nodes, including ones that
+only checked their inputs. Times are seconds.
+
+| Step | Count | Cold | Edit |
+|---|---:|---:|---:|
+| Library resources | 64 | 0.020 | 0.018 |
+| Generate | 17 | 0.142 | 0.040 |
+| Resources | 17 | 0.026 | 0.003 |
+| Manifest | 17 | 0.531 | 0.003 |
+| KSP | 1 | 9.059 | 0.003 |
+| Kotlin | 17 | 268.163 | 6.367 |
+| javac | 17 | 0.383 | 0.114 |
+| Other | 1 | 0.002 | 0.000 |
+| Link | 1 | 0.285 | 0.013 |
+| Java file merge | 1 | 0.039 | 0.009 |
+| Profile rules | 1 | 1.784 | 1.947 |
+| Shrink | 1 | 183.808 | 193.685 |
+| Library dex | 1 | 0.059 | 1.984 |
+| Small resources | 1 | 0.081 | 0.000 |
+| Compose mapping | 1 | 7.207 | 8.817 |
+| Profile | 1 | 0.490 | 0.479 |
+| APK | 1 | 0.238 | 0.481 |
+
+</details>
+
+The [instrumented revision](https://github.com/aglose/tandoor/commit/a9c477c09319922b9e29d68ceaa009d788fdba03)
+recorded dependency edges and elapsed step times. It sampled the active
+worker's Linux CPU counters every 250 ms and summed JVM pause durations.
+Each command started three JVMs. On the edit the first used 13.72 CPU-seconds
+before shrink and the last used 7.99 CPU-seconds after shrink. Although
+three scheduler slots stayed idle during shrink, R8 itself used about 3.7
+of four CPUs. Its JVM used 713.01 CPU-seconds, including 239.43 for C2,
+16.70 for C1, 384.86 for the R8 pool and 27.22 for GC threads. GC pauses
+totaled 8.09 seconds. Cold shrink used 676.44 CPU-seconds, including 234.93
+for C2, with 7.59 seconds of GC pauses.
+
+### R8 settings tried
+
+In the [screening run](https://github.com/aglose/tandoor/actions/runs/52814573441)
+each job restored the same pre-edit project outputs before each invocation,
+then rebuilt with the kept class added. Only R8's JVM or pool changed. Each
+job tried four alternatives once, with unchanged runs at the beginning and
+end. Changes below compare wall time with the mean of those two controls
+on that runner. All 24 edited APKs had the same bytes.
+
+Limiting the bytecode size of frequently inlined methods to 100 bytes
+(`-XX:FreqInlineSize=100`) gave the largest reduction in the screen. C2 CPU
+time fell from 210 to 152 seconds on that runner. Delaying tier 4 compilation
+also looked promising, but limiting the number of compiler threads actually
+slowed the build. Enlarging the young generation cost about 1 GiB of extra
+peak RSS. The other pool sizes and work stealing saved at most 1.1%.
+Only the inlining limit went on to paired verification.
+
+Time from JVM startup through preparing the R8 command was 0.43–0.73 s.
+This excludes work R8 does inside `R8.run`, including reading library jars.
+Even eliminating all the measured setup time would save less than 0.5%.
+We left class loading, archive handling and the class-file inputs unchanged.
+
+<details>
+<summary>All screening measurements by runner</summary>
+
+Wall and shrink are seconds, RSS is the largest individual process in MiB,
+and C2 is sampled CPU-seconds in the shrink JVM. The [experiment code](https://github.com/aglose/tandoor/commit/16594fe)
+records the exact options. Tier 4 multipliers scale the invocation, minimum
+invocation, compile and back-edge thresholds together.
+
+| Runner | R8 change | Wall | Wall change | Shrink | C2 CPU | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| [gc](https://github.com/aglose/tandoor/actions/runs/52814573441/job/163484602261) | Control before | 177.412 | — | 163.459 | 195.28 | 4251 |
+| gc | Initial heap 6 GiB | 175.447 | -0.1% | 161.507 | 197.77 | 4307 |
+| gc | 2 parallel GC threads | 175.023 | -0.4% | 161.199 | 192.48 | 4263 |
+| gc | NewRatio=1 | 168.803 | -3.9% | 155.300 | 189.98 | 5285 |
+| gc | G1 GC | 186.272 | +6.0% | 172.733 | 209.59 | 3968 |
+| gc | Control after | 173.942 | — | 160.319 | 194.72 | 4286 |
+| [inlining](https://github.com/aglose/tandoor/actions/runs/52814573441/job/163484602638) | Control before | 185.116 | — | 168.093 | 212.82 | 4255 |
+| inlining | MaxInlineLevel=6 | 182.625 | -0.5% | 165.636 | 198.65 | 4261 |
+| inlining | FreqInlineSize=100 | 167.892 | -8.5% | 149.736 | 152.49 | 4230 |
+| inlining | Tier 4 ×16 | 172.534 | -6.0% | 155.787 | 156.52 | 4246 |
+| inlining | CompileThresholdScaling=4 | 178.602 | -2.7% | 162.103 | 189.59 | 4239 |
+| inlining | Control after | 181.981 | — | 165.291 | 206.49 | 4256 |
+| [jit](https://github.com/aglose/tandoor/actions/runs/52814573441/job/163484602431) | Control before | 233.344 | — | 215.283 | 272.98 | 4253 |
+| jit | Tier 4 ×2 | 232.416 | +0.1% | 214.344 | 260.71 | 4233 |
+| jit | Tier 4 ×4 | 229.074 | -1.3% | 211.023 | 249.45 | 4239 |
+| jit | Tier 4 ×8 | 224.309 | -3.4% | 206.348 | 224.17 | 4250 |
+| jit | CICompilerCount=2 | 242.196 | +4.3% | 223.978 | 186.23 | 4210 |
+| jit | Control after | 230.958 | — | 212.937 | 266.28 | 4241 |
+| [pool](https://github.com/aglose/tandoor/actions/runs/52814573441/job/163484602311) | Control before | 175.765 | — | 161.970 | 194.39 | 4274 |
+| pool | 3 workers | 174.999 | -1.0% | 161.282 | 206.47 | 4267 |
+| pool | 2 workers | 182.543 | +3.2% | 168.633 | 216.01 | 4283 |
+| pool | Work stealing, 4 workers | 174.905 | -1.1% | 161.016 | 197.48 | 4281 |
+| pool | 6 workers | 179.593 | +1.6% | 165.588 | 188.39 | 4260 |
+| pool | Control after | 177.912 | — | 163.906 | 197.75 | 4282 |
+
+</details>
+
+### Paired verification
+
+The [verification run](https://github.com/aglose/tandoor/actions/runs/52820822369)
+compared `2532fdb` with `71157d5`. Dispatch `optimized-edits` to compare
+that baseline with the checked-out engine. Each of two fresh four-CPU
+runners uses Zulu 21, four threads and a 6 GiB heap. Each engine starts
+with fresh project outputs for every pair and builds the original APK
+offline, then adds the same kept Kotlin class and rebuilds. The order
+reverses every pair and starts differently on the two runners. The action
+cache stays off. Preparation and clean verification are outside the timer.
+
+Only the one-shot shrink JVM gets `-XX:FreqInlineSize=100`. This changes
+HotSpot's own compilation budget, leaving R8's program optimization rules,
+threads and heap alone. Median paired time fell **11.7% and 12.2% after
+the edit** and **5.1% and 4.9% cold**. Every pair improved, though one
+cold pair saved only 1.1%. Maximum cold RSS rose by 38 MiB on runner 0.
+The result is specific to this app and runner class. The experiment
+compared two Tandoor versions, so it gives no new margin against Gradle.
+
+Every signed APK, final Compose and R8 mapping, and API 28 and 31 install
+profile matched across engines and runners for its source state. Both
+engines' clean builds of the edited sources also matched the incremental
+builds. The signed APK hashes matched those of the earlier Gradle comparison.
+
+Values are baseline / candidate. Times are medians in seconds. Changes
+are medians of the three within-pair percentages. RSS is the maximum
+individual process reading in MiB.
+
+| Runner | Phase | Wall | Wall change | Shrink | Shrink change | Peak RSS |
+|---|---|---:|---:|---:|---:|---:|
+| [0](https://github.com/aglose/tandoor/actions/runs/52820822369/job/163505842554) | cold | 399.7 / 379.3 | -5.1% | 223.3 / 200.6 | -10.2% | 5215 / 5253 |
+| [0](https://github.com/aglose/tandoor/actions/runs/52820822369/job/163505842554) | edit | 241.9 / 216.5 | -11.7% | 223.4 / 197.8 | -12.6% | 4266 / 4227 |
+| [1](https://github.com/aglose/tandoor/actions/runs/52820822369/job/163505841681) | cold | 268.2 / 254.4 | -4.9% | 154.6 / 141.4 | -9.2% | 5266 / 5204 |
+| [1](https://github.com/aglose/tandoor/actions/runs/52820822369/job/163505841681) | edit | 173.6 / 153.5 | -12.2% | 159.9 / 140.0 | -13.3% | 4274 / 4273 |
+
+<details>
+<summary>Every pair, baseline / candidate</summary>
+
+| Runner | Phase | Pair | First | Wall (s) | Wall change | Shrink (s) | Peak RSS (MiB) | Minimum available (MiB) |
+|---|---|---:|---|---:|---:|---:|---:|---:|
+| 0 | cold | 1 | baseline | 399.403 / 395.103 | -1.1% | 223.3 / 210.5 | 5031 / 5253 | 9915 / 9666 |
+| 0 | cold | 2 | candidate | 400.929 / 379.258 | -5.4% | 223.4 / 200.6 | 5067 / 5148 | 9888 / 9775 |
+| 0 | cold | 3 | baseline | 399.749 / 379.183 | -5.1% | 222.9 / 199.7 | 5215 / 5202 | 9719 / 9714 |
+| 0 | edit | 1 | baseline | 247.316 / 216.542 | -12.4% | 228.6 / 197.8 | 4239 / 4208 | 10726 / 10746 |
+| 0 | edit | 2 | candidate | 241.522 / 220.528 | -8.7% | 223.2 / 202.0 | 4225 / 4199 | 10705 / 10737 |
+| 0 | edit | 3 | baseline | 241.875 / 213.667 | -11.7% | 223.4 / 195.3 | 4266 / 4227 | 10666 / 10698 |
+| 1 | cold | 1 | candidate | 268.506 / 256.670 | -4.4% | 154.6 / 143.2 | 5151 / 5204 | 9499 / 9467 |
+| 1 | cold | 2 | baseline | 267.681 / 254.438 | -4.9% | 155.8 / 141.4 | 5217 / 5136 | 9450 / 9526 |
+| 1 | cold | 3 | candidate | 268.220 / 251.622 | -6.2% | 154.3 / 140.0 | 5266 / 5172 | 9381 / 9474 |
+| 1 | edit | 1 | candidate | 168.147 / 156.815 | -6.7% | 154.8 / 143.1 | 4251 / 4239 | 10429 / 10442 |
+| 1 | edit | 2 | baseline | 173.616 / 151.027 | -13.0% | 159.9 / 137.7 | 4245 / 4273 | 10433 / 10399 |
+| 1 | edit | 3 | candidate | 174.811 / 153.488 | -12.2% | 161.5 / 140.0 | 4274 / 4250 | 10405 / 10443 |
+
+</details>
+
 ## Lint that skips
 
 Tandoor used to analyse all 17 lint reports of HomeSafe again on every run. The
@@ -190,3 +370,70 @@ not timed again.
 
 Not measured: lint results restored from the action cache on another runner, runs
 without `--offline`, and projects with one combined report, which runs as a whole.
+
+## Assembling device tests together
+
+The [initial trace](https://github.com/aglose/tandoor/actions/runs/52811013071)
+took 250.09 s including dependency preparation. Across 12 test modules,
+no two modules' test compilation, resource link, dex or APK steps overlapped.
+For example, finance finished packaging at 219.33 s, fitness started compiling
+at 219.42 s and finished packaging at 229.05 s, then home started at 229.09 s.
+Times in traces start at the first scheduler invocation.
+
+Suite `device` compares `2532fdb` with the dispatched engine using HomeSafe
+[`915a19c`](https://github.com/codeAbode87/HomeSafe/commit/915a19c197659afcdc3ea7a8fa997384a8fb5baa).
+The [four-runner comparison](https://github.com/aglose/tandoor/actions/runs/52812879599)
+used `ac1eaf0`, Temurin 21, four CPUs, four threads and a 6 GiB heap.
+Both binaries recorded the scheduler's existing step timings after the workers
+joined. The benchmark retained only numbered test steps, timings, memory and
+hashes. It used the project's public debug key for all APKs.
+
+After an untimed online preparation, each invocation ran
+`device-test` with all 12 modules, `--variant debug --assemble-only --locked --offline --json`
+and the action cache off. Cold starts with an empty project output tree and the
+dependency store populated. Unchanged repeats that command in a new process.
+After-app starts with an empty output tree, builds `:androidApp` with the same
+binary, then times only device assembly. Each runner reversed the order for
+the second pair. Even-numbered runners started with the original engine.
+
+In runner 0's first cold pair the peak number of test modules compiling
+Kotlin at once rose from one to four. Up to four test dex steps, two resource
+links and two APK writes also overlapped within their respective step kinds.
+The following Kotlin intervals show the change in seconds.
+
+| Module | Original | Shared plan |
+|---|---:|---:|
+| finance | 245.43–253.82 | 164.66–178.76 |
+| fitness | 254.93–266.62 | 162.01–182.41 |
+| home | 268.25–278.41 | 165.11–182.86 |
+
+Wall time includes startup and shutdown. Memory columns give original / shared
+in MiB. GNU time reports the largest individual process RSS. Available memory
+is the machine-wide minimum sampled every half second.
+
+| Runner | Phase | Pair | Original (s) | Shared (s) | Change | Peak RSS | Available |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [0](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878271) | Cold | 1 | 295.301 | 228.714 | -22.5% | 6860 / 6996 | 8037 / 7819 |
+| 0 | Cold | 2 | 296.927 | 231.489 | -22.0% | 6945 / 6985 | 7930 / 7856 |
+| [1](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878888) | Cold | 1 | 194.382 | 154.134 | -20.7% | 6838 / 7046 | 8096 / 7818 |
+| 1 | Cold | 2 | 194.934 | 153.736 | -21.1% | 6771 / 6987 | 8140 / 7852 |
+| [2](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878994) | After-app | 1 | 69.231 | 38.860 | -43.9% | 3161 / 3903 | 11507 / 10710 |
+| 2 | After-app | 2 | 69.230 | 38.999 | -43.7% | 3192 / 4024 | 11425 / 10553 |
+| [3](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878816) | After-app | 1 | 73.130 | 41.036 | -43.9% | 3154 / 4056 | 11781 / 10833 |
+| 3 | After-app | 2 | 72.216 | 42.228 | -41.5% | 3129 / 4025 | 11831 / 10829 |
+| [0](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878271) | Unchanged | 1 | 0.812 | 0.433 | -46.7% | 36 / 67 | 14817 / 14761 |
+| 0 | Unchanged | 2 | 0.893 | 0.439 | -50.8% | 35 / 67 | 14725 / 14698 |
+| [1](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878888) | Unchanged | 1 | 0.678 | 0.350 | -48.4% | 36 / 68 | 14729 / 14642 |
+| 1 | Unchanged | 2 | 0.721 | 0.351 | -51.3% | 35 / 67 | 14831 / 14851 |
+
+Median within-pair reductions were 21.6% cold, 43.8% after the app build
+and 49.6% unchanged. The last saves less than half a second. Parallel work
+increased peak RSS, especially after the app build (up to 4056 MiB, up from
+3192 MiB). At least 7818 MiB remained available in every measured invocation.
+
+All 24 measured invocations matched the preparation builds byte for byte
+for the app and 12 test APKs. The four sets of 13 SHA-256 values also matched
+across runners. Every lock file stayed unchanged. The timings exclude later
+changes to share the heap setting and record the worker PID across variant
+folders, reuse the plan's D8 key and simplify diagnostics. This fixture uses
+one debug variant. It measures assembly only, excluding installation and tests.

@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, lint, lint-reads, lint-tune, lint-reuse, restore, tune, r8, all]
+        options: [debug, optimized, optimized-edits, lint, lint-reads, lint-tune, lint-reuse, restore, tune, r8, device, all]
         default: debug
       plans:
         description: Plans of lint-tune, as a JSON list
@@ -40,11 +40,11 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'lint-tune' && inputs.suite != 'lint-reuse') || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'device' && inputs.suite != 'lint-tune' && inputs.suite != 'lint-reuse') || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
+        suite: ${{ fromJSON(inputs.suite == 'optimized-edits' && '["edits-0","edits-1"]' || inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
     name: Hosted ${{ matrix.suite }} benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -70,11 +70,17 @@ jobs:
           ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
           path: source
           persist-credentials: false
+      - uses: actions/checkout@v6
+        if: inputs.suite == 'optimized-edits'
+        with:
+          ref: 2532fdba519fe3df3a5853687b14a879b9112519
+          path: baseline
+          persist-credentials: false
       # Lint is compared with main before its processes remembered methods, restore with the revision before its change.
       - uses: actions/checkout@v6
         if: matrix.suite == 'lint' || matrix.suite == 'restore'
         with:
-          ref: ${{ matrix.suite == 'lint' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'bbcd4f0c838366364b3136e41ec790fce19dfa76' }}
+          ref: ${{ matrix.suite == 'lint' && '6446619c140e3434c6f55a8cd7657d7de557c13e' || 'bbcd4f0c838366364b3136e41ec790fce19dfa76' }}
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@v6
@@ -115,7 +121,9 @@ jobs:
         if: matrix.suite != 'lint-reads'
         run: |
           set -euo pipefail
-          if [[ "$SUITE" == restore ]]; then
+          if [[ "$SUITE" == edits-* ]]; then
+            python3 -Bu harness/engine/tests/homesafe_edits.py "${SUITE#edits-}"
+          elif [[ "$SUITE" == restore ]]; then
             for bin in baseline candidate; do
               (cd harness/engine/example && TANDOOR_CACHE=off "$RUNNER_TEMP/$bin" build :app --variant release --once --locked --json >/dev/null)
             done
@@ -133,11 +141,11 @@ jobs:
 
   # Which thread, heap and JIT settings suit a hosted runner. Shards rotate the order and run side by side.
   tune:
-    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'tune' || inputs.suite == 'r8')
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'tune' || inputs.suite == 'r8' || inputs.suite == 'device')
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON(inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
+        variant: ${{ fromJSON(inputs.suite == 'device' && '["device"]' || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
         shard: [0, 1, 2, 3]
     name: Tune ${{ matrix.variant }} (${{ matrix.shard }})
     runs-on: ubuntu-24.04
@@ -157,9 +165,9 @@ jobs:
           path: source
           persist-credentials: false
       - uses: actions/checkout@v6
-        if: inputs.suite == 'r8'
+        if: inputs.suite == 'r8' || inputs.suite == 'device'
         with:
-          ref: ff1650e0a0b2702d568b12953b38e5f2756a23d7
+          ref: ${{ inputs.suite == 'device' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' }}
           path: baseline
           persist-credentials: false
       - name: Prepare tools outside measurements
@@ -169,11 +177,18 @@ jobs:
             'build-tools;36.0.0' 'build-tools;37.0.0' 'cmdline-tools;24.0' 'ndk;28.2.13676358'
           for dir in harness baseline; do
             [[ -d "$dir" ]] || continue
+            if [[ "${{ matrix.variant }}" == device ]]; then
+              python3 -B harness/engine/tests/homesafe_device_bench.py probe "$dir"
+            fi
             cargo build --release --locked -p tandoor --manifest-path "$dir/engine/Cargo.toml"
             cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
             rm -rf "$dir/engine/target"
           done
+      - name: Measure device APK assembly
+        if: matrix.variant == 'device'
+        run: python3 -Bu harness/engine/tests/homesafe_device_bench.py ${{ matrix.shard }}
       - name: Build with every setting and compare the APKs
+        if: matrix.variant != 'device'
         env: { SUITE: "${{ inputs.suite }}" }
         run: python3 -Bu harness/engine/tests/homesafe_tune.py ${{ matrix.variant }} ${{ matrix.shard }} "$SUITE"
       - uses: actions/upload-artifact@v7

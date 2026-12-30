@@ -356,7 +356,7 @@ impl Engine {
     }
 }
 /// False if these rules may make R8 read or write another file, which no key would have. Rather too often than too seldom.
-fn self_contained(rules: &str) -> bool {
+pub fn self_contained(rules: &str) -> bool {
     const OTHER_FILES: [&str; 16] = ["include", "basedirectory", "injars", "outjars", "libraryjars", "applymapping", "obfuscationdictionary",
         "classobfuscationdictionary", "packageobfuscationdictionary", "printconfiguration", "printmapping", "printusage", "printseeds", "dump",
         "printblastradius", "whyareyoukeeping"];

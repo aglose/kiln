@@ -39,7 +39,7 @@ The [compiler plugin fixture](tests/compiler_plugins.py) compares AllOpen and No
 
 For instrumentation, lock the test dependencies locally first by running `tandoor device-test :app --assemble-only`. Commit the updated lock. Follow the [headless emulator job](../.github/workflows/engine-device.yml) (which runs `device.py --suite all` on Android 14 and 16 to cover both core and extended helper/library/standalone suites) for Android setup, then run `tandoor device-test :app --device emulator-5554 --locked`. For test helpers, declare local APKs (`androidTestUtil(files(...))`), Maven APK coordinates, or project applications (`androidTestUtil(project(":helper"))`) before import, or repeat `--helper-apk fixtures/helper.apk` on the command line. For application tests with the pinned AndroidX pairs in [the orchestrator guide](ORCHESTRATOR.md), import [AndroidX Test Orchestrator](ORCHESTRATOR.md) from Gradle or pass `--orchestrator` at assembly and execution. Library `src/androidTest` and standalone `com.android.test` modules are also supported. The [device test guide](DESIGN.md) explains install order, package conflicts and cleanup. Use a fresh emulator because helpers remain installed. Preserve the exit status when collecting JUnit XML. The repository's own fixture deliberately runs a failing test to check error reporting. Run `tandoor check-style --locked` for projects with `ktlint` or `detekt` blocks, and keep [Gradle static checks](STATIC_CHECKS.md) for Spotless or custom Gradle checks.
 
-To assemble several locked test targets without starting a device, use `tandoor device-test :app :library --variant debug --assemble-only --locked --json`. This builds each module in order and reuses compatible compilers. With two or more modules, success returns an array of the usual reports in argument order. A failure stops the batch and returns one error object. Check the exit status before using any files. A single module still returns one object.
+To assemble several locked test targets without starting a device, use `tandoor device-test :app :library --variant debug --assemble-only --locked --json`. Independent steps run side by side under the usual thread and memory limits. The APKs share a compiler JVM and build common dependencies once when their settings agree. With two or more modules, success returns an array of the usual reports in argument order. A failure stops the batch and returns one error object. Check the exit status before using any files. A single module still returns one object.
 
 For projects with `lint.checkDependencies`, collect the app report alongside any isolated module reports produced for libraries with separate baselines, `lint.xml`, custom rule JARs, or differing policies/formats. [The comparison fixture](tests/lint_compare.py) runs Gradle lint and SDK lint on an app, a dynamic feature, compatible libraries and an isolated library. Run `python3 engine/tests/lint_compare.py /path/to/gradle-9.9.4` with JDK 21, Android platform 36 and the SDK command-line tools installed. It compares detector, severity, file and line. Gradle build-script diagnostics are logged separately.
 
@@ -130,12 +130,107 @@ Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binar
 
 The store also holds the [action cache](CACHE.md), which can be [carried between jobs by itself](CACHE.md#share-it-between-ci-jobs-without-a-server). Set `TANDOOR_CACHE_MAX_BYTES` so that a saved store does not grow with every run. Jobs can share single steps through `TANDOOR_REMOTE_CACHE_URL` instead of a whole store. Set `TANDOOR_REMOTE_CACHE_WRITE=1` only in trusted jobs, never for pull requests from forks.
 
+## Reuse a finished APK
+
+A check that needs an APK but does not judge how it is built, such as a cold launch comparison, can take one that `main` already built from the same inputs. `tandoor key` prints a hash of everything the APK or bundle is made from. It builds nothing and needs no outputs: on [HomeSafe](https://github.com/codeAbode87/HomeSafe), with 21 modules, a hosted runner needs 0.07 s. The first one of a job took 3.5 and 5.4 s in two measurements, because the JDK and the SDK are not in memory yet.
+
+```sh
+tandoor key :app --variant release                  # the files that are here
+tandoor key :app --variant release --commit HEAD^1  # a commit, as a new checkout would have it
+tandoor key :app --variant release --json           # its parts, each with a hash
+```
+
+The same key means the same bytes. The key may change for nothing, for example after an edit of a file that a pattern in `generatedAssets` leaves out, but not the other way round.
+
+| In the key | Not in the key |
+|---|---|
+| Source sets of the application and the modules it depends on for this variant, with resources, assets, manifests, native code, profiles and Room schemas. Every file in them counts | Other modules, other variants, tests, files that nothing names |
+| What the build files say about these modules and this variant | Comments and formatting of build files, settings for tests, lint, checks and publishing |
+| Values of the properties and variables that the build files name | Other properties and variables |
+| Libraries, compilers and plugins, by the checksums in `tandoor.lock` | Libraries that only tests use |
+| Keep rules of a variant that R8 shrinks | Keep rules of one that it does not |
+| The keystore file and the alias | Passwords |
+| The `tandoor` program, the JDK, platform, build tools, NDK and CMake, the operating system and processor, and Java's option variables | Where any of them, or the project, is installed, unless a module has native code: the build ID of a library depends on the folders of its sources |
+
+Hashes of values are never listed one by one, since a short value could be guessed from its hash. `--json` names the values, and has one hash for all of them. No absolute path is in the output.
+
+**There is no key when Tandoor cannot tell.** The command then fails, prints nothing to stdout and says why. Build in that case. This happens for
+
+- `BuildConfig` fields from `git`
+- links that lead out of the project, and, with `--commit`, submodules among the inputs
+- a missing or outdated `tandoor.lock`, or an import that `TANDOOR_STRICT_IMPORT` rejects
+- keep rules that name other files, such as `-include`
+- CMake files and makefiles that run programs, download, read the environment or leave their folder in a way that cannot be followed
+- a debug signature without a keystore: each new runner would make its own. Check one in and name it with `debugKeystore`
+- libraries on their own: only applications have a key
+
+**A build that is not for debugging notes its commit in the APK**, like Android's plugin. So a release has another key for every commit. `--ignore-commit` leaves the commit out. The APK can then name another commit than the one it stands for, which is fine for a measurement and wrong for a release.
+
+The key says nothing about checks. `tandoor build` also runs lint before a release and compares an import with Gradle. Whoever takes a finished APK has skipped both, so keep the jobs that run them. `--commit` uses the SDK, the JDK, the environment and, if the commit has none, the `local.properties` that are here.
+
+### In GitHub Actions
+
+[`actions/saved-apk`](../actions/saved-apk/action.yml) keeps APKs in the cache of GitHub Actions by this key. Run it after Tandoor, the JDK and the SDK are installed. The example compares the start of an application before and after a pull request. `main` builds and saves, and pull requests find the APK of their base there:
+
+```yaml
+on:
+  pull_request:
+  push: { branches: [main] }
+permissions: { contents: read }
+jobs:
+  startup:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 2, persist-credentials: false }    # HEAD^1 is what a pull request is compared with
+      # ... setup-java, SDK packages, tandoor on PATH ...
+
+      # The change itself, or on main the commit that was pushed
+      - id: head
+        uses: aglose/tandoor/actions/saved-apk@COMMIT
+        with: { mode: restore, module: ':app', variant: benchmark, ignore-commit: true, file: .tandoor/benchmark/app/app-benchmark.apk }
+      - if: steps.head.outputs.hit != 'true'
+        run: tandoor build :app --variant benchmark --locked --once
+      - if: steps.head.outputs.hit != 'true'                    # does nothing in a pull request
+        uses: aglose/tandoor/actions/saved-apk@COMMIT
+        with: { mode: save, module: ':app', variant: benchmark, ignore-commit: true, file: .tandoor/benchmark/app/app-benchmark.apk, key: "${{ steps.head.outputs.key }}" }
+
+      # What it is compared with
+      - id: base
+        if: github.event_name == 'pull_request'
+        uses: aglose/tandoor/actions/saved-apk@COMMIT
+        with: { mode: restore, commit: HEAD^1, module: ':app', variant: benchmark, ignore-commit: true, file: .tandoor/benchmark/app/app-benchmark.apk }
+      - if: github.event_name == 'pull_request' && steps.base.outputs.hit != 'true'
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base" HEAD^1
+          cd "$RUNNER_TEMP/base" && tandoor build :app --variant benchmark --locked --once
+
+      - if: github.event_name == 'pull_request'
+        env:
+          HEAD_APK: ${{ steps.head.outputs.file || '.tandoor/benchmark/app/app-benchmark.apk' }}
+          BASE_APK: ${{ steps.base.outputs.file || format('{0}/base/.tandoor/benchmark/app/app-benchmark.apk', runner.temp) }}
+        run: ./scripts/compare-startup.sh "$BASE_APK" "$HEAD_APK"
+```
+
+If `steps.base.outputs.key` and `steps.head.outputs.key` are equal and not empty, both APKs are the same and there is nothing to measure.
+
+- **Only the default branch saves**, on `push`, `schedule` and `workflow_dispatch`. The action checks the event twice, in the condition of the step and in its script. `pull_request_target` and `workflow_run` also run on the default branch, but can work with the files of a stranger, so they never save. A dispatched run that has checked out another commit does not save either.
+- **Do not use it in a job that signs for users or publishes.** Such a job builds from source. An APK signed with anything but Android's debug key is neither saved nor restored: every pull request can read the cache of the default branch.
+- `hit` is `true` only if the file has the SHA-256 that was noted when it was saved. That finds damage. It does not prove who made the file: whoever can run code in a job of the default branch could save another one.
+- `reason` says why there is no hit: which parts of the key changed since the newest saved APK, that the entry is gone or damaged, or why there is no key.
+- The key contains the `tandoor` program. All jobs need the same binary, as from a [pinned release](BINARIES.md). One that each job compiles for itself may differ.
+- Saving needs the key of the restore step and computes it once more. A build that changes its own inputs, such as a new Room schema, is not saved.
+- `file` tells ABI splits apart, so use the same text in both modes.
+
+The [key fixture](tests/build_key.py) checks all this with builds: it edits each kind of input and compares key and APK, builds from a copy that has only the files of the key, and with `strace` looks at every path that a build asks for. Where the build looked in vain, it puts a file and expects another key. [Its workflow](../.github/workflows/engine-key.yml) does the same with HomeSafe every night. [The tests of the action](tests/test_saved_apk.py) evaluate its conditions for every event.
+
 ## What runs when in this repository
 
 | Change | Runs |
 |---|---|
 | A pull request or merge that touches the engine | [Engine](../.github/workflows/engine.yml): the Rust and Python tests, then debug, release, incremental and test builds of the example without Gradle. One job. |
 | A pull request that touches the Gradle plugin | [Test](../.github/workflows/test.yml) on Gradle 8.6 and 9.9.4. A merge runs all four versions. |
+| Every night, and a pull request that touches the key or its action | [Engine, key of an APK](../.github/workflows/engine-key.yml): [the key](#reuse-a-finished-apk) against real builds of a sample and of HomeSafe, and a round trip through the action. |
 | Every night, if `main` changed since the last night that passed | [Engine, full suite](../.github/workflows/engine-full.yml): comparisons with Gradle, Kotlin Multiplatform, Compose, signing, lint, emulators, 201 modules and DuckDuckGo. |
 | Every week | Binaries, Element X, KotlinConf, DuckDuckGo releases, incremental profile and clean rebuild. |
 

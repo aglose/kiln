@@ -244,6 +244,7 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 | [`tandoor publish :core:data`](PUBLISHING.md) | Publish a JAR or AAR, POM and checksums to a local directory or an authenticated Maven repository |
 | [`tandoor why :core:data`](WHY.md) | Explain which steps ran or were skipped in the last build and show Kotlin lookup evidence when available |
 | [`tandoor cache status`, `tandoor cache gc`](CACHE.md) | Show and trim the results of earlier steps. An HTTP server can share them |
+| [`tandoor key [:app]`](CI.md#reuse-a-finished-apk) | One hash for everything an APK or bundle is made from, without building it. CI can then reuse one that exists |
 | `tandoor show :app` | Every value in effect and the line it comes from |
 | `tandoor edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
 | `tandoor check` | Check build files. A full comparison of Gradle and Tandoor outputs remains planned. |

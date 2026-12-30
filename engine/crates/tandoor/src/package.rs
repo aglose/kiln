@@ -256,7 +256,7 @@ impl Engine {
         })?; Ok(())
     }
     /// AGP applies the consuming variant's setting to the entire merged resource set.
-    fn pseudo_locales(&self) -> bool {
+    pub(crate) fn pseudo_locales(&self) -> bool {
         self.p.module(&self.app).and_then(|m| m.android.as_ref())
             .is_some_and(|a| a.build_types.iter().any(|b| b.name == self.v.build_type && b.pseudo_locales_enabled))
     }
@@ -1472,7 +1472,7 @@ impl Engine {
     }
 
     /// The keystore of this variant with its password, the alias, and the password of the key. None: the debug key that Android's tools share.
-    fn key(&self, app: &Module) -> Res<Option<(PathBuf, String, String, String)>> {
+    pub fn key(&self, app: &Module) -> Res<Option<(PathBuf, String, String, String)>> {
         let a = self.a(app)?; let v = self.variant(app); let name = a.signing_for(&v).ok_or("an unsigned application has no signing key")?;
         if name == "debug" {
             if let Some(file) = &a.debug_keystore {

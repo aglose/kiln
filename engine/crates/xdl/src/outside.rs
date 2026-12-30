@@ -78,6 +78,11 @@ impl Outside {
         self.properties.get(name).map(String::as_str)
     }
 
+    /// The properties whose names begin like this, sorted.
+    pub fn properties_of(&self, start: &str) -> std::collections::BTreeMap<&str, &str> {
+        self.properties.iter().filter(|p| p.0.starts_with(start)).map(|(k, v)| (k.as_str(), v.as_str())).collect()
+    }
+
     /// A non-empty property of `<module_dir>/local.properties`. Refuses what Java might read differently: Gradle's
     /// `Properties.load` takes the bytes as Latin-1, ends a line at a lone carriage return and knows fewer blanks.
     pub fn module_local_property(root: &Path, module_dir: &str, name: &str) -> Result<Option<String>, String> {
