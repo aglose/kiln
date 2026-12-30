@@ -1,7 +1,7 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `lint-reads`, `restore` or `all`. The nightly schedule measures debug on the
+`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device` or `all`. The nightly schedule measures debug on the
 default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The Gradle comparisons use HomeSafe
@@ -190,3 +190,70 @@ not timed again.
 
 Not measured: lint results restored from the action cache on another runner, runs
 without `--offline`, and projects with one combined report, which runs as a whole.
+
+## Assembling device tests together
+
+The [initial trace](https://github.com/aglose/tandoor/actions/runs/52811013071)
+took 250.09 s including dependency preparation. Across 12 test modules,
+no two modules' test compilation, resource link, dex or APK steps overlapped.
+For example, finance finished packaging at 219.33 s, fitness started compiling
+at 219.42 s and finished packaging at 229.05 s, then home started at 229.09 s.
+Times in traces start at the first scheduler invocation.
+
+Suite `device` compares `2532fdb` with the dispatched engine using HomeSafe
+[`915a19c`](https://github.com/codeAbode87/HomeSafe/commit/915a19c197659afcdc3ea7a8fa997384a8fb5baa).
+The [four-runner comparison](https://github.com/aglose/tandoor/actions/runs/52812879599)
+used `ac1eaf0`, Temurin 21, four CPUs, four threads and a 6 GiB heap.
+Both binaries recorded the scheduler's existing step timings after the workers
+joined. The benchmark retained only numbered test steps, timings, memory and
+hashes. It used the project's public debug key for all APKs.
+
+After an untimed online preparation, each invocation ran
+`device-test` with all 12 modules, `--variant debug --assemble-only --locked --offline --json`
+and the action cache off. Cold starts with an empty project output tree and the
+dependency store populated. Unchanged repeats that command in a new process.
+After-app starts with an empty output tree, builds `:androidApp` with the same
+binary, then times only device assembly. Each runner reversed the order for
+the second pair. Even-numbered runners started with the original engine.
+
+In runner 0's first cold pair the peak number of test modules compiling
+Kotlin at once rose from one to four. Up to four test dex steps, two resource
+links and two APK writes also overlapped within their respective step kinds.
+The following Kotlin intervals show the change in seconds.
+
+| Module | Original | Shared plan |
+|---|---:|---:|
+| finance | 245.43–253.82 | 164.66–178.76 |
+| fitness | 254.93–266.62 | 162.01–182.41 |
+| home | 268.25–278.41 | 165.11–182.86 |
+
+Wall time includes startup and shutdown. Memory columns give original / shared
+in MiB. GNU time reports the largest individual process RSS. Available memory
+is the machine-wide minimum sampled every half second.
+
+| Runner | Phase | Pair | Original (s) | Shared (s) | Change | Peak RSS | Available |
+|---|---|---:|---:|---:|---:|---:|---:|
+| [0](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878271) | Cold | 1 | 295.301 | 228.714 | -22.5% | 6860 / 6996 | 8037 / 7819 |
+| 0 | Cold | 2 | 296.927 | 231.489 | -22.0% | 6945 / 6985 | 7930 / 7856 |
+| [1](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878888) | Cold | 1 | 194.382 | 154.134 | -20.7% | 6838 / 7046 | 8096 / 7818 |
+| 1 | Cold | 2 | 194.934 | 153.736 | -21.1% | 6771 / 6987 | 8140 / 7852 |
+| [2](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878994) | After-app | 1 | 69.231 | 38.860 | -43.9% | 3161 / 3903 | 11507 / 10710 |
+| 2 | After-app | 2 | 69.230 | 38.999 | -43.7% | 3192 / 4024 | 11425 / 10553 |
+| [3](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878816) | After-app | 1 | 73.130 | 41.036 | -43.9% | 3154 / 4056 | 11781 / 10833 |
+| 3 | After-app | 2 | 72.216 | 42.228 | -41.5% | 3129 / 4025 | 11831 / 10829 |
+| [0](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878271) | Unchanged | 1 | 0.812 | 0.433 | -46.7% | 36 / 67 | 14817 / 14761 |
+| 0 | Unchanged | 2 | 0.893 | 0.439 | -50.8% | 35 / 67 | 14725 / 14698 |
+| [1](https://github.com/aglose/tandoor/actions/runs/52812879599/job/163478878888) | Unchanged | 1 | 0.678 | 0.350 | -48.4% | 36 / 68 | 14729 / 14642 |
+| 1 | Unchanged | 2 | 0.721 | 0.351 | -51.3% | 35 / 67 | 14831 / 14851 |
+
+Median within-pair reductions were 21.6% cold, 43.8% after the app build
+and 49.6% unchanged. The last saves less than half a second. Parallel work
+increased peak RSS, especially after the app build (up to 4056 MiB, up from
+3192 MiB). At least 7818 MiB remained available in every measured invocation.
+
+All 24 measured invocations matched the preparation builds byte for byte
+for the app and 12 test APKs. The four sets of 13 SHA-256 values also matched
+across runners. Every lock file stayed unchanged. The timings exclude later
+changes to share the heap setting and record the worker PID across variant
+folders, reuse the plan's D8 key and simplify diagnostics. This fixture uses
+one debug variant. It measures assembly only, excluding installation and tests.
