@@ -105,6 +105,7 @@ def main(shard):
         raise ValueError
     limits, rows = LIMITS[shard % 2], []
     binaries, store = Path(os.environ["RUNNER_TEMP"]), Path(os.environ["TANDOOR_STORE"])
+    cores = len({p.read_text() for p in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology/thread_siblings_list")})
     cpu = next((l.split(":")[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name")), "")
     with TemporaryDirectory() as temp:
         work = Path(temp).resolve()
@@ -118,7 +119,7 @@ def main(shard):
             rows.append(build(root, env, archive, store, binaries / binary, setting, **more))
             row = rows[-1]
             # After every build, so that a later failure does not lose what was measured.
-            Path("metrics.json").write_text(json.dumps(dict(source=head, shard=shard, limits=limits, cpu=cpu, cpu_count=os.cpu_count(),
+            Path("metrics.json").write_text(json.dumps(dict(source=head, shard=shard, limits=limits, cpu=cpu, cpu_count=os.cpu_count(), cores=cores,
                                                             harness=os.environ["GITHUB_SHA"], samples=rows), indent=1))
             if row["apk"] != rows[0]["apk"]:
                 raise ValueError("APK bytes differ")
@@ -130,7 +131,7 @@ def main(shard):
                 binary, shared = SETTINGS[name]
                 measure(name, binary, libraries=libraries if shared else None)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-        print(f"## Clean debug, {limits}, {cpu}\n\n{table(rows)}", file=out)
+        print(f"## Clean debug, {limits}, {cores} cores, {cpu}\n\n{table(rows)}", file=out)
 
 
 if __name__ == "__main__":
