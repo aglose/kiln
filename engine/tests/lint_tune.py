@@ -26,7 +26,8 @@ SOURCE = HERE.parent / "crates/tandoor/src/LintJobs.java"
 TIER4 = ["-XX:Tier4InvocationThreshold=20000", "-XX:Tier4MinInvocationThreshold=2400",
          "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"]
 PARALLEL = ["-XX:+UseParallelGC"]
-TODAY = dict(at_once=3, heap=4096, options=[*TIER4, *PARALLEL], extra=[], memo=True)
+SWEEP = ["-XX:SweeperThreshold=100"]
+TODAY = dict(at_once=3, heap=4096, options=[*TIER4, *PARALLEL], extra=SWEEP, memo=True)
 
 
 def variant(**change):
@@ -37,17 +38,16 @@ PLANS = {
     "profile": {"today": TODAY, "profiled": variant(profile=True)},
     "at-once": {"today": TODAY, "one": variant(at_once=1, heap=2048), "two": variant(at_once=2, heap=3072), "four": variant(at_once=4, heap=5120)},
     "compiler": {"today": TODAY, "java's own thresholds": variant(options=PARALLEL), "C1 only": variant(options=[*PARALLEL, "-XX:TieredStopAtLevel=1"]),
-                 "one compiler thread less": variant(extra=["-XX:CICompilerCount=2"])},
-    "memory": {"today": TODAY, "6 GiB": variant(heap=6144), "two GC threads": variant(extra=["-XX:ParallelGCThreads=2"]),
-               "large young": variant(heap=6144, extra=["-Xmn3g"]), "serial": variant(options=[*TIER4, "-XX:+UseSerialGC"])},
+                 "one compiler thread less": variant(extra=[*SWEEP, "-XX:CICompilerCount=2"])},
+    "memory": {"today": TODAY, "6 GiB": variant(heap=6144), "two GC threads": variant(extra=[*SWEEP, "-XX:ParallelGCThreads=2"]),
+               "large young": variant(heap=6144, extra=[*SWEEP, "-Xmn3g"]), "serial": variant(options=[*TIER4, "-XX:+UseSerialGC"])},
     "memo": {"today": TODAY, "no memo": variant(memo=False)},
-    "gc": {"today": TODAY, "metaspace": variant(extra=["-XX:MetaspaceSize=512m"]), "metaspace, 5 GiB": variant(heap=5120, extra=["-XX:MetaspaceSize=512m"])},
-    "code": {"today": TODAY, "code": variant(extra=["-XX:SweeperThreshold=100"]), "code and metaspace": variant(extra=["-XX:SweeperThreshold=100", "-XX:MetaspaceSize=512m"]),
-             "both, 5 GiB": variant(heap=5120, extra=["-XX:SweeperThreshold=100", "-XX:MetaspaceSize=512m"])},
+    "gc": {"today": TODAY, "metaspace": variant(extra=[*SWEEP, "-XX:MetaspaceSize=512m"]), "metaspace, 5 GiB": variant(heap=5120, extra=[*SWEEP, "-XX:MetaspaceSize=512m"])},
+    "code": {"today": TODAY, "java's own threshold": variant(extra=[])},
     # What would be gained at most if reports were made while modules still compile.
     "overlap": {"one after the other": variant(compile="before"), "overlapping": variant(compile="meanwhile")},
     "four": {"today": TODAY, "four": variant(at_once=4, heap=5120)},
-    "classes": {"today": TODAY, "archive": variant(archive=True), "unverified": variant(extra=["-XX:+UnlockDiagnosticVMOptions", "-XX:-BytecodeVerificationRemote"])},
+    "classes": {"today": TODAY, "archive": variant(archive=True), "unverified": variant(extra=[*SWEEP, "-XX:+UnlockDiagnosticVMOptions", "-XX:-BytecodeVerificationRemote"])},
 }
 
 

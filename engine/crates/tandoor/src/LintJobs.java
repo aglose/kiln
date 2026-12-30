@@ -16,6 +16,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Runs several SDK lint command lines in one process, as the Android Gradle plugin does. Each starts its own
@@ -46,6 +48,9 @@ public final class LintJobs {
         }, true, StandardCharsets.UTF_8);
     }
 
+    /** Says with the time that more than three parsers are at work, which no command line by itself ever sees. */
+    private static final Logger PARSERS = Logger.getLogger("com.android.utils.PositionXmlParser");
+
     private static final AtomicInteger CONNECTIONS = new AtomicInteger();
 
     /** Java asks this about every connection it opens, so it is where they can be counted. */
@@ -64,6 +69,7 @@ public final class LintJobs {
     public static void main(String[] args) throws Exception {
         System.setOut(divided(OUT, System.out));
         System.setErr(divided(ERR, System.err));
+        PARSERS.setLevel(Level.WARNING);
         ProxySelector.setDefault(counted(ProxySelector.getDefault()));
         // Tandoor holds the other end open while it lives. Without it, nobody may write reports: the next run may be at them.
         Thread watch = new Thread(() -> {
