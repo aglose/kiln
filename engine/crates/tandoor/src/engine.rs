@@ -1,10 +1,10 @@
 //! What a build knows and keeps: the project, the compilers, and for every step what it was last given.
-use crate::{files::{err, remove, stamp_of, unique, write, Hashes, Stamp, Store}, lock::Lock, reach::Names, shape, worker::{Answer, Failed, Msg, Worker}};
+use crate::{files::{err, remove, stamp_of, unique, write, Hashes, Stamp, Store}, lock::Lock, reach::Names, shape, worker::{Answer, Failed, Msg, Worker, Workers}};
 use blake3::Hasher;
 use tandoor_android::{aapt2::Aapt2, symbols::Table, zip::Archive};
 use tandoor_xdl::project::{Project, Variant};
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, RwLock}, time::Instant};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock}, time::Instant};
 
 pub type Res<T = ()> = Result<T, String>;
 
@@ -85,7 +85,7 @@ pub struct Engine {
     pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Tracked>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Tandoor that make what is in the store.
     maker: String, /// The application being built.
-    pub app: String, pub actions: crate::cache::Actions, worker: RwLock<Option<Worker>>, /// The JVM's maximum heap. It stays as it is for as long as the JVM may live.
+    pub app: String, pub actions: crate::cache::Actions, worker: Workers, /// The JVM's maximum heap. It stays as it is for as long as the JVM may live.
     heap: OnceLock<String>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     shapes: Mutex<ShapeCache>,
@@ -137,7 +137,7 @@ impl Engine {
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("TANDOOR_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, app: app.into(), actions, worker: RwLock::default(), heap: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, app: app.into(), actions, worker: Workers::default(), heap: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -162,7 +162,7 @@ impl Engine {
     }
 
     /// False if the compilers have ended, or if the project now wants others.
-    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("kapt") && same("d8") && same("aapt2") && self.worker.read().unwrap().as_ref().is_none_or(|w| w.call(Msg::step("ping")).is_ok()) }
+    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("kapt") && same("d8") && same("aapt2") && self.worker.usable() }
 
     pub fn rec(&self, step: &str) -> Option<Rec> { self.saved.lock().unwrap().steps.get(step).cloned() }
     pub fn done(&self, step: &str, r: Rec) { self.saved.lock().unwrap().steps.insert(step.into(), r); }
@@ -277,28 +277,8 @@ impl Engine {
         if self.aapt.get().is_none() { let exe = self.aapt_file()?; let _ = self.aapt.set(Aapt2::new(&exe, self.threads)); }
         Ok(self.aapt.get().unwrap())
     }
-    pub fn worker_alive(&self) -> bool {
-        self.worker.read().unwrap().as_ref().is_some_and(|w| w.call(Msg::step("ping")).is_ok())
-    }
-
-    pub(crate) fn request(&self, m: Msg) -> Res<Result<Answer, Failed>> {
-        let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
-        if !stays && m.get("step") == Some("shrink") {
-            // Shrink already reserves the entire scheduler budget. Even if another
-            // caller arrives, keep the JVMs disjoint and worker.pid unambiguous.
-            let mut slot = self.worker.write().unwrap();
-            drop(slot.take()); // Worker::drop waits for exit before the next -Xmx.
-            let r8 = self.start_worker(true)?;
-            return Ok(r8.call(m));
-        }
-        loop {
-            // Hold a shared lock for the full call so compiles can run in parallel.
-            if let Some(w) = self.worker.read().unwrap().as_ref() {
-                return Ok(w.call(m));
-            }
-            let mut slot = self.worker.write().unwrap();
-            if slot.is_none() { *slot = Some(self.start_worker(stays)?); }
-        }
+    pub fn worker(&self) -> Res<crate::worker::Compiler<'_>> {
+        self.worker.compiler(|| self.start_worker(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// Compiles the part of Tandoor that runs in Java, once per machine and set of tools: against the very versions it will call.
@@ -342,7 +322,8 @@ impl Engine {
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?; write(&self.dir.join("worker.pid"), w.pid().to_string().as_bytes())?; Ok(w)
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
-        match self.request(m)? {
+        let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        match self.worker.request(m, stays, |c2| self.start_worker(c2))? {
             Ok(a) => { self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone())); Ok(a) }
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }

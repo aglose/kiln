@@ -1,5 +1,5 @@
 //! The connection to the JVM that holds the compilers. Requests run side by side; answers come back in any order.
-use std::{collections::HashMap, io::{self, BufRead, BufReader, Write}, path::Path, process::{Child, ChildStdin, Command, Stdio}, sync::{mpsc, Arc, Mutex}};
+use std::{collections::HashMap, io::{self, BufRead, BufReader, Write}, path::Path, process::{Child, ChildStdin, Command, Stdio}, sync::{mpsc, Arc, Mutex, RwLock, RwLockReadGuard}};
 
 /// One request or answer: names with values, a name may repeat.
 #[derive(Default, Clone, Debug)]
@@ -25,6 +25,48 @@ pub struct Note { pub error: bool, pub text: String }
 pub struct Answer { pub msg: Msg, pub notes: Vec<Note> }
 /// The step said no; the notes say why.
 pub struct Failed(pub Vec<Note>);
+
+/// Compilers share a JVM and can run in parallel. R8 gets exclusive access
+/// in one-shot builds so worker.pid and the heap budget cover just one process.
+#[derive(Default)]
+pub struct Workers(RwLock<Option<Worker>>);
+
+pub struct Compiler<'a>(RwLockReadGuard<'a, Option<Worker>>);
+impl Compiler<'_> {
+    pub fn call(&self, m: Msg) -> Result<Answer, Failed> { self.0.as_ref().unwrap().call(m) }
+}
+
+impl Workers {
+    pub fn usable(&self) -> bool {
+        self.0.read().unwrap().as_ref().is_none_or(|w| w.call(Msg::step("ping")).is_ok())
+    }
+
+    pub fn compiler(&self, start: impl Fn() -> Result<Worker, String>)
+        -> Result<Compiler<'_>, String>
+    {
+        loop {
+            let current = self.0.read().unwrap();
+            if current.is_some() { return Ok(Compiler(current)); }
+            drop(current);
+            let mut slot = self.0.write().unwrap();
+            if slot.is_none() { *slot = Some(start()?); }
+        }
+    }
+
+    pub fn request(&self, m: Msg, stays: bool, start: impl Fn(bool) -> Result<Worker, String>)
+        -> Result<Result<Answer, Failed>, String>
+    {
+        if !stays && m.get("step") == Some("shrink") {
+            // Shrink reserves the whole scheduler budget. Wait for the old
+            // process to exit before granting the new one the same -Xmx.
+            let mut slot = self.0.write().unwrap();
+            drop(slot.take());
+            let r8 = start(true)?;
+            return Ok(r8.call(m));
+        }
+        Ok(self.compiler(|| start(stays))?.call(m))
+    }
+}
 
 type Waiting = Arc<Mutex<(HashMap<u64, mpsc::Sender<Msg>>, bool)>>;
 pub struct Worker { log: std::path::PathBuf, child: Mutex<Child>, input: Mutex<ChildStdin>, waiting: Waiting, next: std::sync::atomic::AtomicU64 }
@@ -71,4 +113,48 @@ impl Drop for Worker { fn drop(&mut self) { let mut c = self.child.lock().unwrap
 mod tests {
     use super::*;
     #[test] fn text_survives_the_trip() { for t in ["a\\nb", "a\nb\tc\\", "\\", "é\\t"] { let mut o = vec![]; escape(t, &mut o); let s = String::from_utf8(o).unwrap(); assert!(!s.contains(['\n', '\t'])); assert_eq!(plain(&s), t); } }
+
+    #[test]
+    fn only_one_shot_shrink_replaces_the_compiler() {
+        // A tiny worker speaking the real protocol, without a JDK or Android SDK.
+        let script = r#"
+            while read -r key id && read -r key step && read -r blank; do
+                printf 'id\t%s\n' "$id"
+                if [ "$step" = shrink ]; then
+                    printf 'ok\tfalse\nlog\te: rejected\n\n'
+                else
+                    printf 'ok\ttrue\n\n'
+                fi
+            done
+        "#;
+        let log = std::env::temp_dir().join(crate::files::unique());
+        let gone = |pid: u32| !Command::new("kill").args(["-0", &pid.to_string()])
+            .stderr(Stdio::null()).status().unwrap().success();
+        for stays in [false, true] {
+            let workers = Workers::default();
+            let starts = std::cell::RefCell::new(Vec::new());
+            let start = |c2| {
+                let mut pids = starts.borrow_mut();
+                if let Some(&(_, pid)) = pids.last() { assert!(gone(pid)); }
+                let w = Worker::start(Path::new("/bin/sh"), &["-c".into(), script.into()], "", &log).unwrap();
+                pids.push((c2, w.pid()));
+                Ok(w)
+            };
+            for step in ["kotlin", "profile", "shrink", "l8-shrink", "dex"] {
+                let answer = workers.request(Msg::step(step), stays, start).unwrap();
+                if step == "shrink" {
+                    let failure = answer.err().unwrap();
+                    assert_eq!(failure.0, [Note { error: true, text: "rejected".into() }]);
+                    assert_eq!(gone(starts.borrow().last().unwrap().1), !stays);
+                } else {
+                    assert!(answer.is_ok());
+                }
+            }
+            drop(workers);
+            assert!(gone(starts.borrow().last().unwrap().1));
+            let modes: Vec<_> = starts.borrow().iter().map(|&(c2, _)| c2).collect();
+            assert_eq!(modes, if stays { vec![true] } else { vec![false, true, false] });
+        }
+        std::fs::remove_file(log).unwrap();
+    }
 }
