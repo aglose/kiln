@@ -880,6 +880,26 @@ impl Engine {
             self.actions.save(step, a, &out, &|n| self.note(n));
         }
     }
+    /// Restores `outs` below `at`, or lets `run` make them and keeps them. True if they were restored. `run` gives its
+    /// warnings. For tools whose reports might name a folder of this machine: such a result stays here.
+    pub fn restore_or_run<'a>(&self, step: &str, a: Option<&Action>, at: &Path, outs: &[&str], inputs: impl IntoIterator<Item = &'a Path>, run: impl FnOnce() -> Res<Vec<String>>) -> Res<bool> {
+        if self.recall(step, a, at, outs)?.is_some() {
+            return Ok(true);
+        }
+        let notes = run()?;
+        if a.is_some() && !self.names_this_machine(at, outs) {
+            self.keep(step, a, at, outs, None, inputs, notes);
+        }
+        Ok(false)
+    }
+    /// True if a file in `outs` contains a folder of this machine, or if that cannot be found out.
+    pub fn names_this_machine(&self, at: &Path, outs: &[&str]) -> bool {
+        let places: Vec<_> = self.places().into_iter().map(|(p, _)| memchr::memmem::Finder::new(p.as_bytes()).into_owned()).collect();
+        outs.iter().map(|o| at.join(o)).filter(|p| p.exists()).any(|p| {
+            let files = if p.is_dir() { files::list_all(&p) } else { vec![p] };
+            files.iter().any(|f| fs::read(f).map_or(true, |b| places.iter().any(|x| x.find(&b).is_some())))
+        })
+    }
     /// The same for a result that never was a file. True if it was found.
     pub fn cached(&self, step: &str, a: &Action, run: impl FnOnce() -> Res<Output>, good: impl Fn(&Output) -> bool) -> Res<(Output, bool)> {
         if let Some(o) = self.actions.find(step, a, &|n| self.note(n)).map(Verified::into_output).filter(good) {

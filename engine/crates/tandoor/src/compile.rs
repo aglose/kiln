@@ -1030,7 +1030,7 @@ impl Engine {
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
         // `kotlin_action` only reads `plugin`, `arg`, and `plugin-option` from `q`.
-        let (action, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r)? } else { (None, String::new()) };
+        let (action, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, String::new()) };
         let seed_key = (can_seed && incremental && action.is_some()).then(|| {
             hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), config])
         });
@@ -1038,7 +1038,12 @@ impl Engine {
         fs::write(&busy, b"").map_err(err(&busy))?;
         let mut old = old;
         let mut seeded = false;
-        let mut hit = if old.is_none() { self.recall(&step, action.as_ref(), &at, &["kotlin", "names"])? } else { None };
+        // Compose reports and metrics lie outside the class folder. They are part of the result, so a restore brings
+        // exactly those of this compile, and a full compile starts without those of an earlier one.
+        let reports = q.list("plugin-option").any(writes_reports);
+        let kept: Vec<&str> = ["kotlin", "names"].into_iter().chain(reports.then_some("compose")).chain(emit.then_some("abi.jar")).collect();
+        if old.is_none() && reports { remove(&at.join("compose"))?; }
+        let mut hit = if old.is_none() { self.recall(&step, action.as_ref(), &at, &kept)? } else { None };
         if hit.is_none() {
             fill_snapshots(&mut r)?;
         }
@@ -1077,7 +1082,7 @@ impl Engine {
             && m.features.metro.is_some() && m.kotlin.arguments.is_empty() && m.features.compiler_plugins.is_empty();
         let remember = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && (app || kmp)
-            && !q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
+            && !reports;
         let mut source = None;
         let key = if remember {
             let request = crate::kotlin_history::key(&r, &q);
@@ -1128,16 +1133,17 @@ impl Engine {
         let tools = match edit_tools.or(compile_tools) { Some(tools) => tools, None => self.kotlin_tools()? };
         if emit {
             self.invalidate_output(&step);
-            self.call(tools.clone().with("step", "abi").with("entry", s(&out)).with("out", s(&abi)))?;
+            if !(cached && abi.is_file()) { self.call(tools.clone().with("step", "abi").with("entry", s(&out)).with("out", s(&abi)))?; }
             self.look_abi(&abi_id, &abi, &out, &tools, snapshot)?;
         } else {
             self.index(&step, &out, &tools, snapshot, restored_classes)?;
         }
-        if let (Some(action), Some(notes)) = (action.as_ref().filter(|_| !seeded), cache_notes) {
+        let portable = |_: &&crate::cache::Action| !seeded && !(reports && self.names_this_machine(&at, &["compose"]));
+        if let (Some(action), Some(notes)) = (action.as_ref().filter(portable), cache_notes) {
             // Save the original classes and their authoritative member snapshot
             // together, including when an ABI jar is published for consumers.
             let version = self.ver(if emit { &abi_id } else { &step });
-            self.keep(&step, Some(action), &at, &["kotlin", "names"], version.as_ref(),
+            self.keep(&step, Some(action), &at, &kept, version.as_ref(),
                 src.iter().chain(&c.jars).map(PathBuf::as_path), notes.into_iter().map(|n| n.text));
         }
         if old.is_none() && !restored && !cached && !seeded && incremental && at.join("ic").is_dir() {
@@ -1157,10 +1163,9 @@ impl Engine {
         self.done(&step, r); self.worked(&step, t, why); Ok(())
     }
     /// What a complete Kotlin compile depends on, or `None` if it may read or write something that is not listed here.
-    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec) -> Res<(Option<crate::cache::Action>, String)> {
-        let reports = q.list("plugin-option").any(|p| p.contains(":reportsDestination=") || p.contains(":metricsDestination="));
+    fn kotlin_action(&self, m: &Module, q: &Msg, c: &Path_, src: &[PathBuf], r: &Rec, emit: bool) -> Res<(Option<crate::cache::Action>, String)> {
         let custom_plugins = m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some());
-        if reports || custom_plugins || !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, String::new())); }
+        if custom_plugins || !m.kotlin.arguments.iter().all(|a| harmless(a)) { return Ok((None, String::new())); }
         let mut stability = vec![];
         for f in m.features.compose.iter().flat_map(|c| &c.stability_files) { stability.push(self.content(&self.p.root.join(f))?); }
         let Some(mut k) = self.jvm_action("kotlin") else { return Ok((None, String::new())) };
@@ -1168,6 +1173,8 @@ impl Engine {
         // The place of a plugin says nothing, and the checksums above stand for its content.
         k.add("plugins", q.list("plugin").map(|p| p.rsplit('/').next().unwrap()));
         k.add("stability", stability);
+        // Its result has the jar for the modules above, too, so that a restore needs no JVM to make it.
+        if emit { k.add("abi", [self.tool_sum("worker")]); }
         for part in ["arg", "plugin-option"] {
             let Some(l) = q.list(part).map(|a| self.portable(a)).collect::<Option<Vec<_>>>() else { return Ok((None, String::new())) };
             k.add(part, l);
@@ -1430,6 +1437,8 @@ pub fn name(m: &Module) -> String {
     else if let Some(t) = &m.fixtures_of { if m.android.is_some() { n(t) } else { format!("{}_testFixtures", n(t)) } }
     else { n(&m.path) }
 }
+/// The Compose compiler also writes to the folder that such an option names.
+fn writes_reports(option: &str) -> bool { option.contains(":reportsDestination=") || option.contains(":metricsDestination=") }
 fn jvm(m: &Module) -> String { if m.java <= 8 { format!("1.{}", m.java) } else { m.java.to_string() } }
 fn java_args(m: &Module) -> Vec<String> {
     let v = m.java.to_string(); let mut a: Vec<String> = ["-source", &v, "-target", &v, "-encoding", "UTF-8", "-g", "-nowarn"].iter().map(|x| x.to_string()).collect();

@@ -203,8 +203,12 @@ impl Engine {
     }
     /// Runs a step only if its key changed or `outs` are gone. True if it ran.
     pub fn keyed(&self, step: &str, key: String, outs: &[&Path], run: impl FnOnce() -> Res<Vec<String>>) -> Res<bool> {
+        self.keyed_or_restored(step, key, outs, || run().map(|gives| (gives, false)))
+    }
+    /// The same for a step whose `run` may find its files in the action cache, which it then says.
+    pub fn keyed_or_restored(&self, step: &str, key: String, outs: &[&Path], run: impl FnOnce() -> Res<(Vec<String>, bool)>) -> Res<bool> {
         if self.rec(step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(false); }
-        let why = if self.rec(step).is_some() { "something it reads changed" } else { "first time" }; self.forget(step)?; let t = Instant::now(); let gives = run()?; self.done(step, Rec { key, gives, ..Default::default() }); self.worked(step, t, why); Ok(true)
+        let why = if self.rec(step).is_some() { "something it reads changed" } else { "first time" }; self.forget(step)?; let t = Instant::now(); let (gives, restored) = run()?; self.done(step, Rec { key, gives, ..Default::default() }); self.worked(step, t, if restored { crate::cache::RESTORED } else { why }); Ok(true)
     }
     /// Include hits as well as misses, once per content key. The per-build memo
     /// is cleared on reload, even when a server handles consecutive builds.

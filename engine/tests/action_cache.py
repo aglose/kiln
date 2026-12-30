@@ -102,6 +102,7 @@ class Machine:
 
     def copy(self, source, name):
         root = self.folder / name
+        root.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(source, root, ignore=shutil.ignore_patterns(".tandoor"))
         return root
 
@@ -121,8 +122,11 @@ def warnings(report):
 
 
 def outputs(root):
+    return tree(root / ".tandoor/debug")
+
+
+def tree(at):
     """Everything a build leaves except logs, records, and Kotlin's own caches, which name folders of the machine."""
-    at = root / ".tandoor/debug"
     skip = {"ic", "names", "snapshots", "classes", "state.json", "worker.log", "worker.pid", "apk-state"}
     found = {}
     for p in sorted(at.rglob("*")):
@@ -504,13 +508,148 @@ def check_secrets(work, base, source):
         assert ZipFile(report["apk"]).read("assets/config") == b"one"
 
 
+def release_project(root):
+    """Everything that a build for users can restore: R8, L8, Compose reports and mapping, profiles, and one plain library."""
+    write(root, "tandoor.xdl", """project {
+  name "released"
+  tools { kotlin "2.4.21", androidBuildTools "36.0.0" }
+  defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
+}""")
+    write(root, "ui/tandoor.xdl", 'androidLibrary { namespace "sample.ui" }')
+    write(root, "ui/src/main/res/values/strings.xml", '<resources><string name="title">Title</string></resources>')
+    write(root, "ui/src/main/kotlin/Ui.kt", "package sample.ui\nclass Ui { fun title() = R.string.title }\n")
+    write(root, "app/tandoor.xdl", """androidApplication {
+  namespace "sample.app", applicationId "sample.app", targetSdk 36
+  versionCode 1, versionName "1"
+  desugaring "com.android.tools:desugar_jdk_libs:2.1.5"
+  buildTypes [
+    release: { minify true, shrinkResources true, signing :debug, keepRules [:androidOptimize, "rules.pro"] }
+    slim: { signing :debug, fallbacks [:release] }
+  ]
+  compose { addLibraries false, reports true, metrics true }
+  dependencies { implementation [:projects.ui, "androidx.compose.runtime:runtime:1.11.4"] }
+}""")
+    write(root, "app/rules.pro", "# -include in a comment is no file\n-keep class sample.app.Kept { *; }\n")
+    write(root, "app/src/main/baseline-prof.txt", "Lsample/app/Main;\nHSPLsample/app/Main;->**(**)**\n")
+    write(root, "app/src/main/AndroidManifest.xml", """<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:label="@string/title"><activity android:name=".Main" android:exported="true"/></application></manifest>""")
+    write(root, "app/src/main/kotlin/Main.kt", """package sample.app
+import android.app.Activity
+import android.os.Bundle
+import androidx.compose.runtime.Composable
+class Main : Activity() {
+    override fun onCreate(state: Bundle?) {
+        super.onCreate(state)
+        title = getString(sample.ui.Ui().title()) + java.time.Instant.now().plus(java.time.Duration.ofDays(3)) + Helper().text()
+    }
+}
+class Helper { fun text() = "one" }
+class Kept { fun unused() = 1 }
+class Gone { fun unused() = 2 }
+@Composable fun Screen() { Title("x") }
+@Composable fun Title(text: String) { println(text) }
+""")
+
+
+RELEASE = {":ui resources", ":ui manifest", ":ui kotlin", ":app manifest", ":app link", ":app kotlin",
+           ":app profile rules", ":app shrink", ":app library dex", ":app compose mapping", ":app profile"}
+
+
+def check_release(work, base, _):
+    """The slow steps of a release come back in another folder without a JVM, and never when something they read changed."""
+    m = Machine(work / "release", base)
+    source = m.folder / "source"
+    source.mkdir()
+    release_project(source)
+    m.build(source, "--variant", "release", TANDOOR_CACHE="off")   # writes the lock
+
+    def fresh(name, *flags, variant="release", edit=None, **env):
+        root = m.copy(source, name)
+        if edit:
+            file, old, new = edit
+            was = (root / file).read_text()
+            assert old in was
+            write(root, file, was.replace(old, new))
+        report, apk = m.build(root, "--variant", variant, *FLAGS, *flags, **env)
+        return root, report, apk
+
+    def same(a, b, variant="release"):
+        x, y = ({k: v for k, v in tree(r / ".tandoor" / variant).items()} for r in (a, b))
+        assert x == y, sorted(n for n in x.keys() | y.keys() if x.get(n) != y.get(n))
+
+    def only_actions():
+        """As on a new CI machine. What the store holds outside the actions is never copied into them."""
+        for part in m.store.iterdir():
+            if part.name not in ("actions", "files"):
+                shutil.rmtree(part) if part.is_dir() else part.unlink()
+
+    only_actions()
+    first, report, apk = fresh("first")
+    assert not restored(report), report["steps"]
+    # The number of threads is no part of a key, because it must not change a result.
+    plain, _, expected = fresh("plain", TANDOOR_CACHE="off", TANDOOR_THREADS="1")
+    assert apk == expected
+    same(first, plain)
+    second, report, again = fresh("a/longer/way/to/second")
+    assert again == expected and restored(report) == RELEASE, restored(report) ^ RELEASE
+    same(second, plain)
+    assert list((second / ".tandoor/release/app/compose").iterdir()), "no Compose reports"
+    only_actions()
+    third, report, again = fresh("third")
+    assert again == expected and restored(report) == RELEASE, report["steps"]
+    same(third, plain)
+    for root in (second, third):
+        assert not (root / ".tandoor/release/worker.pid").exists(), "a restored release started the JVM"
+
+    # An edit runs what reads it, and gives what a build without the cache gives.
+    edits = [
+        ("app/src/main/kotlin/Main.kt", '"one"', '"two"', {":app kotlin", ":app shrink"}, True),
+        ("app/rules.pro", "sample.app.Kept", "sample.app.Gone", {":app shrink"}, True),
+        ("app/src/main/baseline-prof.txt", "HSPL", "PL", {":app profile rules", ":app shrink", ":app profile"}, False),
+        ("ui/src/main/res/values/strings.xml", ">Title", ">Other", {":ui resources", ":app link", ":app shrink"}, True),
+    ]
+
+    def check(i):
+        *edit, runs, changes = edits[i]
+        edited, report, apk = fresh(f"edited{i}", edit=edit)
+        clean, _, wanted = fresh(f"clean{i}", edit=edit, TANDOOR_CACHE="off")
+        assert apk == wanted and not runs & restored(report), (edit, report["steps"])
+        assert not changes or apk != expected, edit
+        same(edited, clean)
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(check, range(len(edits))))
+    _, report, again = fresh("undone")
+    assert again == expected and restored(report) == RELEASE
+
+    # R8 may read files that a rule names. No key has them, so nothing of that is kept.
+    more = m.folder / "more.pro"
+    rules = (source / "app/rules.pro").read_text()
+    write(source, "app/rules.pro", rules + f"-include {more}\n")
+    for i, name in enumerate(["Helper", "Gone"]):
+        more.write_text(f"-keep class sample.app.{name} {{ *; }}\n")
+        root, report, _ = fresh(f"included{i}")
+        assert ":app shrink" not in restored(report)
+        assert f"sample.app.{name} -> sample.app.{name}:" in (root / ".tandoor/release/app/mapping.txt").read_text()
+    write(source, "app/rules.pro", rules)
+
+    # Without R8.
+    m.build(source, "--variant", "slim", TANDOOR_CACHE="off")
+    slim, report, apk = fresh("slim", variant="slim")
+    assert ":app one dex" not in restored(report)
+    again, report, other = fresh("slim-again", variant="slim")
+    clean, _, expected = fresh("slim-clean", variant="slim", TANDOOR_CACHE="off", TANDOOR_THREADS="1")
+    assert apk == other == expected and {":app one dex", ":app library dex", ":app profile"} <= restored(report), report["steps"]
+    same(again, clean, "slim")
+
+
 if __name__ == "__main__":
     for name in [n for n in os.environ if n.startswith("TANDOOR_") and n != "TANDOOR_STORE"]:
         del os.environ[name]
     os.environ["CI"] = "1"
     # Several builds run side by side.
     os.environ.update(TANDOOR_THREADS="4", TANDOOR_HEAP="1g")
-    checks = [check_remote, check_edits, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets, check_seeds]
+    checks = [check_remote, check_edits, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets, check_seeds, check_release]
     # Names on the command line choose some of them.
     checks = [c for c in checks if not sys.argv[1:] or c.__name__.removeprefix("check_") in sys.argv[1:]]
     with tempfile.TemporaryDirectory() as folder:
