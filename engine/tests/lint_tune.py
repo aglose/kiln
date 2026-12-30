@@ -1,0 +1,191 @@
+"""Where a clean lint run spends its time, and which settings of its Java process shorten it.
+
+    python3 -Bu tests/lint_tune.py TANDOOR PROJECT PLAN [ARGUMENT OF tandoor lint…]
+
+Lets Tandoor lint PROJECT once from nothing. Then it starts lint's Java process again and again with the command lines that
+Tandoor wrote, once for each setting of the plan and in both directions, and requires the same bytes in every report.
+Prints times and names of lint's own classes, nothing of the project. Linux only.
+"""
+from collections import Counter, defaultdict
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from time import monotonic, time
+import xml.etree.ElementTree as ET
+
+HERE = Path(__file__).resolve().parent
+SOURCE = HERE.parent / "crates/tandoor/src/LintJobs.java"
+TIER4 = ["-XX:Tier4InvocationThreshold=20000", "-XX:Tier4MinInvocationThreshold=2400",
+         "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"]
+PARALLEL = ["-XX:+UseParallelGC"]
+TODAY = dict(at_once=3, heap=4096, options=[*TIER4, *PARALLEL], extra=[])
+
+
+def variant(**change):
+    return {**TODAY, **change}
+
+
+PLANS = {
+    "profile": {"today": TODAY, "profiled": variant(profile=True)},
+    "at-once": {"today": TODAY, "one": variant(at_once=1, heap=2048), "two": variant(at_once=2, heap=3072), "four": variant(at_once=4, heap=5120)},
+    "compiler": {"today": TODAY, "java's own thresholds": variant(options=PARALLEL), "C1 only": variant(options=[*PARALLEL, "-XX:TieredStopAtLevel=1"]),
+                 "one compiler thread less": variant(extra=["-XX:CICompilerCount=2"])},
+    "memory": {"today": TODAY, "6 GiB": variant(heap=6144), "two GC threads": variant(extra=["-XX:ParallelGCThreads=2"]),
+               "large young": variant(heap=6144, extra=["-Xmn3g"]), "serial": variant(options=[*TIER4, "-XX:+UseSerialGC"])},
+    "classes": {"today": TODAY, "archive": variant(archive=True), "unverified": variant(extra=["-XX:+UnlockDiagnosticVMOptions", "-XX:-BytecodeVerificationRemote"])},
+}
+
+
+def instrumented():
+    """LintJobs that also says when each command line ran and which threads used the processor."""
+    text = SOURCE.read_text()
+
+    def put(old, new):
+        nonlocal text
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+    put("public final class LintJobs {", """public final class LintJobs {
+    private static final PrintStream LOG = System.err;
+    private static void threads() throws IOException {
+        if (!Files.isDirectory(Path.of("/proc/self/task"))) return;
+        try (var tasks = Files.list(Path.of("/proc/self/task"))) {
+            for (Path t : (Iterable<Path>) tasks::iterator) {
+                String s = Files.readString(t.resolve("stat"));
+                String[] f = s.substring(s.lastIndexOf(')') + 2).split(" ");
+                LOG.println("THREAD " + (Long.parseLong(f[11]) + Long.parseLong(f[12])) + " " + s.substring(s.indexOf('(') + 1, s.lastIndexOf(')')));
+            }
+        }
+    }""")
+    put("run(Path.of(job));", """{
+                    long a = System.currentTimeMillis();
+                    run(Path.of(job));
+                    LOG.println("JOB " + a + " " + System.currentTimeMillis() + " " + job);
+                }""")
+    put("        System.setOut(divided", '        LOG.println("MAIN " + System.currentTimeMillis());\n        System.setOut(divided')
+    put("        System.exit(0);", "        threads();\n        System.exit(0);")
+    return text
+
+
+def size(job):
+    total = 0
+    for n in ET.parse(job.with_name("project.xml")).getroot().iter():
+        if n.tag in ("src", "resource"):
+            p = Path(n.get("file") or n.get("dir"))
+            total += sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.is_dir() else p.stat().st_size if p.is_file() else 0
+    return total
+
+
+def reports(jobs):
+    found = {}
+    for job in jobs:
+        for f in (*job.parent.glob("results.*"), job.with_suffix(".text"), job.with_suffix(".code")):
+            found[str(f)] = sha256(f.read_bytes()).hexdigest()
+    return found
+
+
+def replay(root, home, jobs, setting, folder, log):
+    java = Path(os.environ["JAVA_HOME"]) / "bin/java"
+    launcher = folder / "LintJobs.java"
+    launcher.write_text(instrumented())
+    archive, options = folder / "lint.jsa", []
+    main = ["-cp", str(home / "lib/lint-classpath.jar"), str(launcher)]
+    if setting.get("archive"):
+        # The JVM checks that the class path is still the one of the archive, by the time of each jar.
+        jar = folder / "jobs.jar"
+        if not jar.exists():
+            subprocess.run([java.with_name("javac"), "-cp", home / "lib/lint-classpath.jar", "-d", folder / "classes", launcher], check=True)
+            subprocess.run([java.with_name("jar"), "cf", jar, "-C", folder / "classes", "."], check=True)
+        main = ["-cp", f"{jar}{os.pathsep}{home / 'lib/lint-classpath.jar'}", "LintJobs"]
+        options = [f"-XX:SharedArchiveFile={archive}"] if archive.exists() else [f"-XX:ArchiveClassesAtExit={archive}"]
+    if setting.get("profile"):
+        options += [f"-XX:StartFlightRecording=filename={folder / 'lint.jfr'},settings={HERE / 'lint_profile.jfc'},dumponexit=true", "-XX:FlightRecorderOptions=stackdepth=512"]
+    for job in jobs:
+        for f in (*job.parent.glob("results.*"), job.with_suffix(".text"), job.with_suffix(".code")):
+            f.unlink(missing_ok=True)
+    gc = folder / "gc.log"
+    gc.unlink(missing_ok=True)
+    command = [java, f"-Xmx{setting['heap']}m", "-XX:+ExitOnOutOfMemoryError", "-XX:ReservedCodeCacheSize=512m", *setting["options"], *setting["extra"], *options,
+               f"-Xlog:gc:file={gc}", f"-Dcom.android.tools.lint.bindir={home}", *main, str(setting["at_once"]), *map(str, jobs)]
+    start = monotonic()
+    with open(log, "wb") as out:
+        p = subprocess.Popen(list(map(str, command)), cwd=root, stdin=subprocess.PIPE, stdout=out, stderr=out)
+        _, status, usage = os.wait4(p.pid, 0)
+        p.returncode = os.waitstatus_to_exitcode(status)
+    seconds = monotonic() - start
+    p.stdin.close()
+    if p.returncode:
+        sys.exit(f"lint ended with {p.returncode}: {log.read_text(errors='replace')[-1500:]}")
+    text = log.read_text(errors="replace")
+    ran = [(int(a), int(b), Path(j).parts[-3]) for a, b, j in re.findall(r"^JOB (\d+) (\d+) (.*)$", text, re.M)]
+    began = int(re.search(r"^MAIN (\d+)$", text, re.M)[1])
+    threads = Counter()
+    for ticks, name in re.findall(r"^THREAD (\d+) (.*)$", text, re.M):
+        kind = next((k for k in ("lint-", "C1", "C2", "GC", "G1", "VM ", "Kotlin", "ForkJoin", "DefaultDispatch") if name.startswith(k)), "other")
+        threads[kind.strip(" -")] += int(ticks) / os.sysconf("SC_CLK_TCK")
+    pauses = [float(x) for x in re.findall(r"Pause .* ([\d.]+)ms$", gc.read_text(), re.M)]
+    first, last = min(a for a, _, _ in ran), max(b for _, b, _ in ran)
+    lanes = sum(b - a for a, b, _ in ran) / 1000
+    return dict(seconds=round(seconds, 2), cpu=round(usage.ru_utime + usage.ru_stime, 1), peak_mib=usage.ru_maxrss // 1024,
+                before=round(seconds - (last - began) / 1000, 2), idle=round(setting["at_once"] * (last - first) / 1000 - lanes, 1),
+                gc=round(sum(pauses) / 1000, 1), full=len(re.findall("Pause Full", gc.read_text())), threads={k: round(v, 1) for k, v in threads.most_common()},
+                jobs=[(j, round((a - began) / 1000, 1), round((b - a) / 1000, 1)) for a, b, j in sorted(ran)])
+
+
+def main():
+    tandoor, root, plan, *arguments = sys.argv[1:]
+    root, settings = Path(root).resolve(), PLANS[plan]
+    home = Path(os.environ["ANDROID_HOME"]) / "cmdline-tools" / os.environ["TANDOOR_CMDLINE_TOOLS"]
+    command = [Path(tandoor).resolve(), "lint", *arguments, "--once", "--json"]
+    env = {**os.environ, "TANDOOR_CACHE": "off"}
+    rows = []
+    with TemporaryDirectory() as temp:
+        temp = Path(temp)
+
+        def lint(*more):
+            r = subprocess.run([*command, *more], cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            report = json.loads(r.stdout)
+            assert report.get("ok") is True, "lint failed"
+            return report
+        lint()
+        shutil.rmtree(root / ".tandoor")
+        start = time()
+        lint("--offline")
+        end = time()
+        launched = next(iter(root.glob(".tandoor/*/LintJobs.java"))).stat().st_mtime
+        print(f"clean run: {end - start:.1f} s, {launched - start:.1f} s before lint's process", flush=True)
+        jobs = sorted(root.glob(".tandoor/*/*/lint/arguments"), key=size, reverse=True)
+        print(len(jobs), "reports")
+        expected = reports(jobs)
+        names = list(settings)
+        if plan == "classes":
+            replay(root, home, jobs, settings["archive"], temp, temp / "log")
+        for pair, turn in enumerate((names, names[::-1]), 1):
+            for name in turn:
+                if pair == 2 and settings[name].get("profile"):
+                    continue
+                r = replay(root, home, jobs, settings[name], temp, temp / "log")
+                same = reports(jobs) == expected
+                print(json.dumps(dict(setting=name, pair=pair, same=same, **r)), flush=True)
+                rows.append(dict(setting=name, pair=pair, same=same, **r))
+                if not same:
+                    now = reports(jobs)
+                    print("DIFFERENT", sum(now.get(k) != v for k, v in expected.items()), "files", flush=True)
+                if settings[name].get("profile"):
+                    subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/java", "-Xmx3g", HERE / "LintProfile.java", temp / "lint.jfr"], check=True)
+    by = defaultdict(list)
+    for r in rows:
+        by[r["setting"]].append(r["seconds"])
+    base = by["today"]
+    for name, s in by.items():
+        print(f"{name}: {s} s, {100 * (sum(s) / len(s) / (sum(base) / len(base)) - 1):+.1f}%")
+    Path("metrics.json").write_text(json.dumps(dict(plan=plan, cpu_count=os.cpu_count(), rows=rows), indent=1) + "\n")
+
+
+if __name__ == "__main__":
+    main()

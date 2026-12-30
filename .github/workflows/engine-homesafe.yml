@@ -17,8 +17,12 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, lint, lint-reads, restore, tune, r8, all]
+        options: [debug, optimized, lint, lint-reads, lint-tune, restore, tune, r8, all]
         default: debug
+      plans:
+        description: Plans of lint-tune, as a JSON list
+        type: string
+        default: ''
 permissions: { contents: read }
 
 jobs:
@@ -36,7 +40,7 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8') || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'lint-tune') || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -174,6 +178,49 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.suite }}-${{ matrix.variant }}-${{ matrix.shard }}
+          path: metrics.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # Where a clean lint run spends its time, and which settings of its Java process shorten it.
+  lint-tune:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'lint-tune'
+    strategy:
+      fail-fast: false
+      matrix:
+        plan: ${{ fromJSON(inputs.plans || '["profile","at-once","compiler","memory","classes"]') }}
+    name: Tune lint (${{ matrix.plan }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TANDOOR_CMDLINE_TOOLS: '24.0'
+      TANDOOR_THREADS: '4'
+      TANDOOR_HEAP: 6g
+      TANDOOR_STORE: ${{ github.workspace }}/store
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/checkout@v6
+        with:
+          repository: codeAbode87/HomeSafe
+          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
+          path: source
+          persist-credentials: false
+      - name: Prepare tools outside measurements
+        run: |
+          set -euo pipefail
+          python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.0' \
+            'build-tools;36.0.0' 'build-tools;37.0.0' 'cmdline-tools;24.0' 'ndk;28.2.13676358'
+          cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml
+          cp harness/engine/target/release/tandoor "$RUNNER_TEMP/tandoor"
+          rm -rf harness/engine/target
+      - name: Replay lint with every setting and compare the reports
+        run: python3 -Bu harness/engine/tests/lint_tune.py "$RUNNER_TEMP/tandoor" source ${{ matrix.plan }} :androidApp --variant debug --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lint-tune-${{ matrix.plan }}
           path: metrics.json
           if-no-files-found: error
           retention-days: 30
