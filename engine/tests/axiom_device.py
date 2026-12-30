@@ -1,4 +1,4 @@
-"""Select from assembled Android classes with Axiomatic 0.14.0, without a device."""
+"""Select from assembled Android classes with Axiomatic 0.17.0, without a device."""
 import hashlib
 import json
 import os

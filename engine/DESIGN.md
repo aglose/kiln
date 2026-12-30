@@ -591,7 +591,7 @@ Import takes over both plugins only if their tasks are as the plugins made them:
 
 ### Run host tests with Axiomatic
 
-`tandoor prepare-axiom` compiles host tests and writes a local classpath manifest for Axiomatic 0.14.0. It runs no tests and records no passing results. A compile failure leaves the requested output absent. Older manifests point to build directories whose contents can change even during a failed build. Never reuse a manifest after an edit, clean or failure. Create a new temporary directory for each preparation and use `&&` to run Axiom only on success. For example, to run one method in a JVM library with JDK 21, use
+`tandoor prepare-axiom` compiles host tests and writes a local classpath manifest for Axiomatic 0.17.0. It runs no tests and records no passing results. A compile failure leaves the requested output absent. Older manifests point to build directories whose contents can change even during a failed build. Never reuse a manifest after an edit, clean or failure. Create a new temporary directory for each preparation and use `&&` to run Axiom only on success. For example, to run one method in a JVM library with JDK 21, use
 
 ```sh
 work=$(mktemp -d) &&
@@ -610,7 +610,7 @@ Supply test IDs separately. Neither preparation nor export records witnesses for
 
 ### Record a JVM test baseline with Axiomatic
 
-For a JVM library with JUnit 4, use JDK 21 and set `AXIOM_HOME` to a trusted Axiomatic 0.14.0 installation. Capture runs the installation's Java agent in each test JVM. Use a fresh checkout and keep the same output location for capture and selection. Capture requires an absolute `TANDOOR_OUT` under this project’s `build/classes` as shown. Keep that exact value for `prepare-axiom` after the edit. Axiom 0.14.0 hashed zero class files in the default `.tandoor` directory in the sample project. Check the class count in the snapshot log before using the baseline.
+For a JVM library with JUnit 4, use JDK 21 and set `AXIOM_HOME` to a trusted Axiomatic 0.17.0 installation. Capture runs the installation's Java agent in each test JVM. Use a fresh checkout and keep the same output location for capture and selection. Capture requires an absolute `TANDOOR_OUT` under this project’s `build/classes` as shown. Keep that exact value for `prepare-axiom` after the edit. Axiom 0.14.0 hashed zero class files in the default `.tandoor` directory in the sample project. Check the class count in the snapshot log before using the baseline.
 
 ```sh
 export PATH="$AXIOM_HOME/bin:$PATH"
