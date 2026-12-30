@@ -157,6 +157,9 @@ class Project:
         print(f"{self.name}: {what}: ran {sorted(self.ran())}", flush=True)
         assert self.ran() == ran, (what, self.ran(), ran, report["warnings"])
         assert report["reused"] == len(ALL - ran), (what, report)
+        # Lint's name for itself is shared by all reports of a JVM, so no report may change it.
+        for f in (f for r in report["reports"] for f in r["files"] if f.endswith(".sarif")):
+            assert "Android Lint (in cli)" in Path(f).read_text(), (what, f)
         ok, state = self.clean()
         for ours, clean in zip(self.state(report), state):
             for (name, a), (_, b) in zip([("text", ours[2].encode()), *ours[3]], [("text", clean[2].encode()), *clean[3]]):

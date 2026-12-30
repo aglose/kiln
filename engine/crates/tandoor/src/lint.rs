@@ -939,7 +939,9 @@ impl Engine {
             writeln!(consumer, r#"<module name="{}" dir="{}" android="true" library="false" compile-sdk-version="{sdk}"><merged-manifest file="{}"/><dep module="{}"/></module>"#,
                 escape(&root.path), path(&self.p.root.join(&root.dir)), path(&file), escape(&m.path)).unwrap();
         }
-        let xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n{consumer}{modules}</project>\n", path(&self.p.root), path(sdk));
+        // Without a client here lint names itself "", and that name counts for the whole JVM: a report written beside
+        // this one would say `Android Lint (in )`, or not, depending on the moment.
+        let xml = format!("<project client=\"cli\">\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n{consumer}{modules}</project>\n", path(&self.p.root), path(sdk));
         files::put(&model, xml.as_bytes())?;
         // Only collects the arguments. `run_lint` decides which process gets them.
         let mut cmd = Command::new("lint");
