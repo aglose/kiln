@@ -101,7 +101,8 @@ def build():
     if held := sorted(name for name in names if name in os.environ):
         sys.exit(f"this job has {', '.join(held)}. The job that builds must not have the upload key: give it to the signing job alone")
     options = ["--bundle", "--locked", "--once", "--json"]
-    if "--unsigned" in subprocess.run([env("TANDOOR") or "tandoor", "help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True).stdout:
+    commands = subprocess.run([env("TANDOOR") or "tandoor", "help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if "[--unsigned]" in commands.stdout:
         options.append("--unsigned")
     elif names:
         # An engine without that option wants the key that the build file names. So it gets one, whose signature is then removed.

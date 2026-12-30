@@ -70,7 +70,8 @@ def compile_():
 def ready():
     program = env("PROGRAM")
     r = subprocess.run([program, "help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    if r.returncode or "tandoor build" not in r.stdout:
+    # It prints its commands and then says that this one is unknown, so its status is no answer.
+    if "tandoor build" not in r.stdout:
         sys.exit("the program does not start here. The published one is made for Ubuntu 24.04:\n" + r.stdout[-500:])
     with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as out:
         print(Path(program).parent, file=out)

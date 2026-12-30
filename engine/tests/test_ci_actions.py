@@ -27,7 +27,7 @@ import hashlib, json, os, pathlib, sys
 root = pathlib.Path.cwd()
 sha = lambda data: hashlib.sha256(data).hexdigest()
 if sys.argv[1] == "help":
-    sys.exit(print("tandoor build", os.environ.get("FAKE_HELP", "")))
+    sys.exit("tandoor build " + os.environ.get("FAKE_HELP", ""))  # on stderr and with status 1, as the real one
 if sys.argv[1] == "show":
     values = [dict(path=f'signing["up"].{{k}}.env', value=v) for k, v in json.loads(os.environ.get("FAKE_SIGNING", "{{}}")).items()]
     sys.exit(print(json.dumps(dict(values=values))))
@@ -356,7 +356,8 @@ class Deleting(Runner):
             values = {"needs.outputs.result": result, "github.ref_name": "main", "github.event.repository.default_branch": "main"}
             self.assertTrue(evaluate(when, values))
             self.assertEqual(self.delete(evaluate(keep, values))[1], wanted, result)
-        self.assertFalse(evaluate(when, {**values, "github.ref_name": "feature"}))
+        for ref in ("feature", "7/merge"):
+            self.assertFalse(evaluate(when, {**values, "github.ref_name": ref}))
         self.assertFalse(evaluate(when, {**values, "needs.outputs.result": "skipped"}))
 
     def test_only_entries_of_the_default_branch_and_only_from_there(self):
@@ -376,7 +377,8 @@ class Deleting(Runner):
         self.assertEqual(example.count(": write"), 1)
         self.assertIn("permissions: { actions: write }", example.split("\n  tidy:\n", 1)[1])
         self.assertNotIn("secrets.", example)
-        self.assertNotIn("pull_request", example.split("\njobs:\n", 1)[0])
+        for event in ("pull_request_target", "workflow_run", "issue_comment"):
+            self.assertNotIn(event, example)
 
 
 class Engine(Runner):

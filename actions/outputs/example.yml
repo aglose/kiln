@@ -9,7 +9,9 @@ on:
   # Every night also builds from the saved outputs, unchanged and with the edit, and compares the APKs.
   schedule:
     - cron: '23 4 * * *'
-  # On a branch it checks and measures the same, and saves nothing.
+  # A pull request that changes this file or the engine checks and measures the same, and saves nothing. So does a branch by hand.
+  pull_request:
+    paths: [.github/workflows/tandoor-outputs.yml, tandoor.pin]
   workflow_dispatch:
 
 permissions: { contents: read }
