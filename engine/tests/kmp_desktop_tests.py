@@ -57,6 +57,7 @@ kotlin {{
         implementation "org.jetbrains.compose.desktop:desktop-jvm-$machine:{COMPOSE}"
     }}
 }}
+compose.resources {{ generateResClass = never }}
 tasks.named('desktopTest') {{
     maxParallelForks = 2
     maxHeapSize = '700m'
@@ -66,6 +67,7 @@ tasks.named('desktopTest') {{
 """)
     write(root, "desktopApp/build.gradle", """plugins { id 'org.jetbrains.kotlin.jvm'; id 'org.jetbrains.kotlin.plugin.compose'; id 'org.jetbrains.compose' }
 dependencies { implementation project(':app') }
+compose.desktop { application { mainClass = 'sample.desktop.MainKt' } }
 """)
     write(root, "ui/src/commonMain/composeResources/values/strings.xml",
           '<resources><string name="hello">Hello from a resource</string></resources>')
