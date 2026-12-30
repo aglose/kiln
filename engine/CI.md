@@ -231,7 +231,33 @@ The workflow checks how the bundle was made and signed. It does not know what yo
 
 ### What was measured
 
-MEASURED
+These are the numbers of three apps, not a promise for yours. Each is one run on a hosted `ubuntu-24.04` runner. Run the check on your own app in shadow mode first, and leave the action out if the time after an edit does not fall by more than the fetch costs.
+
+KotlinConf and the example of this repository, in [one run of the workflow for these actions](https://github.com/aglose/tandoor/actions/runs/52834684126), with 4 threads, a heap of 6 GB and downloads included:
+
+| Build, seconds | Clean | Nothing changed, from outputs | After an edit, clean | After the same edit, from outputs | Outputs |
+|---|---:|---:|---:|---:|---:|
+| KotlinConf debug, 5 modules, edit in `:core` | 71 | 42 | 70 | 60 | 23 MB |
+| KotlinConf release with R8, edit in `:core` | 160 | 2 | 156 | 143 | 147 MB |
+| Example release with R8, 2 modules, edit in `:greeting` | 40 | 1 | 39 | 39 | 37 MB |
+
+Every APK from saved outputs was the same as the clean one. The sizes are before compression. In the cache they were about 5, 15 and 4 MB, and fetching the two of KotlinConf on another machine took 3 and 5 s.
+
+HomeSafe has 21 modules. It ran its own version of this check, which these actions are made from:
+
+| Build, seconds | Clean | Nothing changed, from outputs | After an edit, clean | After the same edit, from outputs | Outputs |
+|---|---:|---:|---:|---:|---:|
+| HomeSafe debug | 128 | 29 | 126 | 80 | 69 MB |
+| HomeSafe optimized build with R8 | 319 | 3 | 318 | 264 | 54 MB |
+
+A pull request usually has an edit, so the last two columns of seconds are the ones to compare. After an edit KotlinConf gained 10 s in debug and 13 s in release, and the example nothing. HomeSafe gained 46 and 54 s. Two things limit the gain:
+
+- **Debug:** the DEX files of libraries are not in the action cache, so each new machine makes them again. In KotlinConf these were the slowest steps of the 42 s that remain with nothing changed.
+- **Release:** R8 runs again after any edit of the code. Only the compilation of modules that the edit does not reach is saved.
+
+So the gain grows with the time that your own modules take to compile, and it is small for an app with few modules or an edit in a module that all others use.
+
+The published engine starts in under 10 s in HomeSafe's jobs, where compiling it took 126 to 183 s. The release in two jobs was not timed against one job. Expect it to save about the shorter of the tests and the build, if you ran them one after the other before.
 
 ## Reuse across machines
 
