@@ -37,10 +37,22 @@ Kotlin can emit delegated methods in a different order when a local interface co
 
 An unchanged KSP wrapper can still compile incrementally when its simple, explicitly imported delegate is an interface in another project's class directory. Tandoor checks the live class file, unchanged classpath and source list, and rules out local declarations and aliases. Ambiguous delegates and unsupported syntax keep the fallback. Ordinary typed `by lazy` properties and comments alone do not trigger it. The [KSP fixture](tests/ksp_edits.py) exercises both local and imported delegates with `--custom` and compares incremental outputs with clean builds.
 
-## Heap selection on Linux
+## Threads and heap
 
 The profiling command pins `TANDOOR_HEAP=6g` to keep runs comparable. Unset it to exercise automatic selection. At worker startup Tandoor uses the smaller of physical RAM and the hard limits it can read for the current cgroup and its visible parents. This covers nested systemd scopes and CI jobs using cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`). An unlimited child can still inherit a lower parent limit.
 
-Tandoor chooses a 6 GiB maximum heap for at least 200 production modules with at least 15 GiB available, and 3 GiB otherwise. This threshold remains a heuristic. The JVM and native tools need additional memory outside the heap. For a small container, set a lower `TANDOOR_HEAP` explicitly. The override takes precedence over all detected limits.
+The number of CPUs respects the affinity mask and the CPU quota of cgroup v1 and v2. From these sizes Tandoor chooses:
+
+| Setting | Choice |
+|---|---|
+| Threads | One per CPU, but at most one per GiB of memory |
+| Heap, 15 GiB or more, on Linux, in a build that keeps no server, with 10 GiB free | 6 GiB |
+| Heap, 15 GiB or more, elsewhere | 6 GiB with at least 200 production modules, otherwise 3 GiB |
+| Heap, 6 to 15 GiB | 3 GiB |
+| Heap, less than 6 GiB | Half of the memory, but at least 1 GiB |
+
+So a hosted Linux runner with 4 CPUs and 16 GB gets four threads and 6 GiB without any variable. [Measurements](HOSTED-BENCHMARKS.md#settings-chosen-by-tandoor) compare that with the same values set by hand. A Mac and a server that stays between builds share the machine with an editor and an emulator, so they keep the smaller heap. The JVM and native tools need additional memory outside the heap.
+
+`TANDOOR_THREADS` and `TANDOOR_HEAP` take precedence over everything detected. An empty value counts as unset. `settings` in the output of `tandoor build --json`, and a line with `--steps`, say what a build used and whether it came from a variable or the machine.
 
 The heap also decides how many steps run together. Every step states how much memory it needs, 450 MB for a Kotlin compilation, and together they may need 2600 MB with a heap of up to 3 GiB. A larger heap raises this in proportion, to 5200 MB at 6 GiB, so that up to eleven Kotlin compilations fit instead of five. `TANDOOR_THREADS` still limits the number of steps, and R8 still runs alone.

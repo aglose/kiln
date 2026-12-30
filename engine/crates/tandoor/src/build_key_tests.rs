@@ -26,9 +26,9 @@ fn of(i: &Inputs, part: &str) -> Vec<String> { i.parts.get(part).into_iter().fla
 
 #[test]
 fn options_name_one_module_and_refuse_what_they_do_not_know() {
-    let o = options(&args(&[":app", "--variant", "release", "--commit", "HEAD~1", "--bundle", "--json", "--ignore-commit", "--files", "--locked", "--offline"])).unwrap();
+    let o = options(&args(&[":app", "--variant", "release", "--commit", "HEAD~1", "--bundle", "--unsigned", "--json", "--ignore-commit", "--files", "--locked", "--offline"])).unwrap();
     assert_eq!((o.module.as_deref(), o.variant.as_deref(), o.commit.as_deref()), (Some(":app"), Some("release"), Some("HEAD~1")));
-    assert!(o.bundle && o.json && o.ignore_commit && o.files);
+    assert!(o.bundle && o.unsigned && o.json && o.ignore_commit && o.files);
     for bad in [&[":app", ":other"][..], &[":app", "--module", ":other"], &["--variant"], &["--commit", "--json"], &["--commit", ""], &["--variant", "a", "--variant", "b"], &["--define", "x=1"]] {
         assert!(options(&args(bad)).is_err(), "{bad:?}");
     }

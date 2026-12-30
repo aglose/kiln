@@ -269,6 +269,8 @@ jobs:
         run: python3 ../tests/compose_mapping.py
       - name: Verify APK signing from Android 5 and JCEKS bundle signatures
         run: python3 ../tests/legacy_signing.py
+      - name: Build without a key, compare with the signed files and sign afterwards
+        run: python3 -u ../tests/unsigned.py "$RUNNER_TEMP/bundletool.jar"
 
   lint:
     name: Lint parity and Android task detection
