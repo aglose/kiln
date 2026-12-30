@@ -53,7 +53,7 @@ is absent, Tandoor asks Kotlin to compute it from the restored classes.
 
 ### Lint
 
-Reports name files with their full path, and `lint.xml` counts in every folder above the project. Tandoor does not rewrite either. The key of a lint result therefore has the folders of the project, the SDK, the JDK, the home folder and the store in it, and the result is found only where all of them are the same. Jobs on GitHub's runners are like that if they use the same image and the same folder. Two worktrees on one machine are not. The date is part of the key too, so a result lasts until the next day.
+Reports name files with their full path, and `lint.xml` counts in every folder above the project. Tandoor does not rewrite either. The key of a lint result therefore has the folders of the project, the SDK, the JDK, the home folder and the store in it, and the result is found only where all of them are the same. Jobs on GitHub's runners are like that if they use the same image and the same folder. Two worktrees on one machine are not. The date is part of the key only where a `pin-set` may expire.
 
 ### Measuring CI restores
 

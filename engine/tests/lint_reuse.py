@@ -10,6 +10,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -25,6 +26,21 @@ def main():
     mode, tandoor, root, passed = sys.argv[1], *(Path(a).resolve() for a in sys.argv[2:])
     actions = Path(os.environ["TANDOOR_STORE"]) / "actions"
     rows = []
+
+    def fetched():
+        """Gets what only lint needs. A library is all that a failure may name."""
+        r = subprocess.run([tandoor, *LINT], cwd=root, env={**os.environ, "TANDOOR_CACHE": "off"}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if r.returncode:
+            missing = re.findall(rb"([\w.:@#-]+): (\S+) is not on this machine", r.stdout)
+            if not missing:
+                sys.exit("lint failed")
+            print("not there with --offline:", *(b" ".join(m).decode() for m in missing), flush=True)
+            online = [x for x in LINT if x != "--offline"]
+            run("lint that may fetch", online, cache="off")
+        # Nothing of this shall help the runs that count, nor what lint heard from the network.
+        shutil.rmtree(Path.home() / ".android/cache", ignore_errors=True)
+        for d in root.glob(".tandoor/debug/*/lint"):
+            shutil.rmtree(d)
 
     def run(name, command, cache="on"):
         start = monotonic()
@@ -52,6 +68,7 @@ def main():
 
     if mode == "save":
         run("host tests", TEST)
+        fetched()
         reports = lint_files(root, run("lint", LINT))
         clean("lint, no cache", reports)
         kept = {p.name for p in (actions / "ac").glob("??/*") if p.read_bytes().split(b"\n", 2)[1].startswith(b"lint ")}
@@ -60,6 +77,7 @@ def main():
         shutil.move(actions, passed)
     else:
         run("host tests", TEST)
+        fetched()
         reports = lint_files(root, run("lint from nothing", LINT))
         print("inputs", json.dumps(inputs()))
         # Another job would have none of this. Its downloads come from a cache of their own.

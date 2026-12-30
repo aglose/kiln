@@ -17,7 +17,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic, time
+from time import monotonic, sleep, time
 import xml.etree.ElementTree as ET
 
 HERE = Path(__file__).resolve().parent
@@ -40,6 +40,9 @@ PLANS = {
     "memory": {"today": TODAY, "6 GiB": variant(heap=6144), "two GC threads": variant(extra=["-XX:ParallelGCThreads=2"]),
                "large young": variant(heap=6144, extra=["-Xmn3g"]), "serial": variant(options=[*TIER4, "-XX:+UseSerialGC"])},
     "memo": {"today": TODAY, "no memo": variant(memo=False)},
+    "gc": {"today": TODAY, "metaspace": variant(extra=["-XX:MetaspaceSize=512m"]), "metaspace, 5 GiB": variant(heap=5120, extra=["-XX:MetaspaceSize=512m"])},
+    # What would be gained at most if reports were made while modules still compile.
+    "overlap": {"one after the other": variant(compile="before"), "overlapping": variant(compile="meanwhile")},
     "four": {"today": TODAY, "four": variant(at_once=4, heap=5120)},
     "classes": {"today": TODAY, "archive": variant(archive=True), "unverified": variant(extra=["-XX:+UnlockDiagnosticVMOptions", "-XX:-BytecodeVerificationRemote"])},
 }
@@ -155,15 +158,36 @@ def replay(root, home, jobs, setting, folder, log):
     for ticks, name in re.findall(r"^THREAD (\d+) (.*)$", text, re.M):
         kind = next((k for k in ("lint-", "C1", "C2", "GC", "G1", "VM ", "Kotlin", "ForkJoin", "DefaultDispatch") if name.startswith(k)), "other")
         threads[kind.strip(" -")] += int(ticks) / os.sysconf("SC_CLK_TCK")
-    pauses = [float(x) for x in re.findall(r"Pause .* ([\d.]+)ms$", gc.read_text(), re.M)]
+    pauses = Counter()
+    for why, ms in re.findall(r"(Pause .*?\)) .*?([\d.]+)ms$", gc.read_text(), re.M):
+        pauses[why] += float(ms) / 1000
     first, last = min(a for a, _, _ in ran), max(b for _, b, _ in ran)
     lanes = sum(b - a for a, b, _ in ran) / 1000
     asked = re.search(r"^ASKED (\d+) (\d+) (\d+)$", text, re.M)
     memo = dict(zip(("asked", "known", "ms"), map(int, asked.groups()))) if asked else None
     return dict(memo=memo, seconds=round(seconds, 2), cpu=round(usage.ru_utime + usage.ru_stime, 1), peak_mib=usage.ru_maxrss // 1024,
                 before=round(seconds - (last - began) / 1000, 2), idle=round(setting["at_once"] * (last - first) / 1000 - lanes, 1),
-                gc=round(sum(pauses) / 1000, 1), full=len(re.findall("Pause Full", gc.read_text())), threads={k: round(v, 1) for k, v in threads.most_common()},
+                gc={k: round(v, 1) for k, v in pauses.items()}, threads={k: round(v, 1) for k, v in threads.most_common()},
                 jobs=[(j, round((a - began) / 1000, 1), round((b - a) / 1000, 1)) for a, b, j in sorted(ran)])
+
+
+class Compile:
+    """What `tandoor lint` does before it starts lint, in a copy of the project. The lint it finds there says nothing."""
+    def __init__(self, command, root, env):
+        self.copy = root.with_name("copy")
+        shutil.copytree(root, self.copy, symlinks=True, ignore=shutil.ignore_patterns(".tandoor"))
+        script = Path(os.environ["ANDROID_HOME"]) / "cmdline-tools/0.1/bin/lint"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/bin/sh\n")
+        script.chmod(0o755)
+        self.command, self.env = [*command, "--offline"], {**env, "TANDOOR_CMDLINE_TOOLS": "0.1"}
+
+    def start(self):
+        shutil.rmtree(self.copy / ".tandoor", ignore_errors=True)
+        return subprocess.Popen(self.command, cwd=self.copy, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def end(self, process):
+        assert b"lint did not write its report" in process.communicate()[0], "the modules did not compile"
 
 
 def main():
@@ -197,13 +221,25 @@ def main():
         print(len(jobs), "reports")
         expected = reports(jobs)
         names = list(settings)
+        compile = Compile(command, root, env) if plan == "overlap" else None
         if plan == "classes":
             replay(root, home, jobs, settings["archive"], temp, temp / "log")
         for pair, turn in enumerate((names, names[::-1]), 1):
             for name in turn:
                 if pair == 2 and settings[name].get("profile"):
                     continue
+                start = monotonic()
+                process = compile.start() if compile else None
+                if settings[name].get("compile") == "before":
+                    compile.end(process)
+                elif process:
+                    # Until then only the modules compile that all others need.
+                    sleep(15)
                 r = replay(root, home, jobs, settings[name], temp, temp / "log")
+                if process:
+                    if settings[name]["compile"] == "meanwhile":
+                        compile.end(process)
+                    r = dict(r, lint=r["seconds"], seconds=round(monotonic() - start, 2))
                 same = reports(jobs) == expected
                 print(json.dumps(dict(setting=name, pair=pair, same=same, **r)), flush=True)
                 rows.append(dict(setting=name, pair=pair, same=same, **r))
