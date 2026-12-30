@@ -165,6 +165,10 @@ For GitHub Actions, [`actions/outputs`](CI.md#compiled-outputs) does all of this
 - **Build the same variant.** A debug build shares no compiled Kotlin with a release if an option differs, and Compose reports are such an option.
 - External libraries become dex outside the action cache, in the store. A debug build on a new machine still converts them unless the job also has a trusted [store](CI.md).
 
+## A whole APK
+
+The action cache shares single steps, and a build that finds all of them still packs and signs the APK. A job that only needs the finished file can take one from the default branch instead: `tandoor key` says without a build whether the inputs are the same. See [Reuse a finished APK](CI.md#reuse-a-finished-apk).
+
 ## Security
 
 - **Only let trusted machines write.** The checksums find damage. They do not prove who made a result: whoever can write to the store or the server can put code into an app. Give pull requests from others read access at most.

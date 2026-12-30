@@ -78,6 +78,18 @@ Give `job` another value in every matrix entry, and use one such step per job. T
 
 Outputs: `affected`, `skipped`, `reused`. The workflow must also run on pushes to the main branch: that run saves the setup. It is the default branch unless you set `main:`. Do not give the checkout step a `ref`: Tandoor compares with the first parent of the pull request's merge commit. Never use the action on pull-request code under `pull_request_target`, `issue_comment` or `workflow_run`. A reusable workflow gets no secret by itself: declare `GRADLE_ENCRYPTION_KEY` there and pass it on.
 
+### An APK that main already built
+
+Only for projects that build with the Tandoor engine (`tandoor.xdl`), and for jobs that use an APK without judging its build: launch time, size, screenshots. `aglose/tandoor/actions/saved-apk` finds the APK of a commit by `tandoor key`, which covers everything it is made from.
+
+1. Run `tandoor key :app --variant VARIANT` in the project. If it fails, it says what it cannot judge. Often `debugKeystore` with a checked-in debug key is all that is missing. Do not work around another reason: that job has to build.
+2. In the job: a step with `mode: restore`, the build if `hit` is not `true`, then `mode: save` with the `key` of the first step. The same job must also run on pushes to the default branch, because only those save.
+3. To compare a pull request with its base, restore once more with `commit: HEAD^1` and check out with `fetch-depth: 2`. On a miss, build the base in a `git worktree`.
+4. Release variants note their commit in the APK. For a comparison set `ignore-commit: true` in all steps.
+5. All jobs need the same `tandoor` binary, JDK and SDK packages, or they never find anything.
+
+Never use it where an APK is signed for users or published, and keep the jobs that build, test and lint: a reused APK has skipped lint. The whole example is in `engine/CI.md`, "Reuse a finished APK".
+
 ## Any other CI
 
 1. Put this repository on the machine at a fixed path and version.
