@@ -493,6 +493,32 @@ fn kmp_arguments(x: &Value, options: &Value, m: &Module, p: &Project, complete: 
     (!said.is_empty()).then(|| said.join("; "))
 }
 
+/// The settings of a Gradle test task, which decide what its tests see and which of them run.
+fn test_run(run: &Value, runtime: &Value, t: &tandoor_xdl::project::Testing, of: &str, check: &mut dyn FnMut(&str, bool), out: &mut Vec<String>) {
+    if !run.is_object() { return; }
+    let mut check = |name: &str, differs: bool| check(&format!("{of}test {name}"), differs);
+    for (field, patterns) in [
+        ("includeClasses", &t.include_classes), ("excludeClasses", &t.exclude_classes),
+        ("includeTests", &t.include_tests), ("excludeTests", &t.exclude_tests),
+        ("includeTags", &t.include_tags), ("excludeTags", &t.exclude_tags),
+        ("includeCategories", &t.include_categories), ("excludeCategories", &t.exclude_categories),
+    ] {
+        check(field, words(&run[field]).into_iter().collect::<BTreeSet<_>>() != patterns.iter().map(String::as_str).collect());
+    }
+    check("heap", run["heap"].as_str().unwrap_or("512m") != t.heap.as_deref().unwrap_or("512m"));
+    check("JVM arguments", words(&run["arguments"]).into_iter().filter(|a| !a.starts_with("--add-opens=java.base/java.io=")).ne(t.jvm_arguments.iter().map(String::as_str)));
+    let props = run["properties"].as_object();
+    check("system properties", props.map_or(0, |p| p.len()) != t.system_properties.len() || t.system_properties.iter().any(|(k,v)| run["properties"][k] != *v));
+    // The last two only in newer models: the task's own actions, and settings that name a folder outside the module.
+    for name in ["filters", "categories", "engines", "environmentChanged", "addedActions", "foreignPaths"] { check(name, run[name] == true); }
+    // The number of parallel forks changes the time only, and often comes from the cores of the machine.
+    check("forkEvery", run["forkEvery"].as_u64().unwrap_or(0) != t.fork_every as u64);
+    // A KMP model has no such class path. Then the runner says so.
+    if run["platform"] == true && (of.is_empty() || runtime.is_array()) && !runtime.as_array().into_iter().flatten().any(|l| l["lib"].as_str().is_some_and(|v| v.starts_with("org.junit.platform:junit-platform-launcher:"))) {
+        out.push("JUnit Platform needs junit-platform-launcher on the test runtime class path".into());
+    }
+}
+
 fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
     let model = &x["kmp"];
     let parents = match tandoor_xdl::convert::kmp_parents(model) {
@@ -552,6 +578,9 @@ fn kmp(x: &Value, m: &Module, p: &Project, root: &str, out: &mut Vec<String>) {
             }
         }
         if k.target == "jvm" {
+            let mut bad = vec![];
+            test_run(&cfg["testRun"], &cfg["testRuntime"], &module.testing, "KMP JVM ", &mut |name, differs| if differs { bad.push(name.to_string()); }, out);
+            if !bad.is_empty() { out.push(format!("differs from Gradle: {}", bad.join(", "))); }
             let expected_name = cfg["targetName"].as_str().unwrap_or("jvm");
             if k.target_name != expected_name {
                 out.push(format!("KMP JVM target name differs ({} vs {expected_name})", k.target_name));
@@ -1212,26 +1241,7 @@ fn settings(x: &Value, m: &Module, p: &Project, root: &str, jars: &mut CompilerJ
     check("Kotlin test framework selection", tandoor_xdl::convert::kotlin_test_without_framework(x) != t.kotlin_test_without_framework);
     check("unit test kapt inheritance", x["separateTestKapt"].as_bool().is_some_and(|b| b != t.separate_kapt));
     check("unit test KSP inheritance", x["separateTestKsp"].as_bool().is_some_and(|b| b != t.separate_ksp));
-    if run.is_object() {
-        for (field, patterns) in [
-            ("includeClasses", &t.include_classes), ("excludeClasses", &t.exclude_classes),
-            ("includeTests", &t.include_tests), ("excludeTests", &t.exclude_tests),
-            ("includeTags", &t.include_tags), ("excludeTags", &t.exclude_tags),
-            ("includeCategories", &t.include_categories), ("excludeCategories", &t.exclude_categories),
-        ] {
-            check(&format!("test {field}"), words(&run[field]).into_iter().collect::<BTreeSet<_>>()
-                != patterns.iter().map(String::as_str).collect());
-        }
-        check("test heap", run["heap"].as_str().unwrap_or("512m") != t.heap.as_deref().unwrap_or("512m"));
-        check("test JVM arguments", words(&run["arguments"]).into_iter().filter(|a| !a.starts_with("--add-opens=java.base/java.io=")).ne(t.jvm_arguments.iter().map(String::as_str)));
-        let props = run["properties"].as_object();
-        check("test system properties", props.map_or(0, |p| p.len()) != t.system_properties.len() || t.system_properties.iter().any(|(k,v)| run["properties"][k] != *v));
-        for name in ["filters", "categories", "engines", "environmentChanged"] { check(&format!("test {name}"), run[name] == true); }
-        check("test forkEvery", run["forkEvery"].as_u64().unwrap_or(0) != t.fork_every as u64);
-        if run["platform"] == true && !x["testRuntime"].as_array().into_iter().flatten().any(|l| l["lib"].as_str().is_some_and(|v| v.starts_with("org.junit.platform:junit-platform-launcher:"))) {
-            out.push("JUnit Platform needs junit-platform-launcher on the test runtime class path".into());
-        }
-    }
+    test_run(run, &x["testRuntime"], t, "", &mut check, out);
     if let Some(k) = &m.android {
         let lint = &a["lint"];
         if lint.is_object() {

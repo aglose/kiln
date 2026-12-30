@@ -931,9 +931,10 @@ impl Engine {
         self.notes.lock().unwrap().extend(j.warnings);
         Ok(j.entries)
     }
+    /// Only where the build file or the command line asks for it. A key that cannot be read is an error instead.
     pub fn unsigned(&self, app: &Module) -> bool {
         let variant = self.variant(app);
-        app.android.as_ref().is_some_and(|a| a.signing_for(&variant).is_none())
+        self.leave_unsigned || app.android.as_ref().is_some_and(|a| a.signing_for(&variant).is_none())
     }
     /// Path for a single APK (when `abi` is `None`), a per-ABI split APK, or the universal split APK.
     pub fn apk_path(&self, app: &Module, abi: Option<&str>) -> PathBuf {
@@ -979,11 +980,15 @@ impl Engine {
         Ok(outputs)
     }
 
+    fn bundle_path(&self, app: &Module, unsigned: bool) -> PathBuf {
+        let base = app.path.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or(&self.p.name);
+        self.at(&app.path).join(format!("{base}-{}{}.aab", self.variant(app).name, if unsigned { "-unsigned" } else { "" }))
+    }
+
     /// Prefer the universal APK, otherwise the first sorted split.
     pub fn product(&self, app: &Module, store: bool) -> PathBuf {
-        let base = app.path.rsplit(':').next().filter(|s| !s.is_empty()).unwrap_or(&self.p.name);
         if store {
-            return self.at(&app.path).join(format!("{base}-{}{}.aab", self.variant(app).name, if self.unsigned(app) { "-unsigned" } else { "" }));
+            return self.bundle_path(app, self.unsigned(app));
         }
         let outputs = self.apk_outputs(app).unwrap_or_default();
         outputs.iter().find(|o| o.tag.as_deref() == Some("universal")).or(outputs.first())
@@ -1255,7 +1260,7 @@ impl Engine {
         let signed_apk = !bundle && !self.unsigned(app);
         // Read configured release stores with the JDK just as Gradle does. Debug
         // bundles keep the native signer except for the existing JCEKS case.
-        let release_bundle = bundle && a.signing_for(&self.variant(app)).is_some_and(|name| name != "debug");
+        let release_bundle = bundle && !self.unsigned(app) && a.signing_for(&self.variant(app)).is_some_and(|name| name != "debug");
         let jceks = !release_bundle && !self.unsigned(app) && self.jceks(app)?;
         let jdk_bundle = release_bundle || (bundle && jceks);
         if jdk_bundle { k.extend(["jdk-bundle-rsa-v2".into(), s(&self.java)]); }
@@ -1330,6 +1335,8 @@ impl Engine {
                 };
                 let signing = (!self.unsigned(app)).then_some((&sign_file as &bundle::SignFile, alias));
                 android(bundle::write(&out, e, signing, self.threads))?;
+                // As with APKs, no older bundle stays beside this one under the other name.
+                remove(&self.bundle_path(app, !self.unsigned(app)))?;
                 return Ok(n.warnings);
             }
             if native_debug.is_empty() { remove(&archive)?; } else {

@@ -49,7 +49,7 @@ const LOOKED_FOR: [&str; 9] = ["kotlin-scripting-compiler.jar", "kotlin-scriptin
     "<no_path>", ".hotspotrc", ".hotspot_compiler", "some/non/existent/path/early-access-registry.txt", "build.ninja"];
 
 #[derive(Default)]
-struct Asked { module: Option<String>, variant: Option<String>, commit: Option<String>, bundle: bool, json: bool, files: bool, ignore_commit: bool }
+struct Asked { module: Option<String>, variant: Option<String>, commit: Option<String>, bundle: bool, unsigned: bool, json: bool, files: bool, ignore_commit: bool }
 
 fn options(args: &[String]) -> Res<Asked> {
     let mut o = Asked::default();
@@ -62,6 +62,7 @@ fn options(args: &[String]) -> Res<Asked> {
                 if to.replace(v.clone()).is_some() { return Err(format!("pass {a} once")); }
             }
             "--bundle" => o.bundle = true,
+            "--unsigned" => o.unsigned = true,
             "--json" => o.json = true,
             "--files" => o.files = true,
             "--ignore-commit" => o.ignore_commit = true,
@@ -243,7 +244,9 @@ fn find(root: &Path, built: &Path, submodules: &[PathBuf], o: &Asked) -> Res<Fou
     if !found.unknown.is_empty() { return Ok(found); }
     // The outputs of builds are of no concern here, so the engine gets a folder that does not exist.
     let nowhere = std::env::temp_dir().join(format!("tandoor-no-outputs-{}", files::unique()));
-    let e = &Engine::open_in(p, l, v, &app, Arc::new(Store::open()), nowhere)?;
+    let mut e = Engine::open_in(p, l, v, &app, Arc::new(Store::open()), nowhere)?;
+    e.leave_unsigned = o.unsigned;
+    let e = &e;
     let app = e.module(&app)?;
     let (all, packs) = modules(e, app, o.bundle)?;
     let mut i = Inputs { root, submodules, parts: BTreeMap::new(), said: BTreeMap::new(), also: BTreeSet::new(), unknown: BTreeSet::new() };

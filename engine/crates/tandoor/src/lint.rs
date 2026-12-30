@@ -6,6 +6,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, ffi::OsString, path
 
 /// Runs several command lines of SDK lint in one process.
 const JOBS: &str = include_str!("LintJobs.java");
+/// Uses lint's own classes, so it goes along only with versions that Tandoor knows.
+const MEMO: &str = include_str!("LintMemo.java");
 /// What SDK lint gives a process of its own, in megabytes (`DEFAULT_JVM_OPTS` in its script).
 const LINT_HEAP: usize = 1024;
 
@@ -1097,7 +1099,7 @@ impl Engine {
         let known = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"].iter().fold(options.clone(), |all, v| format!("{all} {}", std::env::var(v).unwrap_or_default()));
         let start = || -> Res<Vec<PathBuf>> {
             let launcher = self.dir.join("LintJobs.java");
-            files::put(&launcher, JOBS.as_bytes())?;
+            files::put(&launcher, [JOBS, if crate::lint_keep::known(home) { MEMO } else { "" }].concat().as_bytes())?;
             let mut jobs = vec![];
             for i in all {
                 let job = i.out.join("arguments");
@@ -1145,11 +1147,12 @@ fn unread(step: &str) -> bool {
 
 /// About two fifths of the processor time of a shared lint process went into Java's thorough compiler and the default garbage
 /// collector's work in the background. Methods now have to be called four times as often before the thorough compiler
-/// takes them. Without it lint is faster on a few files, but far slower on large modules. `options` are the user's: Java
-/// refuses to start with a second collector.
+/// takes them. Without it lint is faster on a few files, but far slower on large modules. And each time a sixth of the room
+/// for compiled code had been filled, Java collected the whole heap, though little of that code is ever done with. Now it
+/// waits until the room gets scarce. `options` are the user's: Java refuses to start with a second collector.
 fn lint_tuning(options: &str) -> Vec<&'static str> {
     let mut o = vec!["-XX:Tier4InvocationThreshold=20000", "-XX:Tier4MinInvocationThreshold=2400",
-        "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"];
+        "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000", "-XX:SweeperThreshold=100"];
     if !options.split_whitespace().any(|x| x.starts_with("-XX:+Use") && x.ends_with("GC")) { o.push("-XX:+UseParallelGC"); }
     o
 }

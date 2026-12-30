@@ -1,5 +1,5 @@
 //! What a build knows and keeps: the project, the compilers, and for every step what it was last given.
-use crate::{files::{err, remove, stamp_of, unique, write, Hashes, Stamp, Store}, lock::Lock, reach::Names, shape, worker::{Answer, Failed, Msg, Worker, Workers}};
+use crate::{files::{err, remove, stamp_of, unique, write, Hashes, Stamp, Store}, lock::Lock, reach::Names, settings, shape, worker::{Answer, Failed, Msg, Worker, Workers}};
 use blake3::Hasher;
 use tandoor_android::{aapt2::Aapt2, symbols::Table, zip::Archive};
 use tandoor_xdl::project::{Project, Variant};
@@ -82,7 +82,8 @@ pub struct Sdk { pub boot: PathBuf, pub lambda: Option<PathBuf>, /// android.jar
 
 pub struct Engine {
     pub p: Project, pub lock: Lock, pub v: Variant, pub app: String,
-    pub notes: Mutex<BTreeSet<String>>,
+    pub notes: Mutex<BTreeSet<String>>, /// `--unsigned`: this one build leaves the signature out and does not look at the key.
+    pub leave_unsigned: bool,
     state: Arc<VariantState>,
 }
 
@@ -162,16 +163,16 @@ impl Engine {
         // Whoever changes Tandoor changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
-        let threads = std::env::var("TANDOOR_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+        let threads = settings::given_threads().unwrap_or_else(|| settings::Machine::here().threads());
         compiler.dirs.lock().unwrap().insert(dir.clone());
-        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
+        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
     }
     /// Views in a locked device batch share the compiler across variants, and
     /// share mutable build state only within the same output directory.
     pub fn device_view(&self, p: Project, lock: Lock, v: Variant, app: &str) -> Res<Engine> {
         if self.lock != lock { return Err("tandoor.lock changed during device-test".into()); }
         if self.v.name == v.name {
-            return Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), state: self.state.clone() });
+            return Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: self.state.clone() });
         }
         let out = out_dir(&p.root); Self::open_with(p, lock, v, app, self.store.clone(), self.compiler.clone(), out)
     }
@@ -190,7 +191,7 @@ impl Engine {
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
         if lock != self.lock { *self.kotlin_history.lock().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
-        self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
+        self.p = p; self.lock = lock; self.app = app.into(); self.leave_unsigned = false; self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
         if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; *self.shapes.lock().unwrap() = Default::default(); *self.kotlin_history.lock().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
@@ -343,11 +344,8 @@ impl Engine {
             remove(&from)
         })
     }
-    fn heap(&self) -> &str {
-        self.compiler.heap.get_or_init(|| std::env::var("TANDOOR_HEAP").unwrap_or_else(|_| {
-            let modules = self.p.modules.iter().filter(|m| !m.is_synthetic()).count();
-            default_heap(modules, machine_memory()).into()
-        }))
+    pub fn heap(&self) -> &str {
+        self.compiler.heap.get_or_init(|| settings::given_heap().unwrap_or_else(|| settings::Machine::here().heap(self.p.modules.iter().filter(|m| !m.is_synthetic()).count())))
     }
     /// Megabytes that the steps of a build may need together. Most of them work in the one JVM, so a larger heap has room for more of them.
     pub fn step_memory(&self) -> u32 { step_memory(self.heap(), &std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default()) }
@@ -617,12 +615,6 @@ fn cgroup_memory(mut mb: u64, groups: &str, mounts: &str, read: impl Fn(&Path) -
     mb.min(u32::MAX as u64) as u32
 }
 
-/// The measured large build used 8.1 GB total at 6g. Leave room for the OS
-/// and other build processes, including on runners with a container limit.
-fn default_heap(modules: usize, memory_mb: u32) -> &'static str {
-    if modules >= 200 && memory_mb >= 15 * 1024 { "6g" } else { "3g" }
-}
-
 #[test]
 fn shared_descriptions_reuse_only_exact_bytes_and_share_the_app_budget() {
     use ShapeSlot::{App, Kmp};
@@ -674,7 +666,7 @@ fn only_the_one_shot_shrinker_limits_hot_inlining() {
 /// What the steps say they need was measured with a heap of 3 GB and 2600 MB for all of them. A larger heap gives them the same share, a smaller one
 /// no less than before. `options` go to Java after the heap, and the last `-Xmx` counts.
 fn step_memory(heap: &str, options: &str) -> u32 {
-    let heap = options.split_whitespace().filter_map(|o| o.strip_prefix("-Xmx")).next_back().unwrap_or(heap);
+    let heap = settings::heap_option(options).unwrap_or(heap);
     (u64::from(crate::test::megabytes(Some(heap))) * 2600 / 3072).max(2600) as u32
 }
 
@@ -682,16 +674,6 @@ fn step_memory(heap: &str, options: &str) -> u32 {
 fn steps_get_the_same_share_of_a_larger_heap() {
     for (heap, options, memory) in [("3g", "", 2600), ("2g", "", 2600), ("nonsense", "", 2600), ("4g", "", 3466), ("6g", "", 5200), ("6144m", "", 5200), ("9g", "", 7800),
         ("6g", "-Xmx9g -Dx=1 -Xmx3g", 2600), ("3g", "-Xmx6g", 5200)] { assert_eq!(step_memory(heap, options), memory, "{heap} {options}"); }
-}
-
-#[test]
-fn only_large_builds_with_room_get_a_larger_heap() {
-    assert_eq!(default_heap(214, 16 * 1024), "6g");
-    assert_eq!(default_heap(214, 8 * 1024), "3g");
-    assert_eq!(default_heap(36, 16 * 1024), "3g");
-    assert_eq!(default_heap(200, 15 * 1024), "6g");
-    assert_eq!(default_heap(200, 15 * 1024 - 1), "3g");
-    assert_eq!(default_heap(199, 15 * 1024), "3g");
 }
 
 #[test]
@@ -704,7 +686,6 @@ fn cgroup_v2_inherits_tighter_parent_limit_even_when_leaf_is_unlimited() {
         _ => None,
     });
     assert_eq!(mb, 8 * 1024);
-    assert_eq!(default_heap(205, mb), "3g");
 }
 
 #[test]
@@ -728,7 +709,6 @@ fn cgroup_fallbacks_do_not_inflate_physical_memory_or_leave_the_mount() {
         "/sys/fs/cgroup/memory/memory.limit_in_bytes" => Some("9223372036854771712".into()),
         _ => panic!("unexpected probe {}", p.display()),
     });
-    assert_eq!(default_heap(200, mb), "6g");
     assert_eq!(mb, 16 * 1024);
     assert_eq!(cgroup_memory(mb.into(), "", "", |_| Some("4294967296".into())), 4096);
 }

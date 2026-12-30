@@ -119,6 +119,31 @@ selects libraries with tests on that target. Native tests run on a matching
 host, Apple silicon macOS or x86-64 Linux. Tandoor passes `--only` filters to
 the native runner, reports counts and exits unsuccessfully on a failure.
 
+### Desktop tests
+
+`tandoor test --target jvm` also runs the tests of a target with another name, such as `jvm("desktop")`, with the
+source folders, resources and Skia libraries that the target has. Its test task has settings of its own in `tests`,
+which take the place of the module's `testing.unit`.
+
+```xdl
+kmpLibrary {
+  jvm {
+    name "desktop"
+    tests {
+      parallelForks 4
+      heap "1g"
+      systemProperties ["java.awt.headless": "true", "app.data": "{tmp}/data", "app.pictures": "build/pictures"]
+    }
+  }
+}
+```
+
+Compose draws each frame of a UI test on the processor, in one thread, so a large suite in one process leaves the other
+cores idle. [Several processes](DESIGN.md#tests) use them, if the tests keep their files apart. Import takes the
+settings from Gradle's `<target>Test` task. The tests run in the module's folder with both, so a folder below it
+becomes a relative path. Import reports a path elsewhere, a changed environment and actions such as `doFirst`, because
+Tandoor cannot do those. [The fixture](tests/kmp_desktop_tests.py) compares tests, results and pictures with Gradle's.
+
 Install the Kotlin/Native prebuilt distribution matching `tools.kotlin`.
 Tandoor looks under `~/.konan/kotlin-native-prebuilt-<os>-<arch>-<version>`,
 for example `~/.konan/kotlin-native-prebuilt-macos-aarch64-2.4.21`. To use
