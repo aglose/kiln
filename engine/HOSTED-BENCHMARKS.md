@@ -426,8 +426,27 @@ lint's text had the same bytes.
 | | [2](https://github.com/aglose/tandoor/actions/runs/52833097151) | 208.6 / 207.1 | 179.5 / 176.5 | -14.4% |
 | Compiled code, on top of that | [3](https://github.com/aglose/tandoor/actions/runs/52843622905) | 121.6 / 120.5 | 115.4 / 117.5 | -3.8% |
 | | [4](https://github.com/aglose/tandoor/actions/runs/52843631736) | 150.2 / 147.9 | 140.8 / 144.7 | -4.2% |
+| | [5](https://github.com/aglose/tandoor/actions/runs/52851154506) | 101.7 / 103.0 | 99.1 / 100.8 | -2.3% |
 
-PAIRED
+The whole `tandoor lint` against `6446619`, the commit of main before both changes, two
+alternating pairs on each of two more runners. Each edit follows the phase above it. RSS is
+the largest single process in any run of the phase.
+
+| Runner | Phase | Before (s) | After (s) | Change | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|
+| [6](https://github.com/aglose/tandoor/actions/runs/52851114846) | Clean | 240.5 / 244.7 | 219.7 / 228.7 | -7.6% | 5059 / 5137 |
+| 6 | Nothing changed | 0.50 / 0.50 | 0.52 / 0.54 | +5.8% | 33 / 32 |
+| 6 | Edit in `features/atlas` | 45.7 / 49.0 | 43.0 / 44.9 | -7.1% | 2290 / 2170 |
+| 6 | Edit in `core-model` | 120.8 / 126.2 | 106.8 / 110.1 | -12.2% | 4621 / 4780 |
+| [7](https://github.com/aglose/tandoor/actions/runs/52851124770) | Clean | 242.3 / 236.0 | 224.2 / 218.6 | -7.4% | 5024 / 5152 |
+| 7 | Nothing changed | 0.50 / 0.50 | 0.52 / 0.51 | +3.6% | 32 / 32 |
+| 7 | Edit in `features/atlas` | 45.0 / 45.1 | 43.3 / 40.7 | -6.8% | 2317 / 2152 |
+| 7 | Edit in `core-model` | 121.0 / 124.5 | 106.3 / 103.6 | -14.5% | 4506 / 4747 |
+
+All report files had the same bytes on both sides, and again in a clean run after both
+edits. A run without a change takes about 0.02 s longer, because Tandoor looks for a
+`pin-set` that may expire. On the fastest runner the second change alone saved less than
+the 3% that was asked of it.
 
 ### What was tried and left out
 
@@ -438,7 +457,7 @@ range means two runners. Unless noted, all reports had the same bytes.
 |---|---:|
 | One report at a time | +50.3% |
 | Two at a time | +3.1% |
-| Four at a time | -0.6 to +1.6% on four runners, about 0.6 GiB more memory |
+| Four at a time | -0.6 to +1.6% on five runners, about 0.6 GiB more memory |
 | Java's own thresholds for the thorough compiler | +5.0% |
 | Only the fast compiler | +82.5% |
 | One compiler thread less | +2.0% |
@@ -460,7 +479,8 @@ compiled the app before, as in HomeSafe's gate, nothing would be gained.
 
 With four reports at a time, 13 of them had other text on the console. Lint's XML parser
 then says, with the time, that more than three of it are at work. The report files were the
-same. Tandoor runs four on larger machines and now leaves this line out. The profiler also
+same. Tandoor runs four on larger machines and now leaves this line out, after which the
+text [was the same](https://github.com/aglose/tandoor/actions/runs/52851154506). The profiler also
 saw 5% of the time in making `NullPointerException`s. Java's own log of exceptions
 [has none](https://github.com/aglose/tandoor/actions/runs/52834539012), so that was wrong.
 
