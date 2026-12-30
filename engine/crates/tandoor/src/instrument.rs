@@ -466,7 +466,7 @@ fn build_apk(e: &Engine, path: &str) -> Res<PathBuf> {
 #[derive(Clone, Copy)]
 pub struct ProfileOutput<'a> { pub dest: &'a Path, pub keep_inputs: bool }
 
-pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], profile: Option<ProfileOutput<'_>>, assemble: bool, orchestrate: bool, out: &Out) -> Res {
+pub fn run(root: &Path, modules: &[&str], how: &How, only: &[String], extra_helpers: &[PathBuf], profile: Option<ProfileOutput<'_>>, assemble: bool, orchestrate: bool, out: &Out) -> Res {
     for pattern in only {
         let (class, method) = pattern.split_once('#').map_or((pattern.as_str(), None), |(c,m)| (c, Some(m)));
         if !valid_name(class) || method.is_some_and(|m| !valid_name(m) || m.contains('.')) {
@@ -474,6 +474,21 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         }
     }
     let _guard = crate::alone(root, out)?;
+    // Keep the project locked until the last module finishes. A failed assembly
+    // must never leave a partial JSON result on stdout.
+    let mut held = None;
+    let mut build = |module| run_one(root, module, how, only, extra_helpers, profile, assemble, orchestrate, out, &mut held);
+    if modules.len() > 1 {
+        let reports = modules.iter().map(|m| build(Some(*m))).collect::<Res<Vec<_>>>()?;
+        if how.json { out('o', &serde_json::Value::Array(reports).to_string()); }
+        return Ok(());
+    }
+    let report = build(modules.first().copied())?;
+    if how.json { out('o', &report.to_string()); }
+    if report["ok"] == true { Ok(()) } else { Err(String::new()) }
+}
+
+fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], profile: Option<ProfileOutput<'_>>, assemble: bool, orchestrate: bool, out: &Out, held: &mut Option<Engine>) -> Res<serde_json::Value> {
     let mut p = crate::load(root)?;
     crate::with_referenced_fixtures(&mut p);
     let (name, variant) = choose_target(&p, module, how)?;
@@ -568,6 +583,8 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     let mut all_warnings: BTreeSet<String> = notes.into_iter().collect();
 
     // Build project helper APKs in their own variant engines so variant_of and desugaring stay isolated.
+    // Release the previous worker before running an independent helper or app engine.
+    if !project_helper_variants.is_empty() || tested_standalone.is_some() { *held = None; }
     let mut built_project_helpers: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (h, hv) in &project_helper_variants {
         let mut hp = crate::load(root)?;
@@ -616,7 +633,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         ModuleKind::JvmLibrary => unreachable!(),
     }
 
-    let e = Engine::open(p, lock, variant, &name, store.clone())?;
+    let e = crate::engine(p, lock, variant, &name, held)?;
     e.notes.lock().unwrap().extend(all_warnings);
     let t = e.module(&test_path)?;
     if kind == ModuleKind::AndroidApplication {
@@ -657,11 +674,11 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     if kind == ModuleKind::AndroidApplication {
         let app = e.module(&name)?;
         e.fetch(&[app, t], how.offline)?;
-        target_apk = Some(build_apk(&e, &name)?);
+        target_apk = Some(build_apk(e, &name)?);
     } else {
         e.fetch(&[t], how.offline)?;
     }
-    let test_apk = build_apk(&e, &test_path)?;
+    let test_apk = build_apk(e, &test_path)?;
 
     // Resolve Maven helper APK files from the lock after fetch has ensured they are on disk.
     let mut maven_helper_apks = vec![];
@@ -774,8 +791,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
             out('o', &format!("{passed} passed, {failed} failed, {skipped} skipped\n{}", xml.display()));
         }
     }
-    if how.json { out('o', &report.to_string()); }
-    if report["ok"] == true { Ok(()) } else { Err(String::new()) }
+    Ok(report)
 }
 
 #[derive(Default, Debug)]
