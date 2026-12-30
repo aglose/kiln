@@ -23,12 +23,20 @@ No absolute path is part of a key or of a stored result. A path that lies in non
 | Proto | Generated `proto-java` and `proto-kotlin` sources | Non-portable roots |
 | KSP | Generated `ksp` outputs (and Room `schemas`), plus declaration-keyed entries for verified Room/Dagger/Hilt processors | Non-portable options or roots |
 | Hilt | Aggregated `hilt`, `hilt-source`, and `hilt-generated` outputs keyed on marker bytes and declaration shapes | Project-local processors or non-portable args |
-| Kotlin | Classes, names the compiler looked up, the classpath snapshot, and the class index | Incremental compilation, active custom compiler plugins, Compose reports or metrics, extra arguments that could read or write a file |
+| Kotlin | Classes, names the compiler looked up, the classpath snapshot, the class index, `abi.jar` where modules above compile against it, and Compose reports and metrics | Incremental compilation, active custom compiler plugins, extra arguments that could read or write a file |
+| `R.jar` snapshot | Kotlin's snapshot of a generated `R.jar` and its class index | Never |
 | Java | Classes, the classpath snapshot, and the class index | Annotation processors, data binding |
 | Dex / R dex | The dex files of a module (per class and joined) and `dex-R` | Incremental dexing |
+| Shrink | Everything R8 leaves: dex files, `mapping.txt` and its other reports, small resources, Java resources, dynamic features | Keep rules that name another file, such as `-include`, `-applymapping` or `-printusage` |
+| One dex | The joined dex files of an application for users without R8 | Non-portable inputs |
+| Library dex | L8's dex files, and the mapping with their names | Non-portable inputs |
+| Compose mapping | `mapping.txt` with Compose stack traces | Non-portable inputs |
+| Profile rules / profile | The baseline profile for R8, and the compiled one | Non-portable inputs |
 | [Declared generators](STEPS.md) | Their declared outputs | Steps without `cache true`, APK checks |
 
-Kapt, R8 and packaging run every time they are needed. Converted external libraries and `R.jar` snapshots have their own folders in the store; large modules also keep a local incremental seed under `$TANDOOR_STORE/seeds` when the cache is enabled so a small edit on a fresh checkout can run incremental Kotlin compilation and per-class dexing. Seed restoration verifies the record checksum, file paths, contents and empty directories. Missing files, symlinks and damaged records force a full build. Kotlin seeding requires a compiler request without plugins or plugin options, including built-in integrations such as Compose and Metro. Those modules can still use eligible exact action hits and per-class dex seeds. A changed Kotlin input on a fresh checkout triggers whole-module compilation for them. This cache neither evicts nor uploads store-only artifacts.
+R8 sees the whole application, so an edit to any class, resource, keep rule or profile runs it again. What the cache saves is the release build that some trusted job already made from the same inputs, such as the base of a pull request. R8's thread count is not in the key: the release check compares a restored build with one on a single thread. A report that contains a folder of this machine is not kept.
+
+Kapt and packaging run every time they are needed. Converted external libraries and `R.jar` snapshots have their own folders in the store; large modules also keep a local incremental seed under `$TANDOOR_STORE/seeds` when the cache is enabled so a small edit on a fresh checkout can run incremental Kotlin compilation and per-class dexing. Seed restoration verifies the record checksum, file paths, contents and empty directories. Missing files, symlinks and damaged records force a full build. Kotlin seeding requires a compiler request without plugins or plugin options, including built-in integrations such as Compose and Metro. Those modules can still use eligible exact action hits and per-class dex seeds. A changed Kotlin input on a fresh checkout triggers whole-module compilation for them. This cache neither evicts nor uploads store-only artifacts.
 
 KSP exact hits alone provide no evidence that a processor ignores method bodies. The Hilt 2.59 declaration cache requires the reviewed provider set, matching Hilt and Dagger compiler checksums and the complete classpath key. A changed dependency still invalidates the entry.
 
@@ -59,6 +67,13 @@ had median wall times of 269.8 ms on `7597560` and 72.4 ms with snapshot
 reuse. All four measured restores avoided starting the compiler JVM.
 This measures a local cache hit. Downloads, remote transfer, Android
 packaging and test execution are outside this measurement.
+
+### Release restores
+
+One observation, not a benchmark: the [example](example) as a release (R8, small resources, Compose mapping), built once
+with an empty action cache and once more in another folder, with a debug build of Tandoor on a 12-core Mac that was busy with other
+work. The first build took 226 s, 118 s of them in R8, and the second 28 s. Both APKs had the same SHA-256. A comparison with the
+version before, on a quiet machine, is still to be made.
 
 ## Commands
 
@@ -116,6 +131,33 @@ Tandoor looks here first, then on the server, and keeps what it downloads. Uploa
 
 **`--offline` never contacts the server**, neither to read nor to write. The local cache still works.
 
+## Share it between CI jobs without a server
+
+A new CI machine starts with an empty store, so it misses everything even if the same commit was built a minute ago. Carry `$TANDOOR_STORE/actions` from trusted builds of the main branch to later jobs. Only that folder: Tandoor checks every entry in it before use, and a release build that finds all its steps there starts no JVM. The rest of the store is used without such a check.
+
+```yaml
+steps:
+  - run: |
+      echo "TANDOOR_STORE=$RUNNER_TEMP/tandoor-store" >> "$GITHUB_ENV"
+      echo "TANDOOR_CACHE_MAX_BYTES=2000000000" >> "$GITHUB_ENV"
+  - uses: actions/cache/restore@v5
+    with:
+      path: ${{ runner.temp }}/tandoor-store/actions
+      key: tandoor-actions-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+      restore-keys: tandoor-actions-${{ runner.os }}-${{ runner.arch }}-
+  # ... tandoor build ...
+  - uses: actions/cache/save@v5
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    with:
+      path: ${{ runner.temp }}/tandoor-store/actions
+      key: tandoor-actions-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
+```
+
+- **Save only from pushes to the main branch**, never from a pull request, and not from `pull_request_target` or `workflow_run` with the code of one. On a machine that stays, give jobs with untrusted code another `TANDOOR_STORE`: whoever can write to the folder can write valid checksums.
+- **Use one `tandoor` binary for all jobs**, downloaded and not built in each. Another binary, JDK, operating system or processor finds nothing.
+- **Build the same variant.** A debug build shares no compiled Kotlin with a release if an option differs, and Compose reports are such an option.
+- External libraries become dex outside the action cache, in the store. A debug build on a new machine still converts them unless the job also has a trusted [store](CI.md).
+
 ## Security
 
 - **Only let trusted machines write.** The checksums find damage. They do not prove who made a result: whoever can write to the store or the server can put code into an app. Give pull requests from others read access at most.
@@ -127,8 +169,9 @@ Tandoor looks here first, then on the server, and keeps what it downloads. Uploa
 
 - Another version of Tandoor, another JDK, operating system or processor finds nothing. Machines that share a server need the same `tandoor` binary.
 - A result larger than 512 MiB is not kept.
+- What a build finds in the rest of the store, such as an `R.jar` snapshot from a build with the cache off, does not become an action. Build with an empty store to fill the cache completely.
 - An entry evicted by one build is simply made again by the next.
-- What the cache saves depends on the project and the network. There are no measurements yet.
+- What the cache saves depends on the project and the network. See [the release restore below](#release-restores).
 
 ## Tests
 
