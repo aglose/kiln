@@ -249,7 +249,7 @@ def environment(tool):
         env["GRADLE_USER_HOME"] = str(gradle_home())
     else:
         # Tandoor also takes downloads from Gradle's cache if it finds one. Here it must bring its own.
-        env.update(GRADLE_USER_HOME=str(NOTHING), TANDOOR_STORE=str(STORE), TANDOOR_CACHE="off", TANDOOR_THREADS="4", TANDOOR_HEAP="6g",
+        env.update(GRADLE_USER_HOME=str(NOTHING), TANDOOR_STORE=str(STORE), TANDOOR_CACHE="off",
                    TANDOOR_CMDLINE_TOOLS=LINT_SDK.split(";")[1])
         if case != "stability":
             env["TANDOOR_STRICT_IMPORT"] = "1"
@@ -311,7 +311,7 @@ def keep(tool, output):
                 shutil.copyfile(reports / name, folder / name)
     if case == "stability":
         (folder / "stability").write_bytes(pickle.dumps(stability_reports(tool)))
-    return dict(result=payload(folder / "made.zip"), mb=round(made.stat().st_size / 1e6, 1))
+    return dict(result=payload(folder / "made.zip"), mb=round(made.stat().st_size / 1e6, 1), **({"chosen": report["settings"]} if "settings" in report else {}))
 
 
 def payload(path):
@@ -392,12 +392,28 @@ def check(tool_env):
             compare(*apks)
         elif case == "bundle":
             from homesafe_release import diagnose_aabs
-            notes += [f["message"] for f in diagnose_aabs(*apks, reference_r8=left, candidate_r8=right, allow_unsigned=True)["findings"]]
+            missing = missing_components(*apks)
+            notes += missing or [f["message"] for f in diagnose_aabs(*apks, reference_r8=left, candidate_r8=right, allow_unsigned=True)["findings"]]
         else:
             notes += optimized_differences(*apks, left, right)
     finally:
         os.environ["ANDROID_HOME"] = sdk
     return notes
+
+
+def missing_components(gradle, tandoor):
+    """A component of the manifest without its class would crash. Says which one, and whether the other tool has the entry or the class."""
+    from homesafe_release import _parse_dex_bytes, parse_manifest_identity
+    found = []
+    for path in (gradle, tandoor):
+        with ZipFile(path) as z:
+            names = {n for group in parse_manifest_identity(z.read("base/manifest/AndroidManifest.xml"))["components"].values() for n in group}
+            classes = {c for n in z.namelist() if re.fullmatch(r"base/dex/classes\d*\.dex", n) for c in _parse_dex_bytes(z.read(n), "race")["classes"]}
+            found.append((names, classes))
+    (g_names, g_classes), (t_names, t_classes) = found
+    return [f"{name}: Gradle {'has' if name in g_names else 'lacks'} the manifest entry and {'has' if name in g_classes else 'lacks'} the class, "
+            f"Tandoor {'has' if name in t_names else 'lacks'} the entry and {'has' if name in t_classes else 'lacks'} the class"
+            for name in sorted((g_names - g_classes) | (t_names - t_classes))]
 
 
 def optimized_differences(gradle, tandoor, left, right):
