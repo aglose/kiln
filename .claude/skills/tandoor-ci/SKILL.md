@@ -78,6 +78,18 @@ Give `job` another value in every matrix entry, and use one such step per job. T
 
 Outputs: `affected`, `skipped`, `reused`. The workflow must also run on pushes to the main branch: that run saves the setup. It is the default branch unless you set `main:`. Do not give the checkout step a `ref`: Tandoor compares with the first parent of the pull request's merge commit. Never use the action on pull-request code under `pull_request_target`, `issue_comment` or `workflow_run`. A reusable workflow gets no secret by itself: declare `GRADLE_ENCRYPTION_KEY` there and pass it on.
 
+### An APK that main already built
+
+Only for projects that build with the Tandoor engine (`tandoor.xdl`), and for jobs that use an APK without judging its build: launch time, size, screenshots. `aglose/tandoor/actions/saved-apk` finds the APK of a commit by `tandoor key`, which covers everything it is made from.
+
+1. Run `tandoor key :app --variant VARIANT` in the project. If it fails, it says what it cannot judge. Often `debugKeystore` with a checked-in debug key is all that is missing. Do not work around another reason: that job has to build.
+2. In the job: a step with `mode: restore`, the build if `hit` is not `true`, then `mode: save` with the `key` of the first step. The same job must also run on pushes to the default branch, because only those save.
+3. To compare a pull request with its base, restore once more with `commit: HEAD^1` and check out with `fetch-depth: 2`. On a miss, build the base in a `git worktree`.
+4. Release variants note their commit in the APK. For a comparison set `ignore-commit: true` in all steps.
+5. All jobs need the same `tandoor` binary, JDK and SDK packages, or they never find anything.
+
+Never use it where an APK is signed for users or published, and keep the jobs that build, test and lint: a reused APK has skipped lint. The whole example is in `engine/CI.md`, "Reuse a finished APK".
+
 ## Any other CI
 
 1. Put this repository on the machine at a fixed path and version.
@@ -87,6 +99,21 @@ Outputs: `affected`, `skipped`, `reused`. The workflow must also run on pushes t
 5. Set `CI=1`, `GRADLE_ENCRYPTION_KEY`, and the same command text in both: another command is another job.
 
 To avoid even starting a machine: a small first job runs `tandoor affected --job NAME --base ... --github OUTPUT -- COMMAND` with the same store, and the real job depends on its answer.
+
+## With the engine instead of Gradle
+
+For a project with `tandoor.xdl` files. `engine/CI.md`, "Faster CI, one job at a time", has the reasons. One pull request per step, and never two at once:
+
+1. **Engine.** Write `tandoor.pin` with `COMMIT:SHA256` of a published engine, and use `aglose/tandoor/actions/engine@COMMIT` in one job. Then in the others.
+2. **Shadow.** Copy `actions/compiled-outputs/example.yml`. Set the module, the variant, and `edit` to a Kotlin file in a module that many others need. Its pull request runs it: the summary shows the times and the size, and nothing is saved. After the merge nothing reads what it saves. Wait until it has passed every night for two weeks.
+3. **One check.** Add `mode: restore, shadow: true` before the build of a check that no release depends on. If the entry is found and fetching it is short, remove `shadow`. Then go on, one check at a time.
+4. **Release.** Call `release-app.yml` twice beside the present release job, as in "A release in two jobs", and upload nothing. If the app is not in the same organization as Tandoor, copy the file into the project first. Compare both bundles. Switch only after that.
+
+Never add `actions/compiled-outputs`, `actions/saved-apk`, `source: true` or any `actions/cache` to a job that builds, signs or publishes a release. Ask the person to put the upload key into a protected environment that only `sign` uses. Do not read or print it.
+
+If the outputs workflow fails, read which files differ before you do anything else. The entries are already gone, so pull requests compile everything meanwhile. Do not add a file to those that may differ without knowing what writes it and what reads it.
+
+The times in `engine/CI.md` are those of other apps. Do not promise them. Report the job times of at least five runs before and after, with the transfer.
 
 ## Steps
 

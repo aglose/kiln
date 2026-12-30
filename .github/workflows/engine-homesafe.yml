@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, lint, lint-reads, restore, tune, r8, device, clean, all]
+        options: [debug, optimized, optimized-edits, lint, lint-reads, restore, tune, r8, device, clean, all]
         default: debug
 permissions: { contents: read }
 
@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
+        suite: ${{ fromJSON(inputs.suite == 'optimized-edits' && '["edits-0","edits-1"]' || inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
     name: Hosted ${{ matrix.suite }} benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -64,6 +64,12 @@ jobs:
           repository: codeAbode87/HomeSafe
           ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
           path: source
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        if: inputs.suite == 'optimized-edits'
+        with:
+          ref: 2532fdba519fe3df3a5853687b14a879b9112519
+          path: baseline
           persist-credentials: false
       # Lint is compared with main before it kept results, restore with the revision before its change.
       - uses: actions/checkout@v6
@@ -110,7 +116,9 @@ jobs:
         if: matrix.suite != 'lint-reads'
         run: |
           set -euo pipefail
-          if [[ "$SUITE" == restore ]]; then
+          if [[ "$SUITE" == edits-* ]]; then
+            python3 -Bu harness/engine/tests/homesafe_edits.py "${SUITE#edits-}"
+          elif [[ "$SUITE" == restore ]]; then
             for bin in baseline candidate; do
               (cd harness/engine/example && TANDOOR_CACHE=off "$RUNNER_TEMP/$bin" build :app --variant release --once --locked --json >/dev/null)
             done
@@ -211,7 +219,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v6
         with:
-          ref: b1a2e6a843e297f1d992a16a3eb1e12fd8179092
+          ref: aa5f23c6926e4ce707104cc086ae4f7f057dece7
           path: baseline
           persist-credentials: false
       - name: Prepare tools outside measurements
