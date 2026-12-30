@@ -235,7 +235,7 @@ impl Engine {
         }).collect();
         Ok(LibraryBuilt { artifacts, modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })
     }
-    fn go(&self, app: &str, bundle: bool) -> Res<Built> {
+    pub(crate) fn apk_plan(&self, app: &str, bundle: bool) -> Res<Plan<'_>> {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?;
         if !matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
         if bundle && app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is an androidTest module and cannot build an app bundle", app.path)); }
@@ -296,6 +296,12 @@ impl Engine {
             }
         }
 
+        Ok(p)
+    }
+
+    fn go(&self, app: &str, bundle: bool) -> Res<Built> {
+        let p = self.apk_plan(app, bundle)?;
+        let app = self.module(app)?;
         let limits = Limits { at_once: self.threads, memory: self.step_memory() }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
         let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step)?.clone(), step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));

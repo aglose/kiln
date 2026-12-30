@@ -81,18 +81,30 @@ pub struct Sdk { pub boot: PathBuf, pub lambda: Option<PathBuf>, /// android.jar
     pub full: Vec<PathBuf> }
 
 pub struct Engine {
-    pub p: Project, pub lock: Lock, pub v: Variant, pub store: Arc<Store>, pub hashes: Hashes, /// `.tandoor/<variant>`.
+    pub p: Project, pub lock: Lock, pub v: Variant, pub app: String,
+    pub notes: Mutex<BTreeSet<String>>,
+    state: Arc<VariantState>,
+}
+
+// Device APKs in one output directory have different variant selectors and
+// warnings, but one set of outputs, in-memory indexes and state.json.
+impl std::ops::Deref for Engine {
+    type Target = VariantState;
+    fn deref(&self) -> &VariantState { &self.state }
+}
+
+pub struct VariantState {
+    pub store: Arc<Store>, pub hashes: Hashes, /// `.tandoor/<variant>`.
     pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Tracked>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Tandoor that make what is in the store.
-    maker: String, /// The application being built.
-    pub app: String, pub actions: crate::cache::Actions, worker: Workers, /// The JVM's maximum heap. It stays as it is for as long as the JVM may live.
+    maker: String, pub actions: crate::cache::Actions, worker: Arc<Workers>, /// The JVM's maximum heap. It stays as it is for as long as the JVM may live.
     heap: OnceLock<String>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     shapes: Mutex<ShapeCache>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
     /// Steps that really ran in this build, with the reason, and warnings.
     pub skipped: Mutex<BTreeMap<String, String>>,
-    pub ran: Mutex<BTreeMap<String, String>>, pub notes: Mutex<BTreeSet<String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<String, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// For these applications or tests all files from outside were here.
+    pub ran: Mutex<BTreeMap<String, String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<String, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// For these applications or tests all files from outside were here.
     pub complete: Mutex<BTreeSet<String>> }
 
 /// Changes when what a step writes changes without its inputs doing so.
@@ -137,7 +149,17 @@ impl Engine {
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("TANDOOR_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, app: app.into(), actions, worker: Workers::default(), heap: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), notes: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() })
+        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, worker: Default::default(), heap: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
+    }
+    /// Views in a locked device batch share the compiler across variants, and
+    /// share mutable build state only within the same output directory.
+    pub fn device_view(&self, p: Project, v: Variant, app: &str) -> Res<Engine> {
+        if self.v.name == v.name {
+            return Ok(Engine { p, lock: self.lock.clone(), v, app: app.into(), notes: Default::default(), state: self.state.clone() });
+        }
+        let mut e = Self::open(p, self.lock.clone(), v, app, self.store.clone())?;
+        Arc::get_mut(&mut e.state).unwrap().worker = self.worker.clone();
+        Ok(e)
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -153,11 +175,11 @@ impl Engine {
     }
     /// Between two builds of the same process: new files, new project, same compilers.
     pub fn again(&mut self, p: Project, lock: Lock, app: &str) -> Res {
-        if lock != self.lock { *self.kotlin_history.get_mut().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
+        if lock != self.lock { *self.kotlin_history.lock().unwrap() = Default::default(); self.libraries.lock().unwrap().clear(); self.complete.lock().unwrap().clear(); }
         self.p = p; self.lock = lock; self.app = app.into(); self.hashes.fresh(); self.failed.lock().unwrap().clear(); self.diffs.lock().unwrap().clear(); self.skipped.lock().unwrap().clear(); self.ran.lock().unwrap().clear(); self.notes.lock().unwrap().clear(); self.once.lock().unwrap().clear();
         // Somebody deleted what the steps left, or another process built here: then what this one remembers is not what lies there.
         let now = stamp_of(&self.dir.join("state.json")); let mut mark = self.mark.lock().unwrap();
-        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; *self.shapes.get_mut().unwrap() = Default::default(); *self.kotlin_history.get_mut().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
+        if now.is_none() || *mark != now || self.dir.join(BUSY).exists() { **self.saved.lock().unwrap() = load(&self.dir, &self.version)?; *mark = now; *self.shapes.lock().unwrap() = Default::default(); *self.kotlin_history.lock().unwrap() = Default::default(); self.classes.lock().unwrap().clear(); self.names.lock().unwrap().clear(); self.tables.lock().unwrap().clear(); }
         Ok(())
     }
 
