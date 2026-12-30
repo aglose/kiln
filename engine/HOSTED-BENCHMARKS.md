@@ -27,3 +27,19 @@ process RSS observed by GNU time, which can understate total concurrent memory.
 A time or memory increase over 10% produces a warning. Two alternating pairs
 are a screening measurement. Repeat on another runner before attributing a
 small change to the engine. Correctness failures stop the run.
+
+Suite `tune` compares thread, heap and JIT settings for clean debug and optimized
+builds. Its eight jobs run side by side, and each builds with every setting on one
+runner, in a rotated order. Every APK must have the same bytes. Compare settings only
+within a job: identical builds took from 102 to 190 seconds on different runners.
+On four-core runners with 16 GB, against two threads and a 3 GiB heap:
+
+| Settings | Debug, four runners | Optimized, first two runners |
+|---|---:|---:|
+| 4 threads, 3 GiB | 3 to 10% less time | 10 to 11% less |
+| 4 threads, 6 GiB | 5 to 13% less | 17 to 18% less |
+| 4 threads, 6 GiB, C2 | 12 to 27% more | 12 to 16% less |
+
+At 6 GiB at least 7.5 GiB of the machine's memory was left. Java's thorough compiler
+(C2) shortens R8 itself but costs more in the Kotlin compiler, so C1 stays the default
+for a process that builds once.

@@ -30,9 +30,10 @@ and Cargo for the source fallback.
 Only a 404 looking up the public release returns 3. Missing assets on a published
 release, rate limits, network errors, wrong checkout, checksum mismatch or failed
 attestation stop the job. Use a read-only token for `gh` with access to public
-attestations. Release discovery uses the anonymous GitHub API quota. For a known
-published build, add `--sha256 FULL_BINARY_SHA256` from the reviewed build log and
-omit the fallback if the prebuilt is mandatory. The installer checks the exact
+attestations. Release discovery uses the anonymous GitHub API quota of 60 requests an
+hour, which hosted runners share by address, so it fails at random when several jobs
+start together. For a known published build, add `--sha256 FULL_BINARY_SHA256` from the
+reviewed build log. That skips the lookup, and a missing binary is then an error. The installer checks the exact
 checksum line and requires GitHub build provenance for the binary from this
 repository's Linux workflow on a GitHub-hosted runner at the pinned main commit.
 It replaces `engine/target/release/tandoor` only after verification. Keep signing
