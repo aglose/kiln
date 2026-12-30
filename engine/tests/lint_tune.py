@@ -7,6 +7,7 @@ Tandoor wrote, once for each setting of the plan and in both directions, and req
 Prints times and names of lint's own classes, nothing of the project. Linux only.
 """
 from collections import Counter, defaultdict
+from difflib import unified_diff
 from hashlib import sha256
 import json
 import os
@@ -224,6 +225,7 @@ def main():
         compile = Compile(command, root, env) if plan == "overlap" else None
         if plan == "classes":
             replay(root, home, jobs, settings["archive"], temp, temp / "log")
+        said = {j: j.with_suffix(".text").read_text(errors="replace").splitlines() for j in jobs}
         for pair, turn in enumerate((names, names[::-1]), 1):
             for name in turn:
                 if pair == 2 and settings[name].get("profile"):
@@ -248,6 +250,11 @@ def main():
                     kinds = Counter(("missing " if k not in now else "") + Path(k).name for k, v in expected.items() if now.get(k) != v)
                     print("DIFFERENT", dict(kinds), flush=True)
                     broken = Counter(m[:400] for f in root.glob(".tandoor/*/*/lint/results.xml") for m in re.findall(r'id="LintError".*?message="(.*?)"', f.read_text(), re.S))
+                    # What lint says of a file, without its path and the source below it.
+                    talk = Counter(re.sub(r"\S*/\S*", "PATH", line)[:200] for j in jobs
+                                   for line in unified_diff(said[j], j.with_suffix(".text").read_text(errors="replace").splitlines(), lineterm="", n=0)
+                                   if re.match(r"[+-](\S*/\S*:|\d+ errors)", line))
+                    print("SAID", talk.most_common(12), flush=True)
                     print("BROKEN", broken.most_common(4), flush=True)
                 if settings[name].get("profile"):
                     subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/java", "-Xmx3g", HERE / "LintProfile.java", temp / "lint.jfr"], check=True)
