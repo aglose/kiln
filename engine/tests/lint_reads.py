@@ -21,6 +21,9 @@ SDK = Path(os.environ["ANDROID_HOME"]).resolve()
 JAVA = Path(os.environ["JAVA_HOME"]).resolve()
 HOME = Path.home()
 # What lint looks for beside every file and in every folder above. The list names those that exist.
+LOCAL = {"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "local.properties",
+         "gradle/wrapper/gradle-wrapper.properties", "proguard.cfg", "proguard-project.txt", "AndroidManifest.xml", "assets", "res",
+         "libs", "gen", "bin/classes", "target/classes", "lint.jar", ".classpath", "gradle/libs.versions.toml", "src"}
 BESIDE = {"lint.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle"}
 CALL = re.compile(r'^(?:\d+ +)?(\w+)\((?:AT_FDCWD, )?"((?:[^"\\]|\\.)*)"(.*)$')
 LINE = re.compile(r'^([a-z]+) ("(?:[^"\\]|\\.)*") ?(.*)$')
@@ -71,21 +74,25 @@ def note(seen, line, cwd):
     path = ast.literal_eval(f'b"{text}"').decode("utf-8", "surrogateescape")
     path = os.path.normpath(os.path.join(cwd, path))
     there, listed, opened, _ = seen.get(path, (False, False, False, ""))
-    seen[path] = (there or "= -1 " not in rest, listed or "O_DIRECTORY" in rest, opened or call.startswith("open"), line.strip()[:300])
+    seen[path] = (there or "ENOENT" not in rest and "ENOTDIR" not in rest, listed or "O_DIRECTORY" in rest, opened or call.startswith("open"), line.strip()[:300])
 
 
 class Inputs:
     def __init__(self, root, module):
         self.root, self.out = root, root / ".tandoor"
-        self.files, self.folders, self.modules, self.sources, self.above = set(), set(), set(), set(), set()
+        self.files, self.folders, self.modules, self.sources, self.local, self.above = (set() for _ in range(6))
         for line in (module / "inputs").read_text().splitlines():
             m = LINE.match(line)
-            if not m or m[1] not in ("told", "module", "checks", "tool", "beside", "descriptor", "java", "sdk", "root", "gradle", "sources"):
+            if not m or m[1] not in ("told", "module", "checks", "tool", "beside", "descriptor", "java", "sdk", "root", "gradle", "sources", "local", "heard"):
                 continue
             path = ast.literal_eval(m[2])
             if not path.startswith("/"):
                 continue
             path = os.path.normpath(path)
+            if m[1] == "local":
+                self.local.add(path)
+                self.above.update((path, *map(str, Path(path).parents)))
+                continue
             if m[1] == "sources" and m[3].startswith("sources "):
                 self.sources.add(path)
                 self.above.update(map(str, Path(path).parents))
@@ -103,6 +110,12 @@ class Inputs:
         p = Path(path)
         if any(str(a) in self.folders for a in p.parents):
             return True
+        # What lint asks for in the folder that it takes for that of a module.
+        for a in p.parents:
+            if str(a) in self.local:
+                below = p.relative_to(a)
+                if any(str(b) in LOCAL - {"src"} for b in (below, *below.parents)) or str(below) == "src" and not listed:
+                    return True
         # Below a folder with sources lint walks through everything and takes the sources.
         if any(str(a) in self.sources for a in (p, *p.parents)) and (p.suffix in (".java", ".kt", ".kts") or not opened or p.is_dir()):
             return True
@@ -133,10 +146,14 @@ def explained(path, there, own, root):
         return "resources of a platform, which package.xml stands for"
     if str(SDK / "platforms") == path:
         return "the folder of platforms, all of which are in the list"
-    if JAVA in p.parents or p == JAVA:
+    if JAVA in p.parents or p == JAVA or p in JAVA.parents:
         return "the JDK, which its release file stands for"
-    if re.match(re.escape(str(HOME)) + r"/(\.config$|\.config/)?(\.android(/(avd|cache|analytics\.settings|cache/api-versions-[^/]+\.bin))?)?$", path):
-        return "what lint made of the list of APIs in the SDK, and settings of the SDK's tools"
+    if re.match(re.escape(str(HOME)) + r"/(\.config$|\.config/)?(\.android(/(avd|cache|analytics\.settings|cache/(api-versions|typos)-[^/]+\.bin))?)?$", path):
+        return "what lint made of the lists in the SDK and in itself, and settings of the SDK's tools"
+    if re.search(r"/cache/(maven-versions|maven\.google|sdk_index)(/|$)", path) and (not there or p.is_dir()):
+        return "folders for what lint hears from Maven repositories, all files of which are in the list"
+    if path == str(HOME / ".accessibility.properties") and not there:
+        return "the JDK, which its release file stands for"
     if path.startswith((str(SDK) + "/", str(HOME) + "/")) or path in (str(SDK), str(HOME)):
         return None
     if path.startswith("/tmp/") and not there:
@@ -151,6 +168,8 @@ def kind(path, root, plain):
     if plain or root != p and root not in p.parents:
         return path
     parts = p.relative_to(root).parts
+    if len(parts) == 1:
+        return "PROJECT/" + parts[0]
     return "/".join(["PROJECT", *(x if x in ("src", "build", "res", "assets", "libs", ".tandoor") else "*" for x in parts[:-1]), "*" + p.suffix])
 
 

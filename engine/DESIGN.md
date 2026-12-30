@@ -558,6 +558,7 @@ A command line gets a process of its own, through the SDK's script, if the share
 - all other files of the module, because lint takes source folders from what it finds and looks into them itself
 - every Java and Kotlin file below a folder that lint takes for the root of a package. For a module without sources that is the whole module, with what other builds left there. Lint also gets the app beside each separate library of the project's top folder, for its permissions, and does the same there, so an edit to a source of the app module runs those libraries again
 - every `lint.xml` in a folder above any of these, and whether Gradle files lie there
+- the Gradle files, version catalogs and properties of the project, and what lint last heard about new versions of Gradle, with its age in days. Lint ignores the folder of a module that the descriptor gives and looks for one with the module's name. If there is none, as for `:atlas` in `features/atlas`, it takes the project's folder and warns there about an old Gradle wrapper
 - lint's own jars, its database of APIs, the SDK platforms with their revisions, the JDK and the Java options
 - the environment variables that lint reads, and today's date, because three checks compare a date with it
 - the folder of the project, because reports name it
@@ -571,7 +572,7 @@ Some results are never kept. A note then says `lint runs each time, because …`
 - A `lint.xml` that names rule jars or a baseline, variables such as `LINT_OPTS` or `ANDROID_LINT_JARS` that make lint read something else, and Java options that Tandoor does not know.
 - A run in which a check broke down or connected to an address, in which an input changed, that was stopped, or that needed a process of its own.
 
-A project descriptor makes lint skip its checks of Gradle files, which are the ones that ask Google and Maven for new versions. [One test](tests/lint_keep.py) compares each report after an edit with a clean run, [another](tests/lint_reads.py) watches lint with strace and fails if it asks for a path that is neither in the list nor explained.
+Without `--offline`, lint asks for the newest Gradle when a module gets the project's folder and the last answer is a week old or missing. That run is not kept, the next one is. On a fresh CI runner this happens every time, so use `--offline` there if these modules shall be restored. [One test](tests/lint_keep.py) compares each report after an edit with a clean run, [another](tests/lint_reads.py) watches lint with strace and fails if it asks for a path that is neither in the list nor explained.
 
 Measured on HomeSafe, 17 reports, after a build, with `TANDOOR_THREADS=2` and each Java process limited to four cores, on a shared 12-core Mac (two runs each): 287 and 274 s with a process for each, 67 and 67 s with one for all, with the same bytes in every report. Processor time fell from 834 and 782 s to 273 and 267 s. In single runs one process with one thread took 116 s, a third thread saved 4 s more and needed 1.5 GB more memory.
 

@@ -20,7 +20,7 @@ ENV = {**os.environ, "TANDOOR_THREADS": "2"}
 SDK = Path(os.environ["ANDROID_HOME"])
 TOOLS = SDK / "cmdline-tools" / os.environ.get("TANDOOR_CMDLINE_TOOLS", "latest")
 COMMAND = ["tandoor", "lint", "--offline", "--json", "--once"]
-ALL = {":app", ":core", ":leaf", ":other"}
+ALL = {":app", ":core", ":leaf", ":other", ":deep"}
 
 
 def write(path, text):
@@ -32,6 +32,10 @@ def layout(text):
     return f"""<TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="{text}" />
 """
+
+
+def wrapper(version):
+    return f"distributionUrl=https\\://services.gradle.org/distributions/gradle-{version}-bin.zip\n"
 
 
 def rule(root, message, body=""):
@@ -59,10 +63,12 @@ public class Rule extends IssueRegistry {{
 
 
 def fixture(root):
-    """The baseline of the app gives every module a report of its own. :leaf uses :core without passing it on to the app."""
+    """The baseline of the app gives every module a report of its own. :leaf uses :core without passing it on to the app.
+    Lint takes the project for the folder of :deep, as it finds none with that name, and then reads Gradle's files there."""
     write(root / "tandoor.xdl", """project {
   name "keep"
   defaultVariant "debug"
+  modules ["deep": "features/deep"]
   tools { kotlin "2.3.0", androidBuildTools "36.0.0" }
   defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
 }
@@ -74,12 +80,18 @@ def fixture(root):
   versionCode 1
   versionName "1"
   lint { checkDependencies true, xmlReport true, sarifReport true, baseline "baseline.xml" }
-  dependencies { implementation [:projects.leaf, :projects.other] }
+  dependencies { implementation [:projects.leaf, :projects.other, :projects.deep] }
 }
 """)
     write(root / "app/baseline.xml", '<issues format="6" by="lint 24.0">\n</issues>\n')
     write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
     write(root / "app/src/main/res/layout/title.xml", layout("App"))
+    write(root / "gradle.properties", "org.gradle.caching=true\n")
+    write(root / "gradle/wrapper/gradle-wrapper.properties", wrapper("9.0"))
+    write(root / "gradle/libs.versions.toml", '[versions]\nsample = "1"\n')
+    write(root / "features/deep/tandoor.xdl", 'androidLibrary {\n  namespace "keep.deep"\n}\n')
+    write(root / "features/deep/src/main/AndroidManifest.xml", "<manifest/>")
+    write(root / "features/deep/src/main/java/keep/deep/Deep.java", "package keep.deep;\npublic class Deep { }\n")
     for name, more in (("core", ""), ("leaf", "\n  dependencies { implementation [:projects.core] }"),
                        ("other", "\n  lint { checks [:projects.rules] }")):
         write(root / name / "tandoor.xdl", f'androidLibrary {{\n  namespace "keep.{name}"{more}\n}}\n')
@@ -117,6 +129,7 @@ class Project:
     def clean(self):
         """What a run that knows nothing says. It works in the same folder, because reports name it."""
         files = sorted(f for f in self.root.rglob("*") if f.is_file() and ".tandoor" not in f.parts)
+        files += sorted(f for f in (self.root.parent / "cache/maven-versions").rglob("*") if f.is_file())
         key = sha256(b"".join(str(f).encode() + b"\0" + sha256(f.read_bytes()).digest() for f in files)).digest()
         if key not in self.known:
             self.known[key] = self.clean_run()
@@ -184,7 +197,7 @@ def edits(p):
     p.check("a permission in the manifest of :leaf", ALL)
     # Lint gets the app next to each library, and then takes all sources in its folder.
     write(r / "app/src/main/java/keep/app/App.java", "package keep.app;\npublic class App { }\n")
-    p.check("a source of :app", ALL)
+    p.check("a source of :app", ALL - {":deep"})
     # :other has no sources, so lint takes those that another build left in its folder.
     write(r / "other/build/generated/keep/other/Made.java", "package keep.other;\npublic class Made { }\n")
     p.check("a source in the build folder of :other", {":other"})
@@ -218,6 +231,29 @@ def settings(p):
     p.check("a file beside the sources of :other", {":other"})
     write(r / "lint.xml", '<lint><issue id="HardcodedText" severity="error"/></lint>')
     p.check("lint.xml above all modules", ALL)
+
+
+def gradle(p):
+    # Lint compares the version in Gradle's wrapper with the newest that it heard of, which it keeps for some days.
+    cache = p.root.parent / "cache"
+    p.env["ANDROID_SDK_CACHE_DIR"] = str(cache)
+    heard = cache / "maven-versions/repo.gradle.org/maven-metadata.xml"
+
+    def newest(version):
+        write(heard, f"<metadata><versioning><versions><version>9.0</version><version>{version}</version></versions></versioning></metadata>")
+    newest("9.0")
+    p.check("first run", ALL)
+    p.check("nothing changed", set())
+    newest("9.1")
+    p.check("a newer version of Gradle", ALL)
+    os.utime(heard, (time.time() - 90000,) * 2)
+    p.check("news that are a day older", ALL)
+    write(p.root / "gradle/wrapper/gradle-wrapper.properties", wrapper("9.1"))
+    p.check("another version in the wrapper", ALL)
+    write(p.root / "gradle/libs.versions.toml", '[versions]\nsample = "2"\n')
+    p.check("the version catalog", ALL)
+    write(p.root / "features/deep/src/main/java/keep/deep/Deep.java", "package keep.deep;\npublic class Deep { int a; }\n")
+    p.check("a source of :deep", {":app", ":deep"})
 
 
 def outputs(p):
@@ -304,7 +340,7 @@ def surprises(p):
     p.check("nothing changed", set())
 
 
-GROUPS = {f.__name__: f for f in (edits, settings, outputs, interrupted, restored, checks, surprises)}
+GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, surprises)}
 
 
 def main(names):

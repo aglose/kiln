@@ -29,6 +29,13 @@ const REVIEWED: &[&str] = &["24.0"];
 /// What lint looks for beside and above the files it is given.
 const BESIDE: [&str; 6] = ["lint.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle"];
 
+/// What lint looks for in the folder that it takes for that of a module, and in the project's. Of folders, all files count.
+const LOCAL: [&str; 17] = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "local.properties", "gradle/wrapper/gradle-wrapper.properties",
+    "proguard.cfg", "proguard-project.txt", "AndroidManifest.xml", "assets", "res", "libs", "gen", "bin/classes", "target/classes", "lint.jar"];
+/// Folders in lint's cache with what it once heard from Maven repositories, such as the newest version of Gradle. The rest
+/// of that cache is made from the SDK and lint itself.
+const HEARD: [&str; 3] = ["maven-versions", "maven.google", "sdk_index"];
+
 /// One command line as this file sees it.
 pub struct Job<'a> {
     pub out: &'a Path,
@@ -81,6 +88,7 @@ impl<'e> Look<'e> {
                 Kind::Module => self.module(p, &modules),
                 Kind::Checks => checks(p).and_then(|()| self.sum(p)),
                 Kind::Sources => self.sources(p),
+                Kind::Local => self.local(p),
             })
         });
         let Ok(sums) = sums else { return jobs.iter().map(|_| Err("its inputs could not be read".into())).collect() };
@@ -134,6 +142,14 @@ impl<'e> Look<'e> {
         let gradle = std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".gradle")));
         let gradle = gradle.map(|g| fs::canonicalize(&g).unwrap_or(g)).unwrap_or_default();
         line(&mut t, "gradle", &s(&gradle), "");
+        // Java asks the system for the home folder, not the environment.
+        let homes: BTreeSet<PathBuf> = std::env::var_os("HOME").map(PathBuf::from).into_iter().chain(home_of_user()).collect();
+        let caches = std::env::var_os("ANDROID_SDK_CACHE_DIR").map(PathBuf::from).into_iter().chain(homes.iter().map(|h| h.join(".android/cache")));
+        for f in caches.flat_map(|c| HEARD.map(|n| c.join(n))).flat_map(|d| files::list_all(&d)) {
+            // After some days, and always whole ones, lint asks again.
+            let age = fs::metadata(&f).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).map(|a| a.as_secs() / 86400);
+            line(&mut t, "heard", &s(&f), &format!("{} {age:?}", self.sum(&f)?));
+        }
         let java = &self.e.java;
         line(&mut t, "java", &s(java), &s(&fs::canonicalize(java).map_err(files::err(java))?));
         let mut read: Vec<PathBuf> = ["release", "lib/modules", "lib/tzdb.dat"].iter().map(|f| java.join(f)).collect();
@@ -237,6 +253,24 @@ impl<'e> Look<'e> {
         Ok(format!("sources {}", hash(parts)))
     }
 
+    /// The folder that lint takes for that of a module. It is never listed as a whole: that is what `sources` is for.
+    fn local(&self, dir: &Path) -> Res<String> {
+        // It names more folders with classes, sources and libraries.
+        if dir.join(".classpath").exists() {
+            return Err(format!("{} may name other files", dir.join(".classpath").display()));
+        }
+        let mut parts = vec![];
+        for name in LOCAL {
+            parts.push(name.to_string());
+            parts.push(self.sum(&dir.join(name))?);
+        }
+        for f in files::list(&dir.join("gradle"), &|n| n.ends_with(".versions.toml")) {
+            parts.push(files::below(&f, dir));
+            parts.push(self.sum(&f)?);
+        }
+        Ok(format!("local {}", hash(parts)))
+    }
+
     /// Settings that lint finds by itself: it asks for them in every folder above a file.
     fn beside(&self, dir: &Path) -> Res<String> {
         let mut t = String::new();
@@ -272,6 +306,7 @@ enum Kind {
     Module,
     Checks,
     Sources,
+    Local,
 }
 impl Kind {
     fn name(self) -> &'static str {
@@ -280,6 +315,7 @@ impl Kind {
             Kind::Module => "module",
             Kind::Checks => "checks",
             Kind::Sources => "sources",
+            Kind::Local => "local",
         }
     }
 }
@@ -291,6 +327,8 @@ struct Named {
 fn named(job: &Job) -> Res<Named> {
     let text = fs::read_to_string(job.descriptor).map_err(files::err(job.descriptor))?;
     let doc = roxmltree::Document::parse(&text).map_err(|e| e.to_string())?;
+    let top = doc.root_element().children().find(|n| n.has_tag_name("root")).and_then(|n| n.attribute("dir")).ok_or("the descriptor has no root")?;
+    let top = fs::canonicalize(top).map_err(files::err(Path::new(top)))?;
     let mut paths: BTreeSet<_> = [after(job, "--baseline"), after(job, "--config")].into_iter().flatten().map(|p| (Kind::Told, p.into())).collect();
     for n in doc.root_element().descendants().filter(|n| n.is_element()) {
         // The folders of the project and of the SDK are looked at elsewhere.
@@ -302,19 +340,28 @@ fn named(job: &Job) -> Res<Named> {
         };
         if n.has_tag_name("module") {
             let children = || n.children().filter(|c| c.is_element());
-            // Without sources of its own, lint takes every one below the folder of a module, also what a build left there.
+            // Lint does not read `dir`. It looks for a folder with the name of the module, and else takes the project's.
+            let taken = top.join(n.attribute("name").unwrap_or_default().trim_start_matches(':'));
+            let taken = if taken.is_dir() { taken } else { top.clone() };
+            // Without sources of its own, lint takes every one below that folder, also what a build left there.
             if !children().any(|c| c.has_tag_name("src") && c.attribute("generated") != Some("true") && c.attribute("test") != Some("true")) || n.attribute("test") == Some("true") {
-                paths.insert((Kind::Sources, p.clone()));
+                paths.insert((Kind::Sources, taken.clone()));
             }
-            // The app next to one library: it has no files of its own here, only a manifest. Apart from sources lint asks
-            // for nothing in its folder but these and the settings above.
+            paths.insert((Kind::Local, taken));
+            paths.insert((Kind::Local, top.clone()));
+            // The app next to one library: it has no files of its own here, only a manifest.
             if children().all(|c| matches!(c.tag_name().name(), "merged-manifest" | "dep")) {
-                paths.extend(["assets", "proguard.cfg", "proguard-project.txt"].map(|f| (Kind::Told, p.join(f))));
                 continue;
             }
         }
         if n.has_tag_name("src") {
-            paths.extend(roots(&p).into_iter().map(|r| (Kind::Sources, r)));
+            // Where a module has its sources, some checks look at all files.
+            let kind = if n.attribute("generated") == Some("true") || n.attribute("test") == Some("true") { Kind::Sources } else { Kind::Told };
+            paths.extend(roots(&p).into_iter().map(|r| (kind, r)));
+        }
+        if n.has_tag_name("resource") {
+            // Lint takes a resource for a file in a folder like `values`, and looks at all that lies beside that folder.
+            paths.extend(p.ancestors().nth(2).map(|r| (Kind::Told, r.to_path_buf())));
         }
         paths.insert(match n.tag_name().name() {
             "module" => (Kind::Module, p),
@@ -357,6 +404,13 @@ fn after<'a>(job: &'a Job, name: &str) -> Option<&'a Path> {
 fn line(t: &mut String, what: &str, name: &str, value: &str) {
     // Debug form: a name with a line break cannot look like two lines.
     writeln!(t, "{what} {name:?} {value}").unwrap();
+}
+
+/// The home folder in the system's list of users.
+fn home_of_user() -> Option<PathBuf> {
+    let r = Command::new("sh").args(["-c", "eval echo ~$(id -un)"]).output().ok()?;
+    let home = String::from_utf8(r.stdout).ok()?;
+    home.starts_with('/').then(|| PathBuf::from(home.trim_end()))
 }
 
 /// A lint.xml can name rule jars and a baseline of its own, which are not in the list.
