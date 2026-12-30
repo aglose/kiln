@@ -37,6 +37,7 @@ mod release;
 #[allow(dead_code)] mod reach;
 mod sched;
 mod server;
+mod settings;
 mod shape;
 mod solve;
 mod sqldelight;
@@ -51,9 +52,10 @@ use server::Out;
 use std::{collections::BTreeSet, fs, path::{Path, PathBuf}, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
-tandoor build [MODULE | --module MODULE] [--target NAME]... [--klib | --framework] [--variant NAME] [--bundle] [--runtime-classpath] [--steps] [--json] [--once] [--offline] [--locked]
+tandoor build [MODULE | --module MODULE] [--target NAME]... [--klib | --framework] [--variant NAME] [--bundle] [--unsigned] [--runtime-classpath] [--steps] [--json] [--once] [--offline] [--locked]
       build an application or library; without a module, builds the application or all libraries when there is no app.
-      --steps shows every step that ran, and why. --once keeps no process alive afterwards (also when CI is set).
+      --unsigned leaves the signature out and needs no key, whatever the build file says about signing. The file ends in -unsigned.
+      --steps shows every step that ran, and why, and the threads and heap in use. --once keeps no process alive afterwards (also when CI is set).
       --runtime-classpath requires a single JVM application, --locked and --json, and in an imported project a current comparison. It lists the application JAR and its external runtime JARs in order.
       When the dependencies changed, Tandoor finds the libraries and writes tandoor.lock; with --locked, for CI, it refuses instead.
       Repeat --target to build multiple platforms of a KMP library. --klib skips Apple framework linking.
@@ -276,7 +278,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
             if tandoor_only.contains(name) { return Err(format!("duplicate --tandoor-only {name}")); }
             tandoor_only.push(name.clone());
         }
-        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "vital" | "accept-gaps" | "android-only" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
+        Some(o @ ("variant" | "model" | "expect" | "device" | "module" | "group" | "artifact" | "version" | "repo" | "output" | "max-bytes" | "max-mb")) => { opt.insert(o, i.next().ok_or_else(|| format!("--{o} needs a value"))?.clone()); } Some(o @ ("framework" | "klib" | "steps" | "once" | "offline" | "locked" | "json" | "bundle" | "check" | "dry-run" | "assemble-only" | "orchestrator" | "gradle" | "unsigned" | "vital" | "accept-gaps" | "android-only" | "fix")) => { opt.insert(o, String::new()); } Some(_) => return Err(format!("unknown option {x}\n{HELP}")), None => plain.push(x.as_str()) } }
     if opt.contains_key("capture-axiom") || opt.contains_key("axiom-home") {
         let (Some(dest), Some(home)) = (opt.remove("capture-axiom"), opt.remove("axiom-home")) else {
             return Err("pass --capture-axiom NEW_DIR and --axiom-home DIR together".into());
@@ -306,6 +308,8 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
     if opt.contains_key("accept-gaps") && plain != ["import"] { return Err("--accept-gaps is for tandoor import".into()); }
     if opt.contains_key("vital") && plain.first() != Some(&"lint") { return Err("--vital is for tandoor lint".into()); }
     if opt.contains_key("fix") && plain.first() != Some(&"check-style") { return Err("--fix is for tandoor check-style".into()); }
+    let unsigned = opt.contains_key("unsigned");
+    if unsigned && (plain.first() != Some(&"build") || !targets.is_empty()) { return Err("--unsigned is for tandoor build with an Android application".into()); }
     let publishing = plain.first() == Some(&"publish");
     for o in ["group", "artifact", "version", "repo"] {
         if opt.contains_key(o) && !publishing { return Err(format!("--{o} is for tandoor publish")); }
@@ -345,7 +349,7 @@ fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> 
         || !opt.contains_key("locked") || !opt.contains_key("json") || !targets.is_empty() || opt.contains_key("bundle") || opt.contains_key("variant")) {
         return Err("use tandoor build MODULE --runtime-classpath --locked --json for one JVM application".into());
     }
-    let how = How { runtime_classpath, target: targets.first().cloned(), klib, framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
+    let how = How { runtime_classpath, target: targets.first().cloned(), klib, framework: opt.contains_key("framework"), run, instrument: BTreeSet::new(), device: opt.get("device").cloned(), variant: opt.get("variant").cloned(), steps: opt.contains_key("steps"), json: opt.contains_key("json"), bundle: opt.contains_key("bundle"), unsigned, offline: opt.contains_key("offline"), locked: opt.contains_key("locked") };
     let pick_module = |pos: &[&str]| -> Result<Option<String>, String> {
         match (pos.first(), opt.get("module")) {
             (Some(_), Some(_)) => Err("pass a module either positionally or with --module, not both".into()),
@@ -478,7 +482,8 @@ fn alone(root: &Path, out: &Out) -> Result<fs::File, String> {
 }
 /// How a command was asked for.
 #[derive(Default, Clone)] struct How { runtime_classpath: bool, target: Option<String>, klib: bool, framework: bool, run: bool, instrument: BTreeSet<(String, String)>, device: Option<String>, variant: Option<String>, steps: bool, json: bool, offline: bool, locked: bool, /// A bundle for an app store instead of an APK.
-    bundle: bool }
+    bundle: bool, /// Without a signature, even where the build file names a key.
+    unsigned: bool }
 fn write_lock(root: &Path, p: &mut tandoor_xdl::project::Project, old: &Lock, apps: BTreeSet<(String, String)>, how: &How, out: &Out) -> Result<Lock, String> {
     // Licensee and AboutLibraries also resolve POM-only components and apply project policy.
     // Only a fresh import can refresh that part of the lock.
@@ -690,12 +695,13 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
             }
             if !found.is_feature() && !found.is_asset_pack() && matches!(found.kind, tandoor_xdl::project::ModuleKind::AndroidLibrary | tandoor_xdl::project::ModuleKind::JvmLibrary) {
                 if how.bundle { return Err(format!("{} is not an application and cannot build an app bundle", found.path)); }
+                if how.unsigned { return Err(format!("{} is a library, which has no signature. Remove --unsigned", found.path)); }
                 let path = found.path.clone();
                 let v = pick_variant(&p, found, how)?;
                 return build_libraries(root, p, path.clone(), v.clone(), vec![(path, v.name)], vec![], how, held, out, t);
             }
         } else if solve::apps(&p).is_empty() {
-            if how.bundle { return Err("this project has no application".into()); }
+            if how.bundle || how.unsigned { return Err("this project has no application".into()); }
             let (anchor, v, targets) = library_targets(&p, how)?;
             return build_libraries(root, p, anchor, v, targets, vec![], how, held, out, t);
         }
@@ -705,7 +711,7 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
         return Err(format!("{app} is not an application; tandoor run needs an androidApplication"));
     }
     let l = locked(root, &mut p, &app, &v.name, how, out)?;
-    let notes = moving::warnings(&p, &l, &v.name)?; let e = engine(p, l, v, &app, held)?; e.notes.lock().unwrap().extend(notes);
+    let notes = moving::warnings(&p, &l, &v.name)?; let e = engine(p, l, v, &app, held)?; e.leave_unsigned = how.unsigned; e.notes.lock().unwrap().extend(notes);
     let min = e.min_sdk(e.module(&app)?);
     let unsigned = e.unsigned(e.module(&app)?);
     if unsigned && how.run { return Err("tandoor run needs a signed APK. Select a signed variant".into()); }
@@ -732,6 +738,7 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
             Ok(b) => serde_json::json!({ "ok": true, "signed": !unsigned, "seconds": secs, (if how.bundle { "bundle" } else { "apk" }): b.file, "planned": b.planned, "steps": b.ran.iter().map(|w| serde_json::json!({ "step": w.step, "why": w.why, "start": w.start, "seconds": w.took })).collect::<Vec<_>>(), "warnings": list(&notes) }),
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
+        v["settings"] = e.settings().json();
         if steps && r.is_ok() { v["libraryDexKeys"] = serde_json::json!(e.library_dex_keys()); }
         if let Some(path) = symbols { v["nativeSymbols"] = path.to_string_lossy().into_owned().into(); }
         if let Some(id) = launched { v["started"] = id.into(); }
@@ -740,7 +747,7 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
     for n in &notes { out('o', &format!("warning: {n}")); }
     let b = r.map_err(|f| f.iter().map(|(s, e)| format!("{s} failed:\n{}", Problem::all(root, e).iter().map(Problem::to_string).collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n"))?;
     if let Some(path) = symbols { out('o', &format!("native debug symbols in {}", path.display())); }
-    if steps { for w in &b.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); } }
+    if steps { for w in &b.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); } out('o', &e.settings().to_string()); }
     out('o', &format!("{} steps ran of {}, {secs:.2} s\n{}", b.ran.len(), b.planned, b.file.display()));
     if let Some(id) = launched { out('o', &format!("started {id}")); } Ok(())
 }
@@ -812,7 +819,7 @@ fn build_libraries(root: &Path, mut p: tandoor_xdl::project::Project, anchor: St
     let secs = t.elapsed().as_secs_f32();
     if json {
         let list = |l: &[Problem]| l.iter().map(Problem::json).collect::<Vec<_>>();
-        let v = match &r {
+        let mut v = match &r {
             Ok(b) => {
                 let mut obj = serde_json::json!({
                     "ok": true,
@@ -837,12 +844,13 @@ fn build_libraries(root: &Path, mut p: tandoor_xdl::project::Project, anchor: St
             }
             Err(f) => serde_json::json!({ "ok": false, "seconds": secs, "failed": f.iter().map(|(s, e)| serde_json::json!({ "step": s, "errors": list(&Problem::all(root, e)) })).collect::<Vec<_>>(), "warnings": list(&notes) }),
         };
+        v["settings"] = e.settings().json();
         out('o', &format!("{v:#}"));
         return if r.is_ok() { Ok(()) } else { Err(String::new()) };
     }
     for n in &notes { out('o', &format!("warning: {n}")); }
     let b = r.map_err(|f| f.iter().map(|(s, e)| format!("{s} failed:\n{}", Problem::all(root, e).iter().map(Problem::to_string).collect::<Vec<_>>().join("\n"))).collect::<Vec<_>>().join("\n\n"))?;
-    if steps { for w in &b.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); } }
+    if steps { for w in &b.ran { out('o', &format!("{:7.2} {:7.2}  {:44} {}", w.start, w.took, w.step, w.why)); } out('o', &e.settings().to_string()); }
     let paths: Vec<String> = b.artifacts.iter().map(|(_, _, f)| f.display().to_string()).collect();
     out('o', &format!("{} steps ran of {}, {secs:.2} s\n{}", b.ran.len(), b.planned, paths.join("\n")));
     Ok(())
