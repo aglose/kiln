@@ -1,5 +1,54 @@
 # Download the Tandoor engine
 
+## Pinned Linux CI builds
+
+For public Ubuntu 24.04 x64 jobs, check out `aglose/tandoor` at a reviewed full commit in
+`tools/tandoor`. Set `TANDOOR_COMMIT` to that same 40-character lowercase SHA in the
+consumer workflow. Use a fresh checkout with credentials persistence disabled. This
+example needs Python 3, a recent GitHub CLI with [attestation verification](https://cli.github.com/manual/gh_attestation_verify),
+and Cargo for the source fallback.
+
+```yaml
+- name: Install the pinned engine
+  working-directory: tools/tandoor
+  shell: bash
+  env:
+    GH_TOKEN: ${{ github.token }}
+  run: |
+    set -euo pipefail
+    if python3 -I engine/install_prebuilt.py "$TANDOOR_COMMIT"; then
+      echo "Verified prebuilt engine"
+    else
+      status=$?
+      if [[ $status != 3 ]]; then exit "$status"; fi
+      unset GH_TOKEN
+      cargo build --locked --release --manifest-path engine/Cargo.toml --target-dir engine/target -p tandoor
+    fi
+    echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+```
+
+Only a 404 looking up the public release returns 3. Missing assets on a published
+release, rate limits, network errors, wrong checkout, checksum mismatch or failed
+attestation stop the job. Use a read-only token for `gh` with access to public
+attestations. Release discovery uses the anonymous GitHub API quota. For a known
+published build, add `--sha256 FULL_BINARY_SHA256` from the reviewed build log and
+omit the fallback if the prebuilt is mandatory. The installer checks the exact
+checksum line and requires GitHub build provenance for the binary from this
+repository's Linux workflow on a GitHub-hosted runner at the pinned main commit.
+It replaces `engine/target/release/tandoor` only after verification. Keep signing
+jobs building from trusted source. On other platforms, use the source command directly.
+
+### Producing a build
+
+Run [Linux engine prebuilt](../.github/workflows/engine-prebuilt.yml) on `main`.
+By default it only builds, smoke-tests and stores a run artifact. Select **publish**
+to attest the binary and create a public prerelease named `engine-<full commit>`
+with `tandoor-linux-x64` and `tandoor-linux-x64.sha256`. This requires GitHub
+artifact attestations and permission to create tags and releases. It uses the
+dispatch commit, creates no latest release and does not update existing releases.
+Choose the commit while it is the tip of main. Older or unpublished pins can still
+build from source. This flow is separate from the versioned archives below.
+
 ## Release downloads
 
 Choose a version on [Releases](https://github.com/aglose/tandoor/releases) that offers engine binaries. Download the `.tar.gz` archive for Linux x64 or macOS arm64 along with either its matching `.tar.gz.sha256` file or the multi-platform `SHA256SUMS.txt` bundle (plus `SHA256SUMS.txt.asc` or `SHA256SUMS.txt.sig` when signed) into an empty directory. Substitute the version and platform you chose below.
