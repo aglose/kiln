@@ -869,10 +869,10 @@ def report(folder):
 
 
 def own_caches(rows, started, run, on_main):
-    """What this run saved. The default branch shares its entries with every other workflow, so there only sure names count."""
+    """What this run saved. On the default branch other workflows save entries of setup-gradle under the same names, so there those stay."""
     found = []
     for id, key, created, size in rows:
-        sure = key.startswith("clean-race-") and key.endswith("-" + run) or "|seed[" in key
+        sure = key.startswith("clean-race-") and key.endswith("-" + run)
         if created >= started and (sure or not on_main and key.startswith("gradle-")):
             print(key, int(size) // 10**6, "MB", file=sys.stderr)
             found.append(id)
