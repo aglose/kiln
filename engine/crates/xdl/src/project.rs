@@ -386,6 +386,8 @@ pub struct Testing {
     pub exclude_categories: Vec<String>,
     pub junit_platform: bool,
     pub fork_every: usize,
+    /// Processes that may run test classes of this module side by side.
+    pub parallel_forks: usize,
     pub target_sdk: Option<i64>,
     pub include_android_resources: bool,
     pub return_default_values: bool,
@@ -2439,6 +2441,7 @@ impl<'e, 'a> Build<'e, 'a> {
         if let Some(name) = target.as_ref().filter(|t| matches!(t.0.target, "jvm" | "android")).and_then(|t| self.text(t.1, "moduleName")) {
             kotlin.module_name = Some(name);
         }
+        let target_tests = target.as_ref().filter(|t| t.0.target == "jvm").and_then(|t| self.rec(t.1, "tests"));
         kotlin.kmp = target.map(|t| t.0);
         let publishing = self.rec(r, "publishing").map(|p| {
             let check_coord = |b: &mut Self, name: &str| -> Option<String> {
@@ -2487,6 +2490,10 @@ impl<'e, 'a> Build<'e, 'a> {
             None => Lint::default(),
         };
         let mut testing = self.testing(r);
+        if let Some(u) = target_tests {
+            testing.jvm_environments.clear();
+            self.unit_tests(u, &mut testing);
+        }
         if let Some(runner) = device_runner { testing.runner = Some(runner); }
         if kind == ModuleKind::JvmLibrary && testing.fixtures.as_ref().is_some_and(|f| f.android_resources) {
             if let Some(i) = self.rec(r, "testing").and_then(|t| self.rec(t, "fixtures")).and_then(|f| self.get(f, "androidResources")) {
@@ -2597,42 +2604,50 @@ impl<'e, 'a> Build<'e, 'a> {
         steps
     }
 
+    fn unit_tests(&mut self, u: See<'e, 'a>, t: &mut Testing) {
+        t.kotlin_test_without_framework = self.flag(u, "kotlinTestWithoutFramework");
+        t.separate_kapt = self.flag(u, "separateKapt");
+        t.separate_ksp = self.flag(u, "separateKsp");
+        for (key, item) in self.map(u, "jvmEnvironments") {
+            let Some(value) = text_of(item) else { continue };
+            if key.split(':').count() != 2 || key.split(':').any(str::is_empty)
+                || !matches!(value.as_str(), "android" | "standard-jvm") {
+                self.error(item.at, "invalid JVM environment constraint", "use group:name and android or standard-jvm");
+            } else { t.jvm_environments.push((key, value)); }
+        }
+        t.include_classes = self.texts(u, "includeClasses");
+        t.exclude_classes = self.texts(u, "excludeClasses");
+        t.include_tests = self.texts(u, "includeTests");
+        t.exclude_tests = self.texts(u, "excludeTests");
+        t.include_tags = self.texts(u, "includeTags");
+        t.exclude_tags = self.texts(u, "excludeTags");
+        t.include_categories = self.texts(u, "includeCategories");
+        t.exclude_categories = self.texts(u, "excludeCategories");
+        t.include_android_resources = self.flag(u, "includeAndroidResources");
+        t.junit_platform = self.flag(u, "junitPlatform");
+        if let Some(n) = self.int(u, "forkEvery") {
+            match usize::try_from(n) {
+                Ok(n) => t.fork_every = n,
+                Err(_) => self.error(self.get(u, "forkEvery").unwrap().at, "forkEvery must be non-negative", "use zero for one JVM per module"),
+            }
+        }
+        if let Some(n) = self.int(u, "parallelForks") {
+            match usize::try_from(n) {
+                Ok(n) if n <= 64 => t.parallel_forks = n,
+                _ => self.error(self.get(u, "parallelForks").unwrap().at, "parallelForks must be between 0 and 64", "use the number of cores that the tests may keep busy"),
+            }
+        }
+        t.return_default_values = self.flag(u, "returnDefaultValues");
+        t.heap = self.text(u, "heap");
+        t.jvm_arguments = self.texts(u, "jvmArguments");
+        t.system_properties = self.map(u, "systemProperties").filter_map(|(k, v)| Some((k, text_of(v)?))).collect();
+    }
+
     fn testing(&mut self, r: See<'e, 'a>) -> Testing {
         let mut t = Testing::default();
         let Some(r) = self.rec(r, "testing") else { return t };
         t.target_sdk = self.int(r, "targetSdk");
-        if let Some(u) = self.rec(r, "unit") {
-            t.kotlin_test_without_framework = self.flag(u, "kotlinTestWithoutFramework");
-            t.separate_kapt = self.flag(u, "separateKapt");
-            t.separate_ksp = self.flag(u, "separateKsp");
-            for (key, item) in self.map(u, "jvmEnvironments") {
-                let Some(value) = text_of(item) else { continue };
-                if key.split(':').count() != 2 || key.split(':').any(str::is_empty)
-                    || !matches!(value.as_str(), "android" | "standard-jvm") {
-                    self.error(item.at, "invalid JVM environment constraint", "use group:name and android or standard-jvm");
-                } else { t.jvm_environments.push((key, value)); }
-            }
-            t.include_classes = self.texts(u, "includeClasses");
-            t.exclude_classes = self.texts(u, "excludeClasses");
-            t.include_tests = self.texts(u, "includeTests");
-            t.exclude_tests = self.texts(u, "excludeTests");
-            t.include_tags = self.texts(u, "includeTags");
-            t.exclude_tags = self.texts(u, "excludeTags");
-            t.include_categories = self.texts(u, "includeCategories");
-            t.exclude_categories = self.texts(u, "excludeCategories");
-            t.include_android_resources = self.flag(u, "includeAndroidResources");
-            t.junit_platform = self.flag(u, "junitPlatform");
-            if let Some(n) = self.int(u, "forkEvery") {
-                match usize::try_from(n) {
-                    Ok(n) => t.fork_every = n,
-                    Err(_) => self.error(self.get(u, "forkEvery").unwrap().at, "forkEvery must be non-negative", "use zero for one JVM per module"),
-                }
-            }
-            t.return_default_values = self.flag(u, "returnDefaultValues");
-            t.heap = self.text(u, "heap");
-            t.jvm_arguments = self.texts(u, "jvmArguments");
-            t.system_properties = self.map(u, "systemProperties").filter_map(|(k, v)| Some((k, text_of(v)?))).collect();
-        }
+        if let Some(u) = self.rec(r, "unit") { self.unit_tests(u, &mut t); }
         if let Some(f) = self.rec(r, "fixtures") {
             t.fixtures = Some(Fixtures {
                 enabled: self.flag(f, "enabled"),

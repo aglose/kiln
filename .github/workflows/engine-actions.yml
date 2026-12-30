@@ -1,0 +1,210 @@
+# The actions for the CI of other projects (engine/CI.md, "Faster CI, one job at a time"), on two apps: KotlinConf, a public app of
+# five modules, and engine/example. Pull requests try everything and save nothing. main saves the outputs of the example, as a project
+# would. The times are in the summary of each run.
+name: Engine, CI actions
+on:
+  pull_request:
+    paths: &parts ['.github/workflows/engine-actions.yml', 'actions/engine/**', 'actions/compiled-outputs/**', '.github/workflows/release-app.yml', 'engine/release_app.py', 'engine/tests/ci_actions.pin', 'engine/install_prebuilt.py', 'engine/tests/test_ci_actions.py', 'engine/tests/kotlinconf_repository.sh']
+  push:
+    branches: [main]
+    paths: *parts
+  schedule:
+    - cron: '29 3 * * 0'
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency:
+  group: engine-actions-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  TANDOOR_THREADS: '4'
+  TANDOOR_HEAP: 6g
+  TANDOOR_CMDLINE_TOOLS: '24.0'
+  PACKAGES: "platforms;android-36\nplatforms;android-37.2\nbuild-tools;36.0.0\ncmdline-tools;24.0"
+
+jobs:
+  rules:
+    name: Who may save, restore and delete
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - run: |
+          python3 -B -m unittest engine/tests/test_install_prebuilt.py
+          python3 -B -m unittest engine/tests/test_ci_actions.py
+
+  outputs:
+    name: Clean and from outputs, ${{ matrix.family }}
+    needs: rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { family: example, module: ':app', variant: release, edit: greeting/src/main/kotlin/tandoor/example/greeting/Greeting.kt, also: 'prepare-axiom --variant debug --locked --output host-tests.tsv' }
+          - { family: kotlinconfDebug, module: ':app:androidApp', variant: debug, edit: core/src/commonMain/kotlin/org/jetbrains/kotlinconf/EventTimeZone.kt }
+          - { family: kotlinconfRelease, module: ':app:androidApp', variant: release, edit: core/src/commonMain/kotlin/org/jetbrains/kotlinconf/EventTimeZone.kt }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: ./actions/engine
+        with: { pin-file: engine/tests/ci_actions.pin, sdk-packages: "${{ env.PACKAGES }}" }
+      - id: app
+        env: { FAMILY: "${{ matrix.family }}" }
+        run: |
+          case "$FAMILY" in
+            example) echo "project=engine/example" >> "$GITHUB_OUTPUT" ;;
+            *) engine/tests/kotlinconf_repository.sh "$RUNNER_TEMP/kotlinconf"
+               echo "project=$RUNNER_TEMP/kotlinconf" >> "$GITHUB_OUTPUT" ;;
+          esac
+      - id: outputs
+        uses: ./actions/compiled-outputs
+        with: { mode: save, family: "${{ matrix.family }}", project: "${{ steps.app.outputs.project }}", module: "${{ matrix.module }}", variant: "${{ matrix.variant }}", also: "${{ matrix.also }}", edit: "${{ matrix.edit }}" }
+      - name: Only the default branch may have saved, and only its own commit
+        env:
+          SAVING: ${{ steps.outputs.outputs.saving }}
+          EXPECTED: ${{ matrix.family == 'example' && github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch }}
+        run: test "$SAVING" = "$EXPECTED"
+      # A pull request has nothing to bring back then. So this test puts the entry into the pull request's own part of the cache, which
+      # no other branch sees, with the step that the action refused to run.
+      - if: github.event_name == 'pull_request'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with: { path: "${{ steps.outputs.outputs.path }}", key: "${{ steps.outputs.outputs.key }}" }
+
+  check:
+    name: A check on another machine, ${{ matrix.variant }}
+    needs: outputs
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { family: kotlinconfDebug, variant: debug }
+          - { family: kotlinconfRelease, variant: release }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: ./actions/engine
+        with: { pin-file: engine/tests/ci_actions.pin, sdk-packages: "${{ env.PACKAGES }}" }
+      - run: |
+          engine/tests/kotlinconf_repository.sh "$RUNNER_TEMP/kotlinconf"
+          git clone --quiet "$RUNNER_TEMP/kotlinconf" "$RUNNER_TEMP/clean"
+          echo "TANDOOR_STORE=$RUNNER_TEMP/store" >> "$GITHUB_ENV"
+          echo "STARTED=$(date +%s%3N)" >> "$GITHUB_ENV"
+      - id: outputs
+        uses: ./actions/compiled-outputs
+        with: { mode: restore, family: "${{ matrix.family }}" }
+      - name: Build from the outputs, then again from nothing
+        env: { RESTORED: "${{ steps.outputs.outputs.restored }}", VARIANT: "${{ matrix.variant }}" }
+        run: |
+          fetched=$(date +%s%3N)
+          test "$RESTORED" = true
+          build() { (cd "$1" && TANDOOR_STORE=$2 tandoor build :app:androidApp --variant "$VARIANT" --locked --once --json > report.json); }
+          build "$RUNNER_TEMP/kotlinconf" "$TANDOOR_STORE"; first=$(date +%s%3N)
+          build "$RUNNER_TEMP/clean" "$RUNNER_TEMP/empty"; second=$(date +%s%3N)
+          python3 - "$VARIANT" $((fetched - STARTED)) $((first - fetched)) $((second - first)) <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import hashlib, json, os, pathlib, sys
+          variant, fetch, restored, clean = sys.argv[1], *(int(x) / 1000 for x in sys.argv[2:])
+          folders = [pathlib.Path(os.environ["RUNNER_TEMP"]) / n for n in ("kotlinconf", "clean")]
+          reports = [json.loads((f / "report.json").read_text()) for f in folders]
+          found, none = (sum(s["why"] == "restored from the action cache" for s in r["steps"]) for r in reports)
+          apks = [hashlib.sha256((f / r["apk"]).read_bytes()).hexdigest() for f, r in zip(folders, reports)]
+          print(f"### KotlinConf {variant}, a check on a machine of its own\n\n| | Seconds | Steps restored |\n|---|---:|---:|")
+          print(f"| Fetch the outputs | {fetch:.0f} | |")
+          print(f"| Build from them | {restored:.0f} | {found} of {len(reports[0]['steps'])} |")
+          print(f"| Build from nothing | {clean:.0f} | {none} of {len(reports[1]['steps'])} |")
+          print(f"\nBoth APKs: {apks[0]}" if apks[0] == apks[1] else f"\nThe APKs differ: {apks}")
+          sys.exit(apks[0] != apks[1] or not found or none)
+          PY
+
+  # The release workflow as a project calls it, with a key that is made on the spot.
+  bundle:
+    name: Release
+    needs: rules
+    uses: ./.github/workflows/release-app.yml
+    with:
+      mode: build
+      tandoor-commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      project: kotlinconf
+      module: ':app:androidApp'
+      pin-file: engine/tests/ci_actions.pin
+      sdk-packages: "platforms;android-36\nplatforms;android-37.2\nbuild-tools;36.0.0\ncmdline-tools;24.0"
+      prepare: |
+        engine/tests/kotlinconf_repository.sh kotlinconf
+        printf '%s\n' TANDOOR_THREADS=4 TANDOOR_HEAP=6g TANDOOR_CMDLINE_TOOLS=24.0 >> "$GITHUB_ENV"
+
+  # The same with an app whose build file takes its key from variables, which this job does not have.
+  keyed-bundle:
+    name: Release with a key in the build file
+    needs: rules
+    uses: ./.github/workflows/release-app.yml
+    with:
+      mode: build
+      tandoor-commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      project: engine/example
+      module: ':app'
+      pin-file: engine/tests/ci_actions.pin
+      sdk-packages: "platforms;android-36\nbuild-tools;36.0.0"
+      prepare: |
+        sed -i 's|^  buildTypes \[|  signing [upload: { storeFile { env "UPLOAD_STORE" }, storePassword { env "UPLOAD_STORE_PASSWORD" }, keyAlias { env "UPLOAD_ALIAS" }, keyPassword { env "UPLOAD_KEY_PASSWORD" } }]\n&|; s|signing :debug.*|signing :upload|' engine/example/app/tandoor.xdl
+        grep -q 'signing :upload' engine/example/app/tandoor.xdl
+
+  key:
+    name: Make a key for this test
+    needs: rules
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs: { store: "${{ steps.key.outputs.store }}", certificate: "${{ steps.key.outputs.certificate }}" }
+    steps:
+      - id: key
+        run: |
+          key=(-keystore upload.p12 -storepass only-for-this-test -alias upload)
+          keytool -genkeypair "${key[@]}" -storetype PKCS12 -keyalg RSA -keysize 2048 -dname CN=Test
+          echo "store=$(base64 -w0 upload.p12)" >> "$GITHUB_OUTPUT"
+          echo "certificate=$(keytool -exportcert "${key[@]}" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+  sign:
+    name: Release
+    needs: [bundle, key, outputs]
+    uses: ./.github/workflows/release-app.yml
+    with:
+      mode: sign
+      tandoor-commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      artifact-id: ${{ needs.bundle.outputs.artifact-id }}
+      sha256: ${{ needs.bundle.outputs.sha256 }}
+      mapping-sha256: ${{ needs.bundle.outputs.mapping-sha256 }}
+      certificate-sha256: ${{ needs.key.outputs.certificate }}
+    secrets:
+      UPLOAD_KEYSTORE_BASE64: ${{ needs.key.outputs.store }}
+      UPLOAD_KEYSTORE_PASSWORD: only-for-this-test
+      UPLOAD_KEY_ALIAS: upload
+      UPLOAD_KEY_PASSWORD: only-for-this-test
+
+  tidy:
+    name: Delete old or doubtful outputs
+    needs: [outputs, check]
+    if: always() && needs.outputs.result != 'skipped' && (github.event.pull_request.head.repo.full_name == github.repository || github.ref_name == github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: { actions: write, contents: read }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, sparse-checkout: actions }
+      - uses: ./actions/compiled-outputs
+        with: { mode: delete, keep: "${{ needs.outputs.result == 'success' && '2' || '0' }}" }
+      # For a pull request the action has just refused. What the test put into its own part of the cache goes the same way that every
+      # entry of the default branch goes after a mismatch.
+      - if: github.event_name == 'pull_request'
+        env: { GH_TOKEN: "${{ github.token }}", KEEP: '0', EVENT: schedule, REF: "${{ github.ref }}" }
+        run: |
+          python3 -I -B actions/compiled-outputs/compiled_outputs.py delete
+          left=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f "ref=$REF" -f key=tandoor-outputs-v --jq .total_count)
+          test "$left" = 0
