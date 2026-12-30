@@ -81,7 +81,6 @@ impl Engine {
             return Ok(None);
         };
         let classes = at.join("kotlin");
-        let worker = self.worker()?;
         let temp = at.join(format!(".edit-{}", unique()));
         fs::create_dir(&temp).map_err(err(&temp))?;
         let mut single = q.clone();
@@ -102,7 +101,7 @@ impl Engine {
             .with("lib", s(&classes))
             .with("edit-session", &session)
             .with("arg", format!("-Xfriend-paths={}", classes.display()));
-        let trial = worker.call(single);
+        let trial = self.request(single).inspect_err(|_| { let _ = remove(&temp); })?;
         let replacement = if trial.is_ok_and(|a| a.notes.is_empty()) {
             checked_class(&temp, &classes, &before, &after)
         } else {

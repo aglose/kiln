@@ -1124,7 +1124,7 @@ impl Engine {
             }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
             let e = self.call(q);
-            if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
+            if e.is_err() && self.worker_alive() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
             if !a.notes.is_empty() { source = None; }
             cache_notes = Some(a.notes);
