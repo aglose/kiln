@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, lint, lint-reads, lint-tune, restore, tune, r8, all]
+        options: [debug, optimized, lint, lint-reads, lint-tune, lint-reuse, restore, tune, r8, all]
         default: debug
       plans:
         description: Plans of lint-tune, as a JSON list
@@ -40,7 +40,7 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'lint-tune') || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'lint-tune' && inputs.suite != 'lint-reuse') || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -221,6 +221,88 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: lint-tune-${{ matrix.plan }}
+          path: metrics.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # Whether lint results that one runner saved are found again on another. Reports quote HomeSafe's sources, so only the
+  # runner that waits for them can read what crosses: it makes the key, and the key never leaves it.
+  lint-reuse:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'lint-reuse'
+    strategy:
+      matrix:
+        mode: [save, restore]
+    name: Reuse lint results (${{ matrix.mode }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions: { actions: read, contents: read }
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TANDOOR_CMDLINE_TOOLS: '24.0'
+      TANDOOR_THREADS: '4'
+      TANDOOR_HEAP: 6g
+      TANDOOR_STORE: ${{ github.workspace }}/store
+    steps:
+      - name: Make a key for this run
+        if: matrix.mode == 'restore'
+        run: |
+          set -euo pipefail
+          mkdir -p handover/key && umask 077
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$RUNNER_TEMP/private.pem" 2>/dev/null
+          openssl pkey -in "$RUNNER_TEMP/private.pem" -pubout -out handover/key/public.pem
+      - uses: actions/upload-artifact@v7
+        if: matrix.mode == 'restore'
+        with: { name: lint-reuse-key, path: handover/key/public.pem, if-no-files-found: error, retention-days: 1 }
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/checkout@v6
+        with:
+          repository: codeAbode87/HomeSafe
+          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
+          path: source
+          persist-credentials: false
+      - name: Prepare tools outside measurements
+        run: |
+          set -euo pipefail
+          python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.0' \
+            'build-tools;36.0.0' 'build-tools;37.0.0' 'cmdline-tools;24.0' 'ndk;28.2.13676358'
+          cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml
+          cp harness/engine/target/release/tandoor "$RUNNER_TEMP/tandoor"
+          rm -rf harness/engine/target
+          cat > "$RUNNER_TEMP/fetch" <<'SH'
+          for _ in $(seq 80); do
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "$1" -D "$2" 2>/dev/null && exit 0
+            sleep 60
+          done
+          exit 1
+          SH
+      - name: Lint and hand over the results
+        if: matrix.mode == 'save'
+        run: |
+          set -euo pipefail
+          python3 -Bu harness/engine/tests/lint_reuse.py save "$RUNNER_TEMP/tandoor" source "$RUNNER_TEMP/actions"
+          bash "$RUNNER_TEMP/fetch" lint-reuse-key "$RUNNER_TEMP/key"
+          mkdir handover
+          openssl rand -hex 32 > "$RUNNER_TEMP/secret"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/key/public.pem" -in "$RUNNER_TEMP/secret" -out handover/secret
+          tar -C "$RUNNER_TEMP" -cf - actions | zstd -T0 -q | openssl enc -aes-256-ctr -pbkdf2 -pass "file:$RUNNER_TEMP/secret" -out handover/actions
+          ls -l handover/actions
+      - uses: actions/upload-artifact@v7
+        if: matrix.mode == 'save'
+        with: { name: lint-reuse-results, path: handover, if-no-files-found: error, retention-days: 1, compression-level: 0 }
+      - name: Lint with the results of the other runner
+        if: matrix.mode == 'restore'
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/fetch" lint-reuse-results "$RUNNER_TEMP/handover"
+          openssl pkeyutl -decrypt -inkey "$RUNNER_TEMP/private.pem" -in "$RUNNER_TEMP/handover/secret" -out "$RUNNER_TEMP/secret"
+          openssl enc -d -aes-256-ctr -pbkdf2 -pass "file:$RUNNER_TEMP/secret" -in "$RUNNER_TEMP/handover/actions" | zstd -dq | tar -C "$RUNNER_TEMP" -xf -
+          python3 -Bu harness/engine/tests/lint_reuse.py restore "$RUNNER_TEMP/tandoor" source "$RUNNER_TEMP/actions"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: lint-reuse-${{ matrix.mode }}
           path: metrics.json
           if-no-files-found: error
           retention-days: 30
