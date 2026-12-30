@@ -717,13 +717,8 @@ fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, target
     let unsigned = e.unsigned(e.module(&app)?);
     if unsigned && how.run { return Err("tandoor run needs a signed APK. Select a signed variant".into()); }
     if !unsigned && !how.bundle && min < 21 { return Err(format!("minSdk {min}: Tandoor supports signed APKs from minSdk 21")); }
-    let pre = t.elapsed().as_secs_f64();
     let (n, b) = e.fetch(&[e.module(&app)?], how.offline)?; if n > 0 && !json { out('o', &format!("got {n} files, {:.1} MB, in {:.2} s", b as f32 / 1e6, t.elapsed().as_secs_f32())); }
-    let post = t.elapsed().as_secs_f64();
     lint::before_release(e, e.module(&app)?, how.offline)?;
-    if let Some(file) = std::env::var_os("TANDOOR_PROFILE_GRAPH") {
-        std::fs::write(std::path::PathBuf::from(file).with_extension("fetch"),serde_json::to_vec(&(pre,post-pre,n,b,t.elapsed().as_secs_f64()-post)).unwrap()).unwrap();
-    }
     let r = e.build(&app, how.bundle);
     let mut launched = None;
     if how.run {

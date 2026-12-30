@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [profile-clean, debug, optimized, optimized-edits, lint, lint-reads, restore, tune, r8, device, all]
+        options: [clean-optimized, debug, optimized, optimized-edits, lint, lint-reads, restore, tune, r8, device, all]
         default: debug
 permissions: { contents: read }
 
@@ -36,11 +36,11 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'device') || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'device' && inputs.suite != 'clean-optimized') || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.suite == 'profile-clean' && '["cold-apk","cold-bundle"]' || inputs.suite == 'optimized-edits' && '["edits-0","edits-1"]' || inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
+        suite: ${{ fromJSON(inputs.suite == 'optimized-edits' && '["edits-0","edits-1"]' || inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
     name: Hosted ${{ matrix.suite }} benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -62,7 +62,7 @@ jobs:
         if: matrix.suite != 'restore'
         with:
           repository: codeAbode87/HomeSafe
-          ref: ${{ inputs.suite == 'profile-clean' && '915a19c197659afcdc3ea7a8fa997384a8fb5baa' || '5c903fafb2c5d3898e03519ec8501ad559c2d217' }}
+          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
           path: source
           persist-credentials: false
       - uses: actions/checkout@v6
@@ -116,9 +116,7 @@ jobs:
         if: matrix.suite != 'lint-reads'
         run: |
           set -euo pipefail
-          if [[ "$SUITE" == cold-* ]]; then
-            python3 -Bu harness/engine/tests/homesafe_cold.py "${SUITE#cold-}"
-          elif [[ "$SUITE" == edits-* ]]; then
+          if [[ "$SUITE" == edits-* ]]; then
             python3 -Bu harness/engine/tests/homesafe_edits.py "${SUITE#edits-}"
           elif [[ "$SUITE" == restore ]]; then
             for bin in baseline candidate; do
@@ -138,12 +136,12 @@ jobs:
 
   # Which thread, heap and JIT settings suit a hosted runner. Shards rotate the order and run side by side.
   tune:
-    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'tune' || inputs.suite == 'r8' || inputs.suite == 'device')
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'tune' || inputs.suite == 'r8' || inputs.suite == 'device' || inputs.suite == 'clean-optimized')
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON(inputs.suite == 'device' && '["device"]' || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
-        shard: [0, 1, 2, 3]
+        variant: ${{ fromJSON(inputs.suite == 'clean-optimized' && '["benchmarkRelease","release"]' || inputs.suite == 'device' && '["device"]' || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
+        shard: ${{ fromJSON(inputs.suite == 'clean-optimized' && '[0,1]' || '[0,1,2,3]') }}
     name: Tune ${{ matrix.variant }} (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -162,9 +160,9 @@ jobs:
           path: source
           persist-credentials: false
       - uses: actions/checkout@v6
-        if: inputs.suite == 'r8' || inputs.suite == 'device'
+        if: inputs.suite == 'r8' || inputs.suite == 'device' || inputs.suite == 'clean-optimized'
         with:
-          ref: ${{ inputs.suite == 'device' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' }}
+          ref: ${{ inputs.suite == 'clean-optimized' && 'aa5f23c6926e4ce707104cc086ae4f7f057dece7' || inputs.suite == 'device' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' }}
           path: baseline
           persist-credentials: false
       - name: Prepare tools outside measurements
@@ -181,11 +179,14 @@ jobs:
             cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
             rm -rf "$dir/engine/target"
           done
+      - name: Compare clean optimized APKs and release bundles
+        if: inputs.suite == 'clean-optimized'
+        run: python3 -Bu harness/engine/tests/homesafe_cold.py ${{ matrix.variant }} ${{ matrix.shard }}
       - name: Measure device APK assembly
         if: matrix.variant == 'device'
         run: python3 -Bu harness/engine/tests/homesafe_device_bench.py ${{ matrix.shard }}
       - name: Build with every setting and compare the APKs
-        if: matrix.variant != 'device'
+        if: matrix.variant != 'device' && inputs.suite != 'clean-optimized'
         env: { SUITE: "${{ inputs.suite }}" }
         run: python3 -Bu harness/engine/tests/homesafe_tune.py ${{ matrix.variant }} ${{ matrix.shard }} "$SUITE"
       - uses: actions/upload-artifact@v7

@@ -1,28 +1,21 @@
-"""Hosted profile of optimized HomeSafe builds. Only numeric metrics and fixed labels leave the runner."""
-from collections import Counter
+"""Hosted clean optimized builds. Only fixed labels, hashes and metrics leave the runner."""
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
+import secrets
 import shutil
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread, Event
-from time import monotonic
+from threading import Event, Thread
 
 from homesafe import run
 from homesafe_benchmark import environment, prepare_locked, VARIANT
-from homesafe_bench import apk, add_probe, build_commands, REVISION
-from homesafe_tune import timed
-import secrets
-BUNDLE = sys.argv[1] == "bundle"
-REVISION = "915a19c197659afcdc3ea7a8fa997384a8fb5baa"
-if BUNDLE:
-    VARIANT = "release"
+from homesafe_edits import outputs
+from homesafe_tune import paired_changes, pairs, timed
 
+REVISION = "915a19c197659afcdc3ea7a8fa997384a8fb5baa"
 PACKAGE = "com.meticulouscreations.homesafe"
-ABIS = ("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
 KEY = ("ANDROID_KEYSTORE_FILE", "ANDROID_KEYSTORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD")
 
 
@@ -33,120 +26,121 @@ def services():
         for name, package in (("debug", PACKAGE + ".debug"), ("release", PACKAGE))]})
 
 
+def bundle_environment(work, env):
+    # One ephemeral RSA key per runner. Compare signed bundles within a runner.
+    password, store = secrets.token_hex(16), work / "throwaway.p12"
+    keyed = dict(env, **dict(zip(KEY, (str(store), password, "temp", password))))
+    run(work, keyed, ["keytool", "-genkeypair", "-keystore", store, "-storepass:env", KEY[1], "-alias", "temp",
+                      "-storetype", "PKCS12", "-keyalg", "RSA", "-keysize", "2048", "-dname", "CN=Release check",
+                      "-validity", "10000"], "throwaway key")
+    return keyed
 
 
-
-def analyze(graph):
-    totals, counts = Counter(), Counter()
-    paths = {}
-    labels = {"generate", "resources", "res", "kotlin", "javac", "ksp", "manifest", "link", "java files",
-              "profile rules", "shrink", "small resources", "library dex", "profile", "compose mapping", "apk",
-              "bundle", "hilt", "assets", "locale config", "binding", "layouts", "step", "index", "sql"}
-    for i, deps, name, start, took in sorted(graph, key=lambda r: r[0]):
-        kind = name if name in labels else "other"
-        counts[kind] += 1
-        totals[kind] += took
-        cost, path = max((paths[d] for d in deps), default=(0, []))
-        paths[i] = (cost+took, path+[(kind, round(took, 3))])
-    cost, path = max(paths.values())
-    shrink, = [r for r in graph if r[2] == "shrink"]
-    before, during = shrink[3:]
-    after = max(r[3]+r[4] for r in graph) - before - during
-    timeline = sorted((round(start,3), name, round(took,3), i, deps) for i,deps,name,start,took in graph if name in ("kotlin","javac","ksp","link","profile rules","shrink","bundle","apk"))
-    return dict(timeline=timeline,steps={k:[counts[k],round(totals[k],3)] for k in totals}, path=path, path_s=round(cost,3),
-                before=round(before,3), shrink=round(during,3), after=round(after,3))
+def hashes(root, output, bundle):
+    if not bundle:
+        return outputs(root, output)
+    report = json.loads(output)
+    path = root / ".tandoor/release/androidApp/androidApp-release.aab"
+    if report.get("ok") is not True or report.get("signed") is not True or root / report["bundle"] != path:
+        raise ValueError
+    return {"aab": sha256(path.read_bytes()).hexdigest(),
+            "mapping": sha256((path.parent / "mapping.txt").read_bytes()).hexdigest()}
 
 
-def sample(root, done, workers, start):
-    ticks = os.sysconf("SC_CLK_TCK")
-    while not done.wait(0.25):
-        try:
-            pid = int((root / ".tandoor" / VARIANT / "worker.pid").read_text())
-            proc = Path("/proc") / str(pid)
-            stat = (proc / "stat").read_text().rsplit(")",1)[1].split()
-            cpu = (int(stat[11])+int(stat[12]))/ticks
-            now = round(monotonic()-start, 2)
-            worker = workers.setdefault(pid, dict(first=now, threads={}))
-            worker.update(last=now, cpu=cpu)
-            for f in (proc/"task").glob("*/stat"):
-                name, fields = f.read_text().rsplit(")",1)
-                fields = fields.split()
-                name = name.partition("(")[2]
-                kind = next((n for n in ("d8","C2","C1","GC Thread","step","VM Thread") if name.startswith(n)), "other")
-                worker["threads"][f.parent.name] = (kind, int(fields[11])+int(fields[12]))
-        except (ValueError, OSError):
-            continue
+def phases(report):
+    steps = report["steps"]
+    shrink, = [step for step in steps if step["step"].partition(" ")[2] == "shrink"]
+    start, took = shrink["start"], shrink["seconds"]
+    end = max(step["start"] + step["seconds"] for step in steps)
+    if not 0 < start < start + took < end:
+        raise ValueError
+    return dict(before=round(start, 3), shrink=round(took, 3), after=round(end - start - took, 3))
 
 
-def build(root, env, command, phase):
-    work = root.parent
-    graph = work / "graph.json"
-    workers, done = {}, Event()
-    thread = Thread(target=sample, args=(root, done, workers, monotonic()), daemon=True)
-    thread.start()
-    try:
-        options = f"-Xlog:gc:file={work}/gc-%p.log"
-        output, stats, low = timed(root, dict(env,TANDOOR_PROFILE_GRAPH=str(graph),TANDOOR_JAVA_OPTIONS=options), command, phase)
-    finally:
-        done.set()
-        thread.join()
-    result = analyze(json.loads(graph.read_bytes()))
-    for pid, worker in workers.items():
-        times = Counter()
-        for kind, ticks in worker.pop("threads").values():
-            times[kind] += ticks
-        worker["cpu_by_kind"] = {k: round(t/os.sysconf("SC_CLK_TCK"),2) for k,t in times.items()}
-        log = work / f"gc-{pid}.log"
-        if log.exists():
-            pauses = re.findall(r"Pause .*? ([0-9.]+)ms",log.read_text())
-            worker.update(pauses=len(pauses),gc_s=round(sum(map(float,pauses))/1000,3))
-    result["fetch"] = json.loads(graph.with_suffix(".fetch").read_bytes())
-    path = root/json.loads(output)["bundle" if BUNDLE else "apk"]
-    result["map"]=sha256((path.parent/"mapping.txt").read_bytes()).hexdigest()
-    result.update(phase=phase, **stats, low_mib=low, workers=list(workers.values()), digest=sha256(path.read_bytes()).hexdigest())
-    print(phase, stats["seconds"], "s", result["shrink"], "s shrink", flush=True)
-    return result
-
-
-def measure(work):
+def measure(work, variant, shard):
     source = Path("source").resolve()
-    env = environment(work, {k:os.environ[k] for k in ("PATH","JAVA_HOME","ANDROID_HOME","TANDOOR_CMDLINE_TOOLS")})
+    binaries = Path(os.environ["RUNNER_TEMP"])
+    env = environment(work, {k: os.environ[k] for k in ("PATH", "JAVA_HOME", "ANDROID_HOME", "TANDOOR_CMDLINE_TOOLS")})
     env.update(TANDOOR_THREADS="4", TANDOOR_HEAP="6g")
-    if run(source, env, ["git","rev-parse","HEAD"],"revision").decode().strip() != REVISION:
+    if run(source, env, ["git", "rev-parse", "HEAD"], "revision").decode().strip() != REVISION:
         raise ValueError
     archive, root = work / "source.tar", work / "app"
-    run(source, env, ["git","archive","-o",archive,REVISION],"archive")
-    command = [Path(os.environ["RUNNER_TEMP"])/"harness","build",":androidApp","--variant",VARIANT,"--once","--locked","--json","--offline"]
-    if BUNDLE:
-        command.append("--bundle")
-        bare=env
-        password, store = secrets.token_hex(16), work / "throwaway.p12"
-        keyed = dict(bare, **dict(zip(KEY, (str(store), password, "temp", password))))
-        run(work, keyed, ["keytool", "-genkeypair", "-keystore", store, "-storepass:env", KEY[1], "-alias", "temp", "-storetype", "PKCS12",
-                          "-keyalg", "RSA", "-keysize", "2048", "-dname", "CN=Release check", "-validity", "10000"], "throwaway key")
-        env=keyed
-    def fresh():
+    run(source, env, ["git", "archive", "-o", archive, REVISION], "archive")
+    args = ["build", ":androidApp", "--variant", variant, "--once", "--locked", "--json"]
+    bundle = variant == "release"
+    if bundle:
+        args.append("--bundle")
+        env = bundle_environment(work, env)
+    rows = []
+    for index, name in enumerate(["prepare", *pairs(shard)]):
         if root.exists():
             shutil.rmtree(root)
         root.mkdir()
-        run(root,env,["tar","-xf",archive],"unpack")
-        if BUNDLE:
+        run(root, env, ["tar", "-xf", archive], "unpack")
+        if bundle:
             (root / "androidApp/google-services.json").write_text(services())
         else:
             prepare_locked(root)
-    fresh()
-    empty=build(root,env,[a for a in command if a!="--offline"],"empty")
-    fresh()
-    cold = build(root,env,command,"cold")
-    return [empty,cold]
+        lock = (root / "tandoor.lock").read_bytes()
+        print("Building", name, flush=True)
+        if index == 0:
+            output = run(root, env, [binaries / "baseline", *args], name)
+            reference = hashes(root, output, bundle)
+        else:
+            # Record only which compiler policy ran, never the command line.
+            policies, done = set(), Event()
+
+            def sample():
+                while not done.wait(0.5):
+                    try:
+                        pid = int((root / ".tandoor" / variant / "worker.pid").read_text())
+                        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+                    except (OSError, ValueError):
+                        continue
+                    if b"-XX:FreqInlineSize=40" in args:
+                        policies.add("tiered40")
+                    if b"-XX:TieredStopAtLevel=1" in args:
+                        policies.add("c1")
+                    if b"-XX:FreqInlineSize=100" in args:
+                        return
+
+            thread = Thread(target=sample, daemon=True)
+            thread.start()
+            try:
+                output, stats, low = timed(root, env, [binaries / name, *args, "--offline"], name)
+            finally:
+                done.set()
+                thread.join()
+            stats["compiler"] = sorted(policies)
+            if hashes(root, output, bundle) != reference:
+                raise ValueError
+            steps = phases(json.loads(output))
+            rows.append(dict(setting=name, pair=(index + 1) // 2, steps=steps, least_available_mib=low, **stats))
+            print(stats["seconds"], "s,", steps, "s,", low, "MiB left", flush=True)
+        if (root / "tandoor.lock").read_bytes() != lock:
+            raise ValueError
+    return rows, reference
+
+
+def main(variant, shard):
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or variant not in (VARIANT, "release"):
+        raise ValueError
+    with TemporaryDirectory() as tmp:
+        samples, reference = measure(Path(tmp).resolve(), variant, shard)
+    base = run(Path("baseline"), os.environ, ["git", "rev-parse", "HEAD"], "baseline").decode().strip()
+    changes = paired_changes(samples)
+    metrics = dict(source=REVISION, harness=os.environ["GITHUB_SHA"], baseline=base, shard=shard, variant=variant,
+                   cpu_count=os.cpu_count(), samples=samples, changes=changes, sha256=reference)
+    Path("metrics.json").write_text(json.dumps(metrics, indent=2))
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
+        print(f"## Clean {variant}, runner {shard}, identical outputs\n", file=out)
+        print("|Pair|Wall change|Shrink change|\n|---:|---:|---:|", file=out)
+        for i, row in enumerate(changes, 1):
+            print(f"|{i}|{row['wall_pct']:+.1f}%|{row['shrink_pct']:+.1f}%|", file=out)
 
 
 if __name__ == "__main__":
     try:
-        if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
-            raise ValueError
-        with TemporaryDirectory() as tmp:
-            rows = measure(Path(tmp).resolve())
-        Path("metrics.json").write_text(json.dumps(dict(source=REVISION,harness=os.environ["GITHUB_SHA"],samples=rows),indent=2))
-    except Exception as e:
-        sys.exit(f"Profile failed ({type(e).__name__})")
+        main(sys.argv[1], int(sys.argv[2]))
+    except Exception as error:
+        sys.exit(f"Clean optimized comparison failed ({type(error).__name__})")
