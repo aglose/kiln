@@ -13,7 +13,7 @@ impl<'a> Plan<'a> {
     }
     pub fn add(&mut self, e: &Engine, name: String, after: impl IntoIterator<Item = String>, guess: f32, memory: u32, run: impl Fn() -> Res + Sync + 'a) {
         // A step that is not in the plan has nothing to wait for, for example the resources of a module without Android.
-        let after = after.into_iter().filter_map(|a| self.at.get(&a).copied()).collect(); let cost = e.took(&name).unwrap_or(guess); self.at.insert(name.clone(), self.steps.len()); self.steps.push(Step { name, after, cost, memory }); self.run.push(Box::new(run));
+        let after = after.into_iter().filter_map(|a| self.at.get(&a).copied()).collect(); let cost = e.took(&name).unwrap_or(guess); self.at.insert(name.clone(), self.steps.len()); self.steps.push(Step { name, after, cost, memory, aside: false }); self.run.push(Box::new(run));
     }
 }
 /// What a build did.
@@ -162,7 +162,7 @@ impl Engine {
         self.compile_steps(&mut p, &all, &BTreeSet::new())?;
         // No class file depends on native code or on assets, and the first may take minutes.
         let extra = |i: usize| p.steps[i].name.ends_with(" native") || p.steps[i].name.ends_with(" assets");
-        let limits = Limits { at_once: self.threads, memory: self.step_memory() };
+        let limits = Limits::new(self.threads, self.step_memory());
         let r = sched::run(&p.steps, &limits, true, |i| if extra(i) { Ok(()) } else { (p.run[i])() });
         let moved = self.drop_moved();
         if !moved.is_empty() {
@@ -206,7 +206,7 @@ impl Engine {
             let kind = if m.kind == ModuleKind::JvmLibrary { "jar" } else { "aar" };
             p.add(self, n(a, kind), wait, 0.2, 50, move || self.pack_library(m));
         }
-        let limits = Limits { at_once: self.threads, memory: self.step_memory() };
+        let limits = Limits::new(self.threads, self.step_memory());
         let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
         let moved = self.drop_moved();
         if !moved.is_empty() {
@@ -249,7 +249,7 @@ impl Engine {
         let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}"); let (small, users) = (self.minified(app)?, self.minified(app)? || !self.debuggable(app));
         let common = std::sync::Arc::new(self.libraries_dex(app)?); for l in &libs {
             let x = self.library(l)?; let l: &str = l; if x.1.as_ref().is_some_and(|a| a.res.is_some()) { p.add(self, n(l, "res"), [], 0.1, 50, move || self.library_resources(l).map(|_| ())); }
-            let size = x.0.iter().filter_map(|j| std::fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() as f32 / 1e6; if !x.0.is_empty() && !small { let c = common.clone(); p.add(self, n(l, "dex"), [], size * 2.5, 100 + (size * 60.0).min(1200.0) as u32, move || self.library_dex(app, l, &c).map(|_| ())); }
+            let size = x.0.iter().filter_map(|j| std::fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() as f32 / 1e6; if !x.0.is_empty() && !small { let c = common.clone(); p.add(self, n(l, "dex"), [], size * 2.5, 100 + (size * 60.0).min(1200.0) as u32, move || self.library_dex(app, l, &c).map(|_| ())); p.steps.last_mut().unwrap().aside = true; }
         }
         if !users { p.add(self, n(&app.path, "fixed dex"), [], 5.0, 400, move || self.fixed_dex(app).map(|_| ())); }
         self.compile_steps(&mut p, &all, &used)?;
@@ -303,7 +303,7 @@ impl Engine {
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
         let (p, _) = self.apk_plan(app, bundle)?;
         let app = self.module(app)?;
-        let limits = Limits { at_once: self.threads, memory: self.step_memory() }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
+        let limits = Limits::new(self.threads, self.step_memory()); let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();
         let worked = self.ran.lock().unwrap(); let mut ran: Vec<Worked> = ran.iter().filter_map(|r| { let step = &p.steps[r.step].name; Some(Worked { why: worked.get(step)?.clone(), step: step.clone(), start: r.start.as_secs_f32(), took: r.took.as_secs_f32() }) }).collect(); ran.sort_by(|a, b| a.start.total_cmp(&b.start));
         Ok(Built { file: self.product(app, bundle), modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })
