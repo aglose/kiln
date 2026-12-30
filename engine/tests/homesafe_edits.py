@@ -86,6 +86,42 @@ def build(root, env, command, phase):
     return result
 
 
+def tier4(factor):
+    thresholds = {"Invocation":5000, "MinInvocation":600, "Compile":15000, "BackEdge":40000}
+    return " ".join(f"-XX:Tier4{k}Threshold={v*factor}" for k,v in thresholds.items())
+
+
+SCREEN = {
+    "edit-jit": {"tier4x2":tier4(2), "tier4x4":tier4(4), "tier4x8":tier4(8), "ci2":"-XX:CICompilerCount=2"},
+    "edit-inlining": {"inline6":"-XX:MaxInlineLevel=6","freq100":"-XX:FreqInlineSize=100","tier4x16":tier4(16),"scale4":"-XX:CompileThresholdScaling=4"},
+    "edit-gc": {"initial":"-Xms6g", "parallel2":"-XX:ParallelGCThreads=2", "young":"-XX:NewRatio=1", "g1":"-XX:+UseG1GC"},
+    "edit-pool": {"pool3":"3", "pool2":"2", "fork":"fork", "pool6":"6"},
+}
+
+
+def screen(work, root, env, command, original):
+    suite = os.environ["SUITE"]
+    saved = work / "saved"
+    out = root / ".tandoor"
+    shutil.copytree(out,saved)
+    add_probe(root,VARIANT)
+    edits, reference = [], None
+    for setting in ["before",*SCREEN[suite],"after"]:
+        shutil.rmtree(out)
+        shutil.copytree(saved,out)
+        opts = dict(env,TANDOOR_SCREEN_START=str(work / "startup"))
+        if setting in SCREEN[suite]:
+            opts["TANDOOR_SCREEN_POOL" if suite == "edit-pool" else "TANDOOR_SCREEN_JVM"] = SCREEN[suite][setting]
+        print("Testing",setting,flush=True)
+        sample = build(root,opts,command,setting)
+        sample["startup_ms"] = int((work / "startup").read_text())
+        reference = reference or sample["digest"]
+        if sample["digest"] != reference or reference == original:
+            raise ValueError
+        edits.append(sample)
+    return edits
+
+
 def measure(work):
     source = Path("source").resolve()
     env = environment(work, {k:os.environ[k] for k in ("PATH","JAVA_HOME","ANDROID_HOME","TANDOOR_CMDLINE_TOOLS")})
@@ -102,7 +138,10 @@ def measure(work):
         run(root,env,["tar","-xf",archive],"unpack")
         prepare_locked(root)
     fresh()
-    run(root,env,[a for a in command if a!="--offline"],"prepare")
+    prep = run(root,env,[a for a in command if a!="--offline"],"prepare")
+    if os.environ["SUITE"] in SCREEN:
+        original = sha256(apk(root,"tandoor",prep,VARIANT).read_bytes()).hexdigest()
+        return screen(work,root,env,command,original)
     fresh()
     cold = build(root,env,command,"cold")
     add_probe(root,VARIANT)

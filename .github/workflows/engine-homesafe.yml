@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, edit-profile, lint, lint-reads, restore, tune, r8, all]
+        options: [debug, optimized, edit-profile, edit-screen, lint, lint-reads, restore, tune, r8, all]
         default: debug
 permissions: { contents: read }
 
@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
+        suite: ${{ fromJSON(inputs.suite == 'edit-screen' && '["edit-jit","edit-inlining","edit-gc","edit-pool"]' || inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
     name: Hosted ${{ matrix.suite }} benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -110,7 +110,7 @@ jobs:
         if: matrix.suite != 'lint-reads'
         run: |
           set -euo pipefail
-          if [[ "$SUITE" == edit-profile ]]; then
+          if [[ "$SUITE" == edit-* ]]; then
             python3 -Bu harness/engine/tests/homesafe_edits.py
           elif [[ "$SUITE" == restore ]]; then
             for bin in baseline candidate; do
