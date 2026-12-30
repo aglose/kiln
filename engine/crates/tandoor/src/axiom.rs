@@ -240,11 +240,14 @@ impl Capture {
         // and incomplete sets before reading data or changing permissions.
         let mut expected: BTreeSet<_> = recordings.iter().flatten().map(|r| r.file.clone()).collect();
         if expected.len() != outcomes.len() { return Err(MISSING.into()); }
+        let mut lists: BTreeSet<_> = expected.iter().map(|f| f.with_extension("jsonl.loads")).collect();
         for entry in fs::read_dir(&witnesses).map_err(|_| MISSING)? {
             let entry = entry.map_err(|_| MISSING)?;
-            if !expected.remove(&entry.path()) || !entry.file_type().map_err(|_| MISSING)?.is_file() {
-                return Err(MISSING.into());
-            }
+            let path = entry.path();
+            if !entry.file_type().map_err(|_| MISSING)?.is_file() { return Err(MISSING.into()); }
+            // Since 0.14.2 the agent also lists the classes each JVM loaded, beside its witnesses.
+            if lists.remove(&path) { fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|_| MISSING)?; }
+            else if !expected.remove(&path) { return Err(MISSING.into()); }
         }
         if !expected.is_empty() { return Err(MISSING.into()); }
         for (r, o) in recordings.iter().zip(outcomes) {
@@ -432,11 +435,26 @@ mod tests {
         fs::write(&stale, ROW).unwrap();
         assert!(capture.publish(&recordings, &outcomes).is_err());
         fs::remove_file(stale).unwrap();
+        // A list of loaded classes belongs to one recorded task and is a plain file.
+        let list = file.with_extension("jsonl.loads");
+        for other in [file.with_file_name("other.jsonl.loads"), file.with_extension("jsonl.more")] {
+            fs::write(&other, "S\t1\n").unwrap();
+            assert!(capture.publish(&recordings, &outcomes).is_err());
+            fs::remove_file(other).unwrap();
+        }
+        symlink(&file, &list).unwrap();
+        assert!(capture.publish(&recordings, &outcomes).is_err());
+        fs::remove_file(&list).unwrap();
+        fs::write(&list, "S\t1\nE\t1\t0\n").unwrap();
+        fs::set_permissions(&list, fs::Permissions::from_mode(0o644)).unwrap();
         capture.publish(&recordings, &outcomes).unwrap();
         let dest = &capture.destination;
         let witness = dest.join("witnesses").join(file.file_name().unwrap());
         assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(witness.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        let list = witness.with_extension("jsonl.loads");
+        assert_eq!(list.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(list).unwrap(), "S\t1\nE\t1\t0\n");
         assert_eq!(fs::read_to_string(witness.with_extension("jsonl.gradle")).unwrap(),
             "AXIOM1\tL3JlcG8vYXBw\tdGVzdA\nSUCCESS\tQyNtZXRob2QoKQ\nEND\t1\n");
         assert_eq!(fs::read_to_string(witness.with_extension("jsonl.expected")).unwrap(),
