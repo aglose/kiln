@@ -21,6 +21,16 @@ tandoor lint --variant debug --locked
 
 Replace `debug` with the variant used at import. `--locked` prevents automatic lock updates. Strict import mode rejects stale or unverifiable imports, previously accepted gaps and a different variant. It treats a lock with neither an import record nor gaps as handwritten. Keep import records under review. It cannot discover every input a Gradle script may read. Keep a Gradle comparison job for changes to build logic, plugins or environment.
 
+With `CI` set to a nonempty value, separate build and test commands start fresh processes. When both can use the same environment, replace just those two lines with
+
+```sh
+tandoor build-test :app --variant debug --locked --again --once --json > host.json
+```
+
+This builds the named module, then runs **all** host tests, including tests in other modules. `--again` reruns previously passing tests. Both phases require the committed lock and share the project lock until teardown. Tandoor reloads the project for testing and reuses compatible compilers within this invocation only. It never starts or contacts a build server, even without `--once`. Keep separate commands if credentials, environment variables or other steps must change between phases.
+
+With `--json`, build progress goes to stderr. Stdout contains the usual test report (including test-only timing), or a single error object if the build failed before tests began. Check the exit status before consuming artifacts. The [comparison fixture](tests/build_test.py) checks clean output parity, failures and worker shutdown.
+
 In the comparison job, run `tandoor check --gradle --variant debug --json` on a trusted checkout. It executes the project’s Gradle scripts and checks the current XDL and existing lock against the selected model. Class path order differences also fail this check. Use `tandoor check --model .tandoor/gradle.json --variant debug` to reuse an import snapshot while its tracked Gradle inputs match. A saved model cannot detect untracked environment changes. Neither command updates XDL, the lock, the saved model or the import approval. Keep clean artifact comparisons as a separate test. If only Tandoor builds the application, name the modules that left Gradle with [`--tandoor-only`](DESIGN.md#when-the-application-leaves-gradle); all others must still match.
 
 If a Gradle script reads other tracked project files, list them in `gradle/tandoor-inputs.txt` before importing. Use one root-relative file per line, for example `app/version/version.properties`. Blank lines and lines starting with `#` are ignored. The comparison digest includes the list and file contents. A missing file, a path outside the checkout, a directory or `local.properties` fails the check. Keep secrets out of this list. Tandoor cannot discover arbitrary script reads or service calls.

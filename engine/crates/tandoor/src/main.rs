@@ -80,6 +80,9 @@ tandoor device-test [MODULE...] [--variant NAME] [--device SERIAL | --assemble-o
       --keep-profile-inputs also saves the original dated reports under NEW_DIR/inputs/
       --orchestrator runs application tests in isolation with the declared androidx.test:orchestrator helper (1.5.0 or 1.6.1) and AndroidJUnitRunner
       declared helpers (files, Maven APKs, project apps) and repeated --helper-apk files are installed in order before the tests. Installed packages remain on the device after the run
+tandoor build-test MODULE --locked [--variant NAME] [--again] [--json] [--once] [--offline]
+      build MODULE, then run all host tests in the same invocation. Always exits without a server.
+      --json returns the usual test report, or a build error if tests could not start.
 tandoor test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NAME=VALUE] [--export-axiom NEW_FILE | --capture-axiom NEW_DIR --axiom-home DIR] [--variant NAME] [--json] [--once] [--offline] [--locked]
       run the tests on this computer, those in src/test; without modules, all of them. Modules whose tests passed and see
       nothing new are not run again, unless --again says so. --only takes names such as FooTest, FooTest.saves or
@@ -187,7 +190,50 @@ fn prepare_options(args: &[String]) -> Result<(Vec<&str>, &Path, How), String> {
     Ok((modules, path, how))
 }
 
+// This command always builds one named module and runs the full host suite.
+// Reject filters and unrelated flags instead of silently weakening a CI gate.
+fn build_test_options(args: &[String]) -> Result<(&str, How, test::Want), String> {
+    let mut how = How::default();
+    let mut want = test::Want::default();
+    let mut module = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--locked" => how.locked = true,
+            "--again" => want.again = true,
+            "--offline" => how.offline = true,
+            "--json" => how.json = true,
+            "--once" => {}
+            "--variant" => {
+                let value = args.next().filter(|v| !v.is_empty() && !v.starts_with('-'))
+                    .ok_or("--variant needs a value")?;
+                if how.variant.replace(value.clone()).is_some() { return Err("pass --variant once".into()); }
+            }
+            flag if flag.starts_with('-') => return Err(format!("unsupported option for build-test: {flag}")),
+            name if !name.is_empty() && module.is_none() => module = Some(name),
+            _ => return Err("build-test requires exactly one build module".into()),
+        }
+    }
+    if !how.locked { return Err("build-test requires --locked".into()); }
+    Ok((module.ok_or("build-test requires a module such as :app")?, how, want))
+}
+
 fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    if a.first().is_some_and(|x| x == "build-test") {
+        let (module, how, want) = build_test_options(&a[1..])?;
+        let root = root()?;
+        let guard = alone(&root, out)?;
+        // Keep the worker local even when called via an existing server. Drop it before unlocking.
+        let mut local = None;
+        // Reserve stdout for the ordinary test report. Build errors go through run's JSON handler.
+        let log: Out = if how.json {
+            let out = out.clone();
+            Arc::new(move |_, text| out('e', text))
+        } else { out.clone() };
+        let build_how = How { json: false, ..how.clone() };
+        build_under_lock(&guard, &root, Some(module), &[], &build_how, &mut local, &log)?;
+        return tests_under_lock(&guard, &root, &[], &want, &how, &mut local, out, None);
+    }
     if a.first().is_some_and(|x| x == "prepare-axiom") {
         let (modules, path, how) = prepare_options(&a[1..])?;
         return run_tests(&root()?, &modules, &test::Want::default(), &how, held, out, Some(path));
@@ -610,9 +656,12 @@ fn choose(p: &tandoor_xdl::project::Project, module: Option<&str>, how: &How) ->
     let v = pick_variant(p, m, how)?; Ok((app, v))
 }
 fn build(root: &Path, module: Option<&str>, targets: &[String], how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    let guard = alone(root, out)?;
+    build_under_lock(&guard, root, module, targets, how, held, out)
+}
+fn build_under_lock(_guard: &fs::File, root: &Path, module: Option<&str>, targets: &[String], how: &How, held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
     let t = std::time::Instant::now(); let (steps, json) = (how.steps, how.json);
-    // Two builds must not write the same files. The lock ends with this function or this process.
-    let _guard = alone(root, out)?; why::begin(root)?; let mut p = load(root)?; with_referenced_fixtures(&mut p);
+    why::begin(root)?; let mut p = load(root)?; with_referenced_fixtures(&mut p);
     if targets.len() > 1 {
         return build_platforms(root, p, module, targets, how, held, out, t);
     }
@@ -811,7 +860,11 @@ fn slowest(o: &test::Outcome) -> Vec<serde_json::Value> {
 }
 fn run_tests(root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut Option<Engine>, out: &Out, prepare: Option<&Path>) -> Result<(), String> {
     if want.capture.is_some() { axiom::check_output(root, &engine::out_dir(root))?; }
-    use test::How as H; let t = std::time::Instant::now(); let json = how.json; let _guard = alone(root, out)?; let mut p = load(root)?; with_tests(&mut p);
+    let guard = alone(root, out)?;
+    tests_under_lock(&guard, root, of, want, how, held, out, prepare)
+}
+fn tests_under_lock(_guard: &fs::File, root: &Path, of: &[&str], want: &test::Want, how: &How, held: &mut Option<Engine>, out: &Out, prepare: Option<&Path>) -> Result<(), String> {
+    use test::How as H; let t = std::time::Instant::now(); let json = how.json; let mut p = load(root)?; with_tests(&mut p);
     let selected;
     let names;
     let of = if let Some(target) = how.target.as_deref() {
@@ -910,6 +963,21 @@ impl std::fmt::Display for Problem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_test_requires_one_locked_build_and_unfiltered_tests() {
+        let args = [":app", "--locked", "--variant", "debug", "--again", "--offline", "--json", "--once"].map(String::from);
+        let (module, how, want) = build_test_options(&args).unwrap();
+        assert_eq!(module, ":app");
+        assert_eq!(how.variant.as_deref(), Some("debug"));
+        assert!(how.locked && how.offline && how.json && want.again);
+        for bad in [":app", "--locked", ":app :lib --locked", ":app --locked --variant",
+            ":app --variant --locked", ":app --locked --variant debug --variant release",
+            ":app --locked --only Foo", ":app --locked --target ios", ":app --locked --bundle"] {
+            let args: Vec<_> = bad.split_whitespace().map(String::from).collect();
+            assert!(build_test_options(&args).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn preparation_accepts_only_build_options_and_one_new_output() {
