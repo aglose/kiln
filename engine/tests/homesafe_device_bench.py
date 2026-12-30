@@ -3,12 +3,14 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 from homesafe import Blocked, run
-from homesafe_benchmark import environment
+from homesafe_benchmark import KEY, KEY_SHA, environment
+from homesafe_bench import order
 from homesafe_tune import timed
 
 MODULES = "core-model core-data shared app androidApp atlas car3d finance fitness home packages weather".split()
@@ -63,7 +65,11 @@ def hashes(root, output):
     return digests
 
 
-def measure(work, suite, shard):
+def settings(shard):
+    return [name for pair in range(2) for name in order(["baseline", "harness"], pair + shard)]
+
+
+def measure(work, shard):
     env = environment(work, {k: os.environ[k] for k in ("PATH", "JAVA_HOME", "ANDROID_HOME", "TANDOOR_CMDLINE_TOOLS")})
     env.update(TANDOOR_STORE=os.environ["TANDOOR_STORE"], TANDOOR_CACHE="off", TANDOOR_STRICT_IMPORT="1",
                TANDOOR_THREADS="4", TANDOOR_HEAP="6g")
@@ -73,16 +79,42 @@ def measure(work, suite, shard):
     run(Path("source"), env, ["git", "archive", "-o", archive, "HEAD"], "archive")
     run(root, env, ["tar", "-xf", archive], "unpack")
     binaries = Path(os.environ["RUNNER_TEMP"])
-    output, stats, low = timed(root, dict(env, TD_BENCH_TRACE=str(trace)), [binaries / "harness", *DEVICE], "prepare")
-    print("prepare", stats, low)
-    return dict(apk_sha256=hashes(root, output), timeline=timeline(trace), **stats, least_available_mib=low)
+    # Libraries otherwise generate a fresh debug identity on each runner.
+    key = (root / KEY).read_bytes()
+    if sha256(key).hexdigest() != KEY_SHA:
+        raise ValueError
+    prefs = work / "android"
+    prefs.mkdir()
+    (prefs / "debug.keystore").write_bytes(key)
+    env["ANDROID_USER_HOME"] = str(prefs)
+    lock = (root / "tandoor.lock").read_bytes()
+    print("Preparing locked dependencies")
+    reference = hashes(root, run(root, env, [binaries / "baseline", *DEVICE], "prepare"))
+    rows = []
+    for name in settings(shard):
+        shutil.rmtree(root / ".tandoor")
+        binary = binaries / name
+        if shard >= 2:
+            print("Building app", name)
+            run(root, env, [binary, "build", ":androidApp", "--variant", "debug", "--once",
+                            "--locked", "--offline", "--json"], "app")
+        for phase in (["after-app"] if shard >= 2 else ["cold", "unchanged"]):
+            trace.unlink(missing_ok=True)
+            output, stats, low = timed(root, dict(env, TD_BENCH_TRACE=str(trace)),
+                                       [binary, *DEVICE, "--offline"], phase)
+            if hashes(root, output) != reference or (root / "tandoor.lock").read_bytes() != lock:
+                raise ValueError("APK or lock changed")
+            rows.append(dict(setting=name, phase=phase, timeline=timeline(trace), **stats, least_available_mib=low))
+            print(name, phase, stats, low, "MiB left")
+    return dict(apk_sha256=reference, samples=rows)
 
 
-def main(suite, shard):
+def main(shard):
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError
     with TemporaryDirectory() as temp:
-        metrics = measure(Path(temp).resolve(), suite, shard)
+        metrics = measure(Path(temp).resolve(), shard)
+    metrics["baseline"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd="baseline", text=True).strip()
     metrics.update(source=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd="source", text=True).strip(),
                    harness=os.environ["GITHUB_SHA"], shard=shard, cpu_count=os.cpu_count())
     Path("metrics.json").write_text(json.dumps(metrics, indent=2))
@@ -93,6 +125,6 @@ if __name__ == "__main__":
         if sys.argv[1] == "probe":
             probe(Path(sys.argv[2]))
         else:
-            main(sys.argv[1], int(sys.argv[2]))
+            main(int(sys.argv[1]))
     except Exception as error:
         sys.exit(f"Device benchmark failed: {type(error).__name__} {error if isinstance(error, Blocked) else ''}")

@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, lint, lint-reads, restore, tune, r8, device-trace, all]
+        options: [debug, optimized, lint, lint-reads, restore, tune, r8, device, all]
         default: debug
 permissions: { contents: read }
 
@@ -36,7 +36,7 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'device-trace') || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'device') || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -128,12 +128,12 @@ jobs:
 
   # Which thread, heap and JIT settings suit a hosted runner. Shards rotate the order and run side by side.
   tune:
-    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'tune' || inputs.suite == 'r8' || inputs.suite == 'device-trace')
+    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'tune' || inputs.suite == 'r8' || inputs.suite == 'device')
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON(inputs.suite == 'device-trace' && '["device"]' || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
-        shard: ${{ fromJSON(inputs.suite == 'device-trace' && '[0]' || '[0,1,2,3]') }}
+        variant: ${{ fromJSON(inputs.suite == 'device' && '["device"]' || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
+        shard: [0, 1, 2, 3]
     name: Tune ${{ matrix.variant }} (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -152,9 +152,9 @@ jobs:
           path: source
           persist-credentials: false
       - uses: actions/checkout@v6
-        if: inputs.suite == 'r8'
+        if: inputs.suite == 'r8' || inputs.suite == 'device'
         with:
-          ref: ff1650e0a0b2702d568b12953b38e5f2756a23d7
+          ref: ${{ inputs.suite == 'device' && '2532fdba519fe3df3a5853687b14a879b9112519' || 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' }}
           path: baseline
           persist-credentials: false
       - name: Prepare tools outside measurements
@@ -173,7 +173,7 @@ jobs:
           done
       - name: Measure device APK assembly
         if: matrix.variant == 'device'
-        run: python3 -Bu harness/engine/tests/homesafe_device_bench.py ${{ inputs.suite }} ${{ matrix.shard }}
+        run: python3 -Bu harness/engine/tests/homesafe_device_bench.py ${{ matrix.shard }}
       - name: Build with every setting and compare the APKs
         if: matrix.variant != 'device'
         env: { SUITE: "${{ inputs.suite }}" }
