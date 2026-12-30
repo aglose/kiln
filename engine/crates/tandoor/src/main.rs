@@ -16,6 +16,7 @@ mod engine;
 mod features;
 mod gaps;
 mod files;
+mod forks;
 mod jvm;
 mod lock;
 mod ksp;

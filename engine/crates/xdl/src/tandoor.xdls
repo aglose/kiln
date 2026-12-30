@@ -278,6 +278,8 @@ record UnitTests {
   junitPlatform: Bool = false
   /// Start a new JVM after this many test classes. Zero runs the module together.
   forkEvery: Int = 0
+  /// How many processes may run this module's test classes at once. They must not share files, databases or ports: see `systemProperties`.
+  parallelForks: Int = 1
   /// Gives the tests the app's resources, which Robolectric needs.
   includeAndroidResources: Bool = false
   /// Methods of Android that nobody replaced give null, zero or false instead of an error.
@@ -286,7 +288,7 @@ record UnitTests {
   heap: String = "512m"
   /// More arguments for Java.
   jvmArguments: [String]?
-  /// What tests read with `System.getProperty`.
+  /// What tests read with `System.getProperty`. `{tmp}` in a value is the process's own temporary folder, empty when it starts, and `{fork}` its number from 1.
   systemProperties: [String: String]?
 }
 
@@ -1241,6 +1243,8 @@ record KmpJvm {
   name: String?
   /// Name used in this target's Kotlin metadata and internal JVM member names. Overrides `kotlin.moduleName`.
   moduleName: String?
+  /// How this target's tests run, instead of the module's `testing.unit`.
+  tests: UnitTests?
 }
 
 /// Linux native library.
