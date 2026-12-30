@@ -10,7 +10,15 @@ on:
       - 'engine/import/model.init.gradle'
       - 'engine/tests/kotlinconf_android.py'
       - 'engine/tests/duckduckgo_release.py'
+  schedule:
+    - cron: '37 8 * * *'
   workflow_dispatch:
+    inputs:
+      suite:
+        description: Hosted comparison
+        type: choice
+        options: [debug, lint, restore, all]
+        default: debug
 permissions: { contents: read }
 
 jobs:
@@ -26,3 +34,79 @@ jobs:
           python3 -B engine/tests/homesafe_test.py
           python3 -B -m unittest discover -s engine/tests -p 'test_homesafe*.py'
           python3 -B tests/test_model_init.py
+
+  benchmark:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.suite == 'all' && '["debug","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
+    name: Hosted ${{ matrix.suite }} benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions: { contents: read }
+    env:
+      SUITE: ${{ matrix.suite }}
+      TANDOOR_CMDLINE_TOOLS: '24.0'
+      TANDOOR_THREADS: '2'
+      TANDOOR_HEAP: 4g
+      TANDOOR_STORE: ${{ github.workspace }}/store
+      GRADLE_USER_HOME: ${{ github.workspace }}/gradle-home
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/setup-java@v5
+        with: { distribution: zulu, java-version: 21 }
+      # Only the published, dual-build revision. Never use a local copy or a private token.
+      - uses: actions/checkout@v6
+        if: matrix.suite != 'restore'
+        with:
+          repository: codeAbode87/HomeSafe
+          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        if: matrix.suite != 'debug'
+        with:
+          ref: bbcd4f0c838366364b3136e41ec790fce19dfa76
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        if: matrix.suite != 'debug'
+        with:
+          ref: ${{ matrix.suite == 'lint' && '0a0980163727d2f475678b3c2d9d46519be277ab' || 'fb37b0fdc47cf4530a40ac4c60eca22ceed3ee96' }}
+          path: candidate
+          persist-credentials: false
+      - name: Prepare tools outside measurements
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          packages=('platforms;android-36' 'build-tools;36.0.0')
+          if [[ "$SUITE" != restore ]]; then
+            packages+=('platforms;android-37.0' 'build-tools;37.0.0' 'cmdline-tools;24.0' 'ndk;28.2.13676358')
+          fi
+          python3 harness/engine/tests/install_sdk.py "${packages[@]}"
+          for dir in harness baseline candidate; do
+            [[ -d "$dir" ]] || continue
+            if [[ "$SUITE" != debug && "$dir" == harness ]]; then continue; fi
+            cargo build --release --locked -p tandoor --manifest-path "$dir/engine/Cargo.toml"
+            cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
+            rm -rf "$dir/engine/target"
+          done
+      - name: Measure paired builds and verify outputs
+        run: |
+          set -euo pipefail
+          if [[ "$SUITE" == restore ]]; then
+            for bin in baseline candidate; do
+              (cd harness/engine/example && TANDOOR_CACHE=off "$RUNNER_TEMP/$bin" build :app --variant release --once --locked --json >/dev/null)
+            done
+            python3 -Bu harness/engine/tests/ci_restore.py "$RUNNER_TEMP/baseline" "$RUNNER_TEMP/candidate" harness/engine/example :app --variant release --pairs 4 --out metrics.json
+          else
+            python3 -Bu harness/engine/tests/homesafe_bench.py "$SUITE"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.suite }}-metrics
+          path: metrics.json
+          if-no-files-found: error
+          retention-days: 30
