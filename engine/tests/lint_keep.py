@@ -329,6 +329,25 @@ def again_and_again(p):
     return every_time
 
 
+def days(p):
+    # The key asks `date`, so another one stands for another day.
+    tools = p.root.parent / "tools"
+
+    def day(text):
+        write(tools / "date", f"#!/bin/sh\necho {text}\n")
+        (tools / "date").chmod(0o755)
+        return {"PATH": f"{tools}{os.pathsep}{p.env['PATH']}"}
+    p.check("first run", ALL)
+    p.check("another day", set(), **day("2031-05-06"))
+    write(p.root / "leaf/src/main/res/xml/net.xml", """<network-security-config><domain-config><domain>sample.org</domain>
+  <pin-set expiration="2020-01-01"><pin digest="SHA-256">7HIpactkIAq2Y49orFOOQKurWxmmSFZhBCoQYcRhJ3Y=</pin></pin-set></domain-config></network-security-config>
+""")
+    # The name of the file is new in the classes of :leaf.
+    p.check("a pin that expires", {":app", ":leaf"}, **day("2031-05-06"))
+    p.check("the same day", set(), **day("2031-05-06"))
+    p.check("the day after", {":leaf"}, **day("2031-05-07"))
+
+
 def surprises(p):
     p.check("first run", ALL)
     # Nothing in the file gives this one away. Java asks for a proxy before it connects.
@@ -348,7 +367,7 @@ def surprises(p):
     p.check("nothing changed", set())
 
 
-GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, surprises)}
+GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, surprises)}
 
 
 def main(names):
