@@ -257,7 +257,7 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 3. **Compilers that are warm**, and one JVM for all of them instead of one for Gradle, one for Kotlin and workers.
 4. **Run only what a change can reach** (next section).
 5. **No dex merging in debug builds.** Android 7 and later load many dex files, so a library is converted once and put in the app as it is.
-6. **Longest chain first**, with a limit on memory as well as on cores.
+6. **Longest chain first**, with a limit on memory as well as on cores. The limit on memory grows with the compilers' heap.
 
 A cache of finished work comes last: the dex of a library, L8, global synthetics, and the [results of complete steps](CACHE.md), which another checkout or machine can restore.
 
