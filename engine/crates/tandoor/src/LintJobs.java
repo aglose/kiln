@@ -1,0 +1,80 @@
+import com.android.tools.lint.Main;
+import com.android.tools.lint.client.api.LintDriver;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
+
+/**
+ * Runs several SDK lint command lines in one process, as the Android Gradle plugin does. Each starts its own
+ * {@code Main}, so nothing but loaded and compiled classes is shared on purpose.
+ *
+ * <p>The arguments are how many run side by side, then one file per command line with one argument in each line.
+ * What a command line prints goes to {@code FILE.text}, standard output first. {@code FILE.code} is written last,
+ * and only if lint came to an end by itself and no check broke down meanwhile. Without it, Tandoor runs that command
+ * line in a process of its own.
+ */
+public final class LintJobs {
+    private static final InheritableThreadLocal<OutputStream> OUT = new InheritableThreadLocal<>();
+    private static final InheritableThreadLocal<OutputStream> ERR = new InheritableThreadLocal<>();
+
+    /** Lint prints to System.out and System.err. This gives each command line its own. */
+    private static PrintStream divided(InheritableThreadLocal<OutputStream> own, PrintStream usual) {
+        return new PrintStream(new OutputStream() {
+            private OutputStream to() {
+                OutputStream o = own.get();
+                return o == null ? usual : o;
+            }
+            @Override public void write(int b) throws IOException { to().write(b); }
+            @Override public void write(byte[] b, int start, int length) throws IOException { to().write(b, start, length); }
+            @Override public void flush() throws IOException { to().flush(); }
+        }, true, StandardCharsets.UTF_8);
+    }
+
+    public static void main(String[] args) throws Exception {
+        System.setOut(divided(OUT, System.out));
+        System.setErr(divided(ERR, System.err));
+        ConcurrentLinkedQueue<String> jobs = new ConcurrentLinkedQueue<>(List.of(args).subList(1, args.length));
+        List<Thread> threads = new ArrayList<>();
+        for (int i = Integer.parseInt(args[0]); i > 0; i--) {
+            Thread t = new Thread(() -> {
+                for (String job; (job = jobs.poll()) != null; ) run(Path.of(job));
+            }, "lint-" + i);
+            threads.add(t);
+            t.start();
+        }
+        for (Thread t : threads) t.join();
+        // Lint leaves threads behind that would keep the process alive.
+        System.exit(0);
+    }
+
+    private static void run(Path job) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        ByteArrayOutputStream err = new ByteArrayOutputStream();
+        OUT.set(out);
+        ERR.set(err);
+        try {
+            int crashes = LintDriver.getCrashCount();
+            int code = new Main().run(Files.readAllLines(job).toArray(new String[0]));
+            System.out.flush();
+            System.err.flush();
+            err.writeTo(out);
+            Files.write(Path.of(job + ".text"), out.toByteArray());
+            // Lint goes on after an error in a check and reports it, unless that is turned off or there were many before.
+            // The count is that of the process, so whoever ran at the same time is looked at again as well.
+            if (LintDriver.getCrashCount() == crashes) Files.writeString(Path.of(job + ".code"), Integer.toString(code));
+        } catch (Throwable t) {
+            OUT.remove();
+            ERR.remove();
+            System.err.println(job);
+            t.printStackTrace();
+        }
+    }
+}

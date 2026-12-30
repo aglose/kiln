@@ -2,7 +2,12 @@
 use crate::{build::Plan, engine::{android, Engine, Res}, files::{self, err}, sched::{self, Limits}, server::Out, How};
 use tandoor_android::zip::{self, Archive};
 use tandoor_xdl::project::{Bucket, Module, ModuleKind, On, Scope};
-use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, path::{Path, PathBuf}, process::Command, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, ffi::OsString, path::{Path, PathBuf}, process::Command, sync::Arc};
+
+/// Runs several command lines of SDK lint in one process.
+const JOBS: &str = include_str!("LintJobs.java");
+/// What SDK lint gives a process of its own, in megabytes (`DEFAULT_JVM_OPTS` in its script).
+const LINT_HEAP: usize = 1024;
 
 const REGISTRY: &str = "META-INF/services/com.android.tools.lint.client.api.IssueRegistry";
 
@@ -84,6 +89,10 @@ pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
 }
 
 enum Report { Module, Combined, Test }
+
+/// One SDK lint command line and the files it has to write.
+struct Invocation { module: String, dir: PathBuf, out: PathBuf, args: Vec<OsString>, reports: Vec<PathBuf>, /// Bytes of source and resources. Only the order depends on it.
+    size: u64 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct LintPlan {
@@ -315,7 +324,7 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
     }
     let baselines = dependency_baselines(&e.p.root, app, &targets)?;
     let mut production = String::new();
-    let mut reports = vec![];
+    let mut invocations = vec![];
     for m in targets {
         let mut sources = if app.lint.ignore_test_sources || m.lint.ignore_test_sources { BTreeSet::new() } else { e.test_sources(m) };
         let separate = tests.remove(&m.path).unwrap_or_default();
@@ -334,15 +343,15 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
                 for file in ["project.xml", "results.xml", "results.sarif"] { files::remove(&out.join(file))?; }
             }
         } else {
-            reports.push(e.check_lint(m, &xml, Report::Module, baselines.get(&m.path), &tool, &sdk, vital, offline)?);
+            invocations.push(e.lint_invocation(m, &xml, Report::Module, baselines.get(&m.path), &sdk, vital, offline)?);
         }
         for (t, files) in separate {
             let xml = e.lint_module(&t, m, files.into_iter().collect(), mod_checks, &BTreeSet::new())?;
-            reports.push(e.check_lint(&t, &xml, Report::Test, None, &tool, &sdk, false, offline)?);
+            invocations.push(e.lint_invocation(&t, &xml, Report::Test, None, &sdk, false, offline)?);
         }
     }
-    if combined { reports.insert(0, e.check_lint(app, &production, Report::Combined, None, &tool, &sdk, vital, offline)?); }
-    Ok(reports)
+    if combined { invocations.insert(0, e.lint_invocation(app, &production, Report::Combined, None, &sdk, vital, offline)?); }
+    e.run_lint(&tool, &invocations)
 }
 
 fn escape(s: &str) -> String {
@@ -900,7 +909,7 @@ impl Engine {
         Ok(xml)
     }
 
-    fn check_lint(&self, m: &Module, modules: &str, report: Report, dependency_baseline: Option<&String>, tool: &Path, sdk: &Path, vital: bool, offline: bool) -> Res<serde_json::Value> {
+    fn lint_invocation(&self, m: &Module, modules: &str, report: Report, dependency_baseline: Option<&String>, sdk: &Path, vital: bool, offline: bool) -> Res<Invocation> {
         let dir = self.p.root.join(&m.dir);
         let at = self.at(&m.path);
         let out = at.join(if vital { "lint-vital" } else { "lint" });
@@ -927,8 +936,9 @@ impl Engine {
         }
         let xml = format!("<project>\n<root dir=\"{}\"/>\n<sdk dir=\"{}\"/>\n{consumer}{modules}</project>\n", path(&self.p.root), path(sdk));
         files::put(&model, xml.as_bytes())?;
-        let mut cmd = Command::new(tool);
-        cmd.current_dir(&dir).env("JAVA_HOME", &self.java).args(["--quiet", "--text", "stdout", "--sdk-home"]).arg(sdk).arg("--project").arg(&model);
+        // Only collects the arguments. `run_lint` decides which process gets them.
+        let mut cmd = Command::new("lint");
+        cmd.args(["--quiet", "--text", "stdout", "--sdk-home"]).arg(sdk).arg("--project").arg(&model);
         let l = &m.lint;
         // Lint otherwise prints library paths relative to each possibly
         // different module, making an aggregate report ambiguous.
@@ -985,12 +995,95 @@ impl Engine {
             files::remove(&file)?;
             if enabled { cmd.arg(format!("--{format}")).arg(&file); reports.push(file); }
         }
-        let r = cmd.output().map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
-        let text = format!("{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr));
-        if r.status.success() && reports.iter().any(|p| !p.is_file()) { return Err(format!("{}: lint did not write its report: {text}", m.path)); }
-        reports.retain(|p| p.is_file());
-        Ok(serde_json::json!({"module":m.path, "ok":r.status.success(), "text":text, "files":reports}))
+        let args = cmd.get_args().map(OsString::from).collect();
+        Ok(Invocation { module: m.path.clone(), dir, out, args, reports, size: descriptor_size(modules) })
     }
+
+    /// Every command line gets the same `Main` of SDK lint, whichever process it runs in. Results are in the order of `all`.
+    fn run_lint(&self, tool: &Path, all: &[Invocation]) -> Res<Vec<serde_json::Value>> {
+        let mut done = self.lint_together(tool, all);
+        let again = done.iter().filter(|r| r.is_none()).count();
+        if again > 0 {
+            self.notes.lock().unwrap().insert(format!("lint ran again in a process of its own for {again} of {} modules, which takes longer. {} may say why",
+                all.len(), self.dir.join("lint-jobs.log").display()));
+        }
+        done.resize_with(all.len(), || None);
+        all.iter().zip(done).map(|(i, done)| {
+            let (ok, text) = match done { Some(r) => r, None => self.lint_alone(tool, i)? };
+            if ok && i.reports.iter().any(|p| !p.is_file()) { return Err(format!("{}: lint did not write its report: {text}", i.module)); }
+            let files: Vec<_> = i.reports.iter().filter(|p| p.is_file()).collect();
+            Ok(serde_json::json!({"module":i.module, "ok":ok, "text":text, "files":files}))
+        }).collect()
+    }
+
+    fn lint_alone(&self, tool: &Path, i: &Invocation) -> Res<(bool, String)> {
+        for f in &i.reports { files::remove(f)?; }
+        let r = Command::new(tool).current_dir(&i.dir).env("JAVA_HOME", &self.java).args(&i.args)
+            .output().map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
+        Ok((r.status.success(), format!("{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr))))
+    }
+
+    /// Most of a module's time goes into starting lint and its Kotlin compiler. In one process they start once, and
+    /// several modules run side by side. `None` for whatever did not come to a regular end here, for any reason, also
+    /// if a check broke down: that is looked at again in a process of its own.
+    fn lint_together(&self, tool: &Path, all: &[Invocation]) -> Vec<Option<(bool, String)>> {
+        let at_once = lint_at_once(self.threads, crate::engine::machine_memory(), all.len());
+        let Some(home) = tool.parent().and_then(Path::parent) else { return vec![] };
+        let jar = home.join("lib/lint-classpath.jar");
+        // These hold options for the shell script to take apart.
+        let options = ["JAVA_OPTS", "LINT_OPTS"].map(|v| std::env::var(v).unwrap_or_default()).join(" ");
+        if all.len() < 2 || !jar.is_file() || options.contains(['"', '\'', '\\', '$', '`']) { return vec![]; }
+        let start = || -> Res<Vec<PathBuf>> {
+            let launcher = self.dir.join("LintJobs.java");
+            files::put(&launcher, JOBS.as_bytes())?;
+            let mut jobs = vec![];
+            for i in all {
+                let job = i.out.join("arguments");
+                for end in ["text", "code"] { files::remove(&job.with_extension(end))?; }
+                let lines: Option<Vec<&str>> = i.args.iter().map(|a| a.to_str().filter(|a| !a.contains(['\n', '\r']))).collect();
+                files::write(&job, lines.ok_or("an argument is not plain text")?.join("\n").as_bytes())?;
+                jobs.push(job);
+            }
+            // The longest first, or the last one runs alone.
+            let mut order: Vec<usize> = (0..all.len()).collect();
+            order.sort_by_key(|&i| std::cmp::Reverse(all[i].size));
+            let mut home_option = OsString::from("-Dcom.android.tools.lint.bindir=");
+            home_option.push(home);
+            let r = Command::new(self.java.join("bin/java")).current_dir(&self.p.root).env("JAVA_HOME", &self.java)
+                .arg(format!("-Xmx{}m", LINT_HEAP * (at_once + 1)))
+                // Lint handles this error by leaving out checks. In a process of its own it may have enough.
+                .arg("-XX:+ExitOnOutOfMemoryError")
+                // Checks also fail when no room is left for compiled code.
+                .arg("-XX:ReservedCodeCacheSize=512m").arg(home_option)
+                .args(options.split_whitespace()).arg("-cp").arg(&jar).arg(&launcher).arg(at_once.to_string()).args(order.iter().map(|&i| &jobs[i]))
+                .stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+            files::write(&self.dir.join("lint-jobs.log"), &[r.stdout, r.stderr].concat())?;
+            Ok(jobs)
+        };
+        let Ok(jobs) = start() else { return vec![] };
+        jobs.iter().map(|job| {
+            let code = fs::read_to_string(job.with_extension("code")).ok()?;
+            let text = String::from_utf8_lossy(&fs::read(job.with_extension("text")).ok()?).into_owned();
+            // 0: nothing wrong, 1: findings that fail. The others say that lint could not work with what it was given.
+            matches!(code.as_str(), "0" | "1").then(|| (code == "0", text))
+        }).collect()
+    }
+}
+
+/// How many modules one lint process looks at side by side. Each may need as much heap as lint has alone, and every
+/// further one gains less: on four cores a third hardly saves time.
+fn lint_at_once(threads: usize, memory_mb: u32, modules: usize) -> usize {
+    threads.min(memory_mb as usize / (4 * LINT_HEAP)).min(modules).clamp(1, 4)
+}
+
+/// How much source a descriptor names. A file that is gone counts nothing: lint will say so.
+fn descriptor_size(modules: &str) -> u64 {
+    let text = format!("<project>{modules}</project>");
+    let Ok(doc) = roxmltree::Document::parse(&text) else { return 0 };
+    let named = doc.descendants().filter(|n| n.has_tag_name("src") || n.has_tag_name("resource"));
+    let files = named.filter_map(|n| n.attribute("file").or(n.attribute("dir")).map(Path::new))
+        .flat_map(|p| if p.is_dir() { files::list(p, &|_| true) } else { vec![p.into()] });
+    files.filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum()
 }
 
 #[cfg(test)]
@@ -1120,6 +1213,31 @@ mod tests {
             assert!(!versioned(&xml(attrs)));
         }
         assert!(!versioned("<manifest"));
+    }
+
+    #[test]
+    fn one_lint_process_stays_within_threads_memory_and_modules() {
+        use super::lint_at_once;
+        // A runner with 16 GB, two and four threads. Its kernel keeps some of the memory.
+        assert_eq!(lint_at_once(2, 15_990, 17), 2);
+        assert_eq!(lint_at_once(4, 15_990, 17), 3);
+        assert_eq!(lint_at_once(12, 65_536, 17), 4);
+        assert_eq!(lint_at_once(12, 65_536, 2), 2);
+        assert_eq!(lint_at_once(8, 2_048, 17), 1);
+        assert_eq!(lint_at_once(0, 65_536, 0), 1);
+    }
+
+    #[test]
+    fn lint_starts_with_the_module_that_has_most_source() {
+        use super::descriptor_size;
+        let dir = std::env::temp_dir().join(format!("tandoor-lint-size-{}", crate::files::unique()));
+        crate::files::write(&dir.join("a & b.kt"), b"12345").unwrap();
+        crate::files::write(&dir.join("res/values/x.xml"), b"123").unwrap();
+        let at = super::escape(&dir.to_string_lossy());
+        let xml = format!(r#"<module name=":m"><src test="true" file="{at}/a &amp; b.kt"/><resource dir="{at}/res"/><src file="{at}/gone"/><classpath file="{at}/a &amp; b.kt"/></module>"#);
+        assert_eq!(descriptor_size(&xml), 8);
+        assert_eq!(descriptor_size("<module"), 0);
+        crate::files::remove(&dir).unwrap();
     }
 
     #[test]

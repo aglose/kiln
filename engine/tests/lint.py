@@ -1,5 +1,6 @@
 """Check SDK lint with two variants and ensure a fatal issue stops release packaging."""
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -290,6 +291,66 @@ public class Api {
     # contributes a report whose locations identify the owning module.
     locations = ET.parse(reports[":rulemod"]["files"][0]).findall("issue[@id='HardcodedText']/location")
     assert locations and all(Path(loc.get("file")).is_absolute() for loc in locations), locations
+
+    # One process ran all five. Each must report what it reports in a process of its
+    # own, which a quote in LINT_OPTS asks for: only the shell script can take that apart.
+    def outputs(result):
+        return [(r["module"], r["ok"], r["text"], [Path(f).read_bytes() for f in r["files"]]) for r in result["reports"]]
+
+    def codes():
+        return {f.parts[-3]: f.read_text() for f in root.glob(".tandoor/debug/*/lint/arguments.code")}
+
+    def alone():
+        for f in root.glob(".tandoor/debug/*/lint/arguments*"):
+            f.unlink()
+        os.environ["LINT_OPTS"] = "-Dtandoor.test='alone'"
+        try:
+            return run("lint", success=False)
+        finally:
+            del os.environ["LINT_OPTS"]
+
+    together = outputs(mixed)
+    assert codes() == {"app": "0", "baselined": "0", "strict": "1", "custom": "0", "rulemod": "0"}, codes()
+    assert outputs(alone()) == together
+    assert codes() == {}, codes()
+
+    # A check that breaks down in the shared process has left findings out. Nobody
+    # would notice, because :rulemod hides LintError. It must be looked at again.
+    # The rule module carries it compiled, as it has no lint API to compile against.
+    source = Path(directory) / "Rule.java"
+    write(source, """package sample;
+import com.android.tools.lint.client.api.IssueRegistry;
+import com.android.tools.lint.detector.api.*;
+import java.util.List;
+public class Rule extends IssueRegistry {
+    static final Issue ISSUE = Issue.create("ProbeLayout", "Probe", "Probe", Category.CORRECTNESS, 5, Severity.WARNING,
+        new Implementation(Probe.class, Scope.RESOURCE_FILE_SCOPE));
+    @Override public List<Issue> getIssues() { return List.of(ISSUE); }
+    @Override public int getApi() { return ApiKt.CURRENT_API; }
+    public static class Probe extends ResourceXmlDetector {
+        @Override public void visitDocument(XmlContext context, org.w3c.dom.Document document) {
+            if (Thread.currentThread().getName().startsWith("lint-")) throw new IllegalStateException("shared");
+            context.report(ISSUE, document, context.getLocation(document), "Probe saw a layout");
+        }
+    }
+}
+""")
+    tools = Path(os.environ["ANDROID_HOME"]) / "cmdline-tools" / os.environ.get("TANDOOR_CMDLINE_TOOLS", "latest")
+    rules = root / "rules/src/main/resources"
+    subprocess.run(["javac", "-nowarn", "-proc:none", "--release", "17", "-d", rules, "-cp", tools / "lib/lint-classpath.jar", source], check=True)
+    write(rules / "META-INF/services/com.android.tools.lint.client.api.IssueRegistry", "sample.Rule\n")
+    rulemod = root / "rulemod/tandoor.xdl"
+    rulemod.write_text(rulemod.read_text().replace("checks [", 'disable ["LintError"], checks ['))
+    # One at a time: whoever runs beside the failing check is looked at again, too.
+    os.environ["TANDOOR_THREADS"] = "1"
+    broken = run("lint", success=False)
+    assert "reports" in broken, broken
+    del os.environ["TANDOOR_THREADS"]
+    assert codes() == {"app": "0", "baselined": "0", "strict": "1", "custom": "0"}, codes()
+    assert any("process of its own" in w for w in broken["warnings"]), broken["warnings"]
+    probe, = [r for r in broken["reports"] if r["module"] == ":rulemod"]
+    assert "Probe saw a layout" in probe["text"], probe
+    assert outputs(alone()) == outputs(broken)
 
     # Warnings explain why the incompatible modules ran separately.
     warnings = "\n".join(mixed.get("warnings", []))
