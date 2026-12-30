@@ -4,7 +4,7 @@
 name: Engine, CI actions
 on:
   pull_request:
-    paths: &parts ['.github/workflows/engine-actions.yml', 'actions/engine/**', 'actions/outputs/**', 'actions/release/**', 'engine/install_prebuilt.py', 'engine/tests/test_ci_actions.py', 'engine/tests/kotlinconf_repository.sh']
+    paths: &parts ['.github/workflows/engine-actions.yml', 'actions/engine/**', 'actions/compiled-outputs/**', '.github/workflows/release-app.yml', 'engine/release_app.py', 'engine/tests/ci_actions.pin', 'engine/install_prebuilt.py', 'engine/tests/test_ci_actions.py', 'engine/tests/kotlinconf_repository.sh']
   push:
     branches: [main]
     paths: *parts
@@ -17,9 +17,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # The published engine that everything here is built with.
-  TANDOOR_COMMIT: 2532fdba519fe3df3a5853687b14a879b9112519
-  TANDOOR_SHA256: ac07f694afeef4516f5de96758ba213fb33a4633b6e53c8e3dcfaf286ba69517
   TANDOOR_THREADS: '4'
   TANDOOR_HEAP: 6g
   TANDOOR_CMDLINE_TOOLS: '24.0'
@@ -55,7 +52,7 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with: { distribution: temurin, java-version: 21 }
       - uses: ./actions/engine
-        with: { commit: "${{ env.TANDOOR_COMMIT }}", sha256: "${{ env.TANDOOR_SHA256 }}", sdk-packages: "${{ env.PACKAGES }}" }
+        with: { pin-file: engine/tests/ci_actions.pin, sdk-packages: "${{ env.PACKAGES }}" }
       - id: app
         env: { FAMILY: "${{ matrix.family }}" }
         run: |
@@ -65,7 +62,7 @@ jobs:
                echo "project=$RUNNER_TEMP/kotlinconf" >> "$GITHUB_OUTPUT" ;;
           esac
       - id: outputs
-        uses: ./actions/outputs
+        uses: ./actions/compiled-outputs
         with: { mode: save, family: "${{ matrix.family }}", project: "${{ steps.app.outputs.project }}", module: "${{ matrix.module }}", variant: "${{ matrix.variant }}", also: "${{ matrix.also }}", edit: "${{ matrix.edit }}" }
       - name: Only the default branch may have saved, and only its own commit
         env:
@@ -96,14 +93,14 @@ jobs:
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with: { distribution: temurin, java-version: 21 }
       - uses: ./actions/engine
-        with: { commit: "${{ env.TANDOOR_COMMIT }}", sha256: "${{ env.TANDOOR_SHA256 }}", sdk-packages: "${{ env.PACKAGES }}" }
+        with: { pin-file: engine/tests/ci_actions.pin, sdk-packages: "${{ env.PACKAGES }}" }
       - run: |
           engine/tests/kotlinconf_repository.sh "$RUNNER_TEMP/kotlinconf"
           git clone --quiet "$RUNNER_TEMP/kotlinconf" "$RUNNER_TEMP/clean"
           echo "TANDOOR_STORE=$RUNNER_TEMP/store" >> "$GITHUB_ENV"
           echo "STARTED=$(date +%s%3N)" >> "$GITHUB_ENV"
       - id: outputs
-        uses: ./actions/outputs
+        uses: ./actions/compiled-outputs
         with: { mode: restore, family: "${{ matrix.family }}" }
       - name: Build from the outputs, then again from nothing
         env: { RESTORED: "${{ steps.outputs.outputs.restored }}", VARIANT: "${{ matrix.variant }}" }
@@ -128,64 +125,68 @@ jobs:
           sys.exit(apks[0] != apks[1] or not found or none)
           PY
 
-  # The two jobs of actions/release/example.yml, with a key that is made on the spot.
+  # The release workflow as a project calls it, with a key that is made on the spot.
   bundle:
-    name: Release recipe, build
+    name: Release
+    needs: rules
+    uses: ./.github/workflows/release-app.yml
+    with:
+      mode: build
+      tandoor-commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      project: kotlinconf
+      module: ':app:androidApp'
+      pin-file: engine/tests/ci_actions.pin
+      sdk-packages: "platforms;android-36\nplatforms;android-37.2\nbuild-tools;36.0.0\ncmdline-tools;24.0"
+      prepare: |
+        engine/tests/kotlinconf_repository.sh kotlinconf
+        printf '%s\n' TANDOOR_THREADS=4 TANDOOR_HEAP=6g TANDOOR_CMDLINE_TOOLS=24.0 >> "$GITHUB_ENV"
+
+  # The same with an app whose build file takes its key from variables, which this job does not have.
+  keyed-bundle:
+    name: Release with a key in the build file
+    needs: rules
+    uses: ./.github/workflows/release-app.yml
+    with:
+      mode: build
+      tandoor-commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      project: engine/example
+      module: ':app'
+      pin-file: engine/tests/ci_actions.pin
+      sdk-packages: "platforms;android-36\nbuild-tools;36.0.0"
+      prepare: |
+        sed -i 's|^  buildTypes \[|  signing [upload: { storeFile { env "UPLOAD_STORE" }, storePassword { env "UPLOAD_STORE_PASSWORD" }, keyAlias { env "UPLOAD_ALIAS" }, keyPassword { env "UPLOAD_KEY_PASSWORD" } }]\n&|; s|signing :debug.*|signing :upload|' engine/example/app/tandoor.xdl
+        grep -q 'signing :upload' engine/example/app/tandoor.xdl
+
+  key:
+    name: Make a key for this test
     needs: rules
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    outputs:
-      artifact-id: ${{ steps.bundle.outputs.artifact-id }}
-      sha256: ${{ steps.bundle.outputs.sha256 }}
-      mapping-sha256: ${{ steps.bundle.outputs.mapping-sha256 }}
+    timeout-minutes: 5
+    outputs: { store: "${{ steps.key.outputs.store }}", certificate: "${{ steps.key.outputs.certificate }}" }
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { persist-credentials: false }
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with: { distribution: temurin, java-version: 21 }
-      - uses: ./actions/engine
-        with: { commit: "${{ env.TANDOOR_COMMIT }}", sha256: "${{ env.TANDOOR_SHA256 }}", sdk-packages: "${{ env.PACKAGES }}" }
-      - run: |
-          engine/tests/kotlinconf_repository.sh "$RUNNER_TEMP/kotlinconf"
-          # The example gets a key as an app for users has one, from variables that this job does not have.
-          sed -i 's|^  buildTypes \[|  signing [upload: { storeFile { env "UPLOAD_STORE" }, storePassword { env "UPLOAD_STORE_PASSWORD" }, keyAlias { env "UPLOAD_ALIAS" }, keyPassword { env "UPLOAD_KEY_PASSWORD" } }]\n&|; s|signing :debug.*|signing :upload|' engine/example/app/tandoor.xdl
-      - id: bundle
-        uses: ./actions/release
-        with: { mode: build, project: "${{ runner.temp }}/kotlinconf", module: ':app:androidApp', variant: release }
-      - name: An app whose build file names a key
-        uses: ./actions/release
-        with: { mode: build, project: engine/example, module: ':app', variant: release }
+      - id: key
+        run: |
+          key=(-keystore upload.p12 -storepass only-for-this-test -alias upload)
+          keytool -genkeypair "${key[@]}" -storetype PKCS12 -keyalg RSA -keysize 2048 -dname CN=Test
+          echo "store=$(base64 -w0 upload.p12)" >> "$GITHUB_OUTPUT"
+          echo "certificate=$(keytool -exportcert "${key[@]}" | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   sign:
-    name: Release recipe, sign
-    needs: bundle
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      # Only for the actions of this repository. The template takes them by commit and has no checkout.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { persist-credentials: false, sparse-checkout: actions }
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with: { distribution: temurin, java-version: 21 }
-      - id: bundle
-        uses: ./actions/release
-        with: { mode: receive, artifact-id: "${{ needs.bundle.outputs.artifact-id }}", sha256: "${{ needs.bundle.outputs.sha256 }}", mapping-sha256: "${{ needs.bundle.outputs.mapping-sha256 }}" }
-      - id: key
-        env: { UNSIGNED: "${{ steps.bundle.outputs.bundle }}", STORE_PASSWORD: only-for-this-test }
-        run: |
-          key=(-keystore "$RUNNER_TEMP/upload.p12" -storepass:env STORE_PASSWORD)
-          keytool -genkeypair "${key[@]}" -storetype PKCS12 -alias upload -keyalg RSA -keysize 2048 -dname CN=Test
-          jarsigner "${key[@]}" -signedjar "$RUNNER_TEMP/release.aab" "$UNSIGNED" upload > /dev/null
-          echo "certificate=$(keytool -exportcert "${key[@]}" -alias upload | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: ./actions/release
-        with: { mode: check, bundle: "${{ steps.bundle.outputs.bundle }}", signed: "${{ runner.temp }}/release.aab", certificate-sha256: "${{ steps.key.outputs.certificate }}" }
-      - id: other
-        continue-on-error: true
-        uses: ./actions/release
-        with: { mode: check, bundle: "${{ steps.bundle.outputs.bundle }}", signed: "${{ runner.temp }}/release.aab", certificate-sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
-      - name: Another certificate was refused
-        env: { OUTCOME: "${{ steps.other.outcome }}" }
-        run: test "$OUTCOME" = failure
+    name: Release
+    needs: [bundle, key, outputs]
+    uses: ./.github/workflows/release-app.yml
+    with:
+      mode: sign
+      tandoor-commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      artifact-id: ${{ needs.bundle.outputs.artifact-id }}
+      sha256: ${{ needs.bundle.outputs.sha256 }}
+      mapping-sha256: ${{ needs.bundle.outputs.mapping-sha256 }}
+      certificate-sha256: ${{ needs.key.outputs.certificate }}
+    secrets:
+      UPLOAD_KEYSTORE_BASE64: ${{ needs.key.outputs.store }}
+      UPLOAD_KEYSTORE_PASSWORD: only-for-this-test
+      UPLOAD_KEY_ALIAS: upload
+      UPLOAD_KEY_PASSWORD: only-for-this-test
 
   tidy:
     name: Delete old or doubtful outputs
@@ -197,13 +198,13 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { persist-credentials: false, sparse-checkout: actions }
-      - uses: ./actions/outputs
+      - uses: ./actions/compiled-outputs
         with: { mode: delete, keep: "${{ needs.outputs.result == 'success' && '2' || '0' }}" }
       # For a pull request the action has just refused. What the test put into its own part of the cache goes the same way that every
       # entry of the default branch goes after a mismatch.
       - if: github.event_name == 'pull_request'
         env: { GH_TOKEN: "${{ github.token }}", KEEP: '0', EVENT: schedule, REF: "${{ github.ref }}" }
         run: |
-          python3 -I -B actions/outputs/outputs.py delete
+          python3 -I -B actions/compiled-outputs/compiled_outputs.py delete
           left=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f "ref=$REF" -f key=tandoor-outputs-v --jq .total_count)
           test "$left" = 0

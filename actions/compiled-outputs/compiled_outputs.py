@@ -1,4 +1,4 @@
-"""The steps of the action `outputs` that are neither actions/cache nor check.py: which entry, its way into a store, and its end.
+"""The steps of the action `compiled-outputs` that are neither actions/cache nor check.py: which entry, its way into a store, and its end.
 
 Only the folder actions/ of a Tandoor store crosses runs, because Tandoor checks each of its entries before it uses one. The checksums
 find damage. They do not prove who made a result: that only the default branch saves is what makes an entry worth trusting.

@@ -36,7 +36,7 @@ jobs:
         with: { distribution: temurin, java-version: 21 }
       - uses: aglose/tandoor/actions/engine@TANDOOR_COMMIT
         with: { pin-file: tandoor.pin, sdk-packages: "platforms;android-36\nbuild-tools;36.0.0" }
-      - uses: aglose/tandoor/actions/outputs@TANDOOR_COMMIT
+      - uses: aglose/tandoor/actions/compiled-outputs@TANDOOR_COMMIT
         with:
           mode: save
           family: ${{ matrix.family }}
@@ -56,5 +56,5 @@ jobs:
     timeout-minutes: 10
     permissions: { actions: write }
     steps:
-      - uses: aglose/tandoor/actions/outputs@TANDOOR_COMMIT
+      - uses: aglose/tandoor/actions/compiled-outputs@TANDOOR_COMMIT
         with: { mode: delete, keep: "${{ needs.outputs.result == 'success' && '2' || '0' }}" }

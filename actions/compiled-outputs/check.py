@@ -1,4 +1,4 @@
-"""Compile a project from nothing, and check that starting from saved outputs gives the same files. Part of the action `outputs`.
+"""Compile a project from nothing, and check that starting from saved outputs gives the same files. Part of the action `compiled-outputs`.
 
 Each build has a clone, a home folder and a store of its own, empty as on a new machine, so downloads count in the times. An
 error here leaves the output `saving` unset, so nothing is saved, and the job fails, which is what deletes the older entries.
@@ -16,8 +16,8 @@ from tempfile import TemporaryDirectory, mkdtemp
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import outputs
-from outputs import env, say
+import compiled_outputs as outputs
+from compiled_outputs import env, say
 
 RESTORED = "restored from the action cache"
 # R8's log of why it kept each resource. When several references keep one, its threads decide which is named, so two clean builds

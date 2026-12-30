@@ -158,7 +158,7 @@ steps:
       key: tandoor-actions-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
 ```
 
-For GitHub Actions, [`actions/outputs`](CI.md#compiled-outputs) does all of this, compares each entry with a clean build and refuses to save or restore where that is not safe.
+For GitHub Actions, [`actions/compiled-outputs`](CI.md#compiled-outputs) does all of this, compares each entry with a clean build and refuses to save or restore where that is not safe.
 
 - **Save only from pushes to the main branch**, never from a pull request, and not from `pull_request_target` or `workflow_run` with the code of one. On a machine that stays, give jobs with untrusted code another `TANDOOR_STORE`: whoever can write to the folder can write valid checksums.
 - **Use one `tandoor` binary for all jobs**, downloaded and not built in each. Another binary, JDK, operating system or processor finds nothing.

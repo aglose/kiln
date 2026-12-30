@@ -105,11 +105,11 @@ To avoid even starting a machine: a small first job runs `tandoor affected --job
 For a project with `tandoor.xdl` files. `engine/CI.md`, "Faster CI, one job at a time", has the reasons. One pull request per step, and never two at once:
 
 1. **Engine.** Write `tandoor.pin` with `COMMIT:SHA256` of a published engine, and use `aglose/tandoor/actions/engine@COMMIT` in one job. Then in the others.
-2. **Shadow.** Copy `actions/outputs/example.yml`. Set the module, the variant, and `edit` to a Kotlin file in a module that many others need. Its pull request runs it: the summary shows the times and the size, and nothing is saved. After the merge nothing reads what it saves. Wait until it has passed every night for two weeks.
+2. **Shadow.** Copy `actions/compiled-outputs/example.yml`. Set the module, the variant, and `edit` to a Kotlin file in a module that many others need. Its pull request runs it: the summary shows the times and the size, and nothing is saved. After the merge nothing reads what it saves. Wait until it has passed every night for two weeks.
 3. **One check.** Add `mode: restore, shadow: true` before the build of a check that no release depends on. If the entry is found and fetching it is short, remove `shadow`. Then go on, one check at a time.
-4. **Release.** Copy `actions/release/example.yml` beside the present release job, without the upload. Compare both bundles. Switch only after that.
+4. **Release.** Call `release-app.yml` twice beside the present release job, as in "A release in two jobs", and upload nothing. If the app is not in the same organization as Tandoor, copy the file into the project first. Compare both bundles. Switch only after that.
 
-Never add `mode: restore`, `actions/saved-apk`, `source: true` or any `actions/cache` to a job that builds, signs or publishes a release. Ask the person to put the upload key into a protected environment that only `sign` uses. Do not read or print it.
+Never add `actions/compiled-outputs`, `actions/saved-apk`, `source: true` or any `actions/cache` to a job that builds, signs or publishes a release. Ask the person to put the upload key into a protected environment that only `sign` uses. Do not read or print it.
 
 If the outputs workflow fails, read which files differ before you do anything else. The entries are already gone, so pull requests compile everything meanwhile. Do not add a file to those that may differ without knowing what writes it and what reads it.
 

@@ -1,4 +1,4 @@
-"""The actions `engine`, `outputs` and `release`: who may save, restore and delete, what a difference does, and what a release never takes.
+"""The actions `engine` and `compiled-outputs` and the workflow release-app.yml: who may save, restore and delete, what a difference does, and what a release never takes.
 
 A small program stands in for Tandoor. It keeps results in a store the way engine/CACHE.md describes, so the scripts run as in a job.
 """
@@ -12,11 +12,13 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import textwrap
 import unittest
 from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[2]
 ACTIONS = ROOT / "actions"
+WORKFLOW = re.sub(r"(?m)^ *#.*\n", "", (ROOT / ".github/workflows/release-app.yml").read_text(encoding="utf-8"))
 EVENTS = ["push", "schedule", "workflow_dispatch", "pull_request", "pull_request_target", "workflow_run", "issue_comment", "merge_group",
           "release", "repository_dispatch", "create", "deployment", "workflow_call", ""]
 REFS = ["refs/heads/main", "refs/heads/feature", "refs/heads/release/1.2", "refs/pull/7/merge", "refs/tags/main", "refs/tags/v1", ""]
@@ -151,7 +153,7 @@ class Runner(unittest.TestCase):
         out = self.home / "output"
         out.write_text("")
         env = {**self.base, "GITHUB_OUTPUT": str(out), "GITHUB_PATH": str(self.home / "path"), **env}
-        r = subprocess.run([sys.executable, "-I", "-B", str(ACTIONS / script), *args], cwd=self.project, env=env, capture_output=True, text=True)
+        r = subprocess.run([sys.executable, "-I", "-B", str(ROOT / script), *args], cwd=self.project, env=env, capture_output=True, text=True)
         self.said = r.stdout + r.stderr
         self.assertEqual(r.returncode == 0, ok, self.said)
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
@@ -159,31 +161,32 @@ class Runner(unittest.TestCase):
 
 class Steps(unittest.TestCase):
     def test_actions_of_others_are_pinned_and_scripts_have_no_expressions(self):
-        for name in ("engine", "outputs", "release"):
+        for name in ("engine", "compiled-outputs"):
             for step in steps(name):
                 if uses := re.search(r"uses: (\S+)", step):
-                    self.assertRegex(uses[1], r"^actions/(cache/restore|cache/save|upload-artifact|download-artifact)@[0-9a-f]{40}$")
+                    self.assertRegex(uses[1], r"^actions/(cache/restore|cache/save)@[0-9a-f]{40}$")
                 else:
                     self.assertNotIn("${{", step.split("run:", 1)[1], "an expression in a script runs whatever is in it")
-        for name in ("outputs", "release"):
-            for uses in re.findall(r"uses: (\S+)", text(name + "/example.yml")):
-                self.assertRegex(uses, r"@[0-9a-f]{40}$|^aglose/tandoor/actions/(engine|outputs|release)@TANDOOR_COMMIT$")
+        for uses in re.findall(r"uses: (\S+)", text("compiled-outputs/example.yml") + WORKFLOW):
+            self.assertRegex(uses, r"@[0-9a-f]{40}$|^aglose/tandoor/actions/(engine|compiled-outputs)@TANDOOR_COMMIT$|^\./tandoor/actions/engine$")
+        for script in re.findall(r"run: (.+|\|\n(?: {10}.*\n)+)", WORKFLOW):
+            self.assertNotIn("${{", script)
 
     def test_a_token_goes_only_where_it_is_used(self):
         self.assertEqual([("install_prebuilt.py" in s) for s in steps("engine") if "inputs.token" in s], [True])
-        self.assertEqual([('outputs.py" delete' in s) for s in steps("outputs") if "inputs.token" in s], [True])
+        self.assertEqual([('compiled_outputs.py" delete' in s) for s in steps("compiled-outputs") if "inputs.token" in s], [True])
 
 
 class Outputs(Runner):
     def entry(self, **env):
-        return self.run_script("outputs/outputs.py", "entry", **{"MODE": "save", "FAMILY": "debug", **env})
+        return self.run_script("actions/compiled-outputs/compiled_outputs.py", "entry", **{"MODE": "save", "FAMILY": "debug", **env})
 
     def check(self, ok=True, **env):
         entry = self.entry()
         self.folder = self.home / entry["path"].removeprefix("~/")
         if (self.home / "cache").is_dir():
             shutil.copytree(self.home / "cache", self.folder)
-        return self.run_script("outputs/check.py", ok=ok, **{"ENTRY": entry["path"], "FAMILY": "debug", "PROJECT": ".", "MODULE": ":app",
+        return self.run_script("actions/compiled-outputs/check.py", ok=ok, **{"ENTRY": entry["path"], "FAMILY": "debug", "PROJECT": ".", "MODULE": ":app",
                                "VARIANT": "debug", "EDIT": "low/src/Low.kt", "FULL": "auto", "MAX_MB": "10", **env})
 
     def keep(self):
@@ -202,8 +205,8 @@ class Outputs(Runner):
         manifest.write_text(f"{'1' * 64}\n{head.replace(blob, new)}\n{body.replace(blob, new)}")
 
     def test_only_the_default_branch_saves_and_no_pull_request_does(self):
-        save, = [s for s in steps("outputs") if "actions/cache/save@" in s]
-        self.assertFalse([s for s in steps("outputs") if re.search("uses: actions/cache@", s)], "that one saves by itself")
+        save, = [s for s in steps("compiled-outputs") if "actions/cache/save@" in s]
+        self.assertFalse([s for s in steps("compiled-outputs") if re.search("uses: actions/cache@", s)], "that one saves by itself")
         for event, ref in itertools.product(EVENTS, REFS):
             values = {"inputs.mode": "save", "steps.check.outputs.saving": "true", "github.event_name": event, "github.ref": ref,
                       "github.event.repository.default_branch": "main"}
@@ -219,7 +222,7 @@ class Outputs(Runner):
         self.assertEqual(self.check(SHA="c" * 40, FULL="false")["saving"], "false", "a run on main can still have the code of a pull request")
 
     def test_only_a_check_of_a_pull_request_restores_and_no_release_does(self):
-        restore, = [s for s in steps("outputs") if "actions/cache/restore@" in s]
+        restore, = [s for s in steps("compiled-outputs") if "actions/cache/restore@" in s]
         self.assertIn("continue-on-error: true", restore)
         self.check(FULL="false")
         self.keep()
@@ -230,7 +233,7 @@ class Outputs(Runner):
             entry = self.entry(MODE="restore")
             folder, store = self.home / entry["path"].removeprefix("~/"), self.home / "store"
             shutil.copytree(self.home / "cache", folder)
-            got = self.run_script("outputs/outputs.py", "place", ENTRY=entry["path"], MATCHED="tandoor-outputs-v1-x", STORE=str(store), SHADOW="false", EVENT=event)
+            got = self.run_script("actions/compiled-outputs/compiled_outputs.py", "place", ENTRY=entry["path"], MATCHED="tandoor-outputs-v1-x", STORE=str(store), SHADOW="false", EVENT=event)
             self.assertEqual((got["restored"], store.exists(), folder.exists()), ("true" if allowed else "false", allowed, False), event)
             shutil.rmtree(store, ignore_errors=True)
         self.assertFalse(evaluate(condition(restore), {"inputs.mode": "delete", "github.event_name": "pull_request"}))
@@ -245,14 +248,14 @@ class Outputs(Runner):
         place = dict(ENTRY=entry["path"], MATCHED="tandoor-outputs-v1-x", EVENT="pull_request")
         folder, store = self.home / entry["path"].removeprefix("~/"), self.home / ".cache/tandoor/actions"
         shutil.copytree(self.home / "cache", folder)
-        self.assertEqual(self.run_script("outputs/outputs.py", "place", SHADOW="true", **place)["restored"], "false")
+        self.assertEqual(self.run_script("actions/compiled-outputs/compiled_outputs.py", "place", SHADOW="true", **place)["restored"], "false")
         self.assertIn("4 files", self.said)
         self.assertFalse(store.exists())
         shutil.copytree(self.home / "cache", folder)
-        self.assertEqual(self.run_script("outputs/outputs.py", "place", SHADOW="false", **place)["restored"], "true")
+        self.assertEqual(self.run_script("actions/compiled-outputs/compiled_outputs.py", "place", SHADOW="false", **place)["restored"], "true")
         self.assertEqual({p.relative_to(store) for p in store.rglob("*") if p.is_file()},
                          {p.relative_to(self.home / "cache") for p in (self.home / "cache").rglob("*") if len(p.name) == 64})
-        self.assertEqual(self.run_script("outputs/outputs.py", "place", SHADOW="false", **{**place, "MATCHED": ""})["restored"], "false")
+        self.assertEqual(self.run_script("actions/compiled-outputs/compiled_outputs.py", "place", SHADOW="false", **{**place, "MATCHED": ""})["restored"], "false")
 
     def test_the_name_has_the_program_the_jdk_and_the_family(self):
         first = self.entry()["prefix"]
@@ -268,7 +271,7 @@ class Outputs(Runner):
             self.entry_fails(**bad)
 
     def entry_fails(self, **env):
-        self.run_script("outputs/outputs.py", "entry", ok=False, **{"MODE": "save", "FAMILY": "debug", **env})
+        self.run_script("actions/compiled-outputs/compiled_outputs.py", "entry", ok=False, **{"MODE": "save", "FAMILY": "debug", **env})
 
     def test_a_push_builds_once_and_other_runs_also_from_the_outputs(self):
         self.check(ALSO="prepare-axiom --variant debug\n\n")
@@ -316,7 +319,7 @@ class Outputs(Runner):
         self.assertNotIn("saving", self.check(ok=False, PREPARE="false\ntrue"))
 
     def test_only_the_log_that_varies_between_clean_builds_may_differ(self):
-        sys.path.insert(0, str(ACTIONS / "outputs"))
+        sys.path.insert(0, str(ACTIONS / "compiled-outputs"))
         try:
             import check
         finally:
@@ -343,13 +346,13 @@ class Deleting(Runner):
         (self.home / "listed").write_text(listed)
         (self.home / "calls").write_text("")
         self.program("gh", f'#!/bin/bash\necho "$*" >> "{self.home}/calls"\ncase "$*" in *--paginate*) cat "{self.home}/listed";; */{failing}) exit 1;; esac\n')
-        self.run_script("outputs/outputs.py", "delete", ok=ok, KEEP=keep, **env)
+        self.run_script("actions/compiled-outputs/compiled_outputs.py", "delete", ok=ok, KEEP=keep, **env)
         calls = (self.home / "calls").read_text().splitlines()
         return calls, sorted(int(c.rsplit("/", 1)[1]) for c in calls if "--method DELETE" in c)
 
     def test_a_mismatch_deletes_every_entry(self):
         """The job after the check, as the template has it: which results start it, and what it then does."""
-        tidy = text("outputs/example.yml").split("\n  tidy:\n", 1)[1]
+        tidy = text("compiled-outputs/example.yml").split("\n  tidy:\n", 1)[1]
         when, keep = re.search(r"if: (.+)", tidy)[1], re.search(r"keep: \"\$\{\{ (.+) \}\}\"", tidy)[1]
         self.assertIn("needs: outputs\n", tidy)
         for result, wanted in (("failure", [1, 2, 3, 4, 5]), ("cancelled", [1, 2, 3, 4, 5]), ("success", [2, 5])):
@@ -373,7 +376,7 @@ class Deleting(Runner):
         self.delete("2", failing="2")
 
     def test_the_job_that_runs_code_of_the_project_cannot_delete(self):
-        example = text("outputs/example.yml")
+        example = text("compiled-outputs/example.yml")
         self.assertEqual(example.count(": write"), 1)
         self.assertIn("permissions: { actions: write }", example.split("\n  tidy:\n", 1)[1])
         self.assertNotIn("secrets.", example)
@@ -426,10 +429,10 @@ class Engine(Runner):
             self.assertEqual(evaluate(condition(save), values), ref != "refs/heads/main" or event in ("push", "workflow_dispatch"), (event, ref))
 
     def test_the_program_must_start(self):
-        self.run_script("engine/engine.py", "ready", PROGRAM=str(self.bin / "tandoor"))
+        self.run_script("actions/engine/engine.py", "ready", PROGRAM=str(self.bin / "tandoor"))
         self.assertEqual((self.home / "path").read_text().strip(), str(self.bin))
         self.program("old", "#!/bin/bash\necho GLIBC_2.39 not found; exit 1\n")
-        self.run_script("engine/engine.py", "ready", ok=False, PROGRAM=str(self.bin / "old"))
+        self.run_script("actions/engine/engine.py", "ready", ok=False, PROGRAM=str(self.bin / "old"))
 
 
 JAVA = next((Path(p).resolve().parents[1] for p in (os.path.join(os.environ.get("JAVA_HOME", ""), "bin/jarsigner"), shutil.which("jarsigner") or "") if p and os.path.isfile(p)), None)
@@ -445,14 +448,14 @@ class Release(Runner):
 
     def build(self, ok=True, **env):
         shutil.rmtree(self.project / ".tandoor", ignore_errors=True)
-        return self.run_script("release/release.py", "build", ok=ok, **{"PROJECT": ".", "MODULE": ":app", "VARIANT": "release", **env})
+        return self.run_script("engine/release_app.py", "build", ok=ok, **{"PROJECT": ".", "MODULE": ":app", "VARIANT": "release", **env})
 
     def receive(self, built, ok=True, change=lambda folder: None, **env):
-        self.run_script("release/release.py", "expect", ARTIFACT_ID="12")
+        self.run_script("engine/release_app.py", "expect", ARTIFACT_ID="12")
         folder = self.home / "temp/tandoor-release"
         shutil.copytree(built["folder"], folder)
         change(folder)
-        return self.run_script("release/release.py", "receive", ok=ok, **{"SHA256": built["sha256"], "MAPPING_SHA256": built["mapping-sha256"], **env})
+        return self.run_script("engine/release_app.py", "receive", ok=ok, **{"SHA256": built["sha256"], "MAPPING_SHA256": built["mapping-sha256"], **env})
 
     def sign(self, bundle, name="upload"):
         store, out = self.home / f"{name}.p12", self.home / f"{name}.aab"
@@ -473,21 +476,33 @@ class Release(Runner):
         self.assertEqual(got["sha256"], clean["sha256"])
         self.assertIn("none was restored", self.said)
         # And a folder with outputs of an earlier build is refused.
-        self.run_script("release/release.py", "build", ok=False, PROJECT=".", MODULE=":app", VARIANT="release")
+        self.run_script("engine/release_app.py", "build", ok=False, PROJECT=".", MODULE=":app", VARIANT="release")
         self.assertIn("fresh checkout", self.said)
 
-    def test_the_template_keeps_caches_and_keys_apart(self):
-        jobs = re.sub(r"(?m)^ *#.*\n", "", text("release/example.yml")).split("\njobs:\n", 1)[1]
-        build, sign = jobs.split("\n  build:\n", 1)[1].split("\n  sign:\n", 1)
+    def test_the_workflow_keeps_caches_and_keys_apart(self):
+        inputs, jobs = WORKFLOW.split("\njobs:\n", 1)
+        rules, rest = jobs.split("\n  build:\n", 1)
+        build, sign = rest.split("\n  sign:\n", 1)
+        self.assertNotRegex(jobs, r"actions/cache|compiled-outputs|saved-apk|cache:|source:")
+        self.assertNotRegex(WORKFLOW, r": write|secrets: inherit")
+        self.assertEqual(re.findall(r"secrets\.(\w+)", build), ["BUILD_SECRET"])
+        self.assertNotIn("environment:", build)
+        self.assertIn("environment: ${{ inputs.environment }}", sign)
         for job in (build, sign):
-            self.assertNotRegex(job, r"actions/cache|actions/outputs|actions/saved-apk|cache:|source: true")
-        self.assertNotRegex(build, r"secrets\.|environment:")
-        self.assertIn("needs: [build, test]", sign)
-        self.assertNotRegex(sign, r"actions/checkout|actions/engine|tandoor (build|test)|mode: build")
+            self.assertIn("needs: rules\n", job)
+        self.assertNotRegex(sign, r"path: app|actions/engine|release_app\.py build")
         # The key is in one step, and no action of anybody gets it.
         with_secrets = [s for s in re.split(r"\n      - ", sign) if "secrets." in s]
         self.assertEqual(len(with_secrets), 1)
         self.assertNotIn("uses:", with_secrets[0])
+        self.assertEqual(inputs.count("UPLOAD_"), 4)
+
+    def test_the_workflow_refuses_a_call_that_is_not_safe(self):
+        script = textwrap.dedent(re.search(r"  rules:\n.*?run: \|\n((?: {10}[^\n]*\n)+)", WORKFLOW, re.S)[1])
+        for event, mode, commit, ok in (("push", "build", COMMIT, True), ("workflow_dispatch", "sign", COMMIT, True), ("push", "check", COMMIT, False),
+                                        ("push", "build", "main", False), ("pull_request_target", "build", COMMIT, False), ("workflow_run", "sign", COMMIT, False)):
+            r = subprocess.run(["bash", "-e", "-c", script], env=dict(PATH=os.environ["PATH"], MODE=mode, COMMIT=commit, GITHUB_EVENT_NAME=event), capture_output=True)
+            self.assertEqual(r.returncode == 0, ok, (event, mode, commit))
 
     def test_the_builder_refuses_the_upload_key(self):
         self.build(ok=False, FAKE_SIGNING=self.SIGNING, KEY_STORE_PASSWORD="secret")
@@ -514,20 +529,20 @@ class Release(Runner):
         self.receive(built, ok=False, change=lambda f: (f / "more").write_text("x"))
         self.receive(built, ok=False, change=lambda f: (f / "mapping.txt").write_text("x"))
         self.receive(built, ok=False, MAPPING_SHA256="")
-        self.run_script("release/release.py", "expect", ok=False, ARTIFACT_ID="")
+        self.run_script("engine/release_app.py", "expect", ok=False, ARTIFACT_ID="")
 
     def test_signing_changes_nothing_else_and_only_one_certificate_counts(self):
         bundle = self.build()["bundle"]
         signed, certificate = self.sign(bundle)
         other, _ = self.sign(bundle, "other")
         check = dict(BUNDLE=bundle, SIGNED=str(signed), CERTIFICATE=":".join(certificate[i:i + 2] for i in range(0, 64, 2)))
-        self.run_script("release/release.py", "check", **check)
+        self.run_script("engine/release_app.py", "check", **check)
         for change in (dict(CERTIFICATE=""), dict(CERTIFICATE=DIGEST), dict(SIGNED=str(other)), dict(SIGNED=bundle), dict(BUNDLE=str(signed))):
             with self.subTest(change=change):
-                self.run_script("release/release.py", "check", ok=False, **{**check, **change})
+                self.run_script("engine/release_app.py", "check", ok=False, **{**check, **change})
         with ZipFile(signed, "a") as z:
             z.writestr("base/dex/classes2.dex", "more")
-        self.run_script("release/release.py", "check", ok=False, **check)
+        self.run_script("engine/release_app.py", "check", ok=False, **check)
         self.assertIn("more than the signature", self.said)
 
 

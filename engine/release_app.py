@@ -1,4 +1,7 @@
-"""The steps of the action `release`: a clean unsigned bundle, its way to the signing job, and what signing may change. Holds no key."""
+"""The steps of .github/workflows/release-app.yml: a clean unsigned bundle, its way to the signing job, and what signing may change.
+
+No step here gets the upload key. Signing is a step of the workflow.
+"""
 import hashlib
 import json
 import os
@@ -166,7 +169,9 @@ def check():
     found = re.findall(r"SHA-?256: ((?:[0-9A-F]{2}:){31}[0-9A-F]{2})", java("keytool", "-printcert", "-jarfile"))
     if [f.replace(":", "").lower() for f in found] != [pin]:
         sys.exit("the bundle is not signed with the upload certificate, and with nothing else")
-    print(f"Signed with the upload certificate, and nothing else changed. SHA-256 {sha256(signed)}")
+    digest = sha256(signed)
+    print(f"Signed with the upload certificate, and nothing else changed. SHA-256 {digest}")
+    output(sha256=digest)
 
 
 if __name__ == "__main__":
