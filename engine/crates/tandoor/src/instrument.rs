@@ -5,6 +5,7 @@ use crate::{engine::{Engine, Res}, files, lock::{key, Lock}, server::Out, How};
 use tandoor_xdl::project::{Bucket, Features, Module, ModuleKind, On, Project, Scope, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, path::{Path, PathBuf}, process::Command, sync::Arc};
 
+mod batch;
 mod profiles;
 
 /// Synthetic `@androidTest` module of an application or library.
@@ -476,19 +477,34 @@ pub fn run(root: &Path, modules: &[&str], how: &How, only: &[String], extra_help
     let _guard = crate::alone(root, out)?;
     // Keep the project locked until the last module finishes. A failed assembly
     // must never leave a partial JSON result on stdout.
-    let mut held = None;
-    let mut build = |module| run_one(root, module, how, only, extra_helpers, profile, assemble, orchestrate, out, &mut held);
+    let mut builds = batch::Builds::new(modules.len() > 1);
     if modules.len() > 1 {
-        let reports = modules.iter().map(|m| build(Some(*m))).collect::<Res<Vec<_>>>()?;
+        let requests = modules.iter().map(|m| {
+            prepare(root, Some(*m), how, only, extra_helpers, profile, assemble, orchestrate, out, &mut builds)
+                .map_err(|error| format!("{m}: {error}"))
+        }).collect::<Res<Vec<_>>>()?;
+        builds.run()?;
+        let reports = requests.into_iter().zip(modules).map(|(request, m)| {
+            finish(request, &builds, how, only, profile, assemble, out).map_err(|error| format!("{m}: {error}"))
+        }).collect::<Res<Vec<_>>>()?;
         if how.json { out('o', &serde_json::Value::Array(reports).to_string()); }
         return Ok(());
     }
-    let report = build(modules.first().copied())?;
+    let request = prepare(root, modules.first().copied(), how, only, extra_helpers, profile, assemble, orchestrate, out, &mut builds)?;
+    let report = finish(request, &builds, how, only, profile, assemble, out)?;
     if how.json { out('o', &report.to_string()); }
     if report["ok"] == true { Ok(()) } else { Err(String::new()) }
 }
 
-fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], profile: Option<ProfileOutput<'_>>, assemble: bool, orchestrate: bool, out: &Out, held: &mut Option<Engine>) -> Res<serde_json::Value> {
+struct Request {
+    jobs: std::ops::Range<usize>,
+    test_path: String, test_id: String, target_app_id: Option<String>,
+    test_apk: PathBuf, target_apk: Option<PathBuf>,
+    helpers: Vec<PathBuf>, privileged: BTreeMap<PathBuf, &'static str>, orchestrate: bool,
+}
+
+fn prepare(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_helpers: &[PathBuf], profile: Option<ProfileOutput<'_>>, assemble: bool, orchestrate: bool, out: &Out, builds: &mut batch::Builds) -> Res<Request> {
+    let first = builds.len();
     let mut p = crate::load(root)?;
     crate::with_referenced_fixtures(&mut p);
     let (name, variant) = choose_target(&p, module, how)?;
@@ -583,19 +599,16 @@ fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     let mut all_warnings: BTreeSet<String> = notes.into_iter().collect();
 
     // Build project helper APKs in their own variant engines so variant_of and desugaring stay isolated.
-    // Release the previous worker before running an independent helper or app engine.
-    if !project_helper_variants.is_empty() || tested_standalone.is_some() { *held = None; }
     let mut built_project_helpers: BTreeMap<String, PathBuf> = BTreeMap::new();
     for (h, hv) in &project_helper_variants {
         let mut hp = crate::load(root)?;
         crate::with_referenced_fixtures(&mut hp);
-        let he = Engine::open(hp, lock.clone(), hv.clone(), h, store.clone())?;
+        let he = builds.open(hp, lock.clone(), hv.clone(), h, store.clone())?;
         let hm = he.module(h)?;
         if he.unsigned(hm) { return Err(format!("helper module {h} needs a signed variant")); }
         if he.min_sdk(hm) < 21 { return Err(format!("helper module {h} needs minSdk 21 or newer")); }
         he.fetch(&[hm], how.offline)?;
-        let built = build_apk(&he, h)?;
-        all_warnings.extend(he.notes.lock().unwrap().iter().cloned());
+        let built = builds.related(he, h, &mut all_warnings)?;
         built_project_helpers.insert(h.clone(), built);
     }
 
@@ -605,7 +618,7 @@ fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     if let Some((app_path, app_v, self_instrumenting)) = &tested_standalone {
         let mut ap = crate::load(root)?;
         crate::with_referenced_fixtures(&mut ap);
-        let ae = Engine::open(ap, lock.clone(), app_v.clone(), app_path, store.clone())?;
+        let ae = builds.open(ap, lock.clone(), app_v.clone(), app_path, store.clone())?;
         let app_mod = ae.module(app_path)?;
         if ae.unsigned(app_mod) { return Err(format!("tested app {app_path} needs a signed variant")); }
         if ae.min_sdk(app_mod) < 21 { return Err(format!("tested app {app_path} needs minSdk 21 or newer")); }
@@ -614,8 +627,7 @@ fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         }
         ae.fetch(&[app_mod], how.offline)?;
         target_app_id = Some(ae.app_id(app_mod)?.0);
-        target_apk = Some(build_apk(&ae, app_path)?);
-        all_warnings.extend(ae.notes.lock().unwrap().iter().cloned());
+        target_apk = Some(builds.related(ae, app_path, &mut all_warnings)?);
     }
 
     // Prepare project modules for the main instrumentation engine.
@@ -633,7 +645,7 @@ fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         ModuleKind::JvmLibrary => unreachable!(),
     }
 
-    let e = crate::engine(p, lock, variant, &name, held)?;
+    let e = builds.open(p, lock, variant, &name, store.clone())?;
     e.notes.lock().unwrap().extend(all_warnings);
     let t = e.module(&test_path)?;
     if kind == ModuleKind::AndroidApplication {
@@ -650,12 +662,10 @@ fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         }
     }
 
-    let results = e.at(&test_path).join("results");
-    let xml = results.join("TEST-instrumentation.xml");
-    let transcript = results.join("instrumentation.txt");
     if !assemble {
-        files::remove(&xml)?;
-        files::remove(&transcript)?;
+        let results = e.at(&test_path).join("results");
+        files::remove(&results.join("TEST-instrumentation.xml"))?;
+        files::remove(&results.join("instrumentation.txt"))?;
     }
     if e.written(t).is_empty() {
         return Err(if kind == ModuleKind::AndroidTest {
@@ -665,20 +675,23 @@ fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
         });
     }
     let test_id = e.app_id(t)?.0;
-    let runner_name = runner(t)?;
+    runner(t)?;
     if !valid_name(&test_id) { return Err("invalid test applicationId".into()); }
     if target_app_id.as_deref() == Some(test_id.as_str()) {
         return Err("the test APK must have its own applicationId".into());
     }
 
+    let mut apks = vec![];
     if kind == ModuleKind::AndroidApplication {
         let app = e.module(&name)?;
         e.fetch(&[app, t], how.offline)?;
-        target_apk = Some(build_apk(e, &name)?);
+        target_apk = Some(builds.apk(&e, &name)?);
+        apks.push(name);
     } else {
         e.fetch(&[t], how.offline)?;
     }
-    let test_apk = build_apk(e, &test_path)?;
+    let test_apk = builds.apk(&e, &test_path)?;
+    apks.push(test_path.clone());
 
     // Resolve Maven helper APK files from the lock after fetch has ensured they are on disk.
     let mut maven_helper_apks = vec![];
@@ -721,6 +734,14 @@ fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     }
     helpers.extend(cli_helpers);
 
+    builds.push(e, apks);
+    Ok(Request { jobs: first..builds.len(), test_path, test_id, target_app_id, test_apk, target_apk,
+                 helpers, privileged, orchestrate })
+}
+
+fn finish(request: Request, builds: &batch::Builds, how: &How, only: &[String], profile: Option<ProfileOutput<'_>>, assemble: bool, out: &Out) -> Res<serde_json::Value> {
+    let Request { jobs, test_path, test_id, target_app_id, test_apk, target_apk, helpers, privileged, orchestrate } = request;
+    let e = builds.owner(jobs);
     if !helpers.is_empty() {
         check_helpers(&e.aapt_file()?, &helpers, target_app_id.as_deref(), &test_id, &privileged)?;
     }
@@ -736,6 +757,11 @@ fn run_one(root: &Path, module: Option<&str>, how: &How, only: &[String], extra_
     }
 
     if !assemble {
+        let t = e.module(&test_path)?;
+        let runner_name = runner(t)?;
+        let results = e.at(&test_path).join("results");
+        let xml = results.join("TEST-instrumentation.xml");
+        let transcript = results.join("instrumentation.txt");
         let mut extras = vec![];
         for (key, source) in &t.testing.runner_arguments {
             if key == "class" && !only.is_empty() { continue; }
