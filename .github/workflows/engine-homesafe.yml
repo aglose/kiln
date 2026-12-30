@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, lint, restore, tune, r8, all]
+        options: [debug, optimized, lint, restore, tune, r8, all]
         default: debug
 permissions: { contents: read }
 
@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.suite == 'all' && '["debug","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
+        suite: ${{ fromJSON(inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
     name: Hosted ${{ matrix.suite }} benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 240
@@ -66,13 +66,13 @@ jobs:
           path: source
           persist-credentials: false
       - uses: actions/checkout@v6
-        if: matrix.suite != 'debug'
+        if: matrix.suite == 'lint' || matrix.suite == 'restore'
         with:
           ref: bbcd4f0c838366364b3136e41ec790fce19dfa76
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@v6
-        if: matrix.suite != 'debug'
+        if: matrix.suite == 'lint' || matrix.suite == 'restore'
         with:
           ref: ${{ matrix.suite == 'lint' && '0a0980163727d2f475678b3c2d9d46519be277ab' || 'fb37b0fdc47cf4530a40ac4c60eca22ceed3ee96' }}
           path: candidate
@@ -88,7 +88,7 @@ jobs:
           python3 harness/engine/tests/install_sdk.py "${packages[@]}"
           for dir in harness baseline candidate; do
             [[ -d "$dir" ]] || continue
-            if [[ "$SUITE" != debug && "$dir" == harness ]]; then continue; fi
+            if [[ "$SUITE" != debug && "$SUITE" != optimized && "$dir" == harness ]]; then continue; fi
             cargo build --release --locked -p tandoor --manifest-path "$dir/engine/Cargo.toml"
             cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
             rm -rf "$dir/engine/target"
