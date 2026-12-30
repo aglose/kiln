@@ -22,6 +22,8 @@ final class Platform implements TestExecutionListener {
     }
 
     static void execute(List<String> inputs, List<Pattern> only, Path xml, String mode) throws Exception {
+        // A class at a time, because another process may take the next.
+        if (mode.equals("claim")) { each(inputs, name -> execute(List.of(name), only, xml, "batch")); return; }
         var request = LauncherDiscoveryRequestBuilder.request();
         if (!skippedClasses.isEmpty()) {
             request.filters((ClassNameFilter) name -> FilterResult.includedIf(!skippedClasses.contains(name)));
@@ -62,7 +64,7 @@ final class Platform implements TestExecutionListener {
         LauncherFactory.create().execute(request.build(), listener);
         for (var e : listener.cases.entrySet()) {
             var tests = e.getValue();
-            Files.writeString(xml.resolve("TEST-" + e.getKey() + ".xml"),
+            Files.writeString(report(xml, e.getKey()),
                 xml(e.getKey(), tests, start, tests.stream().mapToLong(Case::ms).sum(), "", ""));
         }
     }

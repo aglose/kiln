@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, optimized-edits, lint, lint-reads, lint-tune, lint-reuse, restore, tune, r8, device, all]
+        options: [debug, optimized, optimized-edits, lint, lint-reads, lint-tune, lint-reuse, restore, tune, r8, device, defaults, unsigned, all]
         default: debug
       plans:
         description: Plans of lint-tune, as a JSON list
@@ -40,7 +40,7 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'device' && inputs.suite != 'lint-tune' && inputs.suite != 'lint-reuse') || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && !contains(fromJSON('["tune","r8","device","defaults","unsigned","lint-tune","lint-reuse"]'), inputs.suite)) || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -141,12 +141,12 @@ jobs:
 
   # Which thread, heap and JIT settings suit a hosted runner. Shards rotate the order and run side by side.
   tune:
-    if: github.event_name == 'workflow_dispatch' && (inputs.suite == 'tune' || inputs.suite == 'r8' || inputs.suite == 'device')
+    if: github.event_name == 'workflow_dispatch' && contains(fromJSON('["tune","r8","device","defaults","unsigned"]'), inputs.suite)
     strategy:
       fail-fast: false
       matrix:
-        variant: ${{ fromJSON(inputs.suite == 'device' && '["device"]' || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
-        shard: [0, 1, 2, 3]
+        variant: ${{ fromJSON(contains(fromJSON('["device","unsigned"]'), inputs.suite) && format('["{0}"]', inputs.suite) || inputs.suite == 'r8' && '["benchmarkRelease"]' || '["debug","benchmarkRelease"]') }}
+        shard: ${{ fromJSON(inputs.suite == 'unsigned' && '[0]' || '[0, 1, 2, 3]') }}
     name: Tune ${{ matrix.variant }} (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -188,9 +188,18 @@ jobs:
         if: matrix.variant == 'device'
         run: python3 -Bu harness/engine/tests/homesafe_device_bench.py ${{ matrix.shard }}
       - name: Build with every setting and compare the APKs
-        if: matrix.variant != 'device'
+        if: inputs.suite == 'tune' || inputs.suite == 'r8'
         env: { SUITE: "${{ inputs.suite }}" }
         run: python3 -Bu harness/engine/tests/homesafe_tune.py ${{ matrix.variant }} ${{ matrix.shard }} "$SUITE"
+      - name: Compare the chosen threads and heap with the tuned ones
+        if: inputs.suite == 'defaults'
+        run: python3 -Bu harness/engine/tests/homesafe_defaults.py ${{ matrix.variant }} ${{ matrix.shard }}
+      - name: Compare an unsigned release bundle with a signed one and sign it afterwards
+        if: inputs.suite == 'unsigned'
+        run: |
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $RUNNER_TEMP/bundletool.jar" | sha256sum -c
+          python3 -Bu harness/engine/tests/homesafe_unsigned.py "$RUNNER_TEMP/bundletool.jar"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.suite }}-${{ matrix.variant }}-${{ matrix.shard }}

@@ -1,7 +1,8 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `lint-reads`, `lint-tune`, `lint-reuse`, `restore`, `tune`, `r8`, `device` or `all`. The nightly schedule measures debug on the
+`optimized`, `lint`, `lint-reads`, `lint-tune`, `lint-reuse`, `restore`, `tune`, `r8`,
+`device`, `defaults`, `unsigned` or `all`. The nightly schedule measures debug on the
 default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The Gradle comparisons use HomeSafe
@@ -91,6 +92,57 @@ On four-core runners with 16 GB, against two threads and a 3 GiB heap:
 At 6 GiB at least 7.5 GiB of the machine's memory was left. Java's thorough compiler
 (C2) shortens R8 itself but costs more in the Kotlin compiler, so C1 stays the default
 for Kotlin in a process that builds once.
+
+## Settings chosen by Tandoor
+
+Suite `defaults` compares unset `TANDOOR_THREADS` and `TANDOOR_HEAP` with the tuned
+values set by hand. The [eight-runner experiment](https://github.com/aglose/tandoor/actions/runs/52830414319)
+used engine `5e34f03`, HomeSafe
+[`915a19c`](https://github.com/codeAbode87/HomeSafe/commit/915a19c197659afcdc3ea7a8fa997384a8fb5baa)
+and Temurin 21. Each runner made alternating pairs of clean, offline builds with the
+action cache off. Without variables Tandoor chose four threads and 6 GiB on all six
+whole runners, which reported 15,701 or 15,983 MiB, and the job checks that. Before this
+change it chose 3 GiB for HomeSafe, which [took longer](#tuning).
+
+On runners 3 the timed builds ran in a systemd scope (cgroup v2) with `CPUQuota=200%`,
+`MemoryMax=7G` and no swap. There Tandoor saw 2 CPUs and 7,168 MiB and chose two threads
+and 3 GiB, the same as before this change. The kernel killed nothing.
+
+Values are set by hand / unset. RSS is the largest single process, and available memory
+is the minimum of the whole machine, also for the builds in a scope.
+
+| Build | Runner and pair | First | Wall (s) | Change | Peak RSS (MiB) | Available (MiB) |
+|---|---|---|---:|---:|---:|---:|
+| [Debug](https://github.com/aglose/tandoor/actions/runs/52830414319/job/163538445155) | 0.1 | set | 186.1 / 186.3 | +0.1% | 6363 / 6385 | 8579 / 8568 |
+| Debug | 0.2 | unset | 185.8 / 186.7 | +0.5% | 6427 / 6395 | 8535 / 8548 |
+| Debug | 0.3 | set | 185.2 / 186.3 | +0.6% | 6395 / 6412 | 8552 / 8534 |
+| [Debug](https://github.com/aglose/tandoor/actions/runs/52830414319/job/163538445396) | 1.1 | unset | 118.2 / 118.0 | -0.1% | 6399 / 6389 | 8294 / 8295 |
+| Debug | 1.2 | set | 120.5 / 121.3 | +0.7% | 6374 / 6405 | 8324 / 8295 |
+| Debug | 1.3 | unset | 121.9 / 119.7 | -1.8% | 6424 / 6427 | 8280 / 8251 |
+| [Debug](https://github.com/aglose/tandoor/actions/runs/52830414319/job/163538445225) | 2.1 | set | 116.4 / 115.1 | -1.1% | 6462 / 6442 | 8228 / 8247 |
+| Debug | 2.2 | unset | 114.9 / 115.9 | +0.9% | 6417 / 6377 | 8280 / 8325 |
+| Debug | 2.3 | set | 115.6 / 115.3 | -0.2% | 6365 / 6389 | 8334 / 8287 |
+| [Debug, 2 CPUs and 7 GB](https://github.com/aglose/tandoor/actions/runs/52830414319/job/163538445319) | 3.1 | unset | 248.0 / 248.3 | +0.1% | 3734 / 3745 | 11261 / 11249 |
+| Debug, 2 CPUs and 7 GB | 3.2 | set | 248.9 / 247.1 | -0.7% | 3742 / 3759 | 11252 / 11227 |
+| [Optimized](https://github.com/aglose/tandoor/actions/runs/52830414319/job/163538444852) | 0.1 | set | 401.8 / 398.1 | -0.9% | 5187 / 5231 | 9746 / 9710 |
+| Optimized | 0.2 | unset | 398.6 / 409.6 | +2.8% | 5162 / 5157 | 9784 / 9782 |
+| Optimized | 0.3 | set | 398.0 / 406.2 | +2.1% | 5217 / 5091 | 9723 / 9815 |
+| [Optimized](https://github.com/aglose/tandoor/actions/runs/52830414319/job/163538445308) | 1.1 | unset | 397.3 / 397.3 | +0.0% | 5135 / 5248 | 9788 / 9698 |
+| Optimized | 1.2 | set | 390.7 / 397.0 | +1.6% | 5233 / 5137 | 9679 / 9793 |
+| Optimized | 1.3 | unset | 396.4 / 395.7 | -0.2% | 5249 / 5158 | 9668 / 9759 |
+| [Optimized](https://github.com/aglose/tandoor/actions/runs/52830414319/job/163538445009) | 2.1 | set | 332.1 / 325.5 | -2.0% | 5154 / 5150 | 9790 / 9795 |
+| Optimized | 2.2 | unset | 329.5 / 328.1 | -0.4% | 5217 / 5191 | 9728 / 9754 |
+| Optimized | 2.3 | set | 332.9 / 333.8 | +0.3% | 5166 / 5159 | 9778 / 9770 |
+| [Optimized, 2 CPUs and 7 GB](https://github.com/aglose/tandoor/actions/runs/52830414319/job/163538445371) | 3.1 | unset | 507.0 / 495.6 | -2.2% | 3775 / 3753 | 11160 / 11191 |
+| Optimized, 2 CPUs and 7 GB | 3.2 | set | 510.0 / 514.7 | +0.9% | 3740 / 3739 | 11158 / 11191 |
+
+Both sides run with the same settings, so the differences of -2.2 to +2.8% show the
+noise between runs and not a gain. All debug APKs on the four runners had one SHA-256
+digest, and so had all optimized ones.
+
+Not measured: the 6 GiB heap on larger runners or in projects smaller than HomeSafe, real
+cgroup v1 machines (unit tests cover their limits), less than 7 GB, and Macs, whose
+choice did not change.
 
 ## Isolating R8
 
@@ -444,7 +496,7 @@ the largest single process in any run of the phase.
 | 7 | Edit in `core-model` | 121.0 / 124.5 | 106.3 / 103.6 | -14.5% | 4506 / 4747 |
 
 All report files had the same bytes on both sides, and again in a clean run after both
-edits. A run without a change takes about 0.02 s longer, because Tandoor looks for a
+edits. A run without a change took 0.01 to 0.04 s longer. Tandoor now also looks for a
 `pin-set` that may expire. On the fastest runner the second change alone saved less than
 the 3% that was asked of it.
 

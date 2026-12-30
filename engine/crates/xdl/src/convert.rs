@@ -498,6 +498,24 @@ pub fn compose_resources_disabled(m: &Json) -> bool {
         && verified_compose_hash(m["kmp"]["composeResourcesDisabled"]["plugin"].as_str())
 }
 
+/// The settings of a Gradle test task that change what its tests see or how they are chosen.
+fn test_run(at: &str, run: &Json) -> Vec<Fact> {
+    let mut f = vec![];
+    for field in ["includeClasses", "excludeClasses", "includeTests", "excludeTests", "includeTags", "excludeTags", "includeCategories", "excludeCategories"] {
+        f.extend(list(run, field).filter_map(Json::as_str).map(|x| Fact::of(format!("{at}.{field}"), quote(x))));
+    }
+    if let Some(n) = run["forkEvery"].as_u64().filter(|n| *n > 0) { f.push(Fact::one(format!("{at}.forkEvery"), n.to_string())); }
+    // Often half of this machine's cores. More than one says that the tests may run side by side.
+    if let Some(n) = run["forks"].as_u64().filter(|n| *n > 1) { f.push(Fact::one(format!("{at}.parallelForks"), n.min(64).to_string())); }
+    if run["platform"] == true { f.push(Fact::one(format!("{at}.junitPlatform"), "true")); }
+    f.extend(text(run, "heap").filter(|h| h != "512m").map(|h| Fact::one(format!("{at}.heap"), quote(&h))));
+    f.extend(list(run, "arguments").filter_map(Json::as_str).filter(|x| !x.starts_with("--add-opens=java.base/java.io=")).map(|x| Fact::of(format!("{at}.jvmArguments"), quote(x))));
+    for (n, v) in run["properties"].as_object().into_iter().flatten().filter_map(|(n, v)| Some((n, v.as_str()?))) {
+        f.push(Fact::one(format!("{at}.systemProperties[{}]", quote(n)), quote(v)));
+    }
+    f
+}
+
 /// Reviewed Compose Multiplatform plugin configuring a JVM desktop application.
 pub fn compose_desktop_verified(m: &Json) -> bool {
     m["kind"] == "jvmLibrary"
@@ -944,6 +962,9 @@ impl Names<'_> {
                             facts.push(Fact::one("jvm.moduleName", quote(n)));
                             any = true;
                         }
+                        let tests = test_run("jvm.tests", &cfg["testRun"]);
+                        any |= !tests.is_empty();
+                        facts.extend(tests);
                         if !any {
                             facts.push(Fact::one("jvm", "{}"));
                         }
@@ -1221,23 +1242,14 @@ impl Names<'_> {
         if kotlin_test_without_framework(m) { f.push(Fact::one("testing.unit.kotlinTestWithoutFramework", "true")); }
         if m["separateTestKapt"] == true { f.push(Fact::one("testing.unit.separateKapt", "true")); }
         if m["separateTestKsp"] == true { f.push(Fact::one("testing.unit.separateKsp", "true")); }
-        for field in ["includeClasses", "excludeClasses", "includeTests", "excludeTests", "includeTags", "excludeTags", "includeCategories", "excludeCategories"] {
-            f.extend(list(run, field).filter_map(Json::as_str).map(|x| Fact::of(format!("testing.unit.{field}"), quote(x))));
-        }
         if m["testFixtures"] == true {
             f.push(Fact::one("testing.fixtures", "{}"));
             if m["testFixturesResources"] == true {
                 f.push(Fact::one("testing.fixtures.androidResources", "true"));
             }
         }
-        if let Some(n) = run["forkEvery"].as_u64().filter(|n| *n > 0) { f.push(Fact::one("testing.unit.forkEvery", n.to_string())); }
-        if run["platform"] == true { f.push(Fact::one("testing.unit.junitPlatform", "true")); }
         f.extend(number(t, "targetSdk").map(|v| Fact::one("testing.targetSdk", v)));
-        f.extend(text(run, "heap").filter(|h| h != "512m").map(|h| Fact::one("testing.unit.heap", quote(&h))));
-        f.extend(list(run, "arguments").filter_map(Json::as_str).filter(|x| !x.starts_with("--add-opens=java.base/java.io=")).map(|x| Fact::of("testing.unit.jvmArguments", quote(x))));
-        for (n, v) in run["properties"].as_object().into_iter().flatten().filter_map(|(n, v)| Some((n, v.as_str()?))) {
-            f.push(Fact::one(format!("testing.unit.systemProperties[{}]", quote(n)), quote(v)));
-        }
+        f.extend(test_run("testing.unit", run));
         for (n, d) in t["devices"].as_object().into_iter().flatten() {
             if let (Some(device), Some(level)) = (text(d, "device"), d["apiLevel"].as_i64()) {
                 let image = text(d, "image").filter(|i| i != "aosp" && !i.is_empty()).map_or(String::new(), |i| format!(", image {}", quote(&i)));

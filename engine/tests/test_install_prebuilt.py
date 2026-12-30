@@ -1,6 +1,7 @@
 """Offline release and gh fixtures. Never execute the downloaded bytes."""
 
 import hashlib
+from http.client import IncompleteRead
 from io import BytesIO
 import json
 from pathlib import Path
@@ -90,6 +91,36 @@ class Installation(unittest.TestCase):
         self.downloads(HTTPError("fixture", 403, "", {}, None), DATA)
         with self.assertRaises(HTTPError):
             installer.install(COMMIT, DIGEST)
+        self.unchanged()
+
+    def test_a_broken_download_and_a_rate_limit_are_tried_again(self):
+        class Broken(BytesIO):
+            def read(self, *_):
+                raise IncompleteRead(b"fix")
+        self.downloads(HTTPError("fixture", 429, "", {}, None), Broken(), DATA)
+        self.assertEqual(installer.install(COMMIT, DIGEST), 0)
+        self.assertEqual(self.cli.read_bytes(), DATA)
+
+    def test_one_failed_lookup_of_the_attestation_is_tried_again(self):
+        self.downloads(DATA)
+        installer.subprocess.run.side_effect = [subprocess.CalledProcessError(1, "gh"), None]
+        self.assertEqual(installer.install(COMMIT, DIGEST), 0)
+        self.assertEqual(self.cli.read_bytes(), DATA)
+
+    def test_another_place_needs_a_digest_and_no_checkout(self):
+        place = self.cli.parents[2] / "new/folder/tandoor"
+        installer.subprocess.check_output.side_effect = AssertionError("looked at a checkout")
+        with self.assertRaises(ValueError):
+            installer.install(COMMIT, to=place)
+        self.downloads(DATA)
+        self.assertEqual(installer.install(COMMIT, DIGEST, place), 0)
+        self.assertEqual((place.read_bytes(), place.stat().st_mode & 0o777), (DATA, 0o755))
+        installer.subprocess.run.side_effect = subprocess.CalledProcessError(1, "gh")
+        place.unlink()
+        self.downloads(DATA)
+        with self.assertRaises(subprocess.CalledProcessError):
+            installer.install(COMMIT, DIGEST, place)
+        self.assertEqual(list(place.parent.iterdir()), [])
         self.unchanged()
 
     def test_only_missing_release_allows_fallback(self):

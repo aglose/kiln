@@ -167,6 +167,8 @@ jobs:
           key: compose-import-v1-${{ runner.os }}-gradle-9.9.4-${{ hashFiles('engine/tests/compose_import.py') }}
       - name: Verify JVM and Android imports and reject unsupported settings
         run: env -u CI python3 -u engine/tests/compose_import.py
+      - name: Compare desktop UI tests and their pictures with Gradle
+        run: env -u CI python3 -u engine/tests/kmp_desktop_tests.py
       - name: Save verified Compose fixture dependencies
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && steps.compose-deps.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
@@ -255,6 +257,8 @@ jobs:
         run: python3 -B ../tests/bundletool_splits.py "$RUNNER_TEMP/bundletool.jar"
       - name: Run JUnit 4 and Jupiter together and catch a missing engine
         run: python3 ../tests/junit.py
+      - name: Run one module's test classes in several processes
+        run: python3 ../tests/parallel_forks.py
       - name: Compare separate and combined locked builds and host tests
         run: python3 -B ../tests/build_test.py
       - name: Add and remove the only class in a module
@@ -269,6 +273,8 @@ jobs:
         run: python3 ../tests/compose_mapping.py
       - name: Verify APK signing from Android 5 and JCEKS bundle signatures
         run: python3 ../tests/legacy_signing.py
+      - name: Build without a key, compare with the signed files and sign afterwards
+        run: python3 -u ../tests/unsigned.py "$RUNNER_TEMP/bundletool.jar"
 
   lint:
     name: Lint parity and Android task detection
