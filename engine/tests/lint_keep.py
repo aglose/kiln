@@ -5,6 +5,7 @@ groups run, a few side by side, otherwise only the named ones. Needs tandoor in 
 24.0 of its command line tools, whose checks Tandoor knows.
 """
 from concurrent.futures import ThreadPoolExecutor
+from difflib import unified_diff
 from hashlib import sha256
 import json
 import os
@@ -143,7 +144,12 @@ class Project:
         print(f"{self.name}: {what}: ran {sorted(self.ran())}", flush=True)
         assert self.ran() == ran, (what, self.ran(), ran, report["warnings"])
         assert report["reused"] == len(ALL - ran), (what, report)
-        assert (report["ok"], self.state(report)) == self.clean(), what
+        ok, state = self.clean()
+        for ours, clean in zip(self.state(report), state):
+            for (name, a), (_, b) in zip([("text", ours[2].encode()), *ours[3]], [("text", clean[2].encode()), *clean[3]]):
+                difference = unified_diff(b.decode().splitlines(), a.decode().splitlines(), "clean", str(name), lineterm="", n=1)
+                assert a == b, "\n".join([f"{what}, {ours[0]}", *list(difference)[:40]])
+        assert (report["ok"], self.state(report)) == (ok, state), what
         return report
 
     def interrupt(self, act):
