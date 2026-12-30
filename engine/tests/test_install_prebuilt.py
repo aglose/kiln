@@ -9,7 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import install_prebuilt as installer
@@ -36,6 +36,7 @@ class Installation(unittest.TestCase):
         for target, value in [
             ("platform.system", "Linux"), ("platform.machine", "x86_64"),
             ("subprocess.check_output", COMMIT + "\n"), ("subprocess.run", None), ("urlopen", None),
+            ("time.sleep", None),
         ]:
             p = patch("install_prebuilt." + target, return_value=value)
             p.start()
@@ -50,7 +51,7 @@ class Installation(unittest.TestCase):
 
     def test_install(self):
         self.downloads(META, SUM, DATA)
-        self.assertEqual(installer.install(COMMIT, DIGEST), 0)
+        self.assertEqual(installer.install(COMMIT), 0)
         base = f"https://github.com/aglose/tandoor/releases/download/{TAG}/tandoor-linux-x64"
         self.assertEqual([c.args[0] for c in installer.urlopen.call_args_list], [
             f"https://api.github.com/repos/aglose/tandoor/releases/tags/{TAG}", base + ".sha256", base])
@@ -63,6 +64,33 @@ class Installation(unittest.TestCase):
         self.assertEqual(Path(args[3]).name, "tandoor-linux-x64")
         self.assertEqual(self.cli.read_bytes(), DATA)
         self.assertEqual(self.cli.stat().st_mode & 0o777, 0o755)
+
+    def test_a_pinned_digest_needs_no_release_lookup(self):
+        self.downloads(DATA)
+        self.assertEqual(installer.install(COMMIT, DIGEST), 0)
+        installer.urlopen.assert_called_once()
+        self.assertNotIn("api.github.com", installer.urlopen.call_args.args[0])
+        installer.subprocess.run.assert_called_once()
+        self.assertEqual(self.cli.read_bytes(), DATA)
+
+    def test_a_missing_binary_for_a_pin_is_not_a_fallback(self):
+        self.downloads(HTTPError("fixture", 404, "", {}, None))
+        with self.assertRaises(HTTPError):
+            installer.install(COMMIT, DIGEST)
+        self.unchanged()
+
+    def test_only_server_and_network_errors_are_tried_again(self):
+        self.downloads(HTTPError("fixture", 502, "", {}, None), URLError("reset"), DATA)
+        self.assertEqual(installer.install(COMMIT, DIGEST), 0)
+        self.cli.write_bytes(b"previous")
+        self.cli.chmod(0o644)
+        self.downloads(*[URLError("reset")] * 3)
+        with self.assertRaises(URLError):
+            installer.install(COMMIT, DIGEST)
+        self.downloads(HTTPError("fixture", 403, "", {}, None), DATA)
+        with self.assertRaises(HTTPError):
+            installer.install(COMMIT, DIGEST)
+        self.unchanged()
 
     def test_only_missing_release_allows_fallback(self):
         missing = HTTPError("fixture", 404, "", {}, None)
@@ -85,14 +113,17 @@ class Installation(unittest.TestCase):
         self.unchanged()
 
     def test_wrong_release_or_checksum(self):
-        for meta, checksum, data, pin in [
-            (META.replace(b"engine-", b"wrong-"), SUM, DATA, None),
-            (META, SUM, DATA + b"x", None), (META, SUM + SUM, DATA, None),
-            (META, SUM, DATA, "0"*64), (META, SUM.strip(), DATA, None),
+        for meta, checksum, data in [
+            (META.replace(b"engine-", b"wrong-"), SUM, DATA),
+            (META, SUM, DATA + b"x"), (META, SUM + SUM, DATA),
+            (META, SUM.strip(), DATA),
         ]:
             self.downloads(meta, checksum, data)
             with self.assertRaises(ValueError):
-                installer.install(COMMIT, pin)
+                installer.install(COMMIT)
+        self.downloads(DATA)
+        with self.assertRaises(ValueError):
+            installer.install(COMMIT, "0"*64)
         installer.subprocess.run.assert_not_called()
         self.unchanged()
 
