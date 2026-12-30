@@ -19,7 +19,8 @@ pub type Table = Mutex<BTreeMap<String, Arc<Forked>>>;
 type Export<'a> = Option<&'a Mutex<BTreeMap<String, crate::axiom::Launch>>>;
 
 pub struct Forked { run: Run, claims: PathBuf, /// Why processes ended early.
-    broken: Mutex<Vec<String>> }
+    broken: Mutex<Vec<String>>, /// From when to when processes were at work. Those that waited for a thread until no class was left do not count.
+    at_work: Mutex<Option<(Instant, Instant)>> }
 
 /// Axiom records one class per process, and Paparazzi writes one report for all classes.
 pub fn wanted(t: &Module, want: &Want) -> bool { t.testing.parallel_forks > 1 && want.capture.is_none() && !t.features.paparazzi }
@@ -83,7 +84,7 @@ impl Engine {
             r.classes = fs::read_to_string(&names).map_err(err(&names))?.lines().map(String::from).collect();
         }
         order(&mut r.classes, &r.times);
-        Ok(Forked { run: r, claims, broken: Mutex::default() })
+        Ok(Forked { run: r, claims, broken: Mutex::default(), at_work: Mutex::default() })
     }
 
     /// One process, and with `forkEvery` a new one after each so many classes, until no class is left.
@@ -96,12 +97,15 @@ impl Engine {
             // The others take the rest. What this one left open is found at the end.
             if !end.success() { f.broken.lock().unwrap().push(format!("process {i} of the tests ended early ({end}):\n{}", tail(&log(r, i)))); break; }
         }
-        if starts > 0 { crate::files::put(&r.at.join(format!("forks/{i}.starts")), starts.to_string().as_bytes())?; self.worked(&format!("{} test fork {i}", t.path), since, "test classes were left"); }
+        if starts > 0 {
+            let mut w = f.at_work.lock().unwrap(); *w = Some((w.map_or(since, |x| x.0.min(since)), Instant::now())); drop(w);
+            crate::files::put(&r.at.join(format!("forks/{i}.starts")), starts.to_string().as_bytes())?; self.worked(&format!("{} test fork {i}", t.path), since, "test classes were left");
+        }
         Ok(())
     }
 
     fn fork_end(&self, t: &Module, want: &Want, f: Forked) -> Res<Outcome> {
-        let Forked { run: r, claims, broken } = f; let mut texts = vec![]; let mut all = fs::File::create(r.at.join("test.log")).map_err(|e| e.to_string())?;
+        let Forked { run: r, claims, broken, at_work } = f; let seconds = at_work.into_inner().unwrap().map_or(0.0, |(a, b)| (b - a).as_secs_f32()); let mut texts = vec![]; let mut all = fs::File::create(r.at.join("test.log")).map_err(|e| e.to_string())?;
         for i in 1..=t.testing.parallel_forks {
             let starts = fs::read_to_string(r.at.join(format!("forks/{i}.starts"))).ok().and_then(|x| x.parse().ok()).unwrap_or(0); if starts == 0 { continue; }
             texts.push((fs::read_to_string(said(&r, i)).unwrap_or_default(), starts));
@@ -116,7 +120,7 @@ impl Engine {
         cases.extend(why.into_iter().map(|w| { let (message, trace) = w.split_once('\n').map_or((w.clone(), String::new()), |(a, b)| (a.to_string(), b.to_string())); Case { class: t.tests.clone().unwrap_or_default(), name: "the process".into(), how: How::Failed, ms: 0, message, trace } }));
         crate::files::put(&r.said, text.as_bytes())?;
         for d in [&claims, &r.at.join("forks"), &r.at.join("tmp")] { remove(d)?; }
-        self.end_tests(t, want, r, cases, &text)
+        self.end_tests(t, want, r, cases, &text, seconds)
     }
 }
 

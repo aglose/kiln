@@ -430,12 +430,12 @@ impl Engine {
             let tail = tail(&log);
             if cases.is_empty() && open.is_none() { return Err(format!("the process for the tests did not start ({end}):\n{tail}")); } cases.push(Case { class: open.unwrap_or_else(|| t.tests.clone().unwrap_or_default()), name: "the process".into(), how: How::Failed, ms: 0, message: format!("the process that ran the tests ended in the middle ({end})"), trace: tail });
         }
-        self.end_tests(t, want, r, cases, &text)
+        let seconds = r.now.elapsed().as_secs_f32(); self.end_tests(t, want, r, cases, &text, seconds)
     }
 
     /// Keeps the result if the same tests need not run again with the same input.
-    pub(crate) fn end_tests(&self, t: &Module, want: &Want, r: Run, cases: Vec<Case>, text: &str) -> Res<Outcome> {
-        let seconds = r.now.elapsed().as_secs_f32(); let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() && want.capture.is_none() {
+    pub(crate) fn end_tests(&self, t: &Module, want: &Want, r: Run, cases: Vec<Case>, text: &str, seconds: f32) -> Res<Outcome> {
+        let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() && want.capture.is_none() {
             let mut gives = vec![seconds.to_string()];
             if t.features.paparazzi { gives.push(self.paparazzi_reports(&r.at)?); }
             gives.push(result_stamp(text));
