@@ -80,6 +80,7 @@ impl<'e> Look<'e> {
                 Kind::Told => self.sum(p),
                 Kind::Module => self.module(p, &modules),
                 Kind::Checks => checks(p).and_then(|()| self.sum(p)),
+                Kind::Sources => self.sources(p),
             })
         });
         let Ok(sums) = sums else { return jobs.iter().map(|_| Err("its inputs could not be read".into())).collect() };
@@ -129,6 +130,10 @@ impl<'e> Look<'e> {
             line(&mut t, "day", String::from_utf8_lossy(&day.stdout).trim(), "");
         }
         line(&mut t, "root", &s(&fs::canonicalize(&self.e.p.root).map_err(files::err(&self.e.p.root))?), "");
+        // A baseline may name libraries below it, by the way that links lead.
+        let gradle = std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".gradle")));
+        let gradle = gradle.map(|g| fs::canonicalize(&g).unwrap_or(g)).unwrap_or_default();
+        line(&mut t, "gradle", &s(&gradle), "");
         let java = &self.e.java;
         line(&mut t, "java", &s(java), &s(&fs::canonicalize(java).map_err(files::err(java))?));
         let mut read: Vec<PathBuf> = ["release", "lib/modules", "lib/tzdb.dat"].iter().map(|f| java.join(f)).collect();
@@ -206,6 +211,32 @@ impl<'e> Look<'e> {
         Ok(format!("module {}", hash(parts)))
     }
 
+    /// Every source below a folder, wherever it is: the only files that lint takes from a folder with sources.
+    fn sources(&self, dir: &Path) -> Res<String> {
+        if !dir.is_dir() {
+            return self.sum(dir);
+        }
+        let mut found = vec![];
+        let mut open = vec![dir.to_path_buf()];
+        while let Some(d) = open.pop() {
+            for f in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let p = f.path();
+                match f.file_type() {
+                    Ok(t) if t.is_dir() => open.push(p),
+                    _ if ["java", "kt", "kts"].iter().any(|e| p.extension() == Some(OsStr::new(e))) && p.is_file() => found.push(p),
+                    _ => {}
+                }
+            }
+        }
+        found.sort();
+        let mut parts = vec![];
+        for f in found {
+            parts.push(files::below(&f, dir));
+            parts.push(self.sum(&f)?);
+        }
+        Ok(format!("sources {}", hash(parts)))
+    }
+
     /// Settings that lint finds by itself: it asks for them in every folder above a file.
     fn beside(&self, dir: &Path) -> Res<String> {
         let mut t = String::new();
@@ -240,6 +271,7 @@ enum Kind {
     Told,
     Module,
     Checks,
+    Sources,
 }
 impl Kind {
     fn name(self) -> &'static str {
@@ -247,6 +279,7 @@ impl Kind {
             Kind::Told => "told",
             Kind::Module => "module",
             Kind::Checks => "checks",
+            Kind::Sources => "sources",
         }
     }
 }
@@ -267,11 +300,21 @@ fn named(job: &Job) -> Res<Named> {
         let Some(p) = n.attribute("file").or(n.attribute("dir")).map(PathBuf::from) else {
             return Err(format!("<{}> names no file", n.tag_name().name()));
         };
-        if n.has_tag_name("module") && n.children().filter(|c| c.is_element()).all(|c| matches!(c.tag_name().name(), "merged-manifest" | "dep")) {
-            // The app next to one library: it has no files of its own here, only a manifest. In its folder lint asks for
-            // nothing but these and the settings above. Taking all of it would run every library again for the app.
-            paths.extend(["assets", "proguard.cfg", "proguard-project.txt"].map(|f| (Kind::Told, p.join(f))));
-            continue;
+        if n.has_tag_name("module") {
+            let children = || n.children().filter(|c| c.is_element());
+            // Without sources of its own, lint takes every one below the folder of a module, also what a build left there.
+            if !children().any(|c| c.has_tag_name("src") && c.attribute("generated") != Some("true") && c.attribute("test") != Some("true")) || n.attribute("test") == Some("true") {
+                paths.insert((Kind::Sources, p.clone()));
+            }
+            // The app next to one library: it has no files of its own here, only a manifest. Apart from sources lint asks
+            // for nothing in its folder but these and the settings above.
+            if children().all(|c| matches!(c.tag_name().name(), "merged-manifest" | "dep")) {
+                paths.extend(["assets", "proguard.cfg", "proguard-project.txt"].map(|f| (Kind::Told, p.join(f))));
+                continue;
+            }
+        }
+        if n.has_tag_name("src") {
+            paths.extend(roots(&p).into_iter().map(|r| (Kind::Sources, r)));
         }
         paths.insert(match n.tag_name().name() {
             "module" => (Kind::Module, p),
@@ -280,6 +323,30 @@ fn named(job: &Job) -> Res<Named> {
         });
     }
     Ok(Named { paths })
+}
+
+/// The folders that lint may take for the root of the packages when it is given this source. It looks at all sources below.
+/// Lint reads the first `package` that is not in a comment. This takes every one, which gives a folder too many at worst.
+fn roots(source: &Path) -> BTreeSet<PathBuf> {
+    let Some(parent) = source.parent() else { return BTreeSet::new() };
+    let mut found = BTreeSet::from([parent.to_path_buf()]);
+    let kotlin = source.extension() == Some(OsStr::new("kt"));
+    if !kotlin && source.extension() != Some(OsStr::new("java")) {
+        return found;
+    }
+    let text = fs::read(source).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let folder: Vec<char> = parent.to_string_lossy().chars().collect();
+    for (at, word) in text.match_indices("package") {
+        let name: Vec<char> = text[at + word.len()..].chars().take_while(|&c| c != ';' && !(c == '\n' && kotlin))
+            .filter(|&c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.')).take(folder.len() + 1).collect();
+        // A dot stands for any character, as it does there.
+        let Some(start) = folder.len().checked_sub(name.len()) else { continue };
+        if name.iter().zip(&folder[start..]).all(|(a, b)| a == b || *a == '.') {
+            found.insert(PathBuf::from(folder[..start].iter().collect::<String>()));
+        }
+    }
+    found
 }
 
 /// The file that follows an argument.
@@ -328,7 +395,7 @@ fn variables(all: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>
 /// Java options that change how fast something runs or where it finds the network, but not what lint reads.
 fn harmless(o: &str) -> bool {
     let starts = |l: &[&str]| l.iter().any(|p| o.starts_with(p));
-    starts(&["-Xmx", "-Xms", "-Xmn", "-Xss", "-Duser.home=", "-Dfile.encoding=", "-Djava.awt.headless=", "-Djava.io.tmpdir=", "-Dhttp.", "-Dhttps."])
+    starts(&["-Xmx", "-Xms", "-Xmn", "-Xss", "-Dfile.encoding=", "-Djava.awt.headless=", "-Djava.io.tmpdir=", "-Dhttp.", "-Dhttps."])
         || o.starts_with("-XX:") && !o.contains("Flags") && !o.contains("File") && !o.contains("Path")
 }
 
@@ -521,6 +588,21 @@ mod tests {
         assert_eq!(calls(&b).unwrap(), [("java/lang/System".into(), "currentTimeMillis".into(), "()J".into())]);
         assert!(calls(&b[..b.len() - 1]).is_none());
         assert!(calls(b"PK").is_none());
+    }
+
+    #[test]
+    fn sources_lead_to_every_folder_that_lint_may_look_into() {
+        let d = std::env::temp_dir().join(files::unique());
+        let of = |path: &str, text: &str| {
+            let f = d.join(path);
+            files::write(&f, text.as_bytes()).unwrap();
+            roots(&f).into_iter().map(|r| r.strip_prefix(&d).unwrap().to_string_lossy().trim_end_matches('/').to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(of("src/a/b/C.kt", "// package x\n@file:Suppress(\"x\")\npackage a.b\nclass C"), ["src", "src/a/b"]);
+        assert_eq!(of("src/a/b/D.java", "/* package b; */ package a . b;\nclass D {}"), ["src", "src/a", "src/a/b"]);
+        assert_eq!(of("src/a/b/E.kt", "package other\n"), ["src/a/b"]);
+        assert_eq!(of("src/a/b/build.gradle.kts", "package a.b\n"), ["src/a/b"]);
+        files::remove(&d).unwrap();
     }
 
     #[test]

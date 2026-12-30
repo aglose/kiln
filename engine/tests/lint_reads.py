@@ -46,7 +46,7 @@ exec "{JAVA}/bin/java" "$@"
 
 
 def asked(trace, cwd):
-    """Every path with whether something was there and whether a folder was opened to list it."""
+    """Every path with whether something was there, whether a folder was opened to list it, and whether anything opened it."""
     seen = {}
     with open(trace, encoding="utf-8", errors="surrogateescape") as lines:
         for line in lines:
@@ -56,21 +56,26 @@ def asked(trace, cwd):
             call, text, rest = m.groups()
             path = ast.literal_eval(f'b"{text}"').decode("utf-8", "surrogateescape")
             path = os.path.normpath(os.path.join(cwd, path))
-            there, listed = seen.get(path, (False, False))
-            seen[path] = (there or "= -1 " not in rest, listed or "O_DIRECTORY" in rest)
+            there, listed, opened = seen.get(path, (False, False, False))
+            seen[path] = (there or "= -1 " not in rest, listed or "O_DIRECTORY" in rest, opened or call.startswith("open"))
     return seen
 
 
 class Inputs:
     def __init__(self, root, module):
         self.root, self.out = root, root / ".tandoor"
-        self.files, self.folders, self.modules, self.above = set(), set(), set(), set()
+        self.files, self.folders, self.modules, self.sources, self.above = set(), set(), set(), set(), set()
         for line in (module / "inputs").read_text().splitlines():
             m = LINE.match(line)
-            if not m or m[1] not in ("told", "module", "checks", "tool", "beside", "descriptor", "java", "sdk", "root"):
+            if not m or m[1] not in ("told", "module", "checks", "tool", "beside", "descriptor", "java", "sdk", "root", "gradle", "sources"):
                 continue
             path = ast.literal_eval(m[2])
             if not path.startswith("/"):
+                continue
+            path = os.path.normpath(path)
+            if m[1] == "sources" and m[3].startswith("sources "):
+                self.sources.add(path)
+                self.above.update(map(str, Path(path).parents))
                 continue
             self.files.add(path)
             self.above.update(map(str, Path(path).parents))
@@ -79,11 +84,14 @@ class Inputs:
             elif m[1] == "module":
                 self.modules.add(path)
 
-    def names(self, path, listed):
+    def names(self, path, listed, opened):
         if path in self.files and not (listed and path not in self.folders | self.modules):
             return True
         p = Path(path)
         if any(str(a) in self.folders for a in p.parents):
+            return True
+        # Below a folder with sources lint walks through everything and takes the sources.
+        if any(str(a) in self.sources for a in (p, *p.parents)) and (p.suffix in (".java", ".kt", ".kts") or not opened or p.is_dir()):
             return True
         for a in p.parents if path not in self.modules else [p]:
             if str(a) in self.modules:
@@ -110,6 +118,8 @@ def explained(path, there, own):
         return "the folder of platforms, all of which are in the list"
     if JAVA in p.parents or p == JAVA:
         return "the JDK, which its release file stands for"
+    if re.match(re.escape(str(HOME)) + r"/(\.config$|\.config/)?(\.android(/(avd|cache|analytics\.settings|cache/api-versions-[^/]+\.bin))?)?$", path):
+        return "what lint made of the list of APIs in the SDK, and settings of the SDK's tools"
     if path.startswith((str(SDK) + "/", str(HOME) + "/")) or path in (str(SDK), str(HOME)):
         return None
     if path.startswith("/tmp/") and not there:
@@ -119,15 +129,15 @@ def explained(path, there, own):
     return None
 
 
-def kind(path, root):
+def kind(path, root, plain):
     p = Path(path)
-    if root != p and root not in p.parents:
+    if plain or root != p and root not in p.parents:
         return path
     parts = p.relative_to(root).parts
     return "/".join(["PROJECT", *(x if x in ("src", "build", "res", "assets", "libs", ".tandoor") else "*" for x in parts[:-1]), "*" + p.suffix])
 
 
-def audit(root, arguments):
+def audit(root, arguments, plain=False):
     command = ["tandoor", "lint", "--offline", "--once", "--json", *arguments]
     wrong, why, total = Counter(), Counter(), 0
     with TemporaryDirectory() as temp:
@@ -157,14 +167,14 @@ def audit(root, arguments):
             inputs, seen = Inputs(root, result.parent), asked(trace, root)
             assert len(seen) > 100, "strace saw nothing"
             total += len(seen)
-            for path, (there, listed) in seen.items():
-                if inputs.names(path, listed):
+            for path, (there, listed, opened) in seen.items():
+                if inputs.names(path, listed, opened):
                     continue
                 reason = explained(path, there, result.parent)
                 if reason:
                     why[reason] += 1
                 else:
-                    wrong[kind(path, root) + (" listed" if listed else "" if there else " (absent)")] += 1
+                    wrong[kind(path, root, plain) + (" listed" if listed else " opened" if opened and there else "" if there else " (absent)")] += 1
             print(f"module {kept.index(result) + 1} of {len(kept)}: {len(seen)} paths", flush=True)
     print(f"{total} paths in all")
     for reason, n in why.most_common():
@@ -186,7 +196,7 @@ def main():
         root = Path(folder).resolve() / "project"
         fixture(root)
         subprocess.run(["tandoor", "lint", "--once", "--json"], cwd=root, stdout=subprocess.DEVNULL)
-        audit(root, [])
+        audit(root, [], plain=True)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`, `lint`,
-`restore` or `all`. The nightly schedule measures debug on the default
+`lint-reads`, `restore` or `all`. The nightly schedule measures debug on the default
 branch. Pull requests run synthetic checks only. Each comparison uses one
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The source is the published revision named in homesafe_profile.py,
@@ -16,10 +16,13 @@ Warm repeats the command unchanged. Incremental adds a Kotlin class to core-mode
 Each command starts a new process. The gate compares the APKs, checks the added
 class and verifies byte parity against a clean Tandoor rebuild after the edit.
 
-Lint compares two pinned engine commits on the same published source and requires
-matching reports. Restore compares two pinned engines using the public release
-example with separate action cache keys. These manual experiments remain pinned
-so future changes to the default branch do not change the candidates.
+Lint compares the branch it is started on with the last commit before lint kept
+its results, on the same published source, and requires matching reports. See
+[lint that skips](#lint-that-skips). `lint-reads` measures no time. It checks with
+strace that everything lint reads decides whether it runs again.
+Restore compares two pinned engines using the public release
+example with separate action cache keys, so future changes to the default branch
+do not change the candidates.
 
 Only aggregate measurements, per-run numbers and hashes are archived. For debug
 and lint, the summary reports median elapsed time and the largest individual

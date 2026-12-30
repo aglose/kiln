@@ -176,6 +176,12 @@ def edits(p):
           '<uses-permission android:name="android.permission.READ_CONTACTS"/></manifest>')
     # Every library sees what the app may do.
     p.check("a permission in the manifest of :leaf", ALL)
+    # Lint gets the app next to each library, and then takes all sources in its folder.
+    write(r / "app/src/main/java/keep/app/App.java", "package keep.app;\npublic class App { }\n")
+    p.check("a source of :app", ALL)
+    # :other has no sources, so lint takes those that another build left in its folder.
+    write(r / "other/build/generated/keep/other/Made.java", "package keep.other;\npublic class Made { }\n")
+    p.check("a source in the build folder of :other", {":other"})
 
 
 def settings(p):
