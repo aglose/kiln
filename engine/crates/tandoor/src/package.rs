@@ -256,7 +256,7 @@ impl Engine {
         })?; Ok(())
     }
     /// AGP applies the consuming variant's setting to the entire merged resource set.
-    fn pseudo_locales(&self) -> bool {
+    pub(crate) fn pseudo_locales(&self) -> bool {
         self.p.module(&self.app).and_then(|m| m.android.as_ref())
             .is_some_and(|a| a.build_types.iter().any(|b| b.name == self.v.build_type && b.pseudo_locales_enabled))
     }
