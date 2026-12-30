@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, optimized, lint, lint-reads, restore, tune, r8, device, all]
+        options: [debug, optimized, lint, lint-reads, restore, tune, r8, device, clean, all]
         default: debug
 permissions: { contents: read }
 
@@ -36,7 +36,7 @@ jobs:
           python3 -B tests/test_model_init.py
 
   benchmark:
-    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'device') || github.event_name == 'schedule'
+    if: (github.event_name == 'workflow_dispatch' && inputs.suite != 'tune' && inputs.suite != 'r8' && inputs.suite != 'device' && inputs.suite != 'clean') || github.event_name == 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -181,6 +181,55 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.suite }}-${{ matrix.variant }}-${{ matrix.shard }}
+          path: metrics.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # Clean debug builds of this branch and of the engine before it, on two or four threads.
+  clean:
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == 'clean'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    name: Clean debug (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      TANDOOR_CMDLINE_TOOLS: '24.0'
+      TANDOOR_STORE: ${{ github.workspace }}/store
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/checkout@v6
+        with:
+          repository: codeAbode87/HomeSafe
+          ref: 915a19c197659afcdc3ea7a8fa997384a8fb5baa
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: b1a2e6a843e297f1d992a16a3eb1e12fd8179092
+          path: baseline
+          persist-credentials: false
+      - name: Prepare tools outside measurements
+        run: |
+          set -euo pipefail
+          python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.0' \
+            'build-tools;36.0.0' 'build-tools;37.0.0' 'cmdline-tools;24.0' 'ndk;28.2.13676358'
+          for dir in harness baseline; do
+            cargo build --release --locked -p tandoor --manifest-path "$dir/engine/Cargo.toml"
+            cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
+            rm -rf "$dir/engine/target"
+          done
+      - name: Build and compare the APKs
+        run: python3 -Bu harness/engine/tests/homesafe_clean.py ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: clean-${{ matrix.shard }}
           path: metrics.json
           if-no-files-found: error
           retention-days: 30
