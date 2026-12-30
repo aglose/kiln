@@ -3,7 +3,8 @@
 Usage: homesafe_clean.py SHARD. Every build starts from an empty output tree and a store
 that holds only what was downloaded, as in a CI job that restores nothing else, so all
 libraries are converted. `shared` also has the converted libraries of an earlier build in
-its action cache, and none of its other actions. Then both engines build the same small
+its action cache, and none of its other actions. Next, each engine gets all actions that its
+own first build left, as in a job that restores the outputs of main. Then both engines build the same small
 edits in turn, each in a tree of its own. All APKs of the same sources must have the same bytes. Only
 durations, step names of the published revision and hashes are kept.
 """
@@ -67,15 +68,15 @@ def sample(done, busy, free):
             return
 
 
-def build(root, env, archive, store, binary, setting, *, libraries=None, first=False):
+def build(root, env, archive, store, binary, setting, *, actions=None, whole=False, first=False):
     shutil.rmtree(root, ignore_errors=True)
     root.mkdir()
     run(root, env, ["tar", "-xf", archive], "unpack")
     for part in store.iterdir() if store.is_dir() else []:
         if part.name != "files":
             shutil.rmtree(part) if part.is_dir() else part.unlink()
-    if libraries:
-        shutil.copytree(libraries, store / "actions")
+    if actions:
+        shutil.copytree(actions, store / "actions")
     subprocess.run(["sync"], check=True)
     busy, free, done = [], [], Event()
     watch = Thread(target=sample, args=(done, busy, free), daemon=True)
@@ -92,8 +93,8 @@ def build(root, env, archive, store, binary, setting, *, libraries=None, first=F
         raise ValueError
     steps = report["steps"]
     restored = sum("action cache" in s["why"] for s in steps)
-    # A setting that restored nothing, or more than libraries, would measure something else.
-    if bool(libraries) != bool(restored) or any(s["step"].startswith(":") and not s["step"].endswith(" fixed dex") for s in steps if "action cache" in s["why"]):
+    # A setting that restored nothing, or more than it was meant to, would measure something else.
+    if bool(actions) != bool(restored) or not whole and any(s["step"].startswith(":") and not s["step"].endswith(" fixed dex") for s in steps if "action cache" in s["why"]):
         raise ValueError
     return dict(setting=setting, **stats, apk=sha256(apk.read_bytes()).hexdigest(), cpu_seconds=round(busy[0], 1),
                 least_free_mib=min(free), restored=restored, steps=steps)
@@ -147,6 +148,13 @@ def small_table(rows):
     return "\n".join(out)
 
 
+def restored_table(rows):
+    a, b = ([r for r in rows if r["setting"] == name] for name in ("baseline", "harness"))
+    change = median(100 * (y["seconds"] / x["seconds"] - 1) for x, y in zip(a, b, strict=True))
+    lines = [f"|{name}|{' / '.join(str(r['seconds']) for r in l)}|{end}|{l[0]['restored']} of {len(l[0]['steps'])}|" for name, l, end in (("Baseline", a, ""), ("Harness", b, f"{change:+.1f}%"))]
+    return "\n".join(["|All actions restored|Seconds|Median change in pairs|Restored steps|", "|---|---|---:|---:|", *lines])
+
+
 def table(rows):
     out = ["|Setting|Seconds|Median change in pairs|CPU s|Peak MiB|MiB left|", "|---|---|---:|---|---:|---:|"]
     base = [r for r in rows if r["setting"] == "baseline"]
@@ -161,7 +169,7 @@ def table(rows):
 def main(shard):
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError
-    limits, rows, edits, sizes = LIMITS[shard % 2], [], [], {}
+    limits, rows, edits, whole, sizes = LIMITS[shard % 2], [], [], [], {}
     binaries, store = Path(os.environ["RUNNER_TEMP"]), Path(os.environ["TANDOOR_STORE"])
     cores = len({p.read_text() for p in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology/thread_siblings_list")})
     cpu = next((l.split(":")[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name")), "")
@@ -176,11 +184,11 @@ def main(shard):
         def save():
             """After every build, so that a later failure does not lose what was measured."""
             Path("metrics.json").write_text(json.dumps(dict(source=head, shard=shard, limits=limits, cpu=cpu, cpu_count=os.cpu_count(), cores=cores,
-                                                            harness=os.environ["GITHUB_SHA"], samples=rows, edits=edits, sizes=sizes), indent=1))
+                                                            harness=os.environ["GITHUB_SHA"], samples=rows, restored=whole, edits=edits, sizes=sizes), indent=1))
 
-        def measure(setting, binary, **more):
-            rows.append(build(root, env, archive, store, binaries / binary, setting, **more))
-            row = rows[-1]
+        def measure(setting, binary, to=rows, **more):
+            to.append(build(root, env, archive, store, binaries / binary, setting, **more))
+            row = to[-1]
             save()
             if row["apk"] != rows[0]["apk"]:
                 raise ValueError("APK bytes differ")
@@ -188,14 +196,21 @@ def main(shard):
         measure("downloads", "harness", first=True)
         sizes.update(all=size(store / "actions"), entries=keep_libraries(store / "actions", libraries), libraries=size(libraries))
         print(sizes, flush=True)
+        shutil.copytree(store / "actions", work / "harness-actions")
         for i in range(ROUNDS):
             for name in order(list(SETTINGS), shard // 2 + i):
                 binary, shared = SETTINGS[name]
-                measure(name, binary, libraries=libraries if shared else None)
+                measure(name, binary, actions=libraries if shared else None)
+                if name == "baseline" and i == 0:
+                    shutil.copytree(store / "actions", work / "baseline-actions")
+                    sizes["baseline"] = size(store / "actions")
+        for i in range(ROUNDS):
+            for name in order(["baseline", "harness"], shard // 2 + i):
+                measure(name, name, whole, actions=work / f"{name}-actions", whole=True)
         edits += small(work, env, archive, store, binaries, shard)
         save()
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-        print(f"## Clean debug, {limits}, {cores} cores, {cpu}\n\n{table(rows)}\n\n{small_table(edits)}\n\nAction cache in bytes: {sizes}", file=out)
+        print(f"## Clean debug, {limits}, {cores} cores, {cpu}\n\n{table(rows)}\n\n{restored_table(whole)}\n\n{small_table(edits)}\n\nAction cache in bytes: {sizes}", file=out)
 
 
 if __name__ == "__main__":
