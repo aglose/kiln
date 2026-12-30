@@ -17,13 +17,10 @@ from homesafe_bench import apk, add_probe, build_commands, REVISION
 from homesafe_tune import timed
 import secrets
 BUNDLE = False
-SETTINGS = {
-"kotlin": {"no-ic":"", "split":"", "session":"", "no-lookups":""},
-"c1": {"inline70":"-XX:C1MaxInlineSize=70", "inline20":"-XX:C1MaxInlineSize=20", "early":"-XX:CompileThresholdScaling=0.25", "late":"-XX:CompileThresholdScaling=4"},
-"c2": {"c2":"-XX:TieredStopAtLevel=4", "small":"-XX:TieredStopAtLevel=4 -XX:FreqInlineSize=100", "tiny":"-XX:TieredStopAtLevel=4 -XX:FreqInlineSize=40", "delayed":"-XX:TieredStopAtLevel=4 -XX:FreqInlineSize=100 -XX:Tier4InvocationThreshold=40000 -XX:Tier4MinInvocationThreshold=4800 -XX:Tier4CompileThreshold=60000 -XX:Tier4BackEdgeThreshold=320000"},
-"gc": {"young":"-XX:NewRatio=1", "initial":"-Xms6g", "two":"-XX:ParallelGCThreads=2", "g1":"-XX:-UseParallelGC -XX:+UseG1GC"}
-}
-SET=SETTINGS[sys.argv[1]]
+c2="-XX:TieredStopAtLevel=4 -XX:FreqInlineSize=40"
+trials = [("tiered",c2), ("lower",c2+" -XX:FreqInlineSize=20"), ("two",c2+" -XX:CICompilerCount=2"),
+          ("split",c2), ("initial",c2+" -Xms6g"), ("session",c2)]
+SET=dict(trials if sys.argv[1]=="left" else reversed(trials))
 REVISION = "915a19c197659afcdc3ea7a8fa997384a8fb5baa"
 if BUNDLE:
     VARIANT = "release"

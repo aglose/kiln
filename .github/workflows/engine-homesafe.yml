@@ -40,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.suite == 'profile-clean' && '["cold-kotlin","cold-c1","cold-c2","cold-gc"]' || inputs.suite == 'optimized-edits' && '["edits-0","edits-1"]' || inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
+        suite: ${{ fromJSON(inputs.suite == 'profile-clean' && '["cold-left","cold-right"]' || inputs.suite == 'optimized-edits' && '["edits-0","edits-1"]' || inputs.suite == 'all' && '["debug","optimized","lint","restore"]' || format('["{0}"]', inputs.suite || 'debug')) }}
     name: Hosted ${{ matrix.suite }} benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 240
