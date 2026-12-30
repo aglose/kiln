@@ -27,6 +27,7 @@ No absolute path is part of a key or of a stored result, except for [lint](#lint
 | `R.jar` snapshot | Kotlin's snapshot of a generated `R.jar` and its class index | Never |
 | Java | Classes, the classpath snapshot, and the class index | Annotation processors, data binding |
 | Dex / R dex | The dex files of a module (per class and joined) and `dex-R` | Incremental dexing |
+| Converted libraries | The dex files of each external library, the classes D8 needs once per app, and L8's dex files for a debuggable app | A library file of the project that changes during the build |
 | Shrink | Everything R8 leaves: dex files, `mapping.txt` and its other reports, small resources, Java resources, dynamic features | Keep rules that name another file, such as `-include`, `-applymapping` or `-printusage` |
 | One dex | The joined dex files of an application for users without R8 | Non-portable inputs |
 | Library dex | L8's dex files, and the mapping with their names | Non-portable inputs |
@@ -37,7 +38,7 @@ No absolute path is part of a key or of a stored result, except for [lint](#lint
 
 R8 sees the whole application, so an edit to any class, resource, keep rule or profile runs it again. What the cache saves is the release build that some trusted job already made from the same inputs, such as the base of a pull request. R8's thread count is not in the key: the release check compares a restored build with one on a single thread. A report that contains a folder of this machine is not kept.
 
-Kapt and packaging run every time they are needed. Converted external libraries and `R.jar` snapshots have their own folders in the store; large modules also keep a local incremental seed under `$TANDOOR_STORE/seeds` when the cache is enabled so a small edit on a fresh checkout can run incremental Kotlin compilation and per-class dexing. Seed restoration verifies the record checksum, file paths, contents and empty directories. Missing files, symlinks and damaged records force a full build. Kotlin seeding requires a compiler request without plugins or plugin options, including built-in integrations such as Compose and Metro. Those modules can still use eligible exact action hits and per-class dex seeds. A changed Kotlin input on a fresh checkout triggers whole-module compilation for them. This cache neither evicts nor uploads store-only artifacts.
+Kapt and packaging run every time they are needed. Converted external libraries and `R.jar` snapshots have their own folders in the store, which are looked at first and stay when the action cache is trimmed; large modules also keep a local incremental seed under `$TANDOOR_STORE/seeds` when the cache is enabled so a small edit on a fresh checkout can run incremental Kotlin compilation and per-class dexing. Seed restoration verifies the record checksum, file paths, contents and empty directories. Missing files, symlinks and damaged records force a full build. Kotlin seeding requires a compiler request without plugins or plugin options, including built-in integrations such as Compose and Metro. Those modules can still use eligible exact action hits and per-class dex seeds. A changed Kotlin input on a fresh checkout triggers whole-module compilation for them. This cache neither evicts nor uploads store-only artifacts.
 
 KSP exact hits alone provide no evidence that a processor ignores method bodies. The Hilt 2.59 declaration cache requires the reviewed provider set, matching Hilt and Dagger compiler checksums and the complete classpath key. A changed dependency still invalidates the entry.
 
@@ -163,7 +164,7 @@ For GitHub Actions, [`actions/compiled-outputs`](CI.md#compiled-outputs) does al
 - **Save only from pushes to the main branch**, never from a pull request, and not from `pull_request_target` or `workflow_run` with the code of one. On a machine that stays, give jobs with untrusted code another `TANDOOR_STORE`: whoever can write to the folder can write valid checksums.
 - **Use one `tandoor` binary for all jobs**, downloaded and not built in each. Another binary, JDK, operating system or processor finds nothing.
 - **Build the same variant.** A debug build shares no compiled Kotlin with a release if an option differs, and Compose reports are such an option.
-- External libraries become dex outside the action cache, in the store. A debug build on a new machine still converts them unless the job also has a trusted [store](CI.md).
+- External libraries converted to dex are among the actions. Only a new version of a library, D8, the JDK, `minSdk` or Tandoor converts them again, so a job gains from them even if all of its own code changed. A clean debug build of HomeSafe took [13% to 20% less time](HOSTED-BENCHMARKS.md#clean-debug-builds) with them alone, and one with all actions about 1 second instead of 36 to 42. They added 22 MB to its compressed cache entry of 45 MB. Each is kept twice on a machine that builds, here and in the store's `dex` folder.
 
 ## A whole APK
 
@@ -180,7 +181,7 @@ The action cache shares single steps, and a build that finds all of them still p
 
 - Another version of Tandoor, another JDK, operating system or processor finds nothing. Machines that share a server need the same `tandoor` binary.
 - A result larger than 512 MiB is not kept.
-- What a build finds in the rest of the store, such as an `R.jar` snapshot from a build with the cache off, does not become an action. Build with an empty store to fill the cache completely.
+- What a build finds in the rest of the store, such as a converted library or an `R.jar` snapshot from a build with the cache off, does not become an action. Build with an empty store to fill the cache completely.
 - An entry evicted by one build is simply made again by the next.
 - What the cache saves depends on the project and the network. See [the release restore below](#release-restores).
 

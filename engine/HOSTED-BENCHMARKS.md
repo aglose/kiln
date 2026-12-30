@@ -1,8 +1,8 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device` or `all`. The nightly schedule measures debug on the
-default branch. Pull requests run synthetic checks only. Each comparison runs on a
+`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device`,
+`clean` or `all`. The nightly schedule measures debug on the default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The Gradle comparisons use HomeSafe
 [`5c903fa`](https://github.com/codeAbode87/HomeSafe/commit/5c903fafb2c5d3898e03519ec8501ad559c2d217),
@@ -437,3 +437,140 @@ across runners. Every lock file stayed unchanged. The timings exclude later
 changes to share the heap setting and record the worker PID across variant
 folders, reuse the plan's D8 key and simplify diagnostics. This fixture uses
 one debug variant. It measures assembly only, excluding installation and tests.
+
+## Clean debug builds
+
+`gh workflow run engine-homesafe.yml --ref BRANCH -f suite=clean` builds the debug
+APK of HomeSafe
+[`915a19c`](https://github.com/codeAbode87/HomeSafe/commit/915a19c197659afcdc3ea7a8fa997384a8fb5baa)
+with the engine before these changes (main at `aa5f23c`) and with the branch. Four runners do
+this side by side, two with four threads and a 6 GiB heap and two with two threads and
+3 GiB, as in HomeSafe's CI. Every build gets a new checkout, one compiler JVM
+(`--once`) and a store that holds only downloads, so all 232 libraries are converted
+to dex. The order alternates. Another setting also has the converted libraries of an
+earlier build in its action cache and nothing else. Next, each engine gets all actions
+that its own first build left, as in a job that restores main's outputs. All APKs of a
+shard must have the same bytes. Then both engines build an unchanged tree and two small
+edits five times in turn, and the last edited APK must equal that of a clean build.
+
+### Where the time goes
+
+These numbers are from [a run](https://github.com/aglose/tandoor/actions/runs/52814037305)
+of the engine before the changes. Thread-seconds by kind of step:
+
+| Steps | 4 threads, EPYC 9V74 | 2 threads, Xeon 6975P-C |
+|---|---:|---:|
+| Kotlin | 307 | 178 |
+| Libraries to dex | 131 | 77 |
+| Modules to dex | 76 | 43 |
+| KSP | 20 | 6 |
+| Resources, linking, manifests | 3 | 3 |
+| Merging, packaging and signing | under 1 | under 1 |
+| Wall time (s) | 157–161 | 153–154 |
+
+- The first build, which also downloads, took only 2 to 3 seconds longer than later ones.
+- With two threads, both are busy to the end, so only less work helps.
+- With four threads, 154 of 157 seconds were one chain: `:resources` resources 1.8,
+  `:resources` Kotlin 61.0, `core-model` 4.3, `core-data` 15.9, `shared` 10.0, `kit` 4.6,
+  `fitness` 32.9, its dex 10.2 and the APK 0.2, and some short steps between them. The
+  first Kotlin compilation took 61 seconds next to three conversions of libraries, and
+  35 seconds if they were converted already. A hosted runner with four CPUs has two cores,
+  and two threads on one core slow each other down.
+- Memory never held a step back. At least 8.4 GiB stayed free with four threads and
+  10.8 GiB with two.
+
+### What changed
+
+1. **The action cache keeps converted libraries.** Before, they were only in the store's
+   `dex` folder, so a job that restored `actions` converted all of them again.
+2. **Libraries are converted on threads that nothing else needs,** if Tandoor has more
+   threads than the machine has cores. A conversion then starts only if no other step could,
+   and leaves one core to the others: on these runners one runs at a time while anything
+   else does. With as many threads as cores nothing changes.
+
+### Results
+
+[The final run](https://github.com/aglose/tandoor/actions/runs/52853981776), three
+rounds. Changes are medians of pairs on one runner. All 16 of these builds on a runner,
+with and without restored actions, had the same APK bytes.
+
+| Runner | Before (s) | Now (s) | Change | Now, with converted libraries (s) | Change |
+|---|---|---|---:|---|---:|
+| [0](https://github.com/aglose/tandoor/actions/runs/52853981776/job/163618416491), 4 threads, EPYC 9V74 | 156.1 / 156.6 / 156.5 | 150.7 / 149.9 / 150.7 | -3.7% | 131.7 / 129.9 / 130.1 | -16.9% |
+| [1](https://github.com/aglose/tandoor/actions/runs/52853981776/job/163618416777), 2 threads, Xeon 6975P-C | 156.9 / 154.0 / 155.0 | 158.9 / 157.3 / 154.9 | +1.3% | 137.1 / 135.6 / 133.3 | -12.6% |
+| [2](https://github.com/aglose/tandoor/actions/runs/52853981776/job/163618416542), 4 threads, EPYC 9V74 | 159.6 / 161.2 / 161.2 | 154.3 / 153.6 / 154.1 | -4.5% | 135.7 / 136.6 / 135.2 | -15.2% |
+| [3](https://github.com/aglose/tandoor/actions/runs/52853981776/job/163618416273), 2 threads, EPYC 9V74 | 166.0 / 165.5 / 166.3 | 169.7 / 165.7 / 167.2 | +0.5% | 141.2 / 141.0 / 141.3 | -15.0% |
+
+With four threads `:resources` Kotlin now takes 39 instead of 61 seconds, `shared` is
+compiled after 75 instead of 93 to 96 and `fitness` after 115 instead of 132 to 137. The
+conversions end last, with the build, rather than after 60 seconds. The machine spent 5%
+less CPU time (519 against 545 seconds) and is busy to the end, so the chain is no longer the limit.
+With two threads change 2 does nothing and the differences are noise.
+
+Converted libraries saved 12.6% to 16.9% here, and 13.6% to 20.2% in eight more jobs of runs
+[1](https://github.com/aglose/tandoor/actions/runs/52832541401) and
+[2](https://github.com/aglose/tandoor/actions/runs/52836148391). They take 61.4 MB in the
+action cache, or 22.2 MB of the 67.4 MB that a compressed cache entry with everything
+now has (45.2 MB before). That is 18 to 35 seconds of work, so it pays for itself on any
+connection above about 1 MB/s, and there is no switch for it.
+
+With all actions of an earlier build, 290 of 372 steps are restored instead of 57. What
+was left before was converting libraries:
+
+| Runner | Before (s) | Now (s) | Change |
+|---|---|---|---:|
+| 0 | 35.9 / 36.1 / 35.7 | 0.93 / 0.93 / 0.92 | -97.4% |
+| 1 | 36.7 / 36.9 / 36.8 | 1.03 / 1.02 / 1.04 | -97.2% |
+| 2 | 36.7 / 36.5 / 36.7 | 0.94 / 0.94 / 0.94 | -97.4% |
+| 3 | 41.7 / 41.4 / 41.5 | 1.25 / 1.25 / 1.24 | -97.0% |
+
+Small edits in a tree that was built before, medians of five, before / now in
+seconds. The 6.4% on runner 2 are 10 ms, and did not show on the others:
+
+| Runner | Unchanged | Edit in `fitness` | Edit in `core-model` |
+|---|---|---|---|
+| 0 | 0.156 / 0.150, -3.2% | 27.822 / 27.892, +0.5% | 9.524 / 9.581, +0.5% |
+| 1 | 0.137 / 0.137, +0.0% | 27.147 / 27.032, -0.2% | 8.766 / 8.668, -0.0% |
+| 2 | 0.152 / 0.163, +6.4% | 29.036 / 29.168, -0.2% | 10.001 / 10.076, -0.9% |
+| 3 | 0.175 / 0.178, +1.1% | 27.653 / 27.686, -0.4% | 9.429 / 9.457, +0.0% |
+
+For change 2 [a run](https://github.com/aglose/tandoor/actions/runs/52842422626) compared
+three rules on four runners, all with four threads (its check of the synthetic fixtures
+failed because the settings in the script had other names):
+
+| Runner | Two at a time, longest step first | Two at a time, others first | One at a time, others first (chosen) |
+|---|---:|---:|---:|
+| EPYC 7763 | -1.5% | -3.5% | -4.5% |
+| EPYC 9V74 | -2.5% | -3.3% | -5.4% |
+| Xeon 6973P-C | -1.4% | -1.9% | -5.2% |
+| Xeon 8370C | -4.6% | -5.7% | -6.7% |
+
+### Tried and rejected
+
+A change had to save about 3% on two runners. The APKs were the same unless noted. Runs:
+[A](https://github.com/aglose/tandoor/actions/runs/52814037305),
+[B](https://github.com/aglose/tandoor/actions/runs/52823851077), three rounds on each of
+four runners. Changes are medians of pairs on each runner.
+
+| Idea | Four threads | Two threads | Run |
+|---|---|---|---|
+| Full JIT (C2) for the compilers | +59% and +75% | +28% and +31% | A |
+| Heap at full size from the start, larger first metaspace | -1.0% and -0.1% | -1.4% and -0.4% | A |
+| Four JIT threads | -1.4% and +0.7% | +0.4% twice | B |
+| Holding conversions back with two threads as well | see change 2 | +0.8% to +1.7% | B |
+| Shorter code for Compose resource paths | -2.2% and -1.9% | -0.6% and -1.0% | B |
+
+- **Compose resource paths.** `:resources` starts the critical path. Joining the constant
+  parts of each path in the generated source cut its compile time on one machine from 13.9
+  to 12.4 seconds with the same classes, but little of that arrived in the whole build.
+  Explicit types and imports in that source saved nothing. `emptySet()` instead of
+  `setOf()` changed 55 classes.
+- **A class archive (CDS) for the compiler process.** A third compilation of the same
+  module in one JVM took as long as the first (14.3, 12.9 and 13.7 seconds), so starting
+  up is not what costs time.
+- **No verification of bytecode.** The build failed.
+- **Several backend threads in Kotlin** (`-Xbackend-threads`). Kotlin 2.5.0 generated wrong code.
+- **Compression, signing, linking, downloads and memory estimates** take too little time
+  or never hold a step back, as shown above.
+- **Splitting `:resources` or compiling against its header first** was not tried. Both add
+  work, which costs time with two threads.
