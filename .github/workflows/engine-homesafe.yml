@@ -17,7 +17,7 @@ on:
       suite:
         description: Hosted comparison
         type: choice
-        options: [debug, lint, restore, tune, all]
+        options: [debug, lint, lint-reads, restore, tune, all]
         default: debug
 permissions: { contents: read }
 
@@ -65,16 +65,17 @@ jobs:
           ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
           path: source
           persist-credentials: false
+      # Lint is compared with main before it kept results, restore with the revision before its change.
       - uses: actions/checkout@v6
-        if: matrix.suite != 'debug'
+        if: matrix.suite == 'lint' || matrix.suite == 'restore'
         with:
-          ref: bbcd4f0c838366364b3136e41ec790fce19dfa76
+          ref: ${{ matrix.suite == 'lint' && 'ff1650e0a0b2702d568b12953b38e5f2756a23d7' || 'bbcd4f0c838366364b3136e41ec790fce19dfa76' }}
           path: baseline
           persist-credentials: false
       - uses: actions/checkout@v6
-        if: matrix.suite != 'debug'
+        if: matrix.suite == 'restore'
         with:
-          ref: ${{ matrix.suite == 'lint' && '0a0980163727d2f475678b3c2d9d46519be277ab' || 'fb37b0fdc47cf4530a40ac4c60eca22ceed3ee96' }}
+          ref: fb37b0fdc47cf4530a40ac4c60eca22ceed3ee96
           path: candidate
           persist-credentials: false
       - name: Prepare tools outside measurements
@@ -88,12 +89,25 @@ jobs:
           python3 harness/engine/tests/install_sdk.py "${packages[@]}"
           for dir in harness baseline candidate; do
             [[ -d "$dir" ]] || continue
-            if [[ "$SUITE" != debug && "$dir" == harness ]]; then continue; fi
+            if [[ "$SUITE" == restore && "$dir" == harness ]]; then continue; fi
             cargo build --release --locked -p tandoor --manifest-path "$dir/engine/Cargo.toml"
-            cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$dir"
+            name=$dir
+            # The branch that was dispatched is what lint compares with main.
+            if [[ "$SUITE" == lint && "$dir" == harness ]]; then name=candidate; fi
+            cp "$dir/engine/target/release/tandoor" "$RUNNER_TEMP/$name"
             rm -rf "$dir/engine/target"
           done
+      - name: Compare what lint reads with what decides whether it runs again
+        if: matrix.suite == 'lint-reads'
+        run: |
+          set -euo pipefail
+          command -v strace || sudo apt-get install -y -q strace
+          mkdir "$RUNNER_TEMP/bin" && mv "$RUNNER_TEMP/harness" "$RUNNER_TEMP/bin/tandoor"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          (cd source && tandoor lint :androidApp --variant debug --once --locked --json >/dev/null 2>&1)
+          python3 -Bu harness/engine/tests/lint_reads.py source :androidApp --variant debug --locked
       - name: Measure paired builds and verify outputs
+        if: matrix.suite != 'lint-reads'
         run: |
           set -euo pipefail
           if [[ "$SUITE" == restore ]]; then
@@ -105,6 +119,7 @@ jobs:
             python3 -Bu harness/engine/tests/homesafe_bench.py "$SUITE"
           fi
       - uses: actions/upload-artifact@v7
+        if: matrix.suite != 'lint-reads'
         with:
           name: ${{ matrix.suite }}-metrics
           path: metrics.json

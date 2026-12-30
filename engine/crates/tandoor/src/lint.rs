@@ -1,13 +1,16 @@
 //! Run SDK lint on the selected variant without asking Gradle for a lint model.
-use crate::{build::Plan, engine::{android, Engine, Res}, files::{self, err}, sched::{self, Limits}, server::Out, How};
+use crate::{build::Plan, engine::{android, Engine, Res}, files::{self, err}, lint_keep::{Inputs, Job, Look}, sched::{self, Limits}, server::Out, How};
 use tandoor_android::zip::{self, Archive};
 use tandoor_xdl::project::{Bucket, Module, ModuleKind, On, Scope};
-use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, ffi::OsString, path::{Path, PathBuf}, process::Command, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, ffi::OsString, path::{Path, PathBuf}, process::{Command, Stdio}, sync::Arc};
 
 /// Runs several command lines of SDK lint in one process.
 const JOBS: &str = include_str!("LintJobs.java");
 /// What SDK lint gives a process of its own, in megabytes (`DEFAULT_JVM_OPTS` in its script).
 const LINT_HEAP: usize = 1024;
+
+/// There while the SDK's own script works on a report.
+const ALONE: &str = "alone";
 
 const REGISTRY: &str = "META-INF/services/com.android.tools.lint.client.api.IssueRegistry";
 
@@ -65,11 +68,12 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
     let e = Engine::open(p, lock, variant, &name, Arc::new(files::Store::open()))?;
     e.notes.lock().unwrap().extend(notes);
     let app = e.module(&name)?;
-    let reports = analyze(&e, app, vital, how.offline)?;
+    let (reports, reused) = analyze(&e, app, vital, how.offline)?;
+    e.finish_actions();
     let ok = reports.iter().all(|r| r["ok"] == true);
     let notes = e.notes.lock().unwrap();
     if how.json {
-        out('o', &serde_json::json!({"ok":ok, "vital":vital, "reports":reports, "warnings":*notes}).to_string());
+        out('o', &serde_json::json!({"ok":ok, "vital":vital, "reports":reports, "reused":reused, "warnings":*notes}).to_string());
     } else {
         for note in notes.iter() { out('o', &format!("warning: {note}")); }
         for r in reports { out('o', &format!("{}\n{}", r["module"].as_str().unwrap(), r["text"].as_str().unwrap())); }
@@ -80,7 +84,7 @@ pub fn run(root: &Path, module: Option<&str>, how: &How, vital: bool, out: &Out)
 pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
     if !app.lint.check_release_builds || e.debuggable(app) { return Ok(()); }
     let mut errors = vec![];
-    for r in analyze(e, app, true, offline)? {
+    for r in analyze(e, app, true, offline)?.0 {
         let text = r["text"].as_str().unwrap().trim();
         if r["ok"] != true { errors.push(format!("{}: {text}", r["module"].as_str().unwrap())); }
         else if !text.is_empty() && !text.starts_with("No errors or warnings") { e.notes.lock().unwrap().insert(text.into()); }
@@ -91,7 +95,7 @@ pub fn before_release(e: &Engine, app: &Module, offline: bool) -> Res {
 enum Report { Module, Combined, Test }
 
 /// One SDK lint command line and the files it has to write.
-struct Invocation { module: String, dir: PathBuf, out: PathBuf, args: Vec<OsString>, reports: Vec<PathBuf>, /// Bytes of source and resources. Only the order depends on it.
+struct Invocation { module: String, dir: PathBuf, out: PathBuf, model: PathBuf, args: Vec<OsString>, reports: Vec<PathBuf>, /// Bytes of source and resources. Only the order depends on it.
     size: u64 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -187,7 +191,8 @@ fn lint_tool(sdk: &Path, version: Option<&str>) -> Res<PathBuf> {
     Ok(tool)
 }
 
-fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serde_json::Value>> {
+/// The reports, and how many of them are from an earlier run.
+fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<(Vec<serde_json::Value>, usize)> {
     let sdk = e.sdk_root()?;
     let version = std::env::var_os("TANDOOR_CMDLINE_TOOLS");
     let tool = lint_tool(&sdk, version.as_ref().map(|v| v.to_str().unwrap_or_default()))?;
@@ -351,7 +356,7 @@ fn analyze(e: &Engine, app: &Module, vital: bool, offline: bool) -> Res<Vec<serd
         }
     }
     if combined { invocations.insert(0, e.lint_invocation(app, &production, Report::Combined, None, &sdk, vital, offline)?); }
-    e.run_lint(&tool, &invocations)
+    e.run_lint(&tool, &sdk, &invocations)
 }
 
 fn escape(s: &str) -> String {
@@ -992,15 +997,65 @@ impl Engine {
         let mut reports = vec![];
         for (enabled, format) in [(l.xml_report || aggregate_xml, "xml"), (l.sarif_report, "sarif")] {
             let file = out.join(format!("results.{format}"));
-            files::remove(&file)?;
-            if enabled { cmd.arg(format!("--{format}")).arg(&file); reports.push(file); }
+            if enabled { cmd.arg(format!("--{format}")).arg(&file); reports.push(file); } else { files::remove(&file)?; }
         }
         let args = cmd.get_args().map(OsString::from).collect();
-        Ok(Invocation { module: m.path.clone(), dir, out, args, reports, size: descriptor_size(modules) })
+        Ok(Invocation { module: m.path.clone(), dir, out, model, args, reports, size: descriptor_size(modules) })
     }
 
-    /// Every command line gets the same `Main` of SDK lint, whichever process it runs in. Results are in the order of `all`.
-    fn run_lint(&self, tool: &Path, all: &[Invocation]) -> Res<Vec<serde_json::Value>> {
+    /// What lint said before counts again if nothing it can see has changed. Every other command line gets the same
+    /// `Main` of SDK lint, whichever process it runs in. Results are in the order of `all`.
+    fn run_lint(&self, tool: &Path, sdk: &Path, all: &[Invocation]) -> Res<(Vec<serde_json::Value>, usize)> {
+        let jobs: Vec<Job> = all.iter().map(|i| Job { out: &i.out, descriptor: &i.model, reports: &i.reports,
+            args: i.args.iter().map(|a| a.to_string_lossy().into_owned()).collect() }).collect();
+        let look = Look::new(self);
+        let inputs = look.at(&jobs, tool, sdk);
+        let mut done: Vec<Option<(bool, String)>> = vec![];
+        for (i, (job, inputs)) in all.iter().zip(jobs.iter().zip(&inputs)) {
+            let known = inputs.as_ref().ok().map_or(Ok(None), |t| self.kept_lint(&format!("{} lint", i.module), job, t))?;
+            if known.is_none() { self.forget_lint(job)?; }
+            done.push(known);
+        }
+        let run: Vec<usize> = (0..all.len()).filter(|&i| done[i].is_none()).collect();
+        let reused = all.len() - run.len();
+        if !run.is_empty() {
+            // The SDK's script does not notice that a Tandoor before this one was killed, and may still write a report.
+            let shared: BTreeSet<usize> = run.iter().copied().filter(|&i| all[i].out.join(ALONE).exists()).collect();
+            for &i in &shared { files::remove(&all[i].out.join(ALONE))?; }
+            let new = self.analyze_now(tool, &run.iter().map(|&i| &all[i]).collect::<Vec<_>>())?;
+            // An edit while lint was at work: what it said may belong to neither state.
+            let after = look.at(&jobs, tool, sdk);
+            let still = look.still();
+            for (&i, (ok, text, whole)) in run.iter().zip(new) {
+                if whole && still && !shared.contains(&i) && matches!((&inputs[i], &after[i]), (Ok(a), Ok(b)) if a == b) {
+                    self.keep_lint(&format!("{} lint", all[i].module), &jobs[i], after[i].as_ref().unwrap(), ok, &text)?;
+                }
+                done[i] = Some((ok, text));
+            }
+        }
+        self.explain_unkept(all, &inputs);
+        let reports = all.iter().zip(done).map(|(i, done)| {
+            let (ok, text) = done.unwrap();
+            let files: Vec<_> = i.reports.iter().filter(|p| p.is_file()).collect();
+            serde_json::json!({"module":i.module, "ok":ok, "text":text, "files":files})
+        }).collect();
+        Ok((reports, reused))
+    }
+
+    /// Says why some reports are made anew each time.
+    fn explain_unkept(&self, all: &[Invocation], inputs: &[Inputs]) {
+        let mut by_reason: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (i, inputs) in all.iter().zip(inputs) {
+            if let Err(why) = inputs { by_reason.entry(why).or_default().push(&i.module); }
+        }
+        for (why, modules) in by_reason {
+            let who = if modules.len() <= 4 { modules.join(", ") } else { format!("{} modules", modules.len()) };
+            self.notes.lock().unwrap().insert(format!("{who}: lint runs each time, because {why}"));
+        }
+    }
+
+    /// Whether lint found nothing that fails, what it said, and whether that is all there was to say.
+    fn analyze_now(&self, tool: &Path, all: &[&Invocation]) -> Res<Vec<(bool, String, bool)>> {
         let mut done = self.lint_together(tool, all);
         let again = done.iter().filter(|r| r.is_none()).count();
         if again > 0 {
@@ -1009,30 +1064,33 @@ impl Engine {
         }
         done.resize_with(all.len(), || None);
         all.iter().zip(done).map(|(i, done)| {
-            let (ok, text) = match done { Some(r) => r, None => self.lint_alone(tool, i)? };
+            // Nobody counts what broke down in the script's process, so its result is good for this time only.
+            let (ok, text, whole) = match done { Some(r) => r, None => { let (ok, text) = self.lint_alone(tool, i)?; (ok, text, false) } };
             if ok && i.reports.iter().any(|p| !p.is_file()) { return Err(format!("{}: lint did not write its report: {text}", i.module)); }
-            let files: Vec<_> = i.reports.iter().filter(|p| p.is_file()).collect();
-            Ok(serde_json::json!({"module":i.module, "ok":ok, "text":text, "files":files}))
+            Ok((ok, text, whole))
         }).collect()
     }
 
     fn lint_alone(&self, tool: &Path, i: &Invocation) -> Res<(bool, String)> {
         for f in &i.reports { files::remove(f)?; }
+        let at_work = i.out.join(ALONE);
+        files::write(&at_work, b"")?;
         let r = Command::new(tool).current_dir(&i.dir).env("JAVA_HOME", &self.java).args(&i.args)
             .output().map_err(|e| format!("cannot run {}: {e}", tool.display()))?;
+        files::remove(&at_work)?;
         Ok((r.status.success(), format!("{}{}", String::from_utf8_lossy(&r.stdout), String::from_utf8_lossy(&r.stderr))))
     }
 
     /// Most of a module's time goes into starting lint and its Kotlin compiler. In one process they start once, and
     /// several modules run side by side. `None` for whatever did not come to a regular end here, for any reason, also
     /// if a check broke down: that is looked at again in a process of its own.
-    fn lint_together(&self, tool: &Path, all: &[Invocation]) -> Vec<Option<(bool, String)>> {
+    fn lint_together(&self, tool: &Path, all: &[&Invocation]) -> Vec<Option<(bool, String, bool)>> {
         let at_once = lint_at_once(self.threads, crate::engine::machine_memory(), all.len());
         let Some(home) = tool.parent().and_then(Path::parent) else { return vec![] };
         let jar = home.join("lib/lint-classpath.jar");
         // These hold options for the shell script to take apart.
         let options = ["JAVA_OPTS", "LINT_OPTS"].map(|v| std::env::var(v).unwrap_or_default()).join(" ");
-        if all.len() < 2 || !jar.is_file() || options.contains(['"', '\'', '\\', '$', '`']) { return vec![]; }
+        if !jar.is_file() || options.contains(['"', '\'', '\\', '$', '`']) { return vec![]; }
         // Java reads these two by itself.
         let known = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"].iter().fold(options.clone(), |all, v| format!("{all} {}", std::env::var(v).unwrap_or_default()));
         let start = || -> Res<Vec<PathBuf>> {
@@ -1058,7 +1116,11 @@ impl Engine {
                 // Checks also fail when no room is left for compiled code.
                 .arg("-XX:ReservedCodeCacheSize=512m").args(lint_tuning(&known)).arg(home_option)
                 .args(options.split_whitespace()).arg("-cp").arg(&jar).arg(&launcher).arg(at_once.to_string()).args(order.iter().map(|&i| &jobs[i]))
-                .stdin(std::process::Stdio::null()).output().map_err(|e| e.to_string())?;
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
+                    // Closed when lint has ended, or when this process has: then lint ends as well.
+                    let _open = child.stdin.take();
+                    child.wait_with_output()
+                }).map_err(|e| e.to_string())?;
             files::write(&self.dir.join("lint-jobs.log"), &[r.stdout, r.stderr].concat())?;
             Ok(jobs)
         };
@@ -1067,7 +1129,8 @@ impl Engine {
             let code = fs::read_to_string(job.with_extension("code")).ok()?;
             let text = String::from_utf8_lossy(&fs::read(job.with_extension("text")).ok()?).into_owned();
             // 0: nothing wrong, 1: findings that fail. The others say that lint could not work with what it was given.
-            matches!(code.as_str(), "0" | "1").then(|| (code == "0", text))
+            let (code, once) = code.strip_suffix(" once").map_or((code.as_str(), false), |c| (c, true));
+            matches!(code, "0" | "1").then(|| (code == "0", text, !once))
         }).collect()
     }
 }

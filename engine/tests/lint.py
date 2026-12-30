@@ -348,10 +348,11 @@ public class Rule extends IssueRegistry {
     rulemod = root / "rulemod/tandoor.xdl"
     rulemod.write_text(rulemod.read_text().replace("checks [", 'disable ["LintError"], checks ['))
     # One at a time: whoever runs beside the failing check is looked at again, too.
-    os.environ["TANDOOR_THREADS"] = "1"
+    # Nothing from the first run may stand in for the others here.
+    os.environ.update(TANDOOR_THREADS="1", TANDOOR_CACHE="off")
     broken = run("lint", success=False)
     assert "reports" in broken, broken
-    del os.environ["TANDOOR_THREADS"]
+    del os.environ["TANDOOR_THREADS"], os.environ["TANDOOR_CACHE"]
     assert codes() == {"app": "0", "baselined": "0", "strict": "1", "custom": "0"}, codes()
     assert any("process of its own" in w for w in broken["warnings"]), broken["warnings"]
     probe, = [r for r in broken["reports"] if r["module"] == ":rulemod"]

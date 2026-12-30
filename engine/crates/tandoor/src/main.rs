@@ -23,6 +23,7 @@ mod kmp;
 mod konan_worker;
 mod kotlin_history;
 mod lint;
+mod lint_keep;
 mod licensee;
 mod moving;
 mod symbols;

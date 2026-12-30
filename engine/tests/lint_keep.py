@@ -1,0 +1,316 @@
+"""Check that lint skips what has not changed, and that this never changes a report.
+
+After every change the reports must be those of a clean run in the same folder, byte for byte. Without arguments all
+groups run, a few side by side, otherwise only the named ones. Needs tandoor in PATH, a JDK, the Android SDK and version
+24.0 of its command line tools, whose checks Tandoor knows.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+ENV = {**os.environ, "TANDOOR_THREADS": "2"}
+SDK = Path(os.environ["ANDROID_HOME"])
+TOOLS = SDK / "cmdline-tools" / os.environ.get("TANDOOR_CMDLINE_TOOLS", "latest")
+COMMAND = ["tandoor", "lint", "--offline", "--json", "--once"]
+ALL = {":app", ":core", ":leaf", ":other"}
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def layout(text):
+    return f"""<TextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="{text}" />
+"""
+
+
+def rule(root, message, body=""):
+    """A module with one check. It carries the check compiled, as it has no lint API to compile against."""
+    source = root.parent / "Rule.java"
+    write(source, f"""package sample;
+import com.android.tools.lint.client.api.IssueRegistry;
+import com.android.tools.lint.detector.api.*;
+import java.util.List;
+public class Rule extends IssueRegistry {{
+    static final Issue ISSUE = Issue.create("ProbeLayout", "Probe", "Probe", Category.CORRECTNESS, 5, Severity.WARNING,
+        new Implementation(Probe.class, Scope.RESOURCE_FILE_SCOPE));
+    @Override public List<Issue> getIssues() {{ return List.of(ISSUE); }}
+    @Override public int getApi() {{ return ApiKt.CURRENT_API; }}
+    public static class Probe extends ResourceXmlDetector {{
+        @Override public void visitDocument(XmlContext context, org.w3c.dom.Document document) {{
+            {body}
+            context.report(ISSUE, document, context.getLocation(document), "{message}");
+        }}
+    }}
+}}
+""")
+    subprocess.run(["javac", "-nowarn", "-proc:none", "--release", "17", "-d", root / "rules/src/main/resources",
+                    "-cp", TOOLS / "lib/lint-classpath.jar", source], check=True)
+
+
+def fixture(root):
+    """The baseline of the app gives every module a report of its own. :leaf uses :core without passing it on to the app."""
+    write(root / "tandoor.xdl", """project {
+  name "keep"
+  defaultVariant "debug"
+  tools { kotlin "2.3.0", androidBuildTools "36.0.0" }
+  defaults [Module { java 11 }, Android { compileSdk 36, minSdk 24 }]
+}
+""")
+    write(root / "app/tandoor.xdl", """androidApplication {
+  namespace "keep.app"
+  applicationId "keep.app"
+  targetSdk 36
+  versionCode 1
+  versionName "1"
+  lint { checkDependencies true, xmlReport true, sarifReport true, baseline "baseline.xml" }
+  dependencies { implementation [:projects.leaf, :projects.other] }
+}
+""")
+    write(root / "app/baseline.xml", '<issues format="6" by="lint 24.0">\n</issues>\n')
+    write(root / "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    write(root / "app/src/main/res/layout/title.xml", layout("App"))
+    for name, more in (("core", ""), ("leaf", "\n  dependencies { implementation [:projects.core] }"),
+                       ("other", "\n  lint { checks [:projects.rules] }")):
+        write(root / name / "tandoor.xdl", f'androidLibrary {{\n  namespace "keep.{name}"{more}\n}}\n')
+        write(root / name / "src/main/AndroidManifest.xml", "<manifest/>")
+        write(root / name / "src/main/res/layout/title.xml", layout(name))
+    write(root / "rules/tandoor.xdl", "jvmLibrary {}\n")
+    write(root / "rules/src/main/resources/META-INF/services/com.android.tools.lint.client.api.IssueRegistry", "sample.Rule\n")
+    rule(root, "First")
+    write(root / "core/src/main/java/keep/core/Core.java", """package keep.core;
+public class Core { public static int size() { return 1; } }
+""")
+    write(root / "leaf/src/main/java/keep/leaf/Leaf.java", """package keep.leaf;
+public class Leaf { int size() { return keep.core.Core.size(); } }
+""")
+
+
+class Project:
+    def __init__(self, prepared, folder, name):
+        self.root, self.name = Path(folder).resolve() / "project", name
+        self.env = {**ENV, "TANDOOR_CACHE": "off"}
+        self.known = {}
+        shutil.copytree(prepared, self.root)
+
+    def lint(self, **env):
+        r = subprocess.run(COMMAND, cwd=self.root, env={**self.env, **env}, stdout=subprocess.PIPE, text=True)
+        report = json.loads(r.stdout)
+        assert "reports" in report, report
+        assert (r.returncode == 0) == report["ok"], report
+        assert {x["module"] for x in report["reports"]} == ALL, report
+        return report
+
+    def state(self, report):
+        return [(r["module"], r["ok"], r["text"], [(f, Path(f).read_bytes()) for f in r["files"]]) for r in report["reports"]]
+
+    def clean(self):
+        """What a run that knows nothing says. It works in the same folder, because reports name it."""
+        files = sorted(f for f in self.root.rglob("*") if f.is_file() and ".tandoor" not in f.parts)
+        key = sha256(b"".join(str(f).encode() + b"\0" + sha256(f.read_bytes()).digest() for f in files)).digest()
+        if key not in self.known:
+            self.known[key] = self.clean_run()
+        return self.known[key]
+
+    def clean_run(self):
+        known, aside = self.root / ".tandoor", self.root.parent / "aside"
+        known.rename(aside)
+        try:
+            report = self.lint(TANDOOR_CACHE="off")
+            assert report["reused"] == 0, report
+            return report["ok"], self.state(report)
+        finally:
+            shutil.rmtree(known)
+            aside.rename(known)
+
+    def ran(self):
+        """The modules whose command line lint got in its last run."""
+        return {":" + p.parts[-3] for p in self.root.glob(".tandoor/debug/*/lint/arguments")}
+
+    def check(self, what, ran, **env):
+        for f in self.root.glob(".tandoor/debug/*/lint/arguments*"):
+            f.unlink()
+        report = self.lint(**env)
+        print(f"{self.name}: {what}: ran {sorted(self.ran())}", flush=True)
+        assert self.ran() == ran, (what, self.ran(), ran, report["warnings"])
+        assert report["reused"] == len(ALL - ran), (what, report)
+        assert (report["ok"], self.state(report)) == self.clean(), what
+        return report
+
+    def interrupt(self, act):
+        """Starts lint and calls `act` with its process as soon as the analysis is at work."""
+        for f in self.root.glob(".tandoor/debug/*/lint/arguments*"):
+            f.unlink()
+        p = subprocess.Popen(COMMAND, cwd=self.root, env=self.env, stdout=subprocess.DEVNULL)
+        end = time.monotonic() + 60
+        while not self.ran():
+            assert p.poll() is None and time.monotonic() < end, "lint did not start"
+            time.sleep(0.01)
+        act(p)
+        p.wait()
+
+
+def edits(p):
+    r = p.root
+    p.check("first run", ALL)
+    p.check("nothing changed", set())
+    source = r / "leaf/src/main/java/keep/leaf/Leaf.java"
+    write(source, source.read_text().replace("int size() {", 'int size() { new String("x");'))
+    # The app compiles against :leaf, and lint may look into its classes. It never sees :core.
+    p.check("a source of :leaf", {":app", ":leaf"})
+    source = r / "core/src/main/java/keep/core/Core.java"
+    write(source, source.read_text().replace("return 1", "return 2"))
+    p.check("a method body in :core", {":core", ":leaf"})
+    write(r / "leaf/src/main/res/layout/title.xml", layout("Changed"))
+    p.check("a resource without a new name", {":leaf"})
+    write(r / "leaf/src/main/AndroidManifest.xml", '<manifest xmlns:android="http://schemas.android.com/apk/res/android">'
+          '<uses-permission android:name="android.permission.READ_CONTACTS"/></manifest>')
+    # Every library sees what the app may do.
+    p.check("a permission in the manifest of :leaf", ALL)
+
+
+def settings(p):
+    r = p.root
+    p.check("first run", ALL)
+    write(r / "core/lint.xml", '<lint><issue id="HardcodedText" severity="error"/></lint>')
+    failed = p.check("lint.xml of :core", {":core"})
+    assert not failed["ok"] and [x["module"] for x in failed["reports"] if not x["ok"]] == [":core"], failed
+    again = p.check("a failing result", set())
+    assert again["reports"] == failed["reports"] and again["warnings"] == failed["warnings"], again
+    (r / "core/lint.xml").unlink()
+    assert p.check("without lint.xml", {":core"})["ok"]
+    write(r / "app/baseline.xml", """<issues format="6" by="lint 24.0">
+  <issue id="HardcodedText" message="Hardcoded string &quot;App&quot;, should use `@string` resource">
+    <location file="src/main/res/layout/title.xml" line="2"/>
+  </issue>
+</issues>
+""")
+    p.check("the baseline of the app", {":app"})
+    rule(r, "Second")
+    changed = p.check("a check of the project", {":other"})
+    assert any("Second" in x["text"] for x in changed["reports"]), changed
+    app = r / "app/tandoor.xdl"
+    write(app, app.read_text().replace("lint { ", 'lint { disable ["HardcodedText"], '))
+    p.check("the settings of the app", ALL)
+    # Lint finds folders with sources by itself, so a file that no compiler sees counts as well.
+    write(r / "other/src/main/java/note.txt", "x")
+    p.check("a file beside the sources of :other", {":other"})
+    write(r / "lint.xml", '<lint><issue id="HardcodedText" severity="error"/></lint>')
+    p.check("lint.xml above all modules", ALL)
+
+
+def outputs(p):
+    lint = p.root / ".tandoor/debug"
+    p.check("first run", ALL)
+    (lint / "core/lint/results.xml").unlink()
+    p.check("a deleted report", {":core"})
+    write(lint / "leaf/lint/results.xml", "<issues/>")
+    p.check("a report that somebody changed", {":leaf"})
+    (lint / "app/lint/kept.json").write_bytes((lint / "app/lint/kept.json").read_bytes()[:-9])
+    p.check("half a record", {":app"})
+    (lint / "app/lint/results.sarif").unlink()
+    p.check("only one of two reports", {":app"})
+
+
+def interrupted(p):
+    p.check("first run", ALL)
+    source = p.root / "core/src/main/java/keep/core/Core.java"
+    write(source, source.read_text().replace("return 1", "return 2"))
+    p.interrupt(lambda process: process.kill())
+    p.check("after a run that was killed", {":core", ":leaf"})
+    # What lint says about a file that changes under it belongs to no state.
+    text = layout("Before")
+    write(p.root / "core/src/main/res/layout/title.xml", text)
+    p.interrupt(lambda _: write(p.root / "core/src/main/res/layout/title.xml", layout("Meanwhile")))
+    p.check("after an edit during a run", {":core"})
+    write(p.root / "core/src/main/res/layout/title.xml", text)
+    p.check("the text from before that edit", {":core"})
+
+
+def restored(p):
+    # A new machine with the same folders gets the results from the action cache, and other folders do not.
+    store, lint = {"TANDOOR_CACHE": "on"}, p.root / ".tandoor/debug"
+    p.check("with an empty action cache", ALL, **store)
+    shutil.rmtree(lint.parent)
+    p.check("restored in a new checkout", set(), **store)
+    (lint / "core/lint/results.xml").unlink()
+    p.check("a deleted report, restored", set(), **store)
+    source = p.root / "core/src/main/java/keep/core/Core.java"
+    write(source, source.read_text().replace("return 1", "return 3"))
+    p.check("an edit with the action cache", {":core", ":leaf"}, **store)
+    shutil.rmtree(lint.parent)
+    p.root.rename(p.root.with_name("moved"))
+    p.root = p.root.with_name("moved")
+    p.check("another folder", ALL, **store)
+
+
+def checks(p):
+    p.check("first run", ALL)
+
+    every_time = again_and_again(p)
+    every_time("a check that reads the clock", "if (System.currentTimeMillis() == 0) return;", "System.currentTimeMillis")
+    every_time("a check that reads files", 'if (new java.io.File("/tandoor").exists()) return;', "File.exists")
+    p.check("a variable that lint reads", ALL, LINT_PRINT_STACKTRACE="false")
+    p.check("without it", ALL)
+
+
+def again_and_again(p):
+    def every_time(what, body, why):
+        rule(p.root, "Third", body)
+        for run in ("first", "again"):
+            report = p.check(f"{what}, {run}", {":other"})
+            assert any("Third" in x["text"] for x in report["reports"]), report
+        assert any(why in w for w in report["warnings"]), report["warnings"]
+    return every_time
+
+
+def surprises(p):
+    p.check("first run", ALL)
+    # Nothing in the file gives this one away. Java asks for a proxy before it connects.
+    rule(p.root, "Fourth", """try {
+        Object url = Class.forName("java.n" + "et.URL").getConstructor(String.class).newInstance("http://127.0.0.1:9/");
+        url.getClass().getMethod("openStream").invoke(url);
+    } catch (ReflectiveOperationException e) { }""")
+    for run in ("first", "again"):
+        p.check(f"a check that connects, {run}", {":other"})
+    # A check that breaks down in the shared process is looked at again, and nobody knows whether it did so there too.
+    rule(p.root, "Fifth", 'if (Thread.currentThread().getName().startsWith("lint-")) throw new IllegalStateException("shared");')
+    for run in ("first", "again"):
+        report = p.check(f"a check that breaks down, {run}", {":other"})
+        assert any("process of its own" in w for w in report["warnings"]), report["warnings"]
+    rule(p.root, "Sixth")
+    p.check("a check without any of this", {":other"})
+    p.check("nothing changed", set())
+
+
+GROUPS = {f.__name__: f for f in (edits, settings, outputs, interrupted, restored, checks, surprises)}
+
+
+def main(names):
+    with TemporaryDirectory() as directory:
+        # Once with a network, for the lock and the files that everybody shares.
+        prepared = Path(directory) / "prepared"
+        fixture(prepared)
+        subprocess.run(["tandoor", "lint", "--json", "--once"], cwd=prepared, env=ENV, stdout=subprocess.DEVNULL, check=True)
+        shutil.rmtree(prepared / ".tandoor")
+
+        def run(name):
+            GROUPS[name](Project(prepared, Path(directory) / name, name))
+            print(name, "passed", flush=True)
+
+        with ThreadPoolExecutor(min(3, max(1, os.cpu_count() // 2))) as pool:
+            for done in [pool.submit(run, n) for n in names or GROUPS]:
+                done.result()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
