@@ -94,11 +94,15 @@ def kmpTestRun = { p, run ->
   def props = attempt { run.systemProperties.findAll { k, x -> x != null }.collectEntries { k, x -> [k as String, (x as String).replace(root, "")] } }
   m.properties = props?.findAll { k, x -> !x.contains(p.rootDir.path) }
   m.foreignPaths = props == null || m.properties.size() != props.size() || attempt { run.jvmArgs.any { it.contains(p.rootDir.path) } } != false
-  // Its own action, and those of Gradle and the Kotlin plugin. A script's or another plugin's comes from another class.
+  // Its own action, and those of Gradle and the Kotlin plugin. A script's or another plugin's comes from another class, which
+  // Gradle may have wrapped: a Kotlin or Java action in `action`, a Groovy closure in `closure`, or one in the other.
   m.addedActions = attempt { run.actions.any { w ->
-    def f = w.class.declaredFields.find { it.name == "action" }
     def one = w
-    if (w.class.name == 'org.gradle.api.internal.AbstractTask$TaskActionWrapper' && f != null) { f.accessible = true; one = f.get(w) }
+    while (one.class.name.startsWith("org.gradle.")) {
+      def f = one.class.declaredFields.find { it.name in ["action", "closure"] }
+      if (f == null) break
+      f.accessible = true; one = f.get(one)
+    }
     !(one.class.name.startsWith("org.gradle.") || one.class.name.startsWith("org.jetbrains.kotlin.gradle."))
   } } != false
   m
