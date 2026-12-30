@@ -60,10 +60,10 @@ So that a CI job finds what a job on `main` saved with the store's `actions/` fo
 - the same runner image, or at least the same JDK, Android platforms and `platform-tools/api`, and the same `ANDROID_HOME`, `JAVA_HOME`, `HOME`, user, language and time zone
 - the project, `TANDOOR_STORE` and `GRADLE_USER_HOME` in the same folders. A temporary folder with a random name never matches
 - `TANDOOR_CMDLINE_TOOLS=24.0`, the same Tandoor and the same variant and module, and `TANDOOR_CACHE` not `off`
-- no `-Duser.home`, `-Djava.io.tmpdir` or other options in `JAVA_TOOL_OPTIONS`, `JAVA_OPTS` or `LINT_OPTS` that Tandoor does not know. With them nothing is kept
+- the same `JAVA_TOOL_OPTIONS`, `JAVA_OPTS` and `LINT_OPTS`. With `-Duser.home` or another option that Tandoor does not know nothing is kept
 - `tandoor lint --offline`. Otherwise a fresh runner asks for the newest Gradle, and what the reports of that moment say is not kept. `--offline` is also part of the key
 
-With `--offline` Tandoor does not download libraries either, and lint reads some that no test needs, such as those of `debugImplementation`. It then fails within a second or so and names them. Restore the store's `files/` folder from a job that ran lint, or run lint again without `--offline` if the message says that a file is not on this machine. That run analyses everything. [Measured](HOSTED-BENCHMARKS.md#lint-results-from-another-runner) on two of GitHub's runners.
+With `--offline` Tandoor does not download libraries either, and lint reads some that no test needs, such as those of `debugImplementation`. It then fails before it compiles anything and names them. Restore the store's `files/` folder from a job that ran lint, or run lint again without `--offline` if the message says that a file is not on this machine. That run analyses everything. [Measured](HOSTED-BENCHMARKS.md#lint-results-from-another-runner) on two of GitHub's runners.
 
 ### Measuring CI restores
 
