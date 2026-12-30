@@ -22,7 +22,7 @@ JAVA = Path(os.environ["JAVA_HOME"]).resolve()
 HOME = Path.home()
 # What lint looks for beside every file and in every folder above. The list names those that exist.
 LOCAL = {"build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "local.properties",
-         "gradle/wrapper/gradle-wrapper.properties", "proguard.cfg", "proguard-project.txt", "AndroidManifest.xml", "assets", "res",
+         "gradle/wrapper/gradle-wrapper.properties", "proguard.cfg", "proguard-project.txt", "project.properties", "AndroidManifest.xml", "assets", "res",
          "libs", "gen", "bin/classes", "target/classes", "lint.jar", ".classpath", "gradle/libs.versions.toml", "src"}
 BESIDE = {"lint.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle"}
 CALL = re.compile(r'^(?:\d+ +)?(\w+)\((?:AT_FDCWD, )?"((?:[^"\\]|\\.)*)"(.*)$')
@@ -92,6 +92,7 @@ class Inputs:
             if m[1] == "local":
                 self.local.add(path)
                 self.above.update((path, *map(str, Path(path).parents)))
+                self.above.update(str(Path(path, name).parent) for name in LOCAL)
                 continue
             if m[1] == "sources" and m[3].startswith("sources "):
                 self.sources.add(path)
@@ -105,6 +106,8 @@ class Inputs:
                 self.modules.add(path)
 
     def names(self, path, listed, opened):
+        if Path(path).name == "lint.xml" and Path(path).parent.is_dir() and path not in self.files:
+            return str(Path(path).parent) in self.above | self.modules or any(str(a) in self.folders | self.modules for a in Path(path).parents)
         if path in self.files and not (listed and path not in self.folders | self.modules):
             return True
         p = Path(path)
@@ -133,6 +136,13 @@ class Inputs:
 def explained(path, there, own, root):
     """Why a path that is not in the list cannot change a report."""
     p = Path(path)
+    if not there and p.parent == root and f'<module name=":{p.name}"' in (own / "project.xml").read_text():
+        return "a folder with the name of a module: once it is there, the list names it instead of the project's"
+    if p.parent == root and p.name in (".hotspotrc", ".hotspot_compiler"):
+        return "files that Java only reads when an option says so"
+    if not there and any(str(p) == os.path.normpath(root / line.split("=", 1)[1]) for f in root.glob("**/*.properties")
+                         if f.parent in (root, root / "gradle/wrapper") for line in f.read_text().split("\n") if "=" in line):
+        return "values in property files, of which the list says whether they are there"
     if p.parent == root and p.name.isdigit():
         return "the JVM's counters, which it opens by number after going to their folder in /tmp"
     if path == str(root / "some/non/existent/path/early-access-registry.txt") and not there:
@@ -156,7 +166,7 @@ def explained(path, there, own, root):
         return "the JDK, which its release file stands for"
     if path.startswith((str(SDK) + "/", str(HOME) + "/")) or path in (str(SDK), str(HOME)):
         return None
-    if path.startswith("/tmp/") and not there:
+    if path.startswith("/tmp/") and not there and root not in p.parents:
         return "temporary files"
     if re.match(r"/(proc|sys|dev|etc|lib|lib64|usr/lib|usr/share/(locale|zoneinfo|fonts))(/|$)", path) or re.match(r"/tmp/(hsperfdata|\.java_pid|lint|kotlin|idea|java)", path):
         return "the operating system"

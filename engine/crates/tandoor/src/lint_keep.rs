@@ -30,8 +30,8 @@ const REVIEWED: &[&str] = &["24.0"];
 const BESIDE: [&str; 6] = ["lint.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle"];
 
 /// What lint looks for in the folder that it takes for that of a module, and in the project's. Of folders, all files count.
-const LOCAL: [&str; 17] = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "local.properties", "gradle/wrapper/gradle-wrapper.properties",
-    "proguard.cfg", "proguard-project.txt", "AndroidManifest.xml", "assets", "res", "libs", "gen", "bin/classes", "target/classes", "lint.jar"];
+const LOCAL: [&str; 18] = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradle.properties", "local.properties", "gradle/wrapper/gradle-wrapper.properties",
+    "proguard.cfg", "proguard-project.txt", "project.properties", "AndroidManifest.xml", "assets", "res", "libs", "gen", "bin/classes", "target/classes", "lint.jar"];
 /// Folders in lint's cache with what it once heard from Maven repositories, such as the newest version of Gradle. The rest
 /// of that cache is made from the SDK and lint itself.
 const HEARD: [&str; 3] = ["maven-versions", "maven.google", "sdk_index"];
@@ -106,9 +106,13 @@ impl<'e> Look<'e> {
                 for p in &named.paths {
                     line(&mut text, p.0.name(), &s(&p.1), sums[p].as_ref().map_err(String::clone)?);
                 }
-                let above: BTreeSet<&Path> = named.paths.iter().flat_map(|p| p.1.ancestors()).collect();
+                let mut above: BTreeSet<PathBuf> = named.paths.iter().flat_map(|p| p.1.ancestors()).map(Path::to_path_buf).collect();
+                // The files that lint finds by itself lie in folders too, such as `gradle/wrapper`.
+                for (_, dir) in named.paths.iter().filter(|p| p.0 == Kind::Local) {
+                    above.extend(LOCAL.iter().flat_map(|name| Path::new(name).ancestors().skip(1)).map(|below| dir.join(below)));
+                }
                 for dir in above {
-                    text.push_str(beside.entry(dir.to_path_buf()).or_insert_with(|| self.beside(dir)).as_ref().map_err(|e: &String| e.clone())?);
+                    text.push_str(beside.entry(dir.clone()).or_insert_with(|| self.beside(&dir)).as_ref().map_err(|e: &String| e.clone())?);
                 }
                 after(job, "--config").map_or(Ok(()), settings)?;
                 Ok(text)
@@ -263,6 +267,9 @@ impl<'e> Look<'e> {
         for name in LOCAL {
             parts.push(name.to_string());
             parts.push(self.sum(&dir.join(name))?);
+            if name.ends_with(".properties") {
+                parts.extend(values(&dir.join(name), &self.e.p.root)?);
+            }
         }
         for f in files::list(&dir.join("gradle"), &|n| n.ends_with(".versions.toml")) {
             parts.push(files::below(&f, dir));
@@ -411,6 +418,31 @@ fn home_of_user() -> Option<PathBuf> {
     let r = Command::new("sh").args(["-c", "eval echo ~$(id -un)"]).output().ok()?;
     let home = String::from_utf8(r.stdout).ok()?;
     home.starts_with('/').then(|| PathBuf::from(home.trim_end()))
+}
+
+/// Lint looks whether a value with a backslash or a colon is the path of something, such as the address in Gradle's wrapper.
+/// Its process runs in the project's folder. It reads every `.gitignore` above a file with the password of a proxy.
+fn values(f: &Path, cwd: &Path) -> Res<Vec<String>> {
+    let text = fs::read(f).unwrap_or_default();
+    let text = String::from_utf8_lossy(&text);
+    let mut there = vec![];
+    for (key, value) in text.split('\n').filter_map(|l| l.split_once('=')) {
+        if key.trim().ends_with(".proxyPassword") {
+            return Err(format!("{} has the password of a proxy", f.display()));
+        }
+        if value.contains(['\\', ':']) || key.contains(['\\', ':']) {
+            // Of two backslashes in a row lint takes one, and none at the end.
+            let (mut path, mut escaped, mut rest) = (String::new(), false, value.chars().peekable());
+            while let Some(c) = rest.next() {
+                escaped = c == '\\' && !escaped;
+                if c != '\\' || escaped && rest.peek().is_some() {
+                    path.push(c);
+                }
+            }
+            there.push(format!("{path:?} {}", !path.is_empty() && cwd.join(&path).exists()));
+        }
+    }
+    Ok(there)
 }
 
 /// A lint.xml can name rule jars and a baseline of its own, which are not in the list.
@@ -656,6 +688,21 @@ mod tests {
         assert_eq!(of("src/a/b/D.java", "/* package b; */ package a . b;\nclass D {}"), ["src", "src/a", "src/a/b"]);
         assert_eq!(of("src/a/b/E.kt", "package other\n"), ["src/a/b"]);
         assert_eq!(of("src/a/b/build.gradle.kts", "package a.b\n"), ["src/a/b"]);
+        files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn a_value_that_may_be_a_path_counts_with_what_is_there() {
+        let d = std::env::temp_dir().join(files::unique());
+        let f = d.join("gradle.properties");
+        files::write(&f, b"# a\na=b\nurl=https\\://x/y.zip\nc=C:\\\\d\\").unwrap();
+        let missing = [r#""https\\://x/y.zip" false"#, r#""C:\\d" false"#];
+        assert_eq!(values(&f, &d).unwrap(), missing);
+        files::write(&d.join(r"https\:/x/y.zip"), b"").unwrap();
+        assert_eq!(values(&f, &d).unwrap(), [r#""https\\://x/y.zip" true"#, missing[1]]);
+        assert!(values(&d.join("none"), &d).unwrap().is_empty());
+        files::write(&f, b"systemProp.https.proxyPassword=a").unwrap();
+        assert!(values(&f, &d).is_err());
         files::remove(&d).unwrap();
     }
 

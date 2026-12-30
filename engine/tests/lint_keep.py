@@ -255,6 +255,11 @@ def gradle(p):
     p.check("another version in the wrapper", ALL)
     write(p.root / "gradle/libs.versions.toml", '[versions]\nsample = "2"\n')
     p.check("the version catalog", ALL)
+    # Lint asks for settings above every file it warns about, also above those it finds by itself.
+    write(p.root / "gradle/wrapper/lint.xml", '<lint><issue id="GradleVersion" severity="error"/></lint>')
+    p.check("lint.xml beside the wrapper", ALL)
+    write(p.root / "gradle/lint.xml", '<lint><issue id="GradleVersion" severity="ignore"/></lint>')
+    p.check("lint.xml in the folder of Gradle", ALL)
     write(p.root / "features/deep/src/main/java/keep/deep/Deep.java", "package keep.deep;\npublic class Deep { int a; }\n")
     p.check("a source of :deep", {":app", ":deep"})
 
