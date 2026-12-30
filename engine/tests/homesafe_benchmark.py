@@ -74,6 +74,14 @@ def prepare(root):
     return {field: props[name] for name, field in FIELDS.items()}
 
 
+def prepare_locked(root):
+    """Use the checked-in benchmarkRelease model and the same fixture as Gradle."""
+    constants = prepare(root)
+    with (root / "local.properties").open("x") as out:
+        out.writelines(f"{k}={v}\n" for k, v in constants.items())
+    return constants
+
+
 def local_fields(root, constants):
     # Pre-seeding local.properties makes Gradle's model reader mark even
     # release's literal empty fields as overridable. Inspect the generated
