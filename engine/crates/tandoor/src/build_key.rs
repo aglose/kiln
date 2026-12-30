@@ -44,9 +44,9 @@ const UNKNOWABLE: [&str; 13] = ["execute_process", "exec_program", "add_custom_c
     "$env{", "file(download", "string(timestamp", "$(shell", "import-module", "cmake_host_system_information"];
 
 /// Where the compilers look in the folder that they are started in, which is the project's: parts of Kotlin that it has in its own
-/// jar, settings of the JVM, and flags of IntelliJ. Nobody has them there. If somebody does, they count.
-const LOOKED_FOR: [&str; 8] = ["kotlin-scripting-compiler.jar", "kotlin-scripting-compiler-impl.jar", "kotlin-scripting-common.jar", "kotlin-scripting-jvm.jar",
-    "<no_path>", ".hotspotrc", ".hotspot_compiler", "some/non/existent/path/early-access-registry.txt"];
+/// jar, settings of the JVM, flags of IntelliJ, and Ninja's file. Nobody has them there. If somebody does, they count.
+const LOOKED_FOR: [&str; 9] = ["kotlin-scripting-compiler.jar", "kotlin-scripting-compiler-impl.jar", "kotlin-scripting-common.jar", "kotlin-scripting-jvm.jar",
+    "<no_path>", ".hotspotrc", ".hotspot_compiler", "some/non/existent/path/early-access-registry.txt", "build.ninja"];
 
 #[derive(Default)]
 struct Asked { module: Option<String>, variant: Option<String>, commit: Option<String>, bundle: bool, json: bool, files: bool, ignore_commit: bool }

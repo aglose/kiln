@@ -573,6 +573,8 @@ def reads(root, args, plain=False):
                     holes.append(p)
                 elif p.is_dir():
                     folders.append((p, listed))
+                elif p.parent == root and p.name.isdigit() and not p.exists():
+                    why["counters of the JVM, which it opens by number after going to their folder in /tmp"] += 1
                 else:
                     wrong[kind(path, root, plain) + (" opened" if was_opened else " looked at")] += 1
             elif reason := elsewhere(path, there):
