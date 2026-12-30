@@ -281,7 +281,9 @@ impl<'a> Native<'a> {
                     args.push(format!("-Xplugin={}", f.display()));
                     inputs.push(f);
                 }
-                for opt in &plugin.options {
+                let (options, folders) = plugin.told(&file.with_extension("plugins"));
+                for d in folders { fs::create_dir_all(&d).map_err(files::err(&d))?; }
+                for opt in options {
                     args.extend(["-P".into(), format!("plugin:{}:{opt}", plugin.id)]);
                 }
             }

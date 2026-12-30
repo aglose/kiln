@@ -58,6 +58,8 @@ jobs:
           echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
       - name: Compare Gradle plugin inputs, class files and edited APKs
         run: python3 -u engine/tests/compiler_plugins.py
+      - name: Restore declared outputs of a compiler plugin and never keep undeclared ones
+        run: python3 -u engine/tests/plugin_outputs.py
       - name: Verify sandboxed generators, APK checks and clean output parity
         run: python3 -u engine/tests/steps.py
       - name: Check strict compile visibility and full runtime parity

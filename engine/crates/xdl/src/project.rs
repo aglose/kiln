@@ -795,6 +795,16 @@ pub struct CompilerPlugin {
     pub jar: Option<String>,
     /// Ordered and repeatable, as for Kotlin's -P.
     pub options: Vec<String>,
+    /// Names of options that get a folder. `None`: nobody has said what the plugin writes besides classes.
+    pub outputs: Option<Vec<String>>,
+}
+impl CompilerPlugin {
+    /// Every option of the plugin and the folders among them, with those below `at`.
+    pub fn told(&self, at: &Path) -> (Vec<String>, Vec<PathBuf>) {
+        let folders: Vec<_> = self.outputs.iter().flatten().map(|o| (o, at.join(&self.id).join(o))).collect();
+        let options = self.options.iter().cloned().chain(folders.iter().map(|(o, d)| format!("{o}={}", d.display()))).collect();
+        (options, folders.into_iter().map(|f| f.1).collect())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3175,7 +3185,15 @@ impl<'e, 'a> Build<'e, 'a> {
                     self.error(i.at, "a compiler plugin option needs name=value", "for example annotation=example.Open");
                 }
             }
-            all.push(CompilerPlugin { id, dep, jar, options, tests_only: self.flag(x, "testsOnly") });
+            let outputs = self.get(x, "outputs").is_some().then(|| self.texts(x, "outputs"));
+            for (n, name) in outputs.iter().flatten().enumerate() {
+                if name.starts_with('.') || name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)) {
+                    self.error(i.at, "invalid name of a compiler plugin output", "give the name of the option that takes the folder, such as reportDir");
+                } else if outputs.iter().flatten().take(n).any(|o| o == name) || options.iter().any(|o| o.split_once('=').is_some_and(|(key, _)| key == name)) {
+                    self.error(i.at, format!("compiler plugin option {name} is given twice"), "Tandoor sets the options in `outputs` itself");
+                }
+            }
+            all.push(CompilerPlugin { id, dep, jar, options, outputs, tests_only: self.flag(x, "testsOnly") });
         }
         all
     }

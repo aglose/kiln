@@ -23,7 +23,7 @@ No absolute path is part of a key or of a stored result, except for [lint](#lint
 | Proto | Generated `proto-java` and `proto-kotlin` sources | Non-portable roots |
 | KSP | Generated `ksp` outputs (and Room `schemas`), plus declaration-keyed entries for verified Room/Dagger/Hilt processors | Non-portable options or roots |
 | Hilt | Aggregated `hilt`, `hilt-source`, and `hilt-generated` outputs keyed on marker bytes and declaration shapes | Project-local processors or non-portable args |
-| Kotlin | Classes, names the compiler looked up, the classpath snapshot, the class index, `abi.jar` where modules above compile against it, and Compose reports and metrics | Incremental compilation, active custom compiler plugins, extra arguments that could read or write a file |
+| Kotlin | Classes, names the compiler looked up, the classpath snapshot, the class index, `abi.jar` where modules above compile against it, Compose reports and metrics, and [declared outputs of compiler plugins](COMPILER_PLUGINS.md#declare-what-a-plugin-writes) | Incremental compilation, active compiler plugins that do not declare their outputs or whose options or results name a place Tandoor cannot check, extra arguments that could read or write a file |
 | `R.jar` snapshot | Kotlin's snapshot of a generated `R.jar` and its class index | Never |
 | Java | Classes, the classpath snapshot, and the class index | Annotation processors, data binding |
 | Dex / R dex | The dex files of a module (per class and joined) and `dex-R` | Incremental dexing |

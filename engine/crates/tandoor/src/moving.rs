@@ -495,6 +495,7 @@ fn comparison_stamp(p: &Project, lock: &Lock, gradle: &str) -> String {
                 sums.extend(lock.list(&lock::local_plugin(m, &plugin.id)));
             }
             parts.push(serde_json::json!([if plugin.tests_only { "testCompilerPlugin" } else { "compilerPlugin" }, m.path, plugin.id, plugin.options, sums]).to_string());
+            if let Some(outputs) = &plugin.outputs { parts.push(serde_json::json!(["compilerPluginOutputs", m.path, plugin.id, outputs]).to_string()); }
         }
         let Some(a) = &m.android else { continue };
         // Cover overrides as well. A missing property in an inactive flavor

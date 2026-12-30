@@ -381,6 +381,9 @@ record CompilerPlugin {
   testsOnly: Bool = false
   /// In order, e.g. ["annotation=example.Open", "annotation=example.Service"].
   options: [String]?
+  /// Options that take a folder to write into. Tandoor gives each a folder of its own, after `options`. With this, even if empty, the action
+  /// cache may keep what the plugin does: it must write nowhere else, and read only what the compiler gets and the files its options name.
+  outputs: [String]?
 }
 
 /// Maven coordinates used by `tandoor publish`.
