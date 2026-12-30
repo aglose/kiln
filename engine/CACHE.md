@@ -53,7 +53,17 @@ is absent, Tandoor asks Kotlin to compute it from the restored classes.
 
 ### Lint
 
-Reports name files with their full path, and `lint.xml` counts in every folder above the project. Tandoor does not rewrite either. The key of a lint result therefore has the folders of the project, the SDK, the JDK, the home folder and the store in it, and the result is found only where all of them are the same. Jobs on GitHub's runners are like that if they use the same image and the same folder. Two worktrees on one machine are not. The date is part of the key too, so a result lasts until the next day.
+Reports name files with their full path, and `lint.xml` counts in every folder above the project. Tandoor does not rewrite either. The key of a lint result therefore has the folders of the project, the SDK, the JDK, the home folder and the store in it, and the result is found only where all of them are the same. Jobs on GitHub's runners are like that if they use the same image and the same folder. Two worktrees on one machine are not. The date is part of the key only where a `pin-set` may expire.
+
+So that a CI job finds what a job on `main` saved with the store's `actions/` folder, both need
+
+- the same runner image, or at least the same JDK, Android platforms and `platform-tools/api`, and the same `ANDROID_HOME`, `JAVA_HOME`, `HOME`, user, language and time zone
+- the project, `TANDOOR_STORE` and `GRADLE_USER_HOME` in the same folders. A temporary folder with a random name never matches
+- `TANDOOR_CMDLINE_TOOLS=24.0`, the same Tandoor and the same variant and module, and `TANDOOR_CACHE` not `off`
+- the same `JAVA_TOOL_OPTIONS`, `JAVA_OPTS` and `LINT_OPTS`. With `-Duser.home` or another option that Tandoor does not know nothing is kept
+- `tandoor lint --offline`. Otherwise a fresh runner asks for the newest Gradle, and what the reports of that moment say is not kept. `--offline` is also part of the key
+
+With `--offline` Tandoor does not download libraries either, and lint reads some that no test needs, such as those of `debugImplementation`. It then fails before it compiles anything and names them. Restore the store's `files/` folder from a job that ran lint, or run lint again without `--offline` if the message says that a file is not on this machine. That run analyses everything. [Measured](HOSTED-BENCHMARKS.md#lint-results-from-another-runner) on two of GitHub's runners.
 
 ### Measuring CI restores
 

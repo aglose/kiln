@@ -36,6 +36,19 @@ const LOCAL: [&str; 18] = ["build.gradle", "build.gradle.kts", "settings.gradle"
 /// of that cache is made from the SDK and lint itself.
 const HEARD: [&str; 3] = ["maven-versions", "maven.google", "sdk_index"];
 
+/// Three checks of lint 24.0 look at the date. Two ask whether 2023-08-31 is over, since when a target SDK below 33 is an
+/// error. This is a day later, for all time zones. The third is about the end of a `pin-set`, see `expires`.
+const TARGETS: &str = "2023-09-01";
+
+fn version(home: &Path) -> String {
+    let about = fs::read_to_string(home.join("source.properties")).unwrap_or_default();
+    about.lines().find_map(|l| l.trim().strip_prefix("Pkg.Revision=")).unwrap_or("unknown").trim().into()
+}
+/// Whether somebody has read the lint in this folder of command line tools.
+pub fn known(home: &Path) -> bool {
+    REVIEWED.contains(&version(home).as_str())
+}
+
 /// One command line as this file sees it.
 pub struct Job<'a> {
     pub out: &'a Path,
@@ -93,6 +106,16 @@ impl<'e> Look<'e> {
         });
         let Ok(sums) = sums else { return jobs.iter().map(|_| Err("its inputs could not be read".into())).collect() };
         let sums: BTreeMap<_, _> = want.iter().zip(sums).collect();
+        let days = match days() {
+            Ok(d) => d,
+            Err(why) => return jobs.iter().map(|_| Err(why.clone())).collect(),
+        };
+        let expires = par_map(&want, self.e.threads, |(kind, p)| Ok(match kind {
+            Kind::Told | Kind::Module => expires(p, *kind == Kind::Module),
+            Kind::Local => ["res", "assets", "AndroidManifest.xml"].iter().any(|n| expires(&p.join(n), false)),
+            Kind::Checks | Kind::Sources => false,
+        }));
+        let expires: BTreeMap<_, _> = want.iter().zip(expires.unwrap_or_else(|_| vec![true; want.len()])).collect();
         let mut beside = BTreeMap::new();
         jobs.iter()
             .zip(named)
@@ -105,6 +128,11 @@ impl<'e> Look<'e> {
                 line(&mut text, "descriptor", &s(job.descriptor), &self.sum(job.descriptor)?);
                 for p in &named.paths {
                     line(&mut text, p.0.name(), &s(&p.1), sums[p].as_ref().map_err(String::clone)?);
+                }
+                if named.paths.iter().any(|p| expires[p]) || days.iter().any(|d| d.as_str() <= TARGETS) {
+                    for d in &days {
+                        line(&mut text, "day", d, "");
+                    }
                 }
                 let mut above: BTreeSet<PathBuf> = named.paths.iter().flat_map(|p| p.1.ancestors()).map(Path::to_path_buf).collect();
                 // The files that lint finds by itself lie in folders too, such as `gradle/wrapper`.
@@ -123,23 +151,14 @@ impl<'e> Look<'e> {
     /// What every command line of this run shares: lint, Java, the SDK, the environment and the day.
     fn common(&self, tool: &Path, sdk: &Path) -> Res<String> {
         let home = tool.parent().and_then(Path::parent).ok_or("lint has no folder")?;
-        let about = fs::read_to_string(home.join("source.properties")).unwrap_or_default();
-        let version = about.lines().find_map(|l| l.trim().strip_prefix("Pkg.Revision=")).unwrap_or("unknown").trim();
-        if !REVIEWED.contains(&version) {
+        let version = version(home);
+        if !known(home) {
             return Err(format!("Tandoor does not know what version {version} of the command line tools reads"));
         }
         let mut t = format!("{FORMAT}\n");
-        line(&mut t, "tool", &s(home), version);
+        line(&mut t, "tool", &s(home), &version);
         for v in variables(std::env::vars_os())? {
             line(&mut t, "variable", &v.0, &v.1);
-        }
-        // Some checks compare a date with today, for the zone that Java finds. Whichever that is, it is one of these days.
-        for zone in [&["+%Y-%m-%d"][..], &["-u", "+%Y-%m-%d"]] {
-            let day = Command::new("date").args(zone).output().map_err(|e| format!("cannot tell the day: {e}"))?;
-            if !day.status.success() {
-                return Err("cannot tell the day".into());
-            }
-            line(&mut t, "day", String::from_utf8_lossy(&day.stdout).trim(), "");
         }
         line(&mut t, "root", &s(&fs::canonicalize(&self.e.p.root).map_err(files::err(&self.e.p.root))?), "");
         // A baseline may name libraries below it, by the way that links lead.
@@ -328,6 +347,35 @@ impl Kind {
 }
 struct Named {
     paths: BTreeSet<(Kind, PathBuf)>,
+}
+
+/// Today, here and in UTC. Java may find another zone than the system, but whichever that is, it is one of these days.
+fn days() -> Res<Vec<String>> {
+    let zones = [&["+%Y-%m-%d"][..], &["-u", "+%Y-%m-%d"]];
+    zones.iter().map(|zone| {
+        let day = Command::new("date").args(*zone).output().map_err(|e| format!("cannot tell the day: {e}"))?;
+        let text = String::from_utf8_lossy(&day.stdout).trim().to_string();
+        if day.status.success() && text.len() == 10 { Ok(text) } else { Err("cannot tell the day".into()) }
+    }).collect()
+}
+
+/// Whether what lint says about the XML files here may be something else tomorrow: a network security configuration can say
+/// until when its `pin-set` is good. A name of an element has no other spelling, except in another encoding.
+fn expires(p: &Path, module: bool) -> bool {
+    if p.is_dir() {
+        // What builds leave in a module is only looked at where the descriptor names it.
+        return fs::read_dir(p).into_iter().flatten().flatten().any(|f| {
+            let name = f.file_name().to_string_lossy().into_owned();
+            !(module && (name == "build" || name.starts_with('.') || f.file_type().is_ok_and(|t| t.is_symlink()))) && expires(&f.path(), module)
+        });
+    }
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xml")) && p.is_file() && {
+        fs::read(p).map_or(true, |b| {
+            let head = &b[..b.len().min(200)];
+            let other = head.contains(&0) || head.windows(8).any(|w| w.eq_ignore_ascii_case(b"encoding")) && !head.to_ascii_lowercase().windows(5).any(|w| w == b"utf-8");
+            other || b.windows(7).any(|w| w == b"pin-set")
+        })
+    }
 }
 
 /// Every file and folder that a descriptor or an argument names.
@@ -689,6 +737,22 @@ mod tests {
         assert_eq!(of("src/a/b/E.kt", "package other\n"), ["src/a/b"]);
         assert_eq!(of("src/a/b/build.gradle.kts", "package a.b\n"), ["src/a/b"]);
         files::remove(&d).unwrap();
+    }
+
+    #[test]
+    fn only_a_pin_set_makes_the_day_count() {
+        let d = std::env::temp_dir().join(files::unique());
+        let f = d.join("res/xml/net.xml");
+        for (text, counts) in [(&b"<?xml version='1.0' encoding='UTF-8'?>\n<network-security-config/>"[..], false), (b"<a/>", false),
+            (b"<a><pin-set expiration='2030-01-01'/></a>", true), (b"<?xml version='1.0' encoding='IBM037'?>", true), (b"\xff\xfe<\0a\0/\0>\0", true)] {
+            files::write(&f, text).unwrap();
+            assert_eq!(expires(&d, false), counts, "{text:?}");
+            assert_eq!(expires(&d, true), counts, "{text:?}");
+        }
+        fs::rename(&f, d.join("res/xml/net.txt")).unwrap();
+        assert!(!expires(&d, false) && !expires(&d.join("none"), false));
+        files::remove(&d).unwrap();
+        assert!(days().unwrap().iter().all(|d| d.as_str() > TARGETS));
     }
 
     #[test]

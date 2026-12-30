@@ -1,8 +1,8 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `lint-reads`, `restore`, `tune`, `r8`, `device`, `defaults`,
-`unsigned` or `all`. The nightly schedule measures debug on the
+`optimized`, `lint`, `lint-reads`, `lint-tune`, `lint-reuse`, `restore`, `tune`, `r8`,
+`device`, `defaults`, `unsigned` or `all`. The nightly schedule measures debug on the
 default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The Gradle comparisons use HomeSafe
@@ -34,10 +34,12 @@ manifest, fixture in DEX, obfuscation, R8 class inventories and baseline
 profiles. It also checks that a clean Tandoor rebuild reproduces the edited
 APK byte for byte. This is a static comparison. It does not measure startup.
 
-Lint compares the branch it is started on with the last commit before lint kept
-its results, on the same published source, and requires matching reports. See
-[lint that skips](#lint-that-skips). `lint-reads` measures no time. It checks with
-strace that everything lint reads decides whether it runs again.
+Lint compares the branch it is started on with the last commit before a
+[clean run got faster](#clean-lint), on the same published source, with four threads
+and a 6 GiB heap, and requires matching reports. `lint-reads` measures no time. It
+checks with strace that everything lint reads decides whether it runs again.
+`lint-tune` starts lint's Java process again with each setting of a plan, and
+`lint-reuse` passes lint results from one runner to another.
 Restore compares two pinned engines using the public release
 example with separate action cache keys, so future changes to the default branch
 do not change the candidates.
@@ -420,8 +422,139 @@ older `37e052d` against `ff1650e`. Later commits put a few more files on the lis
 that decides whether lint runs and give lint its name in the descriptor. They were
 not timed again.
 
-Not measured: lint results restored from the action cache on another runner, runs
-without `--offline`, and projects with one combined report, which runs as a whole.
+Not measured here: runs without `--offline`, and projects with one combined report, which runs as a whole.
+
+## Clean lint
+
+A fresh runner has no results to skip. This is where its time went on HomeSafe, 17
+reports, four CPUs, `TANDOOR_THREADS=4`, 6 GiB for Kotlin, three reports side by side
+in one Java process with a 4 GiB heap, all as HomeSafe's own gate runs it.
+
+| Part of a clean `tandoor lint` | Time |
+|---|---:|
+| Tandoor compiles the modules and merges manifests | 107 to 167 s, 43 to 45% |
+| Lint's Java process | 131 to 219 s |
+| - Java starts, before the first report | 1.2 to 1.8 s |
+| - lanes without a report at the end | 1 to 3 s in all |
+| - pauses of the garbage collector, which are part of all others | 11 to 14 s |
+
+These are clean runs in eight jobs, each on a runner of its own, 238 to 386 s in total. In
+HomeSafe's gate the tests have compiled everything, so there the Java process is nearly
+all of it. Where that was counted, it kept 3.9 of the four processors busy, and the
+compilation before it 2.6.
+Of 500 to 832 s of processor time in lint's process, Java's thorough compiler took 15%,
+the garbage collector 5 to 8% and the fast compiler 4%.
+
+Samples of the threads that make reports, from before the changes
+([run](https://github.com/aglose/tandoor/actions/runs/52811616971)):
+
+| Work | Share |
+|---|---:|
+| Checks of Kotlin and Java sources, with all analysis they ask for | 79% |
+| - of that, finding the method in a jar for a Kotlin function or property | 28% |
+| `JoinEffectDetector`, one check that follows values through the whole module | 17% |
+| Class path, compiler environment and databases for all 17 reports | 3% |
+
+No module is analysed for two reports, so there is nothing to share between them. The
+`resources` module takes as long as the largest ones, though nobody wrote Kotlin in it:
+Compose generates accessors for about 5,000 strings. Tandoor hands them to lint as
+ordinary sources. Lint would skip them if they were marked as generated, but might then
+miss findings, so they are not.
+
+### What changed
+
+- **Methods are looked up once.** A HomeSafe run asks 2.1 million times which method a
+  Kotlin function stands for, and 99.6% of these are repeats. The share above fell to
+  6%, and lint allocated 68 instead of 98 GB.
+- **No collections because of compiled code.** Java collected the whole heap each time it
+  had filled another sixth of the room for compiled code, 4 to 6 s in each run.
+
+Only lint's Java process, two alternating pairs on each runner, seconds. All reports and
+lint's text had the same bytes.
+
+| Change | Runner | Without | With | Change |
+|---|---|---:|---:|---:|
+| Methods looked up once | [1](https://github.com/aglose/tandoor/actions/runs/52828442199) | 135.1 / 135.4 | 121.5 / 123.7 | -9.3% |
+| | [2](https://github.com/aglose/tandoor/actions/runs/52833097151) | 208.6 / 207.1 | 179.5 / 176.5 | -14.4% |
+| Compiled code, on top of that | [3](https://github.com/aglose/tandoor/actions/runs/52843622905) | 121.6 / 120.5 | 115.4 / 117.5 | -3.8% |
+| | [4](https://github.com/aglose/tandoor/actions/runs/52843631736) | 150.2 / 147.9 | 140.8 / 144.7 | -4.2% |
+| | [5](https://github.com/aglose/tandoor/actions/runs/52851154506) | 101.7 / 103.0 | 99.1 / 100.8 | -2.3% |
+
+The whole `tandoor lint` against `6446619`, the commit of main before both changes, two
+alternating pairs on each of two more runners. Each edit follows the phase above it. RSS is
+the largest single process in any run of the phase.
+
+| Runner | Phase | Before (s) | After (s) | Change | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|
+| [6](https://github.com/aglose/tandoor/actions/runs/52851114846) | Clean | 240.5 / 244.7 | 219.7 / 228.7 | -7.6% | 5059 / 5137 |
+| 6 | Nothing changed | 0.50 / 0.50 | 0.52 / 0.54 | +5.8% | 33 / 32 |
+| 6 | Edit in `features/atlas` | 45.7 / 49.0 | 43.0 / 44.9 | -7.1% | 2290 / 2170 |
+| 6 | Edit in `core-model` | 120.8 / 126.2 | 106.8 / 110.1 | -12.2% | 4621 / 4780 |
+| [7](https://github.com/aglose/tandoor/actions/runs/52851124770) | Clean | 242.3 / 236.0 | 224.2 / 218.6 | -7.4% | 5024 / 5152 |
+| 7 | Nothing changed | 0.50 / 0.50 | 0.52 / 0.51 | +3.6% | 32 / 32 |
+| 7 | Edit in `features/atlas` | 45.0 / 45.1 | 43.3 / 40.7 | -6.8% | 2317 / 2152 |
+| 7 | Edit in `core-model` | 121.0 / 124.5 | 106.3 / 103.6 | -14.5% | 4506 / 4747 |
+
+All report files had the same bytes on both sides, and again in a clean run after both
+edits. A run without a change took 0.01 to 0.04 s longer. Tandoor now also looks for a
+`pin-set` that may expire. On the fastest runner the second change alone saved less than
+the 3% that was asked of it.
+
+### What was tried and left out
+
+Two alternating runs of lint's process on one runner, against what was current then. A
+range means two runners. Unless noted, all reports had the same bytes.
+
+| Setting | Change |
+|---|---:|
+| One report at a time | +50.3% |
+| Two at a time | +3.1% |
+| Four at a time | -0.6 to +1.6% on five runners, about 0.6 GiB more memory |
+| Java's own thresholds for the thorough compiler | +5.0% |
+| Only the fast compiler | +82.5% |
+| One compiler thread less | +2.0% |
+| Two threads for the garbage collector | +6%, two runs against one |
+| Serial collector | +19%, two runs against one |
+| 6 GiB heap | +2%, one run against one |
+| 6 GiB heap, 3 GiB of it for new objects | +4%, two runs against one |
+| Archive of loaded classes (AppCDS) | -2.5%, without the time to make it, which a fresh runner has to spend |
+| No verification of loaded classes | -0.3% |
+| More room for classes at the start | -0.9 to -3.2%, and nothing on top of the change for compiled code |
+| The same with a 5 GiB heap | -0.2 to -2.1% |
+| Lint while modules still compile | -2.5 to -9.7% of the whole run, at best |
+
+The job for heap and collector was cancelled near its end, so its percentages come from
+fewer runs. The last row is an upper bound: lint got a finished copy of the project 15 s
+after the compilation of another one had started. Real reports would have to wait for the
+classes they read, two large Java processes would share 16 GB, and where tests have
+compiled the app before, as in HomeSafe's gate, nothing would be gained.
+
+With four reports at a time, 13 of them had other text on the console. Lint's XML parser
+then says, with the time, that more than three of it are at work. The report files were the
+same. Tandoor runs four on larger machines and now leaves this line out, after which the
+text [was the same](https://github.com/aglose/tandoor/actions/runs/52851154506). The profiler also
+saw 5% of the time in making `NullPointerException`s. Java's own log of exceptions
+[has none](https://github.com/aglose/tandoor/actions/runs/52834539012), so that was wrong.
+
+## Lint results from another runner
+
+One hosted job ran HomeSafe's host tests, then `tandoor lint --offline`, and handed over
+the 119 files of the store's `actions/` folder, 121 MB or 21 MB compressed, with all 17 lint
+results. [Another](https://github.com/aglose/tandoor/actions/runs/52833122676) started from
+them with an empty output folder. Both had runner image 20261129.29.1. Each row is one run.
+After each, lint ran again without any cache and wrote the same bytes.
+
+| Lint after the host tests | From the other runner (s) | Without a cache (s) | Reports analysed |
+|---|---:|---:|---:|
+| Nothing changed | 15.2 | 122.6 / 123.1 | 0 |
+| New file in `features/atlas` | 43.1 | 124.1 | 3 |
+| Another in `core-model` | 107.1 | 121.4 | 14 |
+
+Both runners made the same list of inputs for every report. After the host tests alone
+`tandoor lint --offline` failed on both, because 11 libraries that only lint reads were
+missing. They were fetched before the measurement. [What a job
+needs](CACHE.md#lint) lists the conditions. One pair of runners is no proof of the
+seconds. It shows that results are found and what they are worth.
 
 ## Assembling device tests together
 

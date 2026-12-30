@@ -16,6 +16,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
 /**
  * Runs several SDK lint command lines in one process, as the Android Gradle plugin does. Each starts its own
@@ -26,6 +28,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * and only if lint came to an end by itself and no check broke down meanwhile. Without it, Tandoor runs that command
  * line in a process of its own. It says {@code once} if a check meanwhile turned to the network: another day the
  * same command line may say something else.
+ *
+ * <p>If Tandoor knows this version of lint, {@code LintMemo} follows this class in the same file.
  */
 public final class LintJobs {
     private static final InheritableThreadLocal<OutputStream> OUT = new InheritableThreadLocal<>();
@@ -43,6 +47,9 @@ public final class LintJobs {
             @Override public void flush() throws IOException { to().flush(); }
         }, true, StandardCharsets.UTF_8);
     }
+
+    /** Says with the time that more than three parsers are at work, which no command line by itself ever sees. */
+    private static final Logger PARSERS = Logger.getLogger("com.android.utils.PositionXmlParser");
 
     private static final AtomicInteger CONNECTIONS = new AtomicInteger();
 
@@ -62,6 +69,7 @@ public final class LintJobs {
     public static void main(String[] args) throws Exception {
         System.setOut(divided(OUT, System.out));
         System.setErr(divided(ERR, System.err));
+        PARSERS.setLevel(Level.WARNING);
         ProxySelector.setDefault(counted(ProxySelector.getDefault()));
         // Tandoor holds the other end open while it lives. Without it, nobody may write reports: the next run may be at them.
         Thread watch = new Thread(() -> {
@@ -74,6 +82,11 @@ public final class LintJobs {
         }, "tandoor-watch");
         watch.setDaemon(true);
         watch.start();
+        try {
+            Class.forName("LintMemo").getDeclaredMethod("install").invoke(null);
+        } catch (ClassNotFoundException e) {
+            // Another version of lint. Anything else ends this process, and Tandoor starts the SDK's script instead.
+        }
         ConcurrentLinkedQueue<String> jobs = new ConcurrentLinkedQueue<>(List.of(args).subList(1, args.length));
         List<Thread> threads = new ArrayList<>();
         for (int i = Integer.parseInt(args[0]); i > 0; i--) {
