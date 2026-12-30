@@ -17,6 +17,8 @@ public final class Tests {
     static Writer to;
     static Set<String> skippedClasses;
     static List<Pattern> includeTests, excludeTests;
+    /// Where processes that share the classes claim them, and how many this one may take.
+    static Path claims; static int most;
     static List<String> includeTags, excludeTags, includeCategories, excludeCategories;
     record Case(String cls, String name, String how, long ms, String message, String trace) { }
 
@@ -52,9 +54,29 @@ public final class Tests {
         excludeTags = in.getOrDefault("excludeTag", List.of());
         includeCategories = in.getOrDefault("includeCategory", List.of());
         excludeCategories = in.getOrDefault("excludeCategory", List.of());
+        claims = in.containsKey("claims") ? Path.of(in.get("claims").get(0)) : null;
+        most = Integer.parseInt(in.getOrDefault("most", List.of("0")).get(0));
         framework.execute(in.getOrDefault("class", List.of()), only, xml);
-        if (a[0].equals("-")) say("complete");
+        if (a[0].equals("-") || claims != null) say("complete");
         to.close();
+    }
+
+    interface Each { void run(String name) throws Exception; }
+    /** The classes in turn, or those of them that no other process has taken yet. */
+    static void each(List<String> classes, Each run) throws Exception {
+        int taken = 0;
+        for (int i = 0; i < classes.size() && (most == 0 || taken < most); i++) {
+            if (claims != null) {
+                try { Files.createFile(claims.resolve("" + i)); } catch (FileAlreadyExistsException e) { continue; }
+                taken++; say("claim", classes.get(i));
+            }
+            run.run(classes.get(i));
+        }
+    }
+    /** Two classes can report under one name, such as that of the class they extend. */
+    static Path report(Path xml, String name) {
+        var f = xml.resolve("TEST-" + name + ".xml"); if (claims == null) return f;
+        try { return Files.createFile(f); } catch (IOException e) { return xml.resolve("TEST-" + name + "-" + ProcessHandle.current().pid() + "-" + System.nanoTime() + ".xml"); }
     }
 
     /** As with Gradle's --tests: * is anything, and a name that starts with a capital letter needs no package. */

@@ -34,6 +34,18 @@ struct TestLaunch {
     inputs: Vec<String>,
 }
 
+/// Tests that have to run, and with what.
+pub(crate) struct Run {
+    pub platform: bool, pub cp: Vec<PathBuf>, pub args: Vec<String>, pub dir: PathBuf, pub at: PathBuf, pub xml: PathBuf, pub said: PathBuf,
+    /// With JUnit Platform the folders to look in.
+    pub classes: Vec<String>, pub skip: BTreeSet<String>, pub batch: usize, /// Milliseconds of each class the last time.
+    pub times: BTreeMap<String, u64>, pub key: String, pub step: String, why: &'static str, pub now: Instant,
+}
+/// Of one process: its Java arguments, where they and the plan go, more lines for the plan, and its log.
+pub(crate) struct Files { pub java: Vec<String>, pub ask: PathBuf, pub args: PathBuf, pub tmp: PathBuf, pub plan: String, pub log: fs::File }
+pub(crate) enum Begun { /// They passed before, or there are none.
+    Known(Outcome), Run(Box<Run>) }
+
 const TEST: &str = "org/junit/Test";
 const RUN_WITH: &str = "org/junit/runner/RunWith";
 
@@ -63,7 +75,7 @@ impl Engine {
             if t.kind == ModuleKind::AndroidApplication { let a = self.tested(t)?; roots.extend(self.parts(a)?.0); wants_manifest.extend(self.parts(a)?.0.iter().map(|m| m.path.as_str())); wants_manifest.remove(a.path.as_str()); apps.push(a); }
             roots.extend(used); roots.push(t);
         }
-        let launches = Mutex::new(BTreeMap::new());
+        let launches = Mutex::new(BTreeMap::new()); let forked = crate::forks::Table::default();
         let all = self.needed(&roots)?; let done = Mutex::new(vec![]); let done = &done; let mut p = Plan::default(); let n = |m: &str, k: &str| format!("{m} {k}");
         let mut libs: BTreeSet<&str> = BTreeSet::new(); for m in &all { libs.extend(self.libs("compile", m).iter().filter(|n| !n.starts_with(':')).map(String::as_str)); } for t in tests.iter().chain(&apps) { libs.extend(self.parts(t)?.1); }
         let libs: Vec<&str> = libs.into_iter().collect(); tandoor_android::par_map(&libs, self.threads, |l| self.library(l).map(|_| ()).map_err(tandoor_android::Error::new)).map_err(|e| e.to_string())?;
@@ -108,7 +120,12 @@ impl Engine {
                 let m = self.tested(t)?;
                 c.record(&self.p.root.join(&m.dir), &self.axiom_task(m)?, a)
             }).transpose()?;
-            p.add(self, n(a, "test"), wait, 5.0, { let h = megabytes(t.testing.heap.as_deref()); if self.sees_resources(t) || t.features.paparazzi { h + 500 } else { h / 2 + 200 } }, move || {
+            let memory = { let h = megabytes(t.testing.heap.as_deref()); if self.sees_resources(t) || t.features.paparazzi { h + 500 } else { h / 2 + 200 } };
+            if crate::forks::wanted(t, want) {
+                self.fork_steps(&mut p, t, want, wait, memory, &forked, export, move |o| { tell(&o); done.lock().unwrap().push((o, None)); });
+                continue;
+            }
+            p.add(self, n(a, "test"), wait, 5.0, memory, move || {
                 let o = self.run_tests(t, want, export, recording.as_ref())?;
                 tell(&o);
                 done.lock().unwrap().push((o, recording.clone()));
@@ -262,12 +279,20 @@ impl Engine {
         // Robolectric unpacks tens of megabytes for each process and does not always clean up.
         if t.features.paparazzi { let (props, saw) = self.paparazzi(t, m)?; k.extend(saw); drawn = props; }
         let tmp = at.join("tmp"); o.push(format!("-Djava.io.tmpdir={}", tmp.display()));
-        o.extend(t.testing.system_properties.iter().chain(&drawn).chain(&want.define).map(|(a, b)| format!("-D{a}={b}")));
+        o.extend(t.testing.system_properties.iter().chain(&drawn).chain(&want.define).map(|(a, b)| format!("-D{a}={}", crate::forks::value(b, &tmp))));
         Ok(TestLaunch { platform, cp, args: o, inputs: k })
     }
 
     fn run_tests(&self, t: &Module, want: &Want, export: Option<&Mutex<BTreeMap<String, crate::axiom::Launch>>>, recording: Option<&crate::axiom::Recording>) -> Res<Outcome> {
-        let TestLaunch { platform, cp, args: mut o, inputs: mut k } = self.test_launch(t, want)?;
+        match self.begin_tests(t, want, export)? {
+            Begun::Known(o) => Ok(o),
+            Begun::Run(r) => self.run_in_turn(t, want, *r, recording),
+        }
+    }
+
+    /// Everything before the first process: what the tests see, and whether they passed with just that before.
+    pub(crate) fn begin_tests(&self, t: &Module, want: &Want, export: Option<&Mutex<BTreeMap<String, crate::axiom::Launch>>>) -> Res<Begun> {
+        let TestLaunch { platform, mut cp, args: mut o, inputs: mut k } = self.test_launch(t, want)?;
         let step = format!("{} test", t.path); let at = self.at(&t.path); let m = self.tested(t)?;
         let dir = self.p.root.join(&m.dir); let capture = want.capture.as_ref();
         let xml = at.join(if capture.is_some() { "capture-results" } else { "results" });
@@ -282,10 +307,6 @@ impl Engine {
             t.testing.include_tags, t.testing.exclude_tags,
             t.testing.include_categories, t.testing.exclude_categories));
         k.extend(o.iter().cloned()); k.extend([s(&self.java), hash([RUNNER, if platform { PLATFORM } else { JUNIT4 }])]); let key = hash(k); let secs = |r: &Rec| r.gives.first().and_then(|x| x.parse().ok()).unwrap_or(0.0);
-        // The rendered images are outputs too. A surviving JUnit result alone does not prove they are intact.
-        let reports = || -> Res<String> {
-            Ok(hash(self.hashes.tree(&at.join("paparazzi/report"))?.into_iter().flat_map(|(name, sum)| [name, sum.to_hex().to_string()])))
-        };
         // Reconstruct the launch even for a cache hit. Exclude the Tandoor runner itself.
         if let Some(rows) = export {
             let launch = crate::axiom::Launch::prepare(t, &cp, &o, platform)?;
@@ -293,13 +314,13 @@ impl Engine {
         }
         if capture.is_none() && want.only.is_empty() && !want.again {
             if let Some(r) = self.rec(&step).filter(|r| r.key == key && said.is_file()) {
-                if !t.features.paparazzi || r.gives.get(1) == Some(&reports()?) {
+                if !t.features.paparazzi || r.gives.get(1) == Some(&self.paparazzi_reports(&at)?) {
                     let cached = fs::read_to_string(&said).map_err(err(&said));
                     let cases = if export.is_some() {
                         cached.ok().and_then(|text| verified_results(&text, &r.gives))
                     } else { Some(parse_results(&cached?).0) };
                     if let Some(cases) = cases {
-                        return Ok(Outcome { module: m.project_path().to_owned(), cases, seconds: secs(&r), same: true, xml });
+                        return Ok(Begun::Known(Outcome { module: m.project_path().to_owned(), cases, seconds: secs(&r), same: true, xml }));
                     }
                 }
             }
@@ -309,10 +330,11 @@ impl Engine {
             self.forget(&step)?;
             why
         };
+        let times = crate::forks::times(&fs::read_to_string(&said).unwrap_or_default());
         let classes = if platform {
             discovery_roots(&at).map(|d| s(&d)).collect()
         } else { self.test_classes(t)? }; remove(&xml)?; remove(&said)?; remove(&tmp)?; for d in [&xml, &tmp] { fs::create_dir_all(d).map_err(err(d))?; } let now = Instant::now();
-        if classes.is_empty() { return Ok(Outcome { module: m.project_path().to_owned(), cases: vec![], seconds: 0.0, same: false, xml }); }
+        if classes.is_empty() { return Ok(Begun::Known(Outcome { module: m.project_path().to_owned(), cases: vec![], seconds: 0.0, same: false, xml })); }
         if t.features.paparazzi { o.extend(self.paparazzi_begin(t)?.iter().map(|(a, b)| format!("-D{a}={b}"))); }
         // Let the engine discover nested tests and suites as usual, but
         // filter candidate classes before discovery, including before batching.
@@ -327,53 +349,64 @@ impl Engine {
                 }
             }
         }
-        let runner = self.runner(t, platform)?; let ask = at.join("ask.txt"); let args = at.join("java-args.txt"); let log = at.join("test.log");
-        let quoted = |x: &str| format!("\"{}\"\n", x.replace('\\', "\\\\").replace('"', "\\\"")); let mut a = String::new(); for x in &o { a += &quoted(x); } a += "-cp\n"; a += &quoted(&cp.iter().chain([&runner]).map(|p| s(p)).collect::<Vec<_>>().join(":")); a += if platform { "tandoor.run.Platform\n" } else { "tandoor.run.JUnit4\n" }; a += &quoted(&if recording.is_some() { "-".into() } else { s(&ask) }); put(&args, a.as_bytes())?;
-        let log_file = fs::File::create(&log).map_err(err(&log))?;
-        let launch = |classes: &[String], output: &Path, mode: &str| -> Res<std::process::ExitStatus> {
-            remove(&tmp)?;
-            fs::create_dir_all(&tmp).map_err(err(&tmp))?;
-            let mut a = format!("out\t{}\nxml\t{}\n", s(output), s(&xml));
-            for p in &want.only { a += &format!("only\t{p}\n"); }
-            for p in &t.testing.include_tests { a += &format!("includeTest\t{p}\n"); }
-            for p in &t.testing.exclude_tests { a += &format!("excludeTest\t{p}\n"); }
-            for tag in &t.testing.include_tags { a += &format!("includeTag\t{tag}\n"); }
-            for tag in &t.testing.exclude_tags { a += &format!("excludeTag\t{tag}\n"); }
-            for cat in &t.testing.include_categories { a += &format!("includeCategory\t{cat}\n"); }
-            for cat in &t.testing.exclude_categories { a += &format!("excludeCategory\t{cat}\n"); }
-            for c in &skip { a += &format!("skip\t{c}\n"); }
-            for c in classes { a += &format!("class\t{c}\n"); }
-            if recording.is_none() { put(&ask, a.as_bytes())?; }
-            let mut cmd = Command::new(self.java.join("bin/java"));
-            if let Ok(r) = self.sdk_root() { cmd.env("ANDROID_HOME", r); }
-            if let Some(r) = recording {
-                if mode != "discover" { cmd.arg(&r.agent); }
+        let runner = self.runner(t, platform)?;
+        cp.push(runner);
+        Ok(Begun::Run(Box::new(Run { platform, cp, args: o, dir, at, xml, said, classes, skip, batch, times, key, step, why, now })))
+    }
+
+    /// The arguments and the plan of one process of tests, and what it said on its way.
+    pub(crate) fn launch(&self, t: &Module, want: &Want, r: &Run, f: &Files, recording: Option<&crate::axiom::Recording>, classes: &[String], output: &Path, mode: &str) -> Res<std::process::ExitStatus> {
+        let quoted = |x: &str| format!("\"{}\"\n", x.replace('\\', "\\\\").replace('"', "\\\"")); let mut a = String::new(); for x in &f.java { a += &quoted(x); } a += "-cp\n"; a += &quoted(&r.cp.iter().map(|p| s(p)).collect::<Vec<_>>().join(":")); a += if r.platform { "tandoor.run.Platform\n" } else { "tandoor.run.JUnit4\n" }; a += &quoted(&if recording.is_some() { "-".into() } else { s(&f.ask) }); put(&f.args, a.as_bytes())?;
+        remove(&f.tmp)?;
+        fs::create_dir_all(&f.tmp).map_err(err(&f.tmp))?;
+        let mut a = format!("out\t{}\nxml\t{}\n{}", s(output), s(&r.xml), f.plan);
+        for p in &want.only { a += &format!("only\t{p}\n"); }
+        for p in &t.testing.include_tests { a += &format!("includeTest\t{p}\n"); }
+        for p in &t.testing.exclude_tests { a += &format!("excludeTest\t{p}\n"); }
+        for tag in &t.testing.include_tags { a += &format!("includeTag\t{tag}\n"); }
+        for tag in &t.testing.exclude_tags { a += &format!("excludeTag\t{tag}\n"); }
+        for cat in &t.testing.include_categories { a += &format!("includeCategory\t{cat}\n"); }
+        for cat in &t.testing.exclude_categories { a += &format!("excludeCategory\t{cat}\n"); }
+        for c in &r.skip { a += &format!("skip\t{c}\n"); }
+        for c in classes { a += &format!("class\t{c}\n"); }
+        if recording.is_none() { put(&f.ask, a.as_bytes())?; }
+        let mut cmd = Command::new(self.java.join("bin/java"));
+        if let Ok(r) = self.sdk_root() { cmd.env("ANDROID_HOME", r); }
+        if let Some(r) = recording {
+            if mode != "discover" { cmd.arg(&r.agent); }
+        }
+        cmd.arg(format!("@{}", f.args.display()));
+        if !mode.is_empty() { cmd.arg(mode); }
+        let copy = || f.log.try_clone().map_err(|e| format!("the log of the tests: {e}"));
+        let mut child = cmd.current_dir(&r.dir).stdin(Stdio::piped()).stdout(copy()?).stderr(copy()?)
+            .spawn().map_err(|e| format!("cannot start Java: {e}"))?;
+        let mut hold = child.stdin.take();
+        if recording.is_some() {
+            use std::io::Write;
+            let pipe = hold.as_mut().unwrap();
+            let sent = i32::try_from(a.len()).is_ok_and(|len| pipe.write_all(&len.to_be_bytes())
+                .and_then(|_| pipe.write_all(a.as_bytes())).is_ok());
+            if !sent {
+                drop(hold);
+                let _ = child.wait();
+                return Err("could not send the Axiom test plan to Java".into());
             }
-            cmd.arg(format!("@{}", args.display()));
-            if !mode.is_empty() { cmd.arg(mode); }
-            let copy = || log_file.try_clone().map_err(err(&log));
-            let mut child = cmd.current_dir(&dir).stdin(Stdio::piped()).stdout(copy()?).stderr(copy()?)
-                .spawn().map_err(|e| format!("cannot start Java: {e}"))?;
-            let mut hold = child.stdin.take();
-            if recording.is_some() {
-                use std::io::Write;
-                let pipe = hold.as_mut().unwrap();
-                let sent = i32::try_from(a.len()).is_ok_and(|len| pipe.write_all(&len.to_be_bytes())
-                    .and_then(|_| pipe.write_all(a.as_bytes())).is_ok());
-                if !sent {
-                    drop(hold);
-                    let _ = child.wait();
-                    return Err("could not send the Axiom test plan to Java".into());
-                }
-            }
-            let status = child.wait().map_err(|e| e.to_string());
-            drop(hold);
-            status
-        };
+        }
+        let status = child.wait().map_err(|e| e.to_string());
+        drop(hold);
+        status
+    }
+
+    /// One process after another, each with the next classes.
+    fn run_in_turn(&self, t: &Module, want: &Want, r: Run, recording: Option<&crate::axiom::Recording>) -> Res<Outcome> {
+        let log = r.at.join("test.log"); let at = &r.at;
+        let f = Files { java: r.args.clone(), ask: at.join("ask.txt"), args: at.join("java-args.txt"), tmp: at.join("tmp"), plan: String::new(), log: fs::File::create(&log).map_err(err(&log))? };
+        let launch = |classes: &[String], output: &Path, mode: &str| self.launch(t, want, &r, &f, recording, classes, output, mode);
+        let (platform, batch) = (r.platform, r.batch);
         let classes = if platform && batch > 0 {
             let names = at.join("discovered.txt");
             remove(&names)?;
-            if !launch(&classes, &names, "discover")?.success() {
+            if !launch(&r.classes, &names, "discover")?.success() {
                 return Err(format!("JUnit discovery failed: {}", fs::read_to_string(&log).unwrap_or_default()));
             }
             let mut names: Vec<_> = fs::read_to_string(&names).map_err(err(&names))?.lines().map(String::from).collect();
@@ -381,30 +414,44 @@ impl Engine {
                 return Err("incomplete JUnit discovery during Axiom capture".into());
             }
             names
-        } else { classes };
+        } else { r.classes.clone() };
         let mut end = None;
         for group in classes.chunks(if batch == 0 { usize::MAX } else { batch }) {
-            let status = launch(group, &said, if platform && batch > 0 { "batch" } else { "" })?;
+            let status = launch(group, &r.said, if platform && batch > 0 { "batch" } else { "" })?;
             end = Some(status);
             if !status.success() { break; }
         }
-        remove(&tmp)?;
-        let Some(end) = end else { return Ok(Outcome { module: m.project_path().to_owned(), cases: vec![], seconds: now.elapsed().as_secs_f32(), same: false, xml }); };
-        let text = fs::read_to_string(&said).or_else(|e| if end.success() { Err(e) } else { Ok(String::new()) }).map_err(err(&said))?;
+        remove(&f.tmp)?;
+        let Some(end) = end else { return Ok(Outcome { module: self.tested(t)?.project_path().to_owned(), cases: vec![], seconds: r.now.elapsed().as_secs_f32(), same: false, xml: r.xml }); };
+        let text = fs::read_to_string(&r.said).or_else(|e| if end.success() { Err(e) } else { Ok(String::new()) }).map_err(err(&r.said))?;
         let (mut cases, open) = parse_results(&text);
         let incomplete = recording.is_some() && !complete_capture(&text, classes.len());
         if !end.success() || open.is_some() || incomplete {
-            let t = fs::read_to_string(&log).unwrap_or_default(); let l: Vec<&str> = t.lines().filter(|l| !l.starts_with("Picked up ")).collect(); let tail = l[l.len().saturating_sub(20)..].join("\n");
-            if cases.is_empty() && open.is_none() { return Err(format!("the process for the tests did not start ({end}):\n{tail}")); } cases.push(Case { class: open.unwrap_or_else(|| m.path.clone()), name: "the process".into(), how: How::Failed, ms: 0, message: format!("the process that ran the tests ended in the middle ({end})"), trace: tail });
+            let tail = tail(&log);
+            if cases.is_empty() && open.is_none() { return Err(format!("the process for the tests did not start ({end}):\n{tail}")); } cases.push(Case { class: open.unwrap_or_else(|| t.tests.clone().unwrap_or_default()), name: "the process".into(), how: How::Failed, ms: 0, message: format!("the process that ran the tests ended in the middle ({end})"), trace: tail });
         }
-        let seconds = now.elapsed().as_secs_f32(); let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() && capture.is_none() {
-            let mut gives = vec![seconds.to_string()];
-            if t.features.paparazzi { gives.push(reports()?); }
-            gives.push(result_stamp(&text));
-            self.done(&step, Rec { key, gives, ..Default::default() });
-        }
-        self.worked(&step, now, why); Ok(Outcome { module: m.project_path().to_owned(), cases, seconds, same: false, xml })
+        let seconds = r.now.elapsed().as_secs_f32(); self.end_tests(t, want, r, cases, &text, seconds)
     }
+
+    /// Keeps the result if the same tests need not run again with the same input.
+    pub(crate) fn end_tests(&self, t: &Module, want: &Want, r: Run, cases: Vec<Case>, text: &str, seconds: f32) -> Res<Outcome> {
+        let bad = cases.iter().any(|c| c.how == How::Failed); if !bad && want.only.is_empty() && want.capture.is_none() {
+            let mut gives = vec![seconds.to_string()];
+            if t.features.paparazzi { gives.push(self.paparazzi_reports(&r.at)?); }
+            gives.push(result_stamp(text));
+            self.done(&r.step, Rec { key: r.key, gives, ..Default::default() });
+        }
+        self.worked(&r.step, r.now, r.why); Ok(Outcome { module: self.tested(t)?.project_path().to_owned(), cases, seconds, same: false, xml: r.xml })
+    }
+    // The rendered images are outputs too. A surviving JUnit result alone does not prove they are intact.
+    fn paparazzi_reports(&self, at: &Path) -> Res<String> {
+        Ok(hash(self.hashes.tree(&at.join("paparazzi/report"))?.into_iter().flat_map(|(name, sum)| [name, sum.to_hex().to_string()])))
+    }
+}
+
+/// The last lines of a log, without what Java says about its own options.
+pub(crate) fn tail(log: &Path) -> String {
+    let t = fs::read_to_string(log).unwrap_or_default(); let l: Vec<&str> = t.lines().filter(|l| !l.starts_with("Picked up ")).collect(); l[l.len().saturating_sub(20)..].join("\n")
 }
 
 /// Gradle Test includes and excludes match compiled files, relative to a
@@ -503,7 +550,7 @@ fn capture_requires_complete_forks() {
 }
 
 /// What the runner wrote, and the class that it was at when it ended too early.
-fn parse_results(t: &str) -> (Vec<Case>, Option<String>) {
+pub(crate) fn parse_results(t: &str) -> (Vec<Case>, Option<String>) {
     let mut cases = vec![]; let mut open = None; let plain = |x: &str| { let mut o = String::new(); let mut c = x.chars(); while let Some(a) = c.next() { if a == '\\' { match c.next() { Some('n') => o.push('\n'), Some('t') => o.push('\t'), Some(b) => o.push(b), None => {} } } else { o.push(a); } } o };
     for l in t.lines() { let p: Vec<String> = l.split('\t').map(plain).collect(); match p.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["begin", c] => open = Some(c.to_string()), ["end", ..] => open = None,
