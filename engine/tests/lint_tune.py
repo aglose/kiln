@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
 from time import monotonic, time
 import xml.etree.ElementTree as ET
 
@@ -38,13 +39,16 @@ PLANS = {
                  "one compiler thread less": variant(extra=["-XX:CICompilerCount=2"])},
     "memory": {"today": TODAY, "6 GiB": variant(heap=6144), "two GC threads": variant(extra=["-XX:ParallelGCThreads=2"]),
                "large young": variant(heap=6144, extra=["-Xmn3g"]), "serial": variant(options=[*TIER4, "-XX:+UseSerialGC"])},
+    "memo": {"today": TODAY, "memo": variant(memo=True)},
+    "memo-profile": {"memo": variant(memo=True), "profiled": variant(memo=True, profile=True)},
+    "four": {"today": TODAY, "four": variant(at_once=4, heap=5120)},
     "classes": {"today": TODAY, "archive": variant(archive=True), "unverified": variant(extra=["-XX:+UnlockDiagnosticVMOptions", "-XX:-BytecodeVerificationRemote"])},
 }
 
 
-def instrumented():
+def instrumented(memo):
     """LintJobs that also says when each command line ran and which threads used the processor."""
-    text = SOURCE.read_text()
+    text = SOURCE.read_text() + (SOURCE.with_name("LintMemo.java").read_text() if memo else "")
 
     def put(old, new):
         nonlocal text
@@ -68,8 +72,32 @@ def instrumented():
                     LOG.println("JOB " + a + " " + System.currentTimeMillis() + " " + job);
                 }""")
     put("        System.setOut(divided", '        LOG.println("MAIN " + System.currentTimeMillis());\n        System.setOut(divided')
+    if memo:
+        put("        ConcurrentLinkedQueue<String> jobs", '        LintMemo.install();\n        LOG.println("MEMO " + System.currentTimeMillis());\n        ConcurrentLinkedQueue<String> jobs')
+        put("        // Not inside of the map", "        ASKED.incrementAndGet(); if (answer != null) KNOWN.incrementAndGet();\n        long since = System.nanoTime();\n        // Not inside of the map")
+        put("        return answer.orElse(null);", "        SPENT.addAndGet(System.nanoTime() - since);\n        return answer.orElse(null);")
+        put("    private LintMemo(", "    static final java.util.concurrent.atomic.AtomicLong ASKED = new java.util.concurrent.atomic.AtomicLong(), KNOWN = new java.util.concurrent.atomic.AtomicLong(), SPENT = new java.util.concurrent.atomic.AtomicLong();\n    private LintMemo(")
+        put("        System.exit(0);", '        LOG.println("ASKED " + LintMemo.ASKED + " " + LintMemo.KNOWN + " " + LintMemo.SPENT.get() / 1000000);\n        System.exit(0);')
     put("        System.exit(0);", "        threads();\n        System.exit(0);")
     return text
+
+
+class Busy(Thread):
+    """How many processors the whole machine used, second by second."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.seen, self.done = [], Event()
+
+    def run(self):
+        while Path("/proc/stat").exists():
+            v = list(map(int, Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:9]))
+            self.seen.append((time(), sum(v) - v[3] - v[4]))
+            if self.done.wait(1):
+                break
+
+    def between(self, a, b):
+        s = [x for x in self.seen if a <= x[0] <= b]
+        return round((s[-1][1] - s[0][1]) / os.sysconf("SC_CLK_TCK") / (s[-1][0] - s[0][0]), 2) if len(s) > 1 else None
 
 
 def size(job):
@@ -85,14 +113,15 @@ def reports(jobs):
     found = {}
     for job in jobs:
         for f in (*job.parent.glob("results.*"), job.with_suffix(".text"), job.with_suffix(".code")):
-            found[str(f)] = sha256(f.read_bytes()).hexdigest()
+            if f.exists():
+                found[str(f)] = sha256(f.read_bytes()).hexdigest()
     return found
 
 
 def replay(root, home, jobs, setting, folder, log):
     java = Path(os.environ["JAVA_HOME"]) / "bin/java"
     launcher = folder / "LintJobs.java"
-    launcher.write_text(instrumented())
+    launcher.write_text(instrumented(setting.get("memo")))
     archive, options = folder / "lint.jsa", []
     main = ["-cp", str(home / "lib/lint-classpath.jar"), str(launcher)]
     if setting.get("archive"):
@@ -131,7 +160,9 @@ def replay(root, home, jobs, setting, folder, log):
     pauses = [float(x) for x in re.findall(r"Pause .* ([\d.]+)ms$", gc.read_text(), re.M)]
     first, last = min(a for a, _, _ in ran), max(b for _, b, _ in ran)
     lanes = sum(b - a for a, b, _ in ran) / 1000
-    return dict(seconds=round(seconds, 2), cpu=round(usage.ru_utime + usage.ru_stime, 1), peak_mib=usage.ru_maxrss // 1024,
+    asked = re.search(r"^ASKED (\d+) (\d+) (\d+)$", text, re.M)
+    memo = dict(zip(("asked", "known", "ms"), map(int, asked.groups()))) if asked else None
+    return dict(memo=memo, seconds=round(seconds, 2), cpu=round(usage.ru_utime + usage.ru_stime, 1), peak_mib=usage.ru_maxrss // 1024,
                 before=round(seconds - (last - began) / 1000, 2), idle=round(setting["at_once"] * (last - first) / 1000 - lanes, 1),
                 gc=round(sum(pauses) / 1000, 1), full=len(re.findall("Pause Full", gc.read_text())), threads={k: round(v, 1) for k, v in threads.most_common()},
                 jobs=[(j, round((a - began) / 1000, 1), round((b - a) / 1000, 1)) for a, b, j in sorted(ran)])
@@ -154,11 +185,16 @@ def main():
             return report
         lint()
         shutil.rmtree(root / ".tandoor")
+        busy = Busy()
+        busy.start()
         start = time()
         lint("--offline")
         end = time()
+        busy.done.set()
         launched = next(iter(root.glob(".tandoor/*/LintJobs.java"))).stat().st_mtime
-        print(f"clean run: {end - start:.1f} s, {launched - start:.1f} s before lint's process", flush=True)
+        print(f"clean run: {end - start:.1f} s, {launched - start:.1f} s before lint's process,",
+              f"with {busy.between(start, launched)} and then {busy.between(launched, end)} processors at work", flush=True)
+        print("busy, every 10 s:", [busy.between(start + a, start + a + 10) for a in range(0, int(end - start), 10)])
         jobs = sorted(root.glob(".tandoor/*/*/lint/arguments"), key=size, reverse=True)
         print(len(jobs), "reports")
         expected = reports(jobs)
@@ -175,13 +211,18 @@ def main():
                 rows.append(dict(setting=name, pair=pair, same=same, **r))
                 if not same:
                     now = reports(jobs)
-                    print("DIFFERENT", sum(now.get(k) != v for k, v in expected.items()), "files", flush=True)
+                    kinds = Counter(("missing " if k not in now else "") + Path(k).name for k, v in expected.items() if now.get(k) != v)
+                    print("DIFFERENT", dict(kinds), flush=True)
+                    broken = Counter(m[:400] for f in root.glob(".tandoor/*/*/lint/results.xml") for m in re.findall(r'id="LintError".*?message="(.*?)"', f.read_text(), re.S))
+                    print("BROKEN", broken.most_common(4), flush=True)
                 if settings[name].get("profile"):
                     subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/java", "-Xmx3g", HERE / "LintProfile.java", temp / "lint.jfr"], check=True)
+    if len(rows) < 2:
+        return
     by = defaultdict(list)
     for r in rows:
         by[r["setting"]].append(r["seconds"])
-    base = by["today"]
+    base = by.get("today") or by[names[0]]
     for name, s in by.items():
         print(f"{name}: {s} s, {100 * (sum(s) / len(s) / (sum(base) / len(base)) - 1):+.1f}%")
     Path("metrics.json").write_text(json.dumps(dict(plan=plan, cpu_count=os.cpu_count(), rows=rows), indent=1) + "\n")
