@@ -40,6 +40,15 @@ const HEARD: [&str; 3] = ["maven-versions", "maven.google", "sdk_index"];
 /// error. This is a day later, for all time zones. The third is about the end of a `pin-set`, see `expires`.
 const TARGETS: &str = "2023-09-01";
 
+fn version(home: &Path) -> String {
+    let about = fs::read_to_string(home.join("source.properties")).unwrap_or_default();
+    about.lines().find_map(|l| l.trim().strip_prefix("Pkg.Revision=")).unwrap_or("unknown").trim().into()
+}
+/// Whether somebody has read the lint in this folder of command line tools.
+pub fn known(home: &Path) -> bool {
+    REVIEWED.contains(&version(home).as_str())
+}
+
 /// One command line as this file sees it.
 pub struct Job<'a> {
     pub out: &'a Path,
@@ -142,13 +151,12 @@ impl<'e> Look<'e> {
     /// What every command line of this run shares: lint, Java, the SDK, the environment and the day.
     fn common(&self, tool: &Path, sdk: &Path) -> Res<String> {
         let home = tool.parent().and_then(Path::parent).ok_or("lint has no folder")?;
-        let about = fs::read_to_string(home.join("source.properties")).unwrap_or_default();
-        let version = about.lines().find_map(|l| l.trim().strip_prefix("Pkg.Revision=")).unwrap_or("unknown").trim();
-        if !REVIEWED.contains(&version) {
+        let version = version(home);
+        if !known(home) {
             return Err(format!("Tandoor does not know what version {version} of the command line tools reads"));
         }
         let mut t = format!("{FORMAT}\n");
-        line(&mut t, "tool", &s(home), version);
+        line(&mut t, "tool", &s(home), &version);
         for v in variables(std::env::vars_os())? {
             line(&mut t, "variable", &v.0, &v.1);
         }

@@ -25,7 +25,7 @@ SOURCE = HERE.parent / "crates/tandoor/src/LintJobs.java"
 TIER4 = ["-XX:Tier4InvocationThreshold=20000", "-XX:Tier4MinInvocationThreshold=2400",
          "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"]
 PARALLEL = ["-XX:+UseParallelGC"]
-TODAY = dict(at_once=3, heap=4096, options=[*TIER4, *PARALLEL], extra=[])
+TODAY = dict(at_once=3, heap=4096, options=[*TIER4, *PARALLEL], extra=[], memo=True)
 
 
 def variant(**change):
@@ -39,8 +39,7 @@ PLANS = {
                  "one compiler thread less": variant(extra=["-XX:CICompilerCount=2"])},
     "memory": {"today": TODAY, "6 GiB": variant(heap=6144), "two GC threads": variant(extra=["-XX:ParallelGCThreads=2"]),
                "large young": variant(heap=6144, extra=["-Xmn3g"]), "serial": variant(options=[*TIER4, "-XX:+UseSerialGC"])},
-    "memo": {"today": TODAY, "memo": variant(memo=True)},
-    "memo-profile": {"memo": variant(memo=True), "profiled": variant(memo=True, profile=True)},
+    "memo": {"today": TODAY, "no memo": variant(memo=False)},
     "four": {"today": TODAY, "four": variant(at_once=4, heap=5120)},
     "classes": {"today": TODAY, "archive": variant(archive=True), "unverified": variant(extra=["-XX:+UnlockDiagnosticVMOptions", "-XX:-BytecodeVerificationRemote"])},
 }
@@ -73,7 +72,6 @@ def instrumented(memo):
                 }""")
     put("        System.setOut(divided", '        LOG.println("MAIN " + System.currentTimeMillis());\n        System.setOut(divided')
     if memo:
-        put("        ConcurrentLinkedQueue<String> jobs", '        LintMemo.install();\n        LOG.println("MEMO " + System.currentTimeMillis());\n        ConcurrentLinkedQueue<String> jobs')
         put("        // Not inside of the map", "        ASKED.incrementAndGet(); if (answer != null) KNOWN.incrementAndGet();\n        long since = System.nanoTime();\n        // Not inside of the map")
         put("        return answer.orElse(null);", "        SPENT.addAndGet(System.nanoTime() - since);\n        return answer.orElse(null);")
         put("    private LintMemo(", "    static final java.util.concurrent.atomic.AtomicLong ASKED = new java.util.concurrent.atomic.AtomicLong(), KNOWN = new java.util.concurrent.atomic.AtomicLong(), SPENT = new java.util.concurrent.atomic.AtomicLong();\n    private LintMemo(")
@@ -121,7 +119,7 @@ def reports(jobs):
 def replay(root, home, jobs, setting, folder, log):
     java = Path(os.environ["JAVA_HOME"]) / "bin/java"
     launcher = folder / "LintJobs.java"
-    launcher.write_text(instrumented(setting.get("memo")))
+    launcher.write_text(instrumented(setting["memo"]))
     archive, options = folder / "lint.jsa", []
     main = ["-cp", str(home / "lib/lint-classpath.jar"), str(launcher)]
     if setting.get("archive"):

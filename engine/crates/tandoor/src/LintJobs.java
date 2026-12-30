@@ -26,6 +26,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * and only if lint came to an end by itself and no check broke down meanwhile. Without it, Tandoor runs that command
  * line in a process of its own. It says {@code once} if a check meanwhile turned to the network: another day the
  * same command line may say something else.
+ *
+ * <p>If Tandoor knows this version of lint, {@code LintMemo} follows this class in the same file.
  */
 public final class LintJobs {
     private static final InheritableThreadLocal<OutputStream> OUT = new InheritableThreadLocal<>();
@@ -74,6 +76,11 @@ public final class LintJobs {
         }, "tandoor-watch");
         watch.setDaemon(true);
         watch.start();
+        try {
+            Class.forName("LintMemo").getDeclaredMethod("install").invoke(null);
+        } catch (ClassNotFoundException e) {
+            // Another version of lint. Anything else ends this process, and Tandoor starts the SDK's script instead.
+        }
         ConcurrentLinkedQueue<String> jobs = new ConcurrentLinkedQueue<>(List.of(args).subList(1, args.length));
         List<Thread> threads = new ArrayList<>();
         for (int i = Integer.parseInt(args[0]); i > 0; i--) {

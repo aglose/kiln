@@ -6,6 +6,8 @@ use std::{collections::{BTreeMap, BTreeSet}, fmt::Write, fs, ffi::OsString, path
 
 /// Runs several command lines of SDK lint in one process.
 const JOBS: &str = include_str!("LintJobs.java");
+/// Uses lint's own classes, so it goes along only with versions that Tandoor knows.
+const MEMO: &str = include_str!("LintMemo.java");
 /// What SDK lint gives a process of its own, in megabytes (`DEFAULT_JVM_OPTS` in its script).
 const LINT_HEAP: usize = 1024;
 
@@ -1097,7 +1099,7 @@ impl Engine {
         let known = ["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"].iter().fold(options.clone(), |all, v| format!("{all} {}", std::env::var(v).unwrap_or_default()));
         let start = || -> Res<Vec<PathBuf>> {
             let launcher = self.dir.join("LintJobs.java");
-            files::put(&launcher, JOBS.as_bytes())?;
+            files::put(&launcher, [JOBS, if crate::lint_keep::known(home) { MEMO } else { "" }].concat().as_bytes())?;
             let mut jobs = vec![];
             for i in all {
                 let job = i.out.join("arguments");

@@ -106,6 +106,7 @@ public class Core { public static int size() { return 1; } }
     write(root / "leaf/src/main/java/keep/leaf/Leaf.java", """package keep.leaf;
 public class Leaf { int size() { return keep.core.Core.size(); } }
 """)
+    write(root / "features/deep/src/main/kotlin/keep/deep/Calls.kt", "package keep.deep\n\nfun calls() = listOf(1)\n")
 
 
 class Project:
@@ -348,6 +349,35 @@ def days(p):
     p.check("the day after", {":leaf"}, **day("2031-05-07"))
 
 
+def kotlin(p):
+    # In the shared process, lint is asked only once which method of a jar a Kotlin symbol stands for. These have many of the
+    # same name, and some checks go by which one it is. The SDK's script knows nothing of that.
+    calls = "\n".join(f"""
+fun calls{i}(list: MutableList<Int>, text: String?, numbers: LongArray): Any {{
+    println(1); println(2L); println("x"); println()
+    val first = list.removeFirst() + list.removeLast()
+    val largest = maxOf(1, 2) + maxOf(1L, 2L) + maxOf(1.0, 2.0, 3.0) + maxOf(first, {i}, 3, 4)
+    val sum = numbers.sumOf {{ it * 2 }} + list.sumOf {{ it * 2.0 }} + list.sumOf {{ it }}
+    val shown = "%d".format(first) + "%d".format(null, first) + String.format("%d", first) + text.orEmpty().format()
+    android.util.Log.d("tag", shown, IllegalStateException())
+    java.util.List.of(1, 2).stream().toList()
+    return listOf(largest, sum, listOf(1), listOf<Int>(), arrayOf(1).toList(), intArrayOf(1).toList().first() to numbers.first {{ it > 1 }})
+}}""" for i in range(3))
+    write(p.root / "features/deep/src/main/kotlin/keep/deep/Calls.kt", "package keep.deep\n" + calls + "\n")
+    seen = p.root.parent / "classes"
+    shared = p.check("Kotlin calls", ALL, LINT_OPTS=f"-Xlog:class+load:file={seen}")
+    assert "LintMemo$Question" in seen.read_text(), "lint was asked every time"
+    for f in p.root.glob(".tandoor/debug/*/lint/arguments*"):
+        f.unlink()
+    # Only a shell can take this apart, so each command line gets the script.
+    alone = p.lint(LINT_OPTS='"-Xmx1g"')
+    assert alone["reused"] == 0 and not p.ran(), alone
+    assert p.state(shared) == p.state(alone)
+    text = "".join(r["text"] for r in shared["reports"])
+    for issue in ("NewApi", "DefaultLocale"):
+        assert f"[{issue}]" in text, text
+
+
 def surprises(p):
     p.check("first run", ALL)
     # Nothing in the file gives this one away. Java asks for a proxy before it connects.
@@ -367,7 +397,7 @@ def surprises(p):
     p.check("nothing changed", set())
 
 
-GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, surprises)}
+GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, kotlin, surprises)}
 
 
 def main(names):

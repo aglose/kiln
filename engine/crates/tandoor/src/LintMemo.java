@@ -18,13 +18,16 @@ final class LintMemo implements org.jetbrains.uast.kotlin.internal.FirKotlinUast
 
     private LintMemo(org.jetbrains.uast.kotlin.internal.FirKotlinUastLibraryPsiProviderService lint) { this.lint = lint; }
 
-    /** Lint sets up what all its reports share with the first of them. An empty one does that before there are others. */
+    /**
+     * Lint sets up what all its reports share with the first of them. An empty one does that before there are others.
+     * Whatever is not as it was in lint 24.0 stays as it is.
+     */
     static void install() {
-        com.android.tools.lint.UastEnvironment.create(com.android.tools.lint.UastEnvironment.Configuration.create(false));
+        com.android.tools.lint.UastEnvironment.create(com.android.tools.lint.UastEnvironment.Configuration.create(false)).dispose();
         var service = org.jetbrains.uast.kotlin.internal.FirKotlinUastLibraryPsiProviderService.class;
-        var application = (com.intellij.mock.MockApplication) com.intellij.openapi.application.ApplicationManager.getApplication();
+        if (!(com.intellij.openapi.application.ApplicationManager.getApplication() instanceof com.intellij.mock.MockApplication application)) return;
         var lint = application.getService(service);
-        if (lint.getClass() != com.android.tools.lint.uast.DecompiledPsiDeclarationProvider.class) throw new IllegalStateException(lint.getClass().getName());
+        if (lint == null || lint.getClass() != com.android.tools.lint.uast.DecompiledPsiDeclarationProvider.class) return;
         application.getPicoContainer().unregisterComponent(service.getName());
         application.registerService(service, new LintMemo(lint));
     }
