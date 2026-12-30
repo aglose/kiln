@@ -132,7 +132,7 @@ The store also holds the [action cache](CACHE.md), which can be [carried between
 
 ## Reuse a finished APK
 
-A check that needs an APK but does not judge how it is built, such as a cold launch comparison, can take one that `main` already built from the same inputs. `tandoor key` prints a hash of everything the APK or bundle is made from. It builds nothing and needs no outputs: on [HomeSafe](https://github.com/codeAbode87/HomeSafe), with 21 modules, it takes KEYTIME.
+A check that needs an APK but does not judge how it is built, such as a cold launch comparison, can take one that `main` already built from the same inputs. `tandoor key` prints a hash of everything the APK or bundle is made from. It builds nothing and needs no outputs: on [HomeSafe](https://github.com/codeAbode87/HomeSafe), with 21 modules, a hosted runner needs 0.07 s. The first one of a job took 3.5 and 5.4 s in two measurements, because the JDK and the SDK are not in memory yet.
 
 ```sh
 tandoor key :app --variant release                  # the files that are here
@@ -140,7 +140,7 @@ tandoor key :app --variant release --commit HEAD^1  # a commit, as a new checkou
 tandoor key :app --variant release --json           # its parts, each with a hash
 ```
 
-The same key means the same bytes. The key may change for nothing, for example after an edit of a comment in Kotlin, but not the other way round.
+The same key means the same bytes. The key may change for nothing, for example after an edit of a file that a pattern in `generatedAssets` leaves out, but not the other way round.
 
 | In the key | Not in the key |
 |---|---|
