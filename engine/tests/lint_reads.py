@@ -46,19 +46,32 @@ exec "{JAVA}/bin/java" "$@"
 
 
 def asked(trace, cwd):
-    """Every path with whether something was there, whether a folder was opened to list it, and whether anything opened it."""
-    seen = {}
+    """Every path with whether something was there, whether a folder was opened to list it, whether anything opened it, and
+    one of the calls."""
+    seen, begun = {}, {}
     with open(trace, encoding="utf-8", errors="surrogateescape") as lines:
         for line in lines:
-            m = CALL.match(line)
-            if not m:
+            thread = line.split(" ", 1)[0]
+            if " resumed>" in line and thread in begun:
+                line = begun.pop(thread) + line.split(" resumed>", 1)[1]
+            elif "<unfinished ...>" in line:
+                begun[thread] = line.split("<unfinished ...>")[0]
                 continue
-            call, text, rest = m.groups()
-            path = ast.literal_eval(f'b"{text}"').decode("utf-8", "surrogateescape")
-            path = os.path.normpath(os.path.join(cwd, path))
-            there, listed, opened = seen.get(path, (False, False, False))
-            seen[path] = (there or "= -1 " not in rest, listed or "O_DIRECTORY" in rest, opened or call.startswith("open"))
+            note(seen, line, cwd)
+    for line in begun.values():
+        note(seen, line, cwd)
     return seen
+
+
+def note(seen, line, cwd):
+    m = CALL.match(line)
+    if not m:
+        return
+    call, text, rest = m.groups()
+    path = ast.literal_eval(f'b"{text}"').decode("utf-8", "surrogateescape")
+    path = os.path.normpath(os.path.join(cwd, path))
+    there, listed, opened, _ = seen.get(path, (False, False, False, ""))
+    seen[path] = (there or "= -1 " not in rest, listed or "O_DIRECTORY" in rest, opened or call.startswith("open"), line.strip()[:300])
 
 
 class Inputs:
@@ -104,9 +117,13 @@ class Inputs:
         return p.name in BESIDE and (str(p.parent) in self.above or str(p.parent) in self.files)
 
 
-def explained(path, there, own):
+def explained(path, there, own, root):
     """Why a path that is not in the list cannot change a report."""
     p = Path(path)
+    if p.parent == root and p.name.isdigit():
+        return "the JVM's counters, which it opens by number after going to their folder in /tmp"
+    if path == str(root / "some/non/existent/path/early-access-registry.txt") and not there:
+        return "flags of IntelliJ, which lint sends to a folder that does not exist"
     if own in p.parents or p == own:
         return "its own outputs"
     for name in ("LintJobs.java", "lint-jobs.log"):
@@ -167,14 +184,16 @@ def audit(root, arguments, plain=False):
             inputs, seen = Inputs(root, result.parent), asked(trace, root)
             assert len(seen) > 100, "strace saw nothing"
             total += len(seen)
-            for path, (there, listed, opened) in seen.items():
+            for path, (there, listed, opened, line) in seen.items():
                 if inputs.names(path, listed, opened):
                     continue
-                reason = explained(path, there, result.parent)
+                reason = explained(path, there, result.parent, root)
                 if reason:
                     why[reason] += 1
                 else:
                     wrong[kind(path, root, plain) + (" listed" if listed else " opened" if opened and there else "" if there else " (absent)")] += 1
+                    if plain:
+                        print("    ", line)
             print(f"module {kept.index(result) + 1} of {len(kept)}: {len(seen)} paths", flush=True)
     print(f"{total} paths in all")
     for reason, n in why.most_common():
