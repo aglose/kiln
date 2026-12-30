@@ -3,7 +3,7 @@ name: Test
 on:
   push:
     branches: [main]
-    paths-ignore: &not-the-plugin ['engine/**', 'homesafe/**', '.github/workflows/engine*.yml', '.claude/**', '**.md']
+    paths-ignore: &not-the-plugin ['engine/**', 'homesafe/**', 'actions/**', '.github/workflows/engine*.yml', '.claude/**', '**.md']
   pull_request:
     paths-ignore: *not-the-plugin
   workflow_dispatch:
