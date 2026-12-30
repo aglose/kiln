@@ -116,7 +116,7 @@ Set `TANDOOR_STORE` to a dedicated absolute path on the runner. The [Linux binar
 - Only share stores produced by trusted jobs. A store can contain executable code, proprietary dependencies or derived files. Use an isolated private cache when these cannot be read by everyone with access to the workflow. Do not share credentials, signing keys, Gradle state, the entire home directory or project-local `.tandoor` outputs.
 - The nightly [scale workflow](../.github/workflows/engine-scale.yml) checks a cold build independently. It transfers an allowlist of files from the same workflow run, verifies the archive digest, then regenerates sources in a new workspace. It compares unsigned APKs to avoid depending on machine-specific signing keys.
 
-The store also holds the [action cache](CACHE.md). Set `TANDOOR_CACHE_MAX_BYTES` so that a saved store does not grow with every run. Jobs can share single steps through `TANDOOR_REMOTE_CACHE_URL` instead of a whole store. Set `TANDOOR_REMOTE_CACHE_WRITE=1` only in trusted jobs, never for pull requests from forks.
+The store also holds the [action cache](CACHE.md), which can be [carried between jobs by itself](CACHE.md#share-it-between-ci-jobs-without-a-server). Set `TANDOOR_CACHE_MAX_BYTES` so that a saved store does not grow with every run. Jobs can share single steps through `TANDOOR_REMOTE_CACHE_URL` instead of a whole store. Set `TANDOOR_REMOTE_CACHE_WRITE=1` only in trusted jobs, never for pull requests from forks.
 
 ## What runs when in this repository
 

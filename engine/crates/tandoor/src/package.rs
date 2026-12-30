@@ -308,7 +308,15 @@ impl Engine {
     fn r_jar_index(&self, jar: &Path) -> Res<(String, Option<(String, String)>)> {
         let all = self.hashes.of(jar)?.to_hex()[..32].to_string();
         let key = hash([&all, &self.tool_sum("kotlin")]);
-        let d = self.shared("r-snapshots", &key, |d| {
+        let shared = self.shared("r-snapshots", &hash(["in one folder", &key]), |shared| {
+            let action = self.jvm_action("rsnapshot").map(|mut k| {
+                // The program of Tandoor in every key stands for the step itself.
+                k.add("jar", [&all]); k.add("tools", ["kotlin", "compose", "serialization", "parcelize"].map(|t| self.tool_sum(t)));
+                k.done()
+            });
+            let d = &shared.join("r");
+            self.restore_or_run(&format!("snapshot of {}", s(jar)), action.as_ref(), shared, &["r"], [jar], || {
+            fs::create_dir_all(d).map_err(err(d))?;
             let mut m = Msg::step("snapshot");
             m.0.extend(self.kotlin_tools()?.0);
             let a = self.call(m.with("entry", s(jar)).with("to", s(d)).with("members", "true"))?;
@@ -317,8 +325,10 @@ impl Engine {
             fs::write(d.join("name"), name.as_bytes()).map_err(err(d))?;
             let text = self.describe_jar_classes(jar)?;
             fs::write(d.join("classes"), text.as_bytes()).map_err(err(d))?;
-            Ok(())
+            Ok(vec![])
+            }).map(|_| ())
         })?;
+        let d = shared.join("r");
         let name = fs::read_to_string(d.join("name")).map_err(err(&d))?;
         let snap = s(&d.join(name.trim()));
         let classes = fs::read_to_string(d.join("classes")).ok().and_then(|text| {
