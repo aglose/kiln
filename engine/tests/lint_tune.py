@@ -135,7 +135,8 @@ def replay(root, home, jobs, setting, folder, log):
         main = ["-cp", f"{jar}{os.pathsep}{home / 'lib/lint-classpath.jar'}", "LintJobs"]
         options = [f"-XX:SharedArchiveFile={archive}"] if archive.exists() else [f"-XX:ArchiveClassesAtExit={archive}"]
     if setting.get("profile"):
-        options += [f"-XX:StartFlightRecording=filename={folder / 'lint.jfr'},settings={HERE / 'lint_profile.jfc'},dumponexit=true", "-XX:FlightRecorderOptions=stackdepth=512"]
+        options += [f"-XX:StartFlightRecording=filename={folder / 'lint.jfr'},settings={HERE / 'lint_profile.jfc'},dumponexit=true", "-XX:FlightRecorderOptions=stackdepth=512",
+                    f"-Xlog:exceptions=info:file={folder / 'thrown.log'}::filesize=0"]
     for job in jobs:
         for f in (*job.parent.glob("results.*"), job.with_suffix(".text"), job.with_suffix(".code")):
             f.unlink(missing_ok=True)
@@ -258,6 +259,12 @@ def main():
                     print("BROKEN", broken.most_common(4), flush=True)
                 if settings[name].get("profile"):
                     subprocess.run([Path(os.environ["JAVA_HOME"]) / "bin/java", "-Xmx3g", HERE / "LintProfile.java", temp / "lint.jfr"], check=True)
+                    thrown = Counter()
+                    with open(temp / "thrown.log", errors="replace") as lines:
+                        for line in lines:
+                            if m := re.search(r"Exception <a '([\w/$]+)'(?:.*(non-null is null: method (?:org\.jetbrains|com\.(?:android|intellij))[\w.$]+))?", line):
+                                thrown[" ".join(filter(None, m.groups()))] += 1
+                    print("THROWN", sum(thrown.values()), thrown.most_common(12), flush=True)
     if len(rows) < 2:
         return
     by = defaultdict(list)
