@@ -552,7 +552,7 @@ Separate reports do not mean separate processes. Tandoor writes one command line
 
 Nothing is remembered between runs: every report is a full analysis. A command line gets a process of its own, through the SDK's script, if the shared process ends early or runs out of memory, if lint gives an exit code other than 0 or 1, or if any check broke down while it ran. Lint counts those errors itself, so this also works where `LintError` is turned off or, as with `--vital`, not shown. A warning then says how many modules that were, and `.tandoor/<variant>/lint-jobs.log` holds what the process printed. The same happens for all of them, without a warning, if `JAVA_OPTS` or `LINT_OPTS` contain quotes, `$` or backslashes, which only the script can take apart. The arguments of each report are in `lint/arguments` beside its descriptor.
 
-Measured on HomeSafe, 17 reports, after a build, with `TANDOOR_THREADS=2` and each Java process limited to four cores, on a shared 12-core Mac (one run each): 287 s and 834 s of processor time with a process for each, 67 s and 273 s with one for all, with the same bytes in every report. One process with one thread took 116 s, a third thread saved 4 s more and needed 1.5 GB more memory.
+Measured on HomeSafe, 17 reports, after a build, with `TANDOOR_THREADS=2` and each Java process limited to four cores, on a shared 12-core Mac (two runs each): 287 and 274 s with a process for each, 67 and 67 s with one for all, with the same bytes in every report. Processor time fell from 834 and 782 s to 273 and 267 s. In single runs one process with one thread took 116 s, a third thread saved 4 s more and needed 1.5 GB more memory.
 
 ```
 lint {
