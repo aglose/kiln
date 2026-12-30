@@ -19,7 +19,7 @@ final class JUnit4 {
         var cl = Thread.currentThread().getContextClassLoader();
         var incCats = loadCategories(includeCategories, cl);
         var excCats = loadCategories(excludeCategories, cl);
-        for (var c : classes) run(c, only, incCats, excCats, xml);
+        each(classes, c -> run(c, only, incCats, excCats, xml));
     }
 
     private static List<Class<?>> loadCategories(List<String> names, ClassLoader cl) {
@@ -44,7 +44,7 @@ final class JUnit4 {
             if (some) { var n = new RunNotifier(); n.addListener(new Watch(name, cases)); runner.run(n); }
         } catch (Throwable e) { add(cases, new Case(name, "initializationError", "failed", 0, message(e), trace(e))); }
         System.out.flush(); System.err.flush(); System.setOut(OUT); System.setErr(ERR); long ms = (System.nanoTime() - t0) / 1_000_000;
-        if (!cases.isEmpty()) Files.writeString(xml.resolve("TEST-" + name + ".xml"), xml(name, cases, start, ms, stdout.toString(StandardCharsets.UTF_8), stderr.toString(StandardCharsets.UTF_8)));
+        if (!cases.isEmpty()) Files.writeString(report(xml, name), xml(name, cases, start, ms, stdout.toString(StandardCharsets.UTF_8), stderr.toString(StandardCharsets.UTF_8)));
         say("end", name, "" + ms);
     }
 

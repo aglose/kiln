@@ -476,6 +476,15 @@ buildTypes [
 
 An explicit build type key takes precedence over a flavor key. If neither supplies one, `unsigned true` on the build type leaves the APK or bundle unsigned for external signing. Imports preserve this setting when Gradle has no key. Older files without a signing choice still use the debug key. Installation and device tests require signed APKs.
 
+`tandoor build --unsigned`, with or without `--bundle`, leaves the signature out whatever the build file says. It reads neither the keystore nor its settings, so the job that builds a release never has to hold the upload key, or a throwaway one:
+
+```sh
+tandoor build :app --variant release --bundle --unsigned --once --locked --json
+jarsigner -keystore upload.jks -signedjar app-release.aab app-release-unsigned.aab upload
+```
+
+The file ends in `-unsigned.aab` or `-unsigned.apk`, and `signed` is false in the JSON report. Apart from the signature, its entries have the same order and the same compressed bytes as in a signed build of the same tree. Building one removes the other, so no old file stays beside it. Only this option and `unsigned true` leave a signature out. If a key is named and cannot be read, the build fails. `tandoor key --unsigned` gives such a file its own key. Sign APKs with `apksigner`, because `jarsigner` only makes the old v1 signature, which Android 11 and later refuse in apps that target them.
+
 For an active non-debug signing configuration, import can write `storeFile { env "RELEASE_STORE_FILE" }` for a configuration named `release`. The absolute path outside the project must belong to just that configuration and match both Gradle's active store and the environment variable exactly. An unmatched external path stays literal. Project-local paths and debug stores keep their existing behavior. The uppercased configuration name also prefixes `_KEY_ALIAS`, `_STORE_PASSWORD` and `_KEY_PASSWORD`.
 
 A locked build reads the variable again, so the store can move. A fresh `tandoor check --gradle` still requires the resolved path to match Gradle's. Verify the public signing certificate fingerprint independently.
@@ -616,6 +625,7 @@ Import takes over both plugins only if their tasks are as the plugins made them:
 
 - **What a module says**: libraries in `testDependencies { unit { … } }`, and in `testing { unit { … } }` whether tests see resources (`includeAndroidResources`), `returnDefaultValues`, `heap`, `jvmArguments`, `systemProperties`. `--define roborazzi.test.record=true` sets a property for one run.
 - **Test processes** run side by side as far as cores and a third of the machine's memory allow. Each module gets its own JVM by default. `testing { unit { forkEvery 100 } }` starts another after every 100 test classes. JUnit Platform first discovers top-level classes so nested and dynamic tests stay with their parent. A runner with non-class containers cannot use this batching mode.
+- **One module's classes side by side**: `parallelForks 4` lets four processes work on them. Each takes the next class when it is done with one, the slowest of the last run first. Gradle's `maxParallelForks` deals the classes out beforehand, so one process can be left with most of the work. The processes must not share files, databases or ports. In a system property `{tmp}` is a process's own empty temporary folder and `{fork}` its number, for example `systemProperties ["app.data": "{tmp}/data"]`. Tests can also read the number as `org.gradle.test.worker`, as with Gradle. A process that dies fails the run and names the class; the others go on with the rest, and a class that nobody ran is a failure. Threads (`TANDOOR_THREADS`) and memory still limit how many run at once. Paparazzi modules and Axiom captures keep one process.
 - **Only Java's fast compiler** runs in these processes. They live for seconds, and the thorough one took a third of the processor time and gave nothing back. `jvmArguments ["-XX:TieredStopAtLevel=4"]` brings it back for a module that computes a lot.
 - **Not run again**: a module whose tests passed, if its classes, libraries, resources, options and the files beside its tests are the same. Tests that failed always run again. A test that reads anything else, such as the clock, the network or a file elsewhere, needs `--again`.
 - Each process gets an empty folder for temporary files, and Tandoor removes it. The results are also written as JUnit XML, in `.tandoor/<variant>/<module>@test/results`.

@@ -76,6 +76,37 @@ def snapshotSum = { path ->
   })
 }
 
+// What a Gradle test task gives its tests and which of them it runs.
+def testRun = { p, run ->
+  [
+    includeClasses: attempt { run.includes.toList().sort() }, excludeClasses: attempt { run.excludes.toList().sort() },
+    includeTests: attempt { run.filter.includePatterns.toList().sort() }, excludeTests: attempt { run.filter.excludePatterns.toList().sort() },
+    includeCategories: attempt { run.options.includeCategories.toList().sort() }, excludeCategories: attempt { run.options.excludeCategories.toList().sort() },
+    includeTags: attempt { run.options.includeTags.toList().sort() }, excludeTags: attempt { run.options.excludeTags.toList().sort() },
+    engines: attempt { ["includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
+    forkEvery: attempt { run.forkEvery }, environmentChanged: attempt { run.environment != System.getenv() },
+    heap: attempt { run.maxHeapSize }, arguments: attempt { run.jvmArgs.findAll { !it.contains(p.rootDir.path) } }, properties: attempt { (run.systemProperties.findAll { k, x -> k != "java.awt.headless" && (k != "paparazzi.reportType" || !p.plugins.hasPlugin("app.cash.paparazzi")) && x != null } + (p.plugins.hasPlugin("app.cash.paparazzi") ? p.providers.gradlePropertiesPrefixedBy("app.cash.paparazzi").get() : [:]) + (p.plugins.any { it.class.name.contains("Roborazzi") } ? p.providers.gradlePropertiesPrefixedBy("roborazzi.").get() : [:])).collectEntries { k, x -> [k as String, x as String] }.findAll { k, x -> !x.contains(p.rootDir.path) } }, forks: attempt { run.maxParallelForks }, platform: attempt { run.testFramework.class.name.contains("JUnitPlatform") }]
+}
+// The same for the test task of a KMP target. Its working directory is the module, in Tandoor as well, so a folder in there
+// can be a relative path. What else names a folder of this machine, and what the task does by itself, stays a difference.
+def kmpTestRun = { p, run ->
+  def m = testRun(p, run), root = p.projectDir.path + "/"
+  def props = attempt { run.systemProperties.findAll { k, x -> x != null }.collectEntries { k, x -> [k as String, (x as String).replace(root, "")] } }
+  m.properties = props?.findAll { k, x -> !x.contains(p.rootDir.path) }
+  m.foreignPaths = props == null || m.properties.size() != props.size() || attempt { run.jvmArgs.any { it.contains(p.rootDir.path) } } != false
+  // Its own action, and those of Gradle and the Kotlin plugin. A script's or another plugin's comes from another class, which
+  // Gradle may have wrapped: a Kotlin or Java action in `action`, a Groovy closure in `closure`, or one in the other.
+  m.addedActions = attempt { run.actions.any { w ->
+    def one = w
+    while (one.class.name.startsWith("org.gradle.")) {
+      def f = one.class.declaredFields.find { it.name in ["action", "closure"] }
+      if (f == null) break
+      f.accessible = true; one = f.get(one)
+    }
+    !(one.class.name.startsWith("org.gradle.") || one.class.name.startsWith("org.jetbrains.kotlin.gradle."))
+  } } != false
+  m
+}
 // A classpath in Gradle's own order: modules of the build by path and variant, libraries by their name and file.
 def classpath = { p, name, kind = "android-classes-jar" ->
   def c = p.configurations.findByName(name); if (c == null || !c.canBeResolved) return null
@@ -1910,6 +1941,10 @@ def describe = { p ->
         // Kotlin mangles internal JVM names with it, so it reaches the bytecode.
         cfg.moduleName = attempt { ct.compilerOptions.moduleName.orNull }
         if (!cfg.moduleName) gaps << "unverified Kotlin module name of KMP target $name".toString()
+        if (logical == "jvm") {
+          def run = p.tasks.findByName("${name}Test".toString())
+          if (run instanceof Test) cfg.testRun = kmpTestRun(p, run)
+        }
       } else {
         if (t.compilations.any { !it.cinterops.empty }) gaps << "KMP cinterop for $name".toString()
         def frameworks = t.binaries.findAll { it.outputKind.toString().equalsIgnoreCase("framework") }.collect { fw ->
@@ -2361,14 +2396,7 @@ def describe = { p ->
   if (new File(p.projectDir, "src").listFiles()?.any { d -> def any = false; if (d.name ==~ /test([A-Z].*)?/ && d.name != "testFixtures") d.eachFileRecurse { any |= it.name ==~ /.*\.(kt|java)/ }; any }) {
     def u = a ? "${v}UnitTest" : "test"; def run = attempt { p.tasks.named(a ? "test${v.capitalize()}UnitTest" as String : "test", Test).get() }
     // What a plugin sets by itself is not here, and what names a folder of this machine cannot be.
-    if (run != null) m.testRun = [
-      includeClasses: attempt { run.includes.toList().sort() }, excludeClasses: attempt { run.excludes.toList().sort() },
-      includeTests: attempt { run.filter.includePatterns.toList().sort() }, excludeTests: attempt { run.filter.excludePatterns.toList().sort() },
-      includeCategories: attempt { run.options.includeCategories.toList().sort() }, excludeCategories: attempt { run.options.excludeCategories.toList().sort() },
-      includeTags: attempt { run.options.includeTags.toList().sort() }, excludeTags: attempt { run.options.excludeTags.toList().sort() },
-      engines: attempt { ["includeEngines", "excludeEngines"].any { k -> attempt { !run.options."$k".empty } } },
-      forkEvery: attempt { run.forkEvery }, environmentChanged: attempt { run.environment != System.getenv() },
-      heap: attempt { run.maxHeapSize }, arguments: attempt { run.jvmArgs.findAll { !it.contains(p.rootDir.path) } }, properties: attempt { (run.systemProperties.findAll { k, x -> k != "java.awt.headless" && (k != "paparazzi.reportType" || !p.plugins.hasPlugin("app.cash.paparazzi")) && x != null } + (p.plugins.hasPlugin("app.cash.paparazzi") ? p.providers.gradlePropertiesPrefixedBy("app.cash.paparazzi").get() : [:]) + (p.plugins.any { it.class.name.contains("Roborazzi") } ? p.providers.gradlePropertiesPrefixedBy("roborazzi.").get() : [:])).collectEntries { k, x -> [k as String, x as String] }.findAll { k, x -> !x.contains(p.rootDir.path) } }, forks: attempt { run.maxParallelForks }, platform: attempt { run.testFramework.class.name.contains("JUnitPlatform") }]
+    if (run != null) m.testRun = testRun(p, run)
     // Paparazzi configures ordinary unit tests even when screenshot
     // classes are filtered out. Record an observed edge, never infer it.
     if (run != null && a && p.plugins.hasPlugin("app.cash.paparazzi")) {
