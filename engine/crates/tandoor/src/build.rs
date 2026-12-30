@@ -235,7 +235,8 @@ impl Engine {
         }).collect();
         Ok(LibraryBuilt { artifacts, modules: if moved.is_empty() { p.modules() } else { BTreeSet::new() }, planned: p.steps.len(), ran })
     }
-    pub(crate) fn apk_plan(&self, app: &str, bundle: bool) -> Res<Plan<'_>> {
+    /// The plan and its D8 request key, for sharing compatible dex steps across APKs.
+    pub(crate) fn apk_plan(&self, app: &str, bundle: bool) -> Res<(Plan<'_>, String)> {
         let app = self.p.module(app).ok_or_else(|| format!("there is no module {app}"))?;
         if !matches!(app.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) { return Err(format!("{} is not an application; only applications can be built so far", app.path)); }
         if bundle && app.kind != ModuleKind::AndroidApplication { return Err(format!("{} is an androidTest module and cannot build an app bundle", app.path)); }
@@ -296,11 +297,11 @@ impl Engine {
             }
         }
 
-        Ok(p)
+        Ok((p, common.1.clone()))
     }
 
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
-        let p = self.apk_plan(app, bundle)?;
+        let (p, _) = self.apk_plan(app, bundle)?;
         let app = self.module(app)?;
         let limits = Limits { at_once: self.threads, memory: self.step_memory() }; let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])()); let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();
         let ran = match r { Ok(r) => r, Err(sched::Error::Cycle(c)) => return Err(format!("these steps wait for each other: {}", c.join(", "))), Err(sched::Error::Failed(f)) => { *self.failed.lock().unwrap() = f.into_iter().map(|(i, e)| (p.steps[i].name.clone(), e)).collect(); return Err(String::new()) } }; saved?; self.tidy();

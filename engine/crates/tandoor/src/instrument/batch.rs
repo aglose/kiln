@@ -33,10 +33,7 @@ impl Builds {
     pub fn open(&self, p: Project, lock: Lock, v: Variant, name: &str, store: Arc<Store>) -> Res<Engine> {
         let previous = self.jobs.iter().find(|(e, _)| e.v.name == v.name).or(self.jobs.first());
         if let Some((e, _)) = previous {
-            if e.lock != lock {
-                return Err("tandoor.lock changed during device-test".into());
-            }
-            return e.device_view(p, v, name);
+            return e.device_view(p, lock, v, name);
         }
         Engine::open(p, lock, v, name, store)
     }
@@ -107,7 +104,9 @@ impl Builds {
             Ok(_) => saved,
             Err(sched::Error::Cycle(c)) => Err(format!("these steps wait for each other: {}", c.join(", "))),
             Err(sched::Error::Failed(f)) => Err(f.into_iter().map(|(i, msg)| {
-                format!("{}: {}: {msg}", owners[i], plan.steps[i].name)
+                let name = &plan.steps[i].name;
+                if name.starts_with(':') { format!("{name}: {msg}") }
+                else { format!("{}: {name}: {msg}", owners[i]) }
             }).collect::<Vec<_>>().join("\n")),
         }
     }
@@ -131,7 +130,7 @@ struct Dex {
 
 fn compatible(a: &Engine, b: &Engine) -> bool {
     a.v == b.v && a.pseudo_locales() == b.pseudo_locales()
-        && a.p.modules.iter().filter(|m| !m.is_synthetic()).all(|m| a.variant(m) == b.variant(m))
+        && a.p.modules.iter().all(|m| a.variant(m) == b.variant(m))
 }
 
 impl<'a> Directory<'a> {
@@ -144,9 +143,8 @@ impl<'a> Directory<'a> {
         self.context = Some(e);
         let apk = format!("{path} apk");
         if self.slots.contains_key(&apk) { return Ok(()); }
-        let local = e.apk_plan(path, false)?;
+        let (local, request) = e.apk_plan(path, false)?;
         let app = e.module(path)?;
-        let request = e.libraries_dex(app)?.1;
         let mut mapped = Vec::with_capacity(local.steps.len());
         let mut reads = vec![];
         for (mut step, run) in local.steps.into_iter().zip(local.run) {
@@ -178,8 +176,8 @@ impl<'a> Directory<'a> {
         }
         let output = self.slots[&apk];
         for key in reads { self.dex.get_mut(&key).unwrap().readers.push(output); }
-        self.outputs.push(output);
-        self.outputs.extend(mapped.into_iter().filter(|&i| plan.steps[i].name.starts_with(&format!("{path} step "))));
+        // Include the APK and any declared checks that follow it.
+        self.outputs.extend(mapped.into_iter().skip_while(|&i| i != output));
         Ok(())
     }
 
@@ -190,5 +188,85 @@ impl<'a> Directory<'a> {
             after.append(&mut previous.readers);
             previous.request = request;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{files, lock::Entry};
+
+    #[test]
+    fn two_apks_share_compiles_but_another_min_sdk_waits_for_both_dex_readers() {
+        // Exercise the actual plans without invoking Android tools or Java.
+        let root = std::env::temp_dir().join(format!("tandoor-device-plan-{}", files::unique()));
+        let write = |path: &str, text: &str| files::write(&root.join(path), text.as_bytes()).unwrap();
+        write("tandoor.xdl", r#"project {
+          name "batch"
+          tools { kotlin "2.4.21" }
+          defaults [Android { compileSdk 36, minSdk 24 }]
+        }"#);
+        write("local.properties", &format!("sdk.dir={}\n", root.display()));
+        write("platforms/android-36/android.jar", "test boot jar");
+        write("store/files/test/d8.jar", "test tool");
+        write("lib/tandoor.xdl", r#"androidLibrary { namespace "sample.lib" }"#);
+        let mut lock = Lock::default();
+        lock.lists.insert("tool d8".into(), vec!["d8".into()]);
+        lock.libraries.insert("d8".into(), vec![Entry {
+            file: "d8.jar".into(), sum: "test".into(), from: String::new(), at: None,
+        }]);
+        for (app, sdk) in [("one", 24), ("two", 24), ("three", 28)] {
+            write(&format!("{app}/tandoor.xdl"), &format!(r#"androidApplication {{
+                namespace "sample.{app}", applicationId "sample.{app}", minSdk {sdk}
+            }}"#));
+            for kind in ["compile", "runtime", "manifests"] {
+                lock.lists.insert(format!("{kind} :{app} debug"), vec![":lib".into()]);
+            }
+        }
+        let mut store = Store::open();
+        store.dir = root.join("store");
+        let store = Arc::new(store);
+        let mut builds = Builds::new(true);
+        for name in [":one", ":two", ":three"] {
+            let p = tandoor_xdl::load(&root, &[]).unwrap();
+            let variant = p.module(name).unwrap().variants().into_iter().find(|v| v.name == "debug").unwrap();
+            let e = builds.open(p, lock.clone(), variant, name, store.clone()).unwrap();
+            builds.push(e, vec![name.into()]);
+        }
+        let (first, second) = (&builds.jobs[0].0, &builds.jobs[1].0);
+        first.done(":lib kotlin", Default::default());
+        assert!(second.rec(":lib kotlin").is_some());
+        first.notes.lock().unwrap().insert("only for one".into());
+        assert!(second.notes.lock().unwrap().is_empty());
+
+        let mut plan = Plan::default();
+        let mut dir = Directory::default();
+        for (e, _) in &builds.jobs {
+            dir.append(&mut plan, e, &e.app).unwrap();
+        }
+        let (e, _) = &builds.jobs[0];
+        dir.append(&mut plan, e, ":one").unwrap(); // shared standalone target
+        let ids = |name: &str| plan.steps.iter().enumerate()
+            .filter_map(|(i, step)| (step.name == name).then_some(i)).collect::<Vec<_>>();
+        let one = |name: &str| { let v = ids(name); assert_eq!(v.len(), 1, "{name}"); v[0] };
+        let compile = one(":lib kotlin");
+        let a = one(":one apk");
+        let b = one(":two apk");
+        let c = one(":three apk");
+        for (own, other) in [(a, b), (b, a)] {
+            assert!(plan.steps[own].after.contains(&compile));
+            assert!(!plan.steps[own].after.contains(&other));
+        }
+        let dex = ids(":lib dex");
+        assert_eq!(dex.len(), 2);
+        for reader in [a, b] {
+            assert!(plan.steps[reader].after.contains(&dex[0]));
+            assert!(plan.steps[dex[1]].after.contains(&reader));
+        }
+        assert!(plan.steps[c].after.contains(&dex[1]));
+        assert!(!plan.steps[c].after.contains(&dex[0]));
+        let runs = sched::run::<()>(&plan.steps, &Limits { at_once: 4, memory: 2600 }, false, |_| Ok(())).unwrap();
+        assert_eq!(runs.len(), plan.steps.len());
+        files::remove(&root).unwrap();
     }
 }

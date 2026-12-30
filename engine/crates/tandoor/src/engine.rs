@@ -93,16 +93,24 @@ impl std::ops::Deref for Engine {
     fn deref(&self) -> &VariantState { &self.state }
 }
 
+// A device batch can include related applications with another variant.
+// The heap budget and the PID used for crash recovery belong to the JVM.
+#[derive(Default)]
+struct Compiler {
+    workers: Workers,
+    heap: OnceLock<String>,
+    dirs: Mutex<BTreeSet<PathBuf>>,
+}
+
 pub struct VariantState {
     pub store: Arc<Store>, pub hashes: Hashes, /// `.tandoor/<variant>`.
     pub dir: PathBuf, pub java: PathBuf, pub threads: usize, saved: Mutex<Tracked>, /// `state.json` as this process last read or wrote it.
     mark: Mutex<Option<Stamp>>, version: String, /// Stands for the parts of Tandoor that make what is in the store.
-    maker: String, pub actions: crate::cache::Actions, worker: Arc<Workers>, /// The JVM's maximum heap. It stays as it is for as long as the JVM may live.
-    heap: OnceLock<String>, aapt: OnceLock<Aapt2>,
+    maker: String, pub actions: crate::cache::Actions, compiler: Arc<Compiler>, aapt: OnceLock<Aapt2>,
     pub kotlin_history: Mutex<crate::kotlin_history::History>,
     shapes: Mutex<ShapeCache>,
     classes: Mutex<HashMap<String, Arc<Classes>>>, names: Mutex<HashMap<String, Arc<Names>>>, pub tables: Mutex<HashMap<String, Arc<Table>>>, diffs: Mutex<HashMap<String, Arc<OnceLock<Res<HashSet<u64>>>>>>,
-    /// Steps that really ran in this build, with the reason, and warnings.
+    /// Steps that really ran in this build, with the reason.
     pub skipped: Mutex<BTreeMap<String, String>>,
     pub ran: Mutex<BTreeMap<String, String>>, pub failed: Mutex<Vec<(String, String)>>, sdks: Mutex<HashMap<String, Arc<Sdk>>>, libraries: Mutex<HashMap<String, Library>>, once: Mutex<HashMap<String, Arc<OnceLock<Res<PathBuf>>>>>, /// For these applications or tests all files from outside were here.
     pub complete: Mutex<BTreeSet<String>> }
@@ -138,6 +146,10 @@ const BUSY: &str = "busy";
 
 impl Engine {
     pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>) -> Res<Engine> {
+        Self::open_with(p, lock, v, app, store, Arc::default())
+    }
+
+    fn open_with(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>, compiler: Arc<Compiler>) -> Res<Engine> {
         let mut version = p.kotlin_version.split('.');
         if let (Some(major), Some(minor)) = (version.next().and_then(|v| v.parse::<u32>().ok()), version.next().and_then(|v| v.parse::<u32>().ok())) {
             if (major, minor) < (2, 3) { return Err(format!("Kotlin {} lacks the Build Tools API used by Tandoor. Use Kotlin 2.3 or newer", p.kotlin_version)); }
@@ -149,17 +161,17 @@ impl Engine {
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
         let threads = std::env::var("TANDOOR_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
-        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, worker: Default::default(), heap: OnceLock::new(), aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
+        compiler.dirs.lock().unwrap().insert(dir.clone());
+        Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), state: Arc::new(VariantState { store, hashes, dir, java, threads, saved: Mutex::new(Tracked { state: saved, dirty: true }), mark, version, maker, actions, compiler, aapt: OnceLock::new(), kotlin_history: Default::default(), shapes: Default::default(), classes: Default::default(), names: Default::default(), tables: Default::default(), diffs: Default::default(), skipped: Default::default(), ran: Default::default(), failed: Default::default(), sdks: Default::default(), libraries: Default::default(), once: Default::default(), complete: Default::default() }) })
     }
     /// Views in a locked device batch share the compiler across variants, and
     /// share mutable build state only within the same output directory.
-    pub fn device_view(&self, p: Project, v: Variant, app: &str) -> Res<Engine> {
+    pub fn device_view(&self, p: Project, lock: Lock, v: Variant, app: &str) -> Res<Engine> {
+        if self.lock != lock { return Err("tandoor.lock changed during device-test".into()); }
         if self.v.name == v.name {
-            return Ok(Engine { p, lock: self.lock.clone(), v, app: app.into(), notes: Default::default(), state: self.state.clone() });
+            return Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), state: self.state.clone() });
         }
-        let mut e = Self::open(p, self.lock.clone(), v, app, self.store.clone())?;
-        Arc::get_mut(&mut e.state).unwrap().worker = self.worker.clone();
-        Ok(e)
+        Self::open_with(p, lock, v, app, self.store.clone(), self.compiler.clone())
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -184,7 +196,7 @@ impl Engine {
     }
 
     /// False if the compilers have ended, or if the project now wants others.
-    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("kapt") && same("d8") && same("aapt2") && self.worker.usable() }
+    pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("kapt") && same("d8") && same("aapt2") && self.compiler.workers.usable() }
 
     pub fn rec(&self, step: &str) -> Option<Rec> { self.saved.lock().unwrap().steps.get(step).cloned() }
     pub fn done(&self, step: &str, r: Rec) { self.saved.lock().unwrap().steps.insert(step.into(), r); }
@@ -300,7 +312,7 @@ impl Engine {
         Ok(self.aapt.get().unwrap())
     }
     pub fn worker(&self) -> Res<crate::worker::Compiler<'_>> {
-        self.worker.compiler(|| self.start_worker(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)))
+        self.compiler.workers.compiler(|| self.start_worker(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// Compiles the part of Tandoor that runs in Java, once per machine and set of tools: against the very versions it will call.
@@ -319,7 +331,7 @@ impl Engine {
         })
     }
     fn heap(&self) -> &str {
-        self.heap.get_or_init(|| std::env::var("TANDOOR_HEAP").unwrap_or_else(|_| {
+        self.compiler.heap.get_or_init(|| std::env::var("TANDOOR_HEAP").unwrap_or_else(|_| {
             let modules = self.p.modules.iter().filter(|m| !m.is_synthetic()).count();
             default_heap(modules, machine_memory()).into()
         }))
@@ -341,11 +353,15 @@ impl Engine {
         // their compiled code across builds and already allow C2.
         if !allow_c2 { o.push("-XX:TieredStopAtLevel=1".into()); }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
-        let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?; write(&self.dir.join("worker.pid"), w.pid().to_string().as_bytes())?; Ok(w)
+        let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
+        for dir in self.compiler.dirs.lock().unwrap().iter() {
+            write(&dir.join("worker.pid"), w.pid().to_string().as_bytes())?;
+        }
+        Ok(w)
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
-        match self.worker.request(m, stays, |c2| self.start_worker(c2))? {
+        match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
             Ok(a) => { self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone())); Ok(a) }
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }
