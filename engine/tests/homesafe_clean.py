@@ -44,6 +44,15 @@ def keep_libraries(actions, to):
     return count
 
 
+def size(folder):
+    """What the entries cost: bytes on disk, and packed as actions/cache does it."""
+    pack = subprocess.Popen(["tar", "-cf", "-", "-C", folder, "."], stdout=subprocess.PIPE)
+    packed = subprocess.run(["zstd", "-T0", "-q", "-c"], stdin=pack.stdout, stdout=subprocess.PIPE, check=True).stdout
+    if pack.wait():
+        raise ValueError
+    return dict(bytes=sum(p.stat().st_size for p in folder.rglob("*") if p.is_file()), packed=len(packed))
+
+
 def sample(done, busy, free):
     """CPU seconds and free memory of the whole machine, once a second."""
     def used():
@@ -152,7 +161,7 @@ def table(rows):
 def main(shard):
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError
-    limits, rows, edits = LIMITS[shard % 2], [], []
+    limits, rows, edits, sizes = LIMITS[shard % 2], [], [], {}
     binaries, store = Path(os.environ["RUNNER_TEMP"]), Path(os.environ["TANDOOR_STORE"])
     cores = len({p.read_text() for p in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology/thread_siblings_list")})
     cpu = next((l.split(":")[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name")), "")
@@ -167,7 +176,7 @@ def main(shard):
         def save():
             """After every build, so that a later failure does not lose what was measured."""
             Path("metrics.json").write_text(json.dumps(dict(source=head, shard=shard, limits=limits, cpu=cpu, cpu_count=os.cpu_count(), cores=cores,
-                                                            harness=os.environ["GITHUB_SHA"], samples=rows, edits=edits), indent=1))
+                                                            harness=os.environ["GITHUB_SHA"], samples=rows, edits=edits, sizes=sizes), indent=1))
 
         def measure(setting, binary, **more):
             rows.append(build(root, env, archive, store, binaries / binary, setting, **more))
@@ -177,7 +186,8 @@ def main(shard):
                 raise ValueError("APK bytes differ")
             print(setting, row["seconds"], "s", row["cpu_seconds"], "CPU s", row["restored"], "restored", flush=True)
         measure("downloads", "harness", first=True)
-        print(keep_libraries(store / "actions", libraries), "converted libraries", flush=True)
+        sizes.update(all=size(store / "actions"), entries=keep_libraries(store / "actions", libraries), libraries=size(libraries))
+        print(sizes, flush=True)
         for i in range(ROUNDS):
             for name in order(list(SETTINGS), shard // 2 + i):
                 binary, shared = SETTINGS[name]
@@ -185,7 +195,7 @@ def main(shard):
         edits += small(work, env, archive, store, binaries, shard)
         save()
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-        print(f"## Clean debug, {limits}, {cores} cores, {cpu}\n\n{table(rows)}\n\n{small_table(edits)}", file=out)
+        print(f"## Clean debug, {limits}, {cores} cores, {cpu}\n\n{table(rows)}\n\n{small_table(edits)}\n\nAction cache in bytes: {sizes}", file=out)
 
 
 if __name__ == "__main__":
