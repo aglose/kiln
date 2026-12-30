@@ -1,0 +1,185 @@
+# `tandoor key` and the action that reuses an APK by it. Every night, because a new step of a build can read a new kind of file.
+name: Engine, key of an APK
+on:
+  pull_request:
+    paths: ['.github/workflows/engine-key.yml', 'actions/saved-apk/**', 'engine/crates/tandoor/src/build_key*.rs', 'engine/tests/build_key.py', 'engine/tests/test_saved_apk.py']
+  push:
+    branches: [main]
+    paths: ['.github/workflows/engine-key.yml', 'actions/saved-apk/**', 'engine/crates/**', 'engine/worker/**', 'engine/tests/build_key.py']
+  schedule:
+    - cron: '47 6 * * *'
+  workflow_dispatch:
+permissions: { contents: read }
+concurrency:
+  group: engine-key-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  engine:
+    name: Build Tandoor once
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - run: python3 -B -m unittest discover -s engine/tests -p test_saved_apk.py
+      # Every job signs with the same throwaway key, which a runner would otherwise make for itself.
+      - run: |
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+          mkdir tools && cp engine/target/release/tandoor tools/
+          keytool -genkeypair -keystore tools/debug.keystore -storepass android -keypass android -alias androiddebugkey \
+            -dname 'CN=Android Debug,O=Android,C=US' -keyalg RSA -keysize 2048 -validity 10000
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: tools, path: tools/, if-no-files-found: error, retention-days: 1 }
+
+  proof:
+    name: Sample, ${{ matrix.part }}
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix: { part: [debug, release, files] }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: tools, path: "${{ runner.temp }}/tools" }
+      - run: |
+          chmod +x "$RUNNER_TEMP/tools/tandoor" && echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          command -v strace || sudo apt-get install -y -q strace
+          python3 engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' 'cmake;3.22.1' > /dev/null
+      - env: { PART: "${{ matrix.part }}" }
+        run: python3 -Bu engine/tests/build_key.py "$PART"
+
+  # A large public application: 21 modules, Kotlin Multiplatform, KSP, Room, Metro, Compose resources. The log has kinds of files and
+  # counts, and nothing of the project is uploaded.
+  application:
+    name: HomeSafe, ${{ matrix.part }}
+    if: github.event_name != 'push'
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix: { part: [cut, reads] }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { repository: codeAbode87/HomeSafe, ref: 915a19c197659afcdc3ea7a8fa997384a8fb5baa, path: source, persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: tools, path: "${{ runner.temp }}/tools" }
+      - run: |
+          chmod +x "$RUNNER_TEMP/tools/tandoor" && echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          command -v strace || sudo apt-get install -y -q strace
+          python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.0' 'build-tools;36.0.0' 'build-tools;37.0.0' 'cmdline-tools;24.0' 'ndk;28.2.13676358' > /dev/null
+      - name: Time a key, five times
+        working-directory: source
+        run: for i in 1 2 3 4 5; do /usr/bin/time -f '%e s' tandoor key :androidApp --variant benchmarkRelease --ignore-commit; done
+      - env: { PART: "${{ matrix.part }}", TANDOOR_CMDLINE_TOOLS: '24.0' }
+        run: python3 -Bu harness/engine/tests/build_key.py "$PART" source :androidApp --variant benchmarkRelease --ignore-commit
+
+  save:
+    name: Action, build and save
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs: { sha256: "${{ steps.built.outputs.sha256 }}" }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, fetch-depth: 2 }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: tools, path: "${{ runner.temp }}/tools" }
+      - run: |
+          chmod +x "$RUNNER_TEMP/tools/tandoor" && echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          mkdir -p ~/.android && cp "$RUNNER_TEMP/tools/debug.keystore" ~/.android/
+      - id: saved
+        uses: ./actions/saved-apk
+        with: { mode: restore, project: engine/example, module: ':app', variant: release, ignore-commit: true, file: .tandoor/release/app/app-release.apk }
+      - id: built
+        working-directory: engine/example
+        run: |
+          tandoor build :app --variant release --locked --once
+          echo "sha256=$(sha256sum .tandoor/release/app/app-release.apk | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - id: save
+        uses: ./actions/saved-apk
+        with: { mode: save, project: engine/example, module: ':app', variant: release, ignore-commit: true, file: .tandoor/release/app/app-release.apk, key: "${{ steps.saved.outputs.key }}" }
+      - name: Only the default branch may have saved
+        env:
+          SAVING: ${{ steps.save.outputs.saving }}
+          REASON: ${{ steps.save.outputs.reason }}
+          EXPECTED: ${{ github.event_name == 'schedule' || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch) }}
+        run: |
+          echo "saving: $SAVING. $REASON"
+          test "$SAVING" = "$EXPECTED"
+          if [ "$EXPECTED" = false ]; then test -n "$REASON"; fi
+      # A pull request has nothing to bring back then. So this test puts the entry into the pull request's own part of the cache,
+      # which no other branch sees, with the step that the action refused to run.
+      - id: pretend
+        if: steps.save.outputs.saving != 'true'
+        working-directory: engine/example
+        env: { MODULE: ':app', VARIANT: release, IGNORE_COMMIT: 'true', FILE: .tandoor/release/app/app-release.apk, KEY: "${{ steps.saved.outputs.key }}", EVENT: push, REF: refs/heads/main, DEFAULT_BRANCH: main, SHA: "${{ github.sha }}" }
+        run: python3 -I -B "$GITHUB_WORKSPACE/actions/saved-apk/saved_apk.py" save
+      - if: steps.save.outputs.saving != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with: { path: "${{ steps.pretend.outputs.path }}", key: "${{ steps.pretend.outputs.cache-key }}" }
+      - if: steps.save.outputs.saving != 'true'
+        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with: { path: "${{ steps.pretend.outputs.parts-path }}", key: "${{ steps.pretend.outputs.parts-key }}" }
+
+  restore:
+    name: Action, bring back on another machine
+    needs: save
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, fetch-depth: 2 }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: tools, path: "${{ runner.temp }}/tools" }
+      - run: |
+          chmod +x "$RUNNER_TEMP/tools/tandoor" && echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          mkdir -p ~/.android && cp "$RUNNER_TEMP/tools/debug.keystore" ~/.android/
+      - id: saved
+        uses: ./actions/saved-apk
+        with: { mode: restore, project: engine/example, module: ':app', variant: release, ignore-commit: true, file: .tandoor/release/app/app-release.apk }
+      - name: It is the file that the other machine built
+        env:
+          HIT: ${{ steps.saved.outputs.hit }}
+          FILE: ${{ steps.saved.outputs.file }}
+          SHA256: ${{ needs.save.outputs.sha256 }}
+        run: |
+          test "$HIT" = true
+          echo "$SHA256  $FILE" | sha256sum --check
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$FILE"
+          test ! -e engine/example/.tandoor
+          echo '// a test' >> engine/example/greeting/src/test/kotlin/tandoor/example/greeting/GreetingTest.kt
+      - id: same
+        uses: ./actions/saved-apk
+        with: { mode: restore, project: engine/example, module: ':app', variant: release, ignore-commit: true, file: .tandoor/release/app/app-release.apk }
+      - run: sed -i 's/Pressed once/Pressed a single time/' engine/example/greeting/src/main/kotlin/tandoor/example/greeting/Greeting.kt
+      - id: changed
+        uses: ./actions/saved-apk
+        with: { mode: restore, project: engine/example, module: ':app', variant: release, ignore-commit: true, file: .tandoor/release/app/app-release.apk }
+      # What is checked out is still the edited file, but the question is about the commit.
+      - id: commit
+        uses: ./actions/saved-apk
+        with: { mode: restore, project: engine/example, module: ':app', variant: release, ignore-commit: true, commit: HEAD, file: .tandoor/release/app/app-release.apk }
+      - env:
+          SAME: ${{ steps.same.outputs.hit }}
+          CHANGED: ${{ steps.changed.outputs.hit }}
+          REASON: ${{ steps.changed.outputs.reason }}
+          COMMIT: ${{ steps.commit.outputs.hit }}
+        run: |
+          echo "unit test: $SAME, code: $CHANGED ($REASON), commit: $COMMIT"
+          test "$SAME $CHANGED $COMMIT" = 'true false true'
+          grep -F ':greeting src/main/kotlin' <<< "$REASON"
