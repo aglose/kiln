@@ -351,9 +351,9 @@ impl Engine {
         }
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
-        // One-shot Kotlin compiles are faster on C1. Resident workers keep
-        // their compiled code across builds and already allow C2.
-        if !allow_c2 { o.push("-XX:TieredStopAtLevel=1".into()); }
+        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), allow_c2) {
+            o.push(flag.into());
+        }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
         for dir in self.compiler.dirs.lock().unwrap().iter() {
@@ -644,6 +644,20 @@ fn shared_descriptions_reuse_only_exact_bytes_and_share_the_app_budget() {
     shared.insert(Kmp, digest, "original".into());
     cache.publish(Kmp, shared);
     assert!(cache.kmp.lines.is_empty());
+}
+
+/// Resident workers reuse compiled code. For a single build Kotlin is faster
+/// with C1, and R8 spends less CPU time in C2 with a smaller hot inline limit.
+fn worker_jit(stays: bool, allow_c2: bool) -> Option<&'static str> {
+    if stays { return None; }
+    Some(if allow_c2 { "-XX:FreqInlineSize=100" } else { "-XX:TieredStopAtLevel=1" })
+}
+
+#[test]
+fn only_the_one_shot_shrinker_limits_hot_inlining() {
+    assert_eq!(worker_jit(false, true), Some("-XX:FreqInlineSize=100"));
+    assert_eq!(worker_jit(false, false), Some("-XX:TieredStopAtLevel=1"));
+    assert_eq!(worker_jit(true, true), None);
 }
 
 /// What the steps say they need was measured with a heap of 3 GB and 2600 MB for all of them. A larger heap gives them the same share, a smaller one
