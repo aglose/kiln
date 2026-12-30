@@ -69,6 +69,19 @@ def pairs(shard):
     return [name for i in range(3) for name in order(["baseline", "harness"], shard + i)]
 
 
+def paired_changes(rows):
+    """Compare adjacent runs, even when a pair starts with the new engine."""
+    if len(rows) != 6:
+        raise ValueError
+    changes = []
+    for i in range(0, len(rows), 2):
+        pair = {r["setting"]: r for r in rows[i:i+2]}
+        old, new = pair["baseline"], pair["harness"]
+        changes.append(dict(wall_pct=round(100 * (new["seconds"] / old["seconds"] - 1), 1),
+                            shrink_pct=round(100 * (new["steps"]["shrink"] / old["steps"]["shrink"] - 1), 1)))
+    return changes
+
+
 def measure(variant, shard, work, r8):
     source = Path("source").resolve()
     env = driver.environment(work, {k: os.environ[k] for k in ("PATH", "JAVA_HOME", "ANDROID_HOME",
@@ -76,8 +89,8 @@ def measure(variant, shard, work, r8):
     env.update(TANDOOR_STORE=os.environ["TANDOOR_STORE"], TANDOOR_CACHE="off", TANDOOR_STRICT_IMPORT="1")
     archive, root = work / "source.tar", work / "app"
     run(source, env, ["git", "archive", "-o", archive, "HEAD"], "archive")
-    command = [Path(os.environ["RUNNER_TEMP"]) / "harness", "build", ":androidApp", "--variant", variant,
-               "--once", "--locked", "--json"]
+    binaries = Path(os.environ["RUNNER_TEMP"])
+    args = ["build", ":androidApp", "--variant", variant, "--once", "--locked", "--json"]
     rows, reference = [], None
     settings = pairs(shard) if r8 else rotate(SETTINGS, shard)
     for name in ["prepare", *settings]:
@@ -85,13 +98,12 @@ def measure(variant, shard, work, r8):
         root.mkdir()
         run(root, env, ["tar", "-xf", archive], "unpack")
         if variant == driver.VARIANT:
-            with (root / "local.properties").open("x") as out:
-                out.writelines(f"{k}={v}\n" for k, v in driver.prepare(root).items())
+            driver.prepare_locked(root)
         print("Building", name, flush=True)
         offline = [] if name == "prepare" else ["--offline"]
         options = SETTINGS["4 threads, 6g"] if r8 else SETTINGS.get(name, SETTINGS["2 threads, 3g"])
-        command[0] = command[0].with_name("baseline" if name == "baseline" else "harness")
-        output, stats, low = timed(root, dict(env, **options), command + offline, name)
+        binary = binaries / ("baseline" if name == "baseline" else "harness")
+        output, stats, low = timed(root, dict(env, **options), [binary, *args, *offline], name)
         report = json.loads(output)
         apk = root / f".tandoor/{variant}/androidApp/androidApp-{variant}.apk"
         if report.get("ok") is not True or report.get("signed") is not True or root / report["apk"] != apk:
@@ -115,12 +127,22 @@ def main(variant, shard, r8=False):
     with TemporaryDirectory() as temp:
         rows, digest = measure(variant, shard, Path(temp).resolve(), r8)
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd="source", text=True).strip()
-    Path("metrics.json").write_text(json.dumps(dict(source=head, variant=variant, shard=shard, samples=rows,
-        apk_sha256=digest, cpu_count=os.cpu_count(), harness=os.environ["GITHUB_SHA"]), indent=2))
+    metrics = dict(source=head, variant=variant, shard=shard, samples=rows,
+                   apk_sha256=digest, cpu_count=os.cpu_count(), harness=os.environ["GITHUB_SHA"])
+    if r8:
+        metrics["baseline"] = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd="baseline", text=True).strip()
+        metrics["pairs"] = paired_changes(rows[1:])
+    Path("metrics.json").write_text(json.dumps(metrics, indent=2))
     first = "baseline" if r8 else next(iter(SETTINGS))
     base = median(r["seconds"] for r in rows if r["setting"] == first)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-        print(f"## Clean {variant}, shard {shard}, identical APKs\n\n|Setting|Seconds|Change|Shrink s|Peak RSS MiB|MiB left|\n|---|---:|---:|---:|---:|---:|", file=out)
+        print(f"## Clean {variant}, shard {shard}, identical APKs", file=out)
+        if r8:
+            wall = median(p["wall_pct"] for p in metrics["pairs"])
+            shrink = median(p["shrink_pct"] for p in metrics["pairs"])
+            print(f"Median paired change in wall time {wall:+.1f}%, shrink time {shrink:+.1f}%.", file=out)
+        print("\n|Setting|Seconds|vs baseline median|Shrink s|Peak RSS MiB|MiB left|\n"
+              "|---|---:|---:|---:|---:|---:|", file=out)
         for row in rows[1:]:
             print(f"|{row['setting']}|{row['seconds']}|{100 * (row['seconds'] / base - 1):+.1f}%|"
                   f"{row['steps'].get('shrink', '')}|{row['peak_kib']/1024:.0f}|{row['least_available_mib']}|", file=out)

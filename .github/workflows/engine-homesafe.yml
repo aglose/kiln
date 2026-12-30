@@ -154,10 +154,11 @@ jobs:
             rm -rf "$dir/engine/target"
           done
       - name: Build with every setting and compare the APKs
-        run: python3 -Bu harness/engine/tests/homesafe_tune.py ${{ matrix.variant }} ${{ matrix.shard }} ${{ inputs.suite }}
+        env: { SUITE: "${{ inputs.suite }}" }
+        run: python3 -Bu harness/engine/tests/homesafe_tune.py ${{ matrix.variant }} ${{ matrix.shard }} "$SUITE"
       - uses: actions/upload-artifact@v7
         with:
-          name: tune-${{ matrix.variant }}-${{ matrix.shard }}
+          name: ${{ inputs.suite }}-${{ matrix.variant }}-${{ matrix.shard }}
           path: metrics.json
           if-no-files-found: error
           retention-days: 30

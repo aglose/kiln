@@ -69,14 +69,16 @@ def lint_files(root, output):
 
 
 def build_commands(binaries, variant):
-    gradle = [x for x in COMMANDS["gradle"] if x != "--profile"]
-    gradle.append("-Pkotlin.compiler.execution.strategy=in-process")
     if variant == optimized.VARIANT:
-        gradle[gradle.index("--max-workers=2")] = "--max-workers=4"
-        gradle[gradle.index(":androidApp:assembleDebug")] = ":androidApp:assembleBenchmarkRelease"
-        gradle.append("-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8")
-    return {"gradle": gradle,
-            "tandoor": [binaries / "harness", *(variant if x == "debug" else x for x in COMMANDS["tandoor"][1:])]}
+        gradle = ["./gradlew", "--offline", "--no-daemon", "--no-scan", "--no-build-cache",
+                  "--max-workers=4", ":androidApp:assembleBenchmarkRelease",
+                  "-Dorg.gradle.jvmargs=-Xmx6g -XX:+UseParallelGC -Dfile.encoding=UTF-8"]
+        native = ["build", ":androidApp", "--variant", variant, "--once", "--locked", "--offline", "--json"]
+    else:
+        gradle = [x for x in COMMANDS["gradle"] if x != "--profile"]
+        native = COMMANDS["tandoor"][1:]
+    return {"gradle": [*gradle, "-Pkotlin.compiler.execution.strategy=in-process"],
+            "tandoor": [binaries / "harness", *native]}
 
 
 def add_probe(root, variant):
@@ -114,10 +116,7 @@ def measure(suite, work):
         run(root, env, ["tar", "-xf", archive], "unpack")
 
         if suite == "optimized":
-            constants = optimized.prepare(root)
-            with (root / "local.properties").open("x") as out:
-                out.writelines(f"{k}={v}\n" for k, v in constants.items())
-            return constants
+            return optimized.prepare_locked(root)
 
     if suite in ("debug", "optimized"):
         commands = build_commands(binaries, variant)
