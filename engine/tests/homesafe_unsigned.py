@@ -56,7 +56,10 @@ def measure(work, bundletool):
         if report.get("ok") is not True or report.get("signed") is not signed or Path(report["bundle"]) != bundle or list(at.glob("*.aab")) != [bundle]:
             raise ValueError(f"{name}: unexpected report or files")
         kept = work / name
-        shutil.copytree(at, kept, ignore=lambda d, names: [n for n in names if (Path(d) / n).is_dir()])
+        kept.mkdir()
+        mapping, rules, seeds = release._locate_r8_reports(at, name)
+        for path in filter(None, (bundle, mapping, rules, seeds)):
+            shutil.copyfile(path, kept / path.name)
         result[name] = dict(**stats, bytes=bundle.stat().st_size, sha256=hashlib.sha256(bundle.read_bytes()).hexdigest(), settings=report["settings"])
         print(name, result[name], flush=True)
         return kept / bundle.name
