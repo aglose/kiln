@@ -1,4 +1,4 @@
-"""Run with tandoor and Axiomatic 0.14.0 on PATH, using JDK 21."""
+"""Run with tandoor and Axiomatic 0.17.0 on PATH, using JDK 21."""
 import json
 import os
 from pathlib import Path

@@ -62,12 +62,12 @@ jobs:
         run: python3 -u engine/tests/steps.py
       - name: Check strict compile visibility and full runtime parity
         run: python3 -u engine/tests/strict_deps.py
-      - name: Run, capture and select Tandoor host tests with Axiomatic 0.14.0
+      - name: Run, capture and select Tandoor host tests with Axiomatic 0.17.0
         timeout-minutes: 5
         run: |
           AXIOM_HOME=$(mktemp -d); export AXIOM_HOME
-          curl -fsSL --retry 3 -o "$AXIOM_HOME/axiom.tar.gz" https://github.com/aglose/axiomatic/releases/download/v0.14.0/axiom-v0.14.0-x86_64-unknown-linux-gnu.tar.gz
-          echo "1ac0476bcab006bcd958534ba840d7f7f02ce8973c0f2d18b30034f0c530ea7a  $AXIOM_HOME/axiom.tar.gz" | sha256sum --check
+          curl -fsSL --retry 3 -o "$AXIOM_HOME/axiom.tar.gz" https://github.com/aglose/axiomatic/releases/download/v0.17.0/axiom-v0.17.0-x86_64-unknown-linux-gnu.tar.gz
+          echo "aa9b73845cac33ad459949fecd93fdcb14de45b8beac99884d9dd3956c5f859c  $AXIOM_HOME/axiom.tar.gz" | sha256sum --check
           tar -xzf "$AXIOM_HOME/axiom.tar.gz" -C "$AXIOM_HOME"
           PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom_device.py
           PATH="$AXIOM_HOME/bin:$PATH" python3 -u engine/tests/axiom.py

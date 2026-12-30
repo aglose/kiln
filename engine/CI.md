@@ -95,7 +95,7 @@ Raw files identify tests, app classes and methods. Keep them out of logs,
 shared caches and uploaded artifacts, and discard the private scratch
 directory after comparison.
 
-## Select device tests with Axiomatic 0.14.0
+## Select device tests with Axiomatic 0.17.0
 
 For `axiom snapshot` and `axiom select` with `--repo . --target android` and no manifest, assemble all relevant modules in a clean checkout with the same output layout on both jobs.
 
