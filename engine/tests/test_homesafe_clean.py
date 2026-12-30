@@ -2,7 +2,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from homesafe_clean import keep_libraries, table
+from homesafe_clean import keep_libraries, small_table, table
 
 
 class CleanTest(unittest.TestCase):
@@ -30,6 +30,11 @@ class CleanTest(unittest.TestCase):
         self.assertIn("|shared|50 / 100 / 60|-50.0%|", lines[5])
         with self.assertRaises(ValueError):
             table(rows[:-1])
+
+    def test_edits_are_compared_by_phase(self):
+        rows = [dict(phase=p, setting=n, seconds=s) for p, n, s in (
+            ("unchanged", "baseline", 2), ("unchanged", "harness", 1), ("core", "harness", 11), ("core", "baseline", 10))]
+        self.assertEqual(small_table(rows).splitlines()[2:], ["|unchanged|2|1|-50.0%|", "|core|10|11|+10.0%|"])
 
 
 if __name__ == "__main__":

@@ -3,7 +3,8 @@
 Usage: homesafe_clean.py SHARD. Every build starts from an empty output tree and a store
 that holds only what was downloaded, as in a CI job that restores nothing else, so all
 libraries are converted. `shared` also has the converted libraries of an earlier build in
-its action cache, and none of its other actions. All APKs must have the same bytes. Only
+its action cache, and none of its other actions. Then both engines build the same small
+edits in turn, each in a tree of its own. All APKs of the same sources must have the same bytes. Only
 durations, step names of the published revision and hashes are kept.
 """
 from hashlib import sha256
@@ -24,7 +25,7 @@ from homesafe_bench import invoke, order
 LIMITS = [dict(TANDOOR_THREADS="4", TANDOOR_HEAP="6g"), dict(TANDOOR_THREADS="2", TANDOOR_HEAP="3g")]
 SETTINGS = {"baseline": ("baseline", False), "harness": ("harness", False), "shared": ("harness", True)}
 LIBRARIES = {"librarydex", "synthetics", "desugaring"}
-ROUNDS = 4
+ROUNDS = 3
 
 
 def keep_libraries(actions, to):
@@ -89,6 +90,54 @@ def build(root, env, archive, store, binary, setting, *, libraries=None, first=F
                 least_free_mib=min(free), restored=restored, steps=steps)
 
 
+def small(work, env, archive, store, binaries, shard):
+    """Builds after no change and after edits, in one tree for each engine. The last APKs equal a clean build's."""
+    names, rows, roots = ["baseline", "harness"], [], {n: work / n / "app" for n in ("baseline", "harness", "clean")}
+    flags = ["build", ":androidApp", "--variant", "debug", "--once", "--locked", "--offline", "--json"]
+
+    def once(name, phase, binary=None):
+        output, stats = invoke(roots[name], env, [binaries / (binary or name), *flags], name)
+        apk = roots[name] / ".tandoor/debug/androidApp/androidApp-debug.apk"
+        if json.loads(output).get("ok") is not True:
+            raise ValueError
+        return dict(setting=name, phase=phase, **stats, apk=sha256(apk.read_bytes()).hexdigest())
+
+    def edit(name, module, i):
+        file = roots[name] / module / "src/commonMain/kotlin/BenchProbe.kt"
+        file.write_text(f"package benchmark.{Path(module).name.replace('-', '')}\n\nfun probe(x: Int): Int = x + {i}\n")
+    for root in roots.values():
+        root.mkdir(parents=True)
+        run(root, env, ["tar", "-xf", archive], "unpack")
+    for name in names:
+        once(name, "first")
+    for i in range(5):
+        for phase, module in (("unchanged", None), ("feature", "features/fitness"), ("core", "core-model")):
+            pair = []
+            for name in order(names, shard + i):
+                if module:
+                    edit(name, module, i)
+                pair.append(once(name, phase))
+            if pair[0]["apk"] != pair[1]["apk"]:
+                raise ValueError("APK bytes differ")
+            rows += pair
+    for module in ("features/fitness", "core-model"):
+        edit("clean", module, 4)
+    # Nothing of the edits' own compilations may be restored here.
+    shutil.rmtree(store / "actions", ignore_errors=True)
+    if once("clean", "clean", "harness")["apk"] != rows[-1]["apk"]:
+        raise ValueError("APK bytes differ")
+    return rows
+
+
+def small_table(rows):
+    out = ["|Build|Baseline (s)|Harness (s)|Median change in pairs|", "|---|---|---|---:|"]
+    for phase in dict.fromkeys(r["phase"] for r in rows):
+        a, b = ([r["seconds"] for r in rows if (r["phase"], r["setting"]) == (phase, name)] for name in ("baseline", "harness"))
+        change = median(100 * (y / x - 1) for x, y in zip(a, b, strict=True))
+        out.append(f"|{phase}|{' / '.join(map(str, a))}|{' / '.join(map(str, b))}|{change:+.1f}%|")
+    return "\n".join(out)
+
+
 def table(rows):
     out = ["|Setting|Seconds|Median change in pairs|CPU s|Peak MiB|MiB left|", "|---|---|---:|---|---:|---:|"]
     base = [r for r in rows if r["setting"] == "baseline"]
@@ -103,7 +152,7 @@ def table(rows):
 def main(shard):
     if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise ValueError
-    limits, rows = LIMITS[shard % 2], []
+    limits, rows, edits = LIMITS[shard % 2], [], []
     binaries, store = Path(os.environ["RUNNER_TEMP"]), Path(os.environ["TANDOOR_STORE"])
     cores = len({p.read_text() for p in Path("/sys/devices/system/cpu").glob("cpu[0-9]*/topology/thread_siblings_list")})
     cpu = next((l.split(":")[1].strip() for l in Path("/proc/cpuinfo").read_text().splitlines() if l.startswith("model name")), "")
@@ -115,12 +164,15 @@ def main(shard):
         run(source, env, ["git", "archive", "-o", archive, "HEAD"], "archive")
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
 
+        def save():
+            """After every build, so that a later failure does not lose what was measured."""
+            Path("metrics.json").write_text(json.dumps(dict(source=head, shard=shard, limits=limits, cpu=cpu, cpu_count=os.cpu_count(), cores=cores,
+                                                            harness=os.environ["GITHUB_SHA"], samples=rows, edits=edits), indent=1))
+
         def measure(setting, binary, **more):
             rows.append(build(root, env, archive, store, binaries / binary, setting, **more))
             row = rows[-1]
-            # After every build, so that a later failure does not lose what was measured.
-            Path("metrics.json").write_text(json.dumps(dict(source=head, shard=shard, limits=limits, cpu=cpu, cpu_count=os.cpu_count(), cores=cores,
-                                                            harness=os.environ["GITHUB_SHA"], samples=rows), indent=1))
+            save()
             if row["apk"] != rows[0]["apk"]:
                 raise ValueError("APK bytes differ")
             print(setting, row["seconds"], "s", row["cpu_seconds"], "CPU s", row["restored"], "restored", flush=True)
@@ -130,8 +182,10 @@ def main(shard):
             for name in order(list(SETTINGS), shard // 2 + i):
                 binary, shared = SETTINGS[name]
                 measure(name, binary, libraries=libraries if shared else None)
+        edits += small(work, env, archive, store, binaries, shard)
+        save()
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
-        print(f"## Clean debug, {limits}, {cores} cores, {cpu}\n\n{table(rows)}", file=out)
+        print(f"## Clean debug, {limits}, {cores} cores, {cpu}\n\n{table(rows)}\n\n{small_table(edits)}", file=out)
 
 
 if __name__ == "__main__":
