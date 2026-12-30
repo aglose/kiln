@@ -90,6 +90,7 @@ def main(bundletool):
                        env=keyed, check=True, stderr=subprocess.DEVNULL)
 
         def build(env, *flags, command="build", ok=True, once=("--once",)):
+            if command == "key": flags = (*flags, "--ignore-commit")
             r = subprocess.run(["tandoor", command, "--variant", "release", "--json", *once, *flags], env=env, cwd=root, text=True, capture_output=True)
             assert password not in r.stdout + r.stderr, "a password in the output"
             report = json.loads(r.stdout)
@@ -119,6 +120,10 @@ def main(bundletool):
             assert not (top / "android-home/debug.keystore").exists(), "looked for a debug key"
             assert not build(bare, "--unsigned", "--offline", "--locked", *flags)["steps"]
             first = unsigned.read_bytes()
+            # A finished file is found again by its key, so the two must not share one.
+            keys = [build(env, *flags, *more, command="key") for env, more in ((bare, ("--unsigned",)), (keyed, ("--unsigned",)), (keyed, ()))]
+            assert [k["signed"] for k in keys] == ["unsigned", "unsigned", "own"], keys
+            assert keys[0]["key"] == keys[1]["key"] != keys[2]["key"], keys
 
             # Without the flag there is an error, not an unsigned file under the signed name.
             failed = json.dumps(build(bare, *flags, "--offline", "--locked", ok=False)["failed"])

@@ -3,6 +3,7 @@ mod android_only;
 mod axiom;
 mod bsp;
 mod build;
+mod build_key;
 mod cache;
 mod cmake;
 mod compile;
@@ -96,6 +97,11 @@ tandoor test [MODULE...] [--target NAME] [--only PATTERN] [--again] [--define NA
       The new private directory contains classpaths.tsv and witnesses/ for Axiom snapshot.
 tandoor prepare-axiom [MODULE...] --output NEW_FILE [--target NAME] [--variant NAME] [--once] [--locked] [--offline] [--json]
       compile unfiltered JVM and Android host tests and write their private classpath manifest without running tests
+tandoor key [MODULE | --module MODULE] [--variant NAME] [--bundle] [--unsigned] [--commit REV] [--ignore-commit] [--files] [--json]
+      print one hash for everything the APK or bundle is made from, without building it: the same key means the same file.
+      Fails with the reason where that cannot be told, and then only a build helps. --commit asks for another commit than what
+      is checked out. --ignore-commit leaves out the commit that a release notes in itself. --files names the project's files
+      in the key. --json lists its parts, to compare two keys. See engine/CACHE.md
 tandoor lock [MODULE | --module MODULE] [--variant NAME] [--offline]
       find the libraries again and write tandoor.lock, for all variants it knows and the one named here
 tandoor bsp [--variant NAME] [--offline] [--locked]
@@ -222,6 +228,7 @@ fn build_test_options(args: &[String]) -> Result<(&str, How, test::Want), String
 }
 
 fn go(a: &[String], held: &mut Option<Engine>, out: &Out) -> Result<(), String> {
+    if a.first().is_some_and(|x| x == "key") { return build_key::run(&root()?, &a[1..], out); }
     if a.first().is_some_and(|x| x == "build-test") {
         let (module, how, want) = build_test_options(&a[1..])?;
         let root = root()?;

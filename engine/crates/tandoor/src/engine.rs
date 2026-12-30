@@ -146,18 +146,20 @@ pub const RUNNER: &str = include_str!("../../../worker/src/tandoor/run/Tests.jav
 const BUSY: &str = "busy";
 
 impl Engine {
-    pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>) -> Res<Engine> {
-        Self::open_with(p, lock, v, app, store, Arc::default())
+    pub fn open(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>) -> Res<Engine> { let out = out_dir(&p.root); Self::open_in(p, lock, v, app, store, out) }
+    /// With another folder for outputs, for whoever only asks questions.
+    pub fn open_in(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>, out: PathBuf) -> Res<Engine> {
+        Self::open_with(p, lock, v, app, store, Arc::default(), out)
     }
 
-    fn open_with(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>, compiler: Arc<Compiler>) -> Res<Engine> {
+    fn open_with(p: Project, lock: Lock, v: Variant, app: &str, store: Arc<Store>, compiler: Arc<Compiler>, out: PathBuf) -> Res<Engine> {
         let mut version = p.kotlin_version.split('.');
         if let (Some(major), Some(minor)) = (version.next().and_then(|v| v.parse::<u32>().ok()), version.next().and_then(|v| v.parse::<u32>().ok())) {
             if (major, minor) < (2, 3) { return Err(format!("Kotlin {} lacks the Build Tools API used by Tandoor. Use Kotlin 2.3 or newer", p.kotlin_version)); }
         }
         let java = match std::env::var_os("JAVA_HOME") { Some(h) if !h.is_empty() => PathBuf::from(h), _ => { let j = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("java")).find(|f| f.is_file())).ok_or("no Java found: set JAVA_HOME to a JDK")?; fs::canonicalize(&j).map_err(err(&j))?.ancestors().nth(2).unwrap().to_path_buf() } };
         if !java.join("bin/javac").is_file() { return Err(format!("{} is not a JDK (it has no bin/javac): set JAVA_HOME", java.display())); }
-        let name = if v.name.is_empty() { "main" } else { &v.name }; let out = out_dir(&p.root); let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
+        let name = if v.name.is_empty() { "main" } else { &v.name }; let dir = out.join(name); let hashes = Hashes::new(&p.root, &out);
         // Whoever changes Tandoor changes what its steps write. The program counts for the project's own files, the part in Java also for the store.
         let maker = hash([VERSION.to_string(), env!("CARGO_PKG_VERSION").into()].into_iter().chain(SOURCES.iter().map(|x| x.1.to_string())).chain([RUNNER.into(), JUNIT4.into(), PLATFORM.into()]));
         let exe = std::env::current_exe().map_err(|e| e.to_string())?; let program = hashes.of(&exe)?.to_hex().to_string(); let version = hash([&maker, &program, &s(&java)]); let actions = crate::cache::Actions::new(&store.dir, program); let saved = load(&dir, &version)?; let mark = Mutex::new(stamp_of(&dir.join("state.json")));
@@ -172,7 +174,7 @@ impl Engine {
         if self.v.name == v.name {
             return Ok(Engine { p, lock, v, app: app.into(), notes: Default::default(), leave_unsigned: false, state: self.state.clone() });
         }
-        Self::open_with(p, lock, v, app, self.store.clone(), self.compiler.clone())
+        let out = out_dir(&p.root); Self::open_with(p, lock, v, app, self.store.clone(), self.compiler.clone(), out)
     }
     /// Android plugin switches in gradle.properties accept true and false regardless of case.
     pub fn property(&self, name: &str, usual: bool) -> Res<bool> {
@@ -347,9 +349,9 @@ impl Engine {
         }
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
-        // One-shot Kotlin compiles are faster on C1. Resident workers keep
-        // their compiled code across builds and already allow C2.
-        if !allow_c2 { o.push("-XX:TieredStopAtLevel=1".into()); }
+        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), allow_c2) {
+            o.push(flag.into());
+        }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
         for dir in self.compiler.dirs.lock().unwrap().iter() {
@@ -634,6 +636,20 @@ fn shared_descriptions_reuse_only_exact_bytes_and_share_the_app_budget() {
     shared.insert(Kmp, digest, "original".into());
     cache.publish(Kmp, shared);
     assert!(cache.kmp.lines.is_empty());
+}
+
+/// Resident workers reuse compiled code. For a single build Kotlin is faster
+/// with C1, and R8 spends less CPU time in C2 with a smaller hot inline limit.
+fn worker_jit(stays: bool, allow_c2: bool) -> Option<&'static str> {
+    if stays { return None; }
+    Some(if allow_c2 { "-XX:FreqInlineSize=100" } else { "-XX:TieredStopAtLevel=1" })
+}
+
+#[test]
+fn only_the_one_shot_shrinker_limits_hot_inlining() {
+    assert_eq!(worker_jit(false, true), Some("-XX:FreqInlineSize=100"));
+    assert_eq!(worker_jit(false, false), Some("-XX:TieredStopAtLevel=1"));
+    assert_eq!(worker_jit(true, true), None);
 }
 
 /// What the steps say they need was measured with a heap of 3 GB and 2600 MB for all of them. A larger heap gives them the same share, a smaller one

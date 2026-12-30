@@ -244,6 +244,7 @@ Every command has `--json`, with the same facts in both forms. `build`, `lock`, 
 | [`tandoor publish :core:data`](PUBLISHING.md) | Publish a JAR or AAR, POM and checksums to a local directory or an authenticated Maven repository |
 | [`tandoor why :core:data`](WHY.md) | Explain which steps ran or were skipped in the last build and show Kotlin lookup evidence when available |
 | [`tandoor cache status`, `tandoor cache gc`](CACHE.md) | Show and trim the results of earlier steps. An HTTP server can share them |
+| [`tandoor key [:app]`](CI.md#reuse-a-finished-apk) | One hash for everything an APK or bundle is made from, without building it. CI can then reuse one that exists |
 | `tandoor show :app` | Every value in effect and the line it comes from |
 | `tandoor edit` | Structured edits (add a dependency, set a value). All or nothing, refuses to add an error, lists the modules whose values change; `--dry-run` shows the diff |
 | `tandoor check` | Check build files. A full comparison of Gradle and Tandoor outputs remains planned. |
@@ -482,7 +483,7 @@ tandoor build :app --variant release --bundle --unsigned --once --locked --json
 jarsigner -keystore upload.jks -signedjar app-release.aab app-release-unsigned.aab upload
 ```
 
-The file ends in `-unsigned.aab` or `-unsigned.apk`, and `signed` is false in the JSON report. Apart from the signature, its entries have the same order and the same compressed bytes as in a signed build of the same tree. Building one removes the other, so no old file stays beside it. Only this option and `unsigned true` leave a signature out. If a key is named and cannot be read, the build fails. Sign APKs with `apksigner`, because `jarsigner` only makes the old v1 signature, which Android 11 and later refuse in apps that target them.
+The file ends in `-unsigned.aab` or `-unsigned.apk`, and `signed` is false in the JSON report. Apart from the signature, its entries have the same order and the same compressed bytes as in a signed build of the same tree. Building one removes the other, so no old file stays beside it. Only this option and `unsigned true` leave a signature out. If a key is named and cannot be read, the build fails. `tandoor key --unsigned` gives such a file its own key. Sign APKs with `apksigner`, because `jarsigner` only makes the old v1 signature, which Android 11 and later refuse in apps that target them.
 
 For an active non-debug signing configuration, import can write `storeFile { env "RELEASE_STORE_FILE" }` for a configuration named `release`. The absolute path outside the project must belong to just that configuration and match both Gradle's active store and the environment variable exactly. An unmatched external path stays literal. Project-local paths and debug stores keep their existing behavior. The uppercased configuration name also prefixes `_KEY_ALIAS`, `_STORE_PASSWORD` and `_KEY_PASSWORD`.
 
