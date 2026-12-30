@@ -375,7 +375,7 @@ impl Engine {
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         if allow_c2 { self.compiler.long_compile.store(false, std::sync::atomic::Ordering::Relaxed); }
-        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), allow_c2, self.long_compile()) {
+        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), allow_c2, false) {
             o.push(flag.into());
         }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
