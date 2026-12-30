@@ -15,6 +15,10 @@ import homesafe_benchmark as optimized
 from homesafe import compare, inventory, run
 from homesafe_profile import COMMANDS, REVISION
 
+LINT = ["lint", ":androidApp", "--variant", "debug", "--once", "--locked", "--offline", "--json"]
+# One new file in a module that only the app uses, and one in a module below all others. Lint warns about both.
+EDITS = {"leaf": "features/atlas", "core": "core-model"}
+
 
 def order(names, index):
     return names if index % 2 == 0 else names[::-1]
@@ -57,6 +61,11 @@ def apk(root, name, output, variant="debug"):
     return path
 
 
+def edit_for_lint(root, phase):
+    with (root / EDITS[phase] / "src/commonMain/kotlin/BenchProbe.kt").open("x") as out:
+        out.write(f'package benchmark.{phase}\n\nconst val PROBE = "/sdcard/{phase}"\n')
+
+
 def lint_files(root, output):
     report = json.loads(output)
     reports = report["reports"]
@@ -67,6 +76,11 @@ def lint_files(root, output):
     if sum(p.suffix == ".xml" for p in files) != 17:
         raise ValueError
     return {p.relative_to(root): sha256(p.read_bytes()).digest() for p in files}
+
+
+def lint_notes(output):
+    """Why Tandoor keeps no result. These name libraries and variables, but nothing of the project."""
+    return sorted({w.split("because ", 1)[1] for w in json.loads(output)["warnings"] if "lint runs each time, because " in w})
 
 
 def build_commands(binaries, variant):
@@ -123,12 +137,11 @@ def measure(suite, work):
         commands = build_commands(binaries, variant)
         phases = ("cold", "warm", "incremental")
     else:
-        commands = {n: [binaries / n, "lint", ":androidApp", "--variant", "debug", "--once",
-                        "--locked", "--offline", "--json"] for n in ("baseline", "candidate")}
-        phases = ("cold", "warm")
+        commands = {n: [binaries / n, *LINT] for n in ("baseline", "candidate")}
+        phases = ("cold", "warm", *EDITS)
     names = list(commands)
     rows = []
-    reference = None
+    references = {}
     for name, cmd in commands.items():
         fresh()
         print("Preparing dependencies", name)
@@ -142,16 +155,20 @@ def measure(suite, work):
                 print("Measuring", index + 1, name, phase)
                 if phase == "incremental":
                     add_probe(root, variant)
+                if phase in EDITS:
+                    edit_for_lint(root, phase)
                 output, stats = invoke(root, env, commands[name], name + " " + phase)
                 print("Elapsed", stats["seconds"], "s, peak", stats["peak_kib"], "KiB")
                 if (root / "tandoor.lock").read_bytes() != lock:
                     raise ValueError
                 if suite == "lint":
                     reports = lint_files(root, output)
-                    if reference is None:
-                        reference = reports
-                    if reference != reports:
+                    # The baseline remembers nothing, so after an edit this compares with a full analysis as well.
+                    if references.setdefault(phase, reports) != reports:
                         raise ValueError
+                    if name == "candidate":
+                        stats["reused"] = json.loads(output)["reused"]
+                        print("Reused", stats["reused"], "of 17 reports", *lint_notes(output))
                 else:
                     path = apk(root, name, output, variant)
                     if suite == "optimized":
@@ -180,6 +197,16 @@ def measure(suite, work):
             add_probe(root, variant)
             clean = run(root, env, commands["tandoor"], "clean verification")
             if apk(root, "tandoor", clean, variant).read_bytes() != saved["tandoor", "incremental"].read_bytes():
+                raise ValueError
+        else:
+            if references["warm"] != references["cold"] or any(
+                    references[a] == references[b] for a, b in (("cold", "leaf"), ("leaf", "core"))):
+                raise ValueError
+            print("Checking the edited reports against a clean run")
+            fresh()
+            for phase in EDITS:
+                edit_for_lint(root, phase)
+            if lint_files(root, run(root, env, commands["candidate"], "clean verification")) != references["core"]:
                 raise ValueError
     return names, rows
 
@@ -216,6 +243,9 @@ def main(suite):
             for key in ("time_delta_pct", "memory_delta_pct"):
                 if stats.get(key, 0) > 10:
                     print(f"::warning::{phase} {key} increased by {stats[key]}%")
+        reused = {phase: sorted({r["reused"] for r in rows if r["phase"] == phase and "reused" in r}) for phase in summary}
+        if any(reused.values()):
+            print("\nReports reused by the candidate, of 17:", ", ".join(f"{p} {'/'.join(map(str, n))}" for p, n in reused.items()), file=out)
 
 
 if __name__ == "__main__":

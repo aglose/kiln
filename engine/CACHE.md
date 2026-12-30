@@ -11,7 +11,7 @@ An action is one execution of one step. Its key is the SHA-256 of everything tha
 - the path and SHA-256 of every input file, relative to the project
 - for classes below a module, what a compiler can see of them, which is also the test that decides whether a step has to run
 
-No absolute path is part of a key or of a stored result. A path that lies in none of the project, the build folder, the store, the Gradle cache or the JDK turns the cache off for that step.
+No absolute path is part of a key or of a stored result, except for [lint](#lint). A path that lies in none of the project, the build folder, the store, the Gradle cache or the JDK turns the cache off for that step.
 
 ## What it covers
 
@@ -32,6 +32,7 @@ No absolute path is part of a key or of a stored result. A path that lies in non
 | Library dex | L8's dex files, and the mapping with their names | Non-portable inputs |
 | Compose mapping | `mapping.txt` with Compose stack traces | Non-portable inputs |
 | Profile rules / profile | The baseline profile for R8, and the compiled one | Non-portable inputs |
+| [Lint](#lint) | The reports of a module, with their text and whether they fail | Whatever [cannot be listed](DESIGN.md#android-lint), such as rule jars that read files |
 | [Declared generators](STEPS.md) | Their declared outputs | Steps without `cache true`, APK checks |
 
 R8 sees the whole application, so an edit to any class, resource, keep rule or profile runs it again. What the cache saves is the release build that some trusted job already made from the same inputs, such as the base of a pull request. R8's thread count is not in the key: the release check compares a restored build with one on a single thread. A report that contains a folder of this machine is not kept.
@@ -49,6 +50,10 @@ workspace, so a library can avoid starting the JVM entirely. If the snapshot
 is absent, Tandoor asks Kotlin to compute it from the restored classes.
 
 `tandoor build --steps` shows `restored from the action cache` for a restored step, and `restored verified generator outputs` for a declared generator. Restored Kotlin classes come without the compiler's own incremental state, so the first edit in such a module compiles the whole module.
+
+### Lint
+
+Reports name files with their full path, and `lint.xml` counts in every folder above the project. Tandoor does not rewrite either. The key of a lint result therefore has the folders of the project, the SDK, the JDK, the home folder and the store in it, and the result is found only where all of them are the same. Jobs on GitHub's runners are like that if they use the same image and the same folder. Two worktrees on one machine are not. The date is part of the key too, so a result lasts until the next day.
 
 ### Measuring CI restores
 

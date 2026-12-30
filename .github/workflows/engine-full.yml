@@ -291,6 +291,29 @@ jobs:
       - name: Compare Gradle and Tandoor lint on an app, feature and libraries
         run: python3 engine/tests/lint_compare.py "$RUNNER_TEMP/gradle-9.9.4"
 
+  lint-keep:
+    name: Lint skips only what has not changed
+    needs: plan
+    if: needs.plan.outputs.run == 'true' && (needs.plan.outputs.suite == 'all' || needs.plan.outputs.suite == 'lint')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env: { TANDOOR_CMDLINE_TOOLS: '24.0' }   # Tandoor keeps results only for versions that somebody has looked into
+    steps:
+      - uses: actions/checkout@v6
+        with: { persist-credentials: false }
+      - uses: actions/setup-java@v5
+        with: { distribution: temurin, java-version: 21 }
+      - run: |
+          python3 engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' 'cmdline-tools;24.0'
+          command -v strace || sudo apt-get install -y -q strace
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+      - name: Compare every report after an edit with a clean run
+        run: python3 -Bu engine/tests/lint_keep.py
+      - name: Compare what lint reads with what decides whether it runs again
+        if: always()
+        run: python3 -Bu engine/tests/lint_reads.py
+
   device:
     name: Emulators
     needs: plan

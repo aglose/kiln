@@ -1,7 +1,7 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `restore` or `all`. The nightly schedule measures debug on the
+`optimized`, `lint`, `lint-reads`, `restore` or `all`. The nightly schedule measures debug on the
 default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
 are needed. The Gradle comparisons use HomeSafe
@@ -33,10 +33,13 @@ manifest, fixture in DEX, obfuscation, R8 class inventories and baseline
 profiles. It also checks that a clean Tandoor rebuild reproduces the edited
 APK byte for byte. This is a static comparison. It does not measure startup.
 
-Lint compares two pinned engine commits on the same published source and requires
-matching reports. Restore compares two pinned engines using the public release
-example with separate action cache keys. These manual experiments remain pinned
-so future changes to the default branch do not change the candidates.
+Lint compares the branch it is started on with the last commit before lint kept
+its results, on the same published source, and requires matching reports. See
+[lint that skips](#lint-that-skips). `lint-reads` measures no time. It checks with
+strace that everything lint reads decides whether it runs again.
+Restore compares two pinned engines using the public release
+example with separate action cache keys, so future changes to the default branch
+do not change the candidates.
 
 Only aggregate measurements, per-run numbers and hashes are archived.
 Debug and lint report median elapsed time and the largest individual process
@@ -147,3 +150,43 @@ starting R8 and starts a fresh C1 JVM only if later steps need it. The
 resident server already allows C2 and keeps its shared JVM. A cache hit
 bypasses the switch. This experiment measures clean, optimized builds of
 one app. Smaller shrink jobs may recover less than the extra startup cost.
+
+## Lint that skips
+
+Tandoor used to analyse all 17 lint reports of HomeSafe again on every run. The
+table compares that engine with one that keeps results, on three fresh four-CPU
+runners with two alternating pairs each. Both use `TANDOOR_THREADS=2`, a 4 GiB
+heap, `--offline` and no action cache. Clean means without Tandoor's outputs. Each
+edit adds one Kotlin file with a finding to a module and follows the phase above
+it. Seconds are pair 1 / pair 2, and the change is that of their medians. RSS is
+the largest single process in any run of the phase, original / changed.
+
+| Runner | Phase | Original (s) | Changed (s) | Change | Reports analysed | Peak RSS (MiB) |
+|---|---|---:|---:|---:|---:|---:|
+| [1](https://github.com/aglose/tandoor/actions/runs/52786647570) | Clean | 292.4 / 286.8 | 292.9 / 289.6 | +0.6% | 17 | 4640 / 4430 |
+| 1 | Nothing changed | 158.5 / 155.4 | 0.6 / 0.6 | -99.6% | 0 | 3747 / 30 |
+| 1 | Edit in `features/atlas` | 176.8 / 172.0 | 52.6 / 51.1 | -70.3% | 3 | 3737 / 1934 |
+| 1 | Edit in `core-model` | 170.4 / 168.8 | 143.3 / 142.3 | -15.8% | 14 | 3718 / 3732 |
+| [2](https://github.com/aglose/tandoor/actions/runs/52786660234) | Clean | 195.2 / 206.0 | 196.3 / 210.3 | +1.3% | 17 | 4654 / 4621 |
+| 2 | Nothing changed | 109.0 / 114.8 | 0.5 / 0.6 | -99.5% | 0 | 3728 / 30 |
+| 2 | Edit in `features/atlas` | 122.4 / 126.4 | 36.3 / 39.9 | -69.4% | 3 | 3681 / 1990 |
+| 2 | Edit in `core-model` | 116.3 / 119.6 | 100.8 / 108.4 | -11.3% | 14 | 3710 / 3728 |
+| [3](https://github.com/aglose/tandoor/actions/runs/52776373041) | Clean | 265.7 / 285.7 | 269.3 / 281.1 | -0.2% | 17 | 4451 / 4636 |
+| 3 | Nothing changed | 145.4 / 155.6 | 0.5 / 0.6 | -99.6% | 0 | 3681 / 30 |
+| 3 | Edit in `features/atlas` | 159.4 / 171.1 | 47.4 / 51.5 | -70.1% | 3 | 3762 / 2013 |
+| 3 | Edit in `core-model` | 156.8 / 164.2 | 127.2 / 139.0 | -17.1% | 14 | 3715 / 3676 |
+
+A run without a change starts no Java at all. An edit in
+`features/atlas` reruns three reports. Most modules use `core-model`, so an edit
+there reruns 14 and saves little. A clean run differs by -0.2 to +1.3%, within
+the 1 to 8% between two identical runs on one runner.
+
+In every phase both engines wrote the same bytes into all report files, and the
+original engine analyses everything each time. A clean run after both edits gave
+the same bytes again. Runners 1 and 2 ran `022a5d6` against `1517883`, runner 3 the
+older `37e052d` against `ff1650e`. Later commits put a few more files on the list
+that decides whether lint runs and give lint its name in the descriptor. They were
+not timed again.
+
+Not measured: lint results restored from the action cache on another runner, runs
+without `--offline`, and projects with one combined report, which runs as a whole.
