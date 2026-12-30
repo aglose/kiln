@@ -16,7 +16,14 @@ from homesafe_benchmark import environment, prepare_locked, VARIANT
 from homesafe_bench import apk, add_probe, build_commands, REVISION
 from homesafe_tune import timed
 import secrets
-BUNDLE = sys.argv[1] == "bundle"
+BUNDLE = False
+SETTINGS = {
+"kotlin": {"no-ic":"", "split":"", "session":"", "no-lookups":""},
+"c1": {"inline70":"-XX:C1MaxInlineSize=70", "inline20":"-XX:C1MaxInlineSize=20", "early":"-XX:CompileThresholdScaling=0.25", "late":"-XX:CompileThresholdScaling=4"},
+"c2": {"c2":"-XX:TieredStopAtLevel=4", "small":"-XX:TieredStopAtLevel=4 -XX:FreqInlineSize=100", "tiny":"-XX:TieredStopAtLevel=4 -XX:FreqInlineSize=40", "delayed":"-XX:TieredStopAtLevel=4 -XX:FreqInlineSize=100 -XX:Tier4InvocationThreshold=40000 -XX:Tier4MinInvocationThreshold=4800 -XX:Tier4CompileThreshold=60000 -XX:Tier4BackEdgeThreshold=320000"},
+"gc": {"young":"-XX:NewRatio=1", "initial":"-Xms6g", "two":"-XX:ParallelGCThreads=2", "g1":"-XX:-UseParallelGC -XX:+UseG1GC"}
+}
+SET=SETTINGS[sys.argv[1]]
 REVISION = "915a19c197659afcdc3ea7a8fa997384a8fb5baa"
 if BUNDLE:
     VARIANT = "release"
@@ -85,8 +92,8 @@ def build(root, env, command, phase):
     thread = Thread(target=sample, args=(root, done, workers, monotonic()), daemon=True)
     thread.start()
     try:
-        options = f"-Xlog:gc:file={work}/gc-%p.log"
-        output, stats, low = timed(root, dict(env,TANDOOR_PROFILE_GRAPH=str(graph),TANDOOR_JAVA_OPTIONS=options), command, phase)
+        options = f"-Xlog:gc:file={work}/gc-%p.log "+SET.get(phase,"")
+        output, stats, low = timed(root, dict(env,TANDOOR_TRIAL=phase,TANDOOR_PROFILE_GRAPH=str(graph),TANDOOR_JAVA_OPTIONS=options), command, phase)
     finally:
         done.set()
         thread.join()
@@ -101,10 +108,18 @@ def build(root, env, command, phase):
             pauses = re.findall(r"Pause .*? ([0-9.]+)ms",log.read_text())
             worker.update(pauses=len(pauses),gc_s=round(sum(map(float,pauses))/1000,3))
     result["fetch"] = json.loads(graph.with_suffix(".fetch").read_bytes())
-    path = root/json.loads(output)["bundle" if BUNDLE else "apk"]
-    result["map"]=sha256((path.parent/"mapping.txt").read_bytes()).hexdigest()
-    result.update(phase=phase, **stats, low_mib=low, workers=list(workers.values()), digest=sha256(path.read_bytes()).hexdigest())
-    print(phase, stats["seconds"], "s", result["shrink"], "s shrink", flush=True)
+    log = (root / ".tandoor" / VARIANT / "worker.log").read_text()
+    result["compilers"] = re.findall(r"New compiler ([:0-9 ]+)",log)
+    digest = sha256()
+    count = 0
+    at = root/".tandoor"/VARIANT
+    for path in sorted(at.rglob("*.class")):
+        if "kotlin" in path.parts or "javac" in path.parts:
+            digest.update(str(path.relative_to(at)).encode())
+            digest.update(path.read_bytes())
+            count+=1
+    result.update(phase=phase, **stats, low_mib=low, workers=list(workers.values()), count=count, digest=digest.hexdigest())
+    print(phase, stats["seconds"], "s", result["before"], "s pre-shrink", count,"classes",flush=True)
     return result
 
 
@@ -136,9 +151,15 @@ def measure(work):
             prepare_locked(root)
     fresh()
     empty=build(root,env,[a for a in command if a!="--offline"],"empty")
-    fresh()
-    cold = build(root,env,command,"cold")
-    return [empty,cold]
+    rows=[empty]
+    for phase in ["before", *SET, "after"]:
+        fresh()
+        try:
+            rows.append(build(root,env,command,phase))
+        except Exception as e:
+            print(phase,type(e).__name__,flush=True)
+            rows.append(dict(phase=phase,error=type(e).__name__))
+    return rows
 
 
 if __name__ == "__main__":

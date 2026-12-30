@@ -946,6 +946,7 @@ impl Engine {
         } else {
             true
         };
+        let incremental = incremental && std::env::var("TANDOOR_TRIAL").as_deref() != Ok("no-ic");
         let fill_snapshots = |r: &mut Rec| -> Res {
             if !incremental || !r.compiled.is_empty() { return Ok(()); }
             let mut project = BTreeMap::new();

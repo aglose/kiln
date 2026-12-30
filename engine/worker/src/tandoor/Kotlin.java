@@ -13,11 +13,16 @@ import tandoor.Worker.*;
 final class Kotlin {
     static final Map<List<String>, KotlinToolchains> CHAINS = new ConcurrentHashMap<>();
 
+    static final String trial = System.getenv("TANDOOR_TRIAL");
+    static final Map<KotlinToolchains,KotlinToolchains.BuildSession> sessionsByCompiler = new ConcurrentHashMap<>();
     static KotlinToolchains chain(Msg in) {
         // The compiler plugins sit in the compiler's own loader too. The compiler makes a new loader for them at every call; that one asks its parent first,
         // so the plugins are loaded and warmed up once, not once per module.
-        var jars = new ArrayList<>(in.all("compiler")); for (var p : in.all("plugin")) if (!jars.contains(p)) jars.add(p);
-        return CHAINS.computeIfAbsent(jars, k -> KotlinToolchains.loadImplementation(Worker.loader(k, SharedApiClassesClassLoader.newInstance())));
+        var jars = new ArrayList<>(in.all("compiler")); if (!"split".equals(trial)) for (var p : in.all("plugin")) if (!jars.contains(p)) jars.add(p);
+        return CHAINS.computeIfAbsent(jars, k -> {
+            System.err.println("New compiler " + k.size() + " " + in.all("plugin").size());
+            return KotlinToolchains.loadImplementation(Worker.loader(k, SharedApiClassesClassLoader.newInstance()));
+        });
     }
     /** Reuse any already-loaded compiler toolchain for plugin-free operations (snapshot, diff, ABI). */
     static KotlinToolchains anyChain(Msg in) {
@@ -62,6 +67,10 @@ final class Kotlin {
         void run(KotlinToolchains.BuildSession session) throws Exception;
     }
     private static void execute(KotlinToolchains kt, Msg in, Operation op) throws Exception {
+        if ("session".equals(trial)) {
+            op.run(sessionsByCompiler.computeIfAbsent(kt, k -> k.createBuildSession()));
+            return;
+        }
         var key = in.opt("edit-session", null);
         if (key != null && sessions.writeLock().tryLock()) {
             try {
@@ -100,7 +109,7 @@ final class Kotlin {
         for (var p : in.all("plugin")) args.add("-Xplugin=" + p);
         for (var p : in.all("plugin-option")) { args.add("-P"); args.add("plugin:" + p); }
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
-        var names = in.m.containsKey("names") ? new Names() : null; var op = Calls.compile(kt, in, dest, args, names);
+        var names = in.m.containsKey("names") && !"no-lookups".equals(trial) ? new Names() : null; var op = Calls.compile(kt, in, dest, args, names);
         execute(kt, in, session -> {
             var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
