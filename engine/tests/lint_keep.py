@@ -419,6 +419,36 @@ import dev.zacsweers.metro.Inject
         assert shared == 1, shared
 
 
+def pages(p):
+    """Check the SDK lint JVM itself and compare all diagnostics with huge pages turned off."""
+    policy = Path("/sys/kernel/mm/transparent_hugepage/enabled")
+    if not sys.platform.startswith("linux") or not policy.is_file() or "[madvise]" not in policy.read_text().split():
+        return
+    outputs = p.root / ".tandoor"
+    inputs = {path: path.read_bytes() for path in [p.root / "app/baseline.xml", p.root / "tandoor.lock"]}
+
+    def clean(threads, extra=""):
+        shutil.rmtree(outputs, ignore_errors=True)
+        report = p.lint(TANDOOR_THREADS=str(threads), LINT_OPTS="-XX:+PrintCommandLineFlags " + extra)
+        assert report["ok"] and report["reused"] == 0
+        flags = (outputs / "debug/lint-jobs.log").read_text().split()
+        assert "-XX:+PrintCommandLineFlags" in flags
+        requested = "-XX:+UseTransparentHugePages" in flags
+        files = {f: f.read_bytes() for pattern in ("lint/arguments.code", "lint/arguments.text", "*baseline*.xml")
+                 for f in outputs.rglob(pattern)}
+        assert len([f for f in files if f.suffix == ".code"]) == len(ALL)
+        assert all(path.read_bytes() == content for path, content in inputs.items())
+        return requested, (report, p.state(report), files)
+
+    off, reference = clean(4, "-XX:-UseTransparentHugePages")
+    small, limited = clean(2)
+    on, actual = clean(4)
+    assert not off and not small
+    if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+        assert on
+    assert reference == limited == actual
+
+
 def surprises(p):
     p.check("first run", ALL)
     # Nothing in the file gives this one away. Java asks for a proxy before it connects.
@@ -438,7 +468,7 @@ def surprises(p):
     p.check("nothing changed", set())
 
 
-GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, kotlin, surprises, compiler)}
+GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, kotlin, surprises, compiler, pages)}
 
 
 def main(names):
