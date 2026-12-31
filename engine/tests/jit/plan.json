@@ -1,4 +1,4 @@
-{"rounds": 2,  "jobs": [
-  {"app": "homesafe", "case": "debug", "runner": 0, "settings": "today;one C1;one C2;one C2 later4;one C2 inline20;one C2 thread1"},
-  {"app": "homesafe", "case": "stability", "runner": 1, "settings": "today;one C1;one C2;one C2 later4;one C2 inline20;one C2 thread1"},
-  {"app": "kotlinconf", "case": "debug", "runner": 0, "settings": "today;one C1;one C2;one C2 later4;one C2 inline20;one C2 thread1"}]}
+{"rounds": 2, "jobs": [
+  {"app": "homesafe", "case": "debug", "runner": 1, "settings": "today;one C1;one C2 later4;one C2 later8;one C2 later16;one C2 later32;one C2 later8 delay0"},
+  {"app": "homesafe", "case": "stability", "runner": 0, "settings": "today;one C1;one C2 later4;one C2 later8;one C2 later16;one C2 later32;one C2 later8 delay0"},
+  {"app": "kotlinconf", "case": "debug", "runner": 1, "settings": "today;one C1;one C2 later4;one C2 later8;one C2 later16;one C2 later32;one C2 later8 delay0"}]}
