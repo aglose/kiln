@@ -19,6 +19,7 @@ import json
 import os
 from pathlib import Path
 import re
+from struct import unpack_from
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -80,10 +81,11 @@ def entries(jars):
     return found
 
 
-def plain(text):
+def plain(text, data):
     """`javap -v` without the numbers of the constant pool. The values that they stand for are printed beside them.
 
     Only the places where javap prints such a number change. Constants and annotations can hold text like "#12" themselves."""
+    strings, descriptors, fields = constants(data)
     lines, skipped, pool = [], None, False
     # Not splitlines: a string can hold other characters that end a line.
     for line in text.split("\n"):
@@ -109,6 +111,8 @@ def plain(text):
             if entry:
                 last = entry[1]
                 table[last] = entry[2]
+            elif (arg := re.match(r"\s+#(\d+)(?: |$)", lines[end])) and int(arg[1]) in strings:
+                table[last] += f"\nString {strings[int(arg[1])]!r}"
             else:
                 table[last] += "\n" + re.sub(r"^\s+#\d+ ", "", lines[end])
             end += 1
@@ -117,6 +121,11 @@ def plain(text):
     for line in lines:
         value, comment, meaning = line.partition(" // ")
         if comment and INDEXED.match(line):
+            if load := re.match(r"\s+\d+: ldc(?:_w)?\s+#(\d+)", value):
+                if int(load[1]) in strings:
+                    meaning = f"String {strings[int(load[1])]!r}"
+            elif enclosing := re.match(r"EnclosingMethod: #\d+\.#([1-9]\d*)", value):
+                meaning += f":{descriptors[int(enclosing[1])]!r}"
             value = " ".join(re.sub(r"#\d+", "#", value).split())
             meaning = re.sub(r"^((?:Invoke)?Dynamic) #(\d+):", lambda m: f"{m[1]} {table.get(m[2], m[2])}:", meaning)
             line = value + comment + meaning
@@ -125,7 +134,7 @@ def plain(text):
         elif line.startswith("  interfaces: "):
             line = re.sub(r"attributes: \d+", "", line)
         out.append(line)
-    return "\n".join(out)
+    return "\n".join(out), sorted(strings.values()), fields
 
 
 def manifest(jars):
@@ -139,10 +148,11 @@ def manifest(jars):
     return {k: v for k, v in found.items() if k not in ("Manifest-Version", "Created-By", "Target-Label", "Injecting-Rule-Kind")}
 
 
-def strings(data):
-    """The string constants of a class file. javap leaves out spaces at their end."""
+def constants(data):
+    """Resolve what javap omits at use sites: trailing spaces in strings and the enclosing method descriptor."""
     wide = {3: 4, 4: 4, 5: 8, 6: 8, 7: 2, 8: 2, 9: 4, 10: 4, 11: 4, 12: 4, 15: 3, 16: 2, 17: 4, 18: 4, 19: 2, 20: 2}
-    count, at, index, text, used = int.from_bytes(data[8:10], "big"), 10, 1, {}, []
+    count, at, index = int.from_bytes(data[8:10], "big"), 10, 1
+    text, used, descriptors = {}, {}, {}
     while index < count:
         tag = data[at]
         value = int.from_bytes(data[at + 1:at + 3], "big")
@@ -151,10 +161,29 @@ def strings(data):
             at += 3 + value
         else:
             if tag == 8:
-                used.append(value)
+                used[index] = value
+            elif tag == 12:  # CONSTANT_NameAndType
+                descriptors[index] = int.from_bytes(data[at + 3:at + 5], "big")
             at += 1 + wide[tag]
         index += 2 if tag in (5, 6) else 1
-    return sorted(text[i] for i in used)
+    strings = {key: text[i] for key, i in used.items()}
+    # ConstantValue lines omit the pool index. Bind the value to its field directly from the class file.
+    fields = {}
+    at += 8 + 2 * unpack_from(">H", data, at + 6)[0]  # flags, this, super, interfaces
+    count, = unpack_from(">H", data, at)
+    at += 2
+    for _ in range(count):
+        _, name, descriptor, attributes = unpack_from(">HHHH", data, at)
+        at += 8
+        for _ in range(attributes):
+            key, size = unpack_from(">HI", data, at)
+            at += 6
+            if text[key] == b"ConstantValue":
+                value, = unpack_from(">H", data, at)
+                if value in strings:
+                    fields[text[name], text[descriptor]] = strings[value]
+            at += size
+    return strings, {key: text[i] for key, i in descriptors.items()}, fields
 
 
 def code(files):
@@ -168,11 +197,13 @@ def code(files):
             result = run(["javap", "-p", "-v", *paths[start:start + BATCH]])
             if result.returncode:
                 sys.exit("javap cannot read a class. Use a JDK that is at least as new as the class files")
-            return re.split(r"(?m)^(?=Classfile )", result.stdout)[1:]
+            texts = re.split(r"(?m)^(?=Classfile )", result.stdout)[1:]
+            batch = files[start:start + BATCH]
+            if len(texts) != len(batch):
+                sys.exit("javap left out a class")
+            return list(map(plain, texts, batch))
         with ThreadPoolExecutor(4) as pool:
-            texts = [plain(t) for part in pool.map(some, range(0, len(paths), BATCH)) for t in part]
-    assert len(texts) == len(files), "javap left out a class"
-    return list(zip(texts, map(strings, files)))
+            return [t for part in pool.map(some, range(0, len(paths), BATCH)) for t in part]
 
 
 def main():

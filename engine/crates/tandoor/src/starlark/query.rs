@@ -123,6 +123,7 @@ pub(super) fn actions(opt: &Options) -> Res<Value> {
             &format!("mnemonic(\"^Javac$\", deps({of}))"),
             "--output=jsonproto",
             "--include_artifacts=false",
+            "--include_commandline",
         ],
         &opt.query,
     )
@@ -138,31 +139,38 @@ pub(super) fn javac(actions: &Value) -> Res<BTreeMap<String, Javac>> {
     let labels: Vec<_> = list("targets").map(|t| (&t["id"], &t["label"])).collect();
     let mut all = BTreeMap::new();
     for action in list("actions").filter(|a| !tools.contains(&&a["configurationId"])) {
-        let Some(label) = labels
+        let label = labels
             .iter()
             .find(|(id, _)| **id == action["targetId"])
             .and_then(|(_, l)| l.as_str())
-        else {
-            continue;
+            .ok_or("Bazel returned a Javac action without its target label")?;
+        let unreadable = || {
+            format!("{label}: cannot read --javacopts from Bazel's Javac action. Check aquery --include_commandline and the Java toolchain")
         };
-        let words = || {
-            action["arguments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
+        let words = action["arguments"]
+            .as_array()
+            .and_then(|args| args.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+            .ok_or_else(unreadable)?;
+        let after = |option: &str| {
+            words
+                .iter()
+                .position(|w| *w == option)
+                .map(|i| &words[i + 1..])
         };
-        let after = |option: &str, end: fn(&str) -> bool| -> Vec<String> {
-            words()
-                .skip_while(|w| *w != option)
-                .skip(1)
-                .take_while(|w| !end(w))
-                .map(Into::into)
-                .collect()
-        };
+        let opts = after("--javacopts").ok_or_else(unreadable)?;
+        let end = opts
+            .iter()
+            .position(|w| *w == "--")
+            .ok_or_else(unreadable)?;
         let flags = Javac {
-            flags: after("--javacopts", |w| w == "--"),
-            processors: after("--processors", |w| w.starts_with("--")),
+            flags: opts[..end].iter().copied().map(Into::into).collect(),
+            processors: after("--processors")
+                .unwrap_or_default()
+                .iter()
+                .copied()
+                .take_while(|w| !w.starts_with("--"))
+                .map(Into::into)
+                .collect(),
         };
         if let Some(old) = all.insert(label.to_string(), flags) {
             if old != all[label] {

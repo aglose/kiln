@@ -23,8 +23,15 @@ def fixture(root, tool):
     if bazel:
         write(root, "MODULE.bazel", 'module(name = "fixture")\n')
         write(root, ".bazelversion", "9.4.0\n")
+        # The importer needs the effective compiler flags even if ordinary aquery output hides them.
+        write(root, ".bazelrc", "aquery --noinclude_commandline\n")
         preamble = """
 def _impl(ctx):
+    if ctx.label.name == "base":
+        jar = ctx.actions.declare_file("base.jar")
+        ctx.actions.run_shell(outputs=[jar], command="exit 1", mnemonic="Javac",
+                              arguments=["--javacopts", "--release", "11", "--"])
+        return [DefaultInfo(files=depset([jar]))]
     if ctx.attr.is_suite:
         output = ctx.actions.declare_file(ctx.label.name)
         ctx.actions.write(output, "exit 1", is_executable=True)
@@ -108,6 +115,9 @@ def exercise(directory, tool, engine):
         assert not output.exists()
         preview = run(root, *mapped, "--dry-run")
         assert preview["dryRun"] and preview["files"] == 3 and not preview["verified"]
+        if tool == "bazel":
+            assert "java 11" in preview["xdl"]["demo/base/tandoor.xdl"], preview
+            assert 'includeClasses ["demo/GreetingTest.class"]' in preview["xdl"]["demo/tandoor.xdl"], preview
         report = run(root, *mapped, "--output", output)
         assert report["xdl"] == preview["xdl"] and report["module"] == ":demo"
         assert report["sources"] == preview["sources"]

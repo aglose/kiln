@@ -949,7 +949,11 @@ fn reports_itself(text: &str) -> bool {
         "ParameterizedRobolectricTestRunner",
         "AndroidJUnit4",
     ];
-    let known = text.split("RunWith(").skip(1).all(|rest| {
+    let known = text.split("RunWith").skip(1).all(|rest| {
+        let Some(rest) = rest.trim_start().strip_prefix('(') else {
+            // Imports also name RunWith without an argument list.
+            return !rest.trim_start().starts_with('/');
+        };
         let runner = rest.split(')').next().unwrap_or_default();
         runner
             .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
@@ -1169,7 +1173,10 @@ pub(super) fn plan(root: &Path, g: &Graph, opt: &Options, level: Option<u32>) ->
                 if !g.buck() {
                     result.notes.insert(format!("{t}: test settings from .bazelrc, such as --jvmopt and --test_env, are left out"));
                     let class = started(root, g, t, test)?;
-                    settings.push_str(&format!("includeTests [{}]\n", quote(&class)));
+                    // Select the entry point before JUnit discovery. Filtering reported
+                    // test names instead can discard every case from a nested runner.
+                    let file = format!("{}.class", class.replace('.', "/"));
+                    settings.push_str(&format!("includeClasses [{}]\n", quote(&file)));
                 }
                 if !settings.is_empty() {
                     body.push_str(&format!("testing {{ unit {{\n{settings}}} }}\n"));

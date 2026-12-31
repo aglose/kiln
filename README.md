@@ -112,7 +112,7 @@ Use the [quickstart](#quickstart) engine in a trusted workspace. Pick one suppor
 "$TD" import --buck2 //greeting:greeting --output ../greeting-tandoor
 ```
 
-Replace `--output ../greeting-tandoor` with `--dry-run --json` to preview the conversion. Both paths run the original tool’s configured query. A full import copies selected sources, writes XDL and locks dependencies in a **new directory**. Build the copy with `"$TD" build :greeting --locked`.
+Replace `--output ../greeting-tandoor` with `--dry-run --json` to preview the conversion. Both paths run the original tool’s configured query. A full import copies selected sources, writes XDL and locks dependencies in a **new directory**. Build the copy from the original workspace with `(cd ../greeting-tandoor && "$TD" build :greeting --locked)`.
 
 Start with a Kotlin or Java library. Simple Android targets need `--compile-sdk`. Add host tests explicitly with `--test-target`. Maven libraries, Java levels and annotation processors convert on their own. Custom rules and generated code can block conversion. Compare the outputs before switching CI.
 

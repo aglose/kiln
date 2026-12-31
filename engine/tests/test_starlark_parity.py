@@ -27,12 +27,30 @@ VALUES = {"default": "d", "annotation": "#1", "color": "#111111", "limit": "1", 
 
 @unittest.skipUnless(shutil.which("javac") and shutil.which("javap"), "needs a JDK")
 class Comparison(unittest.TestCase):
-    def compiled(self, *flags, **changes):
+    def compiled(self, *flags, template=SOURCE, **changes):
         with TemporaryDirectory() as folder:
             source = Path(folder, "X.java")
-            source.write_text(SOURCE % {**VALUES, **changes})
+            source.write_text(template % {**VALUES, **changes})
             subprocess.run(["javac", "-nowarn", *flags, "-d", folder, source], check=True, stderr=subprocess.DEVNULL)
             return starlark_parity.code([f.read_bytes() for f in sorted(Path(folder).rglob("*.class"))])
+
+    def test_string_use_sites(self):
+        template = """
+            class Field { static final String A = "%(a)s", B = "%(b)s"; }
+            class Load { String a() { return "%(a)s"; } String b() { return "%(b)s"; } }
+            class Recipe { String a(int n) { return n + "%(a)s"; } String b(int n) { return n + "%(b)s"; } }
+        """
+        before = self.compiled(template=template, a="x", b="x ")
+        after = self.compiled(template=template, a="x ", b="x")
+        for name, left, right in zip(["Field", "Load", "Recipe"], before, after):
+            with self.subTest(name=name):
+                self.assertNotEqual(left, right)
+
+    def test_enclosing_overload(self):
+        template = "class X { void f(int n) { %(a)s } void f(long n) { %(b)s } }"
+        local = "class Local {}"
+        self.assertNotEqual(self.compiled(template=template, a=local, b=""),
+                            self.compiled(template=template, a="", b=local))
 
     def test_what_counts(self):
         first = self.compiled()

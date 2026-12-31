@@ -302,6 +302,15 @@ fn flags_of_the_workspace_come_from_the_compile_action() {
         .contains("java 17"));
     data["actions"][1] = action(2, 7, &["-source", "11", "--add-exports=a/b=ALL-UNNAMED"]);
     assert!(make(&data, "--bazel //:lib --dry-run").is_err());
+    for args in [
+        Value::Null,
+        json!([]),
+        json!(["javac", "@params"]),
+        json!(["--javacopts", "-Ak=v"]),
+    ] {
+        data["actions"][1]["arguments"] = args;
+        assert!(query::javac(&data).unwrap_err().contains("//:lib"));
+    }
 }
 
 #[test]
@@ -360,6 +369,10 @@ fn a_bazel_test_runs_the_class_that_bazel_starts() {
         ),
         ("E.java", "@RunWith(Enclosed.class) class E {}"),
         (
+            "F.java",
+            "@org.junit.runner.RunWith \n (Enclosed.class) class F {}",
+        ),
+        (
             "S.java",
             "import x;\n@RunWith(Suite.class) @SuiteClasses({ATest.class}) class S {}",
         ),
@@ -385,19 +398,20 @@ fn a_bazel_test_runs_the_class_that_bazel_starts() {
     )
     .unwrap();
     assert!(
-        lib.contains("includeTests [\"p.q.ATest\"]")
+        lib.contains("includeClasses [\"p/q/ATest.class\"]")
             && lib.contains(r#""-Da=b", "-Dc=d e", "-Dr=\\d+\\""#),
         "{lib}"
     );
     // Without `test_class`, the source with the name of the target.
     assert!(make("//:x/BTest", json!({}))
         .unwrap()
-        .contains("includeTests [\"BTest\"]"));
+        .contains("includeClasses [\"BTest.class\"]"));
     for (name, more) in [
         ("//:t", json!({})),
         ("//:t", json!({"test_class":"other.AllTests"})),
         ("//:t", json!({"test_class":"S"})),
         ("//:E", json!({"srcs":["//:E.java"]})),
+        ("//:F", json!({"srcs":["//:F.java"]})),
         ("//:BTest", json!({"jvm_flags":["-Da=$$HOME"]})),
         ("//:BTest", json!({"use_testrunner":false})),
         ("//:BTest", json!({"jvm_flags":["-Da=$(location //:x)"]})),

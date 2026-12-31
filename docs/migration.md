@@ -45,8 +45,8 @@ Inspect [Buck2 actions](https://buck2.build/docs/users/commands/aquery/) for cod
 In the same shell, use the module name printed by import. For example, `//greeting:greeting` becomes `:greeting` and `//greeting:util` becomes `:greeting:util`. The importer normalizes punctuation in names and refuses collisions.
 
 ```sh
-cd ../greeting-tandoor
-"$TD" check &&
+cd ../greeting-tandoor &&
+  "$TD" check &&
   "$TD" build :greeting --locked --json &&
   "$TD" why :greeting --json
 ```
@@ -73,8 +73,8 @@ When an import stops on an external label, map the exact label in the message to
 "$TD" import --bazel //greeting:greeting \
   --test-target //greeting:greeting_test \
   --maven //third_party:junit=junit:junit:4.13.2 \
-  --output ../greeting-with-tests
-(cd ../greeting-with-tests && "$TD" test :greeting --locked --again --json)
+  --output ../greeting-with-tests &&
+  (cd ../greeting-with-tests && "$TD" test :greeting --locked --again --json)
 ```
 
 For Android, try `"$TD" import --buck2 //app:app --compile-sdk 36 --dry-run --json`. Tandoor uses its own debug signing and packaging. The importer leaves original keys behind. If absent, app versions default to code `1` and name `1.0`.
@@ -85,7 +85,7 @@ To exercise both query paths locally, install the quickstart toolchain, Bazel 9.
 
 ## Tested on real repositories
 
-On 2026-12-31 we ran a dry-run import for 252 Java and Kotlin library targets in five public repositories. The first version of the importer converted 3 of them. This version converts 147.
+On 2026-12-31 we ran a dry-run import for 252 Java and Kotlin library targets in five public repositories. The first importer converted 3 targets. The revised importer converted 147. The [survey](../engine/benchmarks/starlark/survey.json) lists the three original successes under `convertedByFirstVersion` and the revised result for each target under `targets`.
 
 | Repository | Commit | Converted | What stops the rest |
 |:--|:--|--:|:--|
@@ -95,7 +95,9 @@ On 2026-12-31 we ran a dry-run import for 252 Java and Kotlin library targets in
 | [Flogger](https://github.com/google/flogger) (Bazel) | `dd07963` | 2 of 10 | JARs that a `genrule` builds |
 | [Buck2’s Java and Kotlin toolchain](https://github.com/facebook/buck2) (Buck2) | prelude of release 2026-12-25 | 51 of 79 | `--add-exports`, generated protobuf code, JARs without coordinates |
 
-For Copybara and Buck2 this is every second target. For Dagger it covers the compiler, runtime, producers, SPI and `third_party` packages. [Every target and its result](../engine/benchmarks/starlark/survey.json).
+For Copybara and Buck2 we sampled every second target. For Dagger we covered the compiler, runtime, producers, SPI and `third_party` packages.
+
+To repeat the Buck2 survey, start with a disposable copy of [`examples/with_prelude`](https://github.com/facebook/buck2/tree/292537fd9e42461d32f833b8d76679002069b63d/examples/with_prelude). Run `buck2 expand-external-cell prelude` with the 2026-12-25 binary. Remove the `prelude = bundled` entry under `[external_cells]` in the copy’s `.buckconfig`. From the expanded `prelude/` directory, run `"$TD" import --buck2 LABEL --dry-run --json` for each label in the survey’s `buck2.targets` map. The example’s platform settings matter for these targets.
 
 A converted dry run is not proof, so we built the following ports and compared the JAR of every imported module with the original one.
 
@@ -120,7 +122,7 @@ The differences:
 
 All external libraries that the originals pin had the same version and checksum. [Full reports](../engine/benchmarks/starlark/parity.json).
 
-We also ran 12 Copybara test targets without `data` in both tools. Seven converted and passed with the same number of tests as in Bazel, 52 in total. Five need environment variables and were refused. [Counts for each](../engine/benchmarks/starlark/copybara-tests.json).
+We ran 12 Copybara test targets without `data` in Bazel and tried to import each one. Seven ran in Tandoor and matched Bazel’s passing test counts, 52 in total. The importer refused the other five because they require environment variables. [Counts for each](../engine/benchmarks/starlark/copybara-tests.json).
 
 These results need the right compilers: the JDK that the original uses in `JAVA_HOME`, and its Kotlin version in `--kotlin`. With another version, `javac` and `kotlinc` write different instructions for the same source. No Android app from these repositories converts yet: the Buck2 demo app uses a manifest skeleton, which the importer refuses. A small app with Buck2’s own `android_binary` rule and two libraries did import and build.
 

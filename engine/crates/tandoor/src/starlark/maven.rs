@@ -162,6 +162,14 @@ impl Artifact {
         format!("{}:{}", self.id(), self.version)
     }
 
+    fn filename(&self) -> String {
+        let suffix = self
+            .classifier
+            .as_ref()
+            .map_or(String::new(), |c| format!("-{c}"));
+        format!("{}-{}{suffix}.{}", self.name, self.version, self.kind)
+    }
+
     /// Leaves out what its POM asks for: the original graph says what else is on the class path.
     pub fn xdl(&self) -> String {
         use tandoor_xdl::syntax::quote;
@@ -183,14 +191,12 @@ impl Artifact {
 #[derive(Default)]
 pub(super) struct Pins {
     versions: BTreeMap<String, BTreeSet<String>>,
-    /// Checksums by `group:name:version`.
-    sums: BTreeMap<String, BTreeSet<String>>,
+    /// Checksums by `group:name:version` and filename, including the classifier and extension.
+    sums: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
     /// `group:name:version` by the repository that alone may serve it.
     repositories: BTreeMap<String, BTreeSet<String>>,
     /// Repositories that are asked first, without a word on what they have.
     offered: BTreeSet<String>,
-    /// Checksums by coordinate and classifier.
-    files: BTreeMap<String, BTreeSet<String>>,
     /// The versions that the user chose with --maven.
     mapped: BTreeMap<String, String>,
 }
@@ -202,13 +208,10 @@ impl Pins {
             .or_default()
             .insert(a.version.clone());
         if let Some(sum) = &a.sha256 {
-            let file = format!("{} {}", a.at(), a.classifier.as_deref().unwrap_or(""));
-            self.files
-                .entry(file.trim_end().into())
-                .or_default()
-                .insert(sum.to_lowercase());
             self.sums
                 .entry(a.at())
+                .or_default()
+                .entry(a.filename())
                 .or_default()
                 .insert(sum.to_lowercase());
         }
@@ -237,6 +240,13 @@ impl Pins {
 
     /// A version that the user asks for cannot stand beside another one, because a class path holds one of them.
     pub fn check(&self) -> Result<(), String> {
+        for (at, files) in &self.sums {
+            if let Some((file, _)) = files.iter().find(|(_, sums)| sums.len() > 1) {
+                return Err(format!(
+                    "the original graph gives conflicting checksums for {at} ({file})"
+                ));
+            }
+        }
         for (id, version) in &self.mapped {
             if let Some(other) = self.versions[id].iter().find(|v| *v != version) {
                 return Err(format!("--maven asks for {id}:{version}, but the original graph also uses {id}:{other}. Map it to one version"));
@@ -255,12 +265,6 @@ impl Pins {
                     v.iter().cloned().collect::<Vec<_>>().join(", ")
                 )
             })
-            .chain(
-                self.files
-                    .iter()
-                    .filter(|(_, sums)| sums.len() > 1)
-                    .map(|(file, _)| format!("{file} (different files)")),
-            )
             .collect()
     }
 
@@ -317,30 +321,46 @@ impl Pins {
             .flat_map(|(_, l)| l)
             .filter(|n| !n.starts_with(':') && n.split(':').count() >= 3)
             .collect();
+        // The solver may put several files under one key, or select different sets
+        // on different classpaths and suffix the other keys with "#filename".
+        let mut selected: BTreeMap<&str, Vec<&crate::lock::Entry>> = BTreeMap::new();
+        for key in used {
+            let at = key.split_once('#').map_or(key.as_str(), |(at, _)| at);
+            selected
+                .entry(at)
+                .or_default()
+                .extend(lock.libraries.get(key).into_iter().flatten());
+        }
         let (mut same, mut bytes) = (0, 0);
         let (mut added, mut changed, mut differ) = (vec![], vec![], vec![]);
         let mut seen = BTreeSet::new();
-        for name in used {
+        for (name, files) in selected {
             let mut p = name.splitn(3, ':');
             let id = format!("{}:{}", p.next().unwrap(), p.next().unwrap());
             let version = p.next().unwrap();
             let Some(want) = self.versions.get(&id) else {
-                added.push(name.clone());
+                added.push(name);
                 continue;
             };
             seen.insert(id.clone());
             if !want.contains(version) {
-                changed.push(name.clone());
+                changed.push(name);
                 continue;
             }
             same += 1;
-            let (Some(sums), Some(files)) = (self.sums.get(name), lock.libraries.get(name)) else {
+            let Some(expected) = self.sums.get(name) else {
                 continue;
             };
-            if files.iter().any(|f| sums.contains(&f.sum)) {
+            let mut matched = true;
+            for (file, sums) in expected {
+                let mut actual = files.iter().filter(|f| &f.file == file).peekable();
+                if actual.peek().is_none() || !actual.all(|f| sums.contains(&f.sum)) {
+                    differ.push(format!("{name}#{file}"));
+                    matched = false;
+                }
+            }
+            if matched {
                 bytes += 1;
-            } else {
-                differ.push(name.clone());
             }
         }
         let missing: Vec<_> = self
@@ -423,6 +443,55 @@ mod tests {
         assert_eq!(at(Some(central)), (None, false));
         let other = "@@m//:v1/https/a.example/x/g/h/n/1/n-1.jar";
         assert_eq!(at(Some(other)), (Some("https://a.example/x".into()), false));
+    }
+
+    #[test]
+    fn checks_each_classifier_even_when_the_lock_splits_them_across_classpaths() {
+        let mut pins = Pins::default();
+        let artifact = |classifier, sum: &str| Artifact {
+            sha256: Some(sum.into()),
+            ..Artifact::new("g", "n", "1", classifier, "jar").unwrap()
+        };
+        pins.add(artifact(None, "AB"));
+        pins.add(artifact(Some("native"), "CD"));
+        pins.check().unwrap();
+
+        let entry = |file: &str, sum: &str| crate::lock::Entry {
+            file: file.into(),
+            sum: sum.into(),
+            from: String::new(),
+            at: None,
+        };
+        let mut lock = Lock::default();
+        lock.lists.insert("compile :a".into(), vec!["g:n:1".into()]);
+        lock.libraries
+            .insert("g:n:1".into(), vec![entry("n-1.jar", "ab")]);
+        let native = "g:n:1#n-1-native.jar";
+        assert_eq!(pins.compare(&lock)["differentChecksum"], json!([native]));
+        // A correct checksum for the plain JAR cannot also verify its classifier.
+        lock.libraries
+            .get_mut("g:n:1")
+            .unwrap()
+            .push(entry("n-1-native.jar", "ab"));
+        let got = pins.compare(&lock);
+        assert_eq!(got["differentChecksum"], json!([native]));
+        assert_eq!(got["sameChecksum"], 0);
+        lock.libraries.get_mut("g:n:1").unwrap().pop();
+        lock.lists.insert("runtime :b".into(), vec![native.into()]);
+        lock.libraries
+            .insert(native.into(), vec![entry("n-1-native.jar", "ef")]);
+        let got = pins.compare(&lock);
+        assert_eq!(got["differentVersion"], json!([]));
+        assert_eq!(got["differentChecksum"], json!([native]));
+        lock.libraries
+            .insert(native.into(), vec![entry("n-1-native.jar", "cd")]);
+        let got = pins.compare(&lock);
+        assert_eq!(got["differentChecksum"], json!([]));
+        assert_eq!(got["sameVersion"], 1);
+        assert_eq!(got["sameChecksum"], 1);
+
+        pins.add(artifact(Some("native"), "ef"));
+        assert!(pins.check().unwrap_err().contains("n-1-native.jar"));
     }
 
     #[test]
