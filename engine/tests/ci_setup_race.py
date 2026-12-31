@@ -2,7 +2,7 @@
 
     ci_setup_race.py begin SETUP PAIR CACHE | finish SETUP PAIR CACHE | report FOLDER
 """
-import json, os, sys, time, hashlib
+import shutil, json, os, sys, time, hashlib
 from pathlib import Path
 from statistics import median
 import clean_race as race
@@ -150,27 +150,17 @@ def pr_finish(tool, pair):
         race.run(race.HERE, dict(os.environ), [sys.executable, race.HERE.parent / "sdk_packages.py", "--finish"], "SDK packages")
         steps = json.loads(output).get("steps", ())
         hit = "restored from the action cache"
+        stats["kotlin_steps"] = [(s["step"], s["why"] == hit, s["start"], s["seconds"]) for s in steps if s["step"].endswith(" kotlin")]
         stats["restored"] = sum(s["why"] == hit for s in steps)
         stats["kotlin"] = sum(s["step"].endswith(" kotlin") and s["why"] != hit for s in steps)
         dex = [s for s in steps if s["step"].endswith(" dex") and not s["step"].startswith(":")]
         stats["library_dex"] = len(dex)
         if case != "lint" and (not dex or any(s["why"] != hit for s in dex)):
             raise race.Failed("missing converted libraries")
-    # Keep only the comparison on the runner. Never export a warning or an application file.
     if tool == "tandoor":
-        report = json.loads(output)
-        fingerprint = hashlib.sha256(json.dumps(report.get("warnings", []), sort_keys=True).encode())
-        root = race.APP / ".tandoor/debug"
-        for path in sorted(root.rglob("*")):
-            if path.is_file() and (path.suffix == ".class" or path.name in ("abi.jar", "stability-info.json")):
-                fingerprint.update(path.relative_to(root).as_posix().encode())
-                fingerprint.update(hashlib.sha256(path.read_bytes()).digest())
-        if case != "lint":
-            fingerprint.update(hashlib.sha256((race.APP / report["apk"]).read_bytes()).digest())
-        stamp = race.RACE / "engine-fingerprint"
-        if stamp.exists() and stamp.read_bytes() != fingerprint.digest():
-            raise race.Failed("engine output, report or diagnostics differed")
-        stamp.write_bytes(fingerprint.digest())
+        verify_engine(output, case)
+        if os.environ["ARM"] == "new" and int(pair) == 2:
+            shutil.copytree(race.STORE / "files", race.RACE / "downloads", copy_function=os.link)
     made = race.keep(tool, output)
     stats.update(setup=os.environ["ARM"], pair=int(pair), cache="pull request", seconds=round(total, 2), parts={k: round(v, 1) for k, v in marks}, **made)
     file = Path("metrics.json")
@@ -187,6 +177,93 @@ def pr_finish(tool, pair):
         print("Differences", rows["differences"])
         file.write_text(json.dumps(rows))
 
+def verify_engine(output, case):
+    report = json.loads(output)
+    digest = lambda data: hashlib.sha256(data).hexdigest()
+    hashes = {"warnings": digest(json.dumps(report.get("warnings", []), sort_keys=True).encode())}
+    root = race.APP / ".tandoor/debug"
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and (path.suffix == ".class" or path.name in ("abi.jar", "stability-info.json")):
+            hashes[path.relative_to(root).as_posix()] = digest(path.read_bytes())
+    if case != "lint":
+        hashes["apk"] = digest((race.APP / report["apk"]).read_bytes())
+    stamp = race.RACE / "engine-fingerprint"
+    if stamp.exists():
+        prior = json.loads(stamp.read_text())
+        changed = sorted(k for k in hashes.keys() | prior.keys() if prior.get(k) != hashes.get(k))
+        if changed:
+            from collections import Counter
+            print("Differences",Counter(k if k in ("warnings","apk") else Path(k).suffix for k in changed))
+            raise race.Failed("engine output, report or diagnostics differed")
+    stamp.write_text(json.dumps(hashes))
+    print("Verified",len(hashes),"items, warnings",len(report.get("warnings", [])))
+
+def clean_proof():
+    app, case, *_ = race.config()
+    rows = json.loads(Path("metrics.json").read_text())
+    assert len(rows["samples"]) == 6 and rows["same"]
+    race.install_sdk([*race.SDK[app], race.LINT_SDK])
+    for binary in ("tandoor", "new"):
+        print("Clean reference", binary)
+        race.stop_all()
+        race.fresh("tandoor")
+        race.wipe(race.STORE,race.HOME,race.NOTHING)
+        race.NOTHING.mkdir()
+        race.HOME.mkdir()
+        shutil.copytree(race.RACE / "downloads", race.STORE / "files")
+        if case != "lint":
+            target = race.HOME / ".android/debug.keystore"
+            target.parent.mkdir()
+            target.write_bytes((race.RACE / "debug.keystore").read_bytes())
+        file = race.APP / EDIT[app]
+        assert os.environ["CHANGE"] == "private"
+        file.write_text(file.read_text() + "\nprivate fun tandoorOutputsCheck(value: Int): Int = value * 31\n")
+        env = race.environment("tandoor")
+        del env["JAVA_TOOL_OPTIONS"]
+        assert env["TANDOOR_CACHE"] == "off"
+        output, _ = race.measured(race.APP, env, race.command("tandoor", True, engine=binary), "clean reference")
+        verify_engine(output,case)
+        made = race.keep("tandoor",output)
+        if any(r["result"] != made["result"] for r in rows["samples"] if r["setup"] != "gradle"):
+            raise race.Failed("clean payload or lint findings differed")
+    rows["clean"] = True
+    Path("metrics.json").write_text(json.dumps(rows))
+    print("Both clean results verified")
+
+def small():
+    app, case, *_ = race.config()
+    assert case == "debug"
+    rows = json.loads(Path("metrics.json").read_text())
+    assert rows["clean"] and rows["same"]
+    order = ["old", "new"] if int(os.environ["RUNNER_INDEX"]) == 0 else ["new", "old"]
+    rows["small"] = []
+    for i,arm in enumerate(order+order[::-1]):
+        race.stop_all()
+        race.fresh("tandoor")
+        race.wipe(race.STORE, race.HOME, race.NOTHING)
+        race.NOTHING.mkdir()
+        shutil.copytree(Path("/home/runner/seed-store") / arm, race.STORE)
+        target = race.HOME / ".android/debug.keystore"
+        target.parent.mkdir(parents=True)
+        target.write_bytes((race.RACE / "debug.keystore").read_bytes())
+        file = race.APP / EDIT[app]
+        file.write_text(file.read_text() + "\nprivate fun tandoorOutputsCheck(value: Int): Int = value * 31\n")
+        env = race.environment("tandoor")
+        env["TANDOOR_CACHE"] = "on"
+        del env["JAVA_TOOL_OPTIONS"]
+        race.settle()
+        command = race.command("tandoor", False, engine={"old":"tandoor","new":"new"}[arm])
+        output, stats = race.measured(race.APP,env,command,"constrained build")
+        report = json.loads(output)
+        settings = report["settings"]
+        print("Constrained",arm,stats,settings)
+        assert settings["cpus"] == 2 and settings["memoryMiB"] == 8192
+        dex = [s for s in report["steps"] if s["step"].endswith(" dex") and not s["step"].startswith(":")]
+        assert len(dex) == 212 and all(s["why"] == "restored from the action cache" for s in dex)
+        verify_engine(output, case)
+        rows["small"].append(dict(stats,setup=arm,pair=i//2+1))
+    Path("metrics.json").write_text(json.dumps(rows))
+
 def report(folder):
     print("|App|Case|Runner|Pair|Gradle s|Old s|New s|Old to new|Gradle to new|Gradle|Old|New|MiB|CPU s|Alike|Differences|\n|---|---|---|---|---:|---:|---:|---:|---:|---|---|---|---|---|---|---:|")
     for m in sorted((json.loads(p.read_text()) for p in Path(folder).rglob("metrics.json")), key=lambda m: (m["app"], m["case"], m["runner"])):
@@ -202,6 +279,6 @@ def report(folder):
 
 if __name__ == "__main__":
     try:
-        {"begin": begin, "finish": finish, "report": report, "pr-seed": pr_seed, "pr-begin": pr_begin, "pr-finish": pr_finish}[sys.argv[1]](*sys.argv[2:])
+        {"small": small, "clean-proof": clean_proof, "begin": begin, "finish": finish, "report": report, "pr-seed": pr_seed, "pr-begin": pr_begin, "pr-finish": pr_finish}[sys.argv[1]](*sys.argv[2:])
     except race.Failed as error:
         sys.exit(f"Failed: {error}")
