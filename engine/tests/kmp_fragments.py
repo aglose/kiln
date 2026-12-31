@@ -86,7 +86,14 @@ inline fun label(f: (String) -> String) = f("initial")
     subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
     os.environ["TANDOOR_CACHE"] = "on"
     builds = root / ".tandoor"
-    reference = root / "reference"
+    # Equal-length output paths let us compare the complete binary lookup
+    # index, including path lengths and sorted rows for generated sources.
+    reference = root / ".control"
+
+    def compare_names():
+        path = "debug/shared/names"
+        expected = (reference / path).read_bytes().replace(os.fsencode(reference), os.fsencode(builds))
+        assert expected and (builds / path).read_bytes() == expected, "lookup index differs"
 
     def build(*, clean, ok, initial=False):
         current = builds if not clean else reference
@@ -221,13 +228,53 @@ inline fun label(f: (String) -> String) = f("initial")
     banner.write_text(BANNER.replace("revision-000", "after-error"))
     compare("after error")
 
+    # A full compile, a different graph, then an exact restore. The latter
+    # has no IC files of its own and must not inherit the second graph.
+    ic = builds / "debug/shared/ic"
+    a = platform.read_text() + '\nfun fromCache() = runLabel()\n'
+    platform.write_text(a)
+    compare("cache A", whole=True)
+    assert (ic / "last-build.bin").is_file()
+    platform.write_text(a.replace("fromCache() = runLabel()", 'fromCache() = "B"'))
+    compare("cache B", whole=True)
+    assert (ic / "last-build.bin").is_file()
+    platform.write_text(a)
+    restored = compare("cached A", whole=True)
+    assert restored["why"] == "restored from the action cache" and not ic.exists(), restored
+    compare_names()
+    structural = BANNER.replace("Panel(item)", "val text = prefix.trim()\n    render(text)\n    Panel(item)")
+    banner.write_text(structural)
+    step = compare("statement after cached A", whole=True)
+    assert "full compilation for Kotlin Multiplatform" in step["why"], step
+    compare_names()
+    for marker in ("first", "second"):
+        banner.write_text(structural.replace("revision-000", marker))
+        step = compare("literal " + marker)
+        assert "KMP fragment metadata changes" in step["why"], step
+    banner.write_text(banner.read_text().replace("render(text)", "render(text.uppercase())"))
+    step = compare("statement after two literals")
+    assert "KMP fragment metadata changes" in step["why"], step
+
     # A function reference starts with a colon but is a real supertype
     # delegate. Prove the guard remains in force on an existing file set.
-    source("Wrapper", "class Wrapper : Function0<String> by /* delegate */ ::runLabel")
+    wrapper = source("Wrapper", "class Wrapper : Function0<String> by /* delegate */ ::runLabel")
     compare("callable delegate added", whole=True)
     banner.write_text(BANNER.replace("Panel(item)", 'render(prefix.trim())\n    Panel(item)'))
     step = compare("structural edit beside callable delegate", whole=True)
     assert "full compilation for Kotlin Multiplatform" in step["why"], step
+    assert not ic.exists()
+    banner.write_text(banner.read_text().replace("revision-000", "isolated"))
+    step = compare("isolated literal with delegate")
+    assert "KMP string edit" in step["why"] and not ic.exists(), step
+    # Leaving the isolated compiler must start a new graph even if the
+    # same module was previously eligible for fragment compilation.
+    wrapper.unlink()
+    banner.write_text(banner.read_text().replace("prefix.trim()", "prefix.lowercase()"))
+    compare("statement leaving isolated edits", whole=True)
+    assert (ic / "last-build.bin").is_file()
+    banner.write_text(banner.read_text().replace("prefix.lowercase()", "prefix.uppercase()"))
+    step = compare("statement on the fresh graph")
+    assert "KMP fragment metadata changes" in step["why"], step
 
 
 if __name__ == "__main__":
@@ -240,4 +287,4 @@ if __name__ == "__main__":
         finally:
             subprocess.run([TANDOOR, "stop"], cwd=project, check=True)
             subprocess.run([TANDOOR, "stop"], cwd=project, check=True,
-                           env=dict(os.environ, TANDOOR_OUT=str(project / "reference"), TANDOOR_CACHE="off"))
+                           env=dict(os.environ, TANDOOR_OUT=str(project / ".control"), TANDOOR_CACHE="off"))
