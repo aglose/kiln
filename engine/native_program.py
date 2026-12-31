@@ -94,7 +94,9 @@ def outputs(out, cache):
 def build(project, folder, args, program=None, pin=""):
     out, cache = folder / "out", folder / "store"
     cache.mkdir(parents=True)
-    (cache / "files").symlink_to(store() / "files")
+    downloads = store() / "files"
+    downloads.mkdir(parents=True, exist_ok=True)
+    (cache / "files").symlink_to(downloads)
     env = dict(os.environ, TANDOOR_NATIVE=str(program or "off"), TANDOOR_NATIVE_SHA256=pin,
                TANDOOR_CACHE="off", TANDOOR_STORE=str(cache), TANDOOR_OUT=str(out))
     cmd = [env["TANDOOR"], "build", *args, "--variant", "debug", "--once", "--locked", "--json"]
