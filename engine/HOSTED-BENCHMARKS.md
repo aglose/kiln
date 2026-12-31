@@ -63,6 +63,11 @@ runner. These results are for engine
 on GitHub's `ubuntu-24.04` runners with four processors and 16 GB. Every pair of a finished job is listed.
 Compare seconds only within a runner: the same build took up to 1.8 times as long on another one.
 
+New reports use a target of 25% of each paired Gradle time. They show the median target and the median
+of the paired gaps in seconds, plus the number of pairs at or below target on each runner. The workflow
+lists missing results separately. Check [workload differences](#what-is-not-equal) and the output checks
+before treating any timing as a like-for-like result. The historical tables below retain their original metrics.
+
 ### Downloads present, nothing else
 
 No outputs, no build cache and nothing derived from libraries: Gradle keeps its distribution, `modules-2`, JDKs and
