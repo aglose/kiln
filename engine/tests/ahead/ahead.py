@@ -293,6 +293,76 @@ def aot():
             timed(f"JDK {name}, cache", [java, *opts, *extra, *run], m)
 
 
+# ---- a warm JVM, saved and brought back
+
+ZULU = {"21": "https://cdn.azul.com/zulu/bin/zulu21.54.203-ca-crac-jdk21.0.13.1.1-linux_x64.tar.gz",
+        "25": "https://cdn.azul.com/zulu/bin/zulu25.38.203-ca-crac-jdk25.0.5.1.1-linux_x64.tar.gz"}
+IMAGES = Path("/home/runner/images")
+
+
+def restore(name, folder, java, message, request):
+    """Unpacks an image, brings the process back and lets it do one request. The time holds all of that but the download."""
+    (WORK / "next").write_text(str(request))
+    start, image = time.monotonic(), Path("/dev/shm/image")
+    shutil.rmtree(image, ignore_errors=True)
+    image.mkdir()
+    shutil.copy(folder / "engine", image)
+    subprocess.run(["zstd", "-q", "-d", "-T0", folder / "core.img.zst", "-o", image / "core.img"], check=True)
+    unpacked = time.monotonic() - start
+    ok = timed(name, [java, f"-XX:CRaCRestoreFrom={image}"], message, unpack=round(unpacked, 2))
+    shutil.rmtree(image)
+    return ok
+
+
+def crac():
+    """Warms R8 on KotlinConf, saves the process, and brings it back on this machine. The images go to other machines as artifacts."""
+    sys.path.insert(0, str(HERE.parents[2]))
+    from tandoorlib import warm
+    cp, options, request, m = tools()
+    plain = [o for o in options if not o.startswith("--add-exports")]
+    IMAGES.mkdir(exist_ok=True)
+    for version, url in ZULU.items():
+        home = download(url, f"zulu{version}")
+        java = home / "bin/java"
+        for f in home.rglob("criu*"):
+            print(f, oct(f.stat().st_mode), flush=True)
+        clean = {k: os.environ[k] for k in ("PATH", "HOME", "LANG") if k in os.environ}
+        for cpu in (("common", "native") if version == "21" else ("common",)):
+            image, to = WORK / "image", IMAGES / f"{version}-{cpu}"
+            shutil.rmtree(image, ignore_errors=True)
+            to.mkdir()
+            features = [f"-XX:CPUFeatures={warm._cpu(home, clean)}", "-XX:UseAVX=2"] if cpu == "common" else []
+            (WORK / "next").write_text(str(request))
+            start = time.monotonic()
+            r = subprocess.run(list(map(str, [java, *plain, *features, f"-Djdk.crac.resource-policies={HERE.parents[2] / 'warm/policies.yaml'}", f"-XX:CRaCCheckpointTo={image}",
+                               "-cp", cp, "tandoor.Direct", request, "8", WORK / "next"])), env=dict(clean, GLIBC_TUNABLES=warm.GLIBC), capture_output=True, text=True, cwd=WORK)
+            rounds = [int(x) / 1000 for x in re.findall(r"^ROUND (\d+)", r.stdout, re.M)]
+            img = image / "core.img"
+            why = "no image" if not img.exists() else warm._portable(img) if cpu == "common" else None
+            say(what="saved", setting=f"Zulu {version} {cpu}", seconds=round(time.monotonic() - start, 1), rounds=rounds, code=r.returncode, features=features, why=why,
+                mb=round(img.stat().st_size / 1e6) if img.exists() else None, text=(r.stdout + r.stderr)[-900:] if why else "")
+            if not img.exists():
+                continue
+            if why:
+                print("not portable:", why, flush=True)
+            shutil.copy(image / "engine", to) if (image / "engine").exists() else None
+            print([(f.name, f.stat().st_size) for f in image.iterdir()], flush=True)
+            subprocess.run(["zstd", "-q", "-10", "-T0", img, "-o", to / "core.img.zst"], check=True)
+            say(what="packed", setting=f"Zulu {version} {cpu}", mb=round((to / "core.img.zst").stat().st_size / 1e6, 1))
+    back()
+
+
+def back():
+    """Brings back the images that this machine has, next to an ordinary run."""
+    cp, options, request, m = tools()
+    plain = [o for o in options if not o.startswith("--add-exports")]
+    homes = {v: download(url, f"zulu{v}") for v, url in ZULU.items()}
+    for again in range(2):
+        timed("JDK 21, direct", [JAVA21 / "bin/java", *plain, "-cp", cp, "tandoor.Direct", request, "1"], m)
+        for folder in sorted(IMAGES.iterdir()):
+            restore(f"warm {folder.name}", folder, homes[folder.name.split("-")[0]] / "bin/java", m, request)
+
+
 # ---- native image
 
 def native():

@@ -45,5 +45,27 @@ jobs:
       - run: tar --zstd -xf recorded.tar.zst -C /home/runner && rm recorded.tar.zst
       - run: python3 -Bu harness/engine/tests/ahead/ahead.py ${{ matrix.part }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.part == 'crac'
+        with: { name: images, path: /home/runner/images, compression-level: 0, retention-days: 14 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with: { name: "ahead-${{ matrix.part }}", path: ahead.json, retention-days: 30 }
+  back:
+    needs: [capture, measure]
+    if: contains(needs.capture.outputs.parts, 'crac')
+    strategy: { fail-fast: false, matrix: { machine: [1, 2] } }
+    name: back ${{ matrix.machine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: recorded, run-id: "${{ needs.capture.outputs.from || github.run_id }}", github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: images, path: /home/runner/images }
+      - run: python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.2' 'build-tools;36.0.0'
+      - run: tar --zstd -xf recorded.tar.zst -C /home/runner && rm recorded.tar.zst
+      - run: python3 -Bu harness/engine/tests/ahead/ahead.py back
