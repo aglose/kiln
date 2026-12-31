@@ -388,7 +388,10 @@ impl Engine {
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         if shrink { self.finish_compiler_plan(); }
-        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), shrink, self.shared_kotlin()) {
+        let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        let server = stays && cfg!(target_os = "linux") && self.threads >= 4
+            && settings::Machine::here().threads() >= 4 && machine_memory() >= 15 * 1024;
+        if let Some(flag) = worker_jit(stays, shrink, self.shared_kotlin() || server) {
             o.push(flag.into());
         }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
@@ -703,17 +706,17 @@ fn only_large_builds_with_both_kinds_of_module_share_kotlin() {
 /// R8 and long Kotlin compiles benefit from different hot inlining
 /// limits. Shorter tasks finish sooner without waiting for C2.
 fn worker_jit(stays: bool, shrink: bool, long: bool) -> Option<&'static str> {
-    if stays { return None; }
+    if stays { return (long && !shrink).then_some("-XX:TieredStopAtLevel=1"); }
     if shrink { return Some("-XX:FreqInlineSize=100"); }
     Some(if long { "-XX:FreqInlineSize=40" } else { "-XX:TieredStopAtLevel=1" })
 }
 
 #[test]
-fn one_shot_workers_choose_jit_by_job() {
+fn workers_choose_jit_by_job() {
     for long in [true, false] {
         assert_eq!(worker_jit(false, true, long), Some("-XX:FreqInlineSize=100"));
         assert_eq!(worker_jit(true, true, long), None);
-        assert_eq!(worker_jit(true, false, long), None);
+        assert_eq!(worker_jit(true, false, long), long.then_some("-XX:TieredStopAtLevel=1"));
     }
     assert_eq!(worker_jit(false, false, true), Some("-XX:FreqInlineSize=40"));
     assert_eq!(worker_jit(false, false, false), Some("-XX:TieredStopAtLevel=1"));
