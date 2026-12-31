@@ -559,6 +559,7 @@ For non-debuggable APKs with a baseline profile, Tandoor writes dex metadata bes
 
 - **Without `minify`** each class and each library is converted as in a debug build and all are merged into few dex files.
 - **What R8 did** is in `.tandoor/<variant>/app/`: `mapping.txt` with the old names, and in `r8/` the rules in effect, what was removed and what was kept.
+- **R8's JVM** uses a 100-byte hot inlining limit for a single build. On Linux with at least four CPUs, 15 GiB of memory, four configured threads and a 5,200 MiB step budget (6 GiB heap), it also raises HotSpot's four tier 4 thresholds to [16 times the JDK 21 defaults](HOSTED-BENCHMARKS.md#delaying-tier-4-in-the-one-shot-r8-jvm). This gives C2 fewer methods to compile before the JVM exits. The resident server keeps its usual settings. Explicit JVM options still come last.
 - **R8 always looks at the whole app**, so any change in the code runs it again. A build without a change does not.
 
 ### App bundles
