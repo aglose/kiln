@@ -42,7 +42,7 @@ Kapt and packaging run every time they are needed. Converted external libraries 
 
 KSP exact hits alone provide no evidence that a processor ignores method bodies. The Hilt 2.59 declaration cache requires the reviewed provider set, matching Hilt and Dagger compiler checksums and the complete classpath key. A changed dependency still invalidates the entry.
 
-Only complete, successful steps are kept. If an input changes while a step runs, its result is not kept. If two executions with the same key give different files, Tandoor removes the entry and says so. Compiler warnings are stored with a result and shown again when it is restored.
+Only complete, successful steps are kept. If an input changes while a step runs, its result is not kept. If two executions with the same key give different files, Tandoor removes the entry and says so. Compiler warnings are stored with a result and shown again when it is restored. For shared D8 and L8 conversions, the store and the action cache keep a warning record beside the dex output, including an empty record when there were no warnings. Older store entries lack this record, so these conversions run again once. Moving the store or checkout updates the paths shown in the warnings.
 
 Kotlin takes a snapshot of each compiled class tree to track what downstream
 code can see. Both compiler actions include the Kotlin toolchain in their
