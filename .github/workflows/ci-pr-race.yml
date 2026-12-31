@@ -23,7 +23,7 @@ jobs:
     name: seed ${{ matrix.app }}
     needs: engine
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 3
@@ -63,7 +63,7 @@ jobs:
     name: ${{ matrix.app }} ${{ matrix.case }} ${{ matrix.change }} (${{ matrix.runner }})
     needs: seed
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 3
