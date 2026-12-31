@@ -9,7 +9,7 @@ import hashlib
 import local_race as race
 
 
-def session(arm, revision):
+def session(arm, revision, evidence):
     app = arm.edits.app
     edits = arm.edits
     output = Path(arm.env["TANDOOR_OUT"]) / arm.project.variant if arm.tool != "gradle" else None
@@ -47,67 +47,52 @@ def session(arm, revision):
             print("test profile", row)
         return row
 
+    def checked(label, method):
+        row = test(method)
+        evidence[label] = products()
+        return row
+
     try:
-        arm.build("restart", revision)
-        # HomeSafe's assertion checks the current lower module string.
-        level = "low" if app == "homesafe" else "app"
-        edits.change(level+"-body", revision)
-        arm.build("warm", revision, marker=f"local_{level}_{revision}_body")
-        arm.build("unchanged", revision, same="warm")
+        rows = {}
+        edits.change("low-body", revision-1)
+        edits.change("manifest", revision-1)
+        edits.change("test", revision-1)
+        if revision > 1:
+            edits.test.write_text(edits.test.read_text().replace(f"revision{revision-1}()", f"revision{revision+9}()"))
+        rows["restart"] = arm.build("restart", revision)
+        edits.change("low-body", revision)
+        rows["warm"] = arm.build("warm", revision, marker=f"local_low_{revision}_body")
+        rows["unchanged"] = arm.build("unchanged", revision, same="warm")
         edits.change("manifest", revision)
-        manifest = arm.build("manifest", revision)
+        rows["manifest"] = arm.build("manifest", revision)
         edits.change("test", revision)
-        first = test(revision)
-        unchanged = test(revision)
+        rows["test"] = checked("test",revision)
+        rows["repeat"] = checked("repeat",revision)
         other = revision + 10
-        text = edits.test.read_text()
-        assert text.count(f"revision{revision}()") == 1
-        edits.test.write_text(text.replace(f"revision{revision}()", f"revision{other}()"))
-        second = test(other)
-        rows = {"manifest": manifest, "test": first, "repeat": unchanged, "second-edit": second}
-        if not folder: return rows
-        reference = products()
-        force = output/"profile-force"
-        off = output/"profile-no-ic"
-        force.touch()
-        def compare(label):
-            now = products()
-            rows[label+"-same"] = {k: reference[k] == now[k] for k in reference}
-            print(label, rows[label+"-same"])
-        try:
-            modes = ["whole"]
-            if second.get("compiler",{}).get("kmp") == "true" and second["compiler"]["ic"] == "true":
-                modes = ["whole","no-ic"] if revision%2 else ["no-ic","whole"]
-            for mode in modes:
-                if mode == "no-ic": off.touch()
-                else: off.unlink(missing_ok=True)
-                shutil.rmtree(folder)
-                rows[mode] = test(other)
-                compare(mode)
-            if off.exists():
-                off.unlink()
-                shutil.rmtree(folder)
-                test(other)
-                compare("reset")
-            if revision == 3:
-                good = edits.test.read_text()
-                for label, broken in [("assertion",good.replace("check(", "check(!(").replace(")\n    }", "))\n    }")),
-                                      ("compile",good.replace("check(", "noSuchMethodForProbe("))]:
-                    edits.test.write_text(broken)
-                    result = subprocess.run(race.command(arm.project,arm.tool,arm.setting,True,True), cwd=arm.root,env=arm.env,capture_output=True,timeout=600)
-                    d=json.loads(result.stdout)
-                    print(label, result.returncode, d["failed"], len(d["broken"]))
-                    assert result.returncode and not d["ok"]
-                    if label=="assertion":
-                        assert d["failed"]==1 and d["failures"][0]["name"]==f"revision{other}"
-                    else:
-                        assert d["broken"]
-                    edits.test.write_text(good)
-                    rows[label+"-recovery"]=test(other)
-                    compare(label+"-recovery")
-        finally:
-            off.unlink(missing_ok=True)
-            force.unlink(missing_ok=True)
+        edits.test.write_text(edits.test.read_text().replace(f"revision{revision}()", f"revision{other}()"))
+        rows["second-edit"] = checked("second-edit", other)
+        if arm.tool == "candidate":
+            rows["flags"] = json.loads((output / "profile-flags").read_text())
+            print("flags", rows["flags"])
+        for step in ("test", "second-edit"):
+            assert rows[step]["compiler"]["ic"] == ("true" if arm.tool == "main" else "false")
+            assert rows[step]["compiler"]["changes"] == "unknown"
+        if revision == 3:
+            good = edits.test.read_text()
+            for label, broken in [("assertion",good.replace("check(", "check(!(").replace(")\n    }", "))\n    }")),
+                                  ("compile",good.replace("check(", "noSuchMethodForProbe("))]:
+                edits.test.write_text(broken)
+                result = subprocess.run(race.command(arm.project,arm.tool,arm.setting,True,True), cwd=arm.root,env=arm.env,capture_output=True,timeout=600)
+                d=json.loads(result.stdout)
+                print(label, result.returncode, d["failed"], len(d["broken"]))
+                assert result.returncode and not d["ok"]
+                if label=="assertion":
+                    assert d["failed"]==1 and d["failures"][0]["name"]==f"revision{other}"
+                else:
+                    assert d["broken"]
+                evidence[label] = {k:d[k] for k in ("passed","failed","skipped","failures","broken","warnings")}
+                edits.test.write_text(good)
+                rows[label+"-recovery"]=checked(label+"-recovery",other)
         return rows
     finally:
         arm.stop()
@@ -117,16 +102,33 @@ def profile():
     app = os.environ["APP"]
     temp = Path(os.environ["RUNNER_TEMP"])
     arms = race.prepare_projects(app, temp)
-    if app == "duckduckgo": arms["gradle"].stop()
-    arms["main"].warm()
-    tuning = {}
-    samples = []
+    assert app == "homesafe"
+    arms["candidate"].edits = arms["main"].edits
+    arms["candidate"].root = arms["main"].root
+    (temp/"bin/candidate").mkdir()
+    (temp/"bin/candidate/tandoor").symlink_to(temp/"bin/main/tandoor")
+    warmup = {}
+    for key in ("main","candidate"):
+        arm=arms[key]
+        try:
+            warmup[key]=[arm.build("prime",0,offline=False)]
+            if key=="candidate":
+                (Path(arm.env["TANDOOR_OUT"]) / arm.project.variant / "profile-no-ic").touch()
+            warmup[key].extend([arm.build("test",0,offline=False),arm.build("prime",0),arm.build("test",0)])
+        finally:
+            arm.stop()
+    samples=[]
     for i in range(1,4):
-        order = ("main",)
-        samples.append({k: session(arms[k], i) for k in order})
-        result = dict(app=app, revision=os.environ["MAIN_SHA"], tuning=tuning, setting="compiler-only", samples=samples)
+        order = ("main","candidate") if i%2 else ("candidate","main")
+        proof = {key:{} for key in order}
+        pair = {k: session(arms[k], i, proof[k]) for k in order}
+        pair["same"] = {case:{name:value == proof["candidate"][case][name] for name,value in row.items()} for case,row in proof["main"].items()}
+        print("comparison",pair["same"])
+        samples.append(pair)
+        result = dict(app=app, revision=os.environ["MAIN_SHA"], warmup=warmup, setting="compiler-only", samples=samples)
         Path("metrics.json").write_text(json.dumps(result, indent=2))
     arms["main"].build("clean", i, clean=True, same="manifest")
+    assert arms["main"].hashes["clean"] == arms["candidate"].hashes["manifest"]
 
 
 try:

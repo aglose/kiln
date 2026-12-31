@@ -1019,7 +1019,13 @@ impl Engine {
             true
         };
         let trial = m.tests.is_some() && self.dir.join("profile-no-ic").exists();
-        let force = m.tests.is_some() && self.dir.join("profile-force").exists();
+        if trial {
+            let flags = [m.kotlin.kmp.is_some(), self.p.kotlin_version == "2.5.0", !self.kotlin_preload(m, "kotlin").is_empty(), !metro, !reports,
+                !self.has_ksp(m), !self.has_kapt(m), !self.has_apt(m), m.steps.is_empty(), m.sources.is_empty(),
+                m.features.compose.is_some(), m.features.kotlin_serialization, m.features.parcelize, src.iter().all(|f| f.extension().is_some_and(|e|e=="kt")),
+                src.iter().all(|f| f.starts_with(self.p.root.join(&m.dir).join("src/commonTest/kotlin"))), q.list("arg").any(|s| s.starts_with("-Xfriend-paths="))];
+            fs::write(self.dir.join("profile-flags"),format!("{flags:?}")).unwrap();
+        }
         let incremental = incremental && !trial;
         let fill_snapshots = |r: &mut Rec| -> Res {
             if !incremental || !r.compiled.is_empty() { return Ok(()); }
@@ -1127,7 +1133,7 @@ impl Engine {
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
         // `kotlin_action` only reads `plugin`, `arg`, and `plugin-option` from `q`.
-        let (action, config) = if old.is_none() && !force { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, String::new()) };
+        let (action, config) = if old.is_none() { self.kotlin_action(m, &q, &c, &src, &r, emit)? } else { (None, String::new()) };
         let seed_key = (can_seed && incremental && action.is_some()).then(|| {
             hash([s(&self.p.root), s(&self.dir), m.path.clone(), r.key.clone(), config])
         });
