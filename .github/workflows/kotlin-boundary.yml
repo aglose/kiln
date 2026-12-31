@@ -2,6 +2,7 @@ name: Kotlin checkpoint boundaries
 on:
   push:
     branches: [bench/kotlin-checkpoint-boundary-90986291]
+    paths: [engine/tests/jit/boundary.py, "engine/tests/jit/*.java"]
 permissions: { contents: read }
 jobs:
   probe:
