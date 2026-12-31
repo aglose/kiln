@@ -1,5 +1,5 @@
 //! From sources to class files: generated sources, KSP, Kotlin, Java, and Hilt's component.
-use crate::{databinding, engine::{android, hash, s, Engine, Rec, Res, Ver}, files::{below, err, list, put, remove}, ksp, reach, worker::Msg};
+use crate::{databinding, engine::{android, hash, s, Engine, KotlinPlan, Rec, Res, Ver}, files::{below, err, list, put, remove}, ksp, reach, worker::Msg};
 use tandoor_android::{generated, symbols::Table, viewbinding};
 use tandoor_xdl::project::{upper, Metro, Constant, ConstantValue, GitField, Module, ModuleKind, Project, Variant};
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}, time::Instant};
@@ -162,6 +162,19 @@ impl Engine {
             return &[];
         }
         self.kotlin_pool_plugins()
+    }
+
+    /// Only exact, tested class paths may share a compiler. Additional
+    /// plugins can bundle their own copies of classes in the parent loader.
+    /// A matching name or version alone does not establish compatibility.
+    pub(crate) fn can_share_debug(&self, m: &Module) -> bool {
+        if self.kotlin_pool_plugins().is_empty() || !m.kotlin.arguments.iter().all(|a| harmless(a)) {
+            return false;
+        }
+        let mut plugins = active_plugins(m);
+        let Some(plugin) = plugins.next() else { return true };
+        plugins.next().is_none() && plugin.jar.is_some() && plugin.dep.is_none()
+            && verified_child(&self.p.kotlin_version, &plugin.id, self.lock.list(&crate::lock::local_plugin(m, &plugin.id)))
     }
 
     /// Only Kotlin, Java and the snapshots they use see the opt-in subset.
@@ -1234,9 +1247,21 @@ impl Engine {
             // in the parent. Leave Metro in Kotlin's per-operation loader
             // so its dependencies stay out of the shared compiler. Keep the
             // original plugin arguments and order, including in the key above.
-            if self.shared_kotlin() && m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
-                && !self.kotlin_preload(m, "kotlin").is_empty() {
-                separate_plugins(&mut q);
+            match self.kotlin_plan() {
+                KotlinPlan::Long if m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
+                    && !self.kotlin_preload(m, "kotlin").is_empty() => separate_plugins(&mut q),
+                KotlinPlan::DebugC1 | KotlinPlan::DebugTiered if self.can_share_debug(m) => {
+                    // Custom plugins normally get just the base compiler.
+                    // Adjust the loader only here, after all action keys and
+                    // plugin checksum checks, never for kapt or edit sessions.
+                    if active_plugins(m).next().is_some() {
+                        let pool = self.kotlin_compiler(self.kotlin_pool_plugins())?;
+                        q.0.retain(|(key, _)| key != "compiler");
+                        q = q.all("compiler", pool.list("compiler"));
+                    }
+                    separate_plugins(&mut q);
+                }
+                _ => {}
             }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
@@ -1499,6 +1524,24 @@ impl Engine {
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
     pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac", "kapt/classes"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).chain(self.step_dirs(m, "classes")).filter(|d| d.is_dir()).collect() }
+}
+
+fn verified_child(kotlin: &str, id: &str, sums: &[String]) -> bool {
+    // Compose Stability Analyzer 0.15.0 includes its own Kotlin libraries.
+    // Keep it in the per-compilation loader, never on the shared class path.
+    kotlin == "2.5.0" && id == "com.skydoves.compose.stability.compiler"
+        && sums == ["c522f110bb8e9d87a19cfa38a4acc7a3920f40bfad6158abf20ee46f9f7aa460"]
+}
+
+#[test]
+fn changed_or_additional_plugin_bytes_stay_isolated() {
+    let id = "com.skydoves.compose.stability.compiler";
+    let jar = "c522f110bb8e9d87a19cfa38a4acc7a3920f40bfad6158abf20ee46f9f7aa460".to_owned();
+    assert!(verified_child("2.5.0", id, std::slice::from_ref(&jar)));
+    assert!(!verified_child("2.4.21", id, std::slice::from_ref(&jar)));
+    assert!(!verified_child("2.5.0", "other", std::slice::from_ref(&jar)));
+    assert!(!verified_child("2.5.0", id, &["changed".into()]));
+    assert!(!verified_child("2.5.0", id, &[jar, "extra".into()]));
 }
 
 fn separate_plugins(q: &mut Msg) {
