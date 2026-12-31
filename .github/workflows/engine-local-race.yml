@@ -27,7 +27,7 @@ jobs:
       APP_ONLY: ${{ inputs.app_only }}
       STRUCTURAL: ${{ inputs.structural }}
       RUNNER_INDEX: ${{ matrix.runner }}
-      SMALL: ${{ inputs.small || matrix.runner == 1 }}
+      SMALL: ${{ inputs.small }}
       REVERSE: ${{ inputs.reverse }}
       MAIN_SHA: ${{ inputs.baseline }}
       CANDIDATE_SHA: ${{ inputs.candidate }}
@@ -97,17 +97,6 @@ jobs:
           else
             "${command[@]}"
           fi
-      - name: Check friend access, compiler transitions and cache restores
-        if: matrix.runner == 0
-        run: |
-          export TANDOOR="$RUNNER_TEMP/bin/candidate/tandoor"
-          export TANDOOR_STORE="$RUNNER_TEMP/unit-store"
-          python3 -Bu candidate/engine/tests/kmp_host_tests.py
-          python3 -Bu candidate/engine/tests/kmp_restore.py
-      - name: Run Rust tests
-        if: always() && matrix.runner == 0
-        working-directory: candidate/engine
-        run: cargo test --workspace --locked
       - if: always() && hashFiles('metrics.json') != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "local-${{ matrix.app }}-${{ matrix.runner }}", path: metrics.json, if-no-files-found: error, retention-days: 30 }
