@@ -505,7 +505,7 @@ For non-debuggable APKs with a baseline profile, Tandoor writes dex metadata bes
 |---|---|
 | Keep rules of the app, its modules, its libraries, Hilt and the resources | Rust, with the same rules about versions of R8 and about options a library must not set as in Gradle |
 | Baseline profile: patterns written out before R8 renames classes, then in Android's own format | Google's profgen, in the JVM |
-| Shrink, optimize, rename, and leave out unused resources | R8, in the JVM. It gets the classes themselves; no class is converted to dex before |
+| Shrink, optimize, rename, and leave out unused resources | R8, in the JVM or as [a program compiled ahead of time](BINARIES.md#d8-and-r8-without-warming-up). It gets the classes themselves; no class is converted to dex before |
 | Desugared Java library, only what the app uses | L8 |
 | Short names for resource files | aapt2 |
 | Package | Rust, with libdeflate at its highest level |
