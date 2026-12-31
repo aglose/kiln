@@ -1,12 +1,68 @@
 name: Three-app CI comparison
 on:
   workflow_dispatch:
+    inputs:
+      clean_duckduckgo:
+        description: Run only the cold DuckDuckGo comparison (downloads present, no project outputs)
+        type: boolean
+        default: false
 permissions: { contents: read }
 concurrency:
-  group: ci-apps-${{ github.ref }}
+  group: ci-apps-${{ github.ref }}-${{ inputs.clean_duckduckgo }}
   cancel-in-progress: true
 jobs:
+  clean-duckduckgo:
+    if: inputs.clean_duckduckgo
+    name: DuckDuckGo clean playDebug pairs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      DDG_REVISION: ab60c8c98e1cb9a130389416463ecaf555cec655
+      GRADLE_OPTS: -Dorg.gradle.workers.max=4
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: duckduckgo/Android
+          ref: ${{ env.DDG_REVISION }}
+          path: upstream
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: '21.0.13+2' }
+      - name: Check the driver and provision the runner
+        run: |
+          python3 -B -m unittest discover -s engine/tests -p test_duckduckgo_clean.py
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+          echo "GRADLE_USER_HOME=$RUNNER_TEMP/ddg-gradle" >> "$GITHUB_ENV"
+          echo "TANDOOR_STORE=$RUNNER_TEMP/ddg-store" >> "$GITHUB_ENV"
+          python3 engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' \
+            'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358'
+          df -h .
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ${{ runner.temp }}/ddg-gradle/wrapper/dists
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/files-*
+            ${{ runner.temp }}/ddg-gradle/caches/modules-2/metadata-*
+          key: ddg-gradle-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}
+      - uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: central
+        with:
+          path: ${{ runner.temp }}/ddg-central
+          key: ddg-central-v1-${{ runner.os }}-${{ runner.arch }}-jdk21-${{ env.DDG_REVISION }}-${{ hashFiles('engine/Cargo.lock', 'engine/crates/resolve/src/**', 'engine/crates/tandoor/src/solve.rs', 'engine/crates/tandoor/src/lock.rs', 'engine/crates/xdl/src/**', 'engine/import/**', 'engine/tests/duckduckgo_metadata.py') }}
+      - if: steps.central.outputs.cache-hit == 'true'
+        run: python3 -B engine/tests/duckduckgo_metadata.py restore
+      - name: Select Gradle settings and compare two clean pairs
+        run: python3 -Bu engine/tests/duckduckgo_clean.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with: { name: ddg-clean, path: ddg-clean.json, retention-days: 30 }
+
   compare:
+    if: ${{ !inputs.clean_duckduckgo }}
     name: Paired signed APK jobs for ${{ matrix.app }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
