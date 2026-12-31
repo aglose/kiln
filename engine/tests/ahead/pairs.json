@@ -1,23 +1,16 @@
 [
  {
-  "app": "homesafe",
-  "case": "debug",
-  "runner": 2,
-  "settings": "gradle,off,program",
-  "from": 52965848610
- },
- {
   "app": "kotlinconf",
-  "case": "debug",
+  "case": "optimized",
   "runner": 1,
-  "settings": "gradle,off,program",
-  "from": 52965848610
+  "settings": "off,later",
+  "small": "1"
  },
  {
-  "app": "kotlinconf",
-  "case": "debug",
-  "runner": 2,
-  "settings": "gradle,off,program",
-  "from": 52965848610
+  "app": "homesafe",
+  "case": "optimized",
+  "runner": 1,
+  "settings": "off,later",
+  "small": "1"
  }
 ]

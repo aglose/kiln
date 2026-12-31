@@ -8,7 +8,9 @@ import clean_race as race
 PROGRAM = os.environ["PROGRAM"]
 usual = race.environment
 setting = {"native": "off"}
-race.environment = lambda tool: dict(usual(tool), **({"TANDOOR_NATIVE": setting["native"]} if tool == "tandoor" else {}))
+# As a machine with 2 processors and 8 GB: every process of the build may use two of them, and Tandoor gets the heap that it would choose there.
+SMALL = ["taskset", "-c", "0,1"] if os.environ.get("SMALL") else []
+race.environment = lambda tool: dict(usual(tool), **({"TANDOOR_NATIVE": setting["native"], **({"TANDOOR_HEAP": "3g"} if SMALL else {})} if tool == "tandoor" else {}))
 
 
 def reports():
@@ -49,7 +51,7 @@ def build(name, offline=True):
     race.fresh(tool)
     race.forget_derived()
     race.settle()
-    output, stats = race.measured(race.APP, race.environment(tool), race.command(tool, offline, engine="later" if name == "later" else "tandoor"), name)
+    output, stats = race.measured(race.APP, race.environment(tool), [*SMALL, *race.command(tool, offline, engine="later" if name == "later" else "tandoor")], name)
     race.stop_all()
     return output, stats
 
