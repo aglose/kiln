@@ -222,6 +222,11 @@ def main():
             assert report.get("ok") is True, "lint failed"
             return report
         lint()
+        # Lint can turn to the network online, giving otherwise identical reports the "once" marker.
+        for folder in root.glob(".tandoor/*/*/lint"):
+            shutil.rmtree(folder)
+        reference = lint("--offline")
+        assert reference["reused"] == 0
         jobs = sorted(root.glob(".tandoor/*/*/lint/arguments"), key=size, reverse=True)
         print(len(jobs), "reports")
         expected = reports(jobs)
