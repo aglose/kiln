@@ -620,7 +620,7 @@ impl Engine {
                 self.keep(&step, decl_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts);
             }
         }
-        self.finish_ksp(&at, dirs, &mut r, known, local)?;
+        self.finish_ksp(&at, dirs, &mut r, valid, known, local)?;
         self.done(&step, r);
         if restored { self.worked(&step, t, "restored previous KSP outputs"); }
         else if cached { self.worked(&step, t, crate::cache::RESTORED); }
@@ -940,7 +940,7 @@ impl Engine {
             if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
             // A local delegated interface can yield a different method order
             // when Kotlin sees a class file instead of its source.
-            if text.contains("by") && !crate::shape::delegated_types(&text)?.is_empty() { return None; }
+            if text.contains("by") && !crate::shape::delegates(&text)?.is_empty() { return None; }
             // A JVM package override can put obsolete package parts in a
             // different metadata bucket from the one Kotlin invalidates.
             if text.contains("JvmPackageName") { return None; }
@@ -1044,6 +1044,7 @@ impl Engine {
                     // A later edit still has to match those exact snapshots.
                     r.compiled = o.compiled.clone();
                     r.gives = o.gives.clone();
+                    r.frames = o.frames.clone();
                     self.done(&step, r); return Ok(());
                 }
                 reason = Some(evidence);
@@ -1108,8 +1109,9 @@ impl Engine {
         // Kotlin can emit delegated methods in a different order when the
         // interface comes from a previous class file instead of source. In
         // DuckDuckGo this changes 16 KSP wrappers after an unrelated edit.
-        // Keep no-op and lookup skips above. Once a compile is necessary,
-        // compile the whole module if generated delegation could target local source.
+        // Keep no-op and lookup skips above. Once a compile is necessary, it
+        // includes the wrappers and the sources of their interfaces. The whole
+        // module is compiled if it is not certain which ones these are.
         // Restoring a verified whole result never mixes source and binary
         // declarations. Keep it eligible even if partial compilation is unsafe.
         // A failed whole-target KMP compile forgets the step but leaves the
@@ -1174,20 +1176,37 @@ impl Engine {
         let metro_inputs = if metro_ic && incremental {
             crate::metro::inputs(&self.p.root.join(&m.dir).join("src"), &r, old.as_ref())
         } else { None };
-        let metro_edit = old.as_ref().zip(metro_inputs.as_ref())
+        if metro_inputs.is_some() {
+            r.frames = crate::metro::frames(&self.p.root.join(&m.dir).join("src"), &r, old.as_ref());
+        }
+        let mut metro_edit = old.as_ref().zip(metro_inputs.as_ref())
             .and_then(|(o, inputs)| crate::metro::eligible(o, &r, inputs));
-        // Local delegates still require a whole compile. Keep an exact result
-        // for undo in the same bounded history as the application.
+        // Changes that Metro does not let through still require a whole
+        // compile, which wrappers make long. Keep an exact result for undo in the same
+        // bounded history as the application.
         let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
-        let delegation = (old.is_some() || delegated_library)
-            && ksp::may_delegate(&at.join("ksp"), old.as_ref().unwrap_or(&r), &r, &c.jars)?;
+        // fragment_inputs already checked every source for interface
+        // delegation. Standard KMP has no KSP wrappers to add.
+        let together = if !fragments && (old.is_some() || delegated_library || can_seed) {
+            self.delegation_index.delegated_sources(&at.join("ksp"), &r, &modified)?
+        } else { Ok(ksp::Delegation::default()) };
+        let delegation = together.as_ref().map_or(true, |files| !files.is_empty());
+        if let (None, Some(o), Ok(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
+            metro_edit = self.outside_metro(&at, o, &r, files)?;
+        }
+        let reuse_contributions = metro_inputs.is_some() && self.p.kotlin_version == "2.4.21"
+            && m.features.metro.as_ref().is_some_and(|x| x.version == "1.6.0");
+        let local = old.as_ref().filter(|_| reuse_contributions && metro_edit.is_some())
+            .and_then(|o| crate::metro::Local::read(&at, o, &modified));
         let old = match old {
-            Some(o) if delegation => {
+            Some(o) if together.is_err() => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
-                reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
+                let file = together.as_ref().unwrap_err();
+                reason = Some(format!("{why}, full compilation for generated Kotlin delegation in {file}"));
                 None
             }
-            Some(o) if metro_edit.is_some()
+            Some(o) if metro_edit.is_some() && (!reuse_contributions || local.is_some())
+                && o.gives.len() == o.files.len() + 1
                 && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
             Some(o) if metro => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
@@ -1196,7 +1215,27 @@ impl Engine {
             }
             other => other,
         };
-        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; }
+        // Kotlin takes whatever a plugin generated for a file it is told to
+        // compile for changed. With Metro that includes the graph. There it
+        // compiles contributed wrappers in any case, so name the interfaces only.
+        let own = metro_edit.is_some() && old.is_some();
+        let mut extra = 0;
+        let mut include = |modified: &mut Vec<String>| {
+            let witnesses = metro_edit.iter().filter_map(|e| e.outside.as_ref()).flat_map(|o| &o.witnesses);
+            // An interface may simultaneously be a lookup witness. Name it
+            // once and distinguish these extra roots from actual edits.
+            let before = modified.len();
+            for f in together.iter().flat_map(|files| files.sources(own)).chain(witnesses) {
+                if !modified.contains(f) { modified.push(f.clone()); }
+            }
+            // A verified literal publishes a class without touching live
+            // compiler state. Refresh its source on the next normal IC run.
+            if let Some(f) = local.as_ref().and_then(|l| l.deferred.as_ref()) {
+                if !modified.contains(f) { modified.push(f.clone()); }
+            }
+            extra = modified.len() - before;
+        };
+        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; } else { include(&mut modified); }
         self.begin(&step)?;
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
@@ -1238,10 +1277,15 @@ impl Engine {
                         let seed_rem: Vec<String> = seed.files.keys().filter(|f| !r.files.contains_key(*f)).cloned().collect();
                         let total_changed = seed_mod.len() + seed_rem.len();
                         if total_changed > 0 && total_changed * 4 <= r.files.len()
-                            && !ksp::may_delegate(&at.join("ksp"), &seed, &r, &c.jars)?
+                            && together.is_ok()
+                            // The initial delegation scan predates the seed diff.
+                            // Never restore a seed missing manually edited wrapper roots.
+                            && seed_mod.iter().all(|p| !p.ends_with(".kt") || fs::read_to_string(p)
+                                .is_ok_and(|s| !s.contains("by") || crate::shape::delegates(&s).is_some_and(|v| v.is_empty())))
                             && self.restore_seed(&seed_dir, &at, &["kotlin", "names", "ic"], &tree)
                         {
                             modified = seed_mod;
+                            include(&mut modified);
                             removed = seed_rem;
                             why = format!("incremental Kotlin from local seed ({total_changed} changed files)");
                             old = Some(seed);
@@ -1296,6 +1340,8 @@ impl Engine {
             edit_tools = self.kotlin_string_edit(&at, &q, input, edit_reference.as_deref())?;
         }
         let mut compile_tools = None;
+        let mut package_before = None;
+        let mut valid_ic = true;
         if restored {
             why = "restored previous Kotlin outputs".into();
         } else if cached {
@@ -1332,12 +1378,15 @@ impl Engine {
                 _ => {}
             }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
+            // Diagnostics must not affect action, seed or exact undo keys.
+            let trace = std::env::var("TANDOOR_KOTLIN_FANOUT").as_deref() == Ok("1");
+            if trace { q = q.with("fanout", "true"); }
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
                 // A rejected partial result can be replaced by a fresh compile.
                 // Neither attempt may leave a reusable step on failure.
                 self.forget(&step)?;
                 let version = if emit { &abi_id } else { &step };
-                self.metro_compile(&at, q, edit, &mut why, version).map(|(answer, checked)| {
+                self.metro_compile(&at, q, edit, &mut why, version, local).map(|(answer, checked)| {
                     snapshot = checked;
                     answer
                 })
@@ -1351,14 +1400,32 @@ impl Engine {
                     Ok(a) if a.notes.is_empty() => Ok(a),
                     _ => {
                         why.push_str(", full compilation after fragment diagnostics");
-                        for part in ["ic", "kotlin", "names"] { remove(&at.join(part))?; }
-                        q.0.retain(|(k, _)| !matches!(k.as_str(), "changes" | "modified" | "removed" | "libs-same"));
-                        self.call(q.with("changes", "unknown").with("libs-same", "false"))
+                        self.retry_kotlin(&at, q)
                     }
                 }
+            } else if old.is_some() && incremental {
+                self.call_unpublished(q.clone()).and_then(|answer| {
+                    if ksp::late_delegation(&at, &answer.msg) {
+                        self.forget(&step)?;
+                        why.push_str(", full compilation after Kotlin delegation check");
+                        return self.retry_kotlin(&at, q);
+                    }
+                    self.publish_warnings(&answer);
+                    Ok(answer)
+                })
             } else { self.call(q) };
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
             let a = e.map_err(|error| self.compile_error(m, error))?;
+            if trace {
+                let mode = if why.contains("full compilation after fragment diagnostics") || why.contains("full compilation after Kotlin delegation check") || why.contains("full compilation after Metro lookup check") || why.contains("isolated body check declined") { "retry" }
+                    else if incremental && old.is_some() { "incremental" } else { "full" };
+                let report = crate::lookups::fanout(&a.msg, &r.files, &modified, extra, mode, &self.dir);
+                self.fanout.lock().unwrap().insert(step.clone(), report);
+            }
+            // A failed diagnostic cache write must not invalidate a good build
+            // or leave stale warnings eligible for IC or exact undo.
+            package_before = a.msg.get("package-before").map(str::to_owned);
+            if reuse_contributions { valid_ic = crate::metro::Local::save(&at, &r, &a); }
             if fragments && !a.notes.is_empty() { fixed = None; }
             if !a.notes.is_empty() { source = None; }
             if let (Some(_), Some(input), Some(session)) = (&edit_reference, &source, &key) {
@@ -1374,6 +1441,12 @@ impl Engine {
             self.look_abi(&abi_id, &abi, &out, &tools, snapshot)?;
         } else {
             self.index(&step, &out, &tools, snapshot, restored_classes)?;
+        }
+        let id = if emit { &abi_id } else { &step };
+        if let Some(before) = package_before {
+            if let Some(after) = self.ver(id) {
+                self.package_edits.lock().unwrap().insert(id.clone(), (before, after.all));
+            }
         }
         // Nobody knows what a third-party plugin writes, in its folders or into the classes.
         let foreign: Vec<&str> = reports.then_some("compose").into_iter()
@@ -1400,11 +1473,11 @@ impl Engine {
         remove(&busy)?;
         // A verified edit is complete enough for exact undo. Only the whole
         // compiler can provide a reference for a new string edit.
-        if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none()) && (!fragments || fixed.is_some())) {
+        if let Some(key) = key.filter(|_| valid_ic && !restored && !cached && (!kmp || old.is_none()) && (!fragments || fixed.is_some())) {
             self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source, cache_notes.unwrap_or_default());
         }
         // Action-cache hits do not carry the IC state for these classes.
-        if let Some(mut inputs) = metro_inputs.filter(|_| !cached) {
+        if let Some(mut inputs) = metro_inputs.filter(|_| valid_ic && !cached) {
             if let Some(cache) = self.kotlin_ic_digest(&at) { inputs.push(cache); r.gives = inputs; }
         }
         if let Some((sources, _)) = fixed.filter(|_| !cached) {

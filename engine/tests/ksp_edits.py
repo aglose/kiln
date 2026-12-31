@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -80,7 +81,7 @@ def build(root, label, *flags, expect=None):
         assert any(s["step"] == ":app kotlin" and expect in s["why"]
                    for s in report["steps"]), (label, report["steps"])
     if label == "custom block":
-        assert any(s["step"] == ":app kotlin" and "generated Kotlin delegation" in s["why"]
+        assert any(s["step"] == ":app kotlin" and "module-wide Metro lookups" in s["why"]
                    for s in report["steps"]), report["steps"]
     if label == "external block":
         assert any(s["step"] == ":app kotlin" and "full compilation" not in s["why"]
@@ -349,6 +350,7 @@ def run(root, args):
     graph_time = graph_class.stat().st_mtime_ns
     partial = "incremental Kotlin for Metro body edit"
     full = "full compilation for module-wide Metro lookups"
+    outside = "incremental Kotlin for an edit outside Metro"
     flags = ["--locked", "--offline"]
     assert not build(root, "unchanged", *flags)[1]
     edits = [("warmup", data(1), False)]
@@ -360,7 +362,7 @@ def run(root, args):
     times = []
     for label, text, ksp in edits:
         write(source, text)
-        expect = (full if ksp else partial) if args.check_steps else None
+        expect = (outside if label == "signature" else full if ksp else partial) if args.check_steps else None
         elapsed, steps, outputs = build(root, label, *flags, expect=expect)
         assert ":app kotlin" in steps
         if args.check_steps:
@@ -416,10 +418,16 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--custom", action="store_true", help="exercise a source-reading project processor")
     parser.add_argument("--check-steps", action="store_true")
+    args = parser.parse_args()
+    if args.custom:
+        # Each delegate fixture owns its output tree and compiler server.
+        env = os.environ.copy()
+        env.pop("TANDOOR_OUT", None)
+        subprocess.run([sys.executable, "-u", Path(__file__).with_name("ksp_delegates.py")], env=env, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         os.environ["TANDOOR_OUT"] = str(root / ".tandoor")
         try:
-            run(root, parser.parse_args())
+            run(root, args)
         finally:
             subprocess.run(["tandoor", "stop"], cwd=root, check=True)

@@ -22,6 +22,8 @@ struct Reason {
     ran: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lookup_prediction: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fanout: Option<serde_json::Value>,
     why: String,
 }
 
@@ -40,12 +42,13 @@ pub fn record(e: &Engine, targets: &[&str], planned: &BTreeSet<String>, ran: &[W
     if planned.is_empty() { return Ok(()); }
     let mut modules: BTreeMap<_, Vec<Reason>> = planned.iter().map(|m| (m.clone(), vec![])).collect();
     let skipped = e.skipped.lock().unwrap();
+    let fanout = e.fanout.lock().unwrap();
     let predictions = e.predictions.lock().unwrap();
     let work = ran.iter().map(|w| (&w.step, true, &w.why));
     for (step, ran, why) in work.chain(skipped.iter().map(|(s, why)| (s, false, why))) {
         let Some((module, _)) = step.split_once(' ') else { continue };
         if let Some(list) = modules.get_mut(module) {
-            list.push(Reason { step: step.clone(), ran, lookup_prediction: predictions.get(step).cloned(), why: why.clone() });
+            list.push(Reason { step: step.clone(), ran, fanout: fanout.get(step).cloned(), lookup_prediction: predictions.get(step).cloned(), why: why.clone() });
         }
     }
     let report = Report {
@@ -92,6 +95,7 @@ pub fn run(root: &Path, module: &str, variant: Option<&str>, json: bool, out: &O
         for s in steps {
             let verb = if s.ran { "ran" } else { "skipped" };
             out('o', &format!("  {} {verb} — {}", s.step, s.why));
+            if let Some(p) = &s.fanout { out('o', &format!("    Kotlin fanout {p}")); }
             if let Some(p) = &s.lookup_prediction { out('o', &format!("    Kotlin lookup prediction {p}")); }
         }
     }
