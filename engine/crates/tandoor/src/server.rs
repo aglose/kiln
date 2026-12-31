@@ -23,7 +23,19 @@ fn identity() -> Option<String> {
     let exe = fs::metadata(std::env::current_exe().ok()?).ok()?;
     let file = format!("{}:{}:{}:{}:{}:{}:{}", exe.dev(), exe.ino(), exe.size(),
         exe.mtime(), exe.mtime_nsec(), exe.ctime(), exe.ctime_nsec());
-    let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| { let k = k.to_string_lossy(); k.starts_with("TANDOOR_") || ["JAVA_HOME", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVACMD", "KONAN_DATA_DIR", "DEVELOPER_DIR", "SDKROOT", "ANDROID_HOME", "ANDROID_SDK_ROOT", "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT", "GRADLE_USER_HOME", "HOME", "PATH", "SOURCE_DATE_EPOCH"].contains(&k.as_ref()) }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect(); env.sort(); env.extend(crate::cache::secrets().map(|(k, v)| format!("{k}={}", v.to_string_lossy())));
+    let mut env: Vec<String> = std::env::vars_os().filter(|(k, _)| {
+        let k = k.to_string_lossy();
+        k.starts_with("TANDOOR_") || [
+            "JAVA_HOME", "JAVA_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "JAVACMD",
+            "KONAN_DATA_DIR", "DEVELOPER_DIR", "SDKROOT", "ANDROID_HOME", "ANDROID_SDK_ROOT",
+            "ANDROID_SERIAL", "ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_PORT",
+            // sign::default_debug_keystore reads the server process environment.
+            "ANDROID_USER_HOME", "ANDROID_PREFS_ROOT", "ANDROID_SDK_HOME", "TEST_TMPDIR", "XDG_CONFIG_HOME",
+            "GRADLE_USER_HOME", "HOME", "PATH", "SOURCE_DATE_EPOCH",
+        ].contains(&k.as_ref())
+    }).map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy())).collect();
+    env.sort();
+    env.extend(crate::cache::secrets().map(|(k, v)| format!("{k}={}", v.to_string_lossy())));
     Some(hash([file, env.join("\n")]))
 }
 fn user() -> u32 { fs::metadata("/proc/self").map(|m| std::os::unix::fs::MetadataExt::uid(&m)).or_else(|_| fs::metadata(std::env::var_os("HOME").unwrap_or_default()).map(|m| std::os::unix::fs::MetadataExt::uid(&m))).unwrap_or(0) }
