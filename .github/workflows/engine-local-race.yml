@@ -42,7 +42,7 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 1
       matrix:
         app: ${{ fromJSON(inputs.app == 'all' && '["kotlinconf","homesafe","duckduckgo"]' || format('["{0}"]', inputs.app)) }}
         runner: ${{ fromJSON(inputs.runners == '2' && '[0,1]' || '[0]') }}
@@ -99,9 +99,9 @@ jobs:
             duckduckgo) sdk=('cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358') ;;
           esac
           python3 -B harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' "${sdk[@]}"
-      - name: Alternate five editing sessions and check clean APKs
+      - name: Alternate three APK sessions, verify signatures and compare clean bytes
         run: |
-          command=(python3 -Bu harness/engine/tests/local_race.py)
+          command=(python3 -Bu harness/engine/tests/apk_pairs.py)
           if [[ "$SMALL" == true ]]; then
             sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
               -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=0 \
