@@ -11,7 +11,7 @@ jobs:
         with: { persist-credentials: false, fetch-depth: 0 }
       - run: |
           mkdir out
-          for c in old:4484399^ new:4484399; do
+          for c in old:8cbc9718b40c96a6c41eda4d2bbc1d1aa4ea991b^ new:8cbc9718b40c96a6c41eda4d2bbc1d1aa4ea991b; do
             git checkout -q "${c#*:}"
             cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml
             cp engine/target/release/tandoor "out/${c%%:*}"
