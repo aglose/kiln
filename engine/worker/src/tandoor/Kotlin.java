@@ -36,11 +36,11 @@ final class Kotlin {
     }
     static KotlinLogger logger(Log log) {
         return new KotlinLogger() {
-            public boolean isDebugEnabled() { return false; }
+            public boolean isDebugEnabled() { return true; }
             public void error(String m, Throwable t) { log.line("e", t == null ? m : m + "\n" + t); }
             public void warn(String m) { log.line("w", m); }
             public void warn(String m, Throwable t) { log.line("w", m); }
-            public void info(String m) { } public void debug(String m) { } public void lifecycle(String m) { }
+            public void info(String m) { Trace.note(m); } public void debug(String m) { Trace.note(m); } public void lifecycle(String m) { Trace.note(m); }
         };
     }
     // Closing a session clears Kotlin's JDK and jar indexes. Keep at most
