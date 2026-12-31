@@ -408,6 +408,11 @@ impl Engine {
         let step = format!("{} manifest", m.path);
         let key = manifest_key(&q, &file_hashes, &self.tool_sum("manifest"));
         if self.rec(&step).is_some_and(|r| r.key == key) && outs.iter().all(|o| o.exists()) { return Ok(()); }
+        if m.kind == ModuleKind::AndroidApplication && self.debuggable(m) {
+            if let Ok(xml) = fs::read_to_string(&out) {
+                self.previous_manifests.lock().unwrap().insert(out.clone(), xml);
+            }
+        }
         let why = if self.rec(&step).is_some() { "something it reads changed" } else { "first time" };
         self.forget(&step)?; let t = Instant::now();
         let at = self.at(&m.path);
@@ -553,15 +558,19 @@ impl Engine {
         k.push(final_fields.to_string());
         let mut made: Vec<&Path> = vec![&ap, &txt, &jar]; made.extend(rules.as_deref());
         let key = hash(k);
-        if self.rec(&step).is_some_and(|r| r.key == key) && made.iter().all(|o| o.exists()) { return Ok(()); }
-        let why = if self.rec(&step).is_some() { "something it reads changed" } else { "first time" };
+        let last = self.rec(&step);
+        if last.as_ref().is_some_and(|r| r.key == key) && made.iter().all(|o| o.exists()) { return Ok(()); }
+        let mut why = if last.is_some() { "something it reads changed" } else { "first time" };
         self.forget(&step)?; let t = Instant::now();
         let mut out_names = vec!["linked.ap_", "R-all.txt", "R-all.jar"];
         if rules.is_some() { out_names.push("aapt-rules.txt"); }
+        // Snapshot the action key at the two boundaries where additional
+        // inputs become relevant. Never infer stable IDs from an edit kind.
+        let mut r_inputs = None;
+        let mut resources = None;
         let action = (|| -> Option<crate::cache::Action> {
             let mut ak = self.action("link")?;
             ak.add("tool", [self.tool_sum("aapt2"), self.hashes.of(&sdk.boot).ok()?.to_hex().to_string()]);
-            ak.add("manifest", [self.hashes.of(&man).ok()?.to_hex().to_string()]);
             ak.add("config", [
                 format!("{:?} {:?}", pk.no_compress, pk.locales),
                 format!("{proto} {}", rules.is_some()),
@@ -587,15 +596,23 @@ impl Engine {
                     mod_tables.push(y.namespace.clone());
                     if y.android_resources && (x.fixtures_of.is_none() || x.fixtures_android_resources()) {
                         mod_tables.push(self.hashes.of(&self.at(&x.path).join("R.txt")).ok()?.to_hex().to_string());
+                    } else {
+                        mod_tables.push(String::new());
                     }
                 }
             }
             ak.add("mods", mod_tables);
+            if m.kind == ModuleKind::AndroidApplication && whole && self.debuggable(m)
+                && !proto && rules.is_none() && split.is_none() && a.dynamic_features.is_empty() {
+                r_inputs = Some(ak.clone().done().key);
+            }
             let mut layer_hashes = Vec::with_capacity(layers.len());
             for layer in &layers {
                 layer_hashes.push(self.hashes.of(layer).ok()?.to_hex().to_string());
             }
             ak.add("layers", layer_hashes);
+            if r_inputs.is_some() { resources = Some(ak.clone().done().key); }
+            ak.add("manifest", [self.hashes.of(&man).ok()?.to_hex().to_string()]);
             Some(ak.done())
         })();
         if self.recall(&step, action.as_ref(), &at, &out_names)?.is_some() && made.iter().all(|o| o.exists()) {
@@ -604,13 +621,54 @@ impl Engine {
             return Ok(());
         }
         let l = Link { proto, keep_rules: rules.as_deref(), android_jar: &sdk.boot, manifest: &man, layers: &layers, out: &ap, r_txt: &txt, stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &pk.no_compress, locales: &pk.locales, density: None, split: Self::split_of(&split) };
-        let done = android(self.aapt()?.link(&l)).map_err(|e| mods.iter().fold(self.name_layouts(m, self.local(e)), |e, x| self.name_layouts(x, e)))?;
-        let warnings: Vec<String> = done.warnings.into_iter().map(|w| self.local(w)).collect();
+        let digest = |p: &Path| self.hashes.of(p).ok().map(|h| h.to_hex().to_string());
+        let previous = last.as_ref().map(|r| r.gives.as_slice()).unwrap_or_default();
+        // R classes are a pure function of the ordered packages, their own
+        // symbol tables, final-field policy and the *linked* symbol table.
+        let same_r = || matches!(previous, [inputs, symbols, classes, ..]
+            if Some(inputs) == r_inputs.as_ref() && Some(symbols) == digest(&txt).as_ref()
+                && Some(classes) == digest(&jar).as_ref());
+        let relink = || {
+            let [_, _, _, layers, xml, archive, warnings @ ..] = previous else { return None };
+            if layers != resources.as_ref()? || !same_r() || archive != &digest(&ap)? { return None; }
+            let old = self.previous_manifests.lock().unwrap().remove(&man)?;
+            if blake3::hash(old.as_bytes()).to_hex().as_str() != xml { return None; }
+            self.aapt().ok()?.relink_metadata(&l, &old).then(|| warnings.to_vec())
+        };
+        let warnings = if let Some(warnings) = relink() {
+            why = "manifest metadata changed";
+            warnings
+        } else {
+            let done = android(self.aapt()?.link(&l)).map_err(|e| mods.iter().fold(self.name_layouts(m, self.local(e)), |e, x| self.name_layouts(x, e)))?;
+            if same_r() {
+                why = "linked resource symbols unchanged";
+            } else {
+                let mut all = android(Table::read(&txt))?;
+                if split.is_some() { all.fill_from(&android(Table::read(&self.at(&owner.path).join("R-all.txt")))?); }
+                let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] };
+                own.extend(self.tables_of(&mods, &libs)?);
+                put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, final_fields))?)?;
+            }
+            done.warnings.into_iter().map(|w| self.local(w)).collect()
+        };
         self.notes.lock().unwrap().extend(warnings.iter().cloned());
-        let mut all = android(Table::read(&txt))?; if split.is_some() { all.fill_from(&android(Table::read(&self.at(&owner.path).join("R-all.txt")))?); } let mut own = if m.tests.is_none() { vec![(a.namespace.clone(), self.table(m)?)] } else { vec![] }; own.extend(self.tables_of(&mods, &libs)?);
-        put(&jar, &android(rclass::app_jar(&own.iter().map(|x| (x.0.as_str(), &*x.1)).collect::<Vec<_>>(), &all, final_fields))?)?;
+        let gives = (|| {
+            let mut proof = vec![r_inputs?, digest(&txt)?, digest(&jar)?];
+            // Keep only diagnostics independent of the edited XML. Both
+            // standalone links must also be free from diagnostics.
+            // On small apps, just loading android.jar twice can take
+            // longer than a full link. Avoid even hashing the old archive.
+            let large = ap.metadata().is_ok_and(|m| m.len() >= 1_000_000);
+            let independent = warnings.iter().all(|w| w.starts_with("warn: removing resource ")
+                && w.ends_with(" without required default value."));
+            if let Some(layers) = resources.filter(|_| large && independent) {
+                proof.extend([layers, digest(&man)?, digest(&ap)?]);
+                proof.extend(warnings.iter().cloned());
+            }
+            Some(proof)
+        })().unwrap_or_default();
         self.keep(&step, action.as_ref(), &at, &out_names, None, [&man].into_iter().chain(layers.iter()).map(PathBuf::as_path), warnings);
-        self.done(&step, Rec { key, ..Default::default() });
+        self.done(&step, Rec { key, gives, ..Default::default() });
         self.worked(&step, t, why);
         Ok(())
     }
@@ -1672,6 +1730,118 @@ mod tests {
         assert_eq!(merge("profileable false", true), original);
         remove(&root.join(".tandoor")).unwrap();
         assert_eq!(merge("profileable true", false), edited);
+        remove(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires platform 36, the example's worker and aapt2 jars locally, and TANDOOR_CACHE=on"]
+    fn incremental_metadata_and_values_match_full_links() {
+        let root = std::env::temp_dir().join(format!("tandoor-link-{}", unique()));
+        write(&root.join("tandoor.xdl"), br#"project { name "sample", tools { kotlin "2.3.0" } }"#).unwrap();
+        write(&root.join("app/tandoor.xdl"), br#"androidApplication {
+  namespace "sample.app"
+  applicationId "sample.app"
+  compileSdk 36
+  minSdk 24
+}"#).unwrap();
+        let p = tandoor_xdl::load(&root, &[]).unwrap();
+        let v = p.module(":app").unwrap().variants().into_iter().find(|v| v.name == "debug").unwrap();
+        let mut lock = Lock::parse(include_str!("../../../example/tandoor.lock")).unwrap();
+        lock.lists.retain(|k, _| k.starts_with("tool "));
+        let e = Engine::open_in(p, lock, v, ":app", Arc::new(Store::open()), root.join("out")).unwrap();
+        e.actions.begin(true).unwrap();
+        let app = e.module(":app").unwrap();
+        let at = e.at(":app");
+        let res = root.join("app/src/main/res");
+        let tag = unique();
+        let manifest = |value: &str| {
+            let xml = format!(r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="@string/label"><meta-data android:name="example.{tag}" android:value="{value}"/></application>
+            </manifest>"#);
+            write(&root.join("app/src/main/AndroidManifest.xml"), xml.as_bytes()).unwrap();
+            e.manifest(app).unwrap();
+        };
+        let resources = |value: &str, add: bool| {
+            let more = if add { "<string name=\"first\">additional</string>" } else { "" };
+            let xml = format!("<resources><string name=\"label\">{value}</string>{more}</resources>");
+            write(&res.join("values/v.xml"), xml.as_bytes()).unwrap();
+            write(&res.join("values-fr/v.xml"), b"<resources><string name=\"french\">oui</string></resources>").unwrap();
+            // Cross the small-archive cutoff without a large fixture.
+            write(&res.join("raw/data.mp3"), &vec![1; 1_000_000]).unwrap();
+            let zip = at.join("layer.zip");
+            e.aapt().unwrap().compile_aar(&res, &zip).unwrap();
+            let table = Table::of_files(&list_res(&res).unwrap().iter().map(parse_file).collect::<Result<Vec<_>, _>>().unwrap());
+            write(&at.join("R.txt"), table.to_text().as_bytes()).unwrap();
+            e.tables.lock().unwrap().clear();
+            e.done(":app resources", Rec { key: hash([xml]), gives: vec![s(&zip)], ..Default::default() });
+        };
+        let link = |why: &str| {
+            e.notes.lock().unwrap().clear();
+            e.link(app).unwrap();
+            assert_eq!(e.ran.lock().unwrap()[":app link"], why);
+            let notes = e.notes.lock().unwrap().clone();
+            assert!(notes.iter().any(|w| w.contains("french")), "{notes:?}");
+            (["linked.ap_", "R-all.txt", "R-all.jar"].map(|name| fs::read(at.join(name)).unwrap()), notes)
+        };
+        let check = |why: &str| {
+            let warm = link(why);
+            // A new engine, empty outputs and no action cache. Reuse only
+            // the input layers and merged XML for the independent full link.
+            let clean = Engine::open_in(tandoor_xdl::load(&root, &[]).unwrap(), e.lock.clone(),
+                e.v.clone(), ":app", e.store.clone(), root.join(unique())).unwrap();
+            let dir = clean.at(":app");
+            for name in ["AndroidManifest.xml", "R.txt"] {
+                write(&dir.join(name), &fs::read(at.join(name)).unwrap()).unwrap();
+            }
+            clean.done(":app resources", e.rec(":app resources").unwrap());
+            clean.link(clean.module(":app").unwrap()).unwrap();
+            assert_eq!(clean.ran.lock().unwrap()[":app link"], "first time");
+            assert_eq!(warm.1, *clean.notes.lock().unwrap());
+            for (name, bytes) in ["linked.ap_", "R-all.txt", "R-all.jar"].into_iter().zip(&warm.0) {
+                assert!(*bytes == fs::read(dir.join(name)).unwrap(), "{why}: {name}");
+            }
+            warm.0
+        };
+        manifest("before");
+        resources("one", false);
+        let initial = link("first time").0;
+        manifest("after");
+        let edited = check("manifest metadata changed");
+        assert_ne!(initial[0], edited[0]);
+        assert_eq!(initial[1..], edited[1..]);
+        resources("two", false);
+        let changed = check("linked resource symbols unchanged");
+        assert_ne!(edited[0], changed[0]);
+        assert_eq!(edited[1..], changed[1..]);
+        // The same layers in a different overlay order can change the
+        // resource value without changing any IDs or either layer's bytes.
+        let overlay = root.join("overlay");
+        write(&overlay.join("values/v.xml"), br#"<resources><string name="label">override</string></resources>"#).unwrap();
+        let zip = at.join("overlay.zip");
+        e.aapt().unwrap().compile_aar(&overlay, &zip).unwrap();
+        let mut layers = e.rec(":app resources").unwrap();
+        layers.gives.push(s(&zip));
+        layers.key = hash(&layers.gives);
+        e.done(":app resources", layers.clone());
+        let overridden = check("linked resource symbols unchanged");
+        layers.gives.reverse();
+        layers.key = hash(&layers.gives);
+        e.done(":app resources", layers);
+        manifest("reordered");
+        let reordered = check("linked resource symbols unchanged");
+        assert_ne!(overridden[0], reordered[0]);
+        assert_eq!(overridden[1..], reordered[1..]);
+        resources("three", true);
+        manifest("again");
+        assert_ne!(check("something it reads changed")[2], changed[2]);
+        write(&at.join("linked.ap_"), b"bad").unwrap();
+        manifest("repair");
+        check("linked resource symbols unchanged");
+        write(&at.join("R-all.jar"), b"bad").unwrap();
+        manifest("more");
+        check("something it reads changed");
+        manifest("@string/missing");
+        assert!(e.link(app).unwrap_err().contains("string/missing"));
         remove(&root).unwrap();
     }
 

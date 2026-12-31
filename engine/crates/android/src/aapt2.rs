@@ -2,6 +2,8 @@
 //! Resource files are compiled one by one, so that an edit costs one file, and the app is linked from the compiled
 //! files in overlay order: what comes later replaces what came before.
 
+mod manifest;
+
 use crate::error::{At, Error, Result};
 use crate::zip::Archive;
 use crate::{own_pipes_only, packaging, par_map, temp_beside};
@@ -256,6 +258,10 @@ impl Aapt2 {
 
     /// Links the app. On success `out` is a zip with AndroidManifest.xml, resources.arsc and res/.
     pub fn link(&self, l: &Link) -> Result<Linked> {
+        self.link_with_import(l, None)
+    }
+
+    fn link_with_import(&self, l: &Link, import: Option<&Path>) -> Result<Linked> {
         let out = temp_beside(l.out);
         let (r_txt, ids) = (temp_beside(l.r_txt), l.stable_ids_out.map(temp_beside));
         let mut a: Vec<String> = Vec::with_capacity(24 + 2 * l.layers.len());
@@ -269,6 +275,9 @@ impl Aapt2 {
             if s.id < 0x7f {
                 a.push("--allow-reserved-package-id".into());
             }
+        }
+        if let Some(path) = import {
+            a.extend(["-I".into(), text(path)?]);
         }
         for file in l.layers {
             a.extend(["-R".into(), text(file)?]);

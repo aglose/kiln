@@ -1,6 +1,7 @@
 //! Reading zip files (jars, AARs, the linked resources) by their central directory, including single-disk ZIP64.
 //! Entries can be read unpacked, or as the raw packed bytes so that they can be copied without packing them again.
 
+pub(crate) mod linked;
 use crate::error::{At, Error, Result};
 use std::collections::HashMap;
 use std::fs::File;

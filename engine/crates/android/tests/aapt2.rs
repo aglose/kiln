@@ -81,3 +81,61 @@ fn compiles_links_and_survives_errors() {
     aapt.stop_idle();
     aapt.link(&Link { manifest: &d.file("m2.xml", "<manifest package=\"a.b\"/>"), ..link }).unwrap();
 }
+
+#[test]
+#[ignore = "needs TANDOOR_AAPT2_JAR and TANDOOR_ANDROID_JAR"]
+fn metadata_relink_matches_every_byte_of_a_full_link() {
+    let d = Dir::new();
+    let aapt = Aapt2::new(&unpack(&var("TANDOOR_AAPT2_JAR"), &d.join("store")).unwrap(), 1);
+    d.file("res/values/v.xml", "<resources><string name=\"label\">app</string><style name=\"T\"/></resources>");
+    d.file("res/layout/main.xml", "<View/>");
+    d.file("res/raw/data.mp3", "uncompressed");
+    d.file("over/res/values/overlay.xml", r#"<resources><string name="label">overlay</string></resources>"#);
+    let layers = [d.join("res.zip"), d.join("overlay.zip")];
+    aapt.compile_aar(&d.join("res"), &layers[0]).unwrap();
+    aapt.compile_aar(&d.join("over/res"), &layers[1]).unwrap();
+    let xml = |value: &str| format!(r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="a.b">
+        <uses-sdk android:minSdkVersion="24"/>
+        <application android:label="@string/label" android:theme="@style/T">
+          <meta-data android:name="revision" android:value="{value}"/>
+        </application></manifest>"#);
+    let android = var("TANDOOR_ANDROID_JAR");
+    let out = d.join("linked.ap_");
+    let txt = d.join("R.txt");
+    let full = d.join("full.ap_");
+    let name = "AndroidManifest.xml";
+    let mut previous = xml("before");
+    let manifest = d.file(name, &previous);
+    let link = Link {
+        android_jar: &android, manifest: &manifest, layers: &layers, out: &out, r_txt: &txt,
+        stable_ids_out: None, stable_ids_in: None, package: None, no_compress: &[], locales: &[],
+        density: None, proto: false, keep_rules: None, split: None,
+    };
+    assert!(aapt.link(&link).unwrap().warnings.is_empty());
+    for value in ["after", "x", "true", "53", "a_much_longer_metadata_value", "before"] {
+        let current = xml(value);
+        d.file(name, &current);
+        assert!(aapt.relink_metadata(&link, &previous), "{value}");
+        let clean = Link { out: &full, r_txt: &d.join("clean.txt"), split: None, ..link };
+        assert!(aapt.link(&clean).unwrap().warnings.is_empty());
+        assert!(std::fs::read(&out).unwrap() == std::fs::read(&full).unwrap(), "{value}");
+        assert_eq!(std::fs::read(&txt).unwrap(), std::fs::read(clean.r_txt).unwrap());
+        previous = current;
+    }
+    let good = std::fs::read(&out).unwrap();
+    d.file(name, xml("valid"));
+    assert!(!aapt.relink_metadata(&link, &xml("wrong")));
+    let split = tandoor_android::aapt2::Split { base: &full, id: 0x80 };
+    assert!(!aapt.relink_metadata(&Link { split: Some(split), ..link }, &previous));
+    assert!(!aapt.relink_metadata(&Link { split: None, proto: true, ..link }, &previous));
+    d.file(name, xml("valid").replace("@string/label", "@android:string/ok"));
+    assert!(!aapt.relink_metadata(&link, &previous));
+    d.file(name, xml("valid").replace("android:name=\"revision\" android:value=\"valid\"",
+                                        "android:value=\"valid\" android:name=\"revision\""));
+    assert!(!aapt.relink_metadata(&link, &previous));
+    d.file(name, xml("@string/missing"));
+    assert!(!aapt.relink_metadata(&link, &previous));
+    assert!(aapt.link(&link).is_err());
+    assert_eq!(std::fs::read(&out).unwrap(), good);
+    assert!(!std::fs::read_dir(&*d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().ends_with(".tmp")));
+}
