@@ -1103,15 +1103,16 @@ impl Engine {
         let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
         let together = if old.is_some() || delegated_library || can_seed {
             ksp::delegated_sources(&at.join("ksp"), &r)?
-        } else { Some(BTreeSet::new()) };
-        let delegation = together.as_ref().is_none_or(|files| !files.is_empty());
-        if let (None, Some(o), Some(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
+        } else { Ok(BTreeSet::new()) };
+        let delegation = together.as_ref().map_or(true, |files| !files.is_empty());
+        if let (None, Some(o), Ok(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
             metro_edit = self.outside_metro(&at, &m.path, o, &r, files)?;
         }
         let old = match old {
-            Some(o) if together.is_none() => {
+            Some(o) if together.is_err() => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
-                reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
+                let file = together.as_ref().unwrap_err();
+                reason = Some(format!("{why}, full compilation for generated Kotlin delegation in {file}"));
                 None
             }
             Some(o) if metro_edit.is_some()
@@ -1167,7 +1168,7 @@ impl Engine {
                         let seed_rem: Vec<String> = seed.files.keys().filter(|f| !r.files.contains_key(*f)).cloned().collect();
                         let total_changed = seed_mod.len() + seed_rem.len();
                         if total_changed > 0 && total_changed * 4 <= r.files.len()
-                            && together.is_some()
+                            && together.is_ok()
                             && self.restore_seed(&seed_dir, &at, &["kotlin", "names", "ic"], &tree)
                         {
                             modified = seed_mod;
