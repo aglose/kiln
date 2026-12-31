@@ -17,14 +17,14 @@ clock = time.monotonic
 def checked(*args, **kwargs):
     subprocess.run(args, check=True, **kwargs)
 
-def build(offline,clean=False):
+def build(offline,clean=False,engine="tandoor"):
     env = r.environment("tandoor")
-    env.update(TANDOOR_CACHE="on")
+    env.update(TANDOOR_CACHE="off" if clean else "on")
     if offline and not clean:
         env["TANDOOR_SDK_ARRIVING"] = os.environ["TANDOOR_SDK_ARRIVING"]
-    out, stats = r.measured(r.APP, env, r.command("tandoor", offline), "build")
+    out, stats = r.measured(r.APP, env, r.command("tandoor", offline, engine=engine), "build")
     report = json.loads(out)
-    assert report["ok"]
+    assert report["ok"] and report["signed"]
     hits = [s for s in report["steps"] if s["why"]=="restored from the action cache"]
     dex = [s for s in report["steps"] if s["step"].endswith(" dex") and not s["step"].startswith(":")]
     if offline and not clean:
@@ -136,7 +136,19 @@ if app=="kotlinconf":
     print("CLEAN", stats)
     offline_ref=fingerprint(fresh)
     checks.append(differences(reference,offline_ref,"online-vs-offline-clean"))
-orders = [["main","memfd"],["memfd","main"],["main","memfd"]] if app=="homesafe" else [["main"],["main"]]
+    assert stats["hits"]==0 and stats["dex"]>0
+    r.fresh("tandoor")
+    local,stats=build(True,True)
+    print("STORE",stats)
+    assert stats["hits"]==0 and stats["dex"]==0
+    checks.append(differences(reference,fingerprint(local),"seed-vs-store-only"))
+    r.fresh("tandoor")
+    r.wipe(*(p for p in r.STORE.iterdir() if p.name!="files" and p.is_dir()))
+    control,stats=build(True,True,"main")
+    print("MAIN",stats)
+    assert stats["hits"]==0 and stats["dex"]>0
+    checks.append(differences(reference,fingerprint(control),"candidate-vs-main-clean"))
+orders = [["candidate"],["candidate"]]
 for i,order in enumerate(orders):
     for mode in order:
         trial(mode,i+1)

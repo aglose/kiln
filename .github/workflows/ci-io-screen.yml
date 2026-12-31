@@ -14,13 +14,21 @@ jobs:
         with: { path: harness, persist-credentials: false }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { path: base, persist-credentials: false, ref: f6edb8a52e0066796a014ba4b1587f5a5f2bd0b6 }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { path: candidate, persist-credentials: false, ref: 3163141e3dcf7eb57e88abdee82fb0514c08c55b }
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with: { distribution: temurin, java-version: 21 }
       - run: |
           test "$(git -C base rev-parse HEAD)" = f6edb8a52e0066796a014ba4b1587f5a5f2bd0b6
           cargo build --release --locked --manifest-path base/engine/Cargo.toml -p tandoor
           mkdir "$RUNNER_TEMP/engine"
+          cp base/engine/target/release/tandoor "$RUNNER_TEMP/engine/main"
+          test "$(git -C candidate rev-parse HEAD)" = 3163141e3dcf7eb57e88abdee82fb0514c08c55b
+          cargo clean --release --manifest-path base/engine/Cargo.toml -p tandoor
+          cargo build --release --locked --manifest-path candidate/engine/Cargo.toml -p tandoor --target-dir "$PWD/base/engine/target"
           cp base/engine/target/release/tandoor "$RUNNER_TEMP/engine/"
+          sha256sum "$RUNNER_TEMP/engine/"*
+          ! cmp -s "$RUNNER_TEMP/engine/main" "$RUNNER_TEMP/engine/tandoor"
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { path: source, persist-credentials: false, repository: JetBrains/kotlinconf-app, ref: 2e543d696f2916d1de652fd6df1772d370f7c65d }
       - run: python3 -Bu harness/engine/tests/ci_io.py
