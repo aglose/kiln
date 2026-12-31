@@ -384,16 +384,20 @@ def compiler(p):
     project.write_text(project.read_text().replace('kotlin "2.3.0"', 'kotlin "2.5.0"'))
     leaf = p.root / "leaf/tandoor.xdl"
     leaf.write_text(leaf.read_text().replace("androidLibrary {", 'androidLibrary {\n  metro { version "1.6.1" }'))
-    # Cross the source-size threshold without generating thousands of classes for this test.
-    write(p.root / "leaf/src/main/kotlin/Service.kt", """package keep.leaf
+    sources = p.root / "leaf/src/main/kotlin"
+    write(sources / "Service.kt", """package keep.leaf
 import dev.zacsweers.metro.Inject
 @Inject class Service
-// """ + "x" * (4 * 1024 * 1024) + "\n")
+""")
+    # Cross the project threshold while staying below lint's per-file size limit.
+    for i in range(16):
+        write(sources / f"Padding{i}.kt", "package keep.leaf\n// " + "x" * (256 * 1024) + "\n")
     baseline = p.root / "app/baseline.xml"
     before = baseline.read_bytes()
     outputs = p.root / ".tandoor"
     (p.root / "tandoor.lock").unlink()
-    subprocess.run(["tandoor", "lint", "--once", "--json"], cwd=p.root, env=p.env, stdout=subprocess.DEVNULL, check=True)
+    seed = subprocess.run(["tandoor", "lint", "--once", "--json"], cwd=p.root, env=p.env, stdout=subprocess.PIPE, text=True)
+    assert seed.returncode == 0, seed.stdout[:4000]
 
     def clean(threads):
         shutil.rmtree(outputs)
@@ -408,7 +412,8 @@ import dev.zacsweers.metro.Inject
 
     separate, reference = clean(2)
     shared, actual = clean(4)
-    assert separate == 2 and actual == reference
+    assert separate == 2, separate
+    assert actual == reference
     # The four-CPU hosted runner must exercise sharing. A local CPU quota can keep it off.
     if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
         assert shared == 1, shared
