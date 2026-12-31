@@ -1,4 +1,4 @@
-name: Optimized critical path screen
+name: Mid-size optimized Kotlin and R8 measurements
 on:
   push:
     branches: [perf/optimized-critical-path]
@@ -6,46 +6,58 @@ on:
 permissions: { contents: read }
 jobs:
   verify:
+    strategy:
+      fail-fast: true
+      max-parallel: 1
+      matrix: { runner: [0, 1] }
     runs-on: ubuntu-24.04
-    timeout-minutes: 110
+    timeout-minutes: 190
     env:
-      GRADLE_USER_HOME: /home/runner/gradle-r8
+      APP: kotlinconf
+      RUNNER_INDEX: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { persist-credentials: false, path: harness }
+        with: { persist-credentials: false, path: harness, fetch-depth: 3 }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: main, ref: f6edb8a52e0066796a014ba4b1587f5a5f2bd0b6 }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: tandoor, ref: 6ffffa214605c4b977df8d111b54d6b15985abd9 }
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with: { distribution: temurin, java-version: 21 }
-      - name: Build instrumented main
-        working-directory: harness
+      - name: Build production binaries
         run: |
-          python3 -B engine/tests/optimized_probe.py instrument
           mkdir "$RUNNER_TEMP/engine"
-          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
-          cp engine/target/release/tandoor "$RUNNER_TEMP/engine/tandoor"
+          git -C harness diff 6ffffa214605c4b977df8d111b54d6b15985abd9 8d4d792aa8687334b31f093dfd8c8e718049969b > r8.patch
+          build_engine() {
+            cargo build --release --locked --manifest-path "$1/engine/Cargo.toml" -p tandoor
+            cp "$1/engine/target/release/tandoor" "$RUNNER_TEMP/engine/$2"
+          }
+          build_engine main main
+          build_engine tandoor tandoor
+          git -C main apply ../r8.patch
+          git -C tandoor apply ../r8.patch
+          build_engine main c1
+          build_engine tandoor both
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: JetBrains/kotlinconf-app
           ref: 2e543d696f2916d1de652fd6df1772d370f7c65d
-          path: kotlinconf/source
+          path: source
           persist-credentials: false
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Three APK rounds and byte comparisons
+        run: |
+          GRADLE_USER_HOME=/home/runner/gradle-apk CASE=optimized python3 -Bu harness/engine/tests/optimized_pairs.py
+          mv pairs.json apk.json
+      - name: Three bundle rounds and byte comparisons
+        run: |
+          GRADLE_USER_HOME=/home/runner/gradle-bundle CASE=bundle python3 -Bu harness/engine/tests/optimized_pairs.py
+          mv pairs.json bundle.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
         with:
-          repository: codeAbode87/HomeSafe
-          ref: 5c903fafb2c5d3898e03519ec8501ad559c2d217
-          path: homesafe/source
-          persist-credentials: false
-      - name: Compare KotlinConf APK
-        working-directory: kotlinconf
-        run: APP=kotlinconf CASE=optimized python3 -Bu ../harness/engine/tests/optimized_probe.py
-      - name: Compare HomeSafe APK
-        if: always()
-        working-directory: homesafe
-        run: APP=homesafe CASE=optimized python3 -Bu ../harness/engine/tests/optimized_probe.py
-      - name: Compare KotlinConf bundle
-        if: always()
-        working-directory: kotlinconf
-        run: APP=kotlinconf CASE=bundle python3 -Bu ../harness/engine/tests/optimized_probe.py
-      - name: Compare HomeSafe bundle
-        if: always()
-        working-directory: homesafe
-        run: APP=homesafe CASE=bundle python3 -Bu ../harness/engine/tests/optimized_probe.py
+          name: "optimized-${{ matrix.runner }}"
+          path: |
+            apk.json
+            bundle.json
+            pairs.json
+          retention-days: 30
