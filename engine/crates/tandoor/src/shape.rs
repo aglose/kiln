@@ -53,21 +53,15 @@ fn kotlin_shape(src: &[u8], local: bool) -> Hash {
 fn is_word(c: u8) -> bool { c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 }
 fn word(s: &[u8], mut i: usize) -> usize { while i < s.len() && is_word(s[i]) { i += 1 } i }
 
-/// Recognize only unambiguous generated "val x: Type by lazy" properties
-/// and simple ": ImportedInterface by x" supertypes. Other forms require
-/// source compilation. Keep punctuation so expressions cannot join tokens.
-pub fn delegated_types(text: &str) -> Option<Vec<String>> {
+/// Words, punctuation and literals of a source, without its comments.
+fn tokens(text: &str) -> Option<Vec<&str>> {
     let bytes = text.as_bytes();
     let mut tokens = vec![];
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i].is_ascii_whitespace() { i += 1; continue; }
         if let Some(end) = skip(bytes, i) {
-            if bytes[i] != b'/' {
-                let literal = text.get(i..end)?;
-                if literal.contains("${") && literal.contains("by") { return None; }
-                tokens.push(literal);
-            }
+            if bytes[i] != b'/' { tokens.push(text.get(i..end)?); }
             i = end;
         } else {
             let end = if is_word(bytes[i]) { word(bytes, i) } else { i + 1 };
@@ -75,8 +69,18 @@ pub fn delegated_types(text: &str) -> Option<Vec<String>> {
             i = end;
         }
     }
+    Some(tokens)
+}
+fn identifier(s: &str) -> bool { !s.is_empty() && s.bytes().all(is_word) }
+
+/// Recognize only unambiguous generated "val x: Type by lazy" properties
+/// and simple ": Interface by x" supertypes. Give the name of each interface
+/// and, when it is imported, its path. Other forms require source
+/// compilation. Keep punctuation so expressions cannot join tokens.
+pub fn delegates(text: &str) -> Option<Vec<(String, Option<String>)>> {
+    let tokens = tokens(text)?;
+    if tokens.iter().any(|t| t.starts_with('"') && t.contains("${") && t.contains("by")) { return None; }
     let mut delegated = Vec::new();
-    let identifier = |s: &str| !s.is_empty() && s.bytes().all(is_word);
     for (i, &token) in tokens.iter().enumerate() {
         if token != "by" { continue; }
         let before = &tokens[..i];
@@ -107,18 +111,17 @@ pub fn delegated_types(text: &str) -> Option<Vec<String>> {
             if !parts.iter().all(|part| identifier(part)) { return None; }
             path = Some(parts.join("/"));
         }
-        delegated.push(path?);
+        delegated.push((target.to_string(), path));
     }
     Some(delegated)
 }
 
-/// Catch local shadowing, including typealiases which leave no class file.
-/// Extra matches in comments or strings only disable this optimization.
-pub fn declares_type(text: &str, name: &str) -> bool {
-    if !text.contains(name) { return false; }
+/// Names of declared types, including typealiases which leave no class file.
+/// Matches in comments or strings add names that nothing declares.
+pub fn declared_types(text: &str) -> std::collections::BTreeSet<&str> {
     let b = text.as_bytes();
-    ["interface", "typealias", "class", "object"].iter().any(|&keyword| {
-        text.match_indices(keyword).any(|(start, _)| {
+    ["interface", "typealias", "class", "object"].iter().flat_map(|&keyword| {
+        text.match_indices(keyword).filter_map(move |(start, _)| {
             let mut i = start + keyword.len();
             while i < b.len() {
                 if b[i].is_ascii_whitespace() { i += 1; }
@@ -127,9 +130,28 @@ pub fn declares_type(text: &str, name: &str) -> bool {
                 } else { break; }
             }
             if b.get(i) == Some(&b'`') { i += 1; }
-            b.get(i..word(b, i)) == Some(name.as_bytes())
+            text.get(i..word(b, i)).filter(|name| !name.is_empty())
         })
-    })
+    }).collect()
+}
+
+/// Every name that the headers of the types called `name` could refer to: all
+/// words up to the body, and what is imported under another name. More names
+/// than there are supertypes do no harm. `None`: the source cannot be read.
+pub fn header_names<'a>(text: &'a str, name: &str) -> Option<std::collections::BTreeSet<&'a str>> {
+    let tokens = tokens(text)?;
+    let mut names = std::collections::BTreeSet::new();
+    for (i, &token) in tokens.iter().enumerate() {
+        if matches!(token, "interface" | "typealias" | "class" | "object") {
+            let mut rest = tokens[i + 1..].iter().map(|t| t.trim_matches('`'));
+            if rest.next() == Some(name) {
+                names.extend(rest.take_while(|&t| t != "{").filter(|t| identifier(t)));
+            }
+        } else if token == "as" && i > 0 {
+            names.insert(tokens[i - 1].trim_matches('`'));
+        }
+    }
+    Some(names)
 }
 /// The end of a comment, string or character at `i`; None if there is none there.
 fn skip(s: &[u8], i: usize) -> Option<usize> {
@@ -742,26 +764,32 @@ mod tests {
     }
 
     #[test]
-    fn only_simple_imported_delegates_and_typed_lazy_properties_are_classified() {
-        use super::delegated_types;
+    fn only_simple_delegates_and_typed_lazy_properties_are_classified() {
+        use super::{declared_types, delegates, header_names};
+        let api = |path: Option<&str>| Some(vec![("Api".to_string(), path.map(str::to_string))]);
         let generated = "import other.Api\nclass Wrapper(x: Api) : Api /* note */ by x {\n\
             val cache: Map<String, Set<Int>> by lazy { emptyMap() } // sort by name\n}";
-        assert_eq!(delegated_types(generated).unwrap(), ["other/Api"]);
+        assert_eq!(delegates(generated), api(Some("other/Api")));
+        assert_eq!(delegates("class Wrapper(x: Api): Api by x"), api(None));
+        assert_eq!(delegates("class W(x: Api) : Api by lazy { x }"), api(None));
         for source in [
-            "class Wrapper(x: Api): Api by x",
             "import local.Api as Alias\nclass Wrapper(x: Alias) : Alias by x",
             "import x.Api\nimport y.Api\nclass W(x: Api) : Api by x",
             "class W(x: Api) : Foo, Api by x",
-            "class W(x: Api) : Api by lazy { x }",
-            "val x = object : Api by lazy { x }",
             "class W(x: Api<String>) : Api<String> by x",
             "val x = \"${object : Api by a}\"",
         ] {
-            assert_eq!(delegated_types(source), None, "{source}");
+            assert_eq!(delegates(source), None, "{source}");
         }
-        assert!(super::declares_type("interface /* embedded */ `Api`", "Api"));
-        assert!(super::declares_type("typealias Api = Local", "Api"));
-        assert!(!super::declares_type("interface ApiProvider { fun get(): Api }", "Api"));
+        let declared = |text| declared_types(text).into_iter().collect::<Vec<_>>();
+        assert_eq!(declared("interface /* embedded */ `Api`"), ["Api"]);
+        assert_eq!(declared("typealias Api = Local"), ["Api"]);
+        assert_eq!(declared("interface ApiProvider { fun get(): Api }"), ["ApiProvider"]);
+        let names = |text, name| header_names(text, name).unwrap().into_iter().collect::<Vec<_>>();
+        assert_eq!(names("interface A : B, c.D<E> { val f: F }\ninterface G : H", "A"), ["B", "D", "E", "c"]);
+        assert_eq!(names("typealias `A` = `B` // C", "A"), ["B"]);
+        assert_eq!(names("import x.Real as B\ninterface A : B {}", "A"), ["B", "Real"]);
+        assert!(names("interface A : B {}", "C").is_empty());
     }
     fn same(a: &str, b: &str) { assert_eq!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }
     fn differs(a: &str, b: &str) { assert_ne!(k(a.as_bytes()), k(b.as_bytes()), "{a}\n{b}"); }

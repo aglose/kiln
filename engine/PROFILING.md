@@ -82,7 +82,7 @@ A focused run compared the earlier PR build (`8e160a6`) and the updated release 
 
 These three edits totaled 122.00 s before and 41.02 s after. The two runs produced identical signed APKs, source diagnostics for the edited scorer and normalized lookup rows for the three profiled modules at each step. All 1,431 generated files and schemas in the 59 skipped downstream modules matched the baseline rerun. This earlier run used four pinned processor sets.
 
-The profiler summary now counts KSP steps across modules, including restorations, and full retries after Metro lookup checks. DuckChat still recompiles the whole module when Kotlin could change the method order of generated delegates.
+The profiler summary now counts KSP steps across modules, including restorations, and full retries after Metro lookup checks. In these runs DuckChat still recompiled the whole module for its generated delegates.
 
 ## What the numbers mean
 
@@ -96,9 +96,9 @@ For before and after comparisons, keep the checkout, module order, CLI arguments
 
 ## Interpreting generated Kotlin delegation
 
-Kotlin can emit delegated methods in a different order when a local interface comes from a previous build's class files. To preserve clean APK bytes, Tandoor can force a full compile of the affected module. Look for `full compilation for generated Kotlin delegation` in the Kotlin step's `why` field in `tandoor build --json`.
+Kotlin can emit delegated methods in a different order when a local interface comes from a previous build's class files. To preserve clean APK bytes, an incremental compile always includes the generated wrappers and the module's own sources of their interfaces, with everything these interfaces can inherit from. Tandoor finds these sources by the names of the types, so a name that is declared twice brings both files. When it cannot tell which interface a wrapper uses, it compiles the whole module. Look for `full compilation for generated Kotlin delegation` in the Kotlin step's `why` field in `tandoor build --json`.
 
-An unchanged KSP wrapper can still compile incrementally when its simple, explicitly imported delegate is an interface in another project's class directory. Tandoor checks the live class file, unchanged classpath and source list, and rules out local declarations and aliases. Ambiguous delegates and unsupported syntax keep the fallback. Ordinary typed `by lazy` properties and comments alone do not trigger it. The [KSP fixture](tests/ksp_edits.py) exercises both local and imported delegates with `--custom` and compares incremental outputs with clean builds.
+This covers simple delegates such as `class Wrapper(x: Api) : Api by x`, with an interface of the module or of a dependency. Generic delegates, import aliases and other syntax keep the fallback. Ordinary typed `by lazy` properties and comments alone do not trigger it. The [KSP fixture](tests/ksp_edits.py) exercises both local and imported delegates with `--custom`, and the [delegation fixture](tests/ksp_delegates.py) edits modules with and without Metro. Both compare incremental outputs with clean builds.
 
 ## Threads and heap
 

@@ -80,7 +80,7 @@ def build(root, label, *flags, expect=None):
         assert any(s["step"] == ":app kotlin" and expect in s["why"]
                    for s in report["steps"]), (label, report["steps"])
     if label == "custom block":
-        assert any(s["step"] == ":app kotlin" and "generated Kotlin delegation" in s["why"]
+        assert any(s["step"] == ":app kotlin" and "module-wide Metro lookups" in s["why"]
                    for s in report["steps"]), report["steps"]
     if label == "external block":
         assert any(s["step"] == ":app kotlin" and "full compilation" not in s["why"]

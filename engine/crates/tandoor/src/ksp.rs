@@ -6,50 +6,51 @@ use crate::{
     shape,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
 
-/// A delegation to a class-path interface always sees a binary declaration.
-/// A local one can see source on a clean build and a class file on an edit.
-/// Do not infer ownership from a short name or stale cached class descriptions.
-pub fn may_delegate(output: &Path, old: &Rec, current: &Rec, classpath: &[PathBuf]) -> Res<bool> {
-    let mut targets = std::collections::BTreeSet::new();
+/// What an incremental compile has to include so that generated delegation comes
+/// out as in a clean build. Kotlin orders the delegated methods by the source of
+/// an interface, or by its class file when only the wrapper is compiled. So the
+/// wrappers go together with the sources of their interfaces and of everything
+/// these could inherit from. An interface of a dependency is a class file in a
+/// clean build, too, but its order may change without a change of its ABI.
+/// `None`: something is not understood, only a compile of the whole module is safe.
+pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Option<BTreeSet<String>>> {
+    let read = |name: &str, digest: &str| -> Res<Option<String>> {
+        let bytes = fs::read(name).map_err(err(Path::new(name)))?;
+        Ok(String::from_utf8(bytes).ok().filter(|text| &blake3::hash(text.as_bytes()).to_hex()[..32] == digest))
+    };
+    let (mut together, mut names) = (BTreeSet::new(), BTreeSet::new());
     for (name, digest) in &current.files {
-        let file = Path::new(name);
-        if !file.starts_with(output) || !name.ends_with(".kt") { continue; }
-        let text = fs::read_to_string(file).map_err(err(file))?;
-        if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return Ok(true); }
+        if !Path::new(name).starts_with(output) || !name.ends_with(".kt") { continue; }
+        let Some(text) = read(name, digest)? else { return Ok(None) };
         if !text.contains("by") { continue; }
-        let Some(types) = shape::delegated_types(&text) else { return Ok(true) };
-        if !types.is_empty() && old.files.get(name) != Some(digest) { return Ok(true); }
-        targets.extend(types);
+        let Some(types) = shape::delegates(&text) else { return Ok(None) };
+        if !types.is_empty() { together.insert(name.clone()); }
+        names.extend(types.into_iter().map(|t| t.0));
     }
-    if targets.is_empty() { return Ok(false); }
-    if old.saw != current.saw || !old.files.keys().eq(current.files.keys()) { return Ok(true); }
-    let dirs: Vec<_> = classpath.iter().filter(|d| d.is_dir()).collect();
-    for target in &targets {
-        let mut found = false;
-        for dir in &dirs {
-            let file = dir.join(format!("{target}.class"));
-            let bytes = match fs::read(&file) {
-                Ok(bytes) => bytes,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return Ok(true),
-            };
-            if found || !shape::refs(&bytes).is_ok_and(|r| r.name == *target && r.access & 0x0200 != 0) {
-                return Ok(true);
-            }
-            found = true;
-        }
-        if !found { return Ok(true); }
+    if names.is_empty() { return Ok(Some(together)); }
+    let mut texts = Vec::with_capacity(current.files.len());
+    for (name, digest) in &current.files {
+        let Some(text) = read(name, digest)? else { return Ok(None) };
+        texts.push((name, text));
     }
-    for (file, digest) in &current.files {
-        let Ok(text) = fs::read_to_string(file) else { return Ok(true) };
-        if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest
-            || targets.iter().any(|path| shape::declares_type(&text, path.rsplit('/').next().unwrap())) {
-            return Ok(true);
+    let mut declared: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (i, (_, text)) in texts.iter().enumerate() {
+        for name in shape::declared_types(text) { declared.entry(name).or_default().push(i); }
+    }
+    // By name alone, whatever its package: a file too many only costs its compilation.
+    let mut todo: Vec<String> = names.iter().cloned().collect();
+    while let Some(name) = todo.pop() {
+        for &i in declared.get(name.as_str()).into_iter().flatten() {
+            let (file, text) = &texts[i];
+            // Kotlin reads Java from its source in every compile.
+            if file.ends_with(".kt") { together.insert(file.to_string()); }
+            let Some(more) = shape::header_names(text, &name) else { return Ok(None) };
+            todo.extend(more.into_iter().filter(|n| names.insert(n.to_string())).map(str::to_string));
         }
     }
-    Ok(false)
+    Ok(Some(together))
 }
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Debug)]
@@ -323,25 +324,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_generated_kotlin_can_trigger_the_delegation_fallback() {
+    fn generated_wrappers_are_compiled_with_the_sources_of_their_interfaces() {
         use crate::files;
         let root = std::env::temp_dir().join(files::unique());
         let output = root.join("ksp");
-        let generated = output.join("kotlin/Wrapper.kt");
         let mut inputs = Rec::default();
-        for file in [root.join("src/User.kt"), output.join("java/By.java"), generated.clone()] {
-            inputs.files.insert(crate::engine::s(&file), String::new());
-        }
-        let initial = b"class Nearby(val bytes: Int)";
-        files::write(&generated, initial).unwrap();
-        inputs.files.insert(crate::engine::s(&generated), blake3::hash(initial).to_hex()[..32].to_string());
-        assert!(!may_delegate(&output, &inputs, &inputs, &[]).unwrap());
-        files::write(&generated, b"class Changed").unwrap();
-        assert!(may_delegate(&output, &inputs, &inputs, &[]).unwrap());
-        let local = b"class Wrapper(x: Api) : Api\nby/* delegate */ x";
-        files::write(&generated, local).unwrap();
-        inputs.files.insert(crate::engine::s(&generated), blake3::hash(local).to_hex()[..32].to_string());
-        assert!(may_delegate(&output, &inputs, &inputs, &[]).unwrap());
+        let put = |inputs: &mut Rec, name: &str, text: &str| {
+            let file = root.join(name);
+            files::write(&file, text.as_bytes()).unwrap();
+            inputs.files.insert(crate::engine::s(&file), blake3::hash(text.as_bytes()).to_hex()[..32].to_string());
+        };
+        let of = |inputs: &Rec| delegated_sources(&output, inputs).unwrap().map(|files| {
+            files.iter().map(|f| f.strip_prefix(&crate::engine::s(&root)).unwrap()[1..].to_string()).collect::<Vec<_>>()
+        });
+        put(&mut inputs, "src/User.kt", "class User(x: Api) : Api by x");
+        put(&mut inputs, "ksp/java/By.java", "class By {}");
+        put(&mut inputs, "ksp/kotlin/Nearby.kt", "class Nearby(val bytes: Int)");
+        // Handwritten delegation is not looked at.
+        assert_eq!(of(&inputs).unwrap(), [""; 0]);
+        // An interface of a dependency.
+        put(&mut inputs, "ksp/kotlin/Wrapper.kt", "class Wrapper(x: Api) : Api\nby/* delegate */ x");
+        assert_eq!(of(&inputs).unwrap(), ["ksp/kotlin/Wrapper.kt"]);
+        // Its own ones, through Java, an alias and another spelling.
+        put(&mut inputs, "src/Api.kt", "import a.Base as Parent\ninterface Api : Parent { val other: Other }");
+        put(&mut inputs, "src/Base.kt", "interface Base : Old");
+        put(&mut inputs, "src/Old.java", "interface Old extends Root {}");
+        put(&mut inputs, "src/Root.kt", "typealias Root = Real");
+        put(&mut inputs, "src/Real.kt", "interface Real");
+        put(&mut inputs, "src/Other.kt", "interface Other");
+        assert_eq!(of(&inputs).unwrap(), ["ksp/kotlin/Wrapper.kt", "src/Api.kt", "src/Base.kt", "src/Real.kt", "src/Root.kt"]);
+        // Not understood, or changed since it was hashed.
+        let good = inputs.clone();
+        put(&mut inputs, "ksp/kotlin/Wrapper.kt", "class Wrapper(x: Api<Int>) : Api<Int> by x");
+        assert!(of(&inputs).is_none());
+        assert!(of(&good).is_none());
         files::remove(&root).unwrap();
     }
 

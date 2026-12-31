@@ -80,6 +80,8 @@ jobs:
         run: python3 -u engine/tests/kapt.py
       - name: Compare KSP-generated Kotlin delegates after edit, undo and clean builds
         run: env -u CI python3 -u engine/tests/ksp_edits.py --files 6 --custom
+      - name: Compare modules with generated delegates after edits with clean builds
+        run: env -u CI python3 -u engine/tests/ksp_delegates.py
       - name: Compare Metro lookup records after Room edits with clean builds
         run: env -u CI python3 -u engine/tests/ksp_edits.py --files 6 --rounds 1 --check-steps
       - name: Explain Kotlin lookup hits, skips and failed builds

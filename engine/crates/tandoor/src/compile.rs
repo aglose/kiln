@@ -885,7 +885,7 @@ impl Engine {
             if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
             // A local delegated interface can yield a different method order
             // when Kotlin sees a class file instead of its source.
-            if text.contains("by") && !crate::shape::delegated_types(&text)?.is_empty() { return None; }
+            if text.contains("by") && !crate::shape::delegates(&text)?.is_empty() { return None; }
             // A JVM package override can put obsolete package parts in a
             // different metadata bucket from the one Kotlin invalidates.
             if text.contains("JvmPackageName") { return None; }
@@ -1043,8 +1043,9 @@ impl Engine {
         // Kotlin can emit delegated methods in a different order when the
         // interface comes from a previous class file instead of source. In
         // DuckDuckGo this changes 16 KSP wrappers after an unrelated edit.
-        // Keep no-op and lookup skips above. Once a compile is necessary,
-        // compile the whole module if generated delegation could target local source.
+        // Keep no-op and lookup skips above. Once a compile is necessary, it
+        // includes the wrappers and the sources of their interfaces. The whole
+        // module is compiled if it is not certain which ones these are.
         // Restoring a verified whole result never mixes source and binary
         // declarations. Keep it eligible even if partial compilation is unsafe.
         // A failed whole-target KMP compile forgets the step but leaves the
@@ -1094,13 +1095,15 @@ impl Engine {
         } else { None };
         let metro_edit = old.as_ref().zip(metro_inputs.as_ref())
             .and_then(|(o, inputs)| crate::metro::eligible(o, &r, inputs));
-        // Local delegates still require a whole compile. Keep an exact result
-        // for undo in the same bounded history as the application.
+        // Changes that Metro does not let through still require a whole
+        // compile, which wrappers make long. Keep an exact result for undo in the same bounded history as the application.
         let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
-        let delegation = (old.is_some() || delegated_library)
-            && ksp::may_delegate(&at.join("ksp"), old.as_ref().unwrap_or(&r), &r, &c.jars)?;
+        let together = if old.is_some() || delegated_library || can_seed {
+            ksp::delegated_sources(&at.join("ksp"), &r)?
+        } else { Some(BTreeSet::new()) };
+        let delegation = together.as_ref().is_none_or(|files| !files.is_empty());
         let old = match old {
-            Some(o) if delegation => {
+            Some(o) if together.is_none() => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for generated Kotlin delegation"));
                 None
@@ -1114,7 +1117,11 @@ impl Engine {
             }
             other => other,
         };
-        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; }
+        let include = |modified: &mut Vec<String>| {
+            let more: Vec<String> = together.iter().flatten().filter(|f| !modified.contains(f)).cloned().collect();
+            modified.extend(more);
+        };
+        if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; } else { include(&mut modified); }
         self.begin(&step)?;
         let mut why = reason.unwrap_or_else(|| self.why(old.as_ref(), &r)); let t = Instant::now();
         // Check exact action cache before seeding or finalizing incremental request flags.
@@ -1153,10 +1160,11 @@ impl Engine {
                         let seed_rem: Vec<String> = seed.files.keys().filter(|f| !r.files.contains_key(*f)).cloned().collect();
                         let total_changed = seed_mod.len() + seed_rem.len();
                         if total_changed > 0 && total_changed * 4 <= r.files.len()
-                            && !ksp::may_delegate(&at.join("ksp"), &seed, &r, &c.jars)?
+                            && together.is_some()
                             && self.restore_seed(&seed_dir, &at, &["kotlin", "names", "ic"], &tree)
                         {
                             modified = seed_mod;
+                            include(&mut modified);
                             removed = seed_rem;
                             why = format!("incremental Kotlin from local seed ({total_changed} changed files)");
                             old = Some(seed);
