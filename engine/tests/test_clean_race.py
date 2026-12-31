@@ -60,7 +60,7 @@ class CleanRace(unittest.TestCase):
         rows = [[0, 0, 0, 2, [], ":a kotlin"], [0, 1, 0, 5, [], ":b dex"], [0, 2, 2, 6, [0], ":c shrink"], [9, 0, 9, 1, [], ":c apk"]]
         found = race.analyse(rows, 12)
         self.assertEqual(found["path"], [[":a kotlin", 2], [":c shrink", 6], [":c apk", 1]])
-        self.assertEqual((found["graph_seconds"], found["path_seconds"], found["outside_seconds"]), (10, 9, 2))
+        self.assertEqual((found["graph_seconds"], found["path_seconds"], found["outside_seconds"]), (9, 9, 3))
         self.assertEqual(found["on_path"], {"R8": 6, "Kotlin": 2, "Tandoor": 1})
 
     def test_gradle_profile_skips_totals(self):

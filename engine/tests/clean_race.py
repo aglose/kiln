@@ -660,7 +660,7 @@ def analyse(rows, wall):
     graphs = defaultdict(dict)
     for graph, step, start, took, after, name in rows:
         graphs[graph][step] = (start, took, after, name)
-    path, end = [], 0
+    path = []
     for graph in sorted(graphs):
         steps, best = graphs[graph], {}
         # A step starts after all that it waits for, so the start gives an order.
@@ -673,14 +673,17 @@ def analyse(rows, wall):
             chain.append(step)
             step = best[step][1]
         path += [[steps[s][3], round(steps[s][1], 2)] for s in reversed(chain)]
-        end = max([end, *(start + took for start, took, *_ in steps.values())])
+    # Lint, for one, is no step. It can run before the graph, between two of them or after.
+    busy = end = 0
+    for start, took in sorted((r[2], r[3]) for r in rows):
+        busy, end = busy + max(0, start + took - max(end, start)), max(end, start + took)
     sums, on_path = Counter(), Counter()
     for _, _, _, took, _, name in rows:
         sums[kind_of(name)] += took
     for name, took in path:
         on_path[kind_of(name)] += took
-    return dict(slowest=sorted(([r[5], round(r[3], 2)] for r in rows), key=lambda r: -r[1])[:14], path=path, graph_seconds=round(end, 2),
-                path_seconds=round(sum(on_path.values()), 2), outside_seconds=round(wall - end, 2),
+    return dict(slowest=sorted(([r[5], round(r[3], 2)] for r in rows), key=lambda r: -r[1])[:14], path=path, graph_seconds=round(busy, 2),
+                path_seconds=round(sum(on_path.values()), 2), outside_seconds=round(wall - busy, 2),
                 on_path={k: round(v, 1) for k, v in on_path.most_common()}, sums={k: round(v, 1) for k, v in sums.most_common()})
 
 
@@ -871,7 +874,7 @@ def profiles(metrics):
         text = lambda d: ", ".join(f"{k} {v:.1f}" for k, v in d.items())
         steps = lambda rows: ", ".join(f"{n} {s:.1f}" for n, s in rows)
         lines += [f"#### {m['app']} {m['case']}, runner {m['runner']}, one more build of each", "",
-                  f"- Tandoor {t['seconds']:.1f} s, of which {t['graph_seconds']:.1f} s in the graph and {t['outside_seconds']:.1f} s outside of it. The longest chain takes {t['path_seconds']:.1f} s: {text(t['on_path'])}",
+                  f"- Tandoor {t['seconds']:.1f} s, of which {t['graph_seconds']:.1f} s with a step at work and {t['outside_seconds']:.1f} s without one. The longest chain takes {t['path_seconds']:.1f} s: {text(t['on_path'])}",
                   f"- Chain: {steps(r for r in t['path'] if r[1] >= 0.3)}", f"- Slowest steps: {steps(t['slowest'])}", f"- Sum over all steps: {text(t['sums'])}",
                   f"- Gradle {g['seconds']:.1f} s. Slowest tasks: {steps(g['tasks'])}", f"- Sum over all tasks: {text(g['sums'])}", ""]
     return lines
