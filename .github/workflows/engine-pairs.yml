@@ -1,6 +1,6 @@
 name: Program pairs
 on:
-  push: { branches: [bench/ahead-of-time], paths: [engine/tests/ahead/pairs.json] }
+  push: { branches: [bench/native-parity-check], paths: [engine/tests/ahead/pairs.json] }
 permissions: { contents: read, actions: read }
 jobs:
   plan:
@@ -11,13 +11,10 @@ jobs:
         with: { persist-credentials: false }
       - id: p
         run: echo "jobs=$(jq -c . engine/tests/ahead/pairs.json)" | tee -a "$GITHUB_OUTPUT"
-      # "later" is the engine of another branch, whose R8 gives C2 less to do.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with: { persist-credentials: false, ref: perf/r8-less-c2, path: later }
       - run: |
           mkdir engines
-          cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml && cp engine/target/release/tandoor engines/tandoor
-          cargo build --release --locked -p tandoor --manifest-path later/engine/Cargo.toml && cp later/engine/target/release/tandoor engines/later
+          cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml
+          cp engine/target/release/tandoor engines/tandoor
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: engine, path: engines/, retention-days: 7 }
   pairs:
@@ -55,7 +52,12 @@ jobs:
           lscpu | grep 'Model name'
           [ -d /home/runner/native ] || exit 0
           gunzip -c /home/runner/native/tandoor-native-linux-x64.gz > "$PROGRAM" && chmod +x "$PROGRAM"
-          cat /home/runner/native/released.txt
+          case "$APP" in
+            homesafe) expected=4b6934330311bdf0282a7401f029c9b978256cb60311e93a001d4ff513d11d6b ;;
+            kotlinconf) expected=b2adbf036f7302ebafd8eb4287ebbc595fbdcc5291bfec96f08b272ba99d0786 ;;
+            *) exit 1 ;;
+          esac
+          echo "$expected  /home/runner/native/tandoor-native-linux-x64.gz" | sha256sum -c
       - run: python3 -Bu harness/engine/tests/ahead/pairs.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()

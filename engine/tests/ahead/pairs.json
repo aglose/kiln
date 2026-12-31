@@ -3,14 +3,28 @@
   "app": "kotlinconf",
   "case": "optimized",
   "runner": 1,
-  "settings": "off,later",
-  "small": "1"
+  "settings": "gradle,off,program",
+  "from": 52976650396
  },
  {
   "app": "homesafe",
   "case": "optimized",
   "runner": 1,
-  "settings": "off,later",
-  "small": "1"
+  "settings": "gradle,off,program",
+  "from": 52976650396
+ },
+ {
+  "app": "kotlinconf",
+  "case": "optimized",
+  "runner": 2,
+  "settings": "gradle,off,program",
+  "from": 52976650396
+ },
+ {
+  "app": "homesafe",
+  "case": "optimized",
+  "runner": 2,
+  "settings": "gradle,off,program",
+  "from": 52976650396
  }
 ]

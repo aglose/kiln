@@ -4,6 +4,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import clean_race as race
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import native_program
 
 PROGRAM = os.environ["PROGRAM"]
 usual = race.environment
@@ -13,8 +15,20 @@ SMALL = ["taskset", "-c", "0,1"] if os.environ.get("SMALL") else []
 race.environment = lambda tool: dict(usual(tool), **({"TANDOOR_NATIVE": setting["native"], **({"TANDOOR_HEAP": "3g"} if SMALL else {})} if tool == "tandoor" else {}))
 
 
-def reports():
-    return {str(f.relative_to(race.OUT / "tandoor")): hashlib.sha256(f.read_bytes()).hexdigest()[:12] for f in sorted((race.OUT / "tandoor").rglob("*.txt"))}
+def hashes(report):
+    # Compare outside of timing. Keep private file names, warnings and their bytes on this runner.
+    out = race.APP / ".tandoor"
+    paths = [out, *(race.STORE / n for n in ("dex", "synthetics", "desugaring", "desugared"))]
+    skip = {"state.json", "worker.log", "worker.pid", "program.log", "program.pid", "apk-state", "ic", "why.json", "native-counts"}
+    files = {}
+    for root in paths:
+        for f in root.rglob("*"):
+            if f.is_file() and not skip.intersection(f.relative_to(root).parts):
+                files[str(f.relative_to(race.RACE))] = native_program.sha256(f)
+    files["warnings"] = hashlib.sha256(json.dumps(report.get("warnings"), sort_keys=True).encode()).hexdigest()
+    if not files.get(str(Path(report["apk"]).resolve().relative_to(race.RACE)) if Path(report["apk"]).is_absolute() else str((race.APP / report["apk"]).relative_to(race.RACE))):
+        raise race.Failed("APK missing")
+    return files
 
 
 def main():
@@ -32,12 +46,19 @@ def main():
             row = dict(app=app, case=case, round=i + 1, setting=name, seconds=stats["seconds"], cpu=stats["cpu_seconds"], used_mib=stats["used_mib"], result=made["result"])
             if name != "gradle":
                 report = json.loads(output)
-                row["reports"] = reports()
-                row["native"] = (race.APP / ".tandoor").is_dir() and any((race.APP / ".tandoor").rglob("program.log"))
-                row["notes"] = sum("faster program" in w["message"] for w in report.get("warnings") or ())
-                row["steps"] = sorted(([s["step"], round(s["start"], 1), round(s["seconds"], 1)] for s in report.get("steps", ())), key=lambda s: -s[2])[:8]
-                same = made_first.setdefault("first", (row["result"], row["reports"]))
-                row["same"] = same == (row["result"], row["reports"])
+                files = hashes(report)
+                first = made_first.setdefault("first", files)
+                diff = [p for p in files.keys() | first.keys() if files.get(p) != first.get(p)]
+                row.update(files=len(files), differences=len(diff), same=not diff,
+                           resource_logs=sum(p.endswith("/r8/resources.txt") for p in diff),
+                           r8_metadata=sum(p.endswith("/r8/r8.json") for p in files),
+                           metadata_changes=sum(p.endswith("/r8/r8.json") for p in diff),
+                           warnings_changed="warnings" in diff,
+                           apk_changed=any(p.endswith(".apk") for p in diff))
+                events = [line for f in (race.APP / ".tandoor").rglob("native-counts") for line in f.read_text().splitlines()]
+                row.update(native=bool(events), shrink=events.count("shrink"), fallback=events.count("failed"))
+                if name == "program" and (row["fallback"] or (case == "optimized" and not (row["shrink"] and row["r8_metadata"]))):
+                    row["same"] = False
             rows.append(row)
             print(json.dumps(row), flush=True)
             Path("pairs.json").write_text(json.dumps(rows, indent=1))
@@ -49,9 +70,13 @@ def build(name, offline=True):
     tool = "gradle" if name == "gradle" else "tandoor"
     setting["native"] = PROGRAM if name == "program" else "off"
     race.fresh(tool)
+    if name == "program":
+        expected = Path("/home/runner/native/released.txt").read_text().split()[0]
+        if native_program.key(native_program.jars(race.APP, "d8")) != expected:
+            raise race.Failed("program and lock disagree")
     race.forget_derived()
     race.settle()
-    output, stats = race.measured(race.APP, race.environment(tool), [*SMALL, *race.command(tool, offline, engine="later" if name == "later" else "tandoor")], name)
+    output, stats = race.measured(race.APP, race.environment(tool), [*SMALL, *race.command(tool, offline, engine="tandoor")], name)
     race.stop_all()
     return output, stats
 

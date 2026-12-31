@@ -439,7 +439,11 @@ impl Engine {
         };
         // R8 reserves the memory of all steps.
         if shrink { self.compiler.workers.close(); self.finish_compiler_plan(); }
-        match self.compiler.programs.request(m.clone(), false, |alone| self.start_program(file, alone)) {
+        let result = self.compiler.programs.request(m.clone(), false, |alone| self.start_program(file, alone));
+        use std::io::Write;
+        writeln!(fs::OpenOptions::new().append(true).create(true).open(self.dir.join("native-counts")).unwrap(), "{}",
+                 if matches!(result, Ok(Ok(_))) { m.get("step").unwrap() } else { "failed" }).unwrap();
+        match result {
             Ok(Ok(a)) => Some(a),
             Ok(Err(_)) => { if !self.compiler.programs.usable() { self.compiler.program.give_up(); } None }
             Err(_) => { self.compiler.program.give_up(); None }
