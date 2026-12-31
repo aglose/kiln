@@ -811,15 +811,16 @@ fn debug_plan(sizes: impl Iterator<Item = u64>) -> KotlinPlan {
     if total >= 256 * 1024 { KotlinPlan::DebugC1 } else { KotlinPlan::Default }
 }
 
-/// Kotlin and D8 compete for the same CPUs during debug builds. Wait for
-/// four times as much activity before spending CPU on tier 4 compilation.
+/// Kotlin and D8 compete for the same CPUs during debug builds. In large
+/// one-shot builds, limit the work C1 spends inlining methods while it
+/// profiles them and wait for four times as much activity before tier 4.
 fn worker_jit(stays: bool, shrink: bool, plan: KotlinPlan) -> &'static [&'static str] {
     if stays { return &[]; }
     if shrink { return &["-XX:FreqInlineSize=100"]; }
     match plan {
         KotlinPlan::Default | KotlinPlan::DebugC1 => &["-XX:TieredStopAtLevel=1"],
         KotlinPlan::Long => &["-XX:FreqInlineSize=40"],
-        KotlinPlan::DebugTiered => &["-XX:FreqInlineSize=40", "-XX:Tier4InvocationThreshold=20000",
+        KotlinPlan::DebugTiered => &["-XX:C1MaxInlineSize=15", "-XX:FreqInlineSize=40", "-XX:Tier4InvocationThreshold=20000",
             "-XX:Tier4MinInvocationThreshold=2400", "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"],
     }
 }
@@ -877,7 +878,7 @@ fn one_shot_workers_choose_jit_by_job() {
     assert_eq!(worker_jit(false, false, Default), ["-XX:TieredStopAtLevel=1"]);
     assert_eq!(worker_jit(false, false, DebugC1), worker_jit(false, false, Default));
     let debug = worker_jit(false, false, DebugTiered);
-    assert_eq!(debug, ["-XX:FreqInlineSize=40", "-XX:Tier4InvocationThreshold=20000",
+    assert_eq!(debug, ["-XX:C1MaxInlineSize=15", "-XX:FreqInlineSize=40", "-XX:Tier4InvocationThreshold=20000",
         "-XX:Tier4MinInvocationThreshold=2400", "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"]);
     assert!(R8_THRESHOLDS.iter().all(|flag| !debug.contains(flag)));
 }
