@@ -61,8 +61,8 @@ pub struct Outside {
 /// Per source below `dir` its [`shape::frame`].
 pub fn frames(dir: &Path, r: &Rec, old: Option<&Rec>) -> BTreeMap<String, String> {
     r.files.iter().filter(|(file, _)| file.ends_with(".kt") && Path::new(file).starts_with(dir)).filter_map(|(file, digest)| {
-        if let Some(o) = old.filter(|o| o.files.get(file) == Some(digest)) {
-            return o.frames.get(file).map(|f| (file.clone(), f.clone()));
+        if let Some(f) = old.filter(|o| o.files.get(file) == Some(digest)).and_then(|o| o.frames.get(file)) {
+            return Some((file.clone(), f.clone()));
         }
         let text = fs::read_to_string(file).ok()?;
         if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
@@ -126,6 +126,8 @@ impl Engine {
     pub fn outside_metro(&self, at: &Path, m: &str, old: &Rec, new: &Rec, delegation: &crate::ksp::Delegation) -> Res<Option<Edit>> {
         let changed: Vec<&String> = new.files.iter().filter(|(f, h)| old.files.get(*f) != Some(*h)).map(|x| x.0).collect();
         if old.key != new.key || !old.files.keys().eq(new.files.keys())
+            || !old.saw.iter().map(|(id, _)| id).eq(new.saw.iter().map(|(id, _)| id))
+            || old.compiled.len() != new.compiled.len()
             || changed.iter().any(|f| !new.frames.contains_key(*f) || old.frames.get(*f) != new.frames.get(*f)) { return Ok(None); }
         let names = self.names(m);
         if !names.known() || names.every.is_empty() { return Ok(None); }

@@ -979,6 +979,7 @@ impl Engine {
                     // A later edit still has to match those exact snapshots.
                     r.compiled = o.compiled.clone();
                     r.gives = o.gives.clone();
+                    r.frames = o.frames.clone();
                     self.done(&step, r); return Ok(());
                 }
                 reason = Some(evidence);

@@ -168,6 +168,26 @@ public final class AndroidTest {
         check("shared graph lookup restored", Arrays.binarySearch(aliased, Names.hash("graph", "SharedService")) >= 0);
         check("old receiver probe retired", Arrays.binarySearch(aliased, Names.hash("base.Parent", "Widget")) < 0);
         check("new receiver probe saved", Arrays.binarySearch(aliased, Names.hash("base.Parent", "Item")) >= 0);
+
+        // Changing a parameter type is not evidence that an ordinary read
+        // shared by all sources can be copied into the new row.
+        for (String mode : List.of("silent", "ordinary", "new witness read", "whole", "ok")) {
+            full.save(saved, false, files);
+            byte[] original = Files.readAllBytes(saved);
+            var sig = new Names(new Msg().put("verify-metro", "true")
+                .put("modified", "Screen.kt").put("modified", "Other.kt").put("witness", "Other.kt"));
+            sig.recordLookup("Other.kt", "demo", null, "Widget");
+            if (!mode.equals("silent")) sig.recordLookup("Screen.kt", "demo", null, "NewType");
+            if (!mode.equals("ordinary")) sig.recordLookup("Screen.kt", "demo", null, "Widget");
+            if (mode.equals("new witness read")) sig.recordLookup("Other.kt", "demo", null, "NewType");
+            if (mode.equals("whole")) sig.recordLookup("Graph.kt", "demo", null, "Widget");
+            check("signature evidence " + mode, sig.save(saved, true, files) == mode.equals("ok"));
+            if (!mode.equals("ok")) check("rejected signature is atomic", Arrays.equals(original, Files.readAllBytes(saved)));
+        }
+        row = Names.load(saved).get("Screen.kt");
+        check("signature retains witnessed plugin read", Arrays.binarySearch(row, Names.hash("graph", "SharedService")) >= 0);
+        check("signature retires receiver", Arrays.binarySearch(row, Names.hash("base.Parent", "Widget")) < 0);
+        check("signature records new type", Arrays.binarySearch(row, Names.hash("demo", "NewType")) >= 0);
     }
 
     // --- transform

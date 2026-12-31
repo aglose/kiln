@@ -172,7 +172,8 @@ pub fn frame(text: &str) -> Option<String> {
             | "operator" | "infix" | "tailrec" => { start.get_or_insert(i); i = end; }
             "fun" => {
                 match body(b, end) {
-                    Some((_, close)) if !annotated => {
+                    Some((_, close)) if !annotated && !b[i..close].contains(&b'@')
+                        && !b[i..close].windows(2).any(|w| w == b"${") => {
                         kept.push_str(&code[from..start.unwrap_or(i)]);
                         kept.push('\n');
                         from = close;
@@ -851,6 +852,8 @@ mod tests {
         same("@Inject class A(b: B) { val c = 1 }", "@Inject class A(b: B) {\n    override fun a(): C { return c { 1 } }\n    val c = 1 }");
         same("class A", "class A\nfun <T : B<T>> T.f(x: Int = g { 1 }): (Int) -> Unit { x() }");
         differs("@Inject class A(b: B)", "@Inject class A(b: B, c: C)");
+        differs("fun read(x: Int) { }", "fun read(@Inject x: Int) { }");
+        differs("fun read(x: Int) { }", "fun read(x: @Inject Int) { }");
         differs("@Inject class A(b: B)", "class A(b: B)");
         differs("interface A { fun a(): B }", "interface A { fun a(): C }");
         differs("class A { @Provides fun a(): B { return B() } }", "class A { @Provides fun a(): C { return C() } }");

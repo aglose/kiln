@@ -272,6 +272,7 @@ final class Names implements CompilerLookupTracker {
     // An unchanged file reads what it did before. Anything new in its row comes
     // from a plugin and concerns every file, so the whole module is needed.
     private boolean verifyOutside(Map<String, long[]> previous, Set<String> sources, Map<String, long[]> updates) {
+        if (!sources.containsAll(previous.keySet()) || !of.keySet().containsAll(modified)) return false;
         for (String path : sources) if (path.endsWith(".kt") && !previous.containsKey(path)) return false;
         Set<Long> every = null;
         for (long[] row : previous.values()) {
@@ -280,18 +281,27 @@ final class Names implements CompilerLookupTracker {
             if (every == null) every = Arrays.stream(row).boxed().collect(java.util.stream.Collectors.toSet());
             else every.removeIf(h -> Arrays.binarySearch(row, h) < 0);
         }
-        if (every == null) return false;
+        if (every == null || every.isEmpty()) return false;
+        // Common ordinary references can disappear too. Only an independent
+        // omission in an unchanged file is evidence for a missing plugin read.
+        var omitted = new HashSet<Long>();
         for (String path : witnesses) {
             var fresh = of.get(path);
             var old = previous.get(path);
             if (fresh == null || old == null) return false;
             for (long h : fresh) if (Arrays.binarySearch(old, h) < 0) return false;
-            for (long h : old) if (!fresh.contains(h) && !every.contains(h)) return false;
+            for (long h : old) if (!fresh.contains(h)) {
+                if (!every.contains(h)) return false;
+                omitted.add(h);
+            }
         }
         for (var entry : of.entrySet()) {
             var row = new HashSet<>(entry.getValue());
             if (!previous.containsKey(entry.getKey()) || row.isEmpty()) return false;
-            row.addAll(every);
+            for (long h : every) if (!row.contains(h)) {
+                if (of.size() == previous.size() || !(omitted.contains(h) || GRAPH.contains(h))) return false;
+                row.add(h);
+            }
             var values = row.stream().mapToLong(x -> x).sorted().toArray();
             if (!Arrays.equals(values, previous.get(entry.getKey()))) updates.put(entry.getKey(), values);
         }
