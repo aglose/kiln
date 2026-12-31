@@ -29,7 +29,9 @@ def diagnostics(report):
 
 
 def check(root):
-    banner = fixture(root, 2)
+    # Metro requires a separate proof of its module-wide lookups. The
+    # original Metro fixture still exercises string edits across restarts.
+    banner = fixture(root, 2, metro=False)
     common = banner.parent
     android = root / "shared/src/androidMain/kotlin"
     platform = android / "Platform.kt"
