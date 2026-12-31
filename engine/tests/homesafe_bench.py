@@ -163,7 +163,7 @@ def measure(suite, work):
                     raise ValueError
                 if suite == "lint":
                     reports = lint_files(root, output)
-                    # The baseline remembers nothing, so after an edit this compares with a full analysis as well.
+                    # Both know what they said before the edit. The end of this compares with a run that knows nothing.
                     if references.setdefault(phase, reports) != reports:
                         raise ValueError
                     if name == "candidate":
