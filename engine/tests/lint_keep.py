@@ -419,6 +419,49 @@ import dev.zacsweers.metro.Inject
         assert shared == 1, shared
 
 
+def pages(p):
+    """Check the SDK lint JVM itself and compare all diagnostics with huge pages turned off."""
+    policy = Path("/sys/kernel/mm/transparent_hugepage/enabled")
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        available = "[madvise]" in policy.read_text().split()
+    except OSError:
+        available = False
+    inherited = " ".join(p.env.get(k, "") for k in ("JAVA_OPTS", "LINT_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"))
+    if "-XX:+UseTransparentHugePages" in inherited:
+        return  # The test cannot observe Tandoor choosing to leave it off.
+    explicit = any(name in inherited for name in ("UseTransparentHugePages", "UseLargePages", "LargePageSizeInBytes", "UseHugeTLBFS", "UseSHM"))
+    outputs = p.root / ".tandoor"
+    inputs = {path: path.read_bytes() for path in [p.root / "app/baseline.xml", p.root / "tandoor.lock"]}
+
+    def clean(threads, extra="", **env):
+        shutil.rmtree(outputs, ignore_errors=True)
+        options = p.env.get("LINT_OPTS", "") + " -XX:+PrintCommandLineFlags " + extra
+        report = p.lint(TANDOOR_THREADS=str(threads), LINT_OPTS=options, **env)
+        assert report["ok"] and report["reused"] == 0
+        flags = (outputs / "debug/lint-jobs.log").read_text().split()
+        assert "-XX:+PrintCommandLineFlags" in flags
+        # The shared lint JVM gets one GiB per concurrent report plus one.
+        requested = "-XX:+UseTransparentHugePages" in flags
+        if extra or env or threads == 2 or not available or explicit:
+            assert not requested
+        elif "-Xmx" not in inherited and "MaxHeapSize" not in inherited:
+            heap = next(int(f.split("=")[1]) for f in flags if f.startswith("-XX:MaxHeapSize="))
+            assert requested == (heap >= 4 * 1024**3)
+        files = {f: f.read_bytes() for pattern in ("lint/arguments.code", "lint/arguments.text", "*baseline*.xml")
+                 for f in outputs.rglob(pattern)}
+        assert len([f for f in files if f.suffix == ".code"]) == len(ALL)
+        assert all(path.read_bytes() == content for path, content in inputs.items())
+        return report, p.state(report), files
+
+    reference = clean("", "-XX:-UseTransparentHugePages")
+    if not explicit:
+        assert clean("", _JAVA_OPTIONS=p.env.get("_JAVA_OPTIONS", "") + " -XX:LargePageSizeInBytes=2m") == reference
+    assert clean(2) == reference
+    assert clean("") == reference
+
+
 def surprises(p):
     p.check("first run", ALL)
     # Nothing in the file gives this one away. Java asks for a proxy before it connects.
@@ -438,7 +481,7 @@ def surprises(p):
     p.check("nothing changed", set())
 
 
-GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, kotlin, surprises, compiler)}
+GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, kotlin, surprises, compiler, pages)}
 
 
 def main(names):
