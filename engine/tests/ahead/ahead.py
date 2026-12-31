@@ -584,6 +584,7 @@ def lanes(command, messages, width, cwd=RACE):
             print("a step failed", "" if HS.exists() else ("".join(answer)[-2500:] + log.read()[-2500:].decode(errors="replace")), flush=True)
             p.kill()
             return dict(failed=True)
+        ANSWERS.append("".join(answer))
         open_ -= 1
     took = time.monotonic() - start
     cpu = watch.sums()
@@ -591,6 +592,66 @@ def lanes(command, messages, width, cwd=RACE):
     p.stdin.close()
     _, _, usage = os.wait4(p.pid, 0)
     return dict(seconds=round(took, 2), cpu=cpu, rss_mib=usage.ru_maxrss // 1024)
+
+
+ANSWERS = []
+
+
+def difference(a, b):
+    """How two files differ, in numbers only."""
+    x, y = a.read_bytes(), b.read_bytes()
+    if x[:2] == b"PK":
+        from zipfile import ZipFile
+        l, r = ({i.filename: i for i in ZipFile(f).infolist()} for f in (a, b))
+        both = l.keys() & r.keys()
+        return dict(entries=[len(l), len(r), len(both)], order=list(l) == list(r), content=sum(l[n].CRC != r[n].CRC for n in both), kinds=Counter(Path(n).suffix for n in both if l[n].CRC != r[n].CRC).most_common(5),
+                    packed_only=sum(l[n].CRC == r[n].CRC and l[n].compress_size != r[n].compress_size for n in both), sizes=[len(x), len(y)])
+    if x[:4] == b"dex\n":
+        import struct
+        names = ("strings", "types", "protos", "fields", "methods", "classes", "data")
+        return dict(sizes=[len(x), len(y)], header={n: [struct.unpack_from("<I", z, 56 + 8 * i)[0] for z in (x, y)] for i, n in enumerate(names)}, bytes=sum(i != j for i, j in zip(x, y)))
+    l, r = x.split(b"\n"), y.split(b"\n")
+    only = Counter(l) - Counter(r), Counter(r) - Counter(l)
+    return dict(lines=[len(l), len(r)], only=[sum(o.values()) for o in only], moved=Counter(l) == Counter(r))
+
+
+def diff():
+    """Which outputs of R8 the program makes differently for HomeSafe, and whether the newer JDK in it is the reason. Names of R8's own files and numbers only."""
+    capture_homesafe()
+    program = IMAGES / "trained"
+    program.chmod(0o755)
+    args, theirs = shrink(root=HS)
+    jars, _ = [v for k, v in shrink()[1] if k == "d8"], None
+    m = with_tools(theirs, shrink()[1], {"d8"})
+    oracle = download("https://download.oracle.com/graalvm/25/archive/graalvm-jdk-25.0.4_linux-x64_bin.tar.gz", "oracle")
+    source, classes = HERE.parents[1] / "worker", WORK / "native-classes"
+    api = args[args.index("-cp") + 1].split(":")[1:]
+    subprocess.run([JAVA21 / "bin/javac", "--release", "17", "-nowarn", "-d", classes, "-cp", ":".join([*jars, *api]), source / "native/tandoor/Native.java", *(source / f"src/tandoor/{n}.java" for n in NATIVE)], check=True)
+    cp, sizes, config = ":".join([str(classes), *jars]), ["-Xmx6g", "-Xss8m"], WORK / "config"
+    settings = {"JVM today": [JAVA21 / "bin/java", *args], "program": [program, *sizes], "its classes on JDK 21": [JAVA21 / "bin/java", *sizes, "-cp", cp, "tandoor.Native"],
+                "its classes on JDK 25, traced": [oracle / "bin/java", f"-agentlib:native-image-agent=config-output-dir={config}", *sizes, "-cp", cp, "tandoor.Native"]}
+    kept = {}
+    for name, command in settings.items():
+        clean_outputs([m])
+        ANSWERS.clear()
+        row = lanes(command, [m], 1)
+        text = "".join(ANSWERS)
+        folder = kept[name] = WORK / f"kept-{len(kept)}"
+        folder.mkdir()
+        for k in ("out", "reports", "profileOut", "resOut", "javaOut"):
+            v = value(m, k)
+            if v and Path(v).exists():
+                (shutil.copytree if Path(v).is_dir() else shutil.copyfile)(v, folder / k)
+        say(what="R8 for the comparison", setting=name, **row, log=len(text), warnings=text.count("w: "), thrown=Counter(re.findall(r"\b(?:java|kotlin|com\.android\.tools)[\w.$]*(?:Exception|Error)\b", text)).most_common(9))
+        for f in sorted(kept["JVM today"].rglob("*")):
+            g = folder / f.relative_to(kept["JVM today"])
+            if f.is_file() and f.name != "resources.txt" and (not g.is_file() or f.read_bytes() != g.read_bytes()):
+                say(what="differs", setting=name, file=str(f.relative_to(kept["JVM today"])), **(difference(f, g) if g.is_file() else {"missing": True}))
+    time.sleep(5)
+    found = json.loads(next(config.glob("reachability-metadata.json")).read_text())
+    ours = lambda n: bool(re.match(r"(\[?L?)?(java|javax|jdk|sun|kotlin|kotlinx|com\.android\.tools|tandoor)\b", str(n)))
+    print("reflection:", [e.get("type") for e in found.get("reflection", []) if ours(e.get("type"))], flush=True)
+    print("resources:", [e.get("glob") for e in found.get("resources", [])], flush=True)
 
 
 def written(messages):
