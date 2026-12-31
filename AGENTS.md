@@ -1,15 +1,17 @@
 # For AI agents
 
-Tandoor makes Gradle builds start faster, without changing them. The recipes are skills in `.claude/skills/`; any agent can read them as plain text.
+Tandoor has two executables. The Rust engine (`engine/target/release/tandoor`) builds Kotlin and Android projects from XDL without Gradle. The Python companion (`./tandoor`, `./tandoorw`) reuses Gradle setup in CI. See the [quickstart](README.md#quickstart) and [measured comparison](README.md#benchmarks). Any agent can read the recipes in `.claude/skills/` as plain text.
 
 | Asked to | Read |
 |---|---|
-| try it on a project, say whether it is worth it | `.claude/skills/tandoor-spike/SKILL.md` |
+| evaluate the Gradle companion | `.claude/skills/tandoor-spike/SKILL.md` |
+| migrate from Bazel or Buck (Buck2) | [Configured target import](docs/migration.md). Start with `import --bazel //pkg:name --dry-run --json` or `--buck2`. Use a new output directory and verify the result against the original build. |
+| see why the engine rebuilt something | [Build explanations](engine/WHY.md) |
 | fix "the saved setup was not reused" or turn on the configuration cache | `.claude/skills/tandoor-config-cache/SKILL.md` |
-| add it to CI | `.claude/skills/tandoor-ci/SKILL.md` |
+| add it to CI | [Engine CI](engine/CI.md) or `.claude/skills/tandoor-ci/SKILL.md` for the companion |
 | use it next to greenlight, axiom, apksim, or any step that reads what Gradle made | `.claude/skills/tandoor-tools/SKILL.md` |
 | understand or tune what is skipped | `.claude/skills/tandoor-affected/SKILL.md` |
-| build without Gradle at all, or move build files to Tandoor | `.claude/skills/tandoor-import/SKILL.md`, and `engine/DESIGN.md` for how it works |
+| migrate a Gradle project to the engine | `.claude/skills/tandoor-import/SKILL.md`, and `engine/DESIGN.md` for how it works |
 | take it out again | `.claude/skills/tandoor-rollback/SKILL.md` |
 
 Rules: measure before and after with the same command; change one thing at a time; never claim a gain you did not measure; never push to a main branch; never put `GRADLE_ENCRYPTION_KEY` in a file or a log.
