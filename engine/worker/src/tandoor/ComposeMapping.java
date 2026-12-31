@@ -50,6 +50,7 @@ public final class ComposeMapping implements Tools.Run {
 
         // ProduceMappingFileTask uses all runtime classes. Preserve the order
         // of the inputs and JAR entries, and stabilize loose class traversal.
+        Tools.phase("ComposeScan");
         for (var input : Tools.all(in, "in")) {
             var path = Path.of(input);
             if (Files.isDirectory(path)) {
@@ -69,9 +70,10 @@ public final class ComposeMapping implements Tools.Run {
                 }
             }
         }
+        Tools.phase(null); Tools.phase("ComposeRender");
         var compose = new StringBuilder();
         invoke(writeProguardMapping, mapping, compose);
-        merge(source, target, compose);
+        Tools.phase(null); Tools.phase("ComposeMerge"); merge(source, target, compose); Tools.phase(null);
     }
 
     private static void append(Object mapping, Method named, Method bytesOnly, String name, byte[] bytes) throws Exception {

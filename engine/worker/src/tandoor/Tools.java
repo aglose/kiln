@@ -14,6 +14,25 @@ import tandoor.Worker.*;
  * in. Between the two sides only the types of the JDK and the interfaces here are shared.
  */
 public final class Tools {
+    public static final ThreadLocal<Deque<long[]>> times = ThreadLocal.withInitial(ArrayDeque::new);
+    public static final ThreadLocal<Deque<String>> titles = ThreadLocal.withInitial(ArrayDeque::new);
+    static final java.lang.management.ThreadMXBean tm = java.lang.management.ManagementFactory.getThreadMXBean();
+    static final com.sun.management.OperatingSystemMXBean os = (com.sun.management.OperatingSystemMXBean)java.lang.management.ManagementFactory.getOperatingSystemMXBean();
+    public static void phase(String label) {
+        if (!Thread.currentThread().getName().equals("step")) return;
+        var t=times.get(); var q=titles.get();
+        if (label != null) {
+            q.push(label);
+            t.push(new long[]{System.nanoTime(),tm.getCurrentThreadCpuTime(), t.size()<3?os.getProcessCpuTime():0});
+        } else if (!t.isEmpty()) {
+            var prev=t.pop(); var name=q.pop(); long wall=System.nanoTime()-prev[0], cpu=tm.getCurrentThreadCpuTime()-prev[1];
+            if (t.size()<3 && wall>1000000 && name.matches("[a-zA-Z0-9 ()+_/-]{1,80}")) record(t.size()+" "+name+" "+wall/1000+" "+cpu/1000+" "+(os.getProcessCpuTime()-prev[2])/1000);
+        }
+    }
+    public static synchronized void record(String line) {
+        try { Files.writeString(Path.of("/tmp/dex-phases"),line+"\n",StandardOpenOption.CREATE,StandardOpenOption.APPEND); }
+        catch (Exception e) { throw new RuntimeException(e); }
+    }
     /** One step on the tool's side: the request, where answers go, where messages go. */
     public interface Run { void run(Map<String, List<String>> in, BiConsumer<String, String> out, BiConsumer<String, String> log) throws Exception; }
     /** Changes one class. The same array back means: nothing to change. Called from several threads. */

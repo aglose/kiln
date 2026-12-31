@@ -35,7 +35,10 @@ public final class D8Tool implements Tools.Dexer {
             @Override public void accept(Origin from, Origin on) { if (from instanceof Class f && on instanceof Class o && !f.path.equals(o.path)) edges.add(new String[] { f.path, o.path }); }
             @Override public void finished() { }
         });
-        go(say, "D8", () -> D8.run(b.build(), pool(in)), in); files.check(); return edges;
+        Tools.phase("DexCall");
+        go(say, "D8", () -> D8.run(b.build(), pool(in)), in); files.check(); Tools.phase(null);
+        Tools.record("counts "+classes.size()+" "+edges.size()+" "+Tools.all(in,"dexClasspath").size()+" "+Tools.num(in,"threads","1")+" "+each);
+        return edges;
     }
 
     /**
@@ -118,14 +121,15 @@ public final class D8Tool implements Tools.Dexer {
             return JARS.compute(p, (k, old) -> { if (old != null && old.time == time && old.size == size) return old; try { return new Kept(time, size, new Jar(new ZipFile(p.toFile()), p)); } catch (IOException e) { throw new Tools.No("cannot read " + p + ": " + e.getMessage()); } }).of;
         } catch (IOException e) { throw new Tools.No("cannot read the jar " + p); }
     }
+    static final java.util.concurrent.atomic.LongAdder reads=new java.util.concurrent.atomic.LongAdder(),unique=new java.util.concurrent.atomic.LongAdder();
     private static final class Jar implements ClassFileResourceProvider {
-        private final ZipFile zip; private final Origin at; private final Set<String> names = new HashSet<>();
+        private final Set<String> read=ConcurrentHashMap.newKeySet(); private final ZipFile zip; private final Origin at; private final Set<String> names = new HashSet<>();
         /** R8 wants everything at once, and then reads on many threads. */
         @Override public void getProgramResources(java.util.function.Consumer<ProgramResource> to) { for (var n : names) to.accept(getProgramResource(n)); }
         Jar(ZipFile zip, Path p) { this.zip = zip; at = new PathOrigin(p); zip.stream().forEach(e -> { var n = e.getName(); if (ClassFiles.isClass(n)) names.add('L' + n.substring(0, n.length() - 6) + ';'); }); }
         @Override public Set<String> getClassDescriptors() { return names; }
         @Override public ProgramResource getProgramResource(String d) {
-            if (!names.contains(d)) return null; var n = d.substring(1, d.length() - 1) + ".class";
+            if (!names.contains(d)) return null; reads.increment(); if (read.add(d)) unique.increment(); var n = d.substring(1, d.length() - 1) + ".class";
             try (var s = zip.getInputStream(zip.getEntry(n))) { return ProgramResource.fromBytes(new ArchiveEntryOrigin(n, at), ProgramResource.Kind.CF, s.readAllBytes(), Set.of(d)); } catch (IOException e) { throw new UncheckedIOException("cannot read " + n + " in " + at, e); }
         }
         @Override public void finished(DiagnosticsHandler h) { }   // D8 is done with it, others are not
@@ -180,7 +184,7 @@ public final class D8Tool implements Tools.Dexer {
             // D8 says what is wrong through the handler. If it did not, its exception is all there is.
             if (say.errors.get() == 0) throw new Tools.No(tool + " failed: " + (e.getCause() == null ? e.getMessage() : e.getCause().toString()));
             throw new Tools.No(tool + " failed" + (say.sdk > 0 ? "; the code needs minSdk " + say.sdk + " or higher" : ""));
-        } finally { var p = POOL.get(); if (p != null) { POOL.remove(); p.shutdown(); } }
+        } finally { Tools.record("reads "+reads.sum()+" "+unique.sum()); var p = POOL.get(); if (p != null) { POOL.remove(); p.shutdown(); } }
     }
     static class Say implements DiagnosticsHandler {
         private final BiConsumer<String, String> log; final java.util.concurrent.atomic.AtomicInteger errors = new java.util.concurrent.atomic.AtomicInteger(); volatile int sdk;
