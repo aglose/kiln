@@ -18,7 +18,7 @@ def lookup_rows(output, root):
     # Source names include the checkout or generated-output path.
     result = {}
     for names in output.glob("playDebug/**/names"):
-        if not names.is_file() or names.parent.name.endswith("@test"):
+        if not names.is_file():
             continue
         module = names.relative_to(output).as_posix()
         with names.open("rb") as f:
@@ -108,7 +108,13 @@ def main():
                         f.write_bytes(data)
                 main.build("clean", r, clean=True, same=case)
                 clean = temp / f"clean-{r}"
+                # APK equality is established by build above. Prime included
+                # the filtered test, so run the identical test against clean
+                # outputs before comparing every production and test row.
+                main.build("test", 0, clean=True, clean_dir=clean)
                 expected = lookup_rows(clean, main.root)
+                if not any("@test/" in key for key, _ in expected):
+                    raise ValueError("missing clean test lookup rows")
                 for tool in (("main",) if screen else ("delegates", "candidate")):
                     arm = arms[tool]
                     actual = arm.app_rows if case == "app-signature" else lookup_rows(Path(arm.env["TANDOOR_OUT"]), arm.root)

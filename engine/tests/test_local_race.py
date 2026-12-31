@@ -272,7 +272,7 @@ class Stack(unittest.TestCase):
 
         def rows(root, count, name=1):
             out = root / "outputs"
-            for module in ("app", "duckchat-impl", "common-utils"):
+            for module in ("app", "duckchat-impl", "common-utils", "settings-api@test"):
                 at = out / "playDebug" / module
                 at.mkdir(parents=True, exist_ok=True)
                 with (at / "names").open("wb") as f:
@@ -285,6 +285,7 @@ class Stack(unittest.TestCase):
         with TemporaryDirectory() as folder:
             a, b = Path(folder) / "a", Path(folder) / "b"
             self.assertEqual(rows(a, 1), rows(b, 1))
+            self.assertEqual(len(rows(a, 1)), 8)
             self.assertNotEqual(rows(a, 1), rows(b, 1, 2))
             self.assertNotEqual(rows(a, 0), rows(b, -1))
 

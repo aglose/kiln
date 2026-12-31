@@ -177,14 +177,14 @@ class Arm:
         if self.tool != "gradle":
             self.socket = None
 
-    def build(self, case, revision, *, offline=True, clean=False, marker=None, same=None):
+    def build(self, case, revision, *, offline=True, clean=False, marker=None, same=None, clean_dir=None):
         test = case == "test"
         p = self.project
         args = command(p, self.tool, self.setting, test, offline, common_ic=self.common_ic)
         env = self.env
         if clean:
             args.append("--once")
-            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(self.temp / f"clean-{revision}"))
+            env = dict(env, TANDOOR_CACHE="off", TANDOOR_OUT=str(clean_dir or self.temp / f"clean-{revision}"))
         print(self.tool, revision, case, flush=True)
         stdout, row = run(self.root, env, args)
         if self.tool == "gradle":
