@@ -28,7 +28,7 @@ pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Result<BTreeSet<St
         if !text.contains("by") { continue; }
         let Some(types) = shape::delegates(&text) else { return unclear(name) };
         if !types.is_empty() { together.insert(name.clone()); }
-        names.extend(types.into_iter().map(|t| t.0));
+        names.extend(types);
     }
     if names.is_empty() { return Ok(Ok(together)); }
     let mut texts = Vec::with_capacity(current.files.len());

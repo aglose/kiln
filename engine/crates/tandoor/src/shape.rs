@@ -74,10 +74,10 @@ fn tokens(text: &str) -> Option<Vec<&str>> {
 fn identifier(s: &str) -> bool { !s.is_empty() && s.bytes().all(is_word) }
 
 /// Recognize only unambiguous generated "val x: Type by lazy" properties
-/// and simple ": Interface by x" supertypes. Give the name of each interface
-/// and, when it is imported, its path. Other forms require source
-/// compilation. Keep punctuation so expressions cannot join tokens.
-pub fn delegates(text: &str) -> Option<Vec<(String, Option<String>)>> {
+/// and simple ": Interface by x" supertypes. Give the name of each interface.
+/// Other forms require source compilation. Keep punctuation so expressions
+/// cannot join tokens.
+pub fn delegates(text: &str) -> Option<Vec<String>> {
     let tokens = tokens(text)?;
     if tokens.iter().any(|t| t.starts_with('"') && t.contains("${") && t.as_bytes().split(|&c| !is_word(c)).any(|w| w == b"by")) { return None; }
     let mut delegated = Vec::new();
@@ -95,23 +95,9 @@ pub fn delegates(text: &str) -> Option<Vec<(String, Option<String>)>> {
         }
         let [.., ":", target] = before else { return None };
         if !identifier(target) { return None; }
-        let mut path = None;
-        for (j, &item) in before.iter().enumerate() {
-            if item != "import" { continue; }
-            let mut end = j + 1;
-            while before.get(end + 1) == Some(&".") { end += 2; }
-            let last = before.get(end)?;
-            if before.get(end + 1) == Some(&"as") {
-                if before.get(end + 2) == Some(target) { return None; }
-                continue;
-            }
-            if last != target { continue; }
-            if path.is_some() || end == j + 1 { return None; }
-            let parts = before[j + 1..=end].iter().step_by(2).copied().collect::<Vec<_>>();
-            if !parts.iter().all(|part| identifier(part)) { return None; }
-            path = Some(parts.join("/"));
-        }
-        delegated.push((target.to_string(), path));
+        // Under another name the declaration would not be found by this one.
+        if before.windows(2).any(|w| w[0] == "as" && w[1].trim_matches('`') == *target) { return None; }
+        delegated.push(target.to_string());
     }
     Some(delegated)
 }
@@ -766,15 +752,16 @@ mod tests {
     #[test]
     fn only_simple_delegates_and_typed_lazy_properties_are_classified() {
         use super::{declared_types, delegates, header_names};
-        let api = |path: Option<&str>| Some(vec![("Api".to_string(), path.map(str::to_string))]);
+        let api = Some(vec!["Api".to_string()]);
         let generated = "import other.Api\nclass Wrapper(x: Api) : Api /* note */ by x {\n\
             val cache: Map<String, Set<Int>> by lazy { emptyMap() } // sort by name\n}";
-        assert_eq!(delegates(generated), api(Some("other/Api")));
-        assert_eq!(delegates("class Wrapper(x: Api): Api by x"), api(None));
-        assert_eq!(delegates("class W(x: Api) : Api by lazy { x }"), api(None));
+        assert_eq!(delegates(generated), api);
+        assert_eq!(delegates("class Wrapper(x: Api): Api by x"), api);
+        assert_eq!(delegates("class W(x: Api) : Api by lazy { x }"), api);
+        // KotlinPoet still quotes words that were keywords once.
+        assert_eq!(delegates("import a.`impl`.Api\nclass W(x: Api) : Api by x"), api);
         for source in [
             "import local.Api as Alias\nclass Wrapper(x: Alias) : Alias by x",
-            "import x.Api\nimport y.Api\nclass W(x: Api) : Api by x",
             "class W(x: Api) : Foo, Api by x",
             "class W(x: Api<String>) : Api<String> by x",
             "val x = \"${object : Api by a}\"",
