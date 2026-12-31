@@ -1195,8 +1195,23 @@ fn lint_tuning(options: &str, at_once: usize) -> Vec<&'static str> {
     // With three reports competing for CPU, compiling larger hot methods into
     // their callers costs more than lint saves. Keep explicit JVM settings.
     if at_once >= 3 && !options.contains("-XX:FreqInlineSize=") { o.push("-XX:FreqInlineSize=70"); }
+    // Large parallel lint runs benefit on Linux hosts that let the JVM request huge pages.
+    // Leave the JVM alone for smaller runs and when the kernel policy is absent or disabled.
+    if cfg!(target_os = "linux") && at_once >= 3 {
+        // HotSpot also reads _JAVA_OPTIONS after the command line. Respect page sizes there too.
+        let inherited = std::env::var("_JAVA_OPTIONS").unwrap_or_default();
+        if lint_huge_pages(options, &inherited, Path::new("/sys/kernel/mm/transparent_hugepage/enabled")) {
+            o.push("-XX:+UseTransparentHugePages");
+        }
+    }
     if !options.split_whitespace().any(|x| x.starts_with("-XX:+Use") && x.ends_with("GC")) { o.push("-XX:+UseParallelGC"); }
     o
+}
+
+fn lint_huge_pages(options: &str, inherited: &str, policy: &Path) -> bool {
+    let settings = ["UseTransparentHugePages", "UseLargePages", "LargePageSizeInBytes", "UseHugeTLBFS", "UseSHM"];
+    !settings.iter().any(|flag| options.contains(flag) || inherited.contains(flag))
+        && fs::read_to_string(policy).is_ok_and(|s| s.split_whitespace().any(|word| word == "[madvise]"))
 }
 
 /// How many modules one lint process looks at side by side. Each may need as much heap as lint has alone, and every
@@ -1246,6 +1261,28 @@ mod tests {
         assert!(!limited(2, 15 * 1024, 17, ""));
         assert!(!limited(4, 8 * 1024, 17, ""));
         assert!(!limited(4, 15 * 1024, 1, ""));
+    }
+
+    #[test]
+    fn huge_pages_require_kernel_support_and_no_explicit_page_settings() {
+        let file = std::env::temp_dir().join(crate::files::unique());
+        assert!(!super::lint_huge_pages("", "", &file));
+        for value in ["always madvise [never]", "[always] madvise never", "unknown"] {
+            std::fs::write(&file, value).unwrap();
+            assert!(!super::lint_huge_pages("", "", &file));
+        }
+        std::fs::write(&file, "always [madvise] never\n").unwrap();
+        assert!(super::lint_huge_pages("-Xmx4g", "-Duser.language=en", &file));
+        for flag in ["-XX:-UseTransparentHugePages", "-XX:+UseTransparentHugePages", "-XX:-UseLargePages",
+                     "-XX:+UseLargePages", "-XX:LargePageSizeInBytes=2m", "-XX:+UseHugeTLBFS", "-XX:+UseSHM"] {
+            assert!(!super::lint_huge_pages(flag, "", &file), "{flag}");
+            assert!(!super::lint_huge_pages("", flag, &file), "{flag}");
+        }
+        std::fs::remove_file(file).unwrap();
+        for (threads, memory, jobs) in [(2, 15 * 1024, 17), (4, 8 * 1024, 17), (4, 15 * 1024, 1)] {
+            let options = super::lint_tuning("", super::lint_at_once(threads, memory, jobs));
+            assert!(!options.contains(&"-XX:+UseTransparentHugePages"));
+        }
     }
 
     #[test]
