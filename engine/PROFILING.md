@@ -21,6 +21,12 @@ python3 -u engine/tests/duckduckgo_profile.py "$work/ddg" --report "$work/profil
 
 Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run. The harness clones the pinned checkout into a temporary folder and uses the [same strict migration](tests/duckduckgo_build.py) as the debug comparison. It replaces the imperative config patch task in that copy, disables the proprietary font and refuses any blocking import gap. The first build needs network access. Remove the temporary checkout and caches in `$work` once you have saved the report.
 
+## Compare Kotlin recompilation fanout
+
+Dispatch [DuckDuckGo incremental profile](../.github/workflows/engine-profile.yml) on the candidate branch with `fanout_baseline` set to a commit with the [same tracing support](WHY.md#measure-kotlin-recompilation-fanout). Leave it empty for the normal profile. The comparison runs on two hosts in opposite orders. Each host uses one pinned checkout and signing identity, a new warm server and fresh outputs per engine, and no action cache. Timings include tracing on both sides. Compare edits within each host and report undo separately.
+
+The comparison applies the real app, DuckChat, warning, alias and wildcard edits with undo. It then changes defaulted parameter types on the [local race](tests/local_edits.py) call chain from app to DuckChat to common utilities, retaining the preceding signature changes. Each corresponding signed APK and the three modules' lookup files must match. A separate offline clean build checks the final cumulative state. The artifacts include per-step compiler and KSP timings, requested files, observed file counts per round and available direct reader counts. File counts exclude retries and missing observations in the summary.
+
 ## Profile local and downstream KSP work
 
 Append `--modules common-utils --check-ksp` to check a dependency with many consumers, or `--metro --check-ksp` to include both app edits, DuckChat and the warning case. The check fails if the edited module or any downstream module runs or restores KSP for a body edit or the single alias edit. Wildcards and the combined case can still require KSP. The pinned import needs no [provider configuration](DESIGN.md#local-ksp-edits).
