@@ -6,7 +6,7 @@ jobs:
   capture:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    outputs: { parts: "${{ steps.plan.outputs.parts }}", from: "${{ steps.plan.outputs.from }}" }
+    outputs: { parts: "${{ steps.plan.outputs.parts }}", from: "${{ steps.plan.outputs.from }}", native: "${{ steps.plan.outputs.native }}" }
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with: { persist-credentials: false, path: harness }
@@ -42,8 +42,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with: { name: recorded, run-id: "${{ needs.capture.outputs.from || github.run_id }}", github-token: "${{ github.token }}" }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        if: matrix.part == 'homesafe' || matrix.part == 'diff'
+        if: matrix.part == 'homesafe'
         with: { name: images-program, path: /home/runner/images, run-id: 52940767770, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        if: matrix.part == 'diff'
+        with: { pattern: native-*, path: /home/runner/images, run-id: "${{ needs.capture.outputs.native }}", github-token: "${{ github.token }}" }
       - run: python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.2' 'build-tools;36.0.0' 'cmdline-tools;24.0'
       - run: tar --zstd -xf recorded.tar.zst -C /home/runner && rm recorded.tar.zst
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

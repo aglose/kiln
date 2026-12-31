@@ -624,46 +624,38 @@ def difference(a, b):
 
 
 def diff():
-    """Which outputs of R8 the program makes differently for HomeSafe, and whether the newer JDK in it is the reason. Names of R8's own files and numbers only."""
+    """R8's and D8's outputs for HomeSafe by the JVM and by the released kind of program, with KotlinConf's version and with its own. Numbers and names of R8's own files only."""
     capture_homesafe()
-    program = IMAGES / "trained"
-    program.chmod(0o755)
-    args, theirs = shrink(root=HS)
-    jars, _ = [v for k, v in shrink()[1] if k == "d8"], None
-    m = with_tools(theirs, shrink()[1], {"d8"})
-    oracle = download("https://download.oracle.com/graalvm/25/archive/graalvm-jdk-25.0.4_linux-x64_bin.tar.gz", "oracle")
-    source, classes = HERE.parents[1] / "worker", WORK / "native-classes"
-    api = args[args.index("-cp") + 1].split(":")[1:]
-    subprocess.run([JAVA21 / "bin/javac", "--release", "17", "-nowarn", "-d", classes, "-cp", ":".join([*jars, *api]), source / "native/tandoor/Native.java", *(source / f"src/tandoor/{n}.java" for n in NATIVE)], check=True)
-    cp, sizes, config = ":".join([str(classes), *jars]), ["-Xmx6g", "-Xss8m"], WORK / "config"
-    settings = {"JVM today": [JAVA21 / "bin/java", *args], "program": [program, *sizes], "its classes on JDK 21": [JAVA21 / "bin/java", *sizes, "-cp", cp, "tandoor.Native"],
-                "its classes on JDK 25, traced": [oracle / "bin/java", f"-agentlib:native-image-agent=config-output-dir={config}", *sizes, "-cp", cp, "tandoor.Native"]}
-    if os.environ.get("QUICK"):
-        settings = {n: settings[n] for n in ("JVM today", "program")}
-    kept = {}
-    for name, command in settings.items():
-        clean_outputs([m])
-        ANSWERS.clear()
-        row = lanes(command, [m], 1)
-        text = "".join(ANSWERS)
-        folder = kept[name] = WORK / f"kept-{len(kept)}"
-        folder.mkdir()
-        for k in ("out", "reports", "profileOut", "resOut", "javaOut"):
-            v = value(m, k)
-            if v and Path(v).exists():
-                (shutil.copytree if Path(v).is_dir() else shutil.copyfile)(v, folder / k)
-        say(what="R8 for the comparison", setting=name, **row, log=len(text), warnings=text.count("w: "), thrown=Counter(re.findall(r"\b(?:java|kotlin|com\.android\.tools)[\w.$]*(?:Exception|Error)\b", text)).most_common(9))
-        for f in sorted(kept["JVM today"].rglob("*")):
-            g = folder / f.relative_to(kept["JVM today"])
-            if f.is_file() and f.name != "resources.txt" and (not g.is_file() or f.read_bytes() != g.read_bytes()):
-                say(what="differs", setting=name, file=str(f.relative_to(kept["JVM today"])), **(difference(f, g) if g.is_file() else {"missing": True}))
-    if os.environ.get("QUICK"):
-        return
-    time.sleep(5)
-    found = json.loads(next(config.glob("reachability-metadata.json")).read_text())
-    ours = lambda n: bool(re.match(r"(\[?L?)?(java|javax|jdk|sun|kotlin|kotlinx|com\.android\.tools|tandoor)\b", str(n)))
-    print("reflection:", [e.get("type") for e in found.get("reflection", []) if ours(e.get("type"))], flush=True)
-    print("resources:", [e.get("glob") for e in found.get("resources", [])], flush=True)
+    args, own = shrink(root=HS)
+    d8_args, dexes = d8_steps(HS)
+    theirs = shrink()[1]
+    for builder, change in (("9.6.0-alpha08", lambda x: x), ("9.3.3", lambda x: with_tools(x, theirs, {"d8"}))):
+        exe = WORK / f"program-{builder}"
+        with open(exe, "wb") as f:
+            subprocess.run(["gunzip", "-c", IMAGES / f"native-{builder}/tandoor-native-linux-x64.gz"], stdout=f, check=True)
+        exe.chmod(0o755)
+        program = [exe, "-Xmx6g", "-Xss8m", "-XX:MissingRegistrationReportingMode=Exit"]
+        for what, java, work, width in (("R8", args, [change(own)], 1), ("D8, 4 at a time", d8_args, [change(m) for m in dexes], 4)):
+            kept, digests = {}, []
+            for turn, name in enumerate(("JVM today", "program", "program", "JVM today")):
+                clean_outputs(work)
+                ANSWERS.clear()
+                FIRST.clear()
+                row = lanes(program if name == "program" else [JAVA21 / "bin/java", *java], work, width)
+                text = "".join(ANSWERS)
+                say(what=what, builder=builder, setting=name, **row, warnings=text.count("w: "), outputs=written(work))
+                if what != "R8":
+                    continue
+                folder = kept[turn] = WORK / f"kept-{builder}-{turn}"
+                folder.mkdir()
+                for k in ("out", "reports", "profileOut", "resOut", "javaOut"):
+                    v = value(work[0], k)
+                    if v and Path(v).exists():
+                        (shutil.copytree if Path(v).is_dir() else shutil.copyfile)(v, folder / k)
+                for f in sorted(kept[0].rglob("*")):
+                    g = folder / f.relative_to(kept[0])
+                    if f.is_file() and f.name != "resources.txt" and (not g.is_file() or f.read_bytes() != g.read_bytes()):
+                        say(what="differs", builder=builder, setting=name, file=str(f.relative_to(kept[0])), **(difference(f, g) if g.is_file() else {"missing": True}))
 
 
 def written(messages):
