@@ -98,6 +98,7 @@ final class Kotlin {
             args.add("-Xexpect-actual-classes");
         args.add("-classpath"); args.add(String.join(java.io.File.pathSeparator, in.all("lib")));
         for (var p : in.all("plugin")) args.add("-Xplugin=" + p);
+        for (var p : in.all("child-plugin")) args.add("-Xplugin=" + p);
         for (var p : in.all("plugin-option")) { args.add("-P"); args.add("plugin:" + p); }
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
         var names = in.m.containsKey("names") ? new Names() : null; var op = Calls.compile(kt, in, dest, args, names);
