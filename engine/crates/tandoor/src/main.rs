@@ -30,6 +30,7 @@ mod lint_keep;
 mod licensee;
 mod moving;
 mod symbols;
+mod native;
 mod ndkbuild;
 mod package;
 mod paparazzi;

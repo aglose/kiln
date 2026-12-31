@@ -49,7 +49,7 @@ impl Engine {
     }
     /// Gets what this machine does not have yet of the files that these applications or tests need. Gives how many and how large.
     pub fn fetch(&self, of: &[&Module], offline: bool) -> Res<(usize, u64)> {
-        self.actions.begin(offline)?;
+        self.actions.begin(offline)?; self.set_offline(offline);
         let id = hash(of.iter().map(|m| &m.path)); if self.complete.lock().unwrap().contains(&id) { return Ok((0, 0)); } let mut roots = vec![]; let mut want: Vec<&str> = vec![];
         let mut whole = vec![]; for app in of { whole.push(*app); whole.extend(self.features(app)?); }
         for app in whole { let (used, libs) = self.parts(app)?; roots.extend(used); roots.push(app); want.extend(libs); for k in ["manifests", "desugaring", "helpers"] { want.extend(self.libs(k, app).iter().map(String::as_str)); } }
@@ -312,7 +312,7 @@ impl Engine {
 
     fn go(&self, app: &str, bundle: bool, vital: Option<&crate::lint::Vital>) -> Res<Built> {
         let (p, _) = self.checked_apk_plan(app, bundle, vital)?;
-        let app = self.module(app)?;
+        let app = self.module(app)?; self.expect_dex();
         if p.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink")) {
             self.plan_compiler(&p);
         }

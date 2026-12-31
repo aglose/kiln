@@ -53,6 +53,9 @@ impl Workers {
         }
     }
 
+    /// Ends the process, once nobody uses it any more.
+    pub fn close(&self) { drop(self.0.write().unwrap().take()); }
+
     pub fn request(&self, m: Msg, stays: bool, start: impl Fn(bool) -> Result<Worker, String>)
         -> Result<Result<Answer, Failed>, String>
     {
@@ -73,7 +76,11 @@ pub struct Worker { log: std::path::PathBuf, child: Mutex<Child>, input: Mutex<C
 impl Worker {
     pub fn start(java: &Path, options: &[String], class_path: &str, log: &Path) -> io::Result<Worker> {
         // Options from the environment would change what the compilers do without anyone seeing it.
-        let mut child = tandoor_android::own_pipes_only(&mut Command::new(java)).args(options).args(["-cp", class_path, "tandoor.Worker"]).env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS").env_remove("CLASSPATH")
+        Self::run(Command::new(java).args(options).args(["-cp", class_path, "tandoor.Worker"]), log)
+    }
+    /// Any program that speaks the protocol.
+    pub fn run(command: &mut Command, log: &Path) -> io::Result<Worker> {
+        let mut child = tandoor_android::own_pipes_only(command).env_remove("JAVA_TOOL_OPTIONS").env_remove("_JAVA_OPTIONS").env_remove("JDK_JAVA_OPTIONS").env_remove("CLASSPATH")
             .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(std::fs::File::create(log)?).spawn()?;
         let input = Mutex::new(child.stdin.take().unwrap()); let out = child.stdout.take().unwrap(); let waiting: Waiting = Default::default(); let w = waiting.clone();
         std::thread::spawn(move || {

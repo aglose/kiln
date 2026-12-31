@@ -99,6 +99,11 @@ impl std::ops::Deref for Engine {
 #[derive(Default)]
 struct Compiler {
     workers: Workers,
+    /// D8 and R8 compiled ahead of time, and the processes that run them.
+    program: crate::native::Program,
+    programs: Workers,
+    offline: std::sync::atomic::AtomicBool,
+    dexes: std::sync::atomic::AtomicBool,
     shared_kotlin: std::sync::atomic::AtomicBool,
     heap: OnceLock<String>,
     dirs: Mutex<BTreeSet<PathBuf>>,
@@ -132,7 +137,7 @@ fn load(dir: &Path, version: &str) -> Res<Saved> {
     if s.version != version { remove(dir)?; return Ok(Saved { version: version.into(), ..Default::default() }); }
     if let Ok(d) = fs::read_to_string(dir.join(BUSY)) {
         // The compilers of a killed Tandoor end by themselves, but not in the same moment.
-        if let Some(pid) = fs::read_to_string(dir.join("worker.pid")).ok().filter(|p| p.parse::<u32>().is_ok()) { for _ in 0..500 { if !std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; } std::thread::sleep(std::time::Duration::from_millis(10)); } }
+        for name in ["worker.pid", "program.pid"] { if let Some(pid) = fs::read_to_string(dir.join(name)).ok().filter(|p| p.parse::<u32>().is_ok()) { for _ in 0..500 { if !std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) { break; } std::thread::sleep(std::time::Duration::from_millis(10)); } } }
         for step in d.lines() { s.steps.remove(step); s.outs.remove(step); if let Some(m) = step.strip_suffix(" resources") { s.outs.remove(&format!("{m} R.jar")); } }
     }
     Ok(s)
@@ -391,6 +396,8 @@ impl Engine {
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         if shrink { self.finish_compiler_plan(); }
+        // The first sign that not everything is restored: Kotlin works, and there is time to get the program for what follows.
+        else if self.compiler.dexes.load(std::sync::atomic::Ordering::Relaxed) { self.begin_program(); }
         if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), shrink, self.shared_kotlin()) {
             o.push(flag.into());
         }
@@ -401,8 +408,46 @@ impl Engine {
         }
         Ok(w)
     }
+    /// This build will make dex files.
+    pub fn expect_dex(&self) { self.compiler.dexes.store(true, std::sync::atomic::Ordering::Relaxed); }
+    pub fn set_offline(&self, offline: bool) { self.compiler.offline.store(offline, std::sync::atomic::Ordering::Relaxed); }
+    /// Looks for D8 and R8 as a program. Only for a build that ends with its process: a JVM that stays is warm. Beside the JVM it
+    /// needs memory of its own, and only machines with 16 GB were measured.
+    fn begin_program(&self) {
+        let machine = settings::Machine::here();
+        // Whoever gives Java options wants Java.
+        if crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed) || machine.memory < 15 * 1024 || std::env::var("TANDOOR_JAVA_OPTIONS").is_ok_and(|o| !o.trim().is_empty()) { return self.compiler.program.give_up(); }
+        let jars = self.lock.parts("d8").filter_map(|n| self.lock.libraries.get(n)).flatten().map(|f| f.sum.as_str());
+        self.compiler.program.begin(jars, &self.store.dir, self.compiler.offline.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    fn start_program(&self, file: &Path, shrink: bool) -> Res<Worker> {
+        // R8 is alone and gets what the JVM had. D8 works beside the JVM with Kotlin.
+        let heap = crate::test::megabytes(Some(self.heap())); let heap = if shrink { heap } else { heap / 2 };
+        fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
+        let w = Worker::run(std::process::Command::new(file).args([format!("-Xmx{heap}m"), "-Xss8m".into()]), &self.dir.join("program.log")).map_err(err(file))?;
+        for dir in self.compiler.dirs.lock().unwrap().iter() { write(&dir.join("program.pid"), w.pid().to_string().as_bytes())?; }
+        if w.call(Msg::step("ping")).is_err() { return Err(format!("{} does not run here", file.display())); }
+        Ok(w)
+    }
+    /// The answer of the program. `None`: the JVM has to do the step, for whatever reason.
+    fn ask_program(&self, m: &Msg) -> Option<Answer> {
+        if !crate::native::suits(m) { return None; }
+        self.begin_program(); let shrink = m.get("step") == Some("shrink");
+        let file = match self.compiler.program.ready(shrink) {
+            Ok(f) => f?,
+            Err(e) => { self.notes.lock().unwrap().insert(format!("Java does the work of D8 and R8, because their faster program could not be used: {e}")); return None }
+        };
+        // R8 reserves the memory of all steps.
+        if shrink { self.compiler.workers.close(); self.finish_compiler_plan(); }
+        match self.compiler.programs.request(m.clone(), false, |alone| self.start_program(file, alone)) {
+            Ok(Ok(a)) => Some(a),
+            Ok(Err(_)) => { if !self.compiler.programs.usable() { self.compiler.program.give_up(); } None }
+            Err(_) => { self.compiler.program.give_up(); None }
+        }
+    }
     pub fn call(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        if !stays { if let Some(a) = self.ask_program(&m) { self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone())); return Ok(a); } }
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
             Ok(a) => { self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone())); Ok(a) }
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
