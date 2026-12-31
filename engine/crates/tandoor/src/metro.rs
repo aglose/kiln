@@ -137,6 +137,33 @@ fn shared_reads(rows: &crate::lookups::Rows) -> Option<HashSet<u64>> {
     every.filter(|set| !set.is_empty())
 }
 
+// A new unlocated read appears in every compiled row. It cannot hide among
+// ordinary reads if the witnesses' old rows intersect only on shared names.
+// Prefer files already required for delegation when they give that proof.
+// Names.verifyOutside still checks the actual rows and independent omissions.
+type Witness<'a> = (&'a str, &'a [u64]);
+
+fn witnesses(every: &HashSet<u64>, required: &[Witness], extra: &[Witness]) -> Vec<String> {
+    let independent = |row: &[u64], reads: &[u64]| row.iter().all(|h| {
+        every.contains(h) || reads.binary_search_by_key(&(*h as i64), |x| *x as i64).is_err()
+    });
+    // Every candidate contains `every`. A row with nothing else, for example
+    // an empty source with plugin reads, covers all new names on its own.
+    for &(file, row) in required {
+        if row.len() == every.len() { return vec![file.to_owned()]; }
+    }
+    if let [(a, left), (b, right)] = required {
+        if independent(left, right) { return vec![a.to_string(), b.to_string()]; }
+    }
+    for &(file, row) in extra {
+        if row.len() == every.len() { return vec![file.to_owned()]; }
+        for &(other, reads) in required {
+            if independent(row, reads) { return vec![other.to_owned(), file.to_owned()]; }
+        }
+    }
+    extra.iter().map(|(file, _)| (*file).to_owned()).collect()
+}
+
 impl Engine {
     /// The same sources, with changes in ordinary functions only, and
     /// dependencies in which no name changed that a plugin may have read.
@@ -153,16 +180,26 @@ impl Engine {
         let diff = diff.get().unwrap().as_ref().map_err(String::clone)?;
         if !every.is_disjoint(diff) { return Ok(None); }
         // The smallest ones that nothing in this edit concerns.
-        let mut calm: Vec<(usize, &String)> = rows.iter().filter_map(|(file, row)| {
+        let interfaces: HashSet<_> = delegation.sources(true).collect();
+        let delegated: HashSet<_> = delegation.sources(false).collect();
+        let mut calm: Vec<_> = rows.iter().filter_map(|(file, row)| {
             let row = row.as_ref().filter(|row| !row.is_empty())?;
-            (file.ends_with(".kt") && new.files.contains_key(file) && !changed.contains(&file) && !delegation.sources(false).any(|f| f == file)
-                && !row.iter().any(|h| diff.contains(h))).then_some((row.len(), file))
+            let required = interfaces.contains(file);
+            // A delegated interface can double as a witness only if it is a
+            // recognized local source. Never add a generated wrapper here.
+            if delegated.contains(file) && !(required && new.frames.contains_key(file)) { return None; }
+            (file.ends_with(".kt") && new.files.contains_key(file) && !changed.contains(&file)
+                && !row.iter().any(|h| diff.contains(h))).then_some((row.len(), file, row.as_slice(), required))
         }).collect();
         calm.sort_unstable();
         // Metro generates nothing for a file without annotations. What it
         // generated for a witness would count as changed, see compile.rs.
-        let plain = |file: &str| fs::read(file).is_ok_and(|text| !text.contains(&b'@'));
-        let witnesses: Vec<String> = calm.into_iter().map(|x| x.1).filter(|f| plain(f)).take(2).cloned().collect();
+        let plain = |required| calm.iter().filter_map(|&(_, file, row, already_needed)| {
+            if already_needed != required { return None; }
+            let text = fs::read(file).ok()?;
+            (!text.contains(&b'@')).then_some((file.as_str(), row))
+        }).take(2).collect::<Vec<_>>();
+        let witnesses = witnesses(&every, &plain(true), &plain(false));
         if witnesses.is_empty() { return Ok(None); }
         Ok(Some(Edit { files: vec![], outside: Some(Outside { every, witnesses }) }))
     }
@@ -265,6 +302,34 @@ mod tests {
         assert_eq!(shared_reads(&rows), None);
         rows.insert("unknown".into(), Some(vec![1]));
         assert_eq!(shared_reads(&rows), None);
+    }
+
+    #[test]
+    fn one_plain_row_with_only_shared_reads_covers_every_new_probe() {
+        let every = HashSet::from([u64::MAX, 1]);
+        let only: Witness = ("Only.kt", &[u64::MAX, 1]);
+        let other: Witness = ("Other.kt", &[u64::MAX, 1, 2]);
+        assert_eq!(witnesses(&every, &[], &[only, other]), ["Only.kt"]);
+        assert_eq!(witnesses(&every, &[only], &[other]), ["Only.kt"]);
+        assert_eq!(witnesses(&every, &[], &[other]), ["Other.kt"]);
+        assert!(witnesses(&every, &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn delegated_interfaces_must_expose_all_nonshared_probes() {
+        let every = HashSet::from([1]);
+        let api: Witness = ("Api.kt", &[u64::MAX, 1, 2]);
+        let parent: Witness = ("Parent.kt", &[1, 3]);
+        let same: Witness = ("Same.kt", &[u64::MAX, 1]);
+        let overlap: Witness = ("Overlap.kt", &[1, 2]);
+        let other: Witness = ("Other.kt", &[1, 4]);
+        // Kotlin compares hashes as signed longs. A shared negative hash
+        // between two rows can hide a new plugin read from both.
+        assert_eq!(witnesses(&every, &[api], &[same, overlap]), ["Same.kt", "Overlap.kt"]);
+        assert_eq!(witnesses(&every, &[api], &[same, other]), ["Api.kt", "Other.kt"]);
+        assert_eq!(witnesses(&every, &[api, parent], &[other]), ["Api.kt", "Parent.kt"]);
+        assert_eq!(witnesses(&every, &[api, parent], &[("Only.kt", &[1])]), ["Api.kt", "Parent.kt"]);
+        assert!(witnesses(&every, &[api, same], &[]).is_empty());
     }
 
     #[test]

@@ -6,52 +6,102 @@ use crate::{
     shape,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path};
+use std::{
+    collections::{btree_map::Entry, BTreeMap, BTreeSet},
+    fs, path::Path, sync::{Arc, Mutex},
+};
 
-/// What an incremental compile has to include so that generated delegation comes
-/// out as in a clean build. Kotlin orders the delegated methods by the source of
-/// an interface, or by its class file when only the wrapper is compiled. So the
-/// wrappers go together with the sources of their interfaces and of everything
-/// these could inherit from. An interface of a dependency is a class file in a
-/// clean build, too, but its order may change without a change of its ABI.
-/// `Err` in it: the file that is not understood. Only a compile of the whole module is safe then.
-pub fn delegated_sources(output: &Path, current: &Rec) -> Res<Result<Delegation, String>> {
-    let unclear = |file: &str| Ok(Err(file.rsplit('/').next().unwrap().to_string()));
-    let read = |name: &str, digest: &str| -> Res<Option<String>> {
-        let bytes = fs::read(name).map_err(err(Path::new(name)))?;
-        Ok(String::from_utf8(bytes).ok().filter(|text| &blake3::hash(text.as_bytes()).to_hex()[..32] == digest))
-    };
-    let (mut found, mut names) = (Delegation::default(), BTreeSet::new());
-    for (name, digest) in &current.files {
-        if !Path::new(name).starts_with(output) || !name.ends_with(".kt") { continue; }
-        let Some(text) = read(name, digest)? else { return unclear(name) };
-        if !text.contains("by") { continue; }
-        let Some(types) = shape::delegates(&text) else { return unclear(name) };
-        if !types.is_empty() { found.wrappers.insert(name.clone()); }
-        names.extend(types);
+// A name can be declared in any source, even in a typealias with no class
+// file. Cache just the candidate names by source content, never a resolution
+// or an inventory of paths. Each edit rebuilds the index for the live files.
+#[derive(Default)]
+pub struct DelegationIndex(Mutex<DeclaredTypes>);
+
+#[derive(Default)]
+struct DeclaredTypes {
+    bytes: usize,
+    by_digest: BTreeMap<String, Arc<[String]>>,
+}
+
+impl DeclaredTypes {
+    const LIMIT: usize = 2 << 20;
+
+    fn insert(&mut self, digest: &str, types: &Arc<[String]>) {
+        let charge = 160 + digest.len() + types.iter().map(|name| 32 + name.len()).sum::<usize>();
+        if charge > Self::LIMIT || self.by_digest.contains_key(digest) { return; }
+        if self.bytes + charge > Self::LIMIT { *self = Self::default(); }
+        self.bytes += charge;
+        self.by_digest.insert(digest.to_owned(), types.clone());
     }
-    if names.is_empty() { return Ok(Ok(found)); }
-    let mut texts = Vec::with_capacity(current.files.len());
-    for (name, digest) in &current.files {
-        let Some(text) = read(name, digest)? else { return unclear(name) };
-        texts.push((name, text));
-    }
-    let mut declared: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, (_, text)) in texts.iter().enumerate() {
-        for name in shape::declared_types(text) { declared.entry(name).or_default().push(i); }
-    }
-    // By name alone, whatever its package: a file too many only costs its compilation.
-    let mut todo: Vec<String> = names.iter().cloned().collect();
-    while let Some(name) = todo.pop() {
-        for &i in declared.get(name.as_str()).into_iter().flatten() {
-            let (file, text) = &texts[i];
-            // Kotlin reads Java from its source in every compile.
-            if file.ends_with(".kt") { found.interfaces.insert(file.to_string()); }
-            let Some(more) = shape::header_names(text, &name) else { return unclear(file) };
-            todo.extend(more.into_iter().filter(|n| names.insert(n.to_string())).map(str::to_string));
+}
+
+// Share one verified read between wrapper discovery, indexing and traversal.
+// On a warm compile only generated sources and possible interfaces need text.
+fn source<'a, 'b>(texts: &'a mut BTreeMap<&'b str, String>, file: &'b str, digest: &str) -> Res<Option<&'a str>> {
+    match texts.entry(file) {
+        Entry::Occupied(e) => Ok(Some(e.into_mut())),
+        Entry::Vacant(e) => {
+            let bytes = fs::read(file).map_err(err(Path::new(file)))?;
+            if &blake3::hash(&bytes).to_hex()[..32] != digest { return Ok(None); }
+            let Ok(text) = String::from_utf8(bytes) else { return Ok(None); };
+            Ok(Some(e.insert(text)))
         }
     }
-    Ok(Ok(found))
+}
+
+impl DelegationIndex {
+    /// What an incremental compile has to include so that generated delegation comes
+    /// out as in a clean build. Kotlin orders the delegated methods by the source of
+    /// an interface, or by its class file when only the wrapper is compiled. So the
+    /// wrappers go together with the sources of their interfaces and of everything
+    /// these could inherit from. An interface of a dependency is a class file in a
+    /// clean build, too, but its order may change without a change of its ABI.
+    /// `Err` in it: the file that is not understood. Only a compile of the whole module is safe then.
+    pub fn delegated_sources(&self, output: &Path, current: &Rec) -> Res<Result<Delegation, String>> {
+        let unclear = |file: &str| Ok(Err(file.rsplit('/').next().unwrap().to_string()));
+        let (mut found, mut names) = (Delegation::default(), BTreeSet::new());
+        let mut texts = BTreeMap::new();
+        for (name, digest) in &current.files {
+            if !name.ends_with(".kt") || !Path::new(name).starts_with(output) { continue; }
+            let Some(text) = source(&mut texts, name, digest)? else { return unclear(name) };
+            if !text.contains("by") { continue; }
+            let Some(types) = shape::delegates(text) else { return unclear(name) };
+            if !types.is_empty() { found.wrappers.insert(name.clone()); }
+            names.extend(types);
+        }
+        if names.is_empty() { return Ok(Ok(found)); }
+        let mut rows = Vec::with_capacity(current.files.len());
+        for (file, digest) in &current.files {
+            let cached = self.0.lock().unwrap().by_digest.get(digest).cloned();
+            let types = if let Some(types) = cached { types } else {
+                let Some(text) = source(&mut texts, file, digest)? else { return unclear(file) };
+                let types: Arc<[String]> = shape::declared_types(text).into_iter().map(str::to_owned).collect();
+                self.0.lock().unwrap().insert(digest, &types);
+                types
+            };
+            rows.push((file, types));
+        }
+        let mut declared: BTreeMap<&str, Vec<&String>> = BTreeMap::new();
+        for (file, types) in &rows {
+            for name in types.iter() { declared.entry(name).or_default().push(file); }
+        }
+        // Keep all declarations with the same simple name, regardless of package.
+        let mut todo: Vec<String> = names.iter().cloned().collect();
+        while let Some(name) = todo.pop() {
+            for &file in declared.get(name.as_str()).into_iter().flatten() {
+                let Some(text) = source(&mut texts, file, &current.files[file])? else { return unclear(file) };
+                let Some((present, more)) = shape::header_names(text, &name) else { return unclear(file) };
+                // The cheap substring index sees comments and literals. Only
+                // drop false hits in straightforward Kotlin token streams.
+                if !present && file.ends_with(".kt") && text.is_ascii() && !text.contains('\r')
+                    && !text.contains("${") && !text.contains("\"\"\"") { continue; }
+                // Kotlin reads Java from its source in every compile.
+                if file.ends_with(".kt") { found.interfaces.insert(file.clone()); }
+                todo.extend(more.into_iter().filter(|n| names.insert(n.to_string())).map(str::to_string));
+            }
+        }
+        Ok(Ok(found))
+    }
 }
 
 #[derive(Default, Debug)]
@@ -353,7 +403,8 @@ mod tests {
             files::write(&file, text.as_bytes()).unwrap();
             inputs.files.insert(crate::engine::s(&file), blake3::hash(text.as_bytes()).to_hex()[..32].to_string());
         };
-        let of = |inputs: &Rec| delegated_sources(&output, inputs).unwrap().map(|files| {
+        let index = DelegationIndex::default();
+        let of = |inputs: &Rec| index.delegated_sources(&output, inputs).unwrap().map(|files| {
             assert!(files.sources(true).all(|f| f.contains("/src/")));
             files.sources(false).map(|f| f.strip_prefix(&crate::engine::s(&root)).unwrap()[1..].to_string()).collect::<Vec<_>>()
         });
@@ -364,7 +415,34 @@ mod tests {
         assert_eq!(of(&inputs).unwrap(), [""; 0]);
         // An interface of a dependency.
         put(&mut inputs, "ksp/kotlin/Wrapper.kt", "class Wrapper(x: Api) : Api\nby/* delegate */ x");
+        let comment = "/** interface Api */\nclass Doc { val message = \"typealias Api\" }";
+        put(&mut inputs, "src/Doc.kt", comment);
         assert_eq!(of(&inputs).unwrap(), ["ksp/kotlin/Wrapper.kt"]);
+        // Warm declarations are keyed by content. New, moved, changed and
+        // removed sources must affect the result, even under the same name.
+        let mut moved = inputs.clone();
+        let doc = crate::engine::s(&root.join("src/Doc.kt"));
+        put(&mut moved, "src/Doc.kt", "package x\ninterface /* note */ `Api`");
+        assert_eq!(of(&moved).unwrap(), ["ksp/kotlin/Wrapper.kt", "src/Doc.kt"]);
+        put(&mut moved, "src/Another.kt", "package y\ninterface Api");
+        assert_eq!(of(&moved).unwrap(), ["ksp/kotlin/Wrapper.kt", "src/Another.kt", "src/Doc.kt"]);
+        moved.files.remove(&doc);
+        put(&mut moved, "src/Moved.kt", "package x\ninterface /* note */ `Api`");
+        assert_eq!(of(&moved).unwrap(), ["ksp/kotlin/Wrapper.kt", "src/Another.kt", "src/Moved.kt"]);
+        put(&mut inputs, "src/Doc.kt", comment);
+        assert_eq!(of(&inputs).unwrap(), ["ksp/kotlin/Wrapper.kt"]);
+        // Keep the conservative candidate for ambiguous string templates,
+        // unusual line endings and non-ASCII input.
+        let mut uncertain = inputs.clone();
+        for text in [
+            r#"class Odd { val t = "interface Api ${1}" }"#,
+            r#"class Odd { val t = """interface Api""" }"#,
+            "// header\rinterface Api",
+            "\u{feff}interface Api",
+        ] {
+            put(&mut uncertain, "src/Odd.kt", text);
+            assert_eq!(of(&uncertain).unwrap(), ["ksp/kotlin/Wrapper.kt", "src/Odd.kt"]);
+        }
         // Its own ones, through Java, an alias and another spelling.
         put(&mut inputs, "src/Api.kt", "import a.Base as Parent\ninterface Api : Parent { val other: Other }");
         put(&mut inputs, "src/Base.kt", "interface Base : Old");
@@ -373,10 +451,14 @@ mod tests {
         put(&mut inputs, "src/Real.kt", "interface Real");
         put(&mut inputs, "src/Other.kt", "interface Other");
         assert_eq!(of(&inputs).unwrap(), ["ksp/kotlin/Wrapper.kt", "src/Api.kt", "src/Base.kt", "src/Real.kt", "src/Root.kt"]);
+        // A cached name still needs a verified header at the current path.
+        files::write(&root.join("src/Base.kt"), b"interface Base : New").unwrap();
+        assert_eq!(of(&inputs).unwrap_err(), "Base.kt");
+        put(&mut inputs, "src/Base.kt", "interface Base : Old");
         // The generated file may itself declare the delegated interface.
         let mut combined = inputs.clone();
         put(&mut combined, "ksp/kotlin/Wrapper.kt", "interface Local\nclass Wrapper(x: Local) : Local by x");
-        let combined = delegated_sources(&output, &combined).unwrap().unwrap();
+        let combined = index.delegated_sources(&output, &combined).unwrap().unwrap();
         assert_eq!(combined.sources(true).count(), 1);
         assert_eq!(combined.sources(false).count(), 1);
         // Not understood, or changed since it was hashed.
@@ -385,6 +467,24 @@ mod tests {
         assert_eq!(of(&inputs).unwrap_err(), "Wrapper.kt");
         assert_eq!(of(&good).unwrap_err(), "Wrapper.kt");
         files::remove(&root).unwrap();
+    }
+
+    #[test]
+    fn delegation_index_bounds_memory_and_does_not_charge_a_hit_twice() {
+        let mut cache = DeclaredTypes::default();
+        let names: Arc<[String]> = Arc::new(["Api".to_string()]);
+        cache.insert("first", &names);
+        let charge = cache.bytes;
+        cache.insert("first", &names);
+        assert_eq!(cache.bytes, charge);
+        cache.bytes = DeclaredTypes::LIMIT;
+        cache.insert("other", &names);
+        assert_eq!(cache.bytes, charge);
+        assert!(!cache.by_digest.contains_key("first"));
+        assert_eq!(cache.by_digest["other"], names);
+        cache.insert("huge", &Arc::from(["x".repeat(DeclaredTypes::LIMIT)]));
+        assert!(!cache.by_digest.contains_key("huge"));
+        assert_eq!(cache.bytes, charge);
     }
 
     #[test]

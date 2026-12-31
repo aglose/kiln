@@ -156,21 +156,24 @@ pub fn declared_types(text: &str) -> std::collections::BTreeSet<&str> {
 
 /// Every name that the headers of the types called `name` could refer to: all
 /// words up to the body, and what is imported under another name. More names
-/// than there are supertypes do no harm. `None`: the source cannot be read.
-pub fn header_names<'a>(text: &'a str, name: &str) -> Option<std::collections::BTreeSet<&'a str>> {
+/// than there are supertypes do no harm. Also report whether a declaration
+/// was found, even when it has no parents. `None`: the source cannot be read.
+pub fn header_names<'a>(text: &'a str, name: &str) -> Option<(bool, std::collections::BTreeSet<&'a str>)> {
     let tokens = tokens(text)?;
+    let mut present = false;
     let mut names = std::collections::BTreeSet::new();
     for (i, &token) in tokens.iter().enumerate() {
         if matches!(token, "interface" | "typealias" | "class" | "object") {
             let mut rest = tokens[i + 1..].iter().map(|t| t.trim_matches('`'));
             if rest.next() == Some(name) {
+                present = true;
                 names.extend(rest.take_while(|&t| t != "{").filter(|t| identifier(t)));
             }
         } else if token == "as" && i > 0 {
             names.insert(tokens[i - 1].trim_matches('`'));
         }
     }
-    Some(names)
+    Some((present, names))
 }
 /// A source without the functions that no plugin can take for a part of its
 /// graph: those with a body and without an annotation. Their modifiers, types and
@@ -928,7 +931,7 @@ mod tests {
         assert_eq!(declared("interface /* embedded */ `Api`"), ["Api"]);
         assert_eq!(declared("typealias Api = Local"), ["Api"]);
         assert_eq!(declared("interface ApiProvider { fun get(): Api }"), ["ApiProvider"]);
-        let names = |text, name| header_names(text, name).unwrap().into_iter().collect::<Vec<_>>();
+        let names = |text, name| header_names(text, name).unwrap().1.into_iter().collect::<Vec<_>>();
         assert_eq!(names("interface A : B, c.D<E> { val f: F }\ninterface G : H", "A"), ["B", "D", "E", "c"]);
         assert_eq!(names("typealias `A` = `B` // C", "A"), ["B"]);
         assert_eq!(names("import x.Real as B\ninterface A : B {}", "A"), ["B", "Real"]);

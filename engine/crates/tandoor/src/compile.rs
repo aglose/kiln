@@ -1109,7 +1109,7 @@ impl Engine {
         // bounded history as the application.
         let delegated_library = stays && metro_ic && m.kind == ModuleKind::AndroidLibrary && self.has_ksp(m);
         let together = if old.is_some() || delegated_library || can_seed {
-            ksp::delegated_sources(&at.join("ksp"), &r)?
+            self.delegation_index.delegated_sources(&at.join("ksp"), &r)?
         } else { Ok(ksp::Delegation::default()) };
         let delegation = together.as_ref().map_or(true, |files| !files.is_empty());
         if let (None, Some(o), Ok(files), true) = (&metro_edit, &old, &together, metro_inputs.is_some()) {
@@ -1138,9 +1138,13 @@ impl Engine {
         let mut extra = 0;
         let mut include = |modified: &mut Vec<String>| {
             let witnesses = metro_edit.iter().filter_map(|e| e.outside.as_ref()).flat_map(|o| &o.witnesses);
-            let more: Vec<String> = together.iter().flat_map(|files| files.sources(own)).chain(witnesses).filter(|f| !modified.contains(f)).cloned().collect();
-            extra = more.len();
-            modified.extend(more);
+            // An interface may simultaneously be a lookup witness. Name it
+            // once and distinguish these extra roots from actual edits.
+            let before = modified.len();
+            for f in together.iter().flat_map(|files| files.sources(own)).chain(witnesses) {
+                if !modified.contains(f) { modified.push(f.clone()); }
+            }
+            extra = modified.len() - before;
         };
         if old.is_none() { modified.clear(); removed.clear(); self.forget(&step)?; } else { include(&mut modified); }
         self.begin(&step)?;

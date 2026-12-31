@@ -10,6 +10,7 @@ import tempfile
 
 # A clean build to compare with must not come from the action cache.
 os.environ.setdefault("TANDOOR_CACHE", "off")
+os.environ["TANDOOR_KOTLIN_FANOUT"] = "1"
 
 # The order says where Kotlin read an interface: a class file does not list
 # properties and functions in the order of the source.
@@ -106,6 +107,17 @@ def project(root, metro, external, contributed=True):
     write(src / "Other.kt", "package edits.lib\nclass Other { fun text(): String = \"other\" }\n")
     # Something without annotations that no edit concerns.
     write(src / "Plain.kt", "package edits.lib\nclass Plain { fun size(): Int { return listOf(1).size } }\n")
+    # A comment or a string matching a delegate name must not pull this
+    # source into an otherwise unrelated incremental compile.
+    write(src / "Doc.kt", '''package edits.lib
+/** See interface Api for details. */
+class Doc { val text = "interface Parent" }
+''')
+    if metro and not external:
+        # Neither source has any lookups of its own. One can witness
+        # unlocated plugin reads without asking for both.
+        write(src / "Empty0.kt", "")
+        write(src / "Empty1.kt", "")
     if metro:
         write(src / "Other.kt", (src / "Other.kt").read_text().replace("class Other", "@dev.zacsweers.metro.Inject class Other"))
         write(src / "Graph.kt", """package edits.lib
@@ -184,11 +196,22 @@ def check(root, metro, external, contributed=True):
             assert ":api kotlin" in why and ":lib kotlin" not in why, why
         write(file, text)
         before = graph_time(root)
+        doc, = root.glob(".tandoor/*/lib/kotlin/edits/lib/Doc.class")
+        doc_time = doc.stat().st_mtime_ns
         why, files = build(root, f"{name}, {label}")
         reason = why.get(":lib kotlin")
         assert reason, why
+        if metro and not external and label in ("body", "signature"):
+            report = json.loads((root / ".tandoor/why.json").read_text())
+            step = next(s for s in report["modules"][":lib"] if s["step"] == ":lib kotlin")
+            fanout = step["fanout"]
+            limit = 4 if label == "body" else 5
+            assert fanout["mode"] == "incremental" and fanout["compiled"] <= limit, fanout
+            assert fanout["requested"] < limit and fanout["generated"] == 1, fanout
         if metro and label.startswith("body"):
             assert graph_time(root) == before, "a body edit reached the graph"
+        if not metro and label.startswith("body"):
+            assert doc.stat().st_mtime_ns == doc_time, "delegation reached a comment or string"
         if label.startswith(("body", "signature", "injected")) or not metro:
             assert "full compilation" not in reason, reason
         done.append((label, {f: f.read_text() for f in root.glob("*/src/main/kotlin/*.kt")}, files))
