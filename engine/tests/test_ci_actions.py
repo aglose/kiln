@@ -62,7 +62,7 @@ if "--bundle" in sys.argv:
     import zipfile
     (place / "mapping.txt").write_text("a -> b")
     with zipfile.ZipFile(place / "app.aab", "w") as z:
-        z.writestr("base/dex/classes.dex", b"".join(app))
+        z.writestr(zipfile.ZipInfo("base/dex/classes.dex"), b"".join(app))  # without the time, as the real one
     if "--unsigned" not in sys.argv and os.environ.get("KEY_FILE"):
         import subprocess
         java = pathlib.Path(os.environ["JAVA_HOME"]) / "bin/jarsigner"
