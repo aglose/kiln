@@ -581,6 +581,11 @@ def lanes(command, messages, width, cwd=RACE):
             answer.append(line)
         if "ok\ttrue\n" not in answer:
             log.seek(0)
+            time.sleep(2)
+            log.seek(0)
+            # Only names of the JDK's and R8's own classes and files leave the machine.
+            print("LOOKUP", Counter(re.findall(r"\b(?:com\.android\.tools|com/android/tools|java|javax|jdk|sun|kotlin|META-INF)[\w.$/\[\]]*|Missing\w+|allDeclared\w+", log.read().decode(errors="replace"))).most_common(25), flush=True)
+            log.seek(0)
             print("a step failed", "" if HS.exists() else ("".join(answer)[-2500:] + log.read()[-2500:].decode(errors="replace")), flush=True)
             p.kill()
             return dict(failed=True)

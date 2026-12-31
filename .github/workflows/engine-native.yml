@@ -19,7 +19,7 @@ jobs:
     name: Builder ${{ matrix.builder }}
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: 1
       matrix: { builder: "${{ fromJSON(inputs.builders || '[\"9.3.3\",\"9.6.0-alpha08\"]') }}" }
     # The oldest runner image, because a program needs at least the C library that it was linked with.
     runs-on: ubuntu-22.04
