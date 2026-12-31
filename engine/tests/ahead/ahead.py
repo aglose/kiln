@@ -162,8 +162,8 @@ def outputs(message):
             p = Path(v)
             for f in sorted(p.rglob("*")) if p.is_dir() else [p]:
                 if f.is_file() and not f.name.endswith(".args"):
-                    rows.append((name, str(f.relative_to(p)), sha256(b"\n".join(sorted(f.read_bytes().split(b"\n"))) if f.name == "seeds.txt" else f.read_bytes()).hexdigest()))
-    # Tandoor sorts seeds.txt itself, whose order R8's threads make.
+                    rows.append((name, str(f.relative_to(p)), sha256(b"\n".join(sorted(f.read_bytes().split(b"\n"))) if f.name in ("seeds.txt", "resources.txt") else f.read_bytes()).hexdigest()))
+    # R8's threads make the order of both. Tandoor sorts seeds.txt itself, resources.txt stays as it comes.
     first = FIRST or FIRST.update({r[:2]: r[2] for r in rows}) or FIRST
     if changed := [r[1] for r in rows if first.get(r[:2]) != r[2]]:
         print("DIFFERENT", changed[:9], flush=True)
