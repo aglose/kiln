@@ -6,14 +6,19 @@ on:
         description: Run only the cold DuckDuckGo comparison (downloads present, no project outputs)
         type: boolean
         default: false
+      fresh_duckduckgo:
+        description: Run only fresh network pairs with the Gradle setting selected by the cold run
+        type: choice
+        options: [disabled, tiered, C1]
+        default: disabled
 permissions: { contents: read }
 concurrency:
-  group: ci-apps-${{ github.ref }}-${{ inputs.clean_duckduckgo }}
+  group: ci-apps-${{ github.ref }}-${{ inputs.clean_duckduckgo }}-${{ inputs.fresh_duckduckgo }}
   cancel-in-progress: true
 jobs:
   clean-duckduckgo:
-    if: inputs.clean_duckduckgo
-    name: DuckDuckGo clean playDebug pairs
+    if: inputs.clean_duckduckgo || inputs.fresh_duckduckgo != 'disabled'
+    name: DuckDuckGo playDebug pairs (${{ inputs.fresh_duckduckgo == 'disabled' && 'downloads present' || 'fresh network' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
@@ -33,11 +38,14 @@ jobs:
         with: { distribution: temurin, java-version: '21.0.13+2' }
       - name: Check the driver and provision the runner
         run: |
-          python3 -B -m unittest discover -s engine/tests -p test_duckduckgo_clean.py
-          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
-          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
+          python3 -B -m unittest discover -s engine/tests -p 'test_duckduckgo_*.py'
           echo "GRADLE_USER_HOME=$RUNNER_TEMP/ddg-gradle" >> "$GITHUB_ENV"
           echo "TANDOOR_STORE=$RUNNER_TEMP/ddg-store" >> "$GITHUB_ENV"
+      - name: Provision only the offline comparison
+        if: inputs.fresh_duckduckgo == 'disabled'
+        run: |
+          cargo build --release --locked --manifest-path engine/Cargo.toml -p tandoor
+          echo "$PWD/engine/target/release" >> "$GITHUB_PATH"
           python3 engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' \
             'cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358'
           df -h .
@@ -56,13 +64,23 @@ jobs:
       - if: steps.central.outputs.cache-hit == 'true'
         run: python3 -B engine/tests/duckduckgo_metadata.py restore
       - name: Select Gradle settings and compare two clean pairs
+        if: inputs.fresh_duckduckgo == 'disabled'
         run: python3 -Bu engine/tests/duckduckgo_clean.py
+      - name: Compare fresh jobs including SDK and verified engine installation
+        if: inputs.fresh_duckduckgo != 'disabled'
+        env:
+          FRESH_DUCKDUCKGO: ${{ inputs.fresh_duckduckgo }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -Bu engine/tests/duckduckgo_fresh.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: ${{ !cancelled() }}
-        with: { name: ddg-clean, path: ddg-clean.json, retention-days: 30 }
+        with:
+          name: ${{ inputs.fresh_duckduckgo == 'disabled' && 'ddg-clean' || 'ddg-fresh' }}
+          path: ${{ inputs.fresh_duckduckgo == 'disabled' && 'ddg-clean.json' || 'ddg-fresh.json' }}
+          retention-days: 30
 
   compare:
-    if: ${{ !inputs.clean_duckduckgo }}
+    if: ${{ !inputs.clean_duckduckgo && inputs.fresh_duckduckgo == 'disabled' }}
     name: Paired signed APK jobs for ${{ matrix.app }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
