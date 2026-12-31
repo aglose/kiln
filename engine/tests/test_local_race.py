@@ -1,11 +1,13 @@
 """Exercise the local race without an SDK, JVM, or network."""
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from zipfile import ZipFile
 
 from local_edits import CASES, Edits, PREVIEWS, PROJECTS, write
-from local_race import TOOLS, check_marker, check_test, command, order, profile, ranking
+from local_race import TOOLS, check_marker, check_test, command, order, profile, ranking, report
 
 
 class LocalRace(unittest.TestCase):
@@ -68,9 +70,9 @@ class LocalRace(unittest.TestCase):
         for i, sample in enumerate(samples):
             sample["candidate"]["test"]["seconds"] = (11, 12, 999, 14, 10)[i]
         table = ranking(samples)
-        self.assertEqual(table[0][:2], (7, "test"))
+        self.assertEqual(table[0][:2], (9.5, "test"))
         self.assertEqual(table[0][3]["candidate"], [11, 12, 999, 14, 10])
-        self.assertEqual(table[-1][0], -4)
+        self.assertEqual(table[-1][0], -1.5)
 
     def test_rank_against_the_fastest_gradle_median_per_edit(self):
         from local_race import columns
@@ -79,7 +81,19 @@ class LocalRace(unittest.TestCase):
                     "main": {"edit": {"seconds": 9}}}]
         tools = columns(samples)
         self.assertEqual(order(1, 0, tools), ("candidate", "main", "gradle-ic", "gradle", "gradle-project"))
-        self.assertEqual(ranking(samples)[0][0], 1)
+        self.assertEqual(ranking(samples)[0][0], 2)
+
+    def test_pairs_use_one_gradle_configuration_and_include_equality(self):
+        samples = [{tool: {"edit": {"seconds": seconds, "peak_mib": 10}} for tool, seconds in
+                    (("gradle", 8), ("gradle-ic", ic), ("main", 2), ("candidate", candidate))}
+                   for ic, candidate in ((4, 1), (4, 1.001), (12, 3))]
+        with redirect_stdout(StringIO()) as out:
+            report(samples, "homesafe")
+        self.assertIn("different workloads", out.getvalue())
+        self.assertIn("| gradle-ic | 1.000 | +0.001 | 2/3 |", out.getvalue())
+        del samples[-1]["gradle-ic"]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            ranking(samples)
 
     def test_structural_edits_accumulate_one_change_and_markers_in_all_fixtures(self):
         import local_structure as edits
