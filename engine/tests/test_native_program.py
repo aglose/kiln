@@ -11,6 +11,19 @@ spec.loader.exec_module(recipe)
 
 
 class NativeProgram(unittest.TestCase):
+    def test_a_fresh_store_has_a_writable_download_directory(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "build"
+            downloads = Path(tmp) / "fresh"
+            def run(cmd, **kwargs):
+                target = folder / "store/files/checksum"
+                target.mkdir()
+                self.assertTrue((downloads / "files/checksum").is_dir())
+                raise StopIteration
+            with patch.object(recipe, "store", return_value=downloads), patch.dict(recipe.os.environ, TANDOOR="engine"), \
+                    patch.object(recipe.subprocess, "run", side_effect=run), self.assertRaises(StopIteration):
+                recipe.build(tmp, folder, [])
+
     def test_fail_closed(self):
         same = {"app.apk": "abc", "warnings": []}
         good = {"completed": 2, "fallback": False}
