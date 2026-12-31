@@ -207,7 +207,10 @@ def check(root, metro, external, contributed=True):
             fanout = step["fanout"]
             limit = 4 if label == "body" else 5
             assert fanout["mode"] == "incremental" and fanout["compiled"] <= limit, fanout
-            assert fanout["requested"] < limit and fanout["generated"] == 1, fanout
+            assert fanout["requested"] < limit, fanout
+            # Only the contributed wrapper is forced back into a body edit.
+            if label == "body":
+                assert fanout["generated"] == int(contributed), fanout
         if metro and label.startswith("body"):
             assert graph_time(root) == before, "a body edit reached the graph"
         if not metro and label.startswith("body"):
