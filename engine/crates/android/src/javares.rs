@@ -5,7 +5,7 @@ use crate::apk::{Entry, Source};
 use crate::error::{Error, Result};
 use crate::packaging::{is_stored, Action, Rules};
 use crate::par_map;
-use crate::zip::Archive;
+use crate::zip::{Archive, ResourceDirectories};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,7 +54,7 @@ type Filter<'a> = &'a (dyn Fn(&str, bool) -> Option<String> + Sync);
 /// A jar can supply both Java resources and native libraries. Open each
 /// input once per invocation, keeping each consumer's own precedence and
 /// duplicate suppression. No archives are retained between builds.
-pub(crate) fn find<const N: usize>(groups: [(&[Input], Filter<'_>); N], threads: usize) -> Result<[Vec<Found>; N]> {
+pub(crate) fn find<const N: usize>(groups: [(&[Input], Filter<'_>); N], threads: usize, cache: Option<&ResourceDirectories>) -> Result<[Vec<Found>; N]> {
     let mut index = std::collections::HashMap::new();
     let mut paths: Vec<(&Path, [Option<Scope>; N])> = Vec::new();
     let mut order: [Vec<usize>; N] = std::array::from_fn(|_| Vec::new());
@@ -84,7 +84,7 @@ pub(crate) fn find<const N: usize>(groups: [(&[Input], Filter<'_>); N], threads:
                 }
             }
         } else {
-            let zip = Arc::new(Archive::open(path)?);
+            let zip = Arc::new(Archive::open_for(path, cache)?);
             for (n, e) in zip.entries.iter().enumerate().filter(|(_, e)| !e.is_dir()) {
                 for (group, scope) in scopes.iter().enumerate() {
                     let Some(scope) = *scope else { continue };
@@ -117,7 +117,7 @@ fn is_tool_file(n: &str) -> bool {
 
 /// Merges the java resources of an app. For an APK the rules must include [`crate::packaging::APK_EXCLUDES`].
 pub fn merge(inputs: &[Input], rules: &Rules, no_compress: &[String], threads: usize) -> Result<Merged<Entry>> {
-    let [found] = find([(inputs, &keep)], threads)?;
+    let [found] = find([(inputs, &keep)], threads, None)?;
     merge_found(found, rules, no_compress)
 }
 

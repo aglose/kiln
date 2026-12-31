@@ -179,15 +179,23 @@ fn one_scan_keeps_java_and_native_precedence_and_apk_bytes() {
     let nr = Rules::new(&["**/first.so"], &[], &[]).unwrap();
     let abis = ["x86".to_string()];
     let stored = [".txt".to_string()];
+    let signer = tandoor_android::sign::Signer::load(
+        std::path::Path::new("tests/fixtures/test.pkcs12"), "storepw", "mixed", "storepw",
+    ).unwrap();
     let pack = |file: &str, mut n: Vec<Entry>, j: Vec<Entry>| {
         n.extend(j);
         let out = d.join(file);
-        apk::write(&out, n, &apk::Options { signer: None, min_sdk: 28, level: apk::DEBUG_LEVEL, threads: 2, state: None }).unwrap();
+        apk::write(&out, n, &apk::Options { signer: Some(&signer), min_sdk: 28, level: apk::DEBUG_LEVEL, threads: 2, state: None }).unwrap();
         std::fs::read(out).unwrap()
     };
-    for threads in [1, 3] {
+    let cache = Default::default();
+    for (threads, dirs) in [(1, None), (3, Some(&cache)), (1, Some(&cache))] {
         let opts = native::Options { abis: &abis, compressed: false, threads };
-        let (n, j) = native::merge_with_java(&libs, &nr, &opts, &java, &rules(), &stored).unwrap();
+        let (n, j) = if dirs.is_some() {
+            native::merge_with_directories(&libs, &nr, &opts, &java, &rules(), &stored, dirs)
+        } else {
+            native::merge_with_java(&libs, &nr, &opts, &java, &rules(), &stored)
+        }.unwrap();
         assert_eq!(texts(&n.entries), pairs(&[("lib/x86/b.SO", "native"), ("lib/x86/first.so", "a"), ("lib/x86/only.so", "project")]));
         assert_eq!(texts(&j.entries), pairs(&[("META-INF/services/S", "B\nA"), ("first.txt", "b"), ("own.txt", "app")]));
         assert!(matches!((&n.entries[0].source, &j.entries[1].source),
@@ -198,6 +206,54 @@ fn one_scan_keeps_java_and_native_precedence_and_apk_bytes() {
         assert_eq!(j.warnings, old_j.warnings);
         assert_eq!(pack("shared.apk", n.entries, j.entries), pack("separate.apk", old_n.entries, old_j.entries));
     }
+}
+
+#[test]
+fn cached_directories_still_validate_the_current_jar() {
+    let d = Dir::new();
+    let path = d.zip("lib.jar", &[("Test.class", b"c"), ("lib/x86/lib.so", b"x"), ("name", b"one")]);
+    let original = std::fs::read(&path).unwrap();
+    let inputs = [input(&path, Scope::Library)];
+    let cache = Default::default();
+    let read = |abis: &[String]| {
+        let opts = native::Options { abis, compressed: false, threads: 2 };
+        native::merge_with_directories(&inputs, &rules(), &opts, &inputs, &rules(), &[], Some(&cache))
+    };
+    let (n, j) = read(&["arm64-v8a".into()]).unwrap();
+    assert!(n.entries.is_empty());
+    assert_eq!(texts(&j.entries), pairs(&[("name", "one")]));
+    let (n, j) = read(&[]).unwrap();
+    assert_eq!(texts(&n.entries), pairs(&[("lib/x86/lib.so", "x")]));
+    assert_eq!(texts(&j.entries), pairs(&[("name", "one")]));
+
+    // Same name and length, different bytes. Replacing the file must not
+    // affect existing readers or silently supply the old data to new ones.
+    let other = d.zip("new.jar", &[("Test.class", b"c"), ("lib/x86/lib.so", b"x"), ("name", b"two")]);
+    std::fs::rename(other, &path).unwrap();
+    assert_eq!(texts(&read(&[]).unwrap().1.entries), pairs(&[("name", "two")]));
+    assert_eq!(texts(&j.entries), pairs(&[("name", "one")]));
+
+    // A directory hit still reads and verifies the current local data.
+    let mut damaged = original.clone();
+    let pos = damaged.windows(3).position(|b| b == b"one").unwrap();
+    damaged[pos] ^= 1;
+    std::fs::write(&path, damaged).unwrap();
+    assert!(read(&[]).unwrap().1.entries[0].source.read().unwrap_err().0.contains("damaged"));
+
+    // A changed end record with the very same directory must be checked.
+    let mut wrong_count = original.clone();
+    let end = wrong_count.len() - 22;
+    wrong_count[end + 8..end + 12].copy_from_slice(&[2, 0, 2, 0]);
+    std::fs::write(&path, wrong_count).unwrap();
+    assert!(read(&[]).err().unwrap().0.contains("directory length"));
+    // Do not prune even a discarded class before validating its ZIP flags.
+    let mut encrypted = original;
+    let central = encrypted.windows(4).position(|b| b == b"PK\x01\x02").unwrap();
+    encrypted[central + 8] |= 1;
+    std::fs::write(&path, encrypted).unwrap();
+    assert!(read(&[]).err().unwrap().0.contains("Test.class is encrypted"));
+    std::fs::remove_file(&path).unwrap();
+    assert!(read(&[]).err().unwrap().0.contains("lib.jar"));
 }
 
 #[test]

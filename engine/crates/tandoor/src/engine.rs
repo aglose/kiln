@@ -98,6 +98,7 @@ impl std::ops::Deref for Engine {
 // The heap budget and the PID used for crash recovery belong to the JVM.
 #[derive(Default)]
 struct Compiler {
+    apk_directories: tandoor_android::zip::ResourceDirectories,
     workers: Workers,
     kotlin: Mutex<KotlinPlan>,
     heap: OnceLock<String>,
@@ -203,6 +204,7 @@ impl Engine {
     /// False if the compilers have ended, or if the project now wants others.
     pub fn usable(&self, l: &Lock) -> bool { let same = |t: &str| self.lock.parts(t).map(|n| self.lock.libraries.get(n)).eq(l.parts(t).map(|n| l.libraries.get(n))); same("worker") && same("kapt") && same("d8") && same("aapt2") && self.compiler.workers.usable() }
 
+    pub fn apk_directories(&self) -> &tandoor_android::zip::ResourceDirectories { &self.compiler.apk_directories }
     pub fn rec(&self, step: &str) -> Option<Rec> { self.saved.lock().unwrap().steps.get(step).cloned() }
     pub fn done(&self, step: &str, r: Rec) { self.saved.lock().unwrap().steps.insert(step.into(), r); }
     /// The step will now change its files. On disk first: if this process dies, the next one must know.

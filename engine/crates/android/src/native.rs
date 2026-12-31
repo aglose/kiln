@@ -19,7 +19,7 @@ pub struct Options<'a> {
 /// Merges native libraries. A folder holds `<abi>/<file>` (the jni folder of an AAR, `src/main/jniLibs`);
 /// of a jar the entries `lib/<abi>/<file>` count.
 pub fn merge(inputs: &[Input], rules: &Rules, options: &Options) -> Result<Merged<Entry>> {
-    let [found] = find([(inputs, &|rel, jar| keep(rel, jar, options.abis))], options.threads)?;
+    let [found] = find([(inputs, &|rel, jar| keep(rel, jar, options.abis))], options.threads, None)?;
     merge_found(found, rules, options.compressed)
 }
 
@@ -29,10 +29,20 @@ pub fn merge_with_java(
     inputs: &[Input], rules: &Rules, options: &Options,
     java: &[Input], java_rules: &Rules, no_compress: &[String],
 ) -> Result<(Merged<Entry>, Merged<Entry>)> {
+    merge_with_directories(inputs, rules, options, java, java_rules, no_compress, None)
+}
+
+/// Reuse validated JAR directories across edits. Input order, rules, ABI
+/// selection, warnings and merged contents are evaluated for every call.
+pub fn merge_with_directories(
+    inputs: &[Input], rules: &Rules, options: &Options,
+    java: &[Input], java_rules: &Rules, no_compress: &[String],
+    cache: Option<&crate::zip::ResourceDirectories>,
+) -> Result<(Merged<Entry>, Merged<Entry>)> {
     let [libs, resources] = find([
         (inputs, &|rel, jar| keep(rel, jar, options.abis)),
         (java, &javares::keep),
-    ], options.threads)?;
+    ], options.threads, cache)?;
     Ok((merge_found(libs, rules, options.compressed)?, javares::merge_found(resources, java_rules, no_compress)?))
 }
 

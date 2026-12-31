@@ -1299,7 +1299,8 @@ impl Engine {
             let (mut n, resources) = if small {
                 (android(native::merge(&natives, &nr, &options))?, vec![])
             } else {
-                let (n, j) = android(native::merge_with_java(&natives, &nr, &options, &java, &self.java_rules(app)?, &pk.no_compress))?;
+                let directories = (debug && signed_apk).then_some(self.apk_directories());
+                let (n, j) = android(native::merge_with_directories(&natives, &nr, &options, &java, &self.java_rules(app)?, &pk.no_compress, directories))?;
                 self.notes.lock().unwrap().extend(j.warnings);
                 (n, j.entries)
             };

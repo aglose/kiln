@@ -2,11 +2,13 @@
 //! Entries can be read unpacked, or as the raw packed bytes so that they can be copied without packing them again.
 
 use crate::error::{At, Error, Result};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 pub const STORED: u16 = 0;
 pub const DEFLATED: u16 = 8;
@@ -157,8 +159,40 @@ fn zip64_entry(entry: &mut Entry, disk: u16, mut extra: &[u8]) -> Option<()> {
     None
 }
 
+/// The parts of dependency JAR directories needed for Java resources and
+/// native libraries. Never retain handles, file contents, paths or merge decisions.
+#[derive(Default)]
+pub struct ResourceDirectories(Mutex<Directories>);
+
+type DirectoryKey = ([u8; 32], u64, u64);
+
+#[derive(Default)]
+struct Directories {
+    rows: HashMap<DirectoryKey, Arc<[Entry]>>,
+    bytes: usize,
+}
+
+impl Directories {
+    fn insert(&mut self, key: DirectoryKey, entries: &[Entry]) {
+        // Bound both the map and the retained rows (including their names).
+        const BUDGET: usize = 4 << 20;
+        let size = std::mem::size_of_val(entries) + entries.iter().map(|e| e.name.len()).sum::<usize>();
+        if size > BUDGET || self.rows.contains_key(&key) { return; }
+        if self.rows.len() == 2048 || self.bytes + size > BUDGET {
+            self.rows.clear();
+            self.bytes = 0;
+        }
+        self.rows.insert(key, entries.into());
+        self.bytes += size;
+    }
+}
+
 impl Archive {
     pub fn open(path: &Path) -> Result<Archive> {
+        Self::open_for(path, None)
+    }
+
+    pub(crate) fn open_for(path: &Path, resources: Option<&ResourceDirectories>) -> Result<Archive> {
         let mut file = File::open(path).at(path)?;
         let stamp = Stamp::of(&file).at(path)?;
         let len = stamp.len;
@@ -185,10 +219,40 @@ impl Archive {
         if count > cd_len / 46 {
             return Err(bad("impossible directory entry count"));
         }
-        // Read one record at a time. Neither a ZIP64 length nor a count from
-        // an untrusted file should dictate an unbounded initial allocation.
         file.seek(SeekFrom::Start(cd)).at(path)?;
-        let mut dir = BufReader::with_capacity(cd_len.min(64 << 10) as usize, &file).take(cd_len);
+        let (entries, index) = if let Some(cache) = resources.filter(|_| cd_len <= 2 << 20) {
+            // Recheck the end records above every time. The validated rows
+            // depend only on these bytes, the expected count and the offset
+            // bounding the local records. Parse the very bytes we hashed.
+            let mut bytes = vec![0; cd_len as usize];
+            file.read_exact(&mut bytes).at(path)?;
+            let key = (Sha256::digest(&bytes).into(), count, cd);
+            let old = cache.0.lock().unwrap().rows.get(&key).cloned();
+            let entries = match old {
+                Some(rows) => rows.to_vec(),
+                None => {
+                    let (all, _) = Self::parse(path, bytes.as_slice(), count, cd_len, cd)?;
+                    // Only filter after validating every record, including
+                    // duplicate class names. Neither merger takes classes.
+                    let entries: Vec<_> = all.into_iter().filter(|e| !e.is_dir()
+                        && !e.name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("class"))).collect();
+                    cache.0.lock().unwrap().insert(key, &entries);
+                    entries
+                }
+            };
+            let index = entries.iter().enumerate().map(|(i, e)| (e.name.clone(), i)).collect();
+            (entries, index)
+        } else {
+            // Keep streaming large directories even when a cache is available.
+            let reader = BufReader::with_capacity(cd_len.min(64 << 10) as usize, &file);
+            Self::parse(path, reader, count, cd_len, cd)?
+        };
+        Ok(Archive { path: path.into(), file, stamp, entries, directory: cd, index })
+    }
+
+    fn parse(path: &Path, reader: impl Read, count: u64, cd_len: u64, cd: u64) -> Result<(Vec<Entry>, HashMap<String, usize>)> {
+        let bad = |what: &str| Error::at(path, format!("not a usable zip file: {what}"));
+        let mut dir = reader.take(cd_len);
         let capacity = count.min(65535) as usize;
         let mut entries = Vec::with_capacity(capacity);
         let mut index = HashMap::with_capacity(capacity);
@@ -254,7 +318,7 @@ impl Archive {
                 return Err(bad("the directory length and entry count disagree"));
             }
         }
-        Ok(Archive { path: path.into(), file, stamp, entries, directory: cd, index })
+        Ok((entries, index))
     }
 
     pub fn find(&self, name: &str) -> Option<&Entry> {
@@ -440,6 +504,24 @@ pub fn stored(entries: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_cache_bounds_row_storage_and_empty_directories() {
+        let mut dirs = Directories::default();
+        let entry = Entry { name: "x".repeat(1024), method: STORED, crc: 0, packed: 0, size: 0, header: 0, mode: 0 };
+        dirs.insert(([0; 32], 0, 0), &vec![entry.clone(); 4096]);
+        assert!(dirs.rows.is_empty());
+        for n in 0..=2048 {
+            dirs.insert(([0; 32], n, 0), &[]);
+        }
+        assert_eq!(dirs.rows.len(), 1);
+        let many = vec![entry; 2048];
+        for n in 0..2 {
+            dirs.insert(([1; 32], n, 0), &many);
+        }
+        assert_eq!(dirs.rows.len(), 1);
+        assert!(dirs.bytes <= 4 << 20);
+    }
 
     #[test]
     fn zip64_end_fields_saturate_independently() {
