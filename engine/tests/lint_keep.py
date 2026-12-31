@@ -435,16 +435,16 @@ def pages(p):
     outputs = p.root / ".tandoor"
     inputs = {path: path.read_bytes() for path in [p.root / "app/baseline.xml", p.root / "tandoor.lock"]}
 
-    def clean(threads, extra=""):
+    def clean(threads, extra="", **env):
         shutil.rmtree(outputs, ignore_errors=True)
         options = p.env.get("LINT_OPTS", "") + " -XX:+PrintCommandLineFlags " + extra
-        report = p.lint(TANDOOR_THREADS=str(threads), LINT_OPTS=options)
+        report = p.lint(TANDOOR_THREADS=str(threads), LINT_OPTS=options, **env)
         assert report["ok"] and report["reused"] == 0
         flags = (outputs / "debug/lint-jobs.log").read_text().split()
         assert "-XX:+PrintCommandLineFlags" in flags
         # The shared lint JVM gets one GiB per concurrent report plus one.
         requested = "-XX:+UseTransparentHugePages" in flags
-        if extra or threads == 2 or not available or explicit:
+        if extra or env or threads == 2 or not available or explicit:
             assert not requested
         elif "-Xmx" not in inherited and "MaxHeapSize" not in inherited:
             heap = next(int(f.split("=")[1]) for f in flags if f.startswith("-XX:MaxHeapSize="))
@@ -456,6 +456,8 @@ def pages(p):
         return report, p.state(report), files
 
     reference = clean("", "-XX:-UseTransparentHugePages")
+    if not explicit:
+        assert clean("", _JAVA_OPTIONS=p.env.get("_JAVA_OPTIONS", "") + " -XX:LargePageSizeInBytes=2m") == reference
     assert clean(2) == reference
     assert clean("") == reference
 
