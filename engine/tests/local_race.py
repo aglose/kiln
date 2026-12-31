@@ -21,6 +21,7 @@ from kotlinconf_migrate import migrate
 from local_edits import CASES, Edits, PROJECTS
 
 TOOLS = ("gradle", "main", "candidate")
+SMALL = os.getenv("SMALL") == "true"
 # Compare the project's normal Kotlin daemon with the clean race's larger
 # single heap. Keep tiered compilation enabled for long-lived daemons.
 SETTINGS = {
@@ -39,20 +40,34 @@ def command(p, tool, setting, test, offline):
         target = [p.test_module + ":" + p.test_task, "--tests", "localrace.MessageTest"] if test else [
             p.module + ":assemble" + p.variant[0].upper() + p.variant[1:]]
         return ["./gradlew", "--daemon", "--parallel", "--configuration-cache", "--build-cache", "--no-scan",
-                "--console=plain", "--max-workers=4", "-Pkotlin.incremental=true", "-Dpts.enabled=false",
+                "--console=plain", f"--max-workers={2 if SMALL else 4}", "-Pkotlin.incremental=true", "-Dpts.enabled=false",
                 *SETTINGS[setting], *(["--offline"] if offline else []), *target]
     target = ["test", p.test_module, "--only", "localrace.MessageTest"] if test else ["build", p.module]
     return ["tandoor", *target, "--variant", p.variant, "--locked", "--json", *(["--offline"] if offline else [])]
 
 
+def build_rss():
+    # Each job owns its hosted runner. Include the compiler daemons as well
+    # as the CLI processes, but ignore zombies that hold no memory.
+    rows = subprocess.check_output(["ps", "-eo", "comm=,rss="], text=True, timeout=10)
+    return sum(int(size) for name, size in (line.rsplit(None, 1) for line in rows.splitlines())
+               if name.strip() in {"java", "tandoor", "aapt2", "kotlinc"})
+
+
+def settle():
+    # Both stop commands can return before their child JVMs leave. Keep
+    # that tail out of the next tool's startup time and peak RSS.
+    deadline = time.monotonic() + 90
+    while build_rss():
+        if time.monotonic() >= deadline:
+            raise RuntimeError("previous worker still running")
+        time.sleep(0.25)
+
+
 def sample(done):
-    # Only one build system runs at a time. Include resident workers and daemons,
-    # and count the runner's free memory independently of process ownership.
     peak, free = 0, float("inf")
     while True:
-        rows = subprocess.check_output(["ps", "-eo", "comm=,rss="], text=True, timeout=10)
-        rss = sum(int(size) for name, size in (line.rsplit(None, 1) for line in rows.splitlines())
-                  if name.strip() in {"java", "tandoor", "aapt2", "kotlinc"})
+        rss = build_rss()
         available = int(re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())[1])
         peak, free = max(peak, rss), min(free, available)
         if done.wait(0.25):
@@ -133,6 +148,7 @@ class Arm:
     def stop(self):
         args = ["./gradlew", "--stop"] if self.tool == "gradle" else ["tandoor", "stop"]
         subprocess.run(args, cwd=self.root, env=self.env, capture_output=True, check=True, timeout=120)
+        settle()
         if self.tool != "gradle":
             self.socket = None
 
@@ -179,6 +195,8 @@ class Arm:
                     raise ValueError("unsigned or unexpected output")
                 if case == "unchanged" and data["steps"]:
                     raise ValueError("unchanged build ran steps")
+                if SMALL and (data["settings"]["threads"] != 2 or data["settings"]["memoryMiB"] != 8192):
+                    raise ValueError("unexpected small runner limits")
                 row["steps"] = profile(data["steps"])
                 digest = sha256(apk)
                 if same and digest != self.hashes[same]:
@@ -337,8 +355,9 @@ def race():
         arm.warm()
     trials = tune(arms["gradle"])
     samples = []
+    reverse = os.getenv("REVERSE") == "true"
     for r in range(1, 6):
-        session = {tool: arms[tool].session(r) for tool in order(r - 1, runner)}
+        session = {tool: arms[tool].session(r) for tool in order(r - 1, runner + reverse)}
         main, candidate = arms["main"], arms["candidate"]
         for case, digest in main.hashes.items():
             if candidate.hashes[case] != digest:
@@ -346,7 +365,7 @@ def race():
         main.build("clean", r, clean=True, same="manifest")
         shutil.rmtree(temp / f"clean-{r}")
         samples.append(session)
-        result = dict(app=app, runner=runner, main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
+        result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
                       tuning=trials, setting=arms["gradle"].setting, samples=samples)
         Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:

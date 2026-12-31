@@ -13,6 +13,10 @@ gh workflow run engine-local-race.yml --ref bench/local-edits \
 
 Choose `kotlinconf`, `duckduckgo`, `homesafe` or `all`. A single runner per
 app screens a change. Use two for a claim and check them independently.
+Use `-f reverse=true` to reverse the starting order on a repeat.
+With `-f small=true`, a systemd scope limits the race to two CPUs and
+8 GiB without swap. Gradle gets two workers and Tandoor must detect
+both limits. The available memory sample still covers the whole host.
 Each job runs both release binaries and the project's own wrapper on the
 same hosted Ubuntu machine with JDK 21. The job summary ranks cases by
 candidate median seconds minus half the Gradle median. Positive values

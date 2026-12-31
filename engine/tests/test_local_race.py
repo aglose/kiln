@@ -158,3 +158,14 @@ class LocalRace(unittest.TestCase):
             arms = prepare_projects("kotlinconf", self.folder)
         self.assertEqual(arms["main"].lock, b"test dependencies")
         self.assertEqual(arms["candidate"].lock, arms["main"].lock)
+
+    def test_startup_waits_for_the_previous_worker_with_a_deadline(self):
+        from unittest.mock import patch
+        from local_race import settle
+
+        with patch("local_race.build_rss", side_effect=[4096, 0]), patch("local_race.time.sleep") as pause:
+            settle()
+            pause.assert_called_once()
+        with patch("local_race.build_rss", return_value=4096), patch("local_race.time.monotonic", side_effect=[0, 95]):
+            with self.assertRaisesRegex(RuntimeError, "worker still running"):
+                settle()
