@@ -278,10 +278,18 @@ impl Engine {
         let replay = |d: &Path| {
             if !d.join("files").is_dir() { return false; }
             let Ok(bytes) = fs::read(d.join("warnings.json")) else { return false };
-            let Ok(notes) = serde_json::from_slice::<Vec<String>>(&bytes) else { return false };
-            if !notes.is_empty() {
-                self.notes.lock().unwrap().extend(notes.into_iter().map(|n| self.local(n)));
+            let Ok(notes) = serde_json::from_slice::<Vec<(Option<usize>, String)>>(&bytes) else { return false };
+            if notes.is_empty() { return true; }
+            let mut messages = Vec::with_capacity(notes.len());
+            for (origin, text) in notes {
+                let mut message = self.local(text);
+                if let Some(i) = origin {
+                    let Some(jar) = inputs.get(i) else { return false };
+                    message.insert_str(0, &s(jar));
+                }
+                messages.push(message);
             }
+            self.notes.lock().unwrap().extend(messages);
             true
         };
         self.shared_checked(kind, &key, replay, |d| {
@@ -299,7 +307,16 @@ impl Engine {
             // call() already published this request's warnings. Other requests
             // may have published theirs concurrently, so use only this answer.
             let answer = make(&files)?;
-            let notes: BTreeSet<_> = answer.notes.into_iter().filter(|n| !n.error).map(|n| self.anywhere(&n.text)).collect();
+            let notes: BTreeSet<_> = answer.notes.into_iter().filter(|n| !n.error).map(|n| {
+                // D8 prefixes class diagnostics with the input jar. The same bytes
+                // can come from Gradle's cache or our own on a different machine.
+                for (i, jar) in inputs.iter().enumerate() {
+                    if let Some(rest) = n.text.strip_prefix(&s(jar)).filter(|r| r.starts_with([':', ' '])) {
+                        return (Some(i), self.anywhere(rest));
+                    }
+                }
+                (None, self.anywhere(&n.text))
+            }).collect();
             write(&d.join("warnings.json"), &serde_json::to_vec(&notes).map_err(|e| e.to_string())?)?;
             self.keep(step, action.as_ref(), d, &outs, None, inputs.iter().map(PathBuf::as_path), []);
             self.worked(step, t, "not yet on this machine");

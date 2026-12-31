@@ -781,8 +781,8 @@ impl Engine {
     /// A library's dex files, made once per machine for the same settings.
     pub fn library_dex(&self, app: &Module, l: &str, all: &(Msg, String)) -> Res<Option<PathBuf>> {
         let lib = self.library(l)?; if lib.0.is_empty() { return Ok(None); }
-        let key = hash([&self.sum(l), &all.1]); let own = if l.starts_with("./") { &lib.0[..] } else { &[] };
-        self.shared_action(&format!("{l} dex"), "dex", &key, || self.library_action(app, "librarydex", &key, app.features.firebase_performance), own, |d| {
+        let key = hash([&self.sum(l), &all.1]);
+        self.shared_action(&format!("{l} dex"), "dex", &key, || self.library_action(app, "librarydex", &key, app.features.firebase_performance), &lib.0, |d| {
             let mut q = all.0.clone(); if app.features.firebase_performance { let (_, libs) = self.parts(app)?; for x in &libs { for j in &self.library(x)?.0 { q = q.with("classpath", s(j)); } } } let big = lib.0.iter().filter_map(|j| fs::metadata(j).ok()).map(|m| m.len()).sum::<u64>() > 2_000_000;
             for j in &lib.0 { q = q.with("in", s(j)); } self.call(q.with("out", s(d)).with("globals", self.globals(app, d)).with("threads", if big && crate::sched::aside(self.threads) == self.threads { self.threads.to_string() } else { "1".into() }))
         }).map(Some)

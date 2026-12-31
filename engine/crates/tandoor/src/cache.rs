@@ -1313,19 +1313,25 @@ mod tests {
             let e = Engine::open(project, Lock::default(), variant, ":core", std::sync::Arc::new(own)).unwrap();
             if cache { e.actions.begin(true).unwrap(); }
             let action = || { let mut k = e.action("test")?; k.add("empty", [empty.to_string()]); Some(k.done()) };
-            let warning = format!("{}/files/lib.jar: warning\nline 2", store.display());
-            let d = e.shared_action("lib dex", "dex", &empty.to_string(), action, &[], |d| {
+            // A jar with the same checksum can come from another cache in this checkout.
+            let jar = if store.ends_with("moved") { e.store.gradle.join("x/lib/1/sum/lib.jar") } else { store.join("files/sum/lib.jar") };
+            let warning = format!("{}:pkg/Test.class: warning\nline 2", jar.display());
+            let d = e.shared_action("lib dex", "dex", &empty.to_string(), action, &[jar], |d| {
                 made.set(made.get() + 1);
                 if !empty { write(&d.join("classes.dex"), b"one")?; write(&d.join("a/b.globals"), b"two")?; }
                 let mut answer = crate::worker::Answer { msg: Default::default(), notes: vec![] };
                 if !empty {
                     answer.notes.push(crate::worker::Note { error: false, text: warning.clone() });
+                    answer.notes.push(crate::worker::Note { error: false, text: format!("see {}/more", store.display()) });
                 }
                 e.publish_warnings(&answer);
                 Ok(answer)
             }).unwrap();
             let mut expected = BTreeSet::new();
-            if !empty { expected.insert(warning); }
+            if !empty {
+                expected.insert(warning);
+                expected.insert(format!("see {}/more", store.display()));
+            }
             if damaged { expected.insert("removed a damaged action cache entry of lib dex".into()); }
             assert_eq!(*e.notes.lock().unwrap(), expected);
             let key = d.parent().unwrap().file_name().unwrap().to_str().unwrap().to_owned();
