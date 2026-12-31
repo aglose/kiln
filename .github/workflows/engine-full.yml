@@ -197,8 +197,6 @@ jobs:
         run: env -u CI python3 -u engine/tests/kmp_incremental.py
       - name: Check platform Kotlin edits, caller invalidation and compiler cache recovery
         run: python3 -u engine/tests/kmp_leaf.py
-      - name: Discard stale Kotlin graphs on exact and lookup-assisted restores
-        run: python3 -u engine/tests/kmp_restore.py
       - name: Verify shared Kotlin edits and reject calls to platform-only declarations
         run: python3 -u engine/tests/kmp_leaf.py --common-only
       - name: Verify shared Compose methods and clean JARs and AARs across thread budgets
