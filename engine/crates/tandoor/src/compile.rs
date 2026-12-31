@@ -1205,7 +1205,9 @@ impl Engine {
                 } else { false }
             } else { false }
         } else { false };
-        if old.is_none() && !restored && hit.is_none() { remove(&at.join("ic"))?; }
+        // A seed sets old and server history restores its own graph. Neither
+        // exact nor lookup-assisted action hits include IC for their classes.
+        if old.is_none() && !restored { remove(&at.join("ic"))?; }
         let cached = hit.is_some();
         let (mut snapshot, restored_classes) = match hit.take() {
             Some(h) => (h.snapshot, h.classes),
@@ -1220,6 +1222,8 @@ impl Engine {
         if restored {
             why = "restored previous Kotlin outputs".into();
         } else if cached {
+            // We may have filled snapshots before rejecting the previous graph.
+            r.compiled.clear();
             why = crate::cache::RESTORED.into();
         } else if edit_tools.is_some() {
             // Keep pointing at the original whole compile, never this trial.
@@ -1298,7 +1302,7 @@ impl Engine {
         if let Some(mut inputs) = metro_inputs.filter(|_| !cached) {
             if let Some(cache) = self.kotlin_ic_digest(&at) { inputs.push(cache); r.gives = inputs; }
         }
-        if let Some((sources, _)) = fixed {
+        if let Some((sources, _)) = fixed.filter(|_| !cached) {
             if let Some(cache) = self.kotlin_ic_digest(&at) { r.gives = vec![sources, cache]; }
         }
         self.done(&step, r); self.worked(&step, t, why); Ok(())
