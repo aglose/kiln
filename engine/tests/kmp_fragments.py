@@ -1,0 +1,140 @@
+"""Compare common JVM source IC with a fresh signed Android build after every edit."""
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from tempfile import TemporaryDirectory
+
+from kmp import TANDOOR, tandoor, write
+from kmp_shared import BANNER, fixture
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check(root):
+    banner = fixture(root, 2)
+    common = banner.parent
+    android = root / "shared/src/androidMain/kotlin"
+    platform = android / "Platform.kt"
+    base = common / "Common.kt"
+    write(root, "app/tandoor.xdl", """androidApplication {
+  namespace "sample.app"
+  applicationId "sample.app"
+  compileSdk 36
+  minSdk 28
+  targetSdk 36
+  dependencies { implementation [:projects.shared] }
+}""")
+    write(root, "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    # Keep the declarations in separate files to exercise IC's dirty set.
+    def source(name, text):
+        return write(common, name + ".kt", "package sample\n" + text + "\n")
+
+    seed = os.urandom(6).hex()
+    source("Run", f'fun runLabel(): String = "{seed}"')
+    typ = source("Value", "fun computed() = 1")
+    source("Base", "open class Parent { val x = computed(); open fun show(p: Token) {} }")
+    source("Middle", "class Token\nopen class Mid : Parent()")
+    source("Child", "class Child : Mid() { val y = computed(); override fun show(p: Token) = super.show(p) }")
+    source("Outer", "class Payload\nclass Container(val p: Payload) { class Inner }")
+    nested = source("Nested", 'fun nested(p: Container.Inner) = "original"')
+    source("Identifier", "class Identifier(val text: String)")
+    source("Account", "class Account(val key: Identifier)")
+    source("Convert", "fun Account.format() = key.text\nfun String.format() = this")
+    overloaded = source("Overloaded", 'fun overloaded() = "original " + "a".format()')
+    platform.write_text(platform.read_text() + '\nfun androidOnly(): String = "platform"\n')
+    subprocess.run([TANDOOR, "lock"], cwd=root, check=True)
+    os.environ["TANDOOR_CACHE"] = "on"
+    builds = root / ".tandoor"
+    reference = root / "reference"
+
+    def build(*, clean, ok, initial=False):
+        current = builds if not clean else reference
+        if clean:
+            if reference.exists():
+                shutil.rmtree(reference)
+            os.environ.update(TANDOOR_OUT=str(reference), TANDOOR_CACHE="off")
+        try:
+            args = ["build", ":app", "--locked"]
+            if not initial:
+                args.append("--offline")
+            if clean:
+                args.append("--once")
+            report = tandoor(root, *args, ok=ok)
+        finally:
+            os.environ.pop("TANDOOR_OUT", None)
+            os.environ["TANDOOR_CACHE"] = "on"
+        if not ok:
+            assert "androidOnly" in str(report["errors"]), report
+            return None, None
+        assert report["signed"]
+        step, = [s for s in report["steps"] if s["step"] == ":shared kotlin"]
+        classes = current / "debug/shared/kotlin"
+        files = {p.relative_to(classes): sha(p) for p in classes.rglob("*") if p.is_file()}
+        assert files and Path("sample/BannerKt.class") in files
+        return step, (sha(Path(report["apk"])), files)
+
+    def compare(label, *, whole=False, initial=False, ok=True):
+        step, result = build(clean=False, ok=ok, initial=initial)
+        _, expected = build(clean=True, ok=ok)
+        if not ok:
+            print(label, "both rejected")
+            return
+        diff = [str(p) for p in result[1].keys() | expected[1].keys() if result[1].get(p) != expected[1].get(p)]
+        print(label, step["why"], result[0], flush=True)
+        assert not diff, (label, diff[:20])
+        assert result[0] == expected[0], (label, "signed APK differs")
+        if whole:
+            assert "KMP fragment metadata changes" not in step["why"], (label, step)
+        return step
+
+    compare("initial", whole=True, initial=True)
+    # KT-89707 concerns duplicate source reporting. Change one common file
+    # and require exactly one Kotlin step for it, with a clean result.
+    banner.write_text(BANNER.replace("Panel(item)", 'val trimmed = prefix.trim()\n    render(trimmed)\n    Panel(item)'))
+    changed = compare("KT-89707 statement, local and composable")
+    assert "KMP fragment metadata changes" in changed["why"], changed
+    banner.write_text(BANNER)
+    compare("undo")
+    banner.write_text(BANNER + '\nfun extraLabel(value: String): String = value.trim()\n')
+    compare("new function")
+    base.write_text(base.read_text().replace("heading() + item.name", 'heading() + item.name.uppercase()'))
+    compare("inline function and callers", whole=True)
+    platform.write_text(platform.read_text().replace('"hello"', '"changed"'))
+    compare("actual", whole=True)
+    base.write_text(base.read_text().replace("expect fun platform()", "expect fun platform(suffix: String = \"\")"))
+    platform.write_text(platform.read_text().replace('actual fun platform() = "android"', 'actual fun platform(suffix: String) = "android" + suffix'))
+    compare("paired signature", whole=True)
+    typ.write_text(typ.read_text().replace("= 1", '= "one"'))
+    compare("KT-93225 inherited override and KT-89479 changed common ABI")
+    nested.write_text(nested.read_text().replace("original", "updated"))
+    compare("KT-93122 nested constructor")
+    overloaded.write_text(overloaded.read_text().replace("original", "updated"))
+    compare("KT-93466 overload constructor")
+    helper = source("Extra", "class Extra")
+    compare("added file", whole=True)
+    moved = android / helper.name
+    helper.rename(moved)
+    compare("KT-93467 common to Android", whole=True)
+    moved.rename(helper)
+    compare("KT-93467 Android to common", whole=True)
+    helper.unlink()
+    compare("deleted file", whole=True)
+    banner.write_text(BANNER.replace("label()", "androidOnly()"))
+    compare("KT-62686 illegal platform read", ok=False)
+    banner.write_text(BANNER.replace("revision-000", "after-error"))
+    compare("after error")
+
+
+if __name__ == "__main__":
+    for name in ("CI", "TANDOOR_OUT", "TANDOOR_REMOTE_CACHE_URL"):
+        os.environ.pop(name, None)
+    with TemporaryDirectory(prefix="kmp-fragments-") as folder:
+        project = Path(folder).resolve()
+        try:
+            check(project)
+        finally:
+            subprocess.run([TANDOOR, "stop"], cwd=project, check=True)

@@ -206,3 +206,6 @@ if __name__ == "__main__":
             check(root)
         finally:
             subprocess.run([TANDOOR, "stop"], cwd=root, check=True)
+    # The Android server uses Kotlin 2.5's fragment metadata on structural edits.
+    import sys
+    subprocess.run([sys.executable, "-u", str(Path(__file__).with_name("kmp_fragments.py"))], check=True)
