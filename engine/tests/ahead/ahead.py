@@ -528,6 +528,108 @@ def back():
             restore(f"warm {folder.name}", folder, homes[folder.name.split("-")[0]] / "bin/java", m, request)
 
 
+# ---- the worker with D8 and R8 as one program
+
+NATIVE = ("Worker", "Kotlin", "Calls24", "Names", "Javac", "BundleSign", "Tools", "ClassFiles", "Transform", "Dex", "D8Tool", "R8Tool", "Shrink")
+STEPS = ("shrink", "dex", "dex-merge", "global-synthetics")
+
+
+def lanes(command, messages, width, cwd=RACE):
+    """All requests, `width` at a time, as the engine sends them. Gives back seconds of the whole process and processor time."""
+    log = open(WORK / "lanes.log", "w+b")
+    start = time.monotonic()
+    p = subprocess.Popen(list(map(str, command)), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, cwd=cwd)
+    watch, waiting, open_ = Watch(p.pid), list(enumerate(messages)), 0
+    while waiting or open_:
+        while waiting and open_ < width:
+            i, m = waiting.pop(0)
+            p.stdin.write(("".join(f"{k}\t{v}\n" for k, v in [["id", str(i)], *(x for x in m if x[0] != "id")]) + "\n").encode())
+            p.stdin.flush()
+            open_ += 1
+        answer = []
+        while (line := p.stdout.readline().decode()) not in ("\n", ""):
+            answer.append(line)
+        if "ok\ttrue\n" not in answer:
+            log.seek(0)
+            print("a step failed", "" if HS.exists() else ("".join(answer)[-2500:] + log.read()[-2500:].decode(errors="replace")), flush=True)
+            p.kill()
+            return dict(failed=True)
+        open_ -= 1
+    took = time.monotonic() - start
+    cpu = watch.sums()
+    watch.go = False
+    p.stdin.close()
+    _, _, usage = os.wait4(p.pid, 0)
+    return dict(seconds=round(took, 2), cpu=cpu, rss_mib=usage.ru_maxrss // 1024)
+
+
+def written(messages):
+    return sha256(repr([outputs(m) for m in messages if value(m, "step") == "shrink"] + [sorted((str(f.relative_to(value(m, "out"))), sha256(f.read_bytes()).hexdigest()) for f in Path(value(m, "out")).rglob("*") if f.is_file())
+                        for m in messages if value(m, "step") != "shrink"]).encode()).hexdigest()[:16]
+
+
+def clean_outputs(messages):
+    for m in messages:
+        wipe(m, "out")
+
+
+def d8_steps(root):
+    file = max((root / "recorded" / "debug").glob("*.requests"), key=lambda f: f.stat().st_size)
+    return file.with_suffix(".args").read_bytes().decode().split("\0")[:-1], [m for m in requests(file) if value(m, "step") == "dex"]
+
+
+def race_programs(root, app, programs):
+    """R8 and D8 of one app: Tandoor's JVM as it is today against each program."""
+    r8_args, shrinks = shrink(root=root)
+    d8_args, dexes = d8_steps(root)
+    r8 = {"JVM today": [JAVA21 / "bin/java", *r8_args], **programs}
+    d8 = {"JVM today": [JAVA21 / "bin/java", *d8_args], **programs}
+    for order in (1, -1):
+        for what, commands, work, width in (("R8", r8, [shrinks], 1), ("D8, 4 at a time", d8, dexes, 4)):
+            for name in list(commands)[::order]:
+                clean_outputs(work)
+                FIRST.clear()
+                row = lanes(commands[name], work, width)
+                say(what=what, app=app, setting=name, **row, outputs=written(work))
+
+
+def image():
+    args, m = shrink()
+    dexes = d8_steps(RACE)[1]
+    jars, api = [v for k, v in m if k == "d8"], args[args.index("-cp") + 1].split(":")[1:]
+    source, classes = HERE.parents[1] / "worker", WORK / "native-classes"
+    subprocess.run([JAVA21 / "bin/javac", "--release", "17", "-nowarn", "-d", classes, "-cp", ":".join([*jars, *api]), source / "native/tandoor/Native.java", *(source / f"src/tandoor/{n}.java" for n in NATIVE)], check=True)
+    cp = ":".join([str(classes), *jars])
+    oracle = download("https://download.oracle.com/graalvm/25/latest/graalvm-jdk-25_linux-x64_bin.tar.gz", "oracle")
+    config, sizes = WORK / "config", ["-Xmx6g", "-Xss8m"]
+    IMAGES.mkdir(exist_ok=True)
+    say(what="tracing", **lanes([oracle / "bin/java", f"-agentlib:native-image-agent=config-output-dir={config}", *sizes, "-cp", cp, "tandoor.Native"], [m, *dexes[:40]], 1))
+    time.sleep(3)
+
+    def build(name, *flags):
+        start, exe = time.monotonic(), IMAGES / name
+        r = subprocess.run(list(map(str, [oracle / "bin/native-image", "-cp", cp, "--no-fallback", "-H:+UnlockExperimentalVMOptions", f"-H:ConfigurationFileDirectories={config}", "-H:IncludeResources=.*",
+                           "-march=x86-64-v3", "--gc=G1", *flags, "-o", exe, "tandoor.Native"])), capture_output=True, text=True, cwd=WORK)
+        say(what="image", setting=name, seconds=round(time.monotonic() - start, 1), code=r.returncode, mb=round(exe.stat().st_size / 1e6, 1) if exe.exists() else None, text=(r.stdout + r.stderr)[-1500:] if r.returncode else "")
+        if r.returncode:
+            raise SystemExit("no image")
+        return exe
+    train, profile = build("train", "--pgo-instrument"), WORK / "r8.iprof"
+    say(what="instrumented", **lanes([train, *sizes, f"-XX:ProfilesDumpFile={profile}"], [m, *dexes], 1))
+    for _ in range(60):
+        if profile.exists():
+            break
+        time.sleep(1)
+    train.unlink()
+    trained = build("trained", "-O3", f"--pgo={profile}")
+    for f in IMAGES.iterdir():
+        if f.name != "trained":
+            print("also made", f.name, f.stat().st_size, flush=True)
+    subprocess.run(["zstd", "-q", "-19", "-T0", trained, "-o", IMAGES / "trained.zst"], check=True)
+    say(what="packed", mb=round((IMAGES / "trained.zst").stat().st_size / 1e6, 1))
+    race_programs(RACE, "kotlinconf", {"program": [trained, *sizes]})
+
+
 # ---- native image
 
 def native():

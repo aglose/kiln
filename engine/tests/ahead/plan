@@ -1,2 +1,2 @@
-parts=["jit"]
+parts=["image","jit"]
 from=52926453258
