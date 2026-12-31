@@ -25,7 +25,10 @@ def check(root):
   android { namespace "sample.leaf", compileSdk 36, minSdk 28 }
 }""")
     shared = root / "shared/tandoor.xdl"
-    shared.write_text(shared.read_text().replace("implementation [", "implementation [:projects.leaf,"))
+    config = shared.read_text().replace("implementation [", 'implementation [:projects.leaf, "org.jetbrains.compose.components:components-resources:1.13.0",')
+    shared.write_text(config.replace("compose {}", 'compose {}\n  composeResources { packageOfResClass "sample.generated.resources" }'))
+    resource = write(root, "shared/src/commonMain/composeResources/values/strings.xml",
+                     '<resources><string name="title">Title</string></resources>')
     leaf = write(root, "leaf/src/commonMain/kotlin/Leaf.kt", """package leaf
 fun value() = 1
 fun unrelated() = "initial"
@@ -162,6 +165,8 @@ inline fun label(f: (String) -> String) = f("initial")
     overloaded.write_text(overloaded.read_text().replace("original", "updated"))
     retried = compare("KT-93466 overload constructor")
     assert "full compilation after fragment diagnostics" in retried["why"], retried
+    resource.write_text(resource.read_text().replace("Title", "Revised title"))
+    compare("regenerated Compose delegates", whole=True)
     helper = source("Extra", "class Extra")
     compare("added file", whole=True)
     moved = android / helper.name

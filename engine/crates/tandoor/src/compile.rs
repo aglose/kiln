@@ -842,11 +842,19 @@ impl Engine {
     // evidence too, so deleting an expect or actual keyword cannot slip by.
     fn fragment_inputs(&self, m: &Module, files: &BTreeMap<String, String>) -> Option<String> {
         let dir = self.p.root.join(&m.dir).join("src");
+        let generated = [true, false].map(|common| crate::compose::sources(&self.at(&m.path), common));
         let mut fixed = vec!["fragment-metadata-v1"];
         for (file, digest) in files {
             if !file.ends_with(".kt") || file.contains([',', ':']) { return None; }
             let text = fs::read_to_string(file).ok()?;
             if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
+            // Our Compose accessors use extension properties delegated to
+            // lazy. They cannot delegate an interface, and their content is
+            // fixed just like their paired expect/actual declarations.
+            if m.features.compose_resources.is_some() && generated.iter().any(|d| Path::new(file).starts_with(d)) {
+                fixed.extend([file.as_str(), digest.as_str()]);
+                continue;
+            }
             if text.contains("by") && !crate::shape::only_property_delegates(&text) { return None; }
             if text.contains("JvmPackageName") { return None; }
             if !Path::new(file).starts_with(&dir) || text.contains("actual") || text.contains("expect") {
