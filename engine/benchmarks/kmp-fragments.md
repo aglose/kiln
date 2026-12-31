@@ -23,6 +23,11 @@ Shared sources get a view of declarations from their own fragments.
 This does not solve cross-module invalidation or prove that arbitrary
 compiler plugins produce the same classes on a partial compile.
 
+After merging the Metro verification work, libraries applying Metro are
+excluded. The fragment tests use Compose and serialization without Metro.
+The [original restart check](../tests/kmp_restart.py) keeps Metro enabled
+and still requires the checked string path across server restarts.
+
 ## Open issues checked on 31 December 2026
 
 | Issue | Failure mode | Check |
@@ -51,8 +56,8 @@ including file, line, column, message, fix and duplicates. A new warning
 forces a retry. A second edit in another file checks the pre-existing
 warning, then a second warning is introduced and each is removed in
 turn. A failed platform access must give identical failures. Only the
-unlocated D8 metadata rewrite warning and D8 metadata version hint are
-filtered. A clean D8 invocation processes more classes than an edit.
+unlocated D8 metadata rewrite warning, parsing warning with the D8/R8
+compatibility link and metadata version hint are filtered. A clean D8 invocation processes more classes than an edit.
 
 ## How often are the source sets mixed?
 

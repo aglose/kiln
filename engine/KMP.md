@@ -195,7 +195,9 @@ The local server can pass Kotlin 2.5.0 changes in a mixed target to the
 incremental compiler with metadata for each source set. This keeps platform
 declarations out of shared code. Look for `KMP fragment metadata changes`.
 The path requires the action cache, the debug build type and known plugins
-in a Compose or serialization library. A classpath change uses Kotlin's
+in a Compose or serialization library. Libraries applying Metro stay on
+the whole-target path because a partial compile can omit plugin lookups
+that apply to the entire module. A classpath change uses Kotlin's
 snapshot comparison. A skip preserves the last compiled snapshots so that
 a later edit still sees any pending difference.
 

@@ -16,13 +16,15 @@ def sha(path):
 
 def diagnostics(report):
     # Clean dexing processes all classes. D8 can produce one rewrite warning
-    # per class plus a version hint per invocation (see d8_metadata.py).
+    # per class plus parsing and version hints (see d8_metadata.py).
     # Keep all other diagnostics including location, order and duplicates.
     def d8_metadata(note):
         message = note["message"]
         return note["file"] is None and (
             "Unexpected error during rewriting of Kotlin metadata" in message or
-            (message.startswith("D8 ") and " supports Kotlin metadata through " in message)
+            (message.startswith("D8 ") and " supports Kotlin metadata through " in message) or
+            (message.startswith("An error occurred when parsing kotlin metadata.") and
+             message.endswith("https://developer.android.com/studio/build/kotlin-d8-r8-versions"))
         )
 
     return [note for note in report["warnings"] if not d8_metadata(note)]

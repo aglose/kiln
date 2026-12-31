@@ -21,9 +21,15 @@ to the project settings. Rank by candidate time minus half the lowest
 Gradle median in the row. Peak memory is the sampled sum of build-process
 RSS. Available memory is host-wide even in the two-CPU, 8 GiB scope.
 
-## KotlinConf
+## Historical experiments before the Metro guard
 
-All ten KMP medians improved on both hosts. Adding a low-level function
+The next two runs predate the integration of #122. They used a broader
+prototype that included libraries applying Metro. The merged guard
+excludes such libraries from fragment IC because of module-wide lookup
+effects. These runs document the investigation. Their middle-module
+and downstream results do not establish a gain for the integrated code.
+
+All ten KMP medians improved on both prototype hosts. Adding a low-level function
 passed the half-time target on both. The first middle edit and first
 Compose call still miss it. On four CPUs, Kotlin took 6.04 of the first
 middle edit's 6.83 seconds and 2.74 of the Compose call's 4.03 seconds.
