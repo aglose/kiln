@@ -875,7 +875,8 @@ impl Engine {
             && self.cache_enabled() && self.standard_kmp(m) && m.sources.is_empty()
             // A partial compile cannot reconstruct Metro's module-wide
             // lookups. Its own verified path excludes KMP modules.
-            && m.features.metro.is_none() && !m.features.parcelize && m.kotlin.kapt.is_none()
+            && (m.features.metro.is_none() || std::env::var_os("TANDOOR_KMP_METRO_PROBE").is_some())
+            && !m.features.parcelize && m.kotlin.kapt.is_none()
             && !self.kotlin_preload(m, "kotlin").is_empty()
             && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
     }
@@ -1079,7 +1080,7 @@ impl Engine {
         let can_seed = self.cache_enabled() && !metro && !kmp && !emit && src.len() >= 100 && seed_compatible(&q);
         let non_ic_lookups = kotlin_at_least(&self.p.kotlin_version, 2, 5);
         let incremental = if non_ic_lookups {
-            (!metro || metro_ic) && (stays || has_ic || can_seed) && (source_ic || !kmp)
+            (!metro || metro_ic || fragments) && (stays || has_ic || can_seed) && (source_ic || !kmp)
         } else {
             true
         };
@@ -1189,6 +1190,7 @@ impl Engine {
             }
             Some(o) if metro_edit.is_some()
                 && self.kotlin_ic_digest(&at).as_ref() == o.gives.last() => Some(o),
+            Some(o) if metro && fragments && !modified.is_empty() && o.saw == r.saw && o.compiled == r.compiled => Some(o),
             Some(o) if metro => {
                 let why = reason.unwrap_or_else(|| self.why(Some(&o), &r));
                 reason = Some(format!("{why}, full compilation for module-wide Metro lookups"));
@@ -1332,6 +1334,7 @@ impl Engine {
                 _ => {}
             }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
+            if metro && fragments { q = q.with("mixed-probe", "true"); }
             let e = if let Some(edit) = metro_edit.filter(|_| old.is_some()) {
                 // A rejected partial result can be replaced by a fresh compile.
                 // Neither attempt may leave a reusable step on failure.
@@ -1344,6 +1347,47 @@ impl Engine {
             // Partial KMP compilation can diagnose legal code, including
             // inherited overrides and constructors (KT-93225, KT-93122,
             // KT-93466). Only publish diagnostics from the whole compiler.
+            } else if fragments && metro && old.is_some() {
+                // Hosted shadow only. Always run the whole module as an oracle.
+                self.forget(&step)?;
+                let probe = at.join("proof");
+                let config = PathBuf::from(std::env::var_os("TANDOOR_KMP_METRO_PROBE").unwrap());
+                remove(&probe)?;
+                fs::create_dir_all(&probe).map_err(err(&probe))?;
+                fs::copy(at.join("names"), probe.join("before")).map_err(err(&probe))?;
+                let mut request = q.clone();
+                let selected = fs::read_to_string(config.join("selected")).map_err(err(&config))?;
+                for witness in selected.lines() {
+                    if r.files.contains_key(witness) && !modified.iter().any(|f| f==witness) {
+                        request = request.with("modified", witness);
+                    }
+                }
+                let start = Instant::now();
+                let trial = self.worker()?.call(request);
+                why.push_str(&format!(", diagnostic trial {:.3}s, notes {:?}, forced whole retry", start.elapsed().as_secs_f32(), trial.as_ref().ok().map(|a| a.notes.len())));
+                if trial.is_ok() {
+                    for part in ["names", "kotlin", "tracked", "globals"] {
+                        fs::rename(at.join(part), probe.join(part)).map_err(err(&probe))?;
+                    }
+                }
+                for part in ["ic", "kotlin", "names"] { remove(&at.join(part))?; }
+                q.0.retain(|(k, _)| !matches!(k.as_str(), "changes" | "modified" | "removed" | "libs-same"));
+                let retry = Instant::now();
+                let whole = self.call(q.with("changes", "unknown").with("libs-same", "false"));
+                why.push_str(&format!(" {:.3}s", retry.elapsed().as_secs_f32()));
+                // Use the observed files for packaging only after the whole compiler
+                // has independently reproduced every byte and emitted no diagnostics.
+                if trial.is_ok_and(|a| a.notes.is_empty()) && whole.as_ref().is_ok_and(|a| a.notes.is_empty())
+                    && self.hashes.tree(&probe.join("kotlin"))? == self.hashes.tree(&at.join("kotlin"))?
+                    && fs::read(probe.join("names")).map_err(err(&probe))? == fs::read(at.join("names")).map_err(err(&at))?
+                {
+                    for part in ["kotlin", "names"] {
+                        fs::rename(at.join(part), probe.join(format!("whole-{part}"))).map_err(err(&probe))?;
+                        fs::rename(probe.join(part), at.join(part)).map_err(err(&at))?;
+                    }
+                    why.push_str(", byte-verified trial");
+                }
+                whole
             } else if fragments && old.is_some() {
                 self.forget(&step)?;
                 let trial = self.worker()?.call(q.clone());

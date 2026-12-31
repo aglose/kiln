@@ -69,6 +69,7 @@ final class Names implements CompilerLookupTracker {
 
     Names() { verify = false; }
     Names(Msg in) {
+        probe = in.on("mixed-probe");
         verify = in.on("verify-metro");
         if (verify) modified = Set.copyOf(in.all("modified"));
         var files = in.all("rename-file");
@@ -78,7 +79,13 @@ final class Names implements CompilerLookupTracker {
         }
     }
 
+    private boolean probe;
+    private final Map<String, Set<String>> global = new ConcurrentHashMap<>();
     public void recordLookup(String file, String scope, ScopeKind kind, String name) {
+        if (probe && file.contains("/androidMain/") && StackWalker.getInstance().walk(frames -> frames.anyMatch(f ->
+             f.getClassName().equals("org.jetbrains.kotlin.fir.backend.Fir2IrPluginContext") &&
+             f.getMethodName().equals("recordLookupsWithoutSpecificFile"))))
+            global.computeIfAbsent(file,k -> ConcurrentHashMap.newKeySet()).add(scope+"."+name);
         of.computeIfAbsent(file, k -> ConcurrentHashMap.newKeySet()).add(hash(scope, name));
         if (!edits.isEmpty()) {
             var edit = edits.get(file);
@@ -91,7 +98,7 @@ final class Names implements CompilerLookupTracker {
         }
     }
     public void clear() {
-        of.clear();
+        of.clear(); global.clear();
         for (var edit : edits.values()) {
             edit.scopes.values().forEach(Set::clear);
             edit.receivers.clear();
@@ -299,6 +306,12 @@ final class Names implements CompilerLookupTracker {
 
     /** `merge`: only some files were compiled, so the others keep what is known about them. */
     boolean save(Path to, boolean merge, Set<String> sources) throws IOException {
+        if (probe) {
+            var lines = new ArrayList<String>();
+            global.forEach((f,reads) -> lines.add(f+"\t"+String.join(" ",new TreeSet<>(reads))));
+            Files.write(to.resolveSibling("globals"),lines);
+            Files.write(to.resolveSibling("tracked"),of.keySet());
+        }
         var all = new TreeMap<String, long[]>();
         if (merge) all.putAll(load(to));
         if (verify) {
