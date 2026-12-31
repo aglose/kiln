@@ -31,6 +31,16 @@ fn word(s: &[u8], mut i: usize) -> usize { while i < s.len() && is_word(s[i]) { 
 /// and simple ": ImportedInterface by x" supertypes. Other forms require
 /// source compilation. Keep punctuation so expressions cannot join tokens.
 pub fn delegated_types(text: &str) -> Option<Vec<String>> {
+    delegates(text, false)
+}
+
+/// Property delegates such as `var state by remember` do not implement
+/// interface methods. Refuse ambiguous or unrecognized declarations.
+pub fn only_property_delegates(text: &str) -> bool {
+    delegates(text, true).is_some_and(|types| types.is_empty())
+}
+
+fn delegates(text: &str, properties: bool) -> Option<Vec<String>> {
     let bytes = text.as_bytes();
     let mut tokens = vec![];
     let mut i = 0;
@@ -54,6 +64,12 @@ pub fn delegated_types(text: &str) -> Option<Vec<String>> {
     for (i, &token) in tokens.iter().enumerate() {
         if token != "by" { continue; }
         let before = &tokens[..i];
+        if properties {
+            if matches!(before, [.., "val" | "var", name] if identifier(name)) { continue; }
+            if matches!(before, [.., "val" | "var", name, ":", ty, "?"] | [.., "val" | "var", name, ":", ty]
+                if identifier(name) && identifier(ty)) { continue; }
+            return None;
+        }
         if tokens.get(i + 1) == Some(&"lazy") {
             if let Some(start) = before.iter().rposition(|&s| s == ":") {
                 if let [.., "val" | "var", name] = &before[..start] {
@@ -471,6 +487,11 @@ mod tests {
         let generated = "import other.Api\nclass Wrapper(x: Api) : Api /* note */ by x {\n\
             val cache: Map<String, Set<Int>> by lazy { emptyMap() } // sort by name\n}";
         assert_eq!(delegated_types(generated).unwrap(), ["other/Api"]);
+        assert!(!super::only_property_delegates(generated));
+        for src in ["val x by remember { state() }", "var x: String? by mutableStateOf(null)", "var x: Int by d"] {
+            assert!(super::only_property_delegates(src), "{src}");
+            assert!(delegated_types(src).is_none());
+        }
         for source in [
             "class Wrapper(x: Api): Api by x",
             "import local.Api as Alias\nclass Wrapper(x: Alias) : Alias by x",
@@ -482,6 +503,7 @@ mod tests {
             "val x = \"${object : Api by a}\"",
         ] {
             assert_eq!(delegated_types(source), None, "{source}");
+            assert!(!super::only_property_delegates(source), "{source}");
         }
         assert!(super::declares_type("interface /* embedded */ `Api`", "Api"));
         assert!(super::declares_type("typealias Api = Local", "Api"));

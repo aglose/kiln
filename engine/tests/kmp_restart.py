@@ -14,6 +14,12 @@ from kmp_shared import BANNER, fixture
 def android_restart(root):
     """The reference must survive a restart and reject a damaged lookup file."""
     banner = fixture(root, 2)
+    # Local interface delegation needs the whole compiler for structural
+    # changes. This still allows the independently checked string path.
+    write(banner.parent, "Delegated.kt", """package sample
+interface Render { fun render(): String }
+class Delegated(delegate: Render) : Render by delegate
+""")
     write(root, "app/tandoor.xdl", """androidApplication {
   namespace "sample.app"
   applicationId "sample.app"

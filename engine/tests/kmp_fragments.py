@@ -35,6 +35,10 @@ def check(root):
 
     seed = os.urandom(6).hex()
     source("Run", f'fun runLabel(): String = "{seed}"')
+    # An inline edit without a paired declaration must refresh its consumer.
+    inline = source("Inline", "inline fun applyLabel(f: (String) -> String) = f(runLabel())")
+    source("Consumer", "fun consumed() = applyLabel { it.lowercase() }")
+    source("Old", '@Deprecated("use runLabel") fun oldLabel(): String = runLabel()')
     typ = source("Value", "fun computed() = 1")
     source("Base", "open class Parent { val x = computed(); open fun show(p: Token) {} }")
     source("Middle", "class Token\nopen class Mid : Parent()")
@@ -75,9 +79,11 @@ def check(root):
         classes = current / "debug/shared/kotlin"
         files = {p.relative_to(classes): sha(p) for p in classes.rglob("*") if p.is_file()}
         assert files and Path("sample/BannerKt.class") in files
-        return step, (sha(Path(report["apk"])), files)
+        # D8 may have a different number of warnings when it dexes every
+        # class. Count this compiler diagnostic only, including duplicates.
+        return step, (sha(Path(report["apk"])), files, str(report["warnings"]).count("use runLabel"))
 
-    def compare(label, *, whole=False, initial=False, ok=True):
+    def compare(label, *, whole=False, initial=False, ok=True, warnings=0):
         step, result = build(clean=False, ok=ok, initial=initial)
         _, expected = build(clean=True, ok=ok)
         if not ok:
@@ -87,6 +93,7 @@ def check(root):
         print(label, step["why"], result[0], flush=True)
         assert not diff, (label, diff[:20])
         assert result[0] == expected[0], (label, "signed APK differs")
+        assert result[2] == expected[2] == warnings, (label, result[2], expected[2])
         if whole:
             assert "KMP fragment metadata changes" not in step["why"], (label, step)
         return step
@@ -95,25 +102,35 @@ def check(root):
     # KT-89707 concerns duplicate source reporting. Change one common file
     # and require exactly one Kotlin step for it, with a clean result.
     banner.write_text(BANNER.replace("Panel(item)", 'val trimmed = prefix.trim()\n    render(trimmed)\n    Panel(item)'))
+    unaffected = builds / "debug/shared/kotlin/sample/RunKt.class"
+    before = unaffected.stat().st_mtime_ns
     changed = compare("KT-89707 statement, local and composable")
-    assert "KMP fragment metadata changes" in changed["why"], changed
+    assert changed["why"].count("Banner.kt") == 1, changed
+    assert "KMP fragment metadata changes" in changed["why"] and "full compilation" not in changed["why"], changed
+    assert unaffected.stat().st_mtime_ns == before, "compiler rebuilt the module"
     banner.write_text(BANNER)
     compare("undo")
     banner.write_text(BANNER + '\nfun extraLabel(value: String): String = value.trim()\n')
     compare("new function")
+    inline.write_text(inline.read_text().replace("f(runLabel())", 'f(runLabel() + "!")'))
+    changed = compare("inline function in a separate file")
+    assert "KMP fragment metadata changes" in changed["why"], changed
     base.write_text(base.read_text().replace("heading() + item.name", 'heading() + item.name.uppercase()'))
-    compare("inline function and callers", whole=True)
+    compare("inline function beside expect", whole=True)
     platform.write_text(platform.read_text().replace('"hello"', '"changed"'))
     compare("actual", whole=True)
     base.write_text(base.read_text().replace("expect fun platform()", "expect fun platform(suffix: String = \"\")"))
     platform.write_text(platform.read_text().replace('actual fun platform() = "android"', 'actual fun platform(suffix: String) = "android" + suffix'))
     compare("paired signature", whole=True)
     typ.write_text(typ.read_text().replace("= 1", '= "one"'))
-    compare("KT-93225 inherited override and KT-89479 changed common ABI")
+    retried = compare("KT-93225 inherited override and KT-89479 changed common ABI")
+    assert "full compilation after fragment diagnostics" in retried["why"], retried
     nested.write_text(nested.read_text().replace("original", "updated"))
-    compare("KT-93122 nested constructor")
+    retried = compare("KT-93122 nested constructor")
+    assert "full compilation after fragment diagnostics" in retried["why"], retried
     overloaded.write_text(overloaded.read_text().replace("original", "updated"))
-    compare("KT-93466 overload constructor")
+    retried = compare("KT-93466 overload constructor")
+    assert "full compilation after fragment diagnostics" in retried["why"], retried
     helper = source("Extra", "class Extra")
     compare("added file", whole=True)
     moved = android / helper.name
@@ -121,8 +138,17 @@ def check(root):
     compare("KT-93467 common to Android", whole=True)
     moved.rename(helper)
     compare("KT-93467 Android to common", whole=True)
+    helper = helper.rename(common / "Renamed.kt")
+    compare("renamed file", whole=True)
     helper.unlink()
     compare("deleted file", whole=True)
+    # A new warning must discard the trial, rebuild, show the diagnostic
+    # exactly once and leave no evidence to trust a subsequent partial edit.
+    banner.write_text(BANNER.replace("label()", "oldLabel()"))
+    warned = compare("new diagnostic", warnings=1)
+    assert "full compilation after fragment diagnostics" in warned["why"], warned
+    banner.write_text(BANNER.replace("revision-000", "warning-gone"))
+    compare("removed diagnostic", whole=True)
     banner.write_text(BANNER.replace("label()", "androidOnly()"))
     compare("KT-62686 illegal platform read", ok=False)
     banner.write_text(BANNER.replace("revision-000", "after-error"))

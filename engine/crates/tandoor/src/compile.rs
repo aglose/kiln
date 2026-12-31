@@ -622,13 +622,13 @@ impl Engine {
     }
 
     /// Both the stub and ordinary compilation need the same language, friends and plugins.
-    fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf], common: std::ops::Range<usize>) -> Res<(Msg, String)> {
+    fn kotlin_args(&self, m: &Module, at: &Path, step: &str, sources: &[PathBuf], common: std::ops::Range<usize>, fragments: bool) -> Res<(Msg, String)> {
         let mut a: Vec<String> = ["-no-stdlib", "-no-reflect", "-jvm-target", &jvm(m), "-module-name", &name(m)].iter().map(|x| x.to_string()).collect();
         if let Some(k) = &m.kotlin.kmp {
             let sets = self.sets(m);
             a.push("-Xmulti-platform".into());
             if let Some(arg) = common_sources(&sources[common]) { a.push(arg); }
-            if sets.len() > 2 || (step == "kotlin" && self.fragment_ic(m)) {
+            if sets.len() > 2 || fragments {
                 // A shared fragment may itself provide an actual or introduce
                 // an expect. Generated sources belong to the platform leaf.
                 let dirs: Vec<_> = sets.iter().flat_map(|name| {
@@ -728,7 +728,7 @@ impl Engine {
         let (src, common) = self.before_kapt(m);
         let c = self.class_path(m, "compile")?;
         let (processors, sums) = self.processor_classpath(m, "kapt")?;
-        let (tools, compiler) = self.kotlin_args(m, &at, "kapt", &src, common)?;
+        let (tools, compiler) = self.kotlin_args(m, &at, "kapt", &src, common, false)?;
         let mut q = tools.with("kapt-dir", s(&out)).with("correct-errors", options.correct_error_types.to_string());
         for f in self.tool("kapt")? { q = q.with("plugin", s(&f)); }
         for arg in self.java_args(m) {
@@ -831,25 +831,28 @@ impl Engine {
             && m.kotlin.kmp.as_ref().is_some_and(|k| k.target == "android")
             && (m.features.compose.is_some() || m.features.kotlin_serialization)
             && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
-            && self.cache_enabled() && self.standard_kmp(m)
+            && self.cache_enabled() && self.standard_kmp(m) && m.sources.is_empty()
+            && !m.features.parcelize && m.kotlin.kapt.is_none()
             && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
     }
 
     // A paired declaration, a generated source or any change in membership
     // still requires the whole module. Include the *previous* hashes as
     // evidence too, so deleting an expect or actual keyword cannot slip by.
-    fn fragment_inputs(&self, m: &Module, r: &Rec) -> Option<(String, &'static str)> {
+    fn fragment_inputs(&self, m: &Module, files: &BTreeMap<String, String>) -> Option<String> {
         let dir = self.p.root.join(&m.dir).join("src");
-        let mut fixed = vec!["fragment-metadata-v1", r.key.as_str()];
-        for (file, digest) in &r.files {
+        let mut fixed = vec!["fragment-metadata-v1"];
+        for (file, digest) in files {
+            if !file.ends_with(".kt") || file.contains([',', ':']) { return None; }
             let text = fs::read_to_string(file).ok()?;
             if &blake3::hash(text.as_bytes()).to_hex()[..32] != digest { return None; }
+            if text.contains("by") && !crate::shape::only_property_delegates(&text) { return None; }
             if text.contains("JvmPackageName") { return None; }
             if !Path::new(file).starts_with(&dir) || text.contains("actual") || text.contains("expect") {
                 fixed.extend([file.as_str(), digest.as_str()]);
             }
         }
-        Some((hash(fixed), "fragment metadata"))
+        Some(hash(fixed))
     }
 
     /// Only let Kotlin reuse the IC graph for plain Kotlin sources. Plugins
@@ -927,9 +930,13 @@ impl Engine {
         }
         if !src.iter().any(|f| f.extension().is_some_and(|e| e == "kt")) { if out.exists() || self.ver(&step).is_some() { remove(&out)?; remove(&at.join(plugin_folder("kotlin")))?; self.look(&step, &out, &Msg::default())?; self.forget(&step)?; } return Ok(()); }
         let files = self.hashed(&src, |f| self.content(f))?;
-        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src, common)?;
-        let fragments = self.fragment_ic(m) && !emit && !q.list("plugin-option").any(writes_reports)
-            && src.iter().all(|file| file.extension().is_some_and(|ext| ext == "kt"));
+        let fragment_key = if self.fragment_ic(m) && !emit && m.features.compose.as_ref().is_none_or(|c| {
+            matches!(self.p.outside.switch(&c.reports), Ok(false)) && matches!(self.p.outside.switch(&c.metrics), Ok(false))
+        }) {
+            self.fragment_inputs(m, &files)
+        } else { None };
+        let fragments = fragment_key.is_some();
+        let (mut q, compiler) = self.kotlin_args(m, &at, "kotlin", &src, common, fragments)?;
         let compiler = if fragments {
             q = q.with("common-ic", "true").with("arg", "-Xuse-metadata-on-incremental-classpath");
             hash([compiler.as_str(), "fragment-metadata-v1"])
@@ -1049,8 +1056,8 @@ impl Engine {
         // Kotlin refuses partial changes to non-leaf fragments (KT-62686).
         // Only pass known changes for eligible sources with the same file
         // membership, snapshots and intact compiler state.
-        let mut fixed = if fragments {
-            self.fragment_inputs(m, &r)
+        let mut fixed = if let Some(digest) = fragment_key {
+            Some((digest, "fragment metadata"))
         } else if source_ic { self.kmp_fixed_sources(m, &r) } else { None };
         let old = old.filter(|o| {
             if m.kotlin.kmp.is_none() { return true; }
@@ -1251,7 +1258,7 @@ impl Engine {
         remove(&busy)?;
         // A verified edit is complete enough for exact undo. Only the whole
         // compiler can provide a reference for a new string edit.
-        if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none())) {
+        if let Some(key) = key.filter(|_| !restored && !cached && (!kmp || old.is_none()) && (!fragments || fixed.is_some())) {
             self.kotlin_history.lock().unwrap().remember(&at, key, incremental, source);
         }
         if let Some((sources, _)) = fixed {
