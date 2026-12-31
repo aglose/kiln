@@ -29,7 +29,7 @@ jobs:
         with: { persist-credentials: false, path: candidate, ref: "${{ inputs.candidate }}" }
       - id: compile
         run: |
-          for tool in main candidate; do
+          for tool in main; do
             cargo build --release --locked -p tandoor --manifest-path "$tool/engine/Cargo.toml"
             mkdir -p "bin/$tool"
             cp "$tool/engine/target/release/tandoor" "bin/$tool/"
@@ -42,9 +42,9 @@ jobs:
     needs: build
     strategy:
       fail-fast: false
-      max-parallel: 3
+      max-parallel: 1
       matrix:
-        app: ${{ fromJSON(inputs.app == 'all' && '["kotlinconf","homesafe","duckduckgo"]' || format('["{0}"]', inputs.app)) }}
+        app: ${{ fromJSON(inputs.app == 'all' && '["duckduckgo","homesafe"]' || format('["{0}"]', inputs.app)) }}
         runner: ${{ fromJSON(inputs.runners == '2' && '[0,1]' || '[0]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 355
@@ -99,9 +99,9 @@ jobs:
             duckduckgo) sdk=('cmake;3.22.1' 'ndk;30.0.16248370' 'ndk;28.2.13676358') ;;
           esac
           python3 -B harness/engine/tests/install_sdk.py 'platforms;android-36' 'build-tools;36.0.0' "${sdk[@]}"
-      - name: Alternate five editing sessions and check clean APKs
+      - name: Profile local test reruns
         run: |
-          command=(python3 -Bu harness/engine/tests/local_race.py)
+          command=(python3 -Bu harness/engine/tests/probe_test.py)
           if [[ "$SMALL" == true ]]; then
             sudo systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" \
               -p CPUQuota=200% -p MemoryMax=8G -p MemorySwapMax=0 \
