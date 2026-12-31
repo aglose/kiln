@@ -1,0 +1,404 @@
+//! Kotlin attaches plugin reads without a location to every compiled source.
+//! Partial compilation can omit those reads when the graph lives elsewhere.
+use crate::{
+    engine::{Engine, Rec, Res},
+    files::remove,
+    shape,
+    worker::{Answer, Msg},
+};
+use std::{fs, path::Path};
+
+/// In Rec.files order. Keep the ordinary content hash for generated sources,
+/// Java, and everything outside the small grammar in shape::metro_bodies.
+/// Never replace the real source hashes used by the build or action cache.
+pub fn inputs(dir: &Path, r: &Rec, old: Option<&Rec>) -> Option<Vec<String>> {
+    let prior =
+        old.filter(|o| o.files.keys().eq(r.files.keys()) && o.gives.len() == r.files.len() + 1);
+    let mut keys = Vec::with_capacity(r.files.len() + 1);
+    for (i, (file, digest)) in r.files.iter().enumerate() {
+        if let Some(o) = prior.filter(|o| o.files.get(file) == Some(digest)) {
+            keys.push(o.gives[i].clone());
+            continue;
+        }
+        let path = Path::new(file);
+        if file.ends_with(".kt")
+            && path.starts_with(dir)
+            && fs::metadata(path).ok()?.len() <= 256 << 10
+        {
+            let data = fs::read(path).ok()?;
+            if &blake3::hash(&data).to_hex()[..32] != digest {
+                return None;
+            }
+            if let Some(key) = shape::metro_bodies(&data) {
+                keys.push(key);
+                continue;
+            }
+        }
+        keys.push(digest.clone());
+    }
+    Some(keys)
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Edit {
+    // Package names are needed when an explicit import replaces a
+    // same-package function, or vice versa.
+    files: Vec<(String, String, Changes)>,
+}
+
+type Changes = std::collections::BTreeSet<(String, String)>;
+
+fn substitutions(old: &str, new: &str) -> Option<(String, Changes)> {
+    let mut before = old.split(',');
+    let mut after = new.split(',');
+    let key = before.next()?;
+    if key != after.next()? {
+        return None;
+    }
+    let (_, package) = key.split_once(':')?;
+    let mut changes = Changes::new();
+    loop {
+        match (before.next(), after.next()) {
+            (None, None) => break,
+            (Some(x), Some(y)) if x == y => (),
+            (Some(x), Some(y)) if !x.is_empty() && !y.is_empty() => {
+                changes.insert((x.to_owned(), y.to_owned()));
+            }
+            _ => return None,
+        }
+    }
+    (!changes.is_empty()).then(|| (package.to_owned(), changes))
+}
+
+pub fn eligible(old: &Rec, new: &Rec, keys: &[String]) -> Option<Edit> {
+    let (_, prev) = old.gives.split_last()?;
+    if old.key != new.key
+        || old.files == new.files
+        || !old.files.keys().eq(new.files.keys())
+        || old.saw != new.saw
+        || old.compiled != new.compiled
+        || prev.len() != keys.len()
+        || keys.len() != new.files.len()
+    {
+        return None;
+    }
+    let mut files = vec![];
+    for ((file, digest), (a, b)) in old.files.iter().zip(prev.iter().zip(keys)) {
+        if a == b {
+            continue;
+        }
+        if new.files[file] == *digest {
+            return None;
+        }
+        let (package, changes) = substitutions(a, b)?;
+        files.push((file.clone(), package, changes));
+    }
+    Some(Edit { files })
+}
+
+impl Engine {
+    /// The caller owns the busy marker. Nothing is indexed, cached or made
+    /// available to downstream steps until this check or the retry succeeds.
+    pub fn metro_compile(
+        &self,
+        at: &Path,
+        mut request: Msg,
+        edit: Edit,
+        why: &mut String,
+        version: &str,
+    ) -> Res<(Answer, Option<String>)> {
+        // Kotlin tracks the original declaration even when the call uses an alias.
+        fn target(s: &str) -> &str {
+            s.split_once(" as ").map_or(s, |(path, _)| path)
+        }
+        let mut check_abi = false;
+        let mut attempt = request.clone().with("verify-metro", "true");
+        for (file, package, changes) in &edit.files {
+            for (from, to) in changes {
+                check_abi |= from.starts_with('*') || from.contains(" as ") || to.contains(" as ");
+                attempt = attempt
+                    .with("rename-file", file)
+                    .with("rename-package", package)
+                    .with("rename-from", target(from))
+                    .with("rename-to", target(to));
+            }
+        }
+        let verified = self.worker()?.call(attempt).ok().filter(|a| {
+            !a.notes.iter().any(|n| n.error) && a.msg.get("metro-verified") == Some("true")
+        });
+        if let Some(answer) = verified {
+            // Import changes can affect types outside the body. Reuse this
+            // snapshot when indexing the result so it is taken just once.
+            let checked = if check_abi {
+                let tools = Msg::default()
+                    .all("compiler", request.list("compiler"))
+                    .all("plugin", request.list("plugin"));
+                self.ver(version).and_then(|old| {
+                    self.snapshot(&at.join("kotlin"), &tools)
+                        .ok()
+                        .filter(|snap| *snap == old.snap)
+                })
+            } else {
+                None
+            };
+            if !check_abi || checked.is_some() {
+                // Publish diagnostics only once the entire batch is accepted.
+                self.publish_warnings(&answer);
+                why.push_str(if edit.files.is_empty() {
+                    ", incremental Kotlin for Metro body edit"
+                } else {
+                    ", incremental Kotlin for Metro reference change"
+                });
+                return Ok((answer, checked));
+            }
+        }
+        why.push_str(", full compilation after Metro lookup check");
+        for part in ["ic", "kotlin", "names"] {
+            remove(&at.join(part))?;
+        }
+        request.0.retain(|(k, _)| {
+            !matches!(k.as_str(), "changes" | "modified" | "removed" | "libs-same")
+        });
+        self.call(
+            request
+                .with("changes", "unknown")
+                .with("libs-same", "false"),
+        )
+        .map(|answer| (answer, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Ver;
+
+    #[test]
+    fn body_fingerprints_keep_names_and_declarations() {
+        let key = |s: &str| shape::metro_bodies(s.as_bytes());
+        for (a, b) in [
+            ("fun value(): Int = 1", "fun value(): Int = 200"),
+            (
+                "fun value(): Int { return 0 }",
+                "fun value(): Int { return 1 }",
+            ),
+            (
+                "fun text(): String = \"one\"",
+                "fun text(): String = \"two\"",
+            ),
+            (
+                "fun ready(): Boolean = false",
+                "fun ready(): Boolean = true",
+            ),
+            (
+                "fun calc(x: Int): Int = x * 2 + 1",
+                "fun calc(x: Int): Int = (x + 2) * 3",
+            ),
+            (
+                "fun f(): Int { return 1 + 2 }",
+                "fun f(): Int { return 3 + 4 }",
+            ),
+            (
+                r#"fun f(): String = "A" + repo.name()"#,
+                r#"fun f(): String = "B" + repo.name()"#,
+            ),
+            (
+                r#"@Composable fun F() { Text("Hi $name") }"#,
+                r#"@Composable fun F() { Text("Bye $name") }"#,
+            ),
+            (
+                "fun f() { val a = false; show(a) }",
+                "fun f() { val a = true; show(a) }",
+            ),
+        ] {
+            assert!(key(a).is_some(), "{a}");
+            assert_eq!(key(a), key(b));
+        }
+        for s in [
+            "fun value() = 1",
+            "fun value(): Int = 1\n .inc()",
+            "fun value(): Int = 2147483648",
+            "fun value(): Int = 1L + 2",
+            "fun f() { @Anno(\"one\") val x = 1 }",
+            "fun f() { fun nested(s: String = \"one\") {} }",
+            "fun f() { println(\"${name.trim()}\") }",
+            "inline fun value(): Int = 1",
+            "fun value(): String = \"$name\"",
+            "fun value(): String = \"a\\tb\"",
+            "const val x = 1",
+        ] {
+            assert_eq!(key(s), None, "{s}");
+        }
+        for (a, b) in [
+            ("fun f(x: Int): Int = x + 1", "fun f(x: Int): Int = x - 1"),
+            ("fun f(x: Int): Int = x + 1", "fun f(x: Int): Int = 1 + 1"),
+            (
+                r#"fun f() { Text("Hi $name") }"#,
+                r#"fun f() { Text("Hi $other") }"#,
+            ),
+            (
+                r#"fun f() { Text("Hi $name") }"#,
+                r#"fun f() { Title("Hi $name") }"#,
+            ),
+            (
+                r#"fun f() { Text("Hi $name") }"#,
+                r#"fun f() { Text("Hi") }"#,
+            ),
+            (
+                r#"fun f(s: String = "a") { Text("Hi") }"#,
+                r#"fun f(s: String = "b") { Text("Hi") }"#,
+            ),
+            (
+                r#"@Composable fun f() { Text("Hi") }"#,
+                r#"fun f() { Text("Hi") }"#,
+            ),
+        ] {
+            assert_ne!(key(a), key(b), "{a} vs {b}");
+        }
+        let base = key("@Inject class A\nfun f(): Int = 1\nfun g() = foo()");
+        assert!(base.is_some());
+        assert_ne!(
+            base,
+            key("@Inject class A\nfun f(): Int = 2\nfun g() = bar()")
+        );
+        assert_ne!(base, key("class A\nfun f(): Int = 2\nfun g() = foo()"));
+    }
+
+    #[test]
+    fn reference_edits_preserve_the_rest_of_the_body() {
+        let change = |a: &str, b: &str| {
+            substitutions(
+                &shape::metro_bodies(a.as_bytes())?,
+                &shape::metro_bodies(b.as_bytes())?,
+            )
+            .map(|(_, pairs)| pairs)
+        };
+        assert_eq!(
+            change(
+                "fun f(): String = x.trim()",
+                "fun f(): String = x.uppercase()"
+            ),
+            Some(Changes::from([("trim".into(), "uppercase".into())]))
+        );
+        assert_eq!(
+            change("fun f(): String = p.first", "fun f(): String = p.last"),
+            Some(Changes::from([("first".into(), "last".into())]))
+        );
+        assert_eq!(
+            change("fun f() { a(); a() }", "fun f() { b(); b() }"),
+            Some(Changes::from([("a".into(), "b".into())]))
+        );
+        assert_eq!(
+            change("fun f() { a(); a() }", "fun f() { b(); c() }")
+                .unwrap()
+                .len(),
+            2
+        );
+        for (a, b) in [
+            ("fun f() { a(1) }", "fun f() { b(2) }"),
+            ("fun f() { a() }", "fun f() { a(); b() }"),
+            ("fun f() { x.a() }", "fun f() { y.b() }"),
+            ("fun f() { a() }", "fun g() { b() }"),
+            ("fun f() = a()", "fun f() = b()"),
+            ("inline fun f() { a() }", "inline fun f() { b() }"),
+        ] {
+            assert_eq!(change(a, b), None, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn explicit_imports_follow_only_direct_calls() {
+        let diff = |a: &str, b: &str| {
+            let key = |s: &str| {
+                shape::metro_bodies(format!("// header\npackage sample\n\n{s}").as_bytes())
+            };
+            substitutions(&key(a)?, &key(b)?)
+        };
+        let call = "import one.display\n\nfun screen() { display() }";
+        assert_eq!(
+            diff(call, "import two.display\n\nfun screen() { display() }"),
+            Some((
+                "sample".into(),
+                Changes::from([("one.display".into(), "two.display".into())])
+            ))
+        );
+        assert!(diff(call, "fun screen() { local() }").is_some());
+        let alias = "import one.show as display\nfun screen() { display() }";
+        assert!(diff(call, alias).is_some());
+        assert!(diff(alias, "import one.*\nfun screen() { show() }").is_some());
+        assert!(
+            diff(
+                "import one.*\nfun f() { show() }",
+                "import two.*\nfun f() { show() }"
+            )
+            .is_some()
+        );
+        for (import, body) in [
+            ("one.*", "import one.*\nfun screen() { display() }"),
+            ("one.*", "@Inject class A\nfun screen() { display() }"),
+            ("one.show as display", "fun screen() { obj.display() }"),
+            (
+                "one.show as display",
+                "fun screen() { display(); println(::display) }",
+            ),
+            ("one.plus as display", "fun screen() { display() }"),
+            ("one.show as plus", "fun screen() { plus() }"),
+            ("one.display", "fun screen() { obj.display() }"),
+            (
+                "one.display",
+                "fun screen(x: String = display()) { display() }",
+            ),
+            (
+                "one.display",
+                "fun screen() { display(); println(::display) }",
+            ),
+            ("one.Model", "fun screen(x: Model) { Model() }"),
+            ("one.plus", "fun screen() { plus() }"),
+            (
+                "dev.zacsweers.metro.createGraph",
+                "fun screen() { createGraph() }",
+            ),
+        ] {
+            let old = format!("import {import}\n{body}");
+            let new = old.replacen("import ", "import other.", 1);
+            assert!(diff(&old, &new).is_none(), "{old}");
+        }
+    }
+
+    #[test]
+    fn multiple_sources_require_a_complete_proof() {
+        let mut previous = Rec::default();
+        previous.files.insert("a.kt".into(), "old".into());
+        previous.files.insert("b.kt".into(), "old".into());
+        previous.gives = vec!["a:p,f".into(), "b:p,g".into(), "state".into()];
+        let mut next = previous.clone();
+        next.files.values_mut().for_each(|v| *v = "new".into());
+        let keys = ["a:p,h".into(), "b:p,j".into()];
+        assert_eq!(eligible(&previous, &next, &keys).unwrap().files.len(), 2);
+        assert!(eligible(&previous, &next, &["a:p,h".into(), "x:p,j".into()]).is_none());
+    }
+
+    #[test]
+    fn reuse_needs_the_same_sources_settings_and_ordered_dependencies() {
+        let mut old = Rec::default();
+        old.files.insert("file.kt".into(), "one".into());
+        old.compiled = vec!["a".into(), "b".into()];
+        old.gives = vec!["literal".into(), "state".into()];
+        let mut next = old.clone();
+        next.files.insert("file.kt".into(), "two".into());
+        let ok = |r: &Rec| eligible(&old, r, &["literal".into()]).is_some();
+        assert!(ok(&next));
+        assert!(eligible(&old, &next, &["other".into()]).is_none());
+        let mut bad = next.clone();
+        bad.compiled.reverse();
+        assert!(!ok(&bad));
+        bad = next.clone();
+        bad.key = "changed".into();
+        assert!(!ok(&bad));
+        bad = next.clone();
+        bad.saw.push(("lib".into(), Ver::default()));
+        assert!(!ok(&bad));
+        next.files.insert("generated.kt".into(), "extra".into());
+        assert!(!ok(&next));
+    }
+}

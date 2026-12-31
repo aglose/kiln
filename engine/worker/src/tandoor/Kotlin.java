@@ -101,12 +101,17 @@ final class Kotlin {
         for (var p : in.all("child-plugin")) args.add("-Xplugin=" + p);
         for (var p : in.all("plugin-option")) { args.add("-P"); args.add("plugin:" + p); }
         if (in.m.containsKey("ic")) Files.createDirectories(Path.of(in.one("ic")));
-        var names = in.m.containsKey("names") ? new Names() : null; var op = Calls.compile(kt, in, dest, args, names);
+        var names = in.m.containsKey("names") ? new Names(in) : null;
+        var op = Calls.compile(kt, in, dest, args, names);
         execute(kt, in, session -> {
             var r = session.executeOperation(op, kt.createInProcessExecutionPolicy(), logger(log));
             if (r != CompilationResult.COMPILATION_SUCCESS) throw new Failed(r == CompilationResult.COMPILATION_ERROR ? null : "Kotlin: " + r);
         });
-        if (names != null) { var all = new HashSet<String>(in.all("source")); names.save(Path.of(in.one("names")), in.m.containsKey("ic") && in.one("changes").equals("known"), all); }
+        if (names != null) {
+            boolean merge = in.m.containsKey("ic") && in.one("changes").equals("known");
+            if (names.save(Path.of(in.one("names")), merge, new HashSet<>(in.all("source"))))
+                out.put("metro-verified", "true");
+        }
     }
     // Reuse the compiler's loaded metadata parser and shaded ASM. The worker
     // itself deliberately has neither of them on its application class path.

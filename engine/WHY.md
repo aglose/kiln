@@ -23,3 +23,57 @@ With `--json`, the result includes `module`, `targets`, `variant`, `finished` (U
 | `not_planned` | The build knew this module but did not need it for the requested targets. |
 
 An unknown module, a different variant, or a missing or unreadable report fails the command. Tandoor clears the old report when it starts the next build and writes a new one atomically after success. An interrupted or failed build leaves no report. A build whose input files changed while it ran also leaves no report. The report lives in `.tandoor/why.json`, or in the directory selected by `TANDOOR_OUT`. Keep that directory specific to one project.
+
+## Inspect direct Kotlin readers
+
+```sh
+TANDOOR_LOOKUP_SHADOW=1 tandoor build :app
+tandoor why :app --json
+```
+
+Use this after a dependency edit. When Kotlin compares classpaths for a module whose sources stayed the same, the Kotlin step can include a `lookup_prediction` object. The engine builds a reverse index from the previous compilation's per-file lookup records and keeps it with the module's lookup history. A new compilation invalidates both.
+
+- `directReaders` lists sources that looked up at least one changed name. A lookup can include an unsuccessful search.
+- `unknown` lists files without reliable tracking. A known empty set is distinct from an unknown set.
+- `sources` counts all records. Missing or damaged history produces `{"unavailable":true}`.
+
+Paths are project-relative. Generated paths use `@out/` and external paths get opaque labels. Predictions describe direct matches only. Kotlin still decides which files to compile. The index never enables a skip.
+
+## Verify a build against a clean build
+
+```sh
+TANDOOR_VERIFY_INCREMENTAL=1 tandoor build :app --variant debug --json
+```
+
+Verification also enables lookup predictions. After a successful single-target JVM or Android build, Tandoor repeats the same request in a fresh process with an empty temporary output directory, the same lockfile and downloaded dependencies, `--once --locked --offline` and the action cache disabled. Allow time and disk space for another build. The checkout and dependency store are shared. Use a stable checkout and deterministic signing and generation settings.
+
+The verifier compares the final artifacts byte for byte along with Kotlin and Java output trees, KSP and kapt outputs, generated assets and resources, and DEX directories for planned modules. It compares lookup hashes per source after normalizing the output directory. Missing, unknown and empty lookup records differ. A mismatch fails the command even if the APK matches, leaves the warm outputs available for investigation and withholds the successful build report. Success adds `incrementalVerified: true` to the JSON result. Kotlin/Native and multi-target requests are unsupported.
+
+Run `python3 tests/verify_incremental.py` from `engine/` with the built engine on `PATH` to exercise a dependency edit, server restart, second checkout with action-cache reuse, undo, compile failure and recovery, redo and a deliberately stale class.
+
+For a stricter Android check with JDK 21 and Android SDK 36, run the following from `engine/`. The fixture also compares the raw lookup file with a clean build after each edit.
+
+```sh
+TANDOOR_VERIFY_INCREMENTAL=1 python3 tests/ksp_edits.py --files 6 --rounds 1 --check-steps
+```
+
+### Metro edits
+
+Kotlin assigns a plugin lookup with no source location to every file in that compilation. Compiling only `Data.kt` in the Room fixture omitted nine reads triggered by an unchanged Metro graph. The APK still matched.
+
+The Kotlin step in `tandoor why` explains which path Tandoor took.
+
+- `incremental Kotlin for Metro body edit` means Kotlin picked which files to compile. The worker checked the new observations and left the existing lookup file untouched.
+- `incremental Kotlin for Metro reference change` means the worker checked the new names and scopes for all edited sources before updating the affected lookup records.
+- `full compilation for module-wide Metro lookups` means the edit or previous state was ineligible. Graph declarations, signatures, generated sources, ambiguous imports and missing compiler state need a complete result.
+- `full compilation after Metro lookup check` means Tandoor discarded the partial attempt and repeated the compilation from scratch. This happens if the compiler fails, a lookup is unexplained or an import changes the Kotlin API snapshot. Warnings alone do not trigger a retry. Tandoor reports warnings from the accepted compilation and restores them on exact undo.
+
+A composable can change `Label("Hi $name")` to `Label("Welcome $name")` in a block body. Other eligible edits include plain strings and booleans inside calls, lambdas and multi-statement blocks. A typed `Int` return can change from `x * 2 + 1` to `(x + 3) * 4` when `x` is the only parameter and has type `Int`. Changing the set of operators or an integer argument to an overloaded call needs a full compile.
+
+You can change several names together, including across files. For example, switch `Label(...)` to `Heading(...)`, change `x.trim()` to `x.uppercase()` and return `person.last` instead of `person.first`. If another call still uses the old name, the worker keeps that read.
+
+Simple explicit imports can change when the imported name is used only in direct calls in eligible bodies. Changing `import one.decorate` to `import two.decorate` can qualify even if `decorate(text)` stays the same. Adding or removing an import to switch between an imported function and a same-package function can also qualify. You can also introduce, rename or redirect an alias such as `import one.decorate as style` when `style` appears only in eligible direct calls.
+
+A file of functions can add, remove or switch wildcard imports such as `import one.*`. Tandoor checks up to eight distinct application wildcard imports per file. Kotlin must account for the changes in name resolution, and the module's Kotlin API snapshot must stay identical. For example, if both packages declare `Token`, switching imports can change the type in `fun keep(x: Token)`. Tandoor then compiles the full module. Graph declarations, plugin imports, ambiguous aliases and implicit operator imports still have conservative checks.
+
+This requires an intact local compiler cache, recognized Kotlin and Metro tools, default Metro options and ordinary JVM or Android sources. Compose is supported with the recognized compiler plugin and without reports, metrics or stability files. KMP, other compiler plugins, custom arguments, inline functions, edits to escaped strings or complex templates, and ambiguous generated delegation remain outside this path. Exact restores and unchanged-module skips remain available.

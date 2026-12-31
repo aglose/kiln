@@ -33,6 +33,7 @@ struct ResultFiles {
     size: u64,
     files: BTreeMap<PathBuf, Arc<Vec<u8>>>,
     source: Option<edit::Source>,
+    warnings: Vec<String>,
 }
 
 /// Include the ordered request (tools, options, sources, output locations and
@@ -131,6 +132,7 @@ impl ResultFiles {
             size: LIMIT - left,
             files,
             source: None,
+            warnings: vec![],
         })
     }
 
@@ -182,13 +184,18 @@ impl History {
         }
     }
 
-    pub fn remember(&mut self, at: &Path, key: String, incremental: bool, source: Option<edit::Source>) {
+    pub fn remember(&mut self, at: &Path, key: String, incremental: bool, source: Option<edit::Source>, warnings: Vec<String>) {
         self.recent.retain(|r| r.key != key);
+        let notes = (warnings.capacity() * std::mem::size_of::<String>()
+            + warnings.iter().map(String::capacity).sum::<usize>()) as u64;
         let extra = source.as_ref().map_or(0, edit::Source::size);
         if let Ok(mut result) = ResultFiles::read(at, key, incremental, |size| {
-            self.reserve((size + extra).min(LIMIT));
+            self.reserve((size + notes + extra).min(LIMIT));
             self.recent.back()
         }) {
+            if result.size + notes > LIMIT { return; }
+            result.size += notes;
+            result.warnings = warnings;
             if result.size + extra <= LIMIT {
                 result.size += extra;
                 result.source = source;
@@ -197,14 +204,15 @@ impl History {
         }
     }
 
-    pub fn restore(&mut self, at: &Path, key: &str) -> Res<bool> {
+    pub fn restore(&mut self, at: &Path, key: &str) -> Res<Option<Vec<String>>> {
         let Some(index) = self.recent.iter().position(|r| r.key == key) else {
-            return Ok(false);
+            return Ok(None);
         };
         let result = self.recent.remove(index).unwrap();
         result.restore(at)?;
+        let warnings = result.warnings.clone();
         self.recent.push_back(result);
-        Ok(true)
+        Ok(Some(warnings))
     }
 }
 
@@ -266,19 +274,19 @@ mod tests {
             }
         };
         save(b"first");
-        h.remember(&at, "first".into(), true, None);
+        h.remember(&at, "first".into(), true, None, vec!["warning".into()]);
         save(b"second");
         put(&at.join("kotlin/Extra.class"), b"extra").unwrap();
-        h.remember(&at, "second".into(), true, None);
-        assert!(!h.restore(&at, "other").unwrap());
+        h.remember(&at, "second".into(), true, None, vec![]);
+        assert!(h.restore(&at, "other").unwrap().is_none());
         remove(&at.join("ic")).unwrap();
         remove(&at.join("names")).unwrap();
-        assert!(h.restore(&at, "first").unwrap());
+        assert_eq!(h.restore(&at, "first").unwrap().unwrap(), ["warning"]);
         assert!(!at.join("kotlin/Extra.class").exists());
         for path in ["kotlin/Graph.class", "ic/sub/.data", "names"] {
             assert_eq!(fs::read(at.join(path)).unwrap(), b"first");
         }
-        assert!(h.restore(&at, "second").unwrap());
+        assert!(h.restore(&at, "second").unwrap().is_some());
         assert_eq!(fs::read(at.join("kotlin/Extra.class")).unwrap(), b"extra");
         assert_eq!(fs::read(at.join("ic/sub/.data")).unwrap(), b"second");
         remove(&at).unwrap();
@@ -294,15 +302,15 @@ mod tests {
             for path in ["kotlin/A.class", "ic/cache", "names"] {
                 put(&dir.join(path), key.as_bytes()).unwrap();
             }
-            h.remember(&dir, key, true, None);
+            h.remember(&dir, key, true, None, vec![]);
         }
         let dir = at.join("module0");
         put(&dir.join("kotlin/A.class"), b"edited").unwrap();
-        assert!(h.restore(&dir, "module0").unwrap());
+        assert!(h.restore(&dir, "module0").unwrap().is_some());
         assert_eq!(fs::read(dir.join("kotlin/A.class")).unwrap(), b"module0");
-        h.remember(&dir, "extra".into(), true, None);
+        h.remember(&dir, "extra".into(), true, None, vec![]);
         assert_eq!(h.recent.len(), ENTRIES);
-        assert!(!h.restore(&at.join("module1"), "module1").unwrap());
+        assert!(h.restore(&at.join("module1"), "module1").unwrap().is_none());
         // Model two maximum-size entries without allocating 128 MiB.
         h.recent.back_mut().unwrap().size = LIMIT;
         h.reserve(LIMIT);
@@ -316,14 +324,14 @@ mod tests {
         let at = std::env::temp_dir().join(unique());
         let mut history = History::default();
         put(&at.join("kotlin/A.class"), b"original").unwrap();
-        history.remember(&at, "missing".into(), false, None);
+        history.remember(&at, "missing".into(), false, None, vec![]);
         assert!(history.recent.is_empty());
         put(&at.join("names"), b"lookups").unwrap();
-        history.remember(&at, "full".into(), false, None);
+        history.remember(&at, "full".into(), false, None, vec![]);
         put(&at.join("kotlin/A.class"), b"changed").unwrap();
         put(&at.join("kotlin/stale/Extra.class"), b"stale").unwrap();
         put(&at.join("ic/last-build.bin"), b"stale").unwrap();
-        assert!(history.restore(&at, "full").unwrap());
+        assert!(history.restore(&at, "full").unwrap().is_some());
         assert_eq!(fs::read(at.join("kotlin/A.class")).unwrap(), b"original");
         assert!(!at.join("ic").exists());
         assert!(!at.join("kotlin/stale").exists());
@@ -338,13 +346,13 @@ mod tests {
         let names = at.join("names");
         put(&class, b"original").unwrap();
         put(&names, b"lookups").unwrap();
-        history.remember(&at, "full".into(), false, None);
+        history.remember(&at, "full".into(), false, None, vec![]);
 
         remove(&class).unwrap();
         remove(&names).unwrap();
         fs::create_dir(&class).unwrap();
         put(&names.join("partial"), b"stale").unwrap();
-        assert!(history.restore(&at, "full").unwrap());
+        assert!(history.restore(&at, "full").unwrap().is_some());
         assert_eq!(fs::read(class).unwrap(), b"original");
         assert_eq!(fs::read(names).unwrap(), b"lookups");
         remove(&at).unwrap();
@@ -360,17 +368,17 @@ mod tests {
         for revision in ["first", "other"] {
             put(&at.join(edited), revision.as_bytes()).unwrap();
             put(&at.join("names"), revision.as_bytes()).unwrap();
-            history.remember(&at, revision.into(), false, None);
+            history.remember(&at, revision.into(), false, None, vec![]);
         }
         let (a, b) = (&history.recent[0], &history.recent[1]);
         assert_eq!(a.size, b.size);
         assert!(Arc::ptr_eq(&a.files[shared], &b.files[shared]));
         assert!(!Arc::ptr_eq(&a.files[edited], &b.files[edited]));
-        assert!(history.restore(&at, "first").unwrap());
+        assert!(history.restore(&at, "first").unwrap().is_some());
         assert_eq!(fs::read(at.join(edited)).unwrap(), b"first");
         history.recent.pop_front();
         remove(&at).unwrap();
-        assert!(history.restore(&at, "first").unwrap());
+        assert!(history.restore(&at, "first").unwrap().is_some());
         assert_eq!(fs::read(at.join(shared)).unwrap(), b"unchanged");
         assert_eq!(fs::read(at.join("names")).unwrap(), b"first");
         remove(&at).unwrap();

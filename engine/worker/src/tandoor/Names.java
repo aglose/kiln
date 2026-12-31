@@ -25,8 +25,198 @@ final class Names implements CompilerLookupTracker {
         for (int i = 0; i < name.length(); i++) h = (h ^ name.charAt(i)) * 0x100000001b3L;
         return h ^ h >>> 32;
     }
-    public void recordLookup(String file, String scope, ScopeKind kind, String name) { of.computeIfAbsent(file, k -> ConcurrentHashMap.newKeySet()).add(hash(scope, name)); }
-    public void clear() { of.clear(); }
+    private record Change(String pkg, String from, String to) {
+        String target() { return to.substring(to.lastIndexOf('.') + 1); }
+    }
+    private static final class Edits {
+        final List<Change> changes = new ArrayList<>();
+        final Map<String, Set<String>> scopes = new HashMap<>();
+        Set<String> oldStars = Set.of(), newStars = Set.of();
+        Set<String> probes;
+        private static Set<String> stars(String key) {
+            return key.equals("*") ? Set.of() : Set.of(key.substring(1).split("[|]"));
+        }
+        void add(Change change) {
+            if (change.from().startsWith("*")) {
+                oldStars = stars(change.from());
+                newStars = stars(change.to());
+                probes = ConcurrentHashMap.newKeySet();
+                return;
+            }
+            changes.add(change);
+            scopes.computeIfAbsent(change.target(), k -> ConcurrentHashMap.newKeySet());
+        }
+    }
+    private final Map<String, Edits> edits = new HashMap<>();
+    private final boolean verify;
+
+    Names() { verify = false; }
+    Names(Msg in) {
+        verify = in.on("verify-metro");
+        var files = in.all("rename-file");
+        for (int i = 0; i < files.size(); i++) {
+            edits.computeIfAbsent(files.get(i), k -> new Edits()).add(new Change(
+                in.all("rename-package").get(i), in.all("rename-from").get(i), in.all("rename-to").get(i)));
+        }
+    }
+
+    public void recordLookup(String file, String scope, ScopeKind kind, String name) {
+        of.computeIfAbsent(file, k -> ConcurrentHashMap.newKeySet()).add(hash(scope, name));
+        if (!edits.isEmpty()) {
+            var edit = edits.get(file);
+            if (edit != null) {
+                if (edit.probes != null && !edit.newStars.contains(scope)) edit.probes.add(name);
+                var seen = edit.scopes.get(name);
+                if (seen != null) seen.add(scope);
+            }
+        }
+    }
+    public void clear() {
+        of.clear();
+        for (var edit : edits.values()) {
+            edit.scopes.values().forEach(Set::clear);
+            if (edit.probes != null) edit.probes.clear();
+        }
+    }
+
+    // Only these graph lookups may disappear when Metro processes the edited
+    // source without the unchanged graph. A read common to all sources can
+    // also be an ordinary reference, so intersection alone is insufficient.
+    private static final Set<Long> GRAPH = Set.of(
+        hash("dev.zacsweers.metro.internal", "Factory"),
+        hash("dev.zacsweers.metro.internal", "ComptimeOnly"),
+        hash("dev.zacsweers.metro.internal", "MetroImplMarker"),
+        hash("dev.zacsweers.metro", "MembersInjector"),
+        hash("dev.zacsweers.metro", "Provider"),
+        hash("dev.zacsweers.metro", "SuspendProvider"),
+        hash("kotlin.jvm", "JvmStatic"), hash("kotlin.js", "JsStatic"),
+        hash("kotlin.native", "HiddenFromObjC"),
+        hash("kotlin", "Deprecated"), hash("kotlin", "DeprecationLevel")
+    );
+
+    private static boolean plugin(String scope) {
+        return scope.startsWith("dev.zacsweers.metro") || scope.startsWith("androidx.compose.runtime");
+    }
+
+    // Compare against the original row throughout. A swap, fan-out or
+    // repeated use must not depend on the order of the substitutions.
+    private static boolean explain(Change change, Edits edit, long[] old, Set<Long> allowed) {
+        var scopes = edit.scopes.get(change.target());
+        if (scopes.isEmpty() || scopes.stream().anyMatch(Names::plugin)) return false;
+        String from = change.from(), to = change.to();
+        int a = from.lastIndexOf('.'), b = to.lastIndexOf('.');
+        if (a >= 0 || b >= 0) {
+            Set<String> before = a >= 0 ? Set.of(from.substring(0, a)) : edit.oldStars;
+            Set<String> after = b >= 0 ? Set.of(to.substring(0, b)) : edit.newStars;
+            if (a < 0) {
+                before = new HashSet<>(before);
+                before.add(change.pkg());
+            }
+            if (b < 0) {
+                after = new HashSet<>(after);
+                after.add(change.pkg());
+            }
+            if (!scopes.equals(after) || before.stream().anyMatch(Names::plugin)) return false;
+            for (String scope : before) {
+                long source = hash(scope, from.substring(a + 1));
+                if (GRAPH.contains(source) || Arrays.binarySearch(old, source) < 0) return false;
+                allowed.add(source);
+            }
+            for (String scope : after) {
+                long target = hash(scope, change.target());
+                if (GRAPH.contains(target)) return false;
+                allowed.add(target);
+            }
+            return true;
+        }
+        // Moving between String members and Kotlin text extensions can
+        // change package probes as well as the CharSequence receiver read.
+        boolean string = scopes.contains("kotlin.String")
+            && Arrays.binarySearch(old, hash("kotlin.String", from)) >= 0;
+        // For a simultaneous rename and star change the old spelling
+        // may no longer occur in any lookup. Verify the non-star scopes
+        // normally and account for the retired probes independently.
+        if (edit.probes != null) {
+            if (edit.newStars.containsAll(scopes)) return false;
+            for (String scope : edit.oldStars) {
+                if (!edit.newStars.contains(scope)) allowed.add(hash(scope, from));
+            }
+        }
+        for (String scope : scopes) {
+            if (edit.newStars.contains(scope) && !edit.oldStars.contains(scope)) continue;
+            long source = hash(scope, from), target = hash(scope, to);
+            if (GRAPH.contains(source) || GRAPH.contains(target)) return false;
+            if (Arrays.binarySearch(old, source) < 0 &&
+                    !(string && (scope.equals("kotlin.text") || scope.equals(change.pkg())))) return false;
+            allowed.add(source);
+            allowed.add(target);
+        }
+        if (string) {
+            allowed.add(hash("kotlin.text", from));
+            allowed.add(hash(change.pkg(), from));
+            allowed.add(hash("kotlin", "CharSequence"));
+        }
+        return true;
+    }
+
+    // Prove the complete batch before changing or publishing any row.
+    // A neutral body may only lose universal reads. With changed names,
+    // only known graph reads can be recovered from that intersection.
+    private boolean verifyMetro(Map<String, long[]> previous, Set<String> sources, Map<String, long[]> updates) {
+        if (of.isEmpty() || !of.keySet().containsAll(edits.keySet()) || !sources.containsAll(previous.keySet())) return false;
+        for (String path : sources) if (path.endsWith(".kt") && !previous.containsKey(path)) return false;
+        for (long[] row : previous.values()) if (row == UNKNOWN) return false;
+        var missing = new HashSet<Long>();
+        var restore = new HashMap<String, Set<Long>>();
+        for (var entry : of.entrySet()) {
+            String path = entry.getKey();
+            var old = previous.get(path);
+            var fresh = entry.getValue();
+            if (old == null || fresh.isEmpty()) return false;
+            var edit = edits.get(path);
+            var allowed = new HashSet<Long>();
+            if (edit != null) {
+                // A star import probes unrelated names too. Only permit
+                // the changed package's probes for observed spellings.
+                // Keep actual compiler rows, including failed lookups.
+                if (edit.probes != null) {
+                    var changed = new HashSet<>(edit.oldStars);
+                    for (String scope : edit.newStars) if (!changed.add(scope)) changed.remove(scope);
+                    for (String scope : changed) {
+                        if (plugin(scope)) return false;
+                        for (String name : edit.probes) allowed.add(hash(scope, name));
+                    }
+                }
+                for (var change : edit.changes) {
+                    if (!explain(change, edit, old, allowed)) return false;
+                }
+            }
+            for (long h : fresh) {
+                if (Arrays.binarySearch(old, h) < 0 && !allowed.contains(h)) return false;
+            }
+            for (long h : old) {
+                if (fresh.contains(h) || allowed.contains(h)) continue;
+                if (!edits.isEmpty() && !GRAPH.contains(h)) return false;
+                missing.add(h);
+                if (edit != null) restore.computeIfAbsent(path, k -> new HashSet<>()).add(h);
+            }
+        }
+        if (!missing.isEmpty() && previous.size() == of.size()) return false;
+        for (long[] row : previous.values()) {
+            for (long h : missing) if (Arrays.binarySearch(row, h) < 0) return false;
+        }
+        for (String path : edits.keySet()) {
+            var row = of.get(path);
+            row.addAll(restore.getOrDefault(path, Set.of()));
+            // Renaming an alias often changes no hashes at all.
+            long[] old = previous.get(path);
+            if (old.length == row.size() && Arrays.stream(old).allMatch(row::contains)) continue;
+            var values = row.stream().mapToLong(x -> x).toArray();
+            Arrays.sort(values);
+            updates.put(path, values);
+        }
+        return true;
+    }
 
     // Some compilers emit no lookups for a file that only declares enum
     // entries or a literal String. Recognize only a closed grammar. Reject
@@ -62,9 +252,18 @@ final class Names implements CompilerLookupTracker {
     }
 
     /** `merge`: only some files were compiled, so the others keep what is known about them. */
-    void save(Path to, boolean merge, Set<String> sources) throws IOException {
+    boolean save(Path to, boolean merge, Set<String> sources) throws IOException {
         var all = new TreeMap<String, long[]>();
         if (merge) all.putAll(load(to));
+        if (verify) {
+            var updates = new HashMap<String, long[]>();
+            if (!merge || !verifyMetro(all, sources, updates)) return false;
+            // Keep the original bytes and mtime on lookup-neutral edits.
+            if (updates.isEmpty()) return true;
+            all.putAll(updates);
+            write(to, all);
+            return true;
+        }
         of.forEach((f, s) -> { var a = s.stream().mapToLong(x -> x).toArray(); Arrays.sort(a); all.put(f, a); });
         all.keySet().retainAll(sources);
         // Nothing reported for a file: it may hold only comments, but that is not certain. Its count is -1, and the module then runs at every change.
@@ -83,6 +282,11 @@ final class Names implements CompilerLookupTracker {
                 }
             }
         }
+        write(to, all);
+        return false;
+    }
+
+    private static void write(Path to, Map<String, long[]> all) throws IOException {
         var tmp = to.resolveSibling(to.getFileName() + ".new"); Files.createDirectories(to.getParent());
         try (var o = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 1 << 16))) {
             for (var e : all.entrySet()) { o.writeUTF(e.getKey()); o.writeInt(e.getValue() == UNKNOWN ? -1 : e.getValue().length); for (long x : e.getValue()) o.writeLong(x); }

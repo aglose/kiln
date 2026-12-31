@@ -213,6 +213,237 @@ fn body(s: &[u8], mut i: usize) -> Option<(usize, usize)> {
     None
 }
 
+fn metro_import(line: &str) -> Option<(&str, &str, &str)> {
+    let import = line.strip_prefix("import ")?;
+    let (path, alias) = import.split_once(" as ").map_or((import, None), |(p, a)| (p, Some(a)));
+    let (scope, name) = path.rsplit_once('.')?;
+    Some((scope, name, alias.unwrap_or(name)))
+}
+
+/// Only split off an unambiguous, complete package and import block.
+fn metro_header(text: &str) -> (&str, &str, &str) {
+    let mut start = 0;
+    while start < text.len() {
+        if text.as_bytes()[start].is_ascii_whitespace() { start += 1; continue; }
+        if text.as_bytes()[start] == b'/' {
+            if let Some(end) = skip(text.as_bytes(), start) { start = end; continue; }
+        }
+        break;
+    }
+    let Some((first, rest)) = text[start..].split_once('\n') else { return ("", "", text) };
+    let Some(package) = first.strip_prefix("package ") else { return ("", "", text) };
+    let simple = |path: &str| path.split('.').all(|part| part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'));
+    if !simple(package) { return ("", "", text); }
+    let mut body = rest;
+    loop {
+        if let Some(tail) = body.strip_prefix('\n') { body = tail; continue; }
+        let Some(line) = body.strip_prefix("import ") else { break };
+        let Some((path, tail)) = line.split_once('\n') else { break };
+        let valid = if let Some(scope) = path.strip_suffix(".*") {
+            simple(scope)
+        } else if let Some((target, alias)) = path.split_once(" as ") {
+            simple(target) && simple(alias) && !alias.contains('.')
+        } else { simple(path) };
+        if !valid { return (package, "", rest); }
+        body = tail;
+    }
+    (package, &rest[..rest.len() - body.len()], body)
+}
+
+fn metro_key(mut hash: Hasher, text: &str, package: &str, imports: &str, refs: &[(&str, bool)]) -> String {
+    use std::collections::HashMap;
+    let mut direct = HashMap::new();
+    // An operator may be used without spelling its name. Check both
+    // spellings because an alias can introduce an operator convention.
+    let operator = |name: &str| name.starts_with("component") || matches!(name,
+        "get" | "set" | "invoke" | "iterator" | "hasNext" | "next" | "getValue" | "setValue"
+        | "provideDelegate" | "contains" | "compareTo" | "equals" | "rangeTo" | "rangeUntil"
+        | "plus" | "minus" | "times" | "div" | "rem" | "unaryPlus" | "unaryMinus" | "not" | "inc" | "dec"
+        | "plusAssign" | "minusAssign" | "timesAssign" | "divAssign" | "remAssign");
+    let plugin = |scope: &str| scope.starts_with("dev.zacsweers.metro") || scope.starts_with("androidx.compose.runtime");
+    // A star import can change a declaration without changing its text.
+    // Keep graph declarations and plugin imports in the structural hash.
+    // For other stars the caller also checks the Kotlin member snapshot.
+    let mut stars = Vec::new();
+    for line in imports.lines() {
+        let Some((scope, original, local)) = metro_import(line) else { continue };
+        if plugin(scope) { continue; }
+        if original == "*" {
+            if scope != package && !scope.starts_with("kotlin") && !scope.starts_with("java") {
+                stars.push(scope);
+            }
+        } else if !operator(original) && !operator(local) {
+            direct.insert(local, (line.strip_prefix("import ").unwrap(), 0usize, 0usize));
+        }
+    }
+    // Bound the cross product of changed scopes and observed names.
+    if !stars.is_empty() && (stars.len() > 8
+        || stars.iter().enumerate().any(|(i, s)| stars[..i].contains(s))
+        || text.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w|
+            matches!(w, "class" | "object" | "interface" | "typealias" | "const"))
+        || text.contains('@') && (!imports.lines().any(|l| l == "import androidx.compose.runtime.Composable")
+            || text.split('@').skip(1).any(|tail| !tail.starts_with("Composable ") && !tail.starts_with("Composable\n")))) {
+        stars.clear();
+    }
+    if !direct.is_empty() {
+        for (name, call) in refs {
+            if *call {
+                if let Some(entry) = direct.get_mut(name) { entry.1 += 1; }
+            }
+        }
+        direct.retain(|_, e| e.1 != 0);
+        if !direct.is_empty() {
+            for word in text.split(|c: char| c.is_ascii() && !is_word(c as u8)) {
+                if let Some(entry) = direct.get_mut(word) { entry.2 += 1; }
+            }
+            direct.retain(|_, e| e.2 == e.1 + 1);
+        }
+    }
+    hash.update(b"\0imports\0");
+    for line in imports.lines() {
+        if !line.is_empty() && !metro_import(line).is_some_and(|(scope, name, local)|
+            (name == "*" && stars.contains(&scope)) || direct.contains_key(local)) {
+            hash.update(line.as_bytes());
+            hash.update(b"\n");
+        }
+    }
+    let mut key = format!("{}:{package},*{}", hash.finalize().to_hex(), stars.join("|"));
+    for (name, _) in refs {
+        key.push(',');
+        key.push_str(direct.get(name).map_or(*name, |e| e.0));
+    }
+    key
+}
+
+/// Keep declarations and all resolution-relevant tokens. In particular, the
+/// general KSP shape alone cannot justify retaining the old plugin lookups.
+pub fn metro_bodies(s: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(s).ok()?;
+    if ["inline", "expect ", "actual ", "${", "\"\"\"", "`", "\0"].iter().any(|x| text.contains(x)) { return None; }
+    let mut hash = Hasher::new();
+    hash.update(b"metro-bodies-v4\0");
+    // Keep the ordered reference names alongside the structural hash. Equal
+    // keys still mean a neutral edit. A changed target needs compiler proof.
+    let mut references = Vec::new();
+    let (package, imports, rest) = metro_header(text);
+    let start = s.len() - rest.len();
+    hash.update(&s[..start - imports.len()]);
+    let (mut i, mut from) = (start, start);
+    while i < s.len() {
+        if let Some(end) = skip(s, i) { i = end; continue; }
+        if !is_word(s[i]) { i += 1; continue; }
+        let start = i;
+        i = word(s, i);
+        if &s[start..i] != b"fun" { continue; }
+        let Some((a, b)) = body(s, i) else { continue; };
+        let header = text.get(i..a)?.trim_end();
+        i = b;
+        if s[a] == b'=' {
+            // Do not mistake the first line of a continued expression for
+            // the entire body.
+            let tail = text.get(b..)?.trim_start();
+            if !(tail.is_empty() || ["}", ";", "fun ", "class ", "val ", "var "].iter().any(|x| tail.starts_with(x))) { continue; }
+        }
+        let contents = text.get(a + 1..if s[a] == b'{' { b - 1 } else { b })?;
+        let ret = if s[a] == b'=' { Some(contents.trim()) } else { contents.trim().strip_prefix("return ") };
+        if let Some(ops) = ret.and_then(|expr| int_expression(header, expr)) {
+            hash.update(&s[from..a + 1]);
+            hash.update(&[0, b'I', ops, 0]);
+            from = b;
+            continue;
+        }
+        let last = a + 1 + contents.trim_end().len();
+        let mut k = a + 1;
+        while k < b {
+            let pos = k;
+            if let Some(end) = skip(s, k) {
+                k = end;
+                if s[pos] != b'"' || k <= pos + 1 || s[k - 1] != b'"' || s[pos - 1] == b'$' { continue; }
+                let value = &s[pos + 1..k - 1];
+                if !value.iter().all(|c| (32..=126).contains(c) && !matches!(c,b'\\'|b'"')) { continue; }
+                hash.update(&s[from..pos]);
+                metro_string(&mut hash, value)?;
+            } else if is_word(s[k]) {
+                k = word(s, k);
+                match &s[pos..k] {
+                    b"fun" => return None, // local declarations and defaults
+                    b"true" | b"false" => {
+                        hash.update(&s[from..pos]);
+                        hash.update(b"\0B\0");
+                    }
+                    b"if" | b"when" | b"while" | b"for" | b"catch" | b"return" | b"throw" | b"super" | b"this" => continue,
+                    name if name[0].is_ascii_alphabetic() && name.is_ascii() &&
+                        (s.get(k) == Some(&b'(') || (s[pos - 1] == b'.' && k == last)) => {
+                        hash.update(&s[from..pos]);
+                        hash.update(b"\0ref\0");
+                        let direct = s.get(k) == Some(&b'(') && s[pos - 1] != b'.';
+                        references.push((text.get(pos..k)?, direct));
+                    }
+                    _ => continue,
+                }
+            } else { k += 1; continue; }
+            from = k;
+        }
+    }
+    if from == start { return None; }
+    hash.update(&s[from..]);
+    Some(metro_key(hash, text, package, imports, &references))
+}
+
+fn metro_string(hash: &mut Hasher, value: &[u8]) -> Option<()> {
+    // Only change the text between simple $name references.
+    // Preserve each name, its order and all segment boundaries.
+    let mut parts = value.split(|&c| c == b'$');
+    let prefix = parts.next()?;
+    hash.update(&[0, b'S', u8::from(!prefix.is_empty())]);
+    for part in parts {
+        let n = word(part, 0);
+        if n == 0 || part[0].is_ascii_digit() { return None; }
+        hash.update(&part[..n]);
+        hash.update(&[0, u8::from(n < part.len())]);
+    }
+    hash.update(&[0]);
+    Some(())
+}
+
+/// For a single Int parameter, permit regrouping and repeating the same
+/// arithmetic operations. Never discard a call, a different name, an operator
+/// kind or a change of numeric type. Integer literals in arbitrary calls can
+/// select a different overload and are deliberately left alone.
+fn int_expression(header: &str, expr: &str) -> Option<u8> {
+    let (_, signature) = header.split_once('(')?;
+    let (args, result) = signature.split_once("):")?;
+    if result.trim() != "Int" { return None; }
+    let param = args.split_once(':').filter(|(_, ty)| ty.trim() == "Int").map(|(name, _)| name.trim());
+    let s = expr.as_bytes();
+    let (mut i, mut ops, mut depth, mut operand) = (0, 0, 0usize, true);
+    while i < s.len() {
+        match s[i] {
+            b' ' | b'\t' => (),
+            b'(' if operand => depth += 1,
+            b')' if !operand => depth = depth.checked_sub(1)?,
+            b'+' | b'-' | b'*' | b'%' if !operand => {
+                ops |= match s[i] { b'+' => 1, b'-' => 2, b'*' => 4, _ => 8 };
+                operand = true;
+            }
+            c if operand && is_word(c) => {
+                let end = word(s, i);
+                let token = expr.get(i..end)?;
+                if Some(token) == param { ops |= 16; }
+                else if token.bytes().all(|c| c.is_ascii_digit()) && token.parse::<i32>().is_ok() { ops |= 32; }
+                else { return None; }
+                operand = false;
+                i = end;
+                continue;
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    (!operand && depth == 0).then_some(ops)
+}
+
 /// The *only* edit must be the contents of one ordinary quoted string in
 /// a non-inline function body. Keep the quotes, declarations and every
 /// other token, including whitespace, identical. No interpolation or escapes.

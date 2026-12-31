@@ -68,7 +68,7 @@ fun other(): Int {{ return {block} }}
 """
 
 
-def build(root, label, *flags):
+def build(root, label, *flags, expect=None):
     start = time.monotonic()
     result = subprocess.run(["tandoor", "build", "--json", *flags], cwd=root,
                             stdout=subprocess.PIPE, text=True)
@@ -76,6 +76,9 @@ def build(root, label, *flags):
     if result.returncode:
         raise RuntimeError(result.stdout[:4000])
     report = json.loads(result.stdout)
+    if expect:
+        assert any(s["step"] == ":app kotlin" and expect in s["why"]
+                   for s in report["steps"]), (label, report["steps"])
     if label == "custom block":
         assert any(s["step"] == ":app kotlin" and "generated Kotlin delegation" in s["why"]
                    for s in report["steps"]), report["steps"]
@@ -94,7 +97,9 @@ def build(root, label, *flags):
     out = root / ".tandoor/debug/app"
     files = [p for part in ("ksp", "kotlin", "javac") for p in (out / part).rglob("*") if p.is_file()]
     assert any("Store_Impl" in p.name for p in files)
-    files.append(Path(report["apk"]))
+    # Metro reads without a source location must match for every source,
+    # even on a body edit that skips KSP and leaves the graph file alone.
+    files.extend([out / "names", Path(report["apk"])])
     return elapsed, steps, {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).digest() for p in files}
 
 
@@ -155,7 +160,11 @@ class Provider : SymbolProcessorProvider {
     write(root / "api/tandoor.xdl", "jvmLibrary {}\n")
     write(root / "api/src/main/kotlin/Api.kt", api.read_text().replace("edits.app", "edits.api"))
     api.unlink()
-    write(config, config.read_text().replace("implementation [", "implementation [:projects.api, "))
+    # Exercise delegation alone. The custom processor changes generated source,
+    # which would independently invalidate Metro lookup reuse.
+    (source.parent / "Graph.kt").unlink()
+    without_metro = config.read_text().replace('  metro { version "1.6.0" }', '')
+    write(config, without_metro.replace("implementation [", "implementation [:projects.api, "))
     processor = provider / "src/main/kotlin/Provider.kt"
     write(processor, processor.read_text().replace(
         "package edits.app; const val generated = $value; class Wrapper(x: Api) : Api by x",
@@ -175,6 +184,11 @@ def run(root, args):
         return custom_processor(root, source)
     write(source, data(0))
     build(root, "initial")
+    app = root / ".tandoor/debug/app"
+    graph_class = app / "kotlin/edits/app/AppGraph.class"
+    graph_time = graph_class.stat().st_mtime_ns
+    partial = "incremental Kotlin for Metro body edit"
+    full = "full compilation for module-wide Metro lookups"
     flags = ["--locked", "--offline"]
     assert not build(root, "unchanged", *flags)[1]
     edits = [("warmup", data(1), False)]
@@ -186,16 +200,18 @@ def run(root, args):
     times = []
     for label, text, ksp in edits:
         write(source, text)
-        elapsed, steps, outputs = build(root, label, *flags)
+        expect = (full if ksp else partial) if args.check_steps else None
+        elapsed, steps, outputs = build(root, label, *flags, expect=expect)
         assert ":app kotlin" in steps
         if args.check_steps:
             assert (":app ksp" in steps) == ksp, (label, steps)
+            if not ksp:
+                assert graph_class.stat().st_mtime_ns == graph_time, label
         if label == "expression":
             times.append(elapsed)
         expected.append((label, text, outputs))
     print(f"expression median {statistics.median(times):.3f}s", flush=True)
     if args.check_steps:
-        app = root / ".tandoor/debug/app"
         _, signature, original = expected[-2]
         _, annotation, renamed = expected[-1]
         assert any("/ksp/" in p and original[p] != renamed.get(p) for p in original)
@@ -210,6 +226,23 @@ def run(root, args):
         next((app / "ksp").rglob("Store_Impl.kt")).unlink()
         _, steps, outputs = build(root, "missing output", *flags)
         assert ":app ksp" in steps and outputs == renamed
+        # Change a literal after breaking the evidence. No partial compile can
+        # start from this state, even if the compiler cache itself is present.
+        (app / "names").write_bytes(b"bad")
+        damaged = data(4, result="Long", table="renamed", block=2)
+        write(source, damaged)
+        _, _, repaired = build(root, "damaged lookups", *flags, expect=full)
+        expected.append(("damaged lookups", damaged, repaired))
+        # Removing the graph retires shared reads even in untouched files.
+        graph = source.parent / "Graph.kt"
+        original_graph = graph.read_text()
+        write(graph, "package edits.app\nclass Greeting\n")
+        _, _, retired = build(root, "remove graph", *flags, expect=full)
+        assert not graph_class.exists()
+        shutil.rmtree(root / ".tandoor/debug")
+        assert build(root, "clean without graph", *flags)[2] == retired
+        write(graph, original_graph)
+        assert build(root, "add graph", *flags, expect=full)[2] == repaired
     for label, text, outputs in expected:
         write(source, text)
         shutil.rmtree(root / ".tandoor/debug")
