@@ -51,7 +51,7 @@ jobs:
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         with: { path: /home/runner/race/store, key: "ci-pr-${{ matrix.app }}-${{ github.run_id }}" }
   race:
-    name: ${{ matrix.app }} ${{ matrix.case }} (${{ matrix.runner }})
+    name: ${{ matrix.app }} ${{ matrix.case }} ${{ matrix.change }} (${{ matrix.runner }})
     needs: seed
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -60,14 +60,25 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - { app: homesafe, case: debug, runner: 0, first: gradle, second: tandoor }
-          - { app: homesafe, case: lint, runner: 0, first: tandoor, second: gradle }
-          - { app: homesafe, case: stability, runner: 0, first: gradle, second: tandoor }
-          - { app: kotlinconf, case: debug, runner: 0, first: tandoor, second: gradle }
-          - { app: kotlinconf, case: lint, runner: 0, first: gradle, second: tandoor }
+          - { app: homesafe, case: lint, change: private, runner: 1, first: gradle, second: tandoor }
+          - { app: homesafe, case: lint, change: body, runner: 0, first: tandoor, second: gradle }
+          - { app: homesafe, case: lint, change: body, runner: 1, first: gradle, second: tandoor }
+          - { app: homesafe, case: stability, change: private, runner: 1, first: tandoor, second: gradle }
+          - { app: homesafe, case: stability, change: body, runner: 0, first: gradle, second: tandoor }
+          - { app: homesafe, case: stability, change: body, runner: 1, first: tandoor, second: gradle }
+          - { app: homesafe, case: debug, change: private, runner: 1, first: tandoor, second: gradle }
+          - { app: homesafe, case: debug, change: body, runner: 0, first: gradle, second: tandoor }
+          - { app: homesafe, case: debug, change: body, runner: 1, first: tandoor, second: gradle }
+          - { app: kotlinconf, case: debug, change: private, runner: 1, first: gradle, second: tandoor }
+          - { app: kotlinconf, case: debug, change: body, runner: 0, first: tandoor, second: gradle }
+          - { app: kotlinconf, case: debug, change: body, runner: 1, first: gradle, second: tandoor }
+          - { app: kotlinconf, case: lint, change: private, runner: 1, first: tandoor, second: gradle }
+          - { app: kotlinconf, case: lint, change: body, runner: 0, first: gradle, second: tandoor }
+          - { app: kotlinconf, case: lint, change: body, runner: 1, first: tandoor, second: gradle }
     env:
       APP: ${{ matrix.app }}
       CASE: ${{ matrix.case }}
+      CHANGE: ${{ matrix.change }}
       RUNNER_INDEX: ${{ matrix.runner }}
       GRADLE_USER_HOME: /home/runner/gradle-${{ matrix.app }}-${{ github.run_id }}
       PACKAGES: "platforms;android-36\n${{ matrix.app == 'homesafe' && 'platforms;android-37.0\nbuild-tools;36.0.0\nbuild-tools;37.0.0\nndk;28.2.13676358' || 'platforms;android-37.2\nbuild-tools;36.0.0' }}${{ matrix.case == 'lint' && '\ncmdline-tools;24.0' || '' }}"
@@ -98,7 +109,7 @@ jobs:
         with: { tool: "${{ matrix.first }}", pair: 2 }
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "metrics-${{ matrix.app }}-${{ matrix.case }}-${{ matrix.runner }}", path: metrics.json, retention-days: 30 }
+        with: { name: "metrics-${{ matrix.app }}-${{ matrix.case }}-${{ matrix.change }}-${{ matrix.runner }}", path: metrics.json, retention-days: 30 }
   report:
     needs: race
     permissions: { contents: read, actions: write }

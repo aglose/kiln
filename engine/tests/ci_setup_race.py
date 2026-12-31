@@ -52,6 +52,8 @@ def finish(setup, pair, cache):
 
 EDIT = {race.HOMESAFE: "core-data/src/commonMain/kotlin/com/meticulouscreations/homesafe/AppVisibility.kt",
         race.KOTLINCONF: "core/src/commonMain/kotlin/org/jetbrains/kotlinconf/EventTimeZone.kt"}
+BODY = {race.HOMESAFE: ("_inForeground.value = inForeground", "if (_inForeground.value != inForeground) _inForeground.value = inForeground"),
+        race.KOTLINCONF: ('TimeZone.of("Europe/Berlin")', 'TimeZone.of("Europe/Berlin".trim())')}
 SAVED = ("files", "actions")
 
 def pr_settings():
@@ -105,8 +107,14 @@ def pr_seed():
 
 def pr_begin(tool, pair):
     begin(tool, pair, "usual") if tool == "tandoor" else race.begin(tool, pair, "usual")
-    with (race.APP / EDIT[os.environ["APP"]]).open("a") as out:
-        out.write("\nprivate fun tandoorOutputsCheck(value: Int): Int = value * 31\n")
+    file = race.APP / EDIT[os.environ["APP"]]
+    text = file.read_text()
+    if os.environ["CHANGE"] == "body":
+        old, new = BODY[os.environ["APP"]]
+        assert text.count(old) == 1
+        file.write_text(text.replace(old, new))
+    else:
+        file.write_text(text + "\nprivate fun tandoorOutputsCheck(value: Int): Int = value * 31\n")
     race.settle()
     (race.RACE / "begin.json").write_text(json.dumps([tool, pair, "usual", time.time()]))
 
@@ -133,7 +141,7 @@ def pr_finish(tool, pair):
     made = race.keep(tool, output)
     stats.update(setup={"gradle": "old", "tandoor": "new"}[tool], pair=int(pair), cache="pull request", seconds=round(total, 2), parts={k: round(v, 1) for k, v in marks}, **made)
     file = Path("metrics.json")
-    rows = json.loads(file.read_text()) if file.exists() else dict(app=app, case=case, runner=os.environ["RUNNER_INDEX"], cpu=race.cpu_model(), samples=[], differences=[])
+    rows = json.loads(file.read_text()) if file.exists() else dict(app=app, case=case + ", " + os.environ["CHANGE"], runner=os.environ["RUNNER_INDEX"], cpu=race.cpu_model(), samples=[], differences=[])
     rows["samples"].append(stats)
     print({k: v for k, v in stats.items() if k != "slow"}, flush=True)
     file.write_text(json.dumps(rows))
