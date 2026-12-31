@@ -209,6 +209,9 @@ class Arm:
             data = json.loads(stdout)
             if not data["ok"] or (self.root / "tandoor.lock").read_bytes() != self.lock:
                 raise ValueError("unsuccessful build or lock changed")
+            if not test and not clean and case.startswith("middle-"):
+                print([s for s in data["steps"] if s["step"].endswith("shared kotlin")])
+                proof(self, case, data, row)
             if test:
                 if (data["passed"], data["failed"], data["skipped"]) != (1, 0, 0):
                     raise ValueError("wrong test result")
@@ -360,7 +363,7 @@ def prepare_projects(app, temp, structural=False):
                 file.write_text(text.replace(old, "runtimeClasspath [:libs.compose.ui.tooling]"))
         else:
             shutil.copytree(source, tree, ignore=shutil.ignore_patterns(".git"))
-    other = temp / "other"
+    other = temp / "otherpr"
     shutil.copytree(tree, other, symlinks=True)
     extra = {}
     if structural and app in ("kotlinconf", "homesafe"):
@@ -433,40 +436,66 @@ def race():
     if app_only and structural:
         raise ValueError("choose one focused suite")
     arms = prepare_projects(app, temp, structural)
-    for name in TOOLS:
-        arms[name].warm()
-    trials = tune(arms["gradle"])
-    if arms["gradle"].setting == "project":
-        arms.pop("gradle-project", None)
-    for name in ("gradle-project", "gradle-ic"):
-        if name in arms:
-            # Share only downloaded dependencies. Compiled task outputs
-            # and configuration cache entries stay private to each daemon.
-            for subdir in ("wrapper/dists", "caches/modules-2"):
-                src = Path(arms["gradle"].env["GRADLE_USER_HOME"]) / subdir
-                if src.is_dir():
-                    shutil.copytree(src, Path(arms[name].env["GRADLE_USER_HOME"]) / subdir)
-            arms[name].warm()
-    tools = columns([arms])
-    samples = []
-    reverse = os.getenv("REVERSE") == "true"
-    final = local_structure.CASES[-1] if structural else "app-signature" if app_only else "manifest"
-    for r in range(1, 6):
-        session = {tool: arms[tool].session(r, app_only, structural) for tool in order(r - 1, runner + reverse, tools)}
-        main, candidate = arms["main"], arms["candidate"]
-        for case, digest in main.hashes.items():
-            if candidate.hashes[case] != digest:
-                raise ValueError("candidate differs from main at " + case)
-        main.build("clean", r, clean=True, same=final)
-        shutil.rmtree(temp / f"clean-{r}")
-        samples.append(session)
-        result = dict(app=app, runner=runner, small=SMALL, reverse=reverse, app_only=app_only, structural=structural,
-                      main=os.environ["MAIN_SHA"], candidate=os.environ["CANDIDATE_SHA"],
-                      tuning=trials, setting=arms["gradle"].setting, samples=samples)
-        Path("metrics.json").write_text(json.dumps(result, indent=2) + "\n")
-    with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-        with redirect_stdout(summary):
-            report(samples)
+    assert app == "kotlinconf" and structural
+    local_structure.CASES = local_structure.CASES[:6]
+    arms["candidate"].env.update(TANDOOR_KMP_METRO_PROBE="1", TANDOOR_OUT=str(temp / "test-out"))
+    samples = {}
+    for tool in ("main", "candidate", "gradle-ic"):
+        arm = arms[tool]
+        arm.warm()
+        samples[tool] = arm.session(1, structural=True)
+    assert arms["main"].hashes == arms["candidate"].hashes
+    arms["main"].build("clean", 1, clean=True, same=local_structure.CASES[-1])
+    Path("metrics.json").write_text(json.dumps(samples, indent=2))
+
+
+def parse(path):
+    import struct
+    rows = {}
+    with path.open("rb") as f:
+        while data := f.read(2):
+            n, = struct.unpack(">H", data)
+            name = f.read(n).decode("utf-8")
+            count, = struct.unpack(">i", f.read(4))
+            rows[name] = set(struct.unpack(f">{count}q", f.read(8 * count))) if count > 0 else set()
+    return rows
+
+
+controls = {}
+def proof(arm, case, data, row):
+    out = Path(arm.env["TANDOOR_OUT"])
+    base = out / "debug/app/shared"
+    def tree(folder):
+        return {str(p.relative_to(folder)): sha256(p) for p in folder.rglob("*") if p.is_file()}
+    def normalized(blob):
+        return blob.replace(os.fsencode(out), b"#OUT#").replace(os.fsencode(arm.root), b"#ROOT#")
+    record = dict(names=normalized((base / "names").read_bytes()), classes=tree(base / "kotlin"),
+                  warnings=normalized(json.dumps(data["warnings"]).encode()), apk=sha256(arm.root / data["apk"]))
+    if arm.tool == "main":
+        controls[case] = record
+        return
+    print("Whole results vs control", {k: record[k] == v for k, v in controls[case].items()})
+    if not (base / "proof/names").exists():
+        print("No trial", [p.name for p in base.iterdir()])
+        return
+    before, partial, full = (parse(base / name) for name in ("proof/before", "proof/names", "names"))
+    labels = {int(h): name for line in (base / "dictionary").read_text().splitlines() if " " in line for h, name in [line.split(" ", 1)] if h.lstrip("-").isdigit()}
+    shared = set.intersection(*before.values())
+    def render(keys):
+        return sorted(str(labels.get(k,k)) for k in keys)[:75]
+    print("Rows", len(full), "empty", sum(not r for r in full.values()), "shared", len(shared), render(shared))
+    for which in ("partial", "full"):
+        tracked = (base / (which + "-tracked")).read_text().splitlines()
+        print(which, len(tracked), "tracked", [Path(t).name for t in tracked[:6]], "global", sorted((base / (which + "-globals")).read_text().splitlines())[:75])
+    for title, earlier in [("partial",partial), ("before",before)]:
+        diff = [k for k in full if earlier.get(k) != full[k]]
+        print(title, "vs whole", len(diff))
+        for k in diff[:8]:
+            print(Path(k).name, "missing", render(full[k] - earlier.get(k,set())), "extra", render(earlier.get(k,set()) - full[k]))
+    classes = tree(base / "proof/kotlin")
+    bad = [k for k in classes.keys() | record["classes"].keys() if classes.get(k) != record["classes"].get(k)]
+    print(len(classes), "trial files, mismatched", len(bad), bad[:8], flush=True)
+    shutil.rmtree(base / "proof")
 
 
 if __name__ == "__main__":

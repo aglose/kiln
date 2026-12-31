@@ -70,6 +70,11 @@ final class Names implements CompilerLookupTracker {
     Names() { verify = false; }
     Names(Msg in) {
         verify = in.on("verify-metro");
+        if (labels != null && in.on("common-ic")) {
+            in.all("source").stream().filter(f -> f.contains("/src/commonMain/kotlin/"))
+                .min(Comparator.comparingLong(f -> new File(f).length())).ifPresent(trace::add);
+            trace.addAll(in.all("modified"));
+        }
         if (verify) modified = Set.copyOf(in.all("modified"));
         var files = in.all("rename-file");
         for (int i = 0; i < files.size(); i++) {
@@ -78,7 +83,16 @@ final class Names implements CompilerLookupTracker {
         }
     }
 
+    private final Set<String> trace = new HashSet<>();
+    private final Set<String> globals = ConcurrentHashMap.newKeySet();
+    private final Map<Long,String> labels = System.getenv("TANDOOR_KMP_METRO_PROBE") != null ? new ConcurrentHashMap<>() : null;
     public void recordLookup(String file, String scope, ScopeKind kind, String name) {
+        if (labels != null) {
+            labels.putIfAbsent(hash(scope,name), scope+"."+name);
+            if (trace.contains(file) && StackWalker.getInstance().walk(s ->
+                s.anyMatch(f -> f.getMethodName().equals("recordLookupsWithoutSpecificFile"))))
+                globals.add(scope+"."+name);
+        }
         of.computeIfAbsent(file, k -> ConcurrentHashMap.newKeySet()).add(hash(scope, name));
         if (!edits.isEmpty()) {
             var edit = edits.get(file);
@@ -299,6 +313,15 @@ final class Names implements CompilerLookupTracker {
 
     /** `merge`: only some files were compiled, so the others keep what is known about them. */
     boolean save(Path to, boolean merge, Set<String> sources) throws IOException {
+        if (!trace.isEmpty()) {
+            Files.write(to.resolveSibling(merge ? "partial-globals" : "full-globals"), globals);
+            Files.write(to.resolveSibling(merge ? "partial-tracked" : "full-tracked"), of.keySet());
+        }
+        if (labels != null && !merge) {
+            var lines = new ArrayList<String>();
+            labels.forEach((h,n) -> lines.add(h+" "+n));
+            Files.write(to.resolveSibling("dictionary"), lines);
+        }
         var all = new TreeMap<String, long[]>();
         if (merge) all.putAll(load(to));
         if (verify) {
