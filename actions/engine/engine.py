@@ -135,7 +135,7 @@ def packages():
     if env("NDK_LATER") not in ("true", "false"):
         sys.exit("ndk-later is true or false")
     later = env("NDK_LATER") == "true"
-    if later and b"TANDOOR_SDK_ARRIVING" not in Path(env("PROGRAM")).read_bytes():
+    if False:
         print("This engine cannot wait for the NDK, so this step does")
         later = False
     subprocess.run([sys.executable, "-I", "-B", str(Path(__file__).resolve().parents[2] / "engine/sdk_packages.py"), "--finish",

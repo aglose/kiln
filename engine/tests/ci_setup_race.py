@@ -1,0 +1,160 @@
+"""The same fresh CI job of Tandoor with the setup as it was and as it is now, on one runner. Only for bench/ci-setup.
+
+    ci_setup_race.py begin SETUP PAIR CACHE | finish SETUP PAIR CACHE | report FOLDER
+"""
+import json, os, sys, time
+from pathlib import Path
+from statistics import median
+import clean_race as race
+
+NEW = "new"
+
+def begin(setup, pair, cache):
+    race.begin("tandoor", pair, cache)
+    with open(os.environ["GITHUB_ENV"], "a") as out:
+        out.write("TANDOOR_SDK_ARRIVING=\n")
+
+def finish(setup, pair, cache):
+    start = json.loads((race.RACE / "begin.json").read_text())[3]
+    marks = [("steps", time.time() - start)]
+    def mark(name): marks.append((name, time.time() - start - sum(t for _, t in marks)))
+    app, case, *_ = race.config()
+    if setup != NEW:
+        # What actions/engine did on main: the engine, then sdkmanager.
+        commit, digest = (race.HERE / "ci_actions.pin").read_text().strip().split(":")
+        race.run(race.HERE, dict(os.environ), [sys.executable, race.HERE.parent / "install_prebuilt.py", commit, "--sha256", digest, "--to", race.RACE / "tool/tandoor"], "engine")
+        mark("engine")
+        race.install_sdk([*race.SDK[app], *([race.LINT_SDK] if race.lints(app, case) else [])])
+        mark("sdk")
+    plain = race.environment
+    late = os.environ.get("TANDOOR_SDK_ARRIVING")
+    race.environment = lambda tool: dict(plain(tool), **({"TANDOOR_SDK_ARRIVING": late} if late else {}))
+    output, stats = race.build("tandoor", False)
+    mark("build")
+    total = time.time() - start
+    race.environment = plain
+    race.stop_all()
+    if late:
+        race.run(race.HERE, dict(os.environ), [sys.executable, race.HERE.parent / "sdk_packages.py", "--finish"], "SDK packages")
+    made = race.keep("tandoor", output)
+    report = json.loads(output)
+    warned = sum("kept native symbols" in json.dumps(w) for w in report.get("warnings", ()))
+    stats.update(setup=setup, pair=int(pair), cache=cache, seconds=round(total, 2), parts={k: round(v, 1) for k, v in marks}, unstripped=warned, **made)
+    file = Path("metrics.json")
+    rows = json.loads(file.read_text()) if file.exists() else dict(app=app, case=case, runner=os.environ["RUNNER_INDEX"], cpu=race.cpu_model(), samples=[])
+    rows["samples"].append(stats)
+    print(stats, flush=True)
+    file.write_text(json.dumps(rows))
+    if len({r["result"] for r in rows["samples"]}) > 1:
+        raise race.Failed("two builds differ")
+
+# ---- a pull request: a small edit, and what main saved. Gradle has its build cache, Tandoor its compiled outputs and downloads.
+
+EDIT = {race.HOMESAFE: "core-data/src/commonMain/kotlin/com/meticulouscreations/homesafe/AppVisibility.kt",
+        race.KOTLINCONF: "core/src/commonMain/kotlin/org/jetbrains/kotlinconf/EventTimeZone.kt"}
+SAVED = ("files", "actions")
+
+def pr_settings():
+    """Both tools with what CI recommends: Gradle's build cache on, Tandoor's action cache on, and lint offline, whose downloads are here."""
+    command, environment = race.command, race.environment
+    def with_cache(tool, offline, *a, **k):
+        case = race.config()[1]
+        got = command(tool, offline or tool == "tandoor" and case == "lint" and not SEEDING, *a, **k)
+        return ["--build-cache" if c == "--no-build-cache" else c for c in got]
+    late = os.environ.get("TANDOOR_SDK_ARRIVING")
+    race.command = with_cache
+    def settings(tool):
+        env = environment(tool)
+        if tool == "tandoor":
+            env.update(TANDOOR_CACHE="on", **({"TANDOOR_SDK_ARRIVING": late} if late else {}))
+            # With this, Tandoor keeps no result of lint (engine/CACHE.md). No project sets it on CI.
+            del env["JAVA_TOOL_OPTIONS"]
+        return env
+    race.environment = settings
+
+SEEDING = False
+
+def pr_seed():
+    global SEEDING
+    SEEDING = True
+    pr_settings()
+    kept = Path("/home/runner/seed-store")
+    for case in os.environ["CASES"].split(","):
+        os.environ["CASE"] = case
+        race.prepare()
+        for tool in race.TOOLS:
+            for again in ([False, True] if tool == "tandoor" and case == "lint" else [False]):
+                # Lint keeps results only offline, and then its downloads have to be here.
+                SEEDING = not again
+                race.fresh(tool)
+                t = time.monotonic()
+                race.build(tool, False)
+                print("Seeded", tool, case, round(time.monotonic() - t), "s", flush=True)
+                race.stop_all()
+        for folder in SAVED:
+            for file in (race.STORE / folder).rglob("*"):
+                to = kept / file.relative_to(race.STORE)
+                if file.is_file() and not to.exists():
+                    to.parent.mkdir(parents=True, exist_ok=True)
+                    file.rename(to)
+        race.wipe(race.RACE)
+    race.RACE.mkdir()
+    kept.rename(race.STORE)
+    for folder in (*(race.STORE / n for n in SAVED), *sorted((race.gradle_home() / "caches").iterdir())):
+        print(folder.name, sum(p.stat().st_size for p in folder.rglob("*") if p.is_file() and not p.is_symlink()) // 2**20, "MiB", flush=True)
+
+def pr_begin(tool, pair):
+    begin(tool, pair, "usual") if tool == "tandoor" else race.begin(tool, pair, "usual")
+    with (race.APP / EDIT[os.environ["APP"]]).open("a") as out:
+        out.write("\nprivate fun tandoorOutputsCheck(value: Int): Int = value * 31\n")
+    race.settle()
+    (race.RACE / "begin.json").write_text(json.dumps([tool, pair, "usual", time.time()]))
+
+def pr_finish(tool, pair):
+    start = json.loads((race.RACE / "begin.json").read_text())[3]
+    marks = [("restore" if tool == "gradle" else "engine, sdk, restore", time.time() - start)]
+    app, case, *_ = race.config()
+    if tool == "gradle":
+        race.install_sdk(race.SDK[app])
+        marks.append(("sdk", time.time() - start - marks[0][1]))
+    pr_settings()
+    before = time.time()
+    output, stats = race.build(tool, False)
+    marks.append(("build", time.time() - before))
+    total = time.time() - start
+    race.stop_all()
+    if tool == "tandoor":
+        race.run(race.HERE, dict(os.environ), [sys.executable, race.HERE.parent / "sdk_packages.py", "--finish"], "SDK packages")
+        steps = json.loads(output).get("steps", ())
+        print("Restored", sum(s["why"] == "restored from the action cache" for s in steps), "of", len(steps), flush=True)
+        slow = sorted(([s["step"], s["why"][:60], round(s["start"], 1), round(s["seconds"], 1)] for s in steps), key=lambda s: -s[3])[:30]
+        stats["slow"] = slow
+        print(*slow, sep="\n", flush=True)
+    made = race.keep(tool, output)
+    stats.update(setup={"gradle": "old", "tandoor": "new"}[tool], pair=int(pair), cache="pull request", seconds=round(total, 2), parts={k: round(v, 1) for k, v in marks}, **made)
+    file = Path("metrics.json")
+    rows = json.loads(file.read_text()) if file.exists() else dict(app=app, case=case, runner=os.environ["RUNNER_INDEX"], cpu=race.cpu_model(), samples=[], differences=[])
+    rows["samples"].append(stats)
+    print({k: v for k, v in stats.items() if k != "slow"}, flush=True)
+    file.write_text(json.dumps(rows))
+    if len(rows["samples"]) % 2 == 0:
+        rows["differences"] += race.check(race.environment("tandoor"))
+        print("Differences", rows["differences"])
+        file.write_text(json.dumps(rows))
+
+def report(folder):
+    print("|App|Case|Runner|Cache|Pair|Before s|After s|Change|Before|After|MiB|CPU s|\n|---|---|---|---|---|---:|---:|---:|---|---|---|---|")
+    for m in sorted((json.loads(p.read_text()) for p in Path(folder).rglob("metrics.json")), key=lambda m: (m["app"], m["case"], m["runner"])):
+        found = {}
+        for r in m["samples"]: found.setdefault((r["cache"], r["pair"]), {})[r["setup"]] = r
+        for (cache, pair), p in sorted(found.items()):
+            if len(p) < 2: continue
+            a, b = p["old"], p["new"]
+            text = lambda r: ", ".join(f"{k} {v}" for k, v in r["parts"].items())
+            print(f"|{m['app']}|{m['case']}|{m['runner']} {m['cpu']}|{cache}|{pair}|{a['seconds']:.1f}|{b['seconds']:.1f}|{100 * (b['seconds'] / a['seconds'] - 1):+.1f}%|{text(a)}|{text(b)}|{a['used_mib']} / {b['used_mib']}|{a['cpu_seconds']} / {b['cpu_seconds']}|")
+
+if __name__ == "__main__":
+    try:
+        {"begin": begin, "finish": finish, "report": report, "pr-seed": pr_seed, "pr-begin": pr_begin, "pr-finish": pr_finish}[sys.argv[1]](*sys.argv[2:])
+    except race.Failed as error:
+        sys.exit(f"Failed: {error}")

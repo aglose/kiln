@@ -1,0 +1,117 @@
+name: CI pull request race
+on: { push: { branches: [bench/ci-pr2] } }
+permissions: { contents: read }
+concurrency: { group: ci-pr-race, cancel-in-progress: true }
+jobs:
+  engine:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - run: cargo build --release --locked -p tandoor --manifest-path engine/Cargo.toml && mkdir out && cp engine/target/release/tandoor out/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: engine, path: out, retention-days: 5 }
+  seed:
+    name: seed ${{ matrix.app }}
+    needs: engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - { app: homesafe, case: 'debug,stability,lint', runner: 0 }
+          - { app: kotlinconf, case: 'debug,lint', runner: 0 }
+    env:
+      APP: ${{ matrix.app }}
+      CASES: ${{ matrix.case }}
+      RUNNER_INDEX: ${{ matrix.runner }}
+      GRADLE_USER_HOME: /home/runner/gradle-${{ matrix.app }}-${{ github.run_id }}
+      PACKAGES: "platforms;android-36\n${{ matrix.app == 'homesafe' && 'platforms;android-37.0\nbuild-tools;36.0.0\nbuild-tools;37.0.0\nndk;28.2.13676358' || 'platforms;android-37.2\nbuild-tools;36.0.0' }}${{ matrix.case == 'lint' && '\ncmdline-tools;24.0' || '' }}"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ matrix.app == 'homesafe' && 'codeAbode87/HomeSafe' || 'JetBrains/kotlinconf-app' }}
+          ref: ${{ matrix.app == 'homesafe' && '5c903fafb2c5d3898e03519ec8501ad559c2d217' || '2e543d696f2916d1de652fd6df1772d370f7c65d' }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: engine, path: "${{ runner.temp }}/engine" }
+      - uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
+        with: { cache-read-only: false, cache-write-only: true, add-job-summary: never }
+      - run: |
+          chmod +x "$RUNNER_TEMP"/engine/*
+          python3 -Bu harness/engine/tests/ci_setup_race.py pr-seed
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with: { path: /home/runner/race/store, key: "ci-pr-${{ matrix.app }}-${{ github.run_id }}" }
+  race:
+    name: ${{ matrix.app }} ${{ matrix.case }} (${{ matrix.runner }})
+    needs: seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - { app: homesafe, case: debug, runner: 0, first: gradle, second: tandoor }
+          - { app: homesafe, case: lint, runner: 0, first: tandoor, second: gradle }
+          - { app: homesafe, case: stability, runner: 0, first: gradle, second: tandoor }
+          - { app: kotlinconf, case: debug, runner: 0, first: tandoor, second: gradle }
+          - { app: kotlinconf, case: lint, runner: 0, first: gradle, second: tandoor }
+    env:
+      APP: ${{ matrix.app }}
+      CASE: ${{ matrix.case }}
+      RUNNER_INDEX: ${{ matrix.runner }}
+      GRADLE_USER_HOME: /home/runner/gradle-${{ matrix.app }}-${{ github.run_id }}
+      PACKAGES: "platforms;android-36\n${{ matrix.app == 'homesafe' && 'platforms;android-37.0\nbuild-tools;36.0.0\nbuild-tools;37.0.0\nndk;28.2.13676358' || 'platforms;android-37.2\nbuild-tools;36.0.0' }}${{ matrix.case == 'lint' && '\ncmdline-tools;24.0' || '' }}"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ matrix.app == 'homesafe' && 'codeAbode87/HomeSafe' || 'JetBrains/kotlinconf-app' }}
+          ref: ${{ matrix.app == 'homesafe' && '5c903fafb2c5d3898e03519ec8501ad559c2d217' || '2e543d696f2916d1de652fd6df1772d370f7c65d' }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: engine, path: "${{ runner.temp }}/engine" }
+      - run: |
+          printf '%s\n' "$PACKAGES"
+          chmod +x "$RUNNER_TEMP"/engine/*
+          python3 -Bu harness/engine/tests/clean_race.py prepare
+      - uses: ./harness/.github/actions/ci-pr-arm
+        with: { tool: "${{ matrix.first }}", pair: 1 }
+      - uses: ./harness/.github/actions/ci-pr-arm
+        with: { tool: "${{ matrix.second }}", pair: 1 }
+      - uses: ./harness/.github/actions/ci-pr-arm
+        with: { tool: "${{ matrix.second }}", pair: 2 }
+      - uses: ./harness/.github/actions/ci-pr-arm
+        with: { tool: "${{ matrix.first }}", pair: 2 }
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with: { name: "metrics-${{ matrix.app }}-${{ matrix.case }}-${{ matrix.runner }}", path: metrics.json, retention-days: 30 }
+  report:
+    needs: race
+    permissions: { contents: read, actions: write }
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { pattern: metrics-*, path: metrics }
+      - run: python3 -B engine/tests/ci_setup_race.py report metrics | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: always()
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f ref=refs/heads/bench/ci-pr2 -f per_page=100 --jq '.actions_caches[].id' |
+            while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done
