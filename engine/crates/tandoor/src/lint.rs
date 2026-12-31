@@ -766,7 +766,85 @@ fn versioned(manifest: &str) -> bool {
     })
 }
 
+/// SDK lint treats the plugin's values XML as app source even when it is
+/// marked generated. Only supply literal lookups of generated strings. AGP
+/// still reports unused hand-written strings named by AAR keep rules.
+fn keep_declaration(path: &Path, generated: &BTreeSet<String>, authored: &BTreeSet<String>) -> Res<bool> {
+    if path.extension().is_none_or(|e| e != "xml") { return Ok(false); }
+    let bytes = fs::read(path).map_err(err(path))?;
+    let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(false) };
+    let Ok(xml) = roxmltree::Document::parse(text) else { return Ok(false) };
+    let root = xml.root_element();
+    if !root.has_tag_name("resources") || root.attributes().len() != 1
+        || root.children().any(|n| n.is_element() || n.is_text() && !n.text().unwrap_or_default().trim().is_empty()) {
+        return Ok(false);
+    }
+    let Some(keep) = root.attribute(("http://schemas.android.com/tools", "keep")) else { return Ok(false) };
+    let mut found = false;
+    for value in keep.split(',') {
+        let Some(name) = value.trim().strip_prefix("@string/") else { return Ok(false) };
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') || authored.contains(name) {
+            return Ok(false);
+        }
+        // A plugin can omit optional values for this variant.
+        found |= generated.contains(name);
+    }
+    Ok(found)
+}
+
+fn value_names(path: &Path, names: &mut BTreeSet<String>) -> Res<bool> {
+    let bytes = fs::read(path).map_err(err(path))?;
+    let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(false) };
+    let Ok(xml) = roxmltree::Document::parse(text) else { return Ok(false) };
+    for name in xml.root_element().children().filter_map(|n| n.attribute("name")) {
+        // Also cover <item type="string">, overlays and qualified values.
+        names.insert(name.replace('.', "_"));
+    }
+    Ok(true)
+}
+
+/// Android overlays raw resources by name, even when their extensions differ.
+/// Record the strongest definition first. Project files shadow weaker AARs but
+/// already belong to their own descriptors.
+fn raw_layer(owners: &mut BTreeMap<String, Option<PathBuf>>, path: PathBuf, aar: bool) {
+    if path.parent().and_then(Path::file_name).is_none_or(|n| n != "raw") { return; }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else { return };
+    owners.entry(name.split('.').next().unwrap().to_owned()).or_insert_with(|| aar.then_some(path));
+}
+
 impl Engine {
+    fn lint_keeps(&self, app: &Module) -> Res<Vec<PathBuf>> {
+        let values = self.at(&app.path).join("generated-res/google-services/values/values.xml");
+        if !values.is_file() { return Ok(vec![]); }
+        let mut generated = BTreeSet::new();
+        let mut authored = BTreeSet::new();
+        let mut owners = BTreeMap::new();
+        // Same layers as the resource link, in descending order of precedence.
+        for n in std::iter::once(app.path.as_str()).chain(self.own_libs("manifests", app)) {
+            if n.starts_with(':') {
+                let m = self.module(n)?;
+                if m.android.is_none() || (m.fixtures_of.is_some() && !m.fixtures_android_resources()) { continue; }
+                let inputs = self.rec(&format!("{n} resources")).ok_or_else(|| format!("{n}: missing resource inputs"))?;
+                for path in inputs.files.into_keys().map(PathBuf::from) {
+                    if path == values {
+                        if !value_names(&path, &mut generated)? { return Ok(vec![]); }
+                    } else if n == app.path && path.parent().and_then(Path::file_name).and_then(|s| s.to_str())
+                        .is_some_and(|s| s == "values" || s.starts_with("values-")) {
+                        if !value_names(&path, &mut authored)? { return Ok(vec![]); }
+                    }
+                    raw_layer(&mut owners, path, false);
+                }
+            } else if let Some(res) = self.library(n)?.1.as_ref().and_then(|a| a.res.as_ref()) {
+                for path in files::list(&res.join("raw"), &|_| true) { raw_layer(&mut owners, path, true); }
+            }
+        }
+        let mut keeps = vec![];
+        for file in owners.into_values().flatten() {
+            if keep_declaration(&file, &generated, &authored)? { keeps.push(file); }
+        }
+        Ok(keeps)
+    }
+
     fn lint_inputs(&self, m: &Module) -> Vec<&String> {
         let runtime = self.libs("runtime", m).iter().filter(|n| {
             if n.starts_with("./") { return n.ends_with(".aar"); }
@@ -922,6 +1000,9 @@ impl Engine {
                 for f in resources {
                     if !grouped || !values(&f) { item("resource", &f); }
                 }
+            }
+            if m.kind == ModuleKind::AndroidApplication && m.features.google_services.is_some() && linked.is_empty() {
+                for f in self.lint_keeps(m)? { item("resource", &f); }
             }
             let generated = at.join("generated-res/resValues/values/gradleResValues.xml");
             if generated.is_file() { item(r#"resource generated="true""#, &generated); }
@@ -1290,6 +1371,43 @@ mod tests {
         let collector = |options| super::lint_tuning(options, 3).contains(&"-XX:+UseParallelGC");
         assert!(collector("") && collector("-Xmx4g -XX:+UseStringDeduplication"));
         assert!(!collector("-Xmx4g -XX:+UseG1GC") && !collector("-XX:+UseZGC"));
+    }
+
+    #[test]
+    fn only_packaged_library_keep_files_reach_the_app() {
+        use super::{keep_declaration, raw_layer};
+        let dir = std::env::temp_dir().join(crate::files::unique());
+        let keep = dir.join("aar/res/raw/lookup.xml");
+        crate::files::write(&keep, br#"<resources xmlns:t="http://schemas.android.com/tools" t:keep="@string/looked_up"/>"#).unwrap();
+        let generated = ["looked_up".to_owned()].into_iter().collect();
+        let mut authored = std::collections::BTreeSet::new();
+        let values = dir.join("values-fr/values.xml");
+        crate::files::write(&values, br#"<resources><item type="string" name="written.by.hand">Hi</item></resources>"#).unwrap();
+        assert!(super::value_names(&values, &mut authored).unwrap());
+        assert!(keep_declaration(&keep, &generated, &authored).unwrap());
+        assert!(!keep_declaration(&keep, &generated, &generated).unwrap());
+        for list in ["@string/written_by_hand", "@string/looked_up,@string/written_by_hand", "@string/*",
+                     "@string/looked_up,@drawable/icon", "@string/absent"] {
+            let text = format!(r#"<resources xmlns:t="http://schemas.android.com/tools" t:keep="{list}"/>"#);
+            crate::files::write(&keep, text.as_bytes()).unwrap();
+            assert!(!keep_declaration(&keep, &generated, &authored).unwrap(), "{list}");
+        }
+        for text in [b"<resources keep='something'/>".as_slice(), b"<resources xmlns:t='other' t:keep='@string/looked_up'/>",
+                     b"<data xmlns:t='http://schemas.android.com/tools' t:keep='something'/>", b"\xff"] {
+            let file = dir.join("aar/res/raw/other.xml");
+            crate::files::write(&file, text).unwrap();
+            assert!(!keep_declaration(&file, &generated, &authored).unwrap());
+        }
+        for project in [true, false] {
+            let mut owners = std::collections::BTreeMap::new();
+            let stronger = dir.join("strong/res/raw/lookup.json");
+            raw_layer(&mut owners, stronger.clone(), !project);
+            raw_layer(&mut owners, keep.clone(), true);
+            raw_layer(&mut owners, dir.join("aar/res/xml/different.xml"), true);
+            assert_eq!(owners.len(), 1);
+            assert_eq!(owners["lookup"], (!project).then_some(stronger));
+        }
+        crate::files::remove(&dir).unwrap();
     }
 
     #[test]

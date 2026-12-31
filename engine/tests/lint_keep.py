@@ -15,6 +15,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
+import xml.etree.ElementTree as ET
+from zipfile import ZipFile
 
 ENV = {**os.environ, "TANDOOR_THREADS": "2"}
 SDK = Path(os.environ["ANDROID_HOME"])
@@ -278,6 +280,58 @@ def outputs(p):
     p.check("only one of two reports", {":app"})
 
 
+def resource_keeps(p):
+    """Keep lookups of generated strings without hiding unused app strings."""
+    app = p.root / "app"
+    config = app / "tandoor.xdl"
+    config.write_text(config.read_text().replace("androidApplication {", "androidApplication {\n  googleServices {}"))
+    write(app / "google-services.json", json.dumps({
+        "project_info": {"project_number": "1", "project_id": "probe"},
+        "client": [{"client_info": {"mobilesdk_app_id": "1:1:android:abcd",
+                                    "android_client_info": {"package_name": "keep.app"}},
+                    "api_key": [{"current_key": "test"}]}],
+    }))
+    # A library brings the local AAR into the app's resource merge.
+    leaf = p.root / "leaf"
+    config = leaf / "tandoor.xdl"
+    config.write_text(config.read_text().replace(":projects.core", '{ files ["lookup.aar"] }, :projects.core'))
+    write(app / "src/main/java/keep/app/Main.java", "package keep.app; public class Main {}\n")
+    write(app / "src/main/res/values/lookup.xml", """<resources>
+  <string name="dynamic_lookup">Read by name</string>
+  <string name="unused_control">Never read</string>
+</resources>""")
+    with ZipFile(leaf / "lookup.aar", "w") as aar:
+        aar.writestr("AndroidManifest.xml", '<manifest package="example.lookup"/>')
+        aar.writestr("R.txt", "int raw lookup 0x7f010001\nint raw authored 0x7f010002\n")
+        aar.writestr("res/raw/lookup.xml",
+                     '<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/project_id,@string/optional"/>')
+        aar.writestr("res/raw/authored.xml",
+                     '<resources xmlns:tools="http://schemas.android.com/tools" tools:keep="@string/dynamic_lookup"/>')
+    (p.root / "tandoor.lock").unlink()
+
+    def check(kept, reused):
+        report = p.lint()
+        assert report["ok"] and report["reused"] == reused, report
+        folder = p.root / ".tandoor/debug/app/lint"
+        files = [e.get("file") for e in ET.parse(folder / "project.xml").findall("module/resource")]
+        assert any(f and f.endswith("/res/raw/lookup.xml") for f in files) == kept, files
+        assert not any(f and f.endswith("/res/raw/authored.xml") for f in files), files
+        unused = [i.get("message") for i in ET.parse(folder / "results.xml").findall("issue[@id='UnusedResources']")]
+        assert any("R.string.unused_control" in m for m in unused), unused
+        assert any("R.string.dynamic_lookup" in m for m in unused), unused
+        assert any("R.string.project_id" in m for m in unused) != kept, unused
+        return p.state(report)
+
+    before = check(True, 0)
+    assert check(True, len(ALL)) == before
+    overlay = app / "src/debug/res/raw/lookup.txt"
+    write(overlay, "The app replaces the AAR file.")
+    changed = check(False, len(ALL) - 1)
+    assert p.clean_run() == (True, changed)
+    overlay.unlink()
+    assert check(True, len(ALL) - 1) == before
+
+
 def interrupted(p):
     p.check("first run", ALL)
     source = p.root / "core/src/main/java/keep/core/Core.java"
@@ -481,7 +535,7 @@ def surprises(p):
     p.check("nothing changed", set())
 
 
-GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, interrupted, restored, checks, days, kotlin, surprises, compiler, pages)}
+GROUPS = {f.__name__: f for f in (edits, settings, gradle, outputs, resource_keeps, interrupted, restored, checks, days, kotlin, surprises, compiler, pages)}
 
 
 def main(names):
