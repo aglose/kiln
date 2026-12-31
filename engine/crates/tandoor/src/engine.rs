@@ -18,6 +18,7 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
     /// Kotlin with Metro: per source what is left without ordinary functions, see [`crate::shape::frame`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub frames: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub dex_warnings: Option<Box<crate::dex_warnings::Metadata>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
 /// One state of a class folder or class jar: hash of everything, Kotlin's snapshot,
 /// and the class index (empty for compile-only jars, which processors never see).
@@ -117,7 +118,7 @@ impl std::ops::Deref for Engine {
 #[derive(Default)]
 struct Compiler {
     workers: Workers,
-    shared_kotlin: std::sync::atomic::AtomicBool,
+    kotlin: Mutex<KotlinPlan>,
     heap: OnceLock<String>,
     dirs: Mutex<BTreeSet<PathBuf>>,
 }
@@ -299,9 +300,12 @@ impl Engine {
             Ok(())
         })
     }
+    pub(crate) fn shared_path(&self, kind: &str, key: &str) -> PathBuf {
+        self.store.dir.join(kind).join(hash([&self.maker, key]))
+    }
     /// Something that is the same for everyone with the same key; made once per machine. `make` gets a new folder to fill.
     pub fn shared(&self, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
-        let to = self.store.dir.join(kind).join(hash([&self.maker, key])); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
+        let to = self.shared_path(kind, key); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
         cell.get_or_init(|| {
             if to.is_dir() { return Ok(to.clone()); }
             let new = self.store.dir.join("new"); let tmp = new.join(unique()); fs::create_dir_all(&new).map_err(err(&new))?; fs::create_dir(&tmp).map_err(err(&tmp))?; fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
@@ -389,15 +393,40 @@ impl Engine {
             self.written(m).into_iter().filter(|f| f.extension().is_some_and(|x| x == "kt"))
                 .filter_map(move |file| Some((m.features.metro.is_some(), fs::metadata(file).ok()?.len())))
         });
-        self.compiler.shared_kotlin.store(large_metro_build(sources), Relaxed);
+        if large_metro_build(sources) {
+            *self.compiler.kotlin.lock().unwrap() = KotlinPlan::Long;
+        }
+    }
+
+    /// Only a clean debug APK can opt into the newer policy. In particular,
+    /// lint and shrink keep their own eligibility rules and JIT thresholds.
+    pub fn plan_debug_compiler(&self, plan: &crate::build::Plan<'_>) {
+        if crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
+            || self.threads < 4 || self.lock.parts("metro").next().is_none()
+            || self.saved.lock().unwrap().steps.keys().any(|s| s.ends_with(" kotlin"))
+            || !debug_capacity(settings::Machine::here(), self.step_memory()) { return; }
+        let mut mixed = [false; 2];
+        let mut modules = vec![];
+        for id in plan.steps.iter().filter_map(|s| s.name.strip_suffix(" kotlin")) {
+            let Some(m) = self.p.module(id) else { return };
+            // A second copy of the compiler also pays for its own JIT.
+            if !self.can_share_debug(m) { return; }
+            mixed[m.features.metro.is_some() as usize] = true;
+            modules.push(m);
+        }
+        if mixed != [true, true] { return; }
+        let sizes = modules.into_iter().flat_map(|m| self.written(m))
+            .filter(|f| f.extension().is_some_and(|x| x == "kt"))
+            .filter_map(|file| fs::metadata(file).ok().map(|f| f.len()));
+        *self.compiler.kotlin.lock().unwrap() = debug_plan(sizes);
     }
 
     pub fn finish_compiler_plan(&self) {
-        self.compiler.shared_kotlin.store(false, std::sync::atomic::Ordering::Relaxed);
+        *self.compiler.kotlin.lock().unwrap() = KotlinPlan::Default;
     }
 
-    pub fn shared_kotlin(&self) -> bool {
-        self.compiler.shared_kotlin.load(std::sync::atomic::Ordering::Relaxed)
+    pub fn kotlin_plan(&self) -> KotlinPlan {
+        *self.compiler.kotlin.lock().unwrap()
     }
 
     fn start_worker(&self, shrink: bool) -> Res<Worker> {
@@ -412,8 +441,10 @@ impl Engine {
         // Measured: R8 needs 8 % less time, and no more memory.
         if cfg!(target_os = "linux") { o.push("-XX:+UseTransparentHugePages".into()); }
         if shrink { self.finish_compiler_plan(); }
-        if let Some(flag) = worker_jit(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), shrink, self.shared_kotlin()) {
-            o.push(flag.into());
+        let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
+        o.extend(worker_jit(stays, shrink, self.kotlin_plan()).iter().copied().map(String::from));
+        if shrink && !stays && delay_r8_c2(settings::Machine::here(), self.threads, self.step_memory()) {
+            o.extend(R8_THRESHOLDS.map(String::from));
         }
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
@@ -426,11 +457,11 @@ impl Engine {
         self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
-        let answer = self.unpublished(m)?;
-        self.publish_warnings(&answer);
-        Ok(answer)
+        let a = self.call_unpublished(m)?;
+        self.publish_warnings(&a);
+        Ok(a)
     }
-    pub(crate) fn unpublished(&self, m: Msg) -> Res<Answer> {
+    pub(crate) fn call_unpublished(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
             Ok(a) => Ok(a),
@@ -745,23 +776,99 @@ fn only_large_builds_with_both_kinds_of_module_share_kotlin() {
     assert!(large_metro_build([(true, 4 * mib), (false, 1)].into_iter()));
 }
 
-/// R8 and long Kotlin compiles benefit from different hot inlining
-/// limits. Shorter tasks finish sooner without waiting for C2.
-fn worker_jit(stays: bool, shrink: bool, long: bool) -> Option<&'static str> {
-    if stays { return None; }
-    if shrink { return Some("-XX:FreqInlineSize=100"); }
-    Some(if long { "-XX:FreqInlineSize=40" } else { "-XX:TieredStopAtLevel=1" })
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum KotlinPlan {
+    #[default]
+    Default,
+    Long, // Minified builds and standalone lint.
+    DebugC1,
+    DebugTiered,
+}
+
+fn debug_capacity(machine: settings::Machine, step_memory: u32) -> bool {
+    machine.threads() >= 4 && machine.memory >= 15 * 1024 && step_memory >= 5200
+}
+
+// Four MiB is the existing long-build heuristic. Keep tiny projects on
+// the ordinary path, even if they happen to have both kinds of modules.
+fn debug_plan(sizes: impl Iterator<Item = u64>) -> KotlinPlan {
+    let mut total = 0u64;
+    for bytes in sizes {
+        total = total.saturating_add(bytes);
+        if total >= 4 * 1024 * 1024 { return KotlinPlan::DebugTiered; }
+    }
+    if total >= 256 * 1024 { KotlinPlan::DebugC1 } else { KotlinPlan::Default }
+}
+
+/// Kotlin and D8 compete for the same CPUs during debug builds. Wait for
+/// four times as much activity before spending CPU on tier 4 compilation.
+fn worker_jit(stays: bool, shrink: bool, plan: KotlinPlan) -> &'static [&'static str] {
+    if stays { return &[]; }
+    if shrink { return &["-XX:FreqInlineSize=100"]; }
+    match plan {
+        KotlinPlan::Default | KotlinPlan::DebugC1 => &["-XX:TieredStopAtLevel=1"],
+        KotlinPlan::Long => &["-XX:FreqInlineSize=40"],
+        KotlinPlan::DebugTiered => &["-XX:FreqInlineSize=40", "-XX:Tier4InvocationThreshold=20000",
+            "-XX:Tier4MinInvocationThreshold=2400", "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"],
+    }
+}
+
+#[test]
+fn debug_sharing_needs_capacity_and_enough_source() {
+    let machine = |cpus, gib: u32| settings::Machine { cpus, memory: gib * 1024, free: None, shared: false };
+    assert!(debug_capacity(machine(4, 15), 5200));
+    assert!(!debug_capacity(machine(2, 16), 5200));
+    assert!(!debug_capacity(machine(4, 8), 5200));
+    assert!(!debug_capacity(machine(4, 16), 2600));
+    let kib = 1024;
+    assert_eq!(debug_plan([256 * kib - 1].into_iter()), KotlinPlan::Default);
+    assert_eq!(debug_plan([128 * kib, 128 * kib].into_iter()), KotlinPlan::DebugC1);
+    assert_eq!(debug_plan([4096 * kib - 1].into_iter()), KotlinPlan::DebugC1);
+    assert_eq!(debug_plan([4095 * kib, kib].into_iter()), KotlinPlan::DebugTiered);
+}
+
+// A one-shot R8 JVM exits before much of C2's work pays off. Raise only
+// HotSpot's tier 4 thresholds to 16 times their JDK 21 defaults.
+const R8_THRESHOLDS: [&str; 4] = [
+    "-XX:Tier4InvocationThreshold=80000",
+    "-XX:Tier4MinInvocationThreshold=9600",
+    "-XX:Tier4CompileThreshold=240000",
+    "-XX:Tier4BackEdgeThreshold=640000",
+];
+
+fn delay_r8_c2(machine: settings::Machine, threads: usize, step_memory: u32) -> bool {
+    // Check the container as well as the configured budget: explicit
+    // thread and heap overrides cannot make a small runner larger.
+    !machine.shared && machine.cpus >= 4 && machine.memory >= 15 * 1024 && threads >= 4 && step_memory >= 5200
+}
+
+#[test]
+fn r8_thresholds_require_both_machine_and_build_capacity() {
+    let runner = settings::Machine { cpus: 4, memory: 15 * 1024, free: None, shared: false };
+    let budget = step_memory("6g", "");
+    assert!(delay_r8_c2(runner, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { cpus: 2, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { memory: 8192, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(settings::Machine { shared: true, ..runner }, 4, budget));
+    assert!(!delay_r8_c2(runner, 2, budget));
+    assert!(!delay_r8_c2(runner, 4, step_memory("6g", "-Xmx3g")));
 }
 
 #[test]
 fn one_shot_workers_choose_jit_by_job() {
-    for long in [true, false] {
-        assert_eq!(worker_jit(false, true, long), Some("-XX:FreqInlineSize=100"));
-        assert_eq!(worker_jit(true, true, long), None);
-        assert_eq!(worker_jit(true, false, long), None);
+    use KotlinPlan::*;
+    for plan in [Default, Long, DebugC1, DebugTiered] {
+        assert_eq!(worker_jit(false, true, plan), ["-XX:FreqInlineSize=100"]);
+        assert!(worker_jit(true, true, plan).is_empty());
+        assert!(worker_jit(true, false, plan).is_empty());
     }
-    assert_eq!(worker_jit(false, false, true), Some("-XX:FreqInlineSize=40"));
-    assert_eq!(worker_jit(false, false, false), Some("-XX:TieredStopAtLevel=1"));
+    assert_eq!(worker_jit(false, false, Long), ["-XX:FreqInlineSize=40"]);
+    assert_eq!(worker_jit(false, false, Default), ["-XX:TieredStopAtLevel=1"]);
+    assert_eq!(worker_jit(false, false, DebugC1), worker_jit(false, false, Default));
+    let debug = worker_jit(false, false, DebugTiered);
+    assert_eq!(debug, ["-XX:FreqInlineSize=40", "-XX:Tier4InvocationThreshold=20000",
+        "-XX:Tier4MinInvocationThreshold=2400", "-XX:Tier4CompileThreshold=60000", "-XX:Tier4BackEdgeThreshold=160000"]);
+    assert!(R8_THRESHOLDS.iter().all(|flag| !debug.contains(flag)));
 }
 
 /// What the steps say they need was measured with a heap of 3 GB and 2600 MB for all of them. A larger heap gives them the same share, a smaller one
@@ -812,6 +919,18 @@ fn cgroup_fallbacks_do_not_inflate_physical_memory_or_leave_the_mount() {
     });
     assert_eq!(mb, 16 * 1024);
     assert_eq!(cgroup_memory(mb.into(), "", "", |_| Some("4294967296".into())), 4096);
+}
+
+#[test]
+fn a_different_engine_version_discards_the_graph_and_the_record() {
+    let dir = std::env::temp_dir().join(unique());
+    let mut saved = Tracked { state: Saved { version: "old".into(), ..Default::default() }, dirty: true };
+    saved.steps.insert("lib kotlin".into(), Rec { gives: vec!["digest".into()], ..Default::default() });
+    saved.save(&dir, &mut None).unwrap();
+    write(&dir.join("lib/ic/last-build.bin"), b"old").unwrap();
+    let fresh = load(&dir, "new").unwrap();
+    assert_eq!(fresh.version, "new");
+    assert!(fresh.steps.is_empty() && !dir.exists());
 }
 
 #[test]

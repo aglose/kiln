@@ -25,6 +25,8 @@ EXPECTED = {
     ":core kotlin", ":core javac", ":core dex", ":ui resources", ":ui manifest", ":ui kotlin", ":ui javac", ":ui dex",
     ":app resources", ":app manifest", ":app link", ":app R dex", ":app kotlin", ":app dex", ":app step config",
 }
+# Where to look when only other modules changed: for each Kotlin compile that saw some, and each snapshot they had.
+HINTS = {"latest": 2, "snapshot": 6}
 
 
 def project(root):
@@ -259,6 +261,173 @@ def check_edits(work, base, source):
         subprocess.run([tandoor_bin(), "stop"], cwd=root, env=tandoor_env(m.env), check=True)
 
 
+def check_callers(work, base, source):
+    """A new folder with an edit in :core: Kotlin above it comes from the cache only if no name it looked up changed."""
+    m = Machine(work / "callers", base)
+    source = m.copy(source, "main")
+    core = "core/src/main/kotlin/Core.kt"
+    ui = "ui/src/main/kotlin/Ui.kt"
+    write(source, core, (source / core).read_text() + "const val VALUE = 11\n")
+    write(source, ui, (source / ui).read_text().replace("R.string.title", "R.string.title + sample.core.VALUE"))
+    m.build(source)
+    above = {":ui kotlin", ":app kotlin"}
+    edits = {
+        "private": (lambda t: t + "private fun hidden(x: Int) = x * 31\n", above),
+        "public": (lambda t: t + "fun added() = 3\n", above),
+        "body": (lambda t: t.replace("= 7", "= 8"), above),
+        "constant": (lambda t: t.replace("VALUE = 11", "VALUE = 12"), {":app kotlin"}),
+        "inline": (lambda t: t.replace("f() + f()", "f() * f()"), {":app kotlin"}),
+        "type": (lambda t: t.replace("fun number() = 7", "@JvmOverloads fun number(x: Int = 1) = 7 + x"), {":app kotlin"}),
+        # The class that :ui uses gets a supertype, which may bring members.
+        "supertype": (lambda t: t.replace("class Core {", "interface Base { fun more() = 1 }\nclass Core : Base {"), {":app kotlin"}),
+    }
+
+    def check(name, prepare=lambda store: None, reused=None):
+        edit, expected = edits[name]
+        expected = expected if reused is None else reused
+        # Every edit starts from what main saved and nothing else, as a pull request does.
+        job = Machine(work / f"callers-{name}-{prepare.__name__.strip('<>')}", base)
+        shutil.copytree(m.store / "actions", job.store / "actions")
+        prepare(job.store)
+        root, clean = job.copy(source, "root"), job.copy(source, "clean")
+        for r in (root, clean):
+            write(r, core, edit((r / core).read_text()))
+        report, apk = job.build(root)
+        reference, plain = job.build(clean, TANDOOR_CACHE="off")
+        diagnostics = [w["message"].replace(str(root), str(clean)) for w in report["warnings"]
+                       if not w["message"].startswith("removed a damaged action cache entry")]
+        assert sorted(diagnostics) == sorted(w["message"] for w in reference["warnings"]), name
+        got = restored(report) & above
+        assert apk == plain and not differ(root, clean), (name, differ(root, clean))
+        assert got <= expected if name in ("constant", "inline", "type", "supertype") else got == expected, (name, got, report["steps"])
+        assert ":ui kotlin" in got or ":ui kotlin" not in expected, (name, got)
+        # The record of the restored compile is a good start for the next build.
+        assert not {s["step"] for s in job.build(root)[0]["steps"]}
+
+    def damaged(store):
+        for f in (store / "actions/ac").glob("*/*"):
+            if b"\nsnapshot " in f.read_bytes()[:200]:
+                f.write_bytes(b"x")
+
+    def missing(store):
+        for f in (store / "actions/ac").glob("*/*"):
+            if b"\nlatest " in f.read_bytes()[:200]:
+                f.unlink()
+
+    for name in edits:
+        check(name)
+    check("private", missing, reused=set())
+    check("private", damaged, reused=set())
+
+
+def check_compose_callers(work, base, _):
+    """Compose code depends on whether a class of another module is stable, which a private member decides."""
+    source = work / "compose-source"
+    write(source, "tandoor.xdl", """project {
+  name "composed"
+  tools { kotlin "2.5.0", androidBuildTools "36.0.0" }
+  defaults [Module { java 17 }, Android { compileSdk 36, minSdk 24 }]
+}""")
+    compose = 'compose { addLibraries false }\n  dependencies { %s }'
+    runtime = '"androidx.compose.runtime:runtime:1.11.4"'
+    write(source, "model/tandoor.xdl", 'androidLibrary {\n  namespace "sample.model"\n  %s\n}' % compose % f"api [{runtime}]")
+    write(source, "app/tandoor.xdl", """androidApplication {
+  namespace "sample.app", applicationId "sample.app", targetSdk 36, versionCode 1, versionName "1"
+  %s
+}""" % compose % "implementation [:projects.model]")
+    write(source, "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    model = "model/src/main/kotlin/Model.kt"
+    write(source, model, """package sample.model
+import androidx.compose.runtime.Composable
+class Model(val name: String) {
+    fun size() = name.length
+}
+class Holder<T>(val value: T)
+@Composable fun Label(model: Model) { println(model.name) }
+""")
+    write(source, "app/src/main/kotlin/App.kt", """package sample.app
+import androidx.compose.runtime.Composable
+import sample.model.*
+@Composable fun Screen(model: Model, held: Holder<Model>) { Label(model); Row { println(held.value.size()) } }
+@Composable fun Row(content: @Composable () -> Unit) { content() }
+""")
+    edits = {
+        "function": (lambda t: t + "private fun hidden(x: Int) = x * 31\n", True),
+        "composable": (lambda t: t + "@Composable private fun Hidden(model: Model) { Label(model) }\n", True),
+        "body": (lambda t: t.replace("println(model.name)", "println(model.name + 1)"), True),
+        "unstable": (lambda t: t.replace("    fun size", "    private var count = 0\n    fun size"), False),
+        "unstable list": (lambda t: t.replace("    fun size", "    private val all: List<String> = listOf(name)\n    fun size"), False),
+        "unstable holder": (lambda t: t.replace("Holder<T>(val value: T)", "Holder<T>(val value: T) { private var last: T? = null }"), False),
+    }
+    m = Machine(work / "compose-callers", base)
+    m.build(m.copy(source, "main"), "--once")
+    for name, (edit, expected) in edits.items():
+        job = Machine(work / f"compose-{name}", base)
+        shutil.copytree(m.store / "actions", job.store / "actions")
+        root, clean = job.copy(m.folder / "main", "root"), job.copy(m.folder / "main", "clean")
+        for r in (root, clean):
+            write(r, model, edit((r / model).read_text()))
+        report, apk = job.build(root, "--locked")
+        _, plain = job.build(clean, "--locked", TANDOOR_CACHE="off")
+        got = ":app kotlin" in restored(report)
+        assert apk == plain and not differ(root, clean), (name, got, differ(root, clean))
+        assert got == expected, (name, report["steps"])
+
+
+def check_metro_callers(work, base, _):
+    """Metro builds the graph of :app from classes in :core that no source of :app names."""
+    source = work / "metro-source"
+    write(source, "tandoor.xdl", """project {
+  name "graph"
+  tools { kotlin "2.4.21", androidBuildTools "36.0.0" }
+  defaults [Module { java 17 }, Android { compileSdk 36, minSdk 24 }]
+}""")
+    write(source, "core/tandoor.xdl", 'androidLibrary {\n  namespace "sample.core"\n  metro { version "1.6.0" }\n}')
+    write(source, "app/tandoor.xdl", """androidApplication {
+  namespace "sample.app", applicationId "sample.app", targetSdk 36, versionCode 1, versionName "1"
+  metro { version "1.6.0" }
+  dependencies { implementation [:projects.core] }
+}""")
+    write(source, "app/src/main/AndroidManifest.xml", "<manifest><application/></manifest>")
+    core = "core/src/main/kotlin/Core.kt"
+    write(source, core, """package sample.core
+import dev.zacsweers.metro.*
+interface Task { fun run(): Int }
+@Inject class Clock { fun now() = 1 }
+@ContributesIntoSet(AppScope::class) @Inject class First : Task { override fun run() = 1 }
+fun other() = 2
+""")
+    write(source, "app/src/main/kotlin/App.kt", """package sample.app
+import dev.zacsweers.metro.*
+import sample.core.Task
+@DependencyGraph(AppScope::class) interface AppGraph { val tasks: Set<Task> }
+fun total() = createGraph<AppGraph>().tasks.sumOf { it.run() }
+""")
+    first = "@Inject class First : Task"
+    edits = {
+        "function": (lambda t: t + "private fun hidden(x: Int) = x * 31\n", True),
+        "body": (lambda t: t.replace("run() = 1", "run() = 5"), True),
+        "contribution": (lambda t: t + "@ContributesIntoSet(AppScope::class) @Inject class Second : Task { override fun run() = 2 }\n", False),
+        "constructor": (lambda t: t.replace(first, "@Inject class First(private val clock: Clock) : Task"), False),
+        "withdrawn": (lambda t: t.replace("@ContributesIntoSet(AppScope::class) @Inject class First", "@ContributesIntoSet(AppScope::class) @Inject class Other : Task { override fun run() = 3 }\n@Inject class First"), False),
+        "scope": (lambda t: t.replace(first, "@SingleIn(AppScope::class) " + first), False),
+        "private member": (lambda t: t.replace("run() = 1", "run() = 1\n@Inject private lateinit var clock: Clock"), False),
+    }
+    m = Machine(work / "metro-callers", base)
+    m.build(m.copy(source, "main"), "--once")
+    for name, (edit, expected) in edits.items():
+        job = Machine(work / f"metro-{name}", base)
+        shutil.copytree(m.store / "actions", job.store / "actions")
+        root, clean = job.copy(m.folder / "main", "root"), job.copy(m.folder / "main", "clean")
+        for r in (root, clean):
+            write(r, core, edit((r / core).read_text()))
+        report, apk = job.build(root, "--locked")
+        _, plain = job.build(clean, "--locked", TANDOOR_CACHE="off")
+        got = ":app kotlin" in restored(report)
+        assert apk == plain and not differ(root, clean), (name, got, differ(root, clean))
+        assert got == expected, (name, report["steps"])
+
+
 def check_damage(work, base, source):
     m = Machine(work / "damage", base)
     first = m.copy(source, "first")
@@ -299,9 +468,9 @@ def check_eviction(work, base, source):
     _, apk = m.build(first)
     on_disk = lambda: sum(p.stat().st_size for p in m.entries() + m.blobs())
     full = m.run(work, "cache", "status")
-    assert full["entries"] == len(EXPECTED) == len(m.entries()) and full["bytes"] == on_disk(), (full, on_disk())
+    assert full["entries"] == len(EXPECTED) + sum(HINTS.values()) == len(m.entries()) and full["bytes"] == on_disk(), (full, on_disk())
     assert {k: v["entries"] for k, v in full["kinds"].items()} == {
-        "aapt2": 2, "dex": 3, "javac": 2, "kotlin": 3, "link": 1, "manifest": 2, "rdex": 1, "wasm": 1,
+        "aapt2": 2, "dex": 3, "javac": 2, "kotlin": 3, "link": 1, "manifest": 2, "rdex": 1, "wasm": 1, **HINTS,
     }
     # The oldest goes first, whole entries only.
     order = m.entries()
@@ -313,8 +482,9 @@ def check_eviction(work, base, source):
     some = m.run(work, "cache", "gc", "--max-bytes", str(full["bytes"] // 2))
     assert 0 < some["evicted"] < len(order) and some["bytes"] == on_disk() <= full["bytes"] // 2
     assert m.entries() == order[some["evicted"]:]
+    left = m.run(work, "cache", "status")["kinds"]
     report, again = m.build(m.copy(source, "second"))
-    assert again == apk and len(restored(report)) == some["entries"], report["steps"]
+    assert again == apk and len(restored(report)) == sum(v["entries"] for k, v in left.items() if k not in HINTS), report["steps"]
     # The limit of a build, and what is out of the question.
     limit = full["bytes"] // 2
     m.build(m.copy(source, "third"), TANDOOR_CACHE_MAX_BYTES=str(limit))
@@ -383,12 +553,12 @@ def check_remote(work, base, source):
         seed = Machine(work / "seed", base)
         # Without the permission to write a build only asks.
         _, apk = seed.build(seed.copy(source, "read only"), "--locked", **login)
-        assert not s.data and {m for m, _, _ in s.seen} == {"GET"} and len(s.seen) == count
+        assert not s.data and {m for m, _, _ in s.seen} == {"GET"} and len(s.seen) == count + HINTS["latest"]
         shutil.rmtree(seed.store / "actions")
         s.seen.clear()
         report, same = seed.build(seed.copy(source, "writes"), "--locked", TANDOOR_REMOTE_CACHE_WRITE="1", **login)
         assert same == apk and not restored(report) and "remote" not in warnings(report)
-        assert sum(p.startswith("/tandoor/ac/") for p in s.data) == count
+        assert sum(p.startswith("/tandoor/ac/") for p in s.data) == count + sum(HINTS.values())
         assert all(sha256_of(v) == p.rsplit("/", 1)[1] for p, v in s.data.items() if "/cas/" in p)
         assert {a for _, _, a in s.seen} == {f"Bearer {TOKEN}"}
         good = dict(s.data)
@@ -586,6 +756,7 @@ def check_release(work, base, _):
     only_actions()
     first, report, apk = fresh("first")
     assert not restored(report), report["steps"]
+    assert not HINTS.keys() & m.run(work, "cache", "status")["kinds"].keys()
     # The number of threads is no part of a key, because it must not change a result.
     plain, _, expected = fresh("plain", TANDOOR_CACHE="off", TANDOOR_THREADS="1")
     assert apk == expected
@@ -606,6 +777,7 @@ def check_release(work, base, _):
         ("app/src/main/kotlin/Main.kt", '"one"', '"two"', {":app kotlin", ":app shrink"}, True),
         ("app/rules.pro", "sample.app.Kept", "sample.app.Gone", {":app shrink"}, True),
         ("app/src/main/baseline-prof.txt", "HSPL", "PL", {":app profile rules", ":app shrink", ":app profile"}, False),
+        ("ui/src/main/kotlin/Ui.kt", "class Ui", "fun unused() = 1\nclass Ui", {":ui kotlin", ":app kotlin"}, False),
         ("ui/src/main/res/values/strings.xml", ">Title", ">Other", {":ui resources", ":app link", ":app shrink"}, True),
     ]
 
@@ -649,7 +821,7 @@ if __name__ == "__main__":
     os.environ["CI"] = "1"
     # Several builds run side by side.
     os.environ.update(TANDOOR_THREADS="4", TANDOOR_HEAP="1g")
-    checks = [check_remote, check_edits, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets, check_seeds, check_release]
+    checks = [check_remote, check_edits, check_callers, check_compose_callers, check_metro_callers, check_workspaces, check_snapshots, check_eviction, check_damage, check_secrets, check_seeds, check_release]
     # Names on the command line choose some of them.
     checks = [c for c in checks if not sys.argv[1:] or c.__name__.removeprefix("check_") in sys.argv[1:]]
     with tempfile.TemporaryDirectory() as folder:
