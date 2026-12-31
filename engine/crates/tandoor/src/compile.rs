@@ -554,10 +554,11 @@ impl Engine {
         };
         let mut cached = false;
         let known;
+        let mut local = false;
         let mut notes = None;
         let mut decl_action = None;
         if restored {
-            known = valid.and_then(|o| o.ksp.as_ref()).is_some_and(ksp::State::previous_known);
+            (known, local) = valid.and_then(|o| o.ksp.as_ref()).unwrap().previous_sources();
         } else if self.recall(&step, exact_action.as_ref(), &at, dirs)?.is_some() {
             cached = true;
             // An exact hit does not establish which KSP providers ran.
@@ -576,6 +577,10 @@ impl Engine {
                 let providers = answer.msg.list("provider").collect::<Vec<_>>();
                 known = external_only && ksp::known(&providers);
                 let detected = answer.msg.get("binary-declarations") == Some("true");
+                // Neither an explicit binary contract nor a cache hit says
+                // whether a processor can observe local function bodies.
+                local = declared.is_empty() && detected && !providers.is_empty()
+                    && answer.msg.get("local-declarations") == Some("true") && answer.notes.is_empty();
                 if ksp::binary_declarations(declared, &providers, detected) {
                     r.ksp.get_or_insert_with(Default::default).trust_binary_declarations();
                 }
@@ -602,7 +607,7 @@ impl Engine {
                 self.keep(&step, decl_action.as_ref(), &at, dirs, None, ksp_inputs(), note_texts);
             }
         }
-        self.finish_ksp(&at, dirs, &mut r, known)?;
+        self.finish_ksp(&at, dirs, &mut r, known, local)?;
         self.done(&step, r);
         if restored { self.worked(&step, t, "restored previous KSP outputs"); }
         else if cached { self.worked(&step, t, crate::cache::RESTORED); }

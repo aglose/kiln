@@ -7,6 +7,16 @@ use blake3::{Hash, Hasher};
 /// type or Unit. Expression bodies must have a written type to qualify.
 /// A body that declares classes or uses annotations stays in, because some processors look for those.
 pub fn kotlin(src: &[u8]) -> Hash {
+    kotlin_shape(src, false)
+}
+
+/// Project processors can report the location of a later symbol. Keep each
+/// body's line count, and retain bodies with possible embedded declarations.
+pub fn local_ksp(src: &[u8]) -> Hash {
+    kotlin_shape(src, true)
+}
+
+fn kotlin_shape(src: &[u8], local: bool) -> Hash {
     let mut h = Hasher::new();
     let (mut i, mut from) = (0, 0);
     while i < src.len() {
@@ -15,7 +25,23 @@ pub fn kotlin(src: &[u8]) -> Hash {
         if is_word(c) {
             let e = word(src, i);
             if &src[i..e] == b"fun" && (i == 0 || (src[i - 1] != b'.' && src[i - 1] != b'`')) {
-                if let Some((a, b)) = body(src, e) { h.update(&src[from..a]); h.update(if src[a] == b'=' { b"=..." } else { b"{}" }); from = b; i = b; continue; }
+                if let Some((a, b)) = body(src, e) {
+                    let body = &src[a..b];
+                    i = b;
+                    if local {
+                        if body.contains(&b'@') || body.contains(&b'\r')
+                            || body.windows(2).any(|w| w == b"${")
+                            || body.split(|&c| !is_word(c)).any(|w| matches!(w, b"fun" | b"contract")) {
+                            continue;
+                        }
+                        h.update(&((a - from) as u64).to_le_bytes());
+                        h.update(&(body.iter().filter(|&&c| c == b'\n').count() as u64).to_le_bytes());
+                    }
+                    h.update(&src[from..a]);
+                    h.update(if src[a] == b'=' { b"=..." } else { b"{}" });
+                    from = b;
+                    continue;
+                }
             }
             i = e; continue;
         }
@@ -637,6 +663,25 @@ impl<'a> R<'a> {
 #[cfg(test)]
 mod tests {
     use super::kotlin as k;
+    #[test]
+    fn local_ksp_preserves_locations_and_possible_declarations() {
+        let key = |s: &str| super::local_ksp(s.as_bytes());
+        assert_eq!(key("fun f(): Int = 1"), key("fun f(): Int = g(2)"));
+        assert_eq!(key("fun f() { a() }"), key("fun f() { val x = b() }"));
+        for (a, b) in [
+            ("fun f() { a() }\nclass C", "fun f() {\na() }\nclass C"),
+            ("fun f() = 1", "fun f() = 2"),
+            ("fun f() { @A val x = 1 }", "fun f() { @B val x = 1 }"),
+            ("fun f() { fun a() {} }", "fun f() { fun b() {} }"),
+            ("fun f() { contract { a() } }", "fun f() { contract { b() } }"),
+            (r#"fun f() { "${a()}" }"#, r#"fun f() { "${b()}" }"#),
+            ("fun f() { class A }", "fun f() { class B }"),
+            ("import a.f\nfun g() { f() }", "import b.f\nfun g() { f() }"),
+        ] {
+            assert_ne!(key(a), key(b), "{a} vs {b}");
+        }
+    }
+
     #[test]
     fn strings_must_be_the_only_edit_in_an_ordinary_function_body() {
         use super::string_edit;

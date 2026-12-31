@@ -244,10 +244,13 @@ class Provider : SymbolProcessorProvider {
 
     # No contract. Both the project provider and Room must qualify. A binary
     # declaration change is observable, while an implementation change isn't.
-    symbols = template.replace(
-        next(line.strip() for line in template.splitlines() if "val value =" in line),
-        'val value = if (resolver.getClassDeclarationByName(resolver.getKSNameFromString("edits.api.Added")) == null) 0 else 1'
-    ).replace("val cache:", "val generated = $value; val cache:")
+    def symbol_reader(expression):
+        original = next(line.strip() for line in template.splitlines() if "val value =" in line)
+        return template.replace(original, "val value = " + expression).replace(
+            "val cache:", "val generated = $value; val cache:")
+
+    symbols = symbol_reader(
+        'if (resolver.getClassDeclarationByName(resolver.getKSNameFromString("edits.api.Added")) == null) 0 else 1')
     write(processor, symbols)
     assert ":app ksp" in build(root, "auto detect", *flags)[1]
     revision("eight")
@@ -260,7 +263,40 @@ class Provider : SymbolProcessorProvider {
     assert ":app ksp" in steps
     assert any(p.endswith("/Generated.kt") and eight[p] != added[p] for p in eight)
     write(source, data(1, block=5))
-    assert ":app ksp" in build(root, "auto local edit", *flags)[1]
+    _, steps, block = build(root, "auto local block", *flags)
+    assert ":app kotlin" in steps and ":app ksp" not in steps and "restore" not in steps
+    assert block != added
+    write(source, data(2, block=5))
+    _, steps, expression = build(root, "auto local expr", *flags)
+    assert ":app kotlin" in steps and ":app ksp" not in steps and "restore" not in steps
+    assert expression != block
+    shutil.rmtree(root / ".tandoor/debug")
+    assert build(root, "local clean", *flags)[2] == expression
+    write(source, data(2, block=5, table="changed"))
+    assert ":app ksp" in build(root, "local annotation", *flags)[1]
+    write(source, data(2, block=5))
+    assert "restore" in build(root, "local undo", *flags)[1]
+    write(source, data(2, block=6))
+    assert ":app ksp" not in build(root, "after undo", *flags)[1]
+
+    # A symbol-only processor can inspect declarations inside a function.
+    # It still qualifies for binary reuse, but must rerun on a local edit.
+    nested = symbol_reader(
+        'file.declarations.filterIsInstance<com.google.devtools.ksp.symbol.KSFunctionDeclaration>()'
+        '.first { it.simpleName.asString() == "other" }.declarations.count()')
+    write(processor, nested)
+    assert ":app ksp" in build(root, "local reader", *flags)[1]
+    write(source, data(2, block=7))
+    assert ":app ksp" in build(root, "reader block", *flags)[1]
+    write(dependency, dependency.read_text().replace('"eight"', '"another"'))
+    _, steps, _ = build(root, "reader binary", *flags)
+    assert ":api kotlin" in steps and ":app ksp" not in steps and "restore" not in steps
+
+    # Skipping a warning-producing invocation would lose its diagnostic.
+    write(processor, symbols.replace("val value = ", 'environment.logger.warn("check body", file)\n                val value = '))
+    assert ":app ksp" in build(root, "processor warns", *flags)[1]
+    write(source, data(2, block=8))
+    assert ":app ksp" in build(root, "keep warning", *flags)[1]
 
     # A helper on a branch that never runs still rules out automatic reuse.
     write(processor.parent / "Helper.kt", f"""package custom

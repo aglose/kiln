@@ -57,6 +57,10 @@ pub struct State {
     /// Only for processors known to depend on declarations. Rec.files always
     /// keeps the full inputs, including Java sources and Room schema files.
     declarations: Option<BTreeMap<String, String>>,
+    /// Narrower than known processors. Never use these for dependency
+    /// reachability or for the shared declaration action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local: Option<BTreeMap<String, String>>,
     /// Independent of source reuse. A processor may read source text but
     /// see dependencies only as binary declarations through the resolver.
     #[serde(default)]
@@ -71,6 +75,8 @@ struct Previous {
     output: String,
     #[serde(default)]
     known: bool,
+    #[serde(default)]
+    local: bool,
     #[serde(default)]
     binary_declarations: bool,
 }
@@ -123,11 +129,18 @@ pub fn hilt_declarations(providers: &[&str], hilt: &str, dagger: &str) -> bool {
 }
 
 pub fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>> {
+    source_hashes(r, old, false)
+}
+
+fn source_hashes(r: &Rec, old: Option<&Rec>, local: bool) -> Res<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
     for (file, digest) in &r.files {
         let cached = old
             .filter(|o| o.files.get(file) == Some(digest))
-            .and_then(|o| o.ksp.as_ref()?.declarations.as_ref()?.get(file));
+            .and_then(|o| {
+                let state = o.ksp.as_ref()?;
+                (if local { &state.local } else { &state.declarations }).as_ref()?.get(file)
+            });
         let value = if let Some(h) = cached {
             h.clone()
         } else if file.ends_with(".kt") {
@@ -135,7 +148,8 @@ pub fn declarations(r: &Rec, old: Option<&Rec>) -> Res<BTreeMap<String, String>>
             if &blake3::hash(&bytes).to_hex()[..32] != digest {
                 return Err(format!("{file} changed while checking KSP inputs"));
             }
-            shape::kotlin(&bytes).to_hex().to_string()
+            let shape = if local { shape::local_ksp(&bytes) } else { shape::kotlin(&bytes) };
+            shape.to_hex().to_string()
         } else {
             digest.clone()
         };
@@ -206,6 +220,7 @@ impl Engine {
                 inputs: inputs(o),
                 output: o.ksp.as_ref().unwrap().output.clone(),
                 known: o.ksp.as_ref().unwrap().known(),
+                local: o.ksp.as_ref().unwrap().local.is_some(),
                 binary_declarations: o.ksp.as_ref().unwrap().binary_declarations,
             });
             if restore {
@@ -230,7 +245,7 @@ impl Engine {
         Ok(restore)
     }
 
-    pub fn finish_ksp(&self, at: &Path, dirs: &[&str], r: &mut Rec, known: bool) -> Res {
+    pub fn finish_ksp(&self, at: &Path, dirs: &[&str], r: &mut Rec, known: bool, local: bool) -> Res {
         let mut state = r.ksp.take().unwrap_or_default();
         state.output = self.ksp_output(at, dirs)?.ok_or("KSP output is missing")?;
         state.declarations = if known {
@@ -238,6 +253,7 @@ impl Engine {
         } else {
             None
         };
+        if local && !known { state.local = Some(source_hashes(r, None, true)?); }
         r.ksp = Some(state);
         Ok(())
     }
@@ -288,14 +304,17 @@ impl State {
         if old.files == r.files {
             return Ok(true);
         }
+        if let Some(before) = &self.local {
+            return Ok(old.saw == r.saw && *before == source_hashes(r, Some(old), true)?);
+        }
         match &self.declarations {
             Some(before) => Ok(*before == declarations(r, Some(old))?),
             None => Ok(false),
         }
     }
 
-    pub fn previous_known(&self) -> bool {
-        self.previous.as_ref().is_some_and(|p| p.known)
+    pub fn previous_sources(&self) -> (bool, bool) {
+        self.previous.as_ref().map_or((false, false), |p| (p.known, p.local))
     }
 }
 

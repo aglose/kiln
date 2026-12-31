@@ -21,17 +21,36 @@ python3 -u engine/tests/duckduckgo_profile.py "$work/ddg" --report "$work/profil
 
 Append `--modules app` or `--modules duckchat-impl common-utils` to focus a run. The harness clones the pinned checkout into a temporary folder and uses the [same strict migration](tests/duckduckgo_build.py) as the debug comparison. It replaces the imperative config patch task in that copy, disables the proprietary font and refuses any blocking import gap. The first build needs network access. Remove the temporary checkout and caches in `$work` once you have saved the report.
 
-## Profile KSP dependency edits
+## Profile local and downstream KSP work
 
-Append `--modules common-utils --check-ksp` to the profiler command above. The profiler checks the edited APK against a clean build and requires only `:common-utils ksp` to run for the edit. A downstream restoration also fails the check. The pinned import needs no [provider configuration](DESIGN.md#ksp-dependency-edits).
-
-On the pinned checkout, the same body edit ran 60 KSP steps with `acc83329` and one with automatic detection. The signed APK, all 1,529 generated files and schemas and all 1,776 normalized lookup rows in the three profiled modules matched an independent clean build. Both runs used the default provider settings, a warm server and a disabled action cache.
+Append `--modules common-utils --check-ksp` to check a dependency with many consumers, or `--metro --check-ksp` to include both app edits, DuckChat and the warning case. The check fails if the edited module runs or restores KSP. It also rejects downstream KSP steps for the common-utils edit. It leaves import edits and the combined case out of that assertion. The pinned import needs no [provider configuration](DESIGN.md#local-ksp-edits).
 
 ## Profile Metro edits and undo
 
 Use the same setup and append `--metro` to the profiler command for a longer warm sequence. Use the same profiler revision with both release binaries. This mode includes a second edit to the same app method, a redundant `toString()` call in `AutoCompleteScorer`, an alias for `HorizontalDivider` and a wildcard import in DuckChat's `PastedTextSheet`. It also applies the edits together, using the first version of the app method. Every edit must compile its target. Import-only edits can produce identical bytecode.
 
 The profiler checks every undo against the original signed APK. In this mode it checks the combined edit against one fresh offline build. The default mode still checks each of the three original edits separately. The JSON includes each compiler's reason and the eight longest steps per build. Look for exact restores, a Metro lookup retry or a full compilation for generated Kotlin delegation. A restored step still costs time to check and put the files back.
+
+### Local KSP reuse and cumulative savings
+
+One paired run compared `438a8a0` on main with the updated PR. The same strict DuckDuckGo import, signing identity, JDK 21, three threads, 6 GiB heap and disabled action cache were used for both release binaries. Each used a fresh output directory, an initial build and a no-op before the timed edits. The table gives wall seconds and counts KSP steps on the edit, including restorations.
+
+| Edit | Main | PR | Undo on main | Undo on PR | KSP steps on main | KSP steps on PR |
+|---|---:|---:|---:|---:|---:|---:|
+| App body | 29.19 | 16.72 | 14.47 | 3.89 | 1 | 0 |
+| Second app body | 28.29 | 12.75 | 24.06 | 7.88 | 1 | 0 |
+| DuckChat | 19.02 | 22.99 | 18.35 | 12.20 | 2 | 1 |
+| Common utilities | 12.87 | 1.41 | 11.05 | 1.49 | 60 | 0 |
+| App warning | 39.05 | 41.07 | 31.75 | 35.93 | 1 | 0 |
+| App alias | 11.51 | 16.43 | 8.01 | 1.56 | 1 | 1 |
+| DuckChat wildcard | 9.82 | 12.55 | 9.42 | 11.26 | 1 | 1 |
+| Combined | 64.68 | 61.26 | 100.06 | 82.59 | 60 | 2 |
+
+The seven individual edits took 149.74 s on main and 123.92 s on the PR, saving 25.82 s (17.2%). Undo took 117.11 s and 74.20 s, saving 42.91 s (36.6%). Together they saved 68.74 s (25.8%). Including the final combined edit and undo, the 16 warm builds took 431.59 s on main and 341.96 s on the PR, saving 89.63 s (20.8%). KSP steps fell from 254 to 10.
+
+The five body edits ran 65 KSP steps on main and one on the PR. All five skipped KSP in the edited module. DuckChat still triggered downstream KSP in the app and a full Kotlin compilation in DuckChat for generated delegation. DuckChat, the warning and both import edits took longer on the PR in this sample. The shared Mac was under heavier load during the PR run. Initial builds took 168.85 s and 376.84 s and performed different amounts of shared snapshot and dex work, so these savings apply only to the warm sequence.
+
+Across all 18 builds the signed APK and 1,529 generated files and schemas matched the corresponding main outputs. Both no-ops ran zero steps. Every undo reproduced the initial signed APK.
 
 ### Initial Metro measurements
 

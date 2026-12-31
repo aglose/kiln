@@ -15,6 +15,7 @@ final class KspReads {
     private final Set<File> path, poet, room;
     private final Set<Class<?>> seen = new HashSet<>();
     private final Deque<Class<?>> pending = new ArrayDeque<>();
+    private boolean local = true;
 
     private KspReads(ClassLoader loader, Worker.Msg in) {
         this.loader = loader;
@@ -23,8 +24,8 @@ final class KspReads {
         room = Set.copyOf(in.files("room-jar"));
     }
 
-    static boolean declarations(ClassLoader loader, Worker.Msg in, List<?> providers) {
-        if (providers.isEmpty()) return false;
+    static void detect(ClassLoader loader, Worker.Msg in, List<?> providers, Worker.Msg out) {
+        if (providers.isEmpty()) return;
         try {
             var reads = new KspReads(loader, in);
             for (var p : providers) {
@@ -38,13 +39,14 @@ final class KspReads {
             while (!reads.pending.isEmpty()) {
                 Class<?> type = reads.pending.removeFirst();
                 if (!reads.seen.add(type)) continue;
-                if (reads.seen.size() > 128 || !reads.inspect(type)) return false;
+                if (reads.seen.size() > 128 || !reads.inspect(type)) return;
             }
-            return true;
+            out.put("binary-declarations", "true");
+            if (reads.local) out.put("local-declarations", "true");
         } catch (Exception | LinkageError unavailable) {
             // Optional dependencies, unsupported class files or absent
             // evidence must never turn a successful KSP run into a failure.
-            return false;
+            return;
         }
     }
 
@@ -98,7 +100,28 @@ final class KspReads {
 
     // Some class literals and compiler-generated calls need Class or
     // KClass. Do not accept arbitrary calls through those types.
-    private static boolean member(String owner, String name) {
+    private boolean member(String owner, String name) {
+        if (owner.startsWith("com/google/devtools/ksp/")) {
+            // Local declarations and visitors can expose changes that are
+            // invisible in binaries. The default annotation query excludes
+            // locals, but the explicit overload can request them.
+            local &= switch (name) {
+                case "getDeclarations" -> owner.equals("com/google/devtools/ksp/symbol/KSFile")
+                    || owner.equals("com/google/devtools/ksp/symbol/KSClassDeclaration");
+                case "getClassDeclarationByName", "getKSNameFromString", "getSymbolsWithAnnotation$default",
+                     "getDeclarationsFromPackage", "getNewFiles", "getAllFiles", "getFileName",
+                     "getConstructors", "getDeclaredFunctions", "getDeclaredProperties", "validate$default",
+                     "getAnnotations", "getAnnotationType", "getArguments", "getAllProperties", "getAllFunctions",
+                     "getClassKind", "getContainingFile", "getPackageName", "getQualifiedName", "getSimpleName",
+                     "getSuperTypes", "getParameters", "getReturnType", "getType", "getDeclaration", "getValue",
+                     "getHasDefault", "getName", "asString", "getShortName", "resolve", "getModifiers",
+                     "getLocation", "toString", "getCodeGenerator", "getLogger", "getOptions", "finish", "onError" -> true;
+                default -> owner.equals("com/google/devtools/ksp/processing/CodeGenerator")
+                    || owner.equals("com/google/devtools/ksp/processing/Dependencies")
+                    || owner.equals("com/google/devtools/ksp/processing/KSPLogger")
+                    || owner.equals("com/google/devtools/ksp/symbol/ClassKind");
+            };
+        }
         return switch (owner) {
             // javac records these types in InnerClasses for lambdas and
             // string concatenation. Calls through either are out of scope.

@@ -225,12 +225,19 @@ def measure(root, session, label, *, offline=True, variant=VARIANT, targets=()):
 
 
 def check_ksp_reuse(samples):
-    change = next((row for row in samples if row["label"] == "edit common-utils"), None)
-    if change is None:
-        raise AssertionError("The KSP check needs the common-utils edit")
-    steps = sorted(name for name in change["compilers"] if name.endswith(" ksp"))
-    if steps != [":common-utils ksp"]:
-        raise AssertionError(f"Expected only local KSP after the common-utils edit, got {steps}")
+    bodies = {name: name for name in EDITS}
+    bodies.update({name: EXTRA[name][0] for name in ("app again", "warning")})
+    checked = False
+    for row in samples:
+        case = row["label"].removeprefix("edit ")
+        if not row["label"].startswith("edit ") or case not in bodies:
+            continue
+        checked = True
+        steps = sorted(name for name in row["compilers"] if name.endswith(" ksp"))
+        if f":{bodies[case]} ksp" in steps or (case == "common-utils" and steps):
+            raise AssertionError(f"{row['label']} unexpectedly ran KSP: {steps}")
+    if not checked:
+        raise AssertionError("The KSP check needs at least one method body edit")
 
 
 def profile(root, modules, *, metro=False):
@@ -301,7 +308,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--check-ksp", action="store_true",
-                        help="Require the common-utils body edit to skip downstream KSP")
+                        help="Require local KSP skips on body edits and downstream skips for common-utils")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--metro", action="store_true", help="Profile Metro imports and warnings and verify the combined edit")
     mode.add_argument("--modules", nargs="+", choices=list(EDITS), default=list(EDITS))
