@@ -52,6 +52,11 @@ jobs:
 
   race:
     needs: build
+    # Share the second slot with this stack's own engine-full Compose run.
+    # The first race job can begin as soon as the binaries are ready.
+    concurrency:
+      group: ${{ matrix.runner == 1 && 'engine-full-workflow_dispatch-refs/heads/perf/verified-signatures-compose' || format('ddg-stack-{0}', github.run_id) }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -129,4 +134,5 @@ jobs:
             "${command[@]}"
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with: { name: "local-${{ matrix.app }}-${{ matrix.runner }}", path: metrics.json, if-no-files-found: error, retention-days: 30 }
+        if: always()
+        with: { name: "local-${{ matrix.app }}-${{ matrix.runner }}", path: metrics.json, if-no-files-found: warn, retention-days: 30 }
