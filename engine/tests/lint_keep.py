@@ -393,7 +393,7 @@ import dev.zacsweers.metro.Inject
     before = baseline.read_bytes()
     outputs = p.root / ".tandoor"
     (p.root / "tandoor.lock").unlink()
-    subprocess.run(["tandoor", "lint", "--once", "--json"], cwd=p.root, env=p.env, stdout=subprocess.DEVNULL, check=True)
+    subprocess.run(["tandoor", "lint", "--once", "--json"], cwd=p.root, env=p.env, check=True)
 
     def clean(threads):
         shutil.rmtree(outputs)
@@ -401,6 +401,7 @@ import dev.zacsweers.metro.Inject
                         TANDOOR_JAVA_OPTIONS="-Xlog:class+load=info:file=.tandoor/compiler-%p.log")
         loads = sum(log.read_bytes().count(b"org.jetbrains.kotlin.cli.jvm.K2JVMCompiler source:")
                     for log in outputs.glob("compiler-*.log"))
+        print("LOADS",threads,loads,flush=True)
         assert report["ok"] and report["reused"] == 0 and baseline.read_bytes() == before
         classes = {f: f.read_bytes() for f in outputs.rglob("*.class")}
         assert any(f.name == "Service.class" for f in classes)
