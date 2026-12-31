@@ -94,7 +94,7 @@ class Check {
     print("Compiler plugin test scope and scope changes passed.")
 
 
-def cold_debug(root):
+def cold_build(root):
     """Compare a shared Kotlin 2.4.21 compiler with isolated Metro and plain modules."""
     from hashlib import sha256
     from unittest.mock import patch
@@ -107,16 +107,25 @@ def cold_debug(root):
     plain = write(root, "plain/tandoor.xdl", 'androidLibrary { namespace "demo.plain" }')
     source = write(root, "plain/src/main/kotlin/Plain.kt", "package demo.plain\nclass Plain\n")
 
-    def build(threads, eligible=False):
+    app = root / "app/tandoor.xdl"
+    app.write_text(app.read_text().replace("debug: { unsigned true }", "debug: { unsigned true }, "
+                                         'release: { unsigned true, minify true, keepRules [:androidOptimize, "rules.pro"] }'))
+    write(root, "app/rules.pro", "-keep class demo.** { *; }\n")
+
+    def build(threads, eligible=False, variant="debug"):
         out = root / ".tandoor"
         shutil.rmtree(out, ignore_errors=True)
         with patch.dict(os.environ, TANDOOR_HEAP="6g", TANDOOR_THREADS=str(threads)):
-            data = tandoor(root, "build", "--once")
+            data = tandoor(root, "build", "--once", "--variant", variant)
         settings = data["settings"]
         capacity = settings["cpus"] >= 4 and settings["memoryMiB"] >= 15 * 1024 and settings["stepMemoryMiB"] >= 5200
         assert compiler_loads(root) == (1 if eligible and capacity else 2)
         files = {f.relative_to(out): sha256(f.read_bytes()).digest() for f in out.rglob("*")
                  if f.suffix in (".class", ".kotlin_module", ".dex", ".apk")}
+        if variant == "release":
+            assert any(s["step"] == ":app shrink" for s in data["steps"])
+            mapping = out / variant / "app/mapping.txt"
+            files[mapping.relative_to(out)] = sha256(mapping.read_bytes()).digest()
         assert any(f.suffix == ".apk" for f in files)
         return files, data["warnings"]
 
@@ -125,6 +134,8 @@ def cold_debug(root):
     source.write_text(source.read_text() + "//" + "x" * 270000 + "\n")
     assert build(2) == tiny
     assert build(4, eligible=True) == tiny
+    isolated = build(2, variant="release")
+    assert build(4, eligible=True, variant="release") == isolated
     plain.write_text('''androidLibrary {
   namespace "demo.plain"
   compilerPlugins [{
@@ -145,7 +156,7 @@ if __name__ == "__main__":
     os.environ.pop("CI", None)  # Keep the same worker across module switches.
     os.environ["TANDOOR_JAVA_OPTIONS"] = (os.environ.get("TANDOOR_JAVA_OPTIONS", "") +
                                       " -Xlog:class+load=info:file=.tandoor/compiler-%p.log")
-    for test in (bundled, check, cold_debug):
+    for test in (bundled, check, cold_build):
         with TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             try:
