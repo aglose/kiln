@@ -1,7 +1,7 @@
 # Hosted Android benchmarks
 
 Run the Android migration gate workflow on GitHub with suite `debug`,
-`optimized`, `lint`, `lint-reads`, `lint-tune`, `lint-reuse`, `restore`, `tune`, `r8`,
+`optimized`, `optimized-edits`, `clean-optimized`, `lint`, `lint-reads`, `lint-tune`, `lint-reuse`, `restore`, `tune`, `r8`,
 `device`, `plugin`, `clean`, `defaults`, `unsigned` or `all`. The nightly schedule measures debug on the
 default branch. Pull requests run synthetic checks only. Each comparison runs on a
 fresh GitHub-hosted Ubuntu runner. No credentials or local HomeSafe files
@@ -421,6 +421,292 @@ individual process reading in MiB.
 | 1 | edit | 3 | candidate | 174.811 / 153.488 | -12.2% | 161.5 / 140.0 | 4274 / 4250 | 10405 / 10443 |
 
 </details>
+
+## Clean optimized APKs and Play bundles
+
+The [clean profile](https://github.com/aglose/tandoor/actions/runs/52848259682)
+used HomeSafe [915a19c](https://github.com/codeAbode87/HomeSafe/commit/915a19c197659afcdc3ea7a8fa997384a8fb5baa)
+with Zulu 21, four threads, a 6 GiB heap and no action cache. Each runner
+built once with an empty dependency store and again offline in a new tree.
+The SDK and Tandoor executable were already present. The signed artifact
+and mapping matched across both builds on each runner.
+
+| Build | Wall (s) | Fetch | Before R8 | R8 | After R8 | Critical path | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [benchmarkRelease APK](https://github.com/aglose/tandoor/actions/runs/52848259682/job/163599124681), empty store | 255.21 | 0.76 | 108.23 | 139.38 | 6.34 | 253.06 | 5049 |
+| APK, offline | 250.89 | 0.001 | 105.63 | 138.92 | 6.30 | 250.21 | 5179 |
+| [release bundle](https://github.com/aglose/tandoor/actions/runs/52848259682/job/163599124931), empty store | 265.53 | 1.02 | 110.28 | 144.74 | 7.57 | 261.84 | 5108 |
+| Bundle, offline | 260.79 | 0.001 | 109.63 | 143.58 | 7.53 | 260.57 | 5260 |
+
+Before and after refer to the scheduled graph. Fetch and other startup
+work are outside it. Each empty store needed 324 files (334 MB). The
+project and lock checks before fetch took at most 16 ms. Neither build
+ran vital lint. Both used three worker JVMs in sequence.
+
+The [dependency timeline](https://github.com/aglose/tandoor/commit/a7f30e5)
+shows where the offline builds spent their time. The eight Kotlin steps
+on the longest path took 30.57, 3.04, 14.42, 8.15, 4.27, 37.94, 3.09 and
+1.52 seconds for the APK, and 31.55, 3.24, 15.96, 8.75, 4.22, 38.64, 3.28
+and 1.70 for the bundle. KSP started immediately and finished in 8.10 and
+8.50 seconds alongside the first Kotlin compile. Its consumer finished
+by 15.06 and 15.78 seconds. Resource linking finished within one second.
+
+The first chain ran mostly serially. At 56.27 and 59.61 seconds four
+Kotlin tasks could run at once. Together they reserved 1,800 of 5,200 MiB
+in the scheduler. The longest path was within 0.63 seconds of the whole
+scheduled graph, leaving little to gain from reordering. The first JVM
+used 272 and 280 CPU-seconds, including 26 and 27 in C1. GC stopped it
+for 6.36 and 6.72 seconds. After the last Kotlin step, javac took 0.31
+and 0.36 seconds, then profile expansion 1.61 and 1.66 seconds. After
+R8, Compose mapping took 6.01 and 6.06 seconds, and packaging 0.23 and
+1.41 seconds.
+
+There was no separate library dex conversion on the way to R8. The
+existing ABI writer reads finished class files. It cannot provide earlier
+headers for inline bodies or plugin-generated declarations. R8 needs the
+program classes and expanded profile, and reads library classes inside
+`R8.run`. Earlier measurements put JVM startup and command preparation
+under 0.74 seconds. We kept a single live worker, kept verification on
+and did not try a separate CDS training build.
+
+### Screening the compiler JVM
+
+The [first screen](https://github.com/aglose/tandoor/actions/runs/52848449147)
+ran the APK graph up to R8 on four runners. Each measured four settings
+once between two C1 controls, always offline from fresh outputs. Every
+run produced the same 8,176 Kotlin and Java class files. These percentages
+compare time **before shrink** with the mean of the two controls on the
+same runner. They are exploratory, and exclude R8 and packaging.
+
+| [Setting](https://github.com/aglose/tandoor/commit/b3a57b2) | First control (s) | Trial (s) | Last control (s) | Change | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|
+| C1 inline limit 70 | 115.12 | 119.97 | 114.48 | +4.5% | 5749 |
+| C1 inline limit 20 | 115.12 | 113.03 | 114.48 | -1.5% | 5266 |
+| Thresholds ×0.25 | 115.12 | 117.36 | 114.48 | +2.2% | 5016 |
+| Thresholds ×4 | 115.12 | 115.10 | 114.48 | +0.3% | 5378 |
+| C2 defaults | 163.28 | 177.92 | 166.98 | +7.7% | 5132 |
+| C2 hot inline limit 100 | 163.28 | 150.01 | 166.98 | -9.2% | 6335 |
+| C2 hot inline limit 40 | 163.28 | 142.71 | 166.98 | -13.6% | 5108 |
+| C2 limit 100 and later tier 4 | 163.28 | 161.10 | 166.98 | -2.4% | 4989 |
+| NewRatio=1 | 118.98 | 118.41 | 119.68 | -0.8% | 5978 |
+| Initial heap 6 GiB | 118.98 | 115.02 | 119.68 | -3.6% | 5153 |
+| Two GC threads | 118.98 | 119.00 | 119.68 | -0.3% | 5107 |
+| G1 | 118.98 | 130.91 | 119.68 | +9.7% | 5177 |
+| Disable incremental compilation | 85.29 | 81.99 | 89.80 | -6.3% | 5249 |
+| Let Kotlin load plugins itself | 85.29 | 80.24 | 89.80 | -8.3% | 5843 |
+| Share a build session per compiler | 85.29 | 82.66 | 89.80 | -5.6% | 5056 |
+| Disable lookup tracking | 85.29 | 86.87 | 89.80 | -0.8% | 5204 |
+
+The [second screen](https://github.com/aglose/tandoor/actions/runs/52852824473)
+used two more runners with opposite trial orders. Each setting now allowed
+C2 with a 40-byte frequent inlining limit unless indicated. All 8,176 class
+files still matched. Times are seconds before R8, with changes relative
+to each runner's own C1 controls.
+
+| [Trial](https://github.com/aglose/tandoor/commit/ad74850) | [Left](https://github.com/aglose/tandoor/actions/runs/52852824473/job/163614506650) | [Right](https://github.com/aglose/tandoor/actions/runs/52852824473/job/163614506566) |
+|---|---:|---:|
+| C1 controls, before / after | 113.07 / 113.47 | 169.80 / 168.63 |
+| C2, limit 40 | 106.22 (−6.2%) | 150.40 (−11.1%) |
+| Limit 20 | 109.85 (−3.0%) | 150.01 (−11.3%) |
+| Two JIT threads | 103.94 (−8.2%) | 140.04 (−17.2%) |
+| Let Kotlin load plugins itself | 92.27 (−18.5%) | 124.08 (−26.7%) |
+| Initial heap 6 GiB | 108.02 (−4.6%) | 149.32 (−11.8%) |
+| Share a build session per compiler | 105.96 (−6.5%) | 148.72 (−12.1%) |
+
+The largest gain came from loading the Kotlin compiler once instead of
+twice. With a single compiler, C2 used 94 and 118 CPU-seconds, down from
+110 and 136 with the same inlining limit and two compiler copies. We did
+not disable incremental compilation or lookup tracking, change GC or keep
+sessions open. The JIT thread count stayed at the JVM default.
+
+### Full clean pairs
+
+Each group below uses four new Temurin 21 runners, two for the
+`benchmarkRelease` APK and two for the `release` Play bundle. Each runner
+reverses the order between three pairs and starts opposite its counterpart.
+Every timed command uses four threads, 6 GiB, `--once --locked --offline`,
+fresh project outputs and `TANDOOR_CACHE=off`. The APK uses the public
+startup fixture. Bundles use a synthetic Firebase client and one throwaway
+RSA signing key per runner. Signed bundles can only be compared within
+a runner. Each pair must reproduce the signed artifact and final mapping,
+plus the APK install profiles for API 28 and 31. The lock must stay intact.
+
+Tables show baseline / candidate. Times are medians, RSS the maximum
+for any one process. Changes are the medians of the three within-pair
+percentages. The machines differed substantially, so only compare the two
+engines within a row. A runner number in another table is a new machine.
+
+#### C2 alone
+
+[First comparison](https://github.com/aglose/tandoor/actions/runs/52852765324)
+of `aa5f23c` and `4358f1b`. Only the compiler JVM switched to tiered
+compilation with `-XX:FreqInlineSize=40`. The separate R8 worker retained
+its 100-byte limit. Three of four runners fell short of a 3% improvement.
+One APK pair slowed down 4.2%. We ruled out changing the JIT alone.
+
+| Build and runner | Wall (s) | Change | Before R8 (s) | Change | R8 (s) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| APK 0 | 239.1 / 248.1 | -1.3% | 99.0 / 103.0 | +1.1% | 134.6 / 138.9 | 5221 / 5167 |
+| APK 1 | 253.2 / 250.8 | -1.0% | 107.6 / 102.4 | -4.8% | 141.0 / 142.7 | 5191 / 5094 |
+| Bundle 0 | 393.0 / 376.0 | -4.3% | 175.8 / 155.8 | -11.5% | 207.4 / 209.5 | 5232 / 5259 |
+| Bundle 1 | 257.3 / 246.8 | -2.1% | 107.5 / 99.3 | -6.0% | 141.8 / 140.0 | 5218 / 5128 |
+
+<details>
+<summary>All alternating pairs</summary>
+
+| Build and runner | Pair | First | Wall (s) | Change | Before R8 (s) | R8 (s) | After R8 (s) | RSS (MiB) | Minimum available (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| APK 0 | 1 | baseline | 251.5 / 248.1 | -1.4% | 102.0 / 103.0 | 143.8 / 139.4 | 5.6 / 5.6 | 5044 / 4723 | 9883 / 10202 |
+| APK 0 | 2 | candidate | 239.1 / 249.2 | +4.2% | 99.0 / 104.6 | 134.6 / 138.9 | 5.4 / 5.6 | 5221 / 5167 | 9716 / 9781 |
+| APK 0 | 3 | baseline | 235.9 / 232.9 | -1.3% | 97.3 / 98.4 | 133.1 / 129.0 | 5.5 / 5.4 | 5047 / 4783 | 9886 / 10165 |
+| APK 1 | 1 | candidate | 252.0 / 250.8 | -0.5% | 107.6 / 102.4 | 138.1 / 142.0 | 6.3 / 6.3 | 5186 / 5094 | 9476 / 9588 |
+| APK 1 | 2 | baseline | 253.2 / 250.5 | -1.0% | 105.6 / 101.4 | 141.0 / 142.7 | 6.5 / 6.3 | 5191 / 4615 | 9470 / 10064 |
+| APK 1 | 3 | candidate | 259.5 / 253.8 | -2.2% | 109.2 / 103.1 | 144.0 / 144.4 | 6.3 / 6.3 | 5133 / 5088 | 9529 / 9577 |
+| Bundle 0 | 1 | baseline | 392.8 / 373.6 | -4.9% | 175.8 / 154.2 | 207.1 / 209.4 | 9.9 / 10.0 | 5232 / 5259 | 9711 / 9668 |
+| Bundle 0 | 2 | candidate | 393.4 / 376.6 | -4.3% | 176.0 / 155.8 | 207.4 / 210.8 | 9.9 / 9.9 | 5157 / 5254 | 9771 / 9681 |
+| Bundle 0 | 3 | baseline | 393.0 / 376.0 | -4.3% | 174.1 / 156.4 | 208.9 / 209.5 | 10.0 / 10.0 | 5194 / 5227 | 9716 / 9705 |
+| Bundle 1 | 1 | candidate | 257.3 / 246.8 | -4.1% | 107.9 / 99.2 | 141.8 / 140.0 | 7.5 / 7.5 | 5218 / 4675 | 9443 / 9977 |
+| Bundle 1 | 2 | baseline | 257.4 / 251.9 | -2.1% | 107.5 / 103.4 | 142.3 / 140.9 | 7.5 / 7.5 | 5171 / 5128 | 9491 / 9518 |
+| Bundle 1 | 3 | candidate | 250.8 / 245.5 | -2.1% | 105.6 / 99.3 | 137.7 / 138.7 | 7.5 / 7.5 | 5151 / 4826 | 9494 / 9827 |
+
+</details>
+
+#### One compiler and limited tiered compilation
+
+The [combined run](https://github.com/aglose/tandoor/actions/runs/52857399257)
+compared `8d0652d` with `5492827`. It used the same 40-byte inlining
+limit for the compiler, and let Kotlin load Metro in its own plugin
+loader. The compiler class path already contains the other approved
+plugins. Metro and its bundled dependencies stay out of that class path.
+The worker passes the same ordered `-Xplugin` arguments and options.
+
+From this run onward, both versions built their Java helpers outside the
+timer. The unmeasured builds counted definitions of `K2JVMCompiler` via
+JVM class-load logging. All four runners went from two definitions to
+one. Each version also had to reproduce the same changed output after
+adding a kept class to the app. All checks passed.
+
+All 12 pairs improved, yet the first APK runner saved only 0.6% overall.
+Its pre-R8 work fell 8.8% while R8 took longer in all three pairs. On
+the second APK and bundle runners the largest RSS increased by 812 and
+853 MiB respectively. At least 8,838 MiB remained available.
+
+| Build and runner | Wall (s) | Change | Before R8 (s) | Change | R8 (s) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| APK 0 | 229.4 / 228.5 | -0.6% | 93.3 / 85.1 | -8.8% | 128.1 / 134.9 | 5223 / 4989 |
+| APK 1 | 296.9 / 266.6 | -10.2% | 124.5 / 98.2 | -22.0% | 163.8 / 161.3 | 5257 / 6069 |
+| Bundle 0 | 237.3 / 225.5 | -5.0% | 97.3 / 87.4 | -11.0% | 137.1 / 130.5 | 5246 / 5106 |
+| Bundle 1 | 277.6 / 254.4 | -9.0% | 114.6 / 93.7 | -18.7% | 155.8 / 152.6 | 5219 / 6072 |
+
+<details>
+<summary>All alternating pairs</summary>
+
+| Build and runner | Pair | First | Wall (s) | Change | Before R8 (s) | R8 (s) | After R8 (s) | RSS (MiB) | Minimum available (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| APK 0 | 1 | baseline | 229.4 / 228.5 | -0.4% | 93.3 / 85.1 | 130.6 / 137.9 | 5.4 / 5.5 | 5200 / 4885 | 9744 / 10059 |
+| APK 0 | 2 | candidate | 230.6 / 229.3 | -0.6% | 97.0 / 88.8 | 128.1 / 134.9 | 5.5 / 5.5 | 5115 / 4989 | 9829 / 9973 |
+| APK 0 | 3 | baseline | 220.1 / 214.2 | -2.7% | 90.7 / 80.2 | 123.9 / 128.6 | 5.4 / 5.4 | 5223 / 4870 | 9725 / 10084 |
+| APK 1 | 1 | candidate | 294.4 / 262.4 | -10.9% | 124.1 / 96.0 | 163.2 / 159.4 | 7.1 / 7.0 | 5211 / 6069 | 9688 / 8844 |
+| APK 1 | 2 | baseline | 296.9 / 266.6 | -10.2% | 126.0 / 98.2 | 163.8 / 161.3 | 7.0 / 7.1 | 5163 / 4890 | 9748 / 9993 |
+| APK 1 | 3 | candidate | 297.1 / 269.0 | -9.5% | 124.5 / 98.6 | 165.5 / 163.3 | 7.1 / 7.0 | 5257 / 5042 | 9670 / 9837 |
+| Bundle 0 | 1 | baseline | 243.5 / 235.8 | -3.2% | 98.1 / 87.4 | 138.9 / 141.7 | 6.4 / 6.6 | 5119 / 5084 | 9811 / 9846 |
+| Bundle 0 | 2 | candidate | 237.3 / 225.5 | -5.0% | 93.6 / 89.6 | 137.1 / 129.3 | 6.5 / 6.5 | 5161 / 5106 | 9775 / 9830 |
+| Bundle 0 | 3 | baseline | 237.0 / 218.9 | -7.6% | 97.3 / 82.0 | 133.2 / 130.5 | 6.5 / 6.3 | 5246 / 4873 | 9692 / 10069 |
+| Bundle 1 | 1 | candidate | 273.5 / 254.4 | -7.0% | 114.6 / 93.7 | 150.8 / 152.6 | 8.1 / 8.0 | 5219 / 5066 | 9715 / 9853 |
+| Bundle 1 | 2 | baseline | 277.6 / 246.3 | -11.3% | 113.7 / 90.7 | 155.8 / 147.5 | 8.1 / 8.1 | 5140 / 6072 | 9801 / 8838 |
+| Bundle 1 | 3 | candidate | 283.8 / 258.1 | -9.0% | 118.5 / 96.3 | 157.1 / 153.7 | 8.1 / 8.1 | 5114 / 4974 | 9809 / 9936 |
+
+</details>
+
+#### One compiler with C1
+
+The [compiler sharing control](https://github.com/aglose/tandoor/actions/runs/52859646657)
+compared the same baseline with `1886995`, using the shared compiler
+and the existing C1 policy. Every runner loaded one compiler instead of
+two. The gains exceeded 3% on two of the four runners. All four saw
+higher peak RSS. The screens above compare both JIT policies on the same
+machines where indicated. This group of full builds used fresh machines,
+so it cannot quantify the additional gain from switching C1 to C2.
+
+| Build and runner | Wall (s) | Change | Before R8 (s) | Change | R8 (s) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| APK 0 | 222.8 / 219.7 | -0.5% | 85.6 / 86.3 | +0.7% | 131.5 / 125.9 | 5251 / 5911 |
+| APK 1 | 330.5 / 318.4 | -3.7% | 139.8 / 128.0 | -7.5% | 182.9 / 180.0 | 5289 / 6085 |
+| Bundle 0 | 253.4 / 249.8 | -0.9% | 107.5 / 100.2 | -5.7% | 138.4 / 142.7 | 5193 / 6257 |
+| Bundle 1 | 387.8 / 368.5 | -3.9% | 169.5 / 160.9 | -5.0% | 205.1 / 198.3 | 5186 / 5949 |
+
+<details>
+<summary>All alternating pairs</summary>
+
+| Build and runner | Pair | First | Wall (s) | Change | Before R8 (s) | R8 (s) | After R8 (s) | RSS (MiB) | Minimum available (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| APK 0 | 1 | baseline | 222.8 / 225.1 | +1.1% | 85.6 / 86.3 | 131.9 / 133.6 | 5.2 / 5.2 | 5251 / 5911 | 9707 / 9061 |
+| APK 0 | 2 | candidate | 220.8 / 219.7 | -0.5% | 84.0 / 88.6 | 131.5 / 125.9 | 5.3 / 5.1 | 5149 / 5352 | 9794 / 9601 |
+| APK 0 | 3 | baseline | 230.9 / 203.6 | -11.8% | 95.0 / 80.5 | 130.9 / 118.1 | 5.0 / 5.0 | 5201 / 5842 | 9752 / 9101 |
+| APK 1 | 1 | candidate | 332.2 / 322.0 | -3.1% | 140.9 / 128.0 | 183.0 / 185.7 | 8.2 / 8.2 | 5289 / 5971 | 9617 / 8928 |
+| APK 1 | 2 | baseline | 330.5 / 318.4 | -3.7% | 139.8 / 130.1 | 182.4 / 180.0 | 8.2 / 8.3 | 5249 / 6085 | 9650 / 8806 |
+| APK 1 | 3 | candidate | 329.0 / 313.7 | -4.6% | 137.7 / 127.4 | 182.9 / 178.1 | 8.4 / 8.1 | 5224 / 5803 | 9682 / 9108 |
+| Bundle 0 | 1 | baseline | 257.3 / 249.8 | -2.9% | 108.3 / 99.6 | 141.4 / 142.7 | 7.5 / 7.5 | 5151 / 6257 | 9496 / 8419 |
+| Bundle 0 | 2 | candidate | 251.8 / 249.6 | -0.9% | 106.2 / 100.2 | 138.1 / 141.9 | 7.4 / 7.5 | 5193 / 5831 | 9432 / 8810 |
+| Bundle 0 | 3 | baseline | 253.4 / 253.9 | +0.2% | 107.5 / 101.8 | 138.4 / 144.5 | 7.5 / 7.5 | 5112 / 5977 | 9509 / 8677 |
+| Bundle 1 | 1 | candidate | 387.8 / 372.5 | -3.9% | 169.5 / 161.1 | 207.6 / 200.9 | 10.6 / 10.5 | 5145 / 5949 | 9748 / 8966 |
+| Bundle 1 | 2 | baseline | 393.2 / 368.5 | -6.3% | 177.5 / 159.8 | 205.1 / 198.3 | 10.5 / 10.3 | 5186 / 5949 | 9725 / 8959 |
+| Bundle 1 | 3 | candidate | 375.9 / 368.2 | -2.1% | 168.6 / 160.9 | 197.0 / 197.0 | 10.2 / 10.1 | 5096 / 5897 | 9817 / 9040 |
+
+</details>
+
+#### Final policy on four fresh runners
+
+The [confirmation run](https://github.com/aglose/tandoor/actions/runs/52866451371)
+compared `8d0652d` with [69825df](https://github.com/aglose/tandoor/commit/69825df).
+Only clean one-shot minified builds with enough resources and a mix of
+eligible Kotlin 2.5.0 modules with and without Metro get the combined
+change. See the [selection rules](DESIGN.md#sharing-the-kotlin-compiler). Each baseline
+loaded two compilers and each candidate loaded one. Sampling confirmed
+C1 on every baseline and the 40-byte limit on every candidate.
+
+Median paired wall time fell **5.0–8.4% for the APK** and **9.4–10.1% for
+the bundle**. Pre-R8 time fell 13.2–23.1%. All 12 pairs improved, the
+smallest gain being 4.1%. Maximum process RSS rose by 804 MiB on the
+second bundle runner, with 8,692 MiB still available. The other three
+peaks fell. All signed outputs, mappings and APK install profiles
+matched by source state within their runners. All mappings, APKs and
+install profiles also matched across runners by variant and source state.
+
+| Build and runner | Wall (s) | Change | Before R8 (s) | Change | R8 (s) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| APK 0 | 209.7 / 192.5 | -8.4% | 85.9 / 72.6 | -15.5% | 118.6 / 115.0 | 5234 / 5110 |
+| APK 1 | 225.3 / 215.0 | -5.0% | 91.6 / 79.3 | -13.2% | 128.2 / 130.4 | 5228 / 5130 |
+| Bundle 0 | 260.3 / 236.0 | -9.4% | 108.7 / 86.6 | -20.2% | 144.0 / 141.8 | 5222 / 5052 |
+| Bundle 1 | 258.0 / 232.0 | -10.1% | 109.8 / 84.0 | -23.1% | 141.3 / 140.5 | 5137 / 5941 |
+
+<details>
+<summary>All alternating pairs</summary>
+
+| Build and runner | Pair | First | Wall (s) | Change | Before R8 (s) | R8 (s) | After R8 (s) | RSS (MiB) | Minimum available (MiB) |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| APK 0 | 1 | baseline | 209.7 / 191.9 | -8.5% | 88.2 / 71.8 | 116.6 / 115.0 | 4.9 / 5.1 | 5138 / 5110 | 9812 / 9849 |
+| APK 0 | 2 | candidate | 208.2 / 193.7 | -7.0% | 84.5 / 75.3 | 118.6 / 113.4 | 5.1 / 5.0 | 5143 / 5034 | 9821 / 9911 |
+| APK 0 | 3 | baseline | 210.2 / 192.5 | -8.4% | 85.9 / 72.6 | 119.2 / 115.0 | 5.0 / 4.9 | 5234 / 5006 | 9708 / 9926 |
+| APK 1 | 1 | candidate | 225.3 / 200.9 | -10.8% | 91.6 / 75.4 | 128.2 / 120.1 | 5.4 / 5.3 | 5186 / 5086 | 9764 / 9871 |
+| APK 1 | 2 | baseline | 224.2 / 215.0 | -4.1% | 91.4 / 79.3 | 127.4 / 130.4 | 5.3 / 5.2 | 5228 / 5003 | 9744 / 9954 |
+| APK 1 | 3 | candidate | 227.3 / 215.8 | -5.0% | 92.1 / 79.9 | 129.8 / 130.5 | 5.3 / 5.3 | 5166 / 5130 | 9780 / 9978 |
+| Bundle 0 | 1 | baseline | 260.3 / 239.0 | -8.2% | 108.7 / 86.7 | 144.0 / 144.8 | 7.5 / 7.5 | 5026 / 4809 | 9622 / 9835 |
+| Bundle 0 | 2 | candidate | 259.0 / 233.3 | -9.9% | 106.3 / 85.2 | 145.1 / 140.6 | 7.5 / 7.5 | 5132 / 4949 | 9496 / 9679 |
+| Bundle 0 | 3 | baseline | 260.4 / 236.0 | -9.4% | 109.3 / 86.6 | 143.5 / 141.8 | 7.5 / 7.5 | 5222 / 5052 | 9429 / 9575 |
+| Bundle 1 | 1 | candidate | 261.6 / 236.4 | -9.6% | 109.8 / 85.7 | 144.1 / 143.2 | 7.6 / 7.6 | 5112 / 5067 | 9548 / 9589 |
+| Bundle 1 | 2 | baseline | 257.2 / 229.0 | -11.0% | 110.4 / 82.6 | 139.3 / 139.0 | 7.5 / 7.5 | 5137 / 5941 | 9517 / 8692 |
+| Bundle 1 | 3 | candidate | 258.0 / 232.0 | -10.1% | 109.2 / 84.0 | 141.3 / 140.5 | 7.5 / 7.5 | 5056 / 5118 | 9600 / 9544 |
+
+</details>
+
+To repeat, dispatch the Android migration gate with `suite=clean-optimized`.
+It compares the dispatched ref against `8d0652d`. This measures HomeSafe
+on four-CPU Linux runners. No other app, heap size, restored action
+cache or Gradle comparison was measured here. The 4 MiB source threshold
+limits the change to large builds and is not a measured break-even point.
+The measured policy was carried onto `297751f` after the clean debug and
+compiler-plugin cache changes landed.
 
 ## Lint that skips
 

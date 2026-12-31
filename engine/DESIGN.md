@@ -296,7 +296,13 @@ Those classes can make a platform declaration visible to the isolated compiler. 
 
 The worker retains at most one Kotlin build session for those edits. Access is exclusive and keyed by the whole compilation and toolchain. A different key, a failed operation or an ordinary compilation or snapshot closes the session. Concurrent ordinary operations still use separate sessions. Kotlin computes the new output snapshot for every changed class tree.
 
-For verified Kotlin 2.4.21 and 2.5.0 tool sets, the worker can share one compiler class loader across modules with different combinations of Compose, serialization and Parcelize. Only plugins enabled by a module get compiler arguments. Metro stays separate because its jar bundles other libraries. Unrecognized tool fingerprints, custom plugins and kapt keep their own class paths. The [plugin test](tests/plugin_scope.py) counts actual compiler loads and checks output in both build orders.
+<a id="sharing-the-kotlin-compiler"></a>
+
+For verified Kotlin 2.4.21 and 2.5.0 tool sets, the worker can share one compiler class loader across modules with different combinations of Compose, serialization and Parcelize. Only plugins enabled by a module get compiler arguments. Metro normally has a separate compiler because its jar bundles other libraries. Unrecognized tool fingerprints, custom plugins and kapt keep their own class paths. The [plugin test](tests/plugin_scope.py) counts actual compiler loads and checks output in both build orders.
+
+A large, clean, one-shot minified APK or bundle can use the same compiler for modules with and without Metro. With the verified Kotlin 2.5.0 and Metro 1.6.1 tool set, the worker lets Kotlin load Metro in the compilation’s own plugin loader. The compiler and the approved bundled plugins run in the parent loader. The plugin arguments keep their original order. Neither the action key inputs nor the R8 rules change.
+
+This path requires both kinds of eligible modules, at least 4 MiB of Kotlin source in them, no previous Kotlin steps in the variant, at least four available and configured threads, and a scheduler budget of at least 5,200 MiB (a 6 GiB heap). The source size is a heuristic. The first compiler JVM uses tiered compilation with `-XX:FreqInlineSize=40`. The [hosted measurements](HOSTED-BENCHMARKS.md#clean-optimized-apks-and-play-bundles) cover one app on four-CPU Linux runners. R8 keeps its separate JVM and the resident server keeps its usual compiler policy.
 
 On a warm request the server compares the parsed lock files directly. It writes changed build state through a 64 KiB buffer into a temporary sibling of `state.json` and publishes the file by rename. A request can skip this write only if the saved record was untouched, its file stamp still matches and no interrupted step needs recovery. A skipped compile that advances dependency information still updates the record.
 

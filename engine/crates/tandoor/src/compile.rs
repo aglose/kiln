@@ -156,7 +156,7 @@ impl Engine {
     /// To inspect a new lock, evaluate the following before the guards below:
     /// `["kotlin", "compose", "serialization", "parcelize", "metro"].map(|t| (t, self.tool_sum(t)))`.
     /// These cover the ordered checksums, so a republished tool stays isolated.
-    fn kotlin_preload(&self, m: &Module, step: &str) -> &'static [&'static str] {
+    pub(crate) fn kotlin_preload(&self, m: &Module, step: &str) -> &'static [&'static str] {
         if step != "kotlin" || m.features.compiler_plugins.iter().any(|p| !p.tests_only || m.tests.is_some())
             || m.kotlin.arguments.iter().any(|a| !harmless(a)) {
             return &[];
@@ -1145,6 +1145,14 @@ impl Engine {
             if old.is_none() {
                 for d in ["kotlin", "names"] { remove(&at.join(d))?; }
             }
+            // With this verified toolchain the bundled plugins are already
+            // in the parent. Leave Metro in Kotlin's per-operation loader
+            // so its dependencies stay out of the shared compiler. Keep the
+            // original plugin arguments and order, including in the key above.
+            if self.shared_kotlin() && m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
+                && !self.kotlin_preload(m, "kotlin").is_empty() {
+                separate_plugins(&mut q);
+            }
             compile_tools = Some(Msg::default().all("compiler", q.list("compiler")).all("plugin", q.list("plugin")));
             let e = self.call(q);
             if e.is_err() && self.worker()?.call(Msg::step("ping")).is_ok() { remove(&busy)?; }
@@ -1374,6 +1382,23 @@ impl Engine {
     fn is_boot(&self, j: &Path) -> bool { j.file_name().is_some_and(|n| n == "android.jar" || n == "core-lambda-stubs.jar") }
     /// Class folders that go into the application for a module.
     pub fn class_folders(&self, m: &Module) -> Vec<PathBuf> { let at = self.at(&m.path); let mut v = vec!["kotlin", "javac", "kapt/classes"]; if (matches!(m.kind, ModuleKind::AndroidApplication | ModuleKind::AndroidTest) || m.tests.is_some()) && m.features.hilt.is_some() { v.push("hilt"); } v.iter().map(|p| at.join(p)).chain(self.step_dirs(m, "classes")).filter(|d| d.is_dir()).collect() }
+}
+
+fn separate_plugins(q: &mut Msg) {
+    for (kind, _) in &mut q.0 {
+        if kind == "plugin" { *kind = "child-plugin".into(); }
+    }
+}
+
+#[test]
+fn child_loader_keeps_arguments_in_order_and_plugins_out_of_the_compiler() {
+    let mut q = Msg::step("kotlin").with("compiler", "compiler.jar").with("compiler", "compose.jar")
+        .with("plugin", "compose.jar").with("plugin", "metro.jar").with("plugin-option", "metro:key=value");
+    separate_plugins(&mut q);
+    assert!(q.list("compiler").eq(["compiler.jar", "compose.jar"]));
+    assert!(q.list("child-plugin").eq(["compose.jar", "metro.jar"]));
+    assert_eq!(q.get("plugin"), None);
+    assert_eq!(q.get("plugin-option"), Some("metro:key=value"));
 }
 
 /// The common Kotlin roots occur together after all Java roots. Remember
