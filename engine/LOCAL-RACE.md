@@ -1,8 +1,9 @@
 # Local Android editing race
 
 Use **Local edit race** on GitHub Actions. The default candidate is the
-[Metro experiment](https://github.com/aglose/tandoor/pull/122) at `dab971e`.
-Use full commit IDs to repeat a comparison.
+[Metro experiment](https://github.com/aglose/tandoor/pull/122) at `6b3cd42`.
+Use full commit IDs to repeat a comparison. The [first three-app
+screen](benchmarks/local-edits.md) used the following revisions.
 
 ```sh
 gh workflow run engine-local-race.yml --ref bench/local-edits \
@@ -14,6 +15,11 @@ gh workflow run engine-local-race.yml --ref bench/local-edits \
 Choose `kotlinconf`, `duckduckgo`, `homesafe` or `all`. A single runner per
 app screens a change. Use two for a claim and check them independently.
 Use `-f reverse=true` to reverse the starting order on a repeat.
+Use `-f app_only=true` for just the app body, undo and app signature.
+This keeps startup, warm-up and unchanged checks, then changes the
+signature immediately after undo. The final clean build checks that
+signature. On DuckDuckGo the metrics also classify the app's Kotlin
+and KSP decisions, including Metro retries and whole-module compiles.
 With `-f small=true`, a systemd scope limits the race to two CPUs and
 8 GiB without swap. Gradle gets two workers and Tandoor must detect
 both limits. The available memory sample still covers the whole host.
