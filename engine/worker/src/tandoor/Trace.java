@@ -1,6 +1,7 @@
 package tandoor;
 import java.nio.file.*;
 import java.util.*;
+import tandoor.Worker.Msg;
 /** Throwaway: what an incremental Kotlin compile spends its time on. */
 final class Trace {
     final boolean on; final String out; final long start = System.nanoTime(); volatile boolean end; Thread sampler; int samples;
