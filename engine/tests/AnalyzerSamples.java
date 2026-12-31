@@ -15,7 +15,8 @@ public class AnalyzerSamples {
                 var found = new HashSet<String>();
                 found.add("all");
                 if (stack.isTruncated()) found.add("truncated");
-                if (event.getThread("sampledThread").getJavaName().startsWith("lint-")) found.add("lint worker");
+                var thread = event.getThread("sampledThread");
+                if (thread != null && Objects.toString(thread.getJavaName()).startsWith("lint-")) found.add("lint worker");
                 for (var frame : stack.getFrames()) {
                     String n = frame.getMethod().getType().getName();
                     if (n.startsWith("com.skydoves.")) found.add("stability");

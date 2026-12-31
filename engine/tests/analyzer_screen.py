@@ -1,5 +1,4 @@
 """Hosted-only analyzer screen. Retain no source, recordings, class names or raw output."""
-from collections import Counter
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -121,7 +120,14 @@ def replay():
 if __name__ == '__main__':
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         raise SystemExit('Requires a hosted runner')
-    if sys.argv[1] == 'control':
-        control(os.environ['CASE'])
-    else:
-        replay()
+    try:
+        if sys.argv[1] == 'control':
+            control(os.environ['CASE'])
+        else:
+            replay()
+    except Exception as error:
+        frame = error.__traceback__
+        while frame.tb_next:
+            frame = frame.tb_next
+        detail = str(error) if isinstance(error, race.Failed) else ''
+        sys.exit(f'Failed: {type(error).__name__} {detail} ({Path(frame.tb_frame.f_code.co_filename).name}:{frame.tb_lineno})')
