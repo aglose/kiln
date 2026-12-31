@@ -313,7 +313,7 @@ impl Engine {
     fn go(&self, app: &str, bundle: bool, vital: Option<&crate::lint::Vital>) -> Res<Built> {
         let (p, _) = self.checked_apk_plan(app, bundle, vital)?;
         let app = self.module(app)?;
-        if p.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink")) {
+        if crate::engine::trial() || p.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink")) {
             self.plan_compiler(&p);
         }
         let limits = Limits::new(self.threads, self.step_memory()); let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());

@@ -358,6 +358,10 @@ impl Engine {
     /// unrelated builds into a different JIT just because they are large.
     pub fn plan_compiler(&self, plan: &crate::build::Plan<'_>) {
         use std::sync::atomic::Ordering::Relaxed;
+        if trial() && !crate::server::STAYS.load(Relaxed) {
+            self.compiler.shared_kotlin.store(plan.steps.iter().any(|s| s.name.ends_with(" kotlin")), Relaxed);
+            return;
+        }
         if crate::server::STAYS.load(Relaxed) || self.threads < 4 || self.step_memory() < 5200
             || self.p.kotlin_version != "2.5.0" || self.lock.parts("metro").next().is_none()
             || self.saved.lock().unwrap().steps.keys().any(|s| s.ends_with(" kotlin"))
@@ -679,6 +683,9 @@ fn shared_descriptions_reuse_only_exact_bytes_and_share_the_app_budget() {
     cache.publish(Kmp, shared);
     assert!(cache.kmp.lines.is_empty());
 }
+
+/// Only for measurements on this branch: one compiler for all modules, in every clean build.
+pub fn trial() -> bool { std::env::var_os("TANDOOR_TRIAL").is_some_and(|v| v == "shared") }
 
 /// Four MiB of Kotlin is a size heuristic. The measurements cover a larger app.
 /// Stop walking once we have seen enough source and both plugin configurations.

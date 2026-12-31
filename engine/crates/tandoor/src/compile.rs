@@ -1149,7 +1149,12 @@ impl Engine {
             // in the parent. Leave Metro in Kotlin's per-operation loader
             // so its dependencies stay out of the shared compiler. Keep the
             // original plugin arguments and order, including in the key above.
-            if self.shared_kotlin() && m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
+            if self.shared_kotlin() && crate::engine::trial() {
+                let pool: Vec<String> = self.kotlin_compiler(self.kotlin_pool_plugins())?.list("compiler").map(String::from).collect();
+                q.0.retain(|(k, _)| k != "compiler");
+                q = q.all("compiler", pool.iter().map(String::as_str));
+                separate_plugins(&mut q);
+            } else if self.shared_kotlin() && m.features.metro.is_some() && self.p.kotlin_version == "2.5.0"
                 && !self.kotlin_preload(m, "kotlin").is_empty() {
                 separate_plugins(&mut q);
             }
