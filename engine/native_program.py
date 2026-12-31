@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build and check a private debug D8 program. See BINARIES.md."""
+from collections import Counter
 import hashlib
 import json
 import os
@@ -117,6 +118,23 @@ def used(stats):
         raise RuntimeError("native D8 did not complete all its requests")
 
 
+def differences(one, two):
+    """Only counts and fixed labels may escape the build machine."""
+    def kind(path):
+        if path == "warnings":
+            return path
+        name = Path(path)
+        if name.name in ("dex-graph", "r8.json", "d8.json", "resources.txt", "names"):
+            return name.name
+        if name.suffix in (".apk", ".dex", ".jar", ".class", ".xml", ".txt", ".json", ".globals"):
+            return name.suffix
+        return "other"
+
+    changed = [k for k in one.keys() | two.keys() if one.get(k) != two.get(k)]
+    return dict(kinds=dict(Counter(map(kind, changed))), removed=len(one.keys() - two.keys()),
+                added=len(two.keys() - one.keys()), warnings=[len(row.get("warnings") or []) for row in (one, two)])
+
+
 def check(project, folder, args, pin):
     with tempfile.TemporaryDirectory(prefix="check-d8-") as tmp:
         # Generated sources can record their absolute paths.
@@ -125,7 +143,7 @@ def check(project, folder, args, pin):
         made, stats = build(project, here, args, folder, pin)
         used(stats)
         if made != usual:
-            raise RuntimeError("debug outputs or warnings differ")
+            raise RuntimeError(f"debug outputs or warnings differ {differences(usual, made)}")
         print(f"Matched {len(made) - 1} files and warnings, {stats['completed']} native requests.")
 
 
