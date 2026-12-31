@@ -9,10 +9,12 @@ Both need JAVA_HOME and TANDOOR (the engine), and `make` also GRAALVM_HOME and a
 """
 import gzip
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -75,6 +77,44 @@ def compile_classes(project, to, java_home):
     return ":".join(map(str, [to, *d8]))
 
 
+def annotated(code):
+    """The name of a class if one of its fields has an annotation that the class file keeps for run time."""
+    count, at, pool, i = struct.unpack_from(">H", code, 8)[0], 10, {}, 1
+    while i < count:
+        tag = code[at]
+        if tag == 1:
+            size = struct.unpack_from(">H", code, at + 1)[0]
+            pool[i] = code[at + 3:at + 3 + size]
+            at += size
+        elif tag == 7:
+            pool[i] = struct.unpack_from(">H", code, at + 1)[0]
+        at += {1: 3, 7: 3, 8: 3, 16: 3, 19: 3, 20: 3, 15: 4, 5: 9, 6: 9}.get(tag, 5)
+        i += 2 if tag in (5, 6) else 1
+    name = pool[pool[struct.unpack_from(">H", code, at + 2)[0]]].decode()
+    at += 6
+    at += 2 + 2 * struct.unpack_from(">H", code, at)[0]
+    fields, at = struct.unpack_from(">H", code, at)[0], at + 2
+    for _ in range(fields):
+        attributes, at = struct.unpack_from(">H", code, at + 6)[0], at + 8
+        for _ in range(attributes):
+            attribute, size = struct.unpack_from(">HI", code, at)
+            if pool[attribute] == b"RuntimeVisibleAnnotations":
+                return name
+            at += 6 + size
+    return None
+
+
+def records(paths):
+    """R8 writes r8.json from the names of fields that it looks up as it runs. An app that trains the program reaches only some of these
+    classes, and without this list the others would lose their fields without a word."""
+    names = set()
+    for path in paths:
+        with ZipFile(path) as jar:
+            names.update(annotated(jar.read(n)) for n in jar.namelist() if n.endswith(".class") and not n.startswith("META-INF/"))
+    names.discard(None)
+    return {"reflection": [{"type": n.replace("/", "."), "allDeclaredFields": True, "allDeclaredConstructors": True, "allDeclaredMethods": True} for n in sorted(names)]}
+
+
 def script(path, command):
     """A program for TANDOOR_NATIVE that is not replaced by its command. Tandoor kills the shell at the end of a build,
     and the command ends by itself because nobody writes to it any more. So it can still write down what it learned."""
@@ -108,6 +148,10 @@ def clean_build(project, program, folder, variant, args, **env):
     env = dict(os.environ, TANDOOR_NATIVE=str(program), TANDOOR_CACHE="off", TANDOOR_STORE=str(store), TANDOOR_OUT=str(folder / "out"), **env)
     extra = ["--unsigned"] if variant == "release" else []
     r = subprocess.run([os.environ["TANDOOR"], "build", *args, "--variant", variant, "--once", "--locked", *extra], cwd=project, env=env, text=True, capture_output=True)
+    for log in (folder / "out").rglob("program.log"):
+        # The program ends when it looks up something that nobody listed, and Java does the step again. Here that is a mistake.
+        if re.search(r"Missing\w*Registration", log.read_text(errors="replace")):
+            raise RuntimeError(f"{program} lacks something:\n{log.read_text(errors='replace')[:3000]}")
     if r.returncode:
         raise RuntimeError(f"the {variant} build with {program} failed:\n{r.stdout[-3000:]}{r.stderr[-3000:]}")
     return outputs(folder)
@@ -162,13 +206,16 @@ def make(project, out, args):
         def image(name, *flags):
             subprocess.run([f"{graal}/bin/native-image", "-cp", class_path, "--no-fallback", "-H:+UnlockExperimentalVMOptions",
                             f"-H:ConfigurationFileDirectories={','.join(configs)}", r"-H:IncludeResources=(?!.*\.class$).*",
-                            "-march=x86-64-v3", "--gc=G1", *flags, "-o", tmp / name, "tandoor.Native"], cwd=tmp, check=True)
+                            "--exact-reachability-metadata", "-march=x86-64-v3", "--gc=G1", *flags, "-o", tmp / name, "tandoor.Native"], cwd=tmp, check=True)
             return tmp / name
 
         # Which classes R8 finds by name, and which resources it reads.
         (tmp / "config").mkdir()
-        builds(script(tmp / "trace", f'"{graal}/bin/java" "-agentlib:native-image-agent=config-output-dir={tmp}/config/$$" "$@" -cp "{class_path}" tandoor.Native'), "trace")
+        builds(script(tmp / "trace", f'"{graal}/bin/java" "-agentlib:native-image-agent=config-output-dir={tmp}/config/$$" -XX:+IgnoreUnrecognizedVMOptions "$@" -cp "{class_path}" tandoor.Native'), "trace")
         configs = [str(Path(f).parent) for f in wait_for(tmp / "config", "*/reachability-metadata.json")]
+        (tmp / "records").mkdir()
+        (tmp / "records/reachability-metadata.json").write_text(json.dumps(records(on_disk(project, "d8"))))
+        configs.append(str(tmp / "records"))
         # What is hot.
         (tmp / "profiles").mkdir()
         slow = image("instrumented", "--pgo-instrument")
