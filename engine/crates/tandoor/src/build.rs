@@ -303,7 +303,9 @@ impl Engine {
     fn go(&self, app: &str, bundle: bool) -> Res<Built> {
         let (p, _) = self.apk_plan(app, bundle)?;
         let app = self.module(app)?;
-        self.plan_compiler(&p);
+        if p.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink")) {
+            self.plan_compiler(&p);
+        }
         let limits = Limits::new(self.threads, self.step_memory()); let r = sched::run(&p.steps, &limits, false, |i| (p.run[i])());
         self.finish_compiler_plan(); // Also on failure or when shrink was restored.
         let moved = self.drop_moved(); if !moved.is_empty() { self.notes.lock().unwrap().insert(format!("changed while the build was at work, so the result may be a mix; build again: {}", moved[..moved.len().min(5)].join(", "))); } let saved = self.save();

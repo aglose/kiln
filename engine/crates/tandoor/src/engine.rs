@@ -356,7 +356,6 @@ impl Engine {
         use std::sync::atomic::Ordering::Relaxed;
         if crate::server::STAYS.load(Relaxed) || self.threads < 4 || self.step_memory() < 5200
             || self.p.kotlin_version != "2.5.0" || self.lock.parts("metro").next().is_none()
-            || !plan.steps.iter().any(|s| s.name.split_once(' ').is_some_and(|(_, task)| task == "shrink"))
             || self.saved.lock().unwrap().steps.keys().any(|s| s.ends_with(" kotlin"))
             || settings::Machine::here().threads() < 4 { return; }
         let modules = plan.steps.iter().filter_map(|s| s.name.strip_suffix(" kotlin"))
