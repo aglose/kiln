@@ -20,6 +20,17 @@ def check(root):
     android = root / "shared/src/androidMain/kotlin"
     platform = android / "Platform.kt"
     base = common / "Common.kt"
+    write(root, "leaf/tandoor.xdl", """kmpLibrary {
+  jvm { java 21 }
+  android { namespace "sample.leaf", compileSdk 36, minSdk 28 }
+}""")
+    shared = root / "shared/tandoor.xdl"
+    shared.write_text(shared.read_text().replace("implementation [", "implementation [:projects.leaf,"))
+    leaf = write(root, "leaf/src/commonMain/kotlin/Leaf.kt", """package leaf
+fun value() = 1
+fun unrelated() = "initial"
+inline fun label(f: (String) -> String) = f("initial")
+""")
     write(root, "app/tandoor.xdl", """androidApplication {
   namespace "sample.app"
   applicationId "sample.app"
@@ -39,6 +50,7 @@ def check(root):
     inline = source("Inline", "inline fun applyLabel(f: (String) -> String) = f(runLabel())")
     source("Consumer", "fun consumed() = applyLabel { it.lowercase() }")
     source("Old", '@Deprecated("use runLabel") fun oldLabel(): String = runLabel()')
+    source("Dependent", "fun read() = leaf.value()\nfun labelFromLeaf() = leaf.label { it.trim() }")
     typ = source("Value", "fun computed() = 1")
     source("Base", "open class Parent { val x = computed(); open fun show(p: Token) {} }")
     source("Middle", "class Token\nopen class Mid : Parent()")
@@ -114,6 +126,22 @@ def check(root):
     compare("new function")
     inline.write_text(inline.read_text().replace("f(runLabel())", 'f(runLabel() + "!")'))
     changed = compare("inline function in a separate file")
+    assert "KMP fragment metadata changes" in changed["why"], changed
+    # First change only an unused implementation. A skipped consumer must
+    # still have verified IC state when a later source change reaches it.
+    leaf.write_text(leaf.read_text().replace('unrelated() = "initial"', 'unrelated() = "another"'))
+    skipped = tandoor(root, "build", ":app", "--locked", "--offline")
+    assert not any(s["step"] == ":shared kotlin" for s in skipped["steps"]), skipped
+    _, expected = build(clean=True, ok=True)
+    assert sha(Path(skipped["apk"])) == expected[0]
+    banner.write_text(BANNER.replace("revision-000", "after-skip"))
+    changed = compare("source edit after skipped dependency change")
+    assert "KMP fragment metadata changes" in changed["why"], changed
+    leaf.write_text(leaf.read_text().replace("value() = 1", 'value() = "fresh"'))
+    changed = compare("changed dependency signature")
+    assert "KMP fragment metadata changes" in changed["why"], changed
+    leaf.write_text(leaf.read_text().replace('f("initial")', 'f("new inline body")'))
+    changed = compare("changed inline dependency")
     assert "KMP fragment metadata changes" in changed["why"], changed
     base.write_text(base.read_text().replace("heading() + item.name", 'heading() + item.name.uppercase()'))
     compare("inline function beside expect", whole=True)

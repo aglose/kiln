@@ -833,6 +833,7 @@ impl Engine {
             && crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)
             && self.cache_enabled() && self.standard_kmp(m) && m.sources.is_empty()
             && !m.features.parcelize && m.kotlin.kapt.is_none()
+            && !self.kotlin_preload(m, "kotlin").is_empty()
             && self.p.module(&self.app).is_some_and(|app| self.debuggable(app))
     }
 
@@ -982,6 +983,10 @@ impl Engine {
                 let evidence = crate::why::kotlin(o, &r, &names, ns);
                 if !names.any(ns) {
                     self.skipped.lock().unwrap().insert(step.clone(), evidence);
+                    // This skip did not touch the outputs or IC state. Keep
+                    // its digest with the snapshots actually compiled against.
+                    // A later source edit still has to validate both.
+                    if fragments { r.gives = o.gives.clone(); }
                     r.compiled = o.compiled.clone(); self.done(&step, r); return Ok(());
                 }
                 reason = Some(evidence);
@@ -1063,8 +1068,18 @@ impl Engine {
             if m.kotlin.kmp.is_none() { return true; }
             let why = reason.take().unwrap_or_else(|| self.why(Some(o), &r));
             if let (Some((expected, kind)), [sources, cache]) = (&fixed, o.gives.as_slice()) {
-                if expected == sources && !modified.is_empty()
-                    && o.files.keys().eq(r.files.keys()) && o.saw == r.saw && o.compiled == r.compiled
+                // Kotlin's metadata-aware compiler also understands changes
+                // in project classpath snapshots. Preserve their order and
+                // membership, and pass libs-same=false for any pending diff.
+                // A different external dependency changes the request key.
+                let inputs = if fragments {
+                    o.saw.iter().map(|(id, _)| id).eq(r.saw.iter().map(|(id, _)| id))
+                        && o.compiled.len() == r.compiled.len()
+                        && (!modified.is_empty() || o.compiled != r.compiled)
+                } else {
+                    !modified.is_empty() && o.saw == r.saw && o.compiled == r.compiled
+                };
+                if expected == sources && inputs && o.files.keys().eq(r.files.keys())
                     && self.kmp_ic_digest(&at).as_ref() == Some(cache) {
                     reason = Some(format!("{why}, KMP {kind} changes"));
                     return true;
