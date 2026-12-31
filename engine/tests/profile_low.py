@@ -28,7 +28,7 @@ def names(file, base):
     return rows
 
 def summarize(root, data):
-    apk = Path(data["apk"])
+    apk = arm.root / data["apk"]
     assert data["signed"]
     sha = lambda b: hashlib.sha256(b).hexdigest()
     with ZipFile(apk) as z:
@@ -36,7 +36,7 @@ def summarize(root, data):
     classes = {str(f.relative_to(root)): sha(f.read_bytes()) for f in root.glob("debug/**/kotlin/**/*.class")}
     lookups = {(str(f.relative_to(root)), key): value for f in root.glob("debug/**/names") if f.is_file()
                for key,value in names(f, root).items()}
-    messages = {n['message'].replace(str(root), '@out'):1 for n in data["warnings"]}
+    messages = {json.dumps(n, sort_keys=True).replace(str(root), '@out'):i for i,n in enumerate(data["warnings"])}
     print("summary", sha(apk.read_bytes()), len(classes), len(lookups), len(messages))
     return dict(apk={sha(apk.read_bytes()):1}, entries=entries, classes=classes, lookups=lookups, warnings=messages)
 
@@ -50,6 +50,12 @@ def compare(case, warm):
         b = full[label]
         diff = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
         print(case, label, len(diff), [str(n)[:220] for n in diff[:10]])
+        if label == "warnings" and diff:
+            import difflib
+            aa, bb = sorted(a.keys() - b.keys()), sorted(b.keys() - a.keys())
+            print("warning symmetric differences", len(aa), len(bb))
+            for x,y in zip(aa[:2], bb[:2]):
+                print(list(difflib.unified_diff(json.loads(x)["message"].splitlines(),json.loads(y)["message"].splitlines(), lineterm=""))[:30])
         if diff: failures.append((case,label))
     shutil.rmtree(clean)
 
@@ -72,7 +78,7 @@ try:
             for v in group:
                 p = v.get("lookup_prediction")
                 if p: print(v["step"], v["ran"], v["why"], p["sources"], len(p["directReaders"]), p["directReaders"][:3], len(p["unknown"]), p["unknown"][:3])
-        if case.startswith(("low-", "compose-")):
+        if case.startswith(("middle-statements", "low-", "compose-")):
             compare(case, summarize(out, data))
 finally:
     arm.stop()
