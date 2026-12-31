@@ -578,10 +578,11 @@ def d8_steps(root):
     return file.with_suffix(".args").read_bytes().decode().split("\0")[:-1], [m for m in requests(file) if value(m, "step") == "dex"]
 
 
-def race_programs(root, app, programs):
+def race_programs(root, app, programs, change=lambda m: m):
     """R8 and D8 of one app: Tandoor's JVM as it is today against each program."""
     r8_args, shrinks = shrink(root=root)
     d8_args, dexes = d8_steps(root)
+    shrinks, dexes = change(shrinks), [change(m) for m in dexes]
     r8 = {"JVM today": [JAVA21 / "bin/java", *r8_args], **programs}
     d8 = {"JVM today": [JAVA21 / "bin/java", *d8_args], **programs}
     for order in (1, -1):
@@ -628,6 +629,19 @@ def image():
     subprocess.run(["zstd", "-q", "-19", "-T0", trained, "-o", IMAGES / "trained.zst"], check=True)
     say(what="packed", mb=round((IMAGES / "trained.zst").stat().st_size / 1e6, 1))
     race_programs(RACE, "kotlinconf", {"program": [trained, *sizes]})
+
+
+def homesafe():
+    """The program that only KotlinConf trained, on HomeSafe. Its R8 is KotlinConf's version, so Java gets the same jars."""
+    capture_homesafe()
+    program = IMAGES / "trained"
+    program.chmod(0o755)
+    _, ours = shrink()
+    _, theirs = shrink(root=HS)
+    jars = lambda m: [v.rsplit("/", 2)[-2:] for k, v in m if k == "d8"]
+    print("R8:", jars(ours), jars(theirs), flush=True)
+    swap = lambda m: with_tools(m, ours, {"d8"})
+    race_programs(HS, "homesafe", {"program": [program, "-Xmx6g", "-Xss8m"]}, swap)
 
 
 # ---- native image

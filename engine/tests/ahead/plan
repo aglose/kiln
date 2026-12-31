@@ -1,2 +1,2 @@
-parts=["image","jit"]
+parts=["homesafe"]
 from=52926453258
