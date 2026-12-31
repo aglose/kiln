@@ -68,6 +68,15 @@ for i in range(3):
         row = dict(round=i + 1, engine=which, files=len(files), native=data.get("nativeD8"),
                    same=current == first, warnings=data["warnings"] == first[1], **metrics)
         if current != first:
+            if app == "kotlinconf" and not row["warnings"]:
+                for left, right in zip(first[1], data["warnings"]):
+                    if left != right:
+                        for key in left:
+                            if left[key] != right[key]:
+                                a, b = str(left[key]), str(right[key])
+                                at = next((i for i, (x, y) in enumerate(zip(a,b)) if x != y), min(len(a),len(b)))
+                                print("Public warning difference", key, a[max(0,at-50):at+100], b[max(0,at-50):at+100])
+                        break
             delta = (made - first[0]) + (first[0] - made)
             suffixes = [Path(p).suffix for (p, _) in delta]
             row["diff"] = {s:suffixes.count(s) for s in [".dex", ".apk", ".jar", ".class", ".txt", ".json"]}
