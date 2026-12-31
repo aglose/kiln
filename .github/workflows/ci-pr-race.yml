@@ -1,7 +1,7 @@
 name: CI pull request race
-on: { push: { branches: [bench/kotlin-reuse] } }
+on: { push: { branches: [bench/stability-declared] } }
 permissions: { contents: read }
-concurrency: { group: kotlin-reuse, cancel-in-progress: true }
+concurrency: { group: stability-declared, cancel-in-progress: true }
 jobs:
   engine:
     runs-on: ubuntu-24.04
@@ -29,8 +29,7 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - { app: homesafe, case: 'debug,stability,lint', runner: 0 }
-          - { app: kotlinconf, case: 'debug,lint', runner: 0 }
+          - { app: homesafe, case: 'stability', runner: 0 }
     env:
       APP: ${{ matrix.app }}
       CASES: ${{ matrix.case }}
@@ -69,16 +68,10 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - { app: homesafe, case: lint, change: private, runner: 0, first: new, second: old, third: gradle }
-          - { app: homesafe, case: lint, change: private, runner: 1, first: gradle, second: old, third: new }
           - { app: homesafe, case: stability, change: private, runner: 0, first: gradle, second: old, third: new }
           - { app: homesafe, case: stability, change: private, runner: 1, first: new, second: old, third: gradle }
-          - { app: homesafe, case: debug, change: private, runner: 0, first: new, second: old, third: gradle }
-          - { app: homesafe, case: debug, change: private, runner: 1, first: gradle, second: old, third: new }
-          - { app: kotlinconf, case: debug, change: private, runner: 0, first: gradle, second: old, third: new }
-          - { app: kotlinconf, case: debug, change: private, runner: 1, first: new, second: old, third: gradle }
-          - { app: kotlinconf, case: lint, change: private, runner: 0, first: new, second: old, third: gradle }
-          - { app: kotlinconf, case: lint, change: private, runner: 1, first: gradle, second: old, third: new }
+          - { app: homesafe, case: stability, change: body, runner: 0, first: gradle, second: old, third: new }
+          - { app: homesafe, case: stability, change: body, runner: 1, first: new, second: old, third: gradle }
     env:
       APP: ${{ matrix.app }}
       CASE: ${{ matrix.case }}
@@ -132,5 +125,5 @@ jobs:
       - if: always()
         env: { GH_TOKEN: "${{ github.token }}" }
         run: |
-          gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f ref=refs/heads/bench/kotlin-reuse -f per_page=100 --jq '.actions_caches[].id' |
+          gh api --paginate --method GET "repos/$GITHUB_REPOSITORY/actions/caches" -f ref=refs/heads/bench/stability-declared -f per_page=100 --jq '.actions_caches[].id' |
             while read -r id; do gh api --method DELETE "repos/$GITHUB_REPOSITORY/actions/caches/$id"; done

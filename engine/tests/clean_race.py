@@ -347,7 +347,7 @@ def stability_reports(tool):
     from scripts.ci import tandoor_stability as gate
     found = {}
     for module in gate.MODULES:
-        path = (APP / module / "build/stability/compileAndroidMain" if tool == "gradle" else RACE / "stability" / module) / "stability-info.json"
+        path = (APP / module / "build/stability/compileAndroidMain" if tool == "gradle" else APP / ".tandoor/debug" / Path(module).name / "plugins/com.skydoves.compose.stability.compiler/stabilityOutputDir") / "stability-info.json"
         found[module] = sorted(gate.report(path.read_text(encoding="utf-8")))
     return found
 
@@ -544,6 +544,15 @@ def prepare_stability(tree, env):
     # The lock names modules by their place in the project, and the reports go to one fixed folder.
     tree.rename(APP)
     native.overlay(APP, RACE / "stability", native.artifact(jars, "compose-stability-compiler"))
+    # As HomeSafe declares it since: the report folder is an output, which lets the action cache keep these modules.
+    for module in native.gate.MODULES:
+        model = APP / module / "tandoor.xdl"
+        text = model.read_text()
+        option = f', "stabilityOutputDir={RACE / "stability" / module}"'
+        end = '"strongSkipping=true"] }]'
+        if text.count(option) != 1 or text.count(end) != 1:
+            raise Failed("unexpected analyzer overlay")
+        model.write_text(text.replace(option, "").replace(end, '"strongSkipping=true"], outputs ["stabilityOutputDir"] }]'))
     run(APP, env, [Path(os.environ["RUNNER_TEMP"]) / "engine/tandoor", "lock", ":androidApp", "--variant", "debug"], "lock with the analyzer")
     shutil.rmtree(APP / ".tandoor", ignore_errors=True)
     APP.rename(tree)
