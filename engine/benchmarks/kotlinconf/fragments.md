@@ -21,6 +21,143 @@ to the project settings. Rank by candidate time minus half the lowest
 Gradle median in the row. Peak memory is the sampled sum of build-process
 RSS. Available memory is host-wide even in the two-CPU, 8 GiB scope.
 
+## With the Metro guard
+
+The two runs below use the same baseline and candidate. They include
+the module-wide Metro guard from #122. Both predate #134 and the
+action-cache correction in #138. The first run adds statements,
+functions and Compose calls. The second repeats the original edits
+from #130, including string literals. Both passed the signed APK checks.
+
+Adding a Compose call fell from 13.46 to 4.28 seconds. The annotated
+case fell from 7.98 to 2.54 seconds. Both are faster than the Gradle
+common-source opt-in, but still 1.98 and 0.87 seconds above half of
+its time. In the largest remaining gap, middle-module statements took
+19.33 seconds including 18.59 in Kotlin. This module still needs the
+whole compiler for Metro lookups. Adding an annotated function in the
+middle module rose from 7.79 to 8.45 seconds.
+
+The first Compose literal took 3.58 seconds instead of 11.23. Later
+literals in the same file lost the isolated compiler benefit from #131.
+Their median rose from 2.81 to 3.52 seconds. The five edits together
+took 17.67 seconds against 22.43. A no-change server restart rose
+from 70 to 82 ms. Keep the two compiler paths separate. A string-only
+replacement has no matching incremental graph for a subsequent statement.
+The restart test still verifies isolated edits in a Metro module.
+
+### KotlinConf · 4 CPUs · [run 53000847441](https://github.com/aglose/tandoor/actions/runs/53000847441)
+
+Baseline `5ecaef1`, candidate `9850536`. Gradle used `project` after these three fresh edits for each heap setting.
+
+project 3.93, 3.20, 2.94 s | 6g 3.31, 3.01, 3.32 s
+
+gradle peaked at 3712 MiB and left at least 11276 MiB available.
+gradle-ic peaked at 3552 MiB and left at least 11414 MiB available.
+main peaked at 2506 MiB and left at least 12492 MiB available.
+candidate peaked at 2713 MiB and left at least 12283 MiB available.
+
+| Case | gradle | gradle-ic | main | candidate | Seconds above half |
+|---|---:|---:|---:|---:|---:|
+| middle-statements | 25.13 (24.80–25.62) | 11.05 (10.86–11.34) | 19.42 (19.28–19.48) | 19.33 (18.91–19.81) | +13.80 |
+| middle-statements-annotated | 15.97 (15.79–16.10) | 8.08 (7.94–8.36) | 11.19 (10.97–12.06) | 10.96 (10.59–11.27) | +6.91 |
+| low-function-annotated | 2.67 (2.60–2.76) | 2.23 (2.12–2.37) | 8.24 (7.31–8.66) | 7.35 (7.13–8.22) | +6.23 |
+| low-function | 2.66 (2.55–2.71) | 2.30 (2.07–2.36) | 8.02 (7.83–8.68) | 6.88 (6.67–7.93) | +5.73 |
+| middle-function-annotated | 12.18 (11.56–13.20) | 6.69 (6.29–6.92) | 7.79 (7.41–8.86) | 8.45 (7.72–9.03) | +5.11 |
+| middle-function | 13.77 (12.99–14.50) | 7.52 (7.25–7.63) | 8.87 (8.82–10.18) | 8.85 (8.45–10.22) | +5.10 |
+| low-statements | 2.40 (2.33–2.51) | 1.75 (1.67–1.79) | 6.14 (5.97–6.41) | 3.62 (3.59–3.71) | +2.75 |
+| compose-call | 7.81 (7.53–8.47) | 4.62 (4.21–4.63) | 13.46 (13.39–13.87) | 4.28 (4.22–4.36) | +1.98 |
+| compose-call-annotated | 6.88 (6.44–7.17) | 3.34 (3.21–3.73) | 7.98 (7.65–8.42) | 2.54 (2.44–2.93) | +0.87 |
+| app-statements | 3.92 (3.87–4.15) | 4.05 (3.82–4.16) | 2.25 (2.21–3.05) | 2.24 (2.19–2.99) | +0.28 |
+| app-statements-annotated | 3.26 (3.20–3.37) | 3.32 (3.12–3.39) | 1.83 (1.75–1.94) | 1.83 (1.70–1.92) | +0.20 |
+| app-function | 3.14 (2.84–3.40) | 3.26 (2.93–3.36) | 1.59 (1.54–1.63) | 1.63 (1.58–1.76) | +0.06 |
+| app-function-annotated | 2.90 (2.80–2.93) | 2.96 (2.92–3.02) | 1.50 (1.35–1.61) | 1.41 (1.37–1.54) | -0.04 |
+| low-statements-annotated | 2.39 (2.35–2.50) | 1.83 (1.69–1.92) | 2.26 (1.89–2.35) | 0.694 (0.667–0.750) | -0.22 |
+
+<details>
+<summary>All five sessions in seconds, including losses</summary>
+
+1. gradle → gradle-ic → main → candidate
+2. candidate → main → gradle-ic → gradle
+3. gradle → gradle-ic → main → candidate
+4. candidate → main → gradle-ic → gradle
+5. gradle → gradle-ic → main → candidate
+
+| Case | gradle | gradle-ic | main | candidate |
+|---|---|---|---|---|
+| middle-statements | 25.625 / 25.126 / 24.801 / 25.113 / 25.174 | 11.052 / 10.984 / 10.865 / 11.336 / 11.214 | 19.479 / 19.419 / 19.343 / 19.284 / 19.465 | 19.814 / 19.327 / 19.406 / 18.908 / 19.073 |
+| middle-statements-annotated | 16.072 / 15.949 / 15.795 / 15.973 / 16.100 | 7.972 / 7.941 / 8.361 / 8.187 / 8.084 | 11.115 / 11.485 / 10.975 / 12.063 / 11.192 | 11.269 / 10.642 / 10.592 / 11.139 / 10.956 |
+| low-function-annotated | 2.597 / 2.643 / 2.735 / 2.670 / 2.761 | 2.207 / 2.117 / 2.233 / 2.305 / 2.369 | 7.602 / 7.311 / 8.242 / 8.648 / 8.663 | 7.348 / 7.129 / 7.160 / 8.167 / 8.224 |
+| low-function | 2.662 / 2.554 / 2.582 / 2.682 / 2.712 | 2.313 / 2.071 / 2.304 / 2.359 / 2.281 | 8.070 / 8.015 / 8.676 / 7.834 / 7.953 | 6.705 / 7.933 / 7.481 / 6.670 / 6.881 |
+| middle-function-annotated | 11.964 / 12.182 / 11.562 / 13.199 / 12.184 | 6.342 / 6.688 / 6.287 / 6.820 / 6.919 | 7.414 / 7.948 / 8.858 / 7.786 / 7.771 | 7.720 / 9.035 / 8.426 / 8.880 / 8.452 |
+| middle-function | 13.483 / 14.495 / 14.303 / 13.771 / 12.988 | 7.516 / 7.249 / 7.630 / 7.581 / 7.400 | 10.183 / 8.869 / 8.820 / 8.856 / 9.410 | 10.217 / 8.452 / 8.724 / 9.219 / 8.854 |
+| low-statements | 2.333 / 2.511 / 2.397 / 2.468 / 2.348 | 1.791 / 1.682 / 1.671 / 1.750 / 1.770 | 6.287 / 6.411 / 5.973 / 6.141 / 6.135 | 3.623 / 3.591 / 3.595 / 3.631 / 3.706 |
+| compose-call | 7.530 / 7.810 / 7.580 / 8.402 / 8.473 | 4.629 / 4.629 / 4.213 / 4.616 / 4.559 | 13.870 / 13.574 / 13.456 / 13.388 / 13.459 | 4.250 / 4.360 / 4.316 / 4.219 / 4.285 |
+| compose-call-annotated | 6.876 / 6.820 / 6.439 / 7.042 / 7.168 | 3.211 / 3.343 / 3.734 / 3.359 / 3.285 | 7.819 / 7.979 / 8.072 / 7.651 / 8.418 | 2.925 / 2.435 / 2.543 / 2.437 / 2.574 |
+| app-statements | 4.152 / 3.867 / 3.910 / 3.919 / 4.131 | 4.141 / 4.054 / 3.816 / 3.980 / 4.160 | 3.046 / 2.211 / 2.240 / 2.251 / 2.317 | 2.990 / 2.238 / 2.243 / 2.189 / 2.287 |
+| app-statements-annotated | 3.200 / 3.214 / 3.262 / 3.360 / 3.369 | 3.319 / 3.170 / 3.329 / 3.387 / 3.118 | 1.848 / 1.752 / 1.826 / 1.826 / 1.936 | 1.798 / 1.697 / 1.831 / 1.854 / 1.920 |
+| app-function | 2.842 / 3.071 / 3.401 / 3.255 / 3.136 | 2.930 / 3.287 / 3.143 / 3.255 / 3.361 | 1.535 / 1.605 / 1.589 / 1.632 / 1.595 | 1.576 / 1.621 / 1.625 / 1.765 / 1.728 |
+| app-function-annotated | 2.903 / 2.802 / 2.811 / 2.931 / 2.910 | 2.922 / 2.921 / 3.017 / 2.972 / 2.958 | 1.537 / 1.470 / 1.346 / 1.498 / 1.611 | 1.378 / 1.457 / 1.544 / 1.366 / 1.414 |
+| low-statements-annotated | 2.498 / 2.382 / 2.386 / 2.441 / 2.353 | 1.734 / 1.887 / 1.834 / 1.691 / 1.915 | 1.894 / 1.899 / 2.255 / 2.348 / 2.336 | 0.668 / 0.667 / 0.694 / 0.749 / 0.750 |
+
+</details>
+
+### KotlinConf · 4 CPUs · [run 53000850901](https://github.com/aglose/tandoor/actions/runs/53000850901)
+
+Baseline `5ecaef1`, candidate `9850536`. Gradle used `project` after these three fresh edits for each heap setting.
+
+project 3.21, 2.65, 2.63 s | 6g 2.84, 2.32, 2.75 s
+
+gradle peaked at 4601 MiB and left at least 10417 MiB available.
+main peaked at 2498 MiB and left at least 12517 MiB available.
+candidate peaked at 2483 MiB and left at least 12527 MiB available.
+
+| Case | gradle | main | candidate | Seconds above half |
+|---|---:|---:|---:|---:|
+| middle-string | 19.92 (19.70–20.47) | 15.47 (14.96–15.88) | 15.30 (14.77–15.71) | +5.34 |
+| middle-signature | 12.94 (12.56–13.40) | 9.76 (8.33–10.23) | 9.33 (8.92–9.46) | +2.86 |
+| low-signature | 10.95 (10.87–11.15) | 8.36 (7.53–8.83) | 7.76 (6.87–8.54) | +2.28 |
+| low-string | 2.20 (2.18–2.44) | 4.91 (4.85–5.05) | 3.00 (2.86–3.17) | +1.89 |
+| compose-string | 6.56 (6.08–6.74) | 2.81 (2.78–11.23) | 3.53 (3.43–3.61) | +0.25 |
+| manifest | 1.43 (1.37–1.49) | 0.639 (0.562–0.665) | 0.633 (0.625–0.678) | -0.08 |
+| app-string | 3.08 (3.02–3.16) | 1.27 (1.24–1.34) | 1.23 (1.18–1.25) | -0.32 |
+| branch | 1.12 (1.08–1.20) | 0.200 (0.198–0.246) | 0.196 (0.191–0.204) | -0.36 |
+| undo | 1.17 (1.15–1.19) | 0.209 (0.207–0.223) | 0.209 (0.203–0.215) | -0.38 |
+| new-resource | 2.18 (2.12–2.26) | 0.745 (0.724–0.823) | 0.713 (0.705–0.769) | -0.38 |
+| test | 2.39 (2.34–2.56) | 0.707 (0.676–0.718) | 0.732 (0.707–0.830) | -0.46 |
+| unchanged | 1.01 (0.963–1.06) | 0.035 (0.034–0.036) | 0.036 (0.034–0.037) | -0.47 |
+| app-signature | 3.44 (3.19–3.77) | 1.21 (1.06–1.48) | 1.24 (1.04–1.41) | -0.48 |
+| value | 1.82 (1.80–1.87) | 0.395 (0.393–0.478) | 0.420 (0.403–0.442) | -0.49 |
+| restart | 7.84 (7.78–7.96) | 0.070 (0.066–0.074) | 0.082 (0.081–0.093) | -3.84 |
+
+<details>
+<summary>All five sessions in seconds, including losses</summary>
+
+1. gradle → main → candidate
+2. candidate → main → gradle
+3. gradle → main → candidate
+4. candidate → main → gradle
+5. gradle → main → candidate
+
+| Case | gradle | main | candidate |
+|---|---|---|---|
+| middle-string | 19.917 / 20.034 / 19.781 / 19.695 / 20.468 | 15.707 / 15.879 / 15.001 / 15.467 / 14.962 | 15.708 / 15.302 / 14.771 / 15.051 / 15.665 |
+| middle-signature | 13.074 / 12.565 / 12.723 / 13.395 / 12.938 | 9.691 / 10.173 / 9.762 / 8.332 / 10.232 | 9.327 / 8.915 / 9.456 / 9.445 / 9.050 |
+| low-signature | 10.950 / 11.150 / 11.111 / 10.870 / 10.886 | 8.827 / 8.364 / 7.573 / 8.786 / 7.529 | 7.860 / 7.758 / 6.869 / 7.652 / 8.541 |
+| low-string | 2.392 / 2.438 / 2.200 / 2.181 / 2.203 | 4.851 / 4.950 / 4.893 / 4.905 / 5.045 | 2.995 / 2.861 / 3.035 / 2.959 / 3.173 |
+| compose-string | 6.557 / 6.695 / 6.456 / 6.736 / 6.081 | 11.228 / 2.814 / 2.775 / 2.815 / 2.799 | 3.584 / 3.515 / 3.533 / 3.606 / 3.434 |
+| manifest | 1.488 / 1.431 / 1.427 / 1.439 / 1.374 | 0.665 / 0.629 / 0.643 / 0.562 / 0.639 | 0.678 / 0.633 / 0.664 / 0.625 / 0.633 |
+| app-string | 3.020 / 3.137 / 3.162 / 3.031 / 3.082 | 1.257 / 1.271 / 1.236 / 1.336 / 1.318 | 1.202 / 1.226 / 1.244 / 1.177 / 1.246 |
+| branch | 1.125 / 1.077 / 1.088 / 1.115 / 1.195 | 0.200 / 0.198 / 0.246 / 0.200 / 0.198 | 0.194 / 0.204 / 0.191 / 0.196 / 0.204 |
+| undo | 1.171 / 1.149 / 1.177 / 1.188 / 1.150 | 0.223 / 0.215 / 0.209 / 0.209 / 0.207 | 0.209 / 0.215 / 0.211 / 0.203 / 0.203 |
+| new-resource | 2.183 / 2.257 / 2.120 / 2.199 / 2.135 | 0.823 / 0.724 / 0.765 / 0.745 / 0.739 | 0.710 / 0.753 / 0.705 / 0.713 / 0.769 |
+| test | 2.388 / 2.373 / 2.338 / 2.415 / 2.557 | 0.707 / 0.699 / 0.713 / 0.676 / 0.718 | 0.722 / 0.830 / 0.707 / 0.753 / 0.732 |
+| unchanged | 1.016 / 1.060 / 0.963 / 1.007 / 0.978 | 0.036 / 0.034 / 0.036 / 0.035 / 0.035 | 0.037 / 0.036 / 0.034 / 0.036 / 0.037 |
+| app-signature | 3.194 / 3.663 / 3.440 / 3.389 / 3.770 | 1.477 / 1.063 / 1.098 / 1.208 / 1.208 | 1.412 / 1.414 / 1.224 / 1.240 / 1.036 |
+| value | 1.804 / 1.824 / 1.843 / 1.866 / 1.812 | 0.478 / 0.395 / 0.407 / 0.395 / 0.393 | 0.442 / 0.403 / 0.425 / 0.406 / 0.420 |
+| restart | 7.965 / 7.912 / 7.843 / 7.816 / 7.782 | 0.070 / 0.066 / 0.071 / 0.068 / 0.074 | 0.082 / 0.090 / 0.093 / 0.082 / 0.081 |
+
+</details>
+
 ## Historical experiments before the Metro guard
 
 The next two runs predate the integration of #122. They used a broader
