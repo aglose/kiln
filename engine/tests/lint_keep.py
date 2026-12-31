@@ -422,31 +422,42 @@ import dev.zacsweers.metro.Inject
 def pages(p):
     """Check the SDK lint JVM itself and compare all diagnostics with huge pages turned off."""
     policy = Path("/sys/kernel/mm/transparent_hugepage/enabled")
-    if not sys.platform.startswith("linux") or not policy.is_file() or "[madvise]" not in policy.read_text().split():
+    if not sys.platform.startswith("linux"):
         return
+    try:
+        available = "[madvise]" in policy.read_text().split()
+    except OSError:
+        available = False
+    inherited = " ".join(p.env.get(k, "") for k in ("JAVA_OPTS", "LINT_OPTS", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"))
+    if "-XX:+UseTransparentHugePages" in inherited:
+        return  # The test cannot observe Tandoor choosing to leave it off.
+    explicit = any(name in inherited for name in ("UseTransparentHugePages", "UseLargePages", "LargePageSizeInBytes", "UseHugeTLBFS", "UseSHM"))
     outputs = p.root / ".tandoor"
     inputs = {path: path.read_bytes() for path in [p.root / "app/baseline.xml", p.root / "tandoor.lock"]}
 
     def clean(threads, extra=""):
         shutil.rmtree(outputs, ignore_errors=True)
-        report = p.lint(TANDOOR_THREADS=str(threads), LINT_OPTS="-XX:+PrintCommandLineFlags " + extra)
+        options = p.env.get("LINT_OPTS", "") + " -XX:+PrintCommandLineFlags " + extra
+        report = p.lint(TANDOOR_THREADS=str(threads), LINT_OPTS=options)
         assert report["ok"] and report["reused"] == 0
         flags = (outputs / "debug/lint-jobs.log").read_text().split()
         assert "-XX:+PrintCommandLineFlags" in flags
+        # The shared lint JVM gets one GiB per concurrent report plus one.
         requested = "-XX:+UseTransparentHugePages" in flags
+        if extra or threads == 2 or not available or explicit:
+            assert not requested
+        elif "-Xmx" not in inherited and "MaxHeapSize" not in inherited:
+            heap = next(int(f.split("=")[1]) for f in flags if f.startswith("-XX:MaxHeapSize="))
+            assert requested == (heap >= 4 * 1024**3)
         files = {f: f.read_bytes() for pattern in ("lint/arguments.code", "lint/arguments.text", "*baseline*.xml")
                  for f in outputs.rglob(pattern)}
         assert len([f for f in files if f.suffix == ".code"]) == len(ALL)
         assert all(path.read_bytes() == content for path, content in inputs.items())
-        return requested, (report, p.state(report), files)
+        return report, p.state(report), files
 
-    off, reference = clean(4, "-XX:-UseTransparentHugePages")
-    small, limited = clean(2)
-    on, actual = clean(4)
-    assert not off and not small
-    if os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
-        assert on
-    assert reference == limited == actual
+    reference = clean("", "-XX:-UseTransparentHugePages")
+    assert clean(2) == reference
+    assert clean("") == reference
 
 
 def surprises(p):
