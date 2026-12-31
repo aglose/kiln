@@ -41,19 +41,29 @@ def android_restart(root):
         apk = Path(report["apk"])
         with ZipFile(apk) as z:
             assert any(marker.encode() in z.read(n) for n in z.namelist() if n.endswith(".dex"))
-        return hashlib.sha256(apk.read_bytes()).digest(), report["warnings"]
+        return hashlib.sha256(apk.read_bytes()).hexdigest(), report["warnings"]
 
     os.environ["TANDOOR_CACHE"] = "on"
-    build(0)
-    build(1)
-    expected = {2: build(2, fast=True), 3: build(3, fast=True)}
+    expected = [build(0), build(1), build(2, fast=True), build(3, fast=True)]
     reference, = output.rglob(".kmp-edit")
     (reference / "names").write_bytes(b"damaged")
-    expected[4] = build(4)
+    expected.append(build(4))
+    # Compare warnings for the same work. D8 can report Kotlin metadata
+    # warnings for more classes on a clean build than on an edit.
     os.environ["TANDOOR_CACHE"] = "off"
-    for revision, result in expected.items():
+    shutil.rmtree(output)
+    for revision, (digest, warnings) in enumerate(expected):
+        actual, notes = build(revision)
+        assert actual == digest, ("whole compiler APK", revision, actual, digest)
+        assert notes == warnings, ("edit warnings", revision, notes, warnings)
+    for revision in (2, 3, 4):
         shutil.rmtree(output)
-        assert build(revision) == result, "restart differs from whole compile"
+        actual, notes = build(revision)
+        assert actual == expected[revision][0], ("clean APK", revision, actual, expected[revision][0])
+        # The fixture changes only a literal. Fresh builds of these classes
+        # must report the same diagnostics as the first fresh build.
+        assert notes == expected[0][1], ("clean warnings", revision, notes, expected[0][1])
+        print(f"Revision {revision} matched {actual}, {len(expected[revision][1])} edit and {len(notes)} clean warnings.")
 
 
 if __name__ == "__main__":
