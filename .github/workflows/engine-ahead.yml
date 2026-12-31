@@ -1,0 +1,50 @@
+name: Ahead of time
+on:
+  push: { branches: [bench/ahead-of-time] }
+permissions: { contents: read, actions: read }
+concurrency: { group: ahead-of-time, cancel-in-progress: true }
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs: { parts: "${{ steps.plan.outputs.parts }}", from: "${{ steps.plan.outputs.from }}" }
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - id: plan
+        run: cat harness/engine/tests/ahead/plan | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: steps.plan.outputs.from == ''
+        with: { repository: JetBrains/kotlinconf-app, ref: 2e543d696f2916d1de652fd6df1772d370f7c65d, path: source, persist-credentials: false }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        if: steps.plan.outputs.from == ''
+        with: { distribution: temurin, java-version: 21 }
+      - if: steps.plan.outputs.from == ''
+        run: |
+          mkdir -p "$RUNNER_TEMP/engine"
+          cargo build --release --locked -p tandoor --manifest-path harness/engine/Cargo.toml
+          cp harness/engine/target/release/tandoor "$RUNNER_TEMP/engine/"
+          python3 -Bu harness/engine/tests/ahead/ahead.py capture
+          ls -lh recorded.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.plan.outputs.from == ''
+        with: { name: recorded, path: recorded.tar.zst, compression-level: 0, if-no-files-found: error, retention-days: 14 }
+  measure:
+    needs: capture
+    strategy: { fail-fast: false, matrix: { part: "${{ fromJSON(needs.capture.outputs.parts) }}" } }
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with: { persist-credentials: false, path: harness }
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
+        with: { distribution: temurin, java-version: 21 }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with: { name: recorded, run-id: "${{ needs.capture.outputs.from || github.run_id }}", github-token: "${{ github.token }}" }
+      - run: python3 harness/engine/tests/install_sdk.py 'platforms;android-36' 'platforms;android-37.2' 'build-tools;36.0.0' 'cmdline-tools;24.0'
+      - run: tar --zstd -xf recorded.tar.zst -C /home/runner && rm recorded.tar.zst
+      - run: python3 -Bu harness/engine/tests/ahead/ahead.py ${{ matrix.part }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with: { name: "ahead-${{ matrix.part }}", path: ahead.json, retention-days: 30 }
