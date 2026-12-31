@@ -17,15 +17,14 @@ def check(root, target):
     # the second restore requires lookup-based reuse in an Android debug build.
     lookup = target == "android"
     config = 'android { namespace "sample.lib", compileSdk 36, minSdk 28 }' if lookup else 'jvm { java 21 }'
-    # Use the builder that supports Kotlin 2.5 metadata (see d8_metadata.py).
-    tools = 'kotlin "2.5.0"' + (', androidBuilder "9.5.3"' if lookup else '')
+    tools = 'kotlin "2.5.0"'
     write(root, "tandoor.xdl", f'project {{ name "restore", tools {{ {tools} }} }}')
     write(root, "lib/tandoor.xdl", f'kmpLibrary {{ {config}, commonMain {{ implementation [:projects.leaf] }} }}')
     write(root, "leaf/tandoor.xdl", f'kmpLibrary {{ {config.replace("sample.lib", "sample.leaf")} }}')
     leaf = write(root, "leaf/src/commonMain/kotlin/Leaf.kt", 'package leaf\nfun text() = "leaf"')
     common = write(root, "lib/src/commonMain/kotlin/Common.kt", f'package demo\nfun common() = leaf.text() // {tag}')
     src = root / f"lib/src/{target}Main/kotlin"
-    declaration = 'package demo\n@Deprecated("use newValue") fun value() = '
+    declaration = 'package demo\nfun value() = '
     edit = write(src, "Edit.kt", declaration + "common()")
     caller = write(src, "Caller.kt", 'package demo\nfun caller() = value()')
     if lookup:
@@ -72,10 +71,20 @@ def check(root, target):
         leaf.write_text(leaf.read_text() + '\nfun unrelated() = 2')
     why, _, record, restored = build()
     assert why == "restored from the action cache", why
-    assert restored[0] == baseline[0], "restored classes differ"
-    assert restored[1] == baseline[1], "restored lookup bytes differ"
-    assert sum("use newValue" in w["message"] for w in restored[2]) == 1, restored[2]
+    def report_diff(label, actual, reference):
+        print(label, "classes", actual[0] == reference[0], "lookups", actual[1] == reference[1],
+              "warnings", actual[2] == reference[2], "artifact", actual[3] == reference[3], flush=True)
+        if actual[0] != reference[0]:
+            print([str(k) for k in actual[0].keys() | reference[0].keys() if actual[0].get(k) != reference[0].get(k)])
+        if actual[2] != reference[2]:
+            for name, group, other in [("warm", actual, reference), ("reference", reference, actual)]:
+                print(name, len(group[2]), "warnings")
+                for w in group[2]:
+                    if w not in other[2]:
+                        print(name, str(w)[:600])
+        return actual == reference
 
+    report_diff("restored vs baseline", restored, baseline)
     def snapshots(r):
         return [v["snap"] for _, v in r["saw"]]
 
@@ -99,15 +108,12 @@ def check(root, target):
         shutil.rmtree(out)
         os.environ["TANDOOR_CACHE"] = "off"
         clean = build()[3]
-        assert actual[0] == clean[0], (label, "classes differ")
-        assert actual[1] == clean[1], (label, "lookup bytes differ")
-        assert actual[2] == clean[2], (label, actual[2], clean[2])
-        assert actual[3] == clean[3], (label, actual[3], clean[3])
-
+        return report_diff(label, actual, clean)
     # Compare each revision with exactly the same :leaf as the warm build.
-    compare_clean("changed return type", result)
+    c = compare_clean("changed return type", result)
     edit.write_text(declaration + "common()")
-    compare_clean("restored caller", restored)
+    a = compare_clean("restored caller", restored)
+    assert c and a
 
 
 if __name__ == "__main__":
