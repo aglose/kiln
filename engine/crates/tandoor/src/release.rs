@@ -4,6 +4,38 @@ use tandoor_android::{javares, zip::{stored, Archive}};
 use tandoor_xdl::project::{KeepRules, Module};
 use std::{cmp::Ordering, fs, path::{Path, PathBuf}};
 
+/// Estimate R8's work from uncompressed program class bytes, excluding the
+/// boot class path. Unknown inputs retain the usual tiered compiler. Only
+/// directory metadata and ZIP central directories are needed.
+pub(crate) fn small_program(request: &Msg, limit: u64) -> Option<bool> {
+    if ["res", "split", "hilt", "perf", "jacoco"].iter().any(|k| request.get(k).is_some()) { return None; }
+    let mut bytes = 0u64;
+    for jar in request.list("lib") {
+        for entry in Archive::open(Path::new(jar)).ok()?.entries {
+            if entry.name.ends_with(".class") {
+                bytes = bytes.saturating_add(entry.size);
+                if bytes > limit { return Some(false); }
+            }
+        }
+    }
+    let mut dirs: Vec<_> = request.list("app").chain(request.list("in")).map(PathBuf::from).collect();
+    while let Some(dir) = dirs.pop() {
+        for file in fs::read_dir(dir).ok()? {
+            let file = file.ok()?;
+            let kind = file.file_type().ok()?;
+            if kind.is_dir() {
+                dirs.push(file.path());
+            } else if !kind.is_file() {
+                return None;
+            } else if file.path().extension().is_some_and(|e| e == "class") {
+                bytes = bytes.saturating_add(file.metadata().ok()?.len());
+                if bytes > limit { return Some(false); }
+            }
+        }
+    }
+    Some(bytes > 0)
+}
+
 /// Rules with the name under which people know them.
 type Named = (String, String);
 
@@ -396,6 +428,28 @@ fn no_globals(rules: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shrink_size_counts_only_program_classes_and_falls_back_on_unknown_inputs() {
+        let root = std::env::temp_dir().join(crate::files::unique());
+        fs::create_dir_all(root.join("app/p")).unwrap();
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::write(root.join("app/p/A.class"), [1; 10]).unwrap();
+        fs::write(root.join("app/p/data"), [1; 100]).unwrap();
+        fs::write(root.join("lib/B.class"), [2; 20]).unwrap();
+        let jar = root.join("dep.jar");
+        fs::write(&jar, stored(&[("C.class".into(), vec![3; 30]), ("data".into(), vec![0; 90])]).unwrap()).unwrap();
+        let m = Msg::step("shrink").with("app", s(&root.join("app"))).with("in", s(&root.join("lib")))
+            .with("lib", s(&jar)).with("library", "android.jar");
+        assert_eq!(small_program(&m, 60), Some(true));
+        assert_eq!(small_program(&m, 59), Some(false));
+        for key in ["res", "split", "hilt", "perf", "jacoco"] {
+            assert_eq!(small_program(&m.clone().with(key, "value"), 60), None);
+        }
+        fs::write(&jar, b"invalid").unwrap();
+        assert_eq!(small_program(&m, 60), None);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test] fn rules_for_versions() {
         for (f, yes) in [("r8", true), ("r8-from-8.2.0", true), ("r8-upto-9.0.0", false), ("r8-from-8.0.0-upto-9.4.0", true), ("r8-from-9.4.0", false), ("R8-UPTO-10.0.0", true), ("proguard", false), ("r8-from-9.3.16", true), ("r8-upto-9.3.16", false), ("r8-upto-9.3.16-dev", false)] { assert_eq!(fits(f, "9.3.16"), yes, "{f}"); }
     }

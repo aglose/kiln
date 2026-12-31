@@ -332,7 +332,7 @@ impl Engine {
         Ok(self.aapt.get().unwrap())
     }
     pub fn worker(&self) -> Res<crate::worker::Compiler<'_>> {
-        self.compiler.workers.compiler(|| self.start_worker(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed)))
+        self.compiler.workers.compiler(|| self.start_worker(crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed), &[]))
     }
 
     /// Compiles the part of Tandoor that runs in Java, once per machine and set of tools: against the very versions it will call.
@@ -406,7 +406,7 @@ impl Engine {
         *self.compiler.kotlin.lock().unwrap()
     }
 
-    fn start_worker(&self, shrink: bool) -> Res<Worker> {
+    fn start_worker(&self, shrink: bool, r8: &[&str]) -> Res<Worker> {
         let mut cp = vec![s(&self.java_part()?)]; cp.extend(self.tool("worker")?.iter().map(|p| s(p))); let log = self.dir.join("worker.log"); fs::create_dir_all(&self.dir).map_err(err(&self.dir))?;
         let heap = self.heap(); let mut o: Vec<String> = [&format!("-Xmx{heap}"), "-XX:+UseParallelGC", "-XX:ReservedCodeCacheSize=512m", "-Xss8m", "-XX:+ExitOnOutOfMemoryError", "-Djava.awt.headless=true", "--add-opens=java.base/java.lang=ALL-UNNAMED", "--enable-native-access=ALL-UNNAMED"].iter().map(|x| x.to_string()).collect();
         o.push(format!("-Didea.home.path={}", self.dir.display())); o.extend(["api", "util", "file", "tree", "code"].iter().map(|x| format!("--add-exports=jdk.compiler/com.sun.tools.javac.{x}=ALL-UNNAMED")));
@@ -420,9 +420,7 @@ impl Engine {
         if shrink { self.finish_compiler_plan(); }
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         o.extend(worker_jit(stays, shrink, self.kotlin_plan()).iter().copied().map(String::from));
-        if shrink && !stays && delay_r8_c2(settings::Machine::here(), self.threads, self.step_memory()) {
-            o.extend(R8_THRESHOLDS.map(String::from));
-        }
+        o.extend(r8.iter().copied().map(String::from));
         o.extend(std::env::var("TANDOOR_JAVA_OPTIONS").unwrap_or_default().split_whitespace().map(String::from));
         let w = Worker::start(&self.java.join("bin/java"), &o, &cp.join(":"), &log).map_err(|e| format!("cannot start Java: {e}"))?;
         for dir in self.compiler.dirs.lock().unwrap().iter() {
@@ -435,7 +433,10 @@ impl Engine {
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
-        match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
+        let r8 = if !stays && m.get("step") == Some("shrink") {
+            r8_jit(settings::Machine::here(), self.threads, self.step_memory(), &m)
+        } else { &[] };
+        match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2, r8))? {
             Ok(a) => { self.publish_warnings(&a); Ok(a) }
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }
@@ -818,10 +819,29 @@ fn delay_r8_c2(machine: settings::Machine, threads: usize, step_memory: u32) -> 
     !machine.shared && machine.cpus >= 4 && machine.memory >= 15 * 1024 && threads >= 4 && step_memory >= 5200
 }
 
+fn r8_jit(machine: settings::Machine, threads: usize, step_memory: u32, request: &Msg) -> &'static [&'static str] {
+    if !delay_r8_c2(machine, threads, step_memory) { return &[]; }
+    // Only the four-CPU runs established a crossover. On bigger machines
+    // tier 4 has more opportunity to compile alongside the shrinker.
+    if machine.cpus == 4 && threads == 4 && crate::release::small_program(request, 96 * 1024 * 1024) == Some(true) {
+        return &["-XX:TieredStopAtLevel=1"];
+    }
+    &R8_THRESHOLDS
+}
+
 #[test]
 fn r8_thresholds_require_both_machine_and_build_capacity() {
     let runner = settings::Machine { cpus: 4, memory: 15 * 1024, free: None, shared: false };
     let budget = step_memory("6g", "");
+    let program = std::env::temp_dir().join(crate::files::unique());
+    fs::create_dir_all(&program).unwrap();
+    fs::write(program.join("A.class"), b"test").unwrap();
+    let request = Msg::step("shrink").with("app", s(&program));
+    assert_eq!(r8_jit(runner, 4, budget, &request), ["-XX:TieredStopAtLevel=1"]);
+    assert_eq!(r8_jit(settings::Machine { cpus: 8, ..runner }, 4, budget, &request), R8_THRESHOLDS);
+    assert!(r8_jit(runner, 2, budget, &request).is_empty());
+    fs::remove_dir_all(&program).unwrap();
+    assert_eq!(r8_jit(runner, 4, budget, &request), R8_THRESHOLDS);
     assert!(delay_r8_c2(runner, 4, budget));
     assert!(!delay_r8_c2(settings::Machine { cpus: 2, ..runner }, 4, budget));
     assert!(!delay_r8_c2(settings::Machine { memory: 8192, ..runner }, 4, budget));
