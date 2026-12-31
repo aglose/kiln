@@ -9,11 +9,13 @@ on:
     inputs:
       app: { description: Application, type: choice, options: [all, homesafe, kotlinconf], default: all }
       cases: { description: "all, or a list of debug,optimized,bundle,lint,stability. Only HomeSafe has stability", type: string, default: all }
-      kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune, kotlin], default: both }
+      kind: { description: "offline: downloads present. job: a fresh CI job, without a cache and with the usual one. tune: Gradle's settings", type: choice, options: [both, offline, job, tune, kotlin, versus], default: both }
       tandoor: { description: Commit or branch of the Tandoor engine, type: string, default: main }
       caches: { description: "job: both states of the cache, or only builds with the usual one", type: choice, options: [both, usual], default: both }
       runners: { description: How many runners for each case, type: choice, options: ['1', '2', '3', '4'], default: '2' }
       parallel: { description: How many jobs of each kind at once, type: string, default: '4' }
+      before: { description: "versus: the engine to compare with", type: string, default: main }
+      pairs: { description: "versus: pairs on each runner", type: string, default: '3' }
       settings: { description: "tune: names from GRADLE in clean_race.py, with ; between them. Empty for all", type: string, default: "" }
 permissions: { contents: read }
 
@@ -48,13 +50,18 @@ jobs:
         run: python3 -B harness/engine/tests/clean_race.py plan | tee -a "$GITHUB_OUTPUT"
       # The race runs the engine as it is. The second one also writes down which step waits for which, for one build after the race.
       - id: build
+        env: { KIND: "${{ inputs.kind }}", BEFORE: "${{ inputs.before }}" }
         run: |
           mkdir engine
           build() { cargo build --release --locked -p tandoor --manifest-path tandoor/engine/Cargo.toml && cp tandoor/engine/target/release/tandoor "engine/$1"; }
           build tandoor
           python3 -B harness/engine/tests/clean_race.py probe tandoor
           build probed
-          echo "commit=$(git -C tandoor rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$KIND" == versus ]]; then
+            git -C tandoor checkout -q -- . && git -C tandoor fetch -q --depth 1 origin "$BEFORE" && git -C tandoor checkout -q FETCH_HEAD
+            build before
+          fi
+          echo "commit=${{ inputs.tandoor }}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: engine, path: engine, if-no-files-found: error, retention-days: 7 }
 
@@ -99,7 +106,7 @@ jobs:
           chmod +x "$RUNNER_TEMP"/engine/*
           python3 -Bu harness/engine/tests/clean_race.py prepare
       - name: Race
-        env: { KIND: "${{ matrix.kind }}", SETTINGS: "${{ inputs.settings }}" }
+        env: { KIND: "${{ matrix.kind }}", SETTINGS: "${{ inputs.settings }}", PAIRS: "${{ inputs.pairs }}" }
         run: python3 -Bu harness/engine/tests/clean_race.py "$KIND"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with: { name: "metrics-${{ matrix.app }}-${{ matrix.case }}-${{ matrix.kind }}-${{ matrix.runner }}", path: metrics.json, if-no-files-found: error, retention-days: 30 }

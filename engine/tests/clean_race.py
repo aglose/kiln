@@ -712,6 +712,42 @@ def probe(engine):
     path.write_text(text.replace(marker, marker + PROBE))
 
 
+# ---- kind "versus": two engines in turn, whose results must be the same
+
+def versus():
+    runner = int(os.environ["RUNNER_INDEX"])
+    fresh("tandoor")
+    build("tandoor", False)
+    stop_all()
+    rows, seen = [], None
+    engines = ("before", "tandoor")
+    for pair in range(int(os.environ.get("PAIRS") or 3)):
+        for engine in engines if (pair + runner) % 2 == 0 else engines[::-1]:
+            output, stats = clean("tandoor", engine=engine)
+            stop_all()
+            made = keep("tandoor", output)
+            report, classes = json.loads(output), sha256()
+            for file in sorted(p for p in (APP / ".tandoor").rglob("*") if p.is_file() and {"kotlin", "javac"} & set(p.relative_to(APP).parts) and "early" not in p.parts):
+                classes.update(str(file.relative_to(APP)).encode() + sha256(file.read_bytes()).digest())
+            made["classes"] = classes.hexdigest()[:16]
+            made["warnings"] = sha256(json.dumps(report.get("warnings"), sort_keys=True).encode()).hexdigest()[:16]
+            if seen is None:
+                seen = made
+            different = sorted(k for k in made if made[k] != seen[k])
+            steps = [[s["step"], round(s["start"], 1), round(s["seconds"], 1)] for s in json.loads(output).get("steps", ())]
+            print("result", dict(pair=pair + 1, engine=engine, **stats, different=different), flush=True)
+            if pair < 2:
+                print("steps", engine, "; ".join(f"{a}@{b}+{c}" for a, b, c in steps if c >= 1 and (kind_of(a) == "Kotlin" or a.startswith(":") or c > 5)), flush=True)
+            rows.append(dict(pair=pair + 1, engine=engine, **stats, different=different))
+    for key in ("seconds", "cpu_seconds", "used_mib"):
+        by = {e: [r[key] for r in rows if r["engine"] == e] for e in engines}
+        changes = [round(100 * (n / o - 1), 1) for o, n in zip(by["before"], by["tandoor"])]
+        print("summary", key, {e: median(v) for e, v in by.items()}, "changes %", changes, "median", median(changes), flush=True)
+    write(dict(samples=[], differences=[]), "offline")
+    if any(r["different"] for r in rows):
+        raise Failed("the engines gave different results")
+
+
 # ---- kind "kotlin": where the time of the compilers goes
 
 def threads(found, done):
@@ -1015,7 +1051,7 @@ def own_caches(rows, started, run, on_main, filled):
 def plan():
     apps, cases, kind, runners = (os.environ[k] for k in ("APPS", "CASES", "KIND", "RUNNERS"))
     jobs = [dict(app=app, case=case, kind=k, runner=i) for i in range(int(runners)) for app in CASES if apps in ("all", app)
-            for case in CASES[app] if cases == "all" or case in cases.split(",") for k in ("offline", "job", "tune", "kotlin") if kind == k or (kind == "both" and k in ("offline", "job"))]
+            for case in CASES[app] if cases == "all" or case in cases.split(",") for k in ("offline", "job", "tune", "kotlin", "versus") if kind == k or (kind == "both" and k in ("offline", "job"))]
     if not jobs:
         raise Failed("no such case")
     return jobs
@@ -1038,7 +1074,7 @@ def main(args):
     elif os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         raise Failed("this only runs on a hosted runner")
     else:
-        {"prepare": prepare, "offline": offline, "kotlin": kotlin, "tune": lambda: offline(tune=True), "seed": seed, "begin": begin, "finish": finish}[args[0]](*args[1:])
+        {"prepare": prepare, "offline": offline, "kotlin": kotlin, "versus": versus, "tune": lambda: offline(tune=True), "seed": seed, "begin": begin, "finish": finish}[args[0]](*args[1:])
 
 
 if __name__ == "__main__":
