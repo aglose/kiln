@@ -3,6 +3,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -228,7 +229,9 @@ class Arm:
                 if self.edits.app == "duckduckgo":
                     row["app"] = app_profile(data["steps"])
                 digest = sha256(apk)
-                if same and digest != self.hashes[same]:
+                if self.tool == "main" and (case in local_structure.CASES[3:] or clean):
+                    compare_apk(case, apk, Path(env["TANDOOR_OUT"]), data, same)
+                if not clean and same and digest != self.hashes[same]:
                     raise ValueError("wrong restored or clean APK")
                 self.hashes[case] = digest
         if case.endswith("-signature"):
@@ -273,6 +276,9 @@ class Arm:
                 for case in local_structure.CASES:
                     e.structure.change(case, revision)
                     measured[case] = self.build(case, revision, marker=local_structure.marker(case, revision))
+                    if self.tool == "main" and case in local_structure.CASES[3:]:
+                        self.build("verify", local_structure.CASES.index(case) + 1, clean=True, same=case)
+                        self.hashes.pop("verify")
                 return measured
             e.change("app-body", revision)
             rows["app-body"] = self.build("app-body", revision, marker=f"local_app_{revision}_body")
@@ -438,7 +444,7 @@ def race():
     arms = prepare_projects(app, temp, structural)
     assert app == "kotlinconf" and structural
     local_structure.CASES = local_structure.CASES[:6]
-    arms["candidate"].env.update(TANDOOR_KMP_METRO_PROBE="1", TANDOOR_OUT=str(temp / "test-out"))
+    arms["candidate"].env.update(TANDOOR_KMP_METRO_PROBE="1", TANDOOR_OUT=str(temp / "demo-out"))
     samples = {}
     for tool in ("main", "candidate", "gradle-ic"):
         arm = arms[tool]
@@ -447,6 +453,33 @@ def race():
     assert arms["main"].hashes == arms["candidate"].hashes
     arms["main"].build("clean", 1, clean=True, same=local_structure.CASES[-1])
     Path("metrics.json").write_text(json.dumps(samples, indent=2))
+    assert not errors, errors
+
+
+snapshots = {}
+errors = []
+def compare_apk(case, apk, out, data, same):
+    with ZipFile(apk) as z:
+        entries = {n:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist()}
+        order = z.namelist()
+    classes = {str(p.relative_to(out)):sha256(p) for p in out.glob("debug/**/kotlin/**/*") if p.is_file() and "ic" not in p.parts}
+    names = {str(p.relative_to(out)):hashlib.sha256(p.read_bytes().replace(os.fsencode(out), b"#OUT#")).hexdigest()
+             for p in out.glob("debug/**/names") if p.is_file()}
+    dex = {str(p.relative_to(out)):sha256(p) for p in out.glob("debug/**/*.dex") if p.is_file()}
+    warns = [json.dumps(w,sort_keys=True).replace(str(out), "#OUT#") for w in data["warnings"]]
+    print("Checkpoint", case, same, sha256(apk),len(entries),len(classes),len(names),len(dex),len(warns))
+    if not same:
+        snapshots[case] = (sha256(apk), entries, order, classes, names, dex, warns)
+        return
+    digest, previous, seq, oldclasses, oldnames, olddex, oldwarns = snapshots[same]
+    print("Signed equality", same, digest == sha256(apk), "order", seq == order,"warnings",warns == oldwarns)
+    if digest != sha256(apk): errors.append((case,same))
+    for title,old,new in (("zip",previous,entries), ("classes",oldclasses,classes), ("names",oldnames,names),("dex",olddex,dex)):
+        changed = sorted(k for k in old.keys() | new.keys() if old.get(k) != new.get(k))
+        print("Diff", title, len(changed), changed[:14])
+    if oldwarns != warns:
+        print("Warning diff", (list(set(warns)-set(oldwarns))[:1],list(set(oldwarns)-set(warns))[:1]))
+    print("Control steps", [s for s in data["steps"] if s["step"].endswith((" kotlin"," dex"))],flush=True)
 
 
 def parse(path):
@@ -481,6 +514,10 @@ def proof(arm, case, data, row):
     before, partial, full = (parse(base / name) for name in ("proof/before", "proof/names", "names"))
     labels = {int(h): name for line in (base / "dictionary").read_text().splitlines() if " " in line for h, name in [line.split(" ", 1)] if h.lstrip("-").isdigit()}
     shared = set.intersection(*before.values())
+    print("Empty rows", [Path(p).name for p,v in full.items() if not v])
+    for fragment in ("androidMain","commonMain","nonWebMain"):
+        group = [v for k,v in full.items() if "/"+fragment+"/" in k and v]
+        print("Fragment overlap", fragment, len(group),len(set.intersection(*group)) if group else None)
     def render(keys):
         return sorted(str(labels.get(k,k)) for k in keys)[:75]
     print("Rows", len(full), "empty", sum(not r for r in full.values()), "shared", len(shared), render(shared))
