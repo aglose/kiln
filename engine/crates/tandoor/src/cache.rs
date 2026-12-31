@@ -708,6 +708,7 @@ fn lookups(bytes: &[u8], mut sources: BTreeSet<String>) -> Option<crate::reach::
 }
 
 pub struct Restored {
+    pub dex_warnings: Option<Box<crate::dex_warnings::Metadata>>,
     pub snapshot: Option<String>,
     /// `(Ver.all, Ver.classes)` when the compiler class index was restored alongside the class tree.
     pub classes: Option<(String, String)>,
@@ -870,7 +871,11 @@ impl Engine {
             }
             return Ok(None);
         }
-        self.notes.lock().unwrap().extend(out.notes.into_iter().map(|n| self.local(n)));
+        let notes = out.notes.into_iter().map(|n| self.local(n)).collect::<Vec<_>>();
+        let dex_warnings = if a.kind == "dex" {
+            crate::dex_warnings::Metadata::collect(at, notes.iter().map(String::as_str))
+        } else { None };
+        self.notes.lock().unwrap().extend(notes);
         // The manifest and all file checksums were verified before restore.
         // Publish atomically only after the class tree has been written. On
         // a miss or write failure Kotlin can always snapshot that tree.
@@ -892,7 +897,7 @@ impl Engine {
             let all = crate::engine::hash(class_tree.iter().flat_map(|(n, h)| [n.as_bytes(), h.as_bytes().as_slice()]));
             Some((all, id))
         });
-        Ok(Some(Restored { snapshot, classes }))
+        Ok(Some(Restored { snapshot, classes, dex_warnings }))
     }
     /// Keeps what a complete, successful execution left. `inputs`: files that somebody may have changed meanwhile, in
     /// which case the result may belong to neither the old nor the new content. Without `outs`: everything below `at`.

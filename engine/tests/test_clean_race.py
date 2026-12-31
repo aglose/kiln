@@ -59,6 +59,37 @@ class CleanRace(unittest.TestCase):
         self.assertEqual((gradle["GRADLE_USER_HOME"], tandoor["GRADLE_USER_HOME"], tandoor["TANDOOR_CACHE"]), ("/g", str(race.NOTHING), "off"))
         self.assertNotIn("SECRET", gradle.keys() | tandoor.keys())
 
+    def test_kotlinconf_lint_matches_the_same_nested_source_and_all_locations(self):
+        with TemporaryDirectory() as folder, patch.object(race, "APP", Path(folder)):
+            module = race.APP / "app/androidApp"
+            gradle = module / "build/reports/lint-results-debug.xml"
+            gradle.parent.mkdir(parents=True)
+            sdk = race.APP / "results.xml"
+            report = {"reports": [{"files": [str(sdk)]}]}
+            issue = ('<issue id="UnusedResources" severity="Warning" message="unused">'
+                     '<location file="src/main/res/values/strings.xml" line="2" column="5"/>'
+                     '<location file="src/main/res/values-fr/strings.xml" line="3"/></issue>')
+            gradle.write_text(f"<issues>{issue}{issue}</issues>")
+            expected = race.lint_findings(race.KOTLINCONF, "gradle", {})
+            self.assertEqual(list(expected.values()), [2])
+
+            def findings(text):
+                sdk.write_text(f"<issues>{text}</issues>")
+                return race.lint_findings(race.KOTLINCONF, "tandoor", report)
+
+            relative = issue.replace('file="src/', 'file="app/androidApp/src/')
+            absolute = issue.replace('file="src/', f'file="{module}/src/')
+            self.assertEqual(findings(relative + absolute), expected)
+            for change in (relative.replace('column="5"', 'column="6"'), relative.replace("values-fr", "values-es"),
+                           relative.replace("unused", "different"), relative.replace("Warning", "Information"), ""):
+                self.assertNotEqual(findings(relative + change), expected)
+            # An actual finding in a different file must stay different.
+            self.assertNotEqual(findings(issue * 2), expected)
+            self.assertEqual(sum(findings('<issue id="X" severity="Warning" message="unlocated"/>').values()), 1)
+            sdk.write_text('<issues type="baseline"/>')
+            with self.assertRaises(race.Failed):
+                race.lint_findings(race.KOTLINCONF, "tandoor", report)
+
     def test_longest_chain_uses_edges_and_adds_graphs(self):
         rows = [[0, 0, 0, 2, [], ":a kotlin"], [0, 1, 0, 5, [], ":b dex"], [0, 2, 2, 6, [0], ":c shrink"], [9, 0, 9, 1, [], ":c apk"]]
         found = race.analyse(rows, 12)

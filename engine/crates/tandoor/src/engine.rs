@@ -16,6 +16,7 @@ pub struct Rec { /// Everything whose change means starting afresh.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub saw: Vec<(String, Ver)>, /// Kotlin: the snapshots at the last compile, which `saw` may be ahead of.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub compiled: Vec<String>, /// Whatever the step wants to tell those after it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub gives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub dex_warnings: Option<Box<crate::dex_warnings::Metadata>>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub ksp: Option<crate::ksp::State> }
 /// One state of a class folder or class jar: hash of everything, Kotlin's snapshot,
 /// and the class index (empty for compile-only jars, which processors never see).
@@ -279,9 +280,12 @@ impl Engine {
             Ok(())
         })
     }
+    pub(crate) fn shared_path(&self, kind: &str, key: &str) -> PathBuf {
+        self.store.dir.join(kind).join(hash([&self.maker, key]))
+    }
     /// Something that is the same for everyone with the same key; made once per machine. `make` gets a new folder to fill.
     pub fn shared(&self, kind: &str, key: &str, make: impl FnOnce(&Path) -> Res) -> Res<PathBuf> {
-        let to = self.store.dir.join(kind).join(hash([&self.maker, key])); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
+        let to = self.shared_path(kind, key); let cell = self.once.lock().unwrap().entry(format!("{kind}/{key}")).or_default().clone();
         cell.get_or_init(|| {
             if to.is_dir() { return Ok(to.clone()); }
             let new = self.store.dir.join("new"); let tmp = new.join(unique()); fs::create_dir_all(&new).map_err(err(&new))?; fs::create_dir(&tmp).map_err(err(&tmp))?; fs::create_dir_all(to.parent().unwrap()).map_err(err(&to))?;
@@ -433,9 +437,14 @@ impl Engine {
         self.notes.lock().unwrap().extend(a.notes.iter().filter(|n| !n.error).map(|n| n.text.clone()));
     }
     pub fn call(&self, m: Msg) -> Res<Answer> {
+        let a = self.call_unpublished(m)?;
+        self.publish_warnings(&a);
+        Ok(a)
+    }
+    pub(crate) fn call_unpublished(&self, m: Msg) -> Res<Answer> {
         let stays = crate::server::STAYS.load(std::sync::atomic::Ordering::Relaxed);
         match self.compiler.workers.request(m, stays, |c2| self.start_worker(c2))? {
-            Ok(a) => { self.publish_warnings(&a); Ok(a) }
+            Ok(a) => Ok(a),
             Err(Failed(n)) => { let e: Vec<&str> = n.iter().filter(|n| n.error).map(|n| n.text.as_str()).collect(); Err(if e.is_empty() { n.iter().map(|n| n.text.as_str()).collect::<Vec<_>>().join("\n") } else { e.join("\n") }) }
         }
     }
