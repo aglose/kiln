@@ -159,6 +159,9 @@ jobs:
           echo "GRADLE=$RUNNER_TEMP/gradle-9.9.4/bin/gradle" >> "$GITHUB_ENV"
       - name: Inspect complete public synthetic diagnostics
         run: python3 -u engine/tests/kmp_restore.py dex
+      - name: Compare fragment diagnostics on the same host
+        if: success() || failure()
+        run: python3 -u engine/tests/kmp_fragments.py
 
   native-worker:
     name: Kotlin/Native compiler reuse and clean KLIB parity
