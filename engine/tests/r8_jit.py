@@ -25,12 +25,12 @@ def outputs(report):
     return {p.relative_to(folder): sha256(p.read_bytes()).digest() for p in files}, report["warnings"]
 
 
-def check(engine, small=False):
+def check(engine, offline=True, small=False):
     _, _, _, variant, _ = race.config()
     race.fresh("tandoor")
     race.forget_derived()
     race.settle()
-    command = race.command("tandoor", offline=small, engine=engine)
+    command = race.command("tandoor", offline=offline, engine=engine)
     env = race.environment("tandoor")
     events = race.RACE / "events"
     if small:
@@ -69,17 +69,35 @@ def check(engine, small=False):
     return outputs(report)
 
 
+def compare(reference, control, candidate):
+    # Compare everything, including the resource shrinker's debug log. Report
+    # separately when that file varies even between clean runs of the old engine.
+    debug = Path("r8/resources.txt")
+    def differences(a, b):
+        return {p for p in a.keys() | b.keys() if a.get(p) != b.get(p)}
+    old, new = differences(reference[0], control[0]), differences(control[0], candidate[0])
+    for label, changes in (("baseline repeats", old), ("candidate vs baseline", new)):
+        print(label, "resource debug log changed", debug in changes,
+              "other files changed", len(changes - {debug}))
+    if reference[1] != control[1] or control[1] != candidate[1]:
+        raise ValueError("warnings differ")
+    if (old | new) - {debug}:
+        raise ValueError("signed product, R8 output or profile differs")
+    if debug in old | new:
+        if debug not in old or not all(debug in item[0] for item in (reference, control, candidate)):
+            raise ValueError("resource debug log missing or changed only with candidate")
+    print("Compared", len(reference[0]), "files and", len(reference[1]), "warnings")
+
+
 def main():
     race.prepare()
     app, case, *_ = race.config()
+    reference = check("baseline", offline=False)
     names = ("baseline", "tandoor") if case == "optimized" else ("tandoor", "baseline")
-    reference = check(names[0])
-    if check(names[1]) != reference:
-        raise ValueError("signed output, shrink files, profiles or warnings differ")
-    print("Matched", len(reference[0]), "files and", len(reference[1]), "warnings")
+    pair = {name: check(name) for name in names}
+    compare(reference, pair["baseline"], pair["tandoor"])
     if app == race.KOTLINCONF and case == "optimized":
-        if check("tandoor", small=True) != reference:
-            raise ValueError("different outputs on small runner")
+        compare(reference, pair["baseline"], check("tandoor", small=True))
         print("Small runner matched")
 
 
